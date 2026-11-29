@@ -412,9 +412,7 @@ impl CellDirectory {
         saas.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
         let corrupt = || CoreError::Internal("cell registry holds an invalid entry".into());
         for pool in [&desktop, &saas] {
-            if pool
-                .iter()
-                .any(|c| !is_valid_id(&c.cell_id) || c.weight == 0)
+            if pool.iter().any(|c| !Self::is_well_formed(c))
                 || pool.windows(2).any(|w| w[0].cell_id == w[1].cell_id)
             {
                 return Err(corrupt());
@@ -467,6 +465,17 @@ impl CellDirectory {
             .get(cell_id)
             .or(self.saas_cells.load().get(cell_id))
             .cloned()
+    }
+
+    /// Registry entries cross a trust boundary (anyone with Redis write
+    /// access could plant one), so they get the same checks as admin input
+    /// before their `base_url` is ever used for an outbound request.
+    fn is_well_formed(c: &CellInfo) -> bool {
+        is_valid_id(&c.cell_id)
+            && c.weight > 0
+            && c.region.chars().count() <= MAX_REGION_CHARS
+            && !c.region.chars().any(|ch| ch.is_control())
+            && normalize_base_url(&c.base_url).is_ok_and(|u| u == c.base_url)
     }
 
     /// Validate a registration request into an `Active` [`CellInfo`].
@@ -997,6 +1006,30 @@ mod tests {
             a.get("desktop-cell-1").expect("cell").status,
             CellStatus::Active
         );
+    }
+
+    #[test]
+    fn registry_entries_are_revalidated_on_sync() {
+        let (a, _, registry) = replicas();
+        a.register_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("register");
+        let good = a.list_cells();
+        for bad_url in [
+            "http://user:pw@evil",
+            "ftp://x",
+            "http://h?x=1",
+            "http://h/",
+        ] {
+            let mut planted = good[0].clone();
+            planted.cell_id = "planted".into();
+            planted.base_url = bad_url.into();
+            registry.upsert(&planted).expect("raw write");
+            assert!(matches!(
+                a.sync_from_registry(),
+                Err(CoreError::Internal(_))
+            ));
+            assert_eq!(a.list_cells(), good, "last good snapshot kept");
+        }
     }
 
     #[test]
