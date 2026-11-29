@@ -322,8 +322,11 @@ fn compile_workflow(
         return Err("workflow must have 1..=64 stages".into());
     }
     let l = &wf.limits;
+    // run_ttl is capped at the idempotency high-water retention so a stale
+    // run token can never outlive the mark that rejects it.
     if l.max_total_steps == 0
         || l.run_ttl_ms < 60_000
+        || l.run_ttl_ms > crate::store::DEFAULT_HIGH_WATER_TTL_MS
         || l.step_ttl_ms < 10_000
         || l.step_ttl_ms > l.run_ttl_ms
     {
@@ -1233,6 +1236,11 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["entry"] = "missing".into()).is_err());
         assert!(mutate(|v| v["workflows"][0]["gates"]["plan"]["revise_at"] = 0.99.into()).is_err());
         assert!(mutate(|v| v["workflows"][0]["unexpected"] = 1.into()).is_err());
+        // run_ttl beyond the high-water retention would let stale tokens outlive their mark.
+        assert!(
+            mutate(|v| v["workflows"][0]["limits"]["run_ttl_ms"] = (49u64 * 3_600_000).into())
+                .is_err()
+        );
     }
 
     fn versioned(version: &str) -> CompiledPack {

@@ -328,7 +328,20 @@ pub struct DpopClaims {
     pub ath: String,
 }
 
-/// Single-use `jti` cache with TTL.
+/// Single-use proof-id store.
+///
+/// The bundled [`ReplayCache`] is **per process**. A multi-replica deployment
+/// must inject a shared, atomic implementation (e.g. Redis `SET NX PX` keyed
+/// by the proof id) so a proof replayed against another replica is rejected.
+pub trait ReplayStore: Send + Sync {
+    /// Atomically record `id`; returns `false` if it was already present and
+    /// not yet expired.
+    fn check_and_insert(&self, id: [u8; 32], expires_at_ms: u64, now_ms: u64) -> bool;
+    /// Drop expired entries; returns how many were removed.
+    fn purge(&self, now_ms: u64) -> usize;
+}
+
+/// In-process single-use `jti` cache with TTL.
 pub struct ReplayCache {
     seen: DashMap<[u8; 32], u64>,
     soft_cap: usize,
@@ -379,21 +392,36 @@ impl ReplayCache {
     }
 }
 
+impl ReplayStore for ReplayCache {
+    fn check_and_insert(&self, id: [u8; 32], expires_at_ms: u64, now_ms: u64) -> bool {
+        ReplayCache::check_and_insert(self, id, expires_at_ms, now_ms)
+    }
+    fn purge(&self, now_ms: u64) -> usize {
+        ReplayCache::purge(self, now_ms)
+    }
+}
+
 pub struct DpopVerifier {
     pub max_skew_ms: u64,
-    replay: ReplayCache,
+    replay: Arc<dyn ReplayStore>,
 }
 
 impl DpopVerifier {
+    /// Verifier with the in-process replay cache (single replica / tests).
     pub fn new(max_skew_ms: u64) -> Self {
+        Self::with_store(max_skew_ms, Arc::new(ReplayCache::new(500_000)))
+    }
+
+    /// Verifier with an injected (typically shared) replay store.
+    pub fn with_store(max_skew_ms: u64, replay: Arc<dyn ReplayStore>) -> Self {
         Self {
             max_skew_ms,
-            replay: ReplayCache::new(500_000),
+            replay,
         }
     }
 
-    pub fn replay_cache(&self) -> &ReplayCache {
-        &self.replay
+    pub fn replay_store(&self) -> &dyn ReplayStore {
+        &*self.replay
     }
 
     /// Parse a proof without verifying it (to learn which device key to use).

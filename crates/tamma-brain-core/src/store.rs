@@ -72,14 +72,28 @@ pub struct InMemoryIdempotencyStore {
     entries: DashMap<IdemKey, Cached>,
     hwm: DashMap<[u8; 16], (u32, u64)>,
     ttl_ms: u64,
+    hwm_ttl_ms: u64,
 }
 
+/// Default high-water retention: longer than any run token can live
+/// (`run_ttl_ms` is validated per pack; reference packs use ≤ 24 h).
+pub const DEFAULT_HIGH_WATER_TTL_MS: u64 = 48 * 3_600_000;
+
 impl InMemoryIdempotencyStore {
+    /// `ttl_ms` bounds cached responses; high-water marks are kept for
+    /// [`DEFAULT_HIGH_WATER_TTL_MS`].
     pub fn new(ttl_ms: u64) -> Self {
+        Self::with_high_water_ttl(ttl_ms, DEFAULT_HIGH_WATER_TTL_MS)
+    }
+
+    /// `high_water_ttl_ms` must be at least the longest run-token lifetime,
+    /// otherwise a stale token could be replayed after its mark is evicted.
+    pub fn with_high_water_ttl(ttl_ms: u64, high_water_ttl_ms: u64) -> Self {
         Self {
             entries: DashMap::new(),
             hwm: DashMap::new(),
             ttl_ms,
+            hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
         }
     }
 
@@ -157,10 +171,10 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let ttl = self.ttl_ms;
         self.entries
             .retain(|_, c| now_ms.saturating_sub(c.stored_at_ms) < ttl);
-        // Keep high-water marks longer than responses so stale tokens stay
-        // rejected after their cached response has been evicted.
-        self.hwm
-            .retain(|_, h| now_ms.saturating_sub(h.1) < ttl.saturating_mul(24));
+        // Keep high-water marks longer than any token lives so stale tokens
+        // stay rejected after their cached response has been evicted.
+        let hwm_ttl = self.hwm_ttl_ms;
+        self.hwm.retain(|_, h| now_ms.saturating_sub(h.1) < hwm_ttl);
         before - self.entries.len()
     }
 }
@@ -387,6 +401,12 @@ mod tests {
         assert_eq!(s.lookup(&idem_at(1), &fp, 20_000), IdemOutcome::Miss, "ttl");
         assert_eq!(s.purge_expired(20_000), 1);
         assert_eq!(s.high_water(&[7; 16]), Some(1), "hwm outlives cache");
+        // Still present well past the step TTL (parent/terminal tokens live up to run_ttl)...
+        s.purge_expired(25 * 3_600_000);
+        assert_eq!(s.high_water(&[7; 16]), Some(1));
+        // ...and evicted only after the high-water retention.
+        s.purge_expired(DEFAULT_HIGH_WATER_TTL_MS + 1);
+        assert_eq!(s.high_water(&[7; 16]), None);
     }
 
     struct Slow;

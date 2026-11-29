@@ -80,10 +80,18 @@ tag survives reordering and whitespace changes and contains no invisible charact
 
 ## Stores
 
-`IdempotencyStore` (sync, hot path; in-memory sharded implementation with per-run
-high-water marks) and `AuditBackend` (async batches behind a bounded channel; drops and
-counts on overflow). Multi-replica deployments should back both with shared storage;
-the traits are designed for Redis/Postgres implementations.
+All shared-state accelerators are injectable through `BrainSettings`:
+
+* `ReplayStore` — single-use DPoP proof ids. The bundled `ReplayCache` is per process;
+  multi-replica deployments must inject a shared atomic store (e.g. Redis `SET NX PX`).
+* `IdempotencyStore` — cached responses per `(run_id, step_seq)` plus a per-run
+  high-water mark that rejects stale run tokens. The mark is retained for
+  `DEFAULT_HIGH_WATER_TTL_MS` (48 h), and pack validation caps `run_ttl_ms` at that
+  value, so no run token can outlive the mark that rejects it. Share it across
+  replicas to make stale-token rejection global.
+* `AuditBackend` — async batches behind a bounded channel; drops and counts on overflow.
+
+The server logs a startup warning while the in-process defaults are in use.
 
 ## Security hygiene
 

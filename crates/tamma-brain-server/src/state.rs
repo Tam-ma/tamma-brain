@@ -4,13 +4,11 @@ use std::{ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{Authenticator, DeviceRegistry, DpopVerifier, SeatVerifier},
+    auth::{Authenticator, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier},
     engine::Engine,
     limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
     pack::{CompiledPack, PlaybookRegistry},
-    store::{
-        AuditBackend, AuditEvent, IdempotencyStore, InMemoryIdempotencyStore, WriteBehindAuditor,
-    },
+    store::{AuditBackend, AuditEvent, IdempotencyStore, WriteBehindAuditor},
     token::TokenCodec,
     watermark::Watermarker,
 };
@@ -29,7 +27,12 @@ pub struct BrainSettings {
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub dpop_max_skew_ms: u64,
-    pub idempotency_ttl_ms: u64,
+    /// Single-use DPoP proof store. Must be shared across replicas in a
+    /// multi-replica deployment (the in-memory default is per process).
+    pub replay_store: Arc<dyn ReplayStore>,
+    /// Idempotency + per-run high-water store. Must be shared across replicas
+    /// in a multi-replica deployment to keep stale-token rejection global.
+    pub idempotency: Arc<dyn IdempotencyStore>,
     pub audit_backend: Arc<dyn AuditBackend>,
     /// SHA-256 of the admin bearer; `None` disables the admin API.
     pub admin_token_sha256: Option<[u8; 32]>,
@@ -85,11 +88,11 @@ impl AppState {
             auth: Authenticator {
                 seats: s.seats,
                 devices: s.devices,
-                dpop: DpopVerifier::new(s.dpop_max_skew_ms),
+                dpop: DpopVerifier::with_store(s.dpop_max_skew_ms, s.replay_store),
             },
             limiter: RateLimiter::new(s.rate),
             anomaly: AnomalyDetector::new(s.anomaly),
-            idem: Arc::new(InMemoryIdempotencyStore::new(s.idempotency_ttl_ms)),
+            idem: s.idempotency,
             audit,
             metrics: Metrics::new(),
             admin_token_sha256: s.admin_token_sha256,
@@ -109,7 +112,7 @@ impl AppState {
                 tick.tick().await;
                 let now = st.now();
                 st.idem.purge_expired(now);
-                st.auth.dpop.replay_cache().purge(now);
+                st.auth.dpop.replay_store().purge(now);
                 st.limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);
                 st.engine

@@ -18,10 +18,10 @@ use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{InMemoryDeviceRegistry, SeatVerifier},
+    auth::{InMemoryDeviceRegistry, ReplayCache, SeatVerifier},
     limits::{AnomalyConfig, RateConfig},
     pack::{load_signed_pack_dir, parse_pubkeys, CompiledPack},
-    store::TracingAuditBackend,
+    store::{InMemoryIdempotencyStore, TracingAuditBackend},
     token::TokenCodec,
     util::b64d,
     watermark::Watermarker,
@@ -169,7 +169,10 @@ impl ServerConfig {
                 rate,
                 anomaly: AnomalyConfig::default(),
                 dpop_max_skew_ms: 60_000,
-                idempotency_ttl_ms: 15 * 60_000,
+                // Per-process defaults: correct for a single replica. Inject
+                // shared implementations before scaling out.
+                replay_store: Arc::new(ReplayCache::new(500_000)),
+                idempotency: Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
                 audit_backend: Arc::new(TracingAuditBackend),
                 admin_token_sha256,
                 pack_keys,

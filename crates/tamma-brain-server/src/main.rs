@@ -23,6 +23,9 @@ async fn main() -> ExitCode {
         }
     };
     let addr = cfg.addr;
+    tracing::warn!(
+        "DPoP replay and idempotency stores are in-process; run a single replica or inject shared stores"
+    );
     let (state, audit_task) = AppState::new(cfg.settings);
     let maintenance = state.spawn_maintenance(Duration::from_secs(30));
     let app = build_router(state.clone());
