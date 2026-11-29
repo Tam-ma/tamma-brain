@@ -4,7 +4,9 @@ use std::{ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{Authenticator, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier},
+    auth::{
+        Authenticator, BootstrapPolicy, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier,
+    },
     engine::Engine,
     limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
     pack::{CompiledPack, PlaybookRegistry},
@@ -23,6 +25,8 @@ pub struct BrainSettings {
     pub watermark: Watermarker,
     pub seats: SeatVerifier,
     pub devices: Arc<dyn DeviceRegistry>,
+    /// How a seat's first device may enrol (`RequireCnf` in production).
+    pub device_bootstrap: BootstrapPolicy,
     pub initial_pack: CompiledPack,
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
@@ -89,6 +93,7 @@ impl AppState {
                 seats: s.seats,
                 devices: s.devices,
                 dpop: DpopVerifier::with_store(s.dpop_max_skew_ms, s.replay_store),
+                bootstrap: s.device_bootstrap,
             },
             limiter: RateLimiter::new(s.rate),
             anomaly: AnomalyDetector::new(s.anomaly),

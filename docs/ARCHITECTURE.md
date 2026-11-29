@@ -20,8 +20,12 @@ bearer must not be enough to enrol one. Registration is authorized by exactly on
 
 1. `cnf.jkt` in the seat JWT equal to the new key's thumbprint (the identity service
    binds the bearer to one device; every request is then checked against it);
-2. an `X-Tamma-DPoP-Authorizer` proof signed by a device already registered to the seat;
-3. bootstrap — the seat has no devices yet (checked atomically with the insert).
+2. an `X-Tamma-DPoP-Authorizer` proof signed by a device already registered to the seat
+   whose `authorize` claim names the new `device_id` and key thumbprint (a plain request
+   proof is never an approval);
+3. bootstrap — the seat has no devices yet (checked atomically with the insert), only
+   under `BootstrapPolicy::AllowFirstDevice` (dev). Production defaults to `RequireCnf`,
+   so a stolen bearer cannot squat a seat before its owner enrols.
 
 Re-registering an identical `(device_id, key)` is idempotent; a different key for an
 existing device id is a conflict.

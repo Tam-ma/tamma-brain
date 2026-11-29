@@ -326,6 +326,27 @@ pub struct DpopClaims {
     pub device_id: String,
     /// base64url(SHA-256(bearer)).
     pub ath: String,
+    /// Present only on an *authorizer* proof: the exact device being approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize: Option<AuthorizeClaim>,
+}
+
+/// What an authorizer proof approves: one device id with one key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorizeClaim {
+    pub device_id: String,
+    /// [`key_thumbprint`] of the key being registered.
+    pub jkt: String,
+}
+
+/// How a seat's *first* device may enrol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapPolicy {
+    /// The first device must match `cnf.jkt` in the seat token (production:
+    /// a stolen bearer cannot squat the seat before its owner enrols).
+    RequireCnf,
+    /// Whoever registers first while the seat has no devices (dev / tests).
+    AllowFirstDevice,
 }
 
 /// Single-use proof-id store.
@@ -486,6 +507,7 @@ pub struct Authenticator {
     pub seats: SeatVerifier,
     pub devices: Arc<dyn DeviceRegistry>,
     pub dpop: DpopVerifier,
+    pub bootstrap: BootstrapPolicy,
 }
 
 /// Extract the bearer credential from an `Authorization` header value.
@@ -595,6 +617,17 @@ impl Authenticator {
             if ct_eq(auth_claims.device_id.as_bytes(), req.device_id.as_bytes()) {
                 return Err(CoreError::Unauthorized("a device cannot authorize itself"));
             }
+            // The approval must name exactly this device id and key; an
+            // ordinary request proof (no `authorize` claim) never qualifies.
+            let approved = auth_claims.authorize.as_ref().is_some_and(|a| {
+                ct_eq(a.device_id.as_bytes(), req.device_id.as_bytes())
+                    & ct_eq(a.jkt.as_bytes(), key_thumbprint(&key).as_bytes())
+            });
+            if !approved {
+                return Err(CoreError::Unauthorized(
+                    "authorizer proof does not approve this device",
+                ));
+            }
             let auth_key = self
                 .devices
                 .get(&seat.tid, &seat.sub, &auth_claims.device_id)
@@ -602,6 +635,10 @@ impl Authenticator {
             self.dpop
                 .verify(auth_proof, method, path, bearer, &auth_key, now_ms)?;
             false
+        } else if self.bootstrap == BootstrapPolicy::RequireCnf {
+            return Err(CoreError::Unauthorized(
+                "device enrolment requires a key-bound seat token or an authorizing device",
+            ));
         } else {
             true
         };
@@ -648,6 +685,35 @@ pub mod client {
             jti: uuid::Uuid::new_v4().simple().to_string(),
             device_id: device_id.to_string(),
             ath: b64e(&sha256(&[bearer.as_bytes()])),
+            authorize: None,
+        };
+        dpop_proof_with(device, &claims)
+    }
+
+    /// Authorizer proof: an already-registered device approves enrolling
+    /// `new_device_id` with `new_key` (sent as `X-Tamma-DPoP-Authorizer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpop_authorizer_proof(
+        device: &SigningKey,
+        device_id: &str,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        iat_ms: u64,
+        new_device_id: &str,
+        new_key: &VerifyingKey,
+    ) -> String {
+        let claims = DpopClaims {
+            htm: method.to_string(),
+            htu: path.to_string(),
+            iat_ms,
+            jti: uuid::Uuid::new_v4().simple().to_string(),
+            device_id: device_id.to_string(),
+            ath: b64e(&sha256(&[bearer.as_bytes()])),
+            authorize: Some(AuthorizeClaim {
+                device_id: new_device_id.to_string(),
+                jkt: key_thumbprint(new_key),
+            }),
         };
         dpop_proof_with(device, &claims)
     }
@@ -683,6 +749,7 @@ mod tests {
                 seats: SeatVerifier::new("tamma-id", "tamma-brain", keys),
                 devices: Arc::new(InMemoryDeviceRegistry::new(2)),
                 dpop: DpopVerifier::new(60_000),
+                bootstrap: BootstrapPolicy::AllowFirstDevice,
             },
         }
     }
@@ -909,10 +976,60 @@ mod tests {
         );
         assert!(r.is_err());
 
-        // A second device authorized by the registered one succeeds.
+        // A plain request proof from the registered device is not an approval.
         let laptop = SigningKey::generate(&mut OsRng);
         let p = dpop_proof(&laptop, "dev-2", "POST", path, &bearer, NOW);
         let a = dpop_proof(&f.device, "dev-1", "POST", path, &bearer, NOW);
+        assert!(f
+            .auth
+            .register_device(
+                &sc,
+                &bearer,
+                Some(&p),
+                Some(&a),
+                "POST",
+                path,
+                &reg_req("dev-2", &laptop),
+                NOW
+            )
+            .is_err());
+        // An approval for a *different* key cannot be redirected to the attacker.
+        let p = dpop_proof(&attacker, "dev-2", "POST", path, &bearer, NOW);
+        let a = dpop_authorizer_proof(
+            &f.device,
+            "dev-1",
+            "POST",
+            path,
+            &bearer,
+            NOW,
+            "dev-2",
+            &laptop.verifying_key(),
+        );
+        assert!(f
+            .auth
+            .register_device(
+                &sc,
+                &bearer,
+                Some(&p),
+                Some(&a),
+                "POST",
+                path,
+                &reg_req("dev-2", &attacker),
+                NOW
+            )
+            .is_err());
+        // A second device explicitly approved by the registered one succeeds.
+        let p = dpop_proof(&laptop, "dev-2", "POST", path, &bearer, NOW);
+        let a = dpop_authorizer_proof(
+            &f.device,
+            "dev-1",
+            "POST",
+            path,
+            &bearer,
+            NOW,
+            "dev-2",
+            &laptop.verifying_key(),
+        );
         f.auth
             .register_device(
                 &sc,
@@ -994,5 +1111,49 @@ mod tests {
             .auth
             .verify_device(&sc, &bearer, Some(&p), "POST", "/v1/workflows/start", NOW)
             .is_ok());
+    }
+
+    #[test]
+    fn require_cnf_policy_blocks_first_device_squatting() {
+        let mut f = fixture();
+        f.auth.bootstrap = BootstrapPolicy::RequireCnf;
+        let path = "/v1/devices/register";
+        // Bearer without cnf: nobody can bootstrap, so a thief cannot squat.
+        let bearer = mint_seat_jwt(&f.issuer, "k1", &seat(NOW / 1000 + 600));
+        let sc = f.auth.verify_seat(&bearer, NOW).expect("seat");
+        let p = dpop_proof(&f.device, "dev-1", "POST", path, &bearer, NOW);
+        assert!(f
+            .auth
+            .register_device(
+                &sc,
+                &bearer,
+                Some(&p),
+                None,
+                "POST",
+                path,
+                &reg_req("dev-1", &f.device),
+                NOW
+            )
+            .is_err());
+        // Key-bound bearer from the identity service: the owner's key enrols.
+        let mut claims = seat(NOW / 1000 + 600);
+        claims.cnf = Some(Confirmation {
+            jkt: key_thumbprint(&f.device.verifying_key()),
+        });
+        let bound = mint_seat_jwt(&f.issuer, "k1", &claims);
+        let sc = f.auth.verify_seat(&bound, NOW).expect("seat");
+        let p = dpop_proof(&f.device, "dev-1", "POST", path, &bound, NOW);
+        f.auth
+            .register_device(
+                &sc,
+                &bound,
+                Some(&p),
+                None,
+                "POST",
+                path,
+                &reg_req("dev-1", &f.device),
+                NOW,
+            )
+            .expect("bound bootstrap");
     }
 }

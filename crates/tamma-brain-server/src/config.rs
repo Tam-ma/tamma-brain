@@ -12,13 +12,14 @@
 //! | `TAMMA_BRAIN_PACK_DIR` | Signed external pack directory (required outside dev mode) |
 //! | `TAMMA_BRAIN_PACK_PUBKEYS` | Comma-separated base64url Ed25519 pack signing keys |
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
+//! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
 //! | `TAMMA_BRAIN_RATE_BURST` / `TAMMA_BRAIN_RATE_PER_SEC` | Per-seat token bucket |
 
 use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{InMemoryDeviceRegistry, ReplayCache, SeatVerifier},
+    auth::{BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatVerifier},
     limits::{AnomalyConfig, RateConfig},
     pack::{load_signed_pack_dir, parse_pubkeys, CompiledPack},
     store::{InMemoryIdempotencyStore, TracingAuditBackend},
@@ -146,6 +147,16 @@ impl ServerConfig {
                 None => None,
             };
 
+        let device_bootstrap = match var("TAMMA_BRAIN_DEVICE_BOOTSTRAP").as_deref() {
+            Some("cnf") => BootstrapPolicy::RequireCnf,
+            Some("first-device") => BootstrapPolicy::AllowFirstDevice,
+            Some(_) => {
+                return Err("TAMMA_BRAIN_DEVICE_BOOTSTRAP must be `cnf` or `first-device`".into())
+            }
+            None if dev => BootstrapPolicy::AllowFirstDevice,
+            None => BootstrapPolicy::RequireCnf,
+        };
+
         let mut rate = RateConfig::default();
         if let Some(v) = var("TAMMA_BRAIN_RATE_BURST") {
             rate.burst = v
@@ -165,6 +176,7 @@ impl ServerConfig {
                 watermark,
                 seats,
                 devices: Arc::new(InMemoryDeviceRegistry::new(8)),
+                device_bootstrap,
                 initial_pack,
                 rate,
                 anomaly: AnomalyConfig::default(),

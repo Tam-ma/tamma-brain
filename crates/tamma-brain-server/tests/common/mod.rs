@@ -18,7 +18,9 @@ use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
-    auth::{client, InMemoryDeviceRegistry, ReplayCache, SeatClaims, SeatVerifier},
+    auth::{
+        client, BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatClaims, SeatVerifier,
+    },
     limits::{AnomalyConfig, RateConfig},
     pack::CompiledPack,
     store::{InMemoryAuditBackend, InMemoryIdempotencyStore},
@@ -95,6 +97,7 @@ impl Harness {
             watermark: Watermarker::generate(),
             seats: SeatVerifier::new("tamma-id", "tamma-brain", keys),
             devices: Arc::new(InMemoryDeviceRegistry::new(4)),
+            device_bootstrap: BootstrapPolicy::AllowFirstDevice,
             initial_pack: CompiledPack::reference().expect("reference pack"),
             rate: opts.rate,
             anomaly: opts.anomaly,

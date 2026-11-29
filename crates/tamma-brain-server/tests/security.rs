@@ -217,7 +217,16 @@ async fn stolen_bearer_cannot_enrol_a_new_device_without_authorization() {
         )
         .header(
             tamma_brain_protocol::DPOP_AUTHORIZER_HEADER,
-            owner.proof("POST", path),
+            client::dpop_authorizer_proof(
+                &owner.device,
+                &owner.device_id,
+                "POST",
+                path,
+                &owner.bearer,
+                h.now(),
+                "laptop",
+                &laptop.device.verifying_key(),
+            ),
         )
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
