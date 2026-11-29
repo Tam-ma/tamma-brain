@@ -1,0 +1,29 @@
+# Three namespaces so each trust zone has its own Secrets, RBAC and
+# NetworkPolicies: the edge (gateway + Redis) and the two cell pools.
+# Pod Security "restricted" is enforced everywhere.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tamma-edge
+  labels:
+    tamma.dev/zone: edge
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tamma-desktop
+  labels:
+    tamma.dev/zone: desktop
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tamma-saas
+  labels:
+    tamma.dev/zone: saas
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

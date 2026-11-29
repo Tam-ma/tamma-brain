@@ -1,0 +1,615 @@
+//! In-process RESP2 mock Redis server for tests (feature `mock`).
+//!
+//! Speaks real RESP2 over TCP so the production client code path (pool,
+//! `redis` crate encoding, `EVALSHA` → `NOSCRIPT` → `SCRIPT LOAD` fallback)
+//! is exercised end to end without an external daemon. It implements the
+//! handful of commands the stores use, and emulates the crate's Lua
+//! [`scripts`](crate::scripts) natively (recognised by SHA-1), mirroring their
+//! semantics step by step. The real Lua is covered by the `#[ignore]`d live
+//! tests (`TEST_REDIS_URL`).
+//!
+//! The parser is strictly bounded: header lines ≤ 64 bytes, ≤ 64 arguments
+//! per command and ≤ 1 MiB per bulk argument; anything else closes the
+//! connection.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::scripts;
+
+const MAX_LINE: usize = 64;
+const MAX_ARGS: usize = 64;
+const MAX_BULK: usize = 1 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    IdemStore,
+    DeviceRegister,
+    DeviceRevoke,
+    PinCas,
+}
+
+type Fields = HashMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Debug, Clone)]
+enum Data {
+    Str(Vec<u8>),
+    Hash(Fields),
+    Set(HashSet<Vec<u8>>),
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    data: Data,
+    expires: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Db {
+    map: HashMap<Vec<u8>, Entry>,
+    loaded: HashSet<String>,
+}
+
+enum Reply {
+    Ok,
+    Simple(&'static str),
+    Err(String),
+    Int(i64),
+    Bulk(Vec<u8>),
+    Nil,
+    Array(Vec<Reply>),
+}
+
+impl Reply {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Reply::Ok => out.extend_from_slice(b"+OK\r\n"),
+            Reply::Simple(s) => {
+                out.push(b'+');
+                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            Reply::Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.replace(['\r', '\n'], " ").as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+            Reply::Int(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
+            Reply::Bulk(b) => {
+                out.extend_from_slice(format!("${}\r\n", b.len()).as_bytes());
+                out.extend_from_slice(b);
+                out.extend_from_slice(b"\r\n");
+            }
+            Reply::Nil => out.extend_from_slice(b"$-1\r\n"),
+            Reply::Array(items) => {
+                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+                for i in items {
+                    i.encode(out);
+                }
+            }
+        }
+    }
+}
+
+fn wrong_type() -> Reply {
+    Reply::Err("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+}
+
+struct Shared {
+    db: Mutex<Db>,
+    scripts: HashMap<String, ScriptKind>,
+    fail: AtomicBool,
+    stop: AtomicBool,
+    commands: AtomicU64,
+}
+
+impl Shared {
+    fn db(&self) -> MutexGuard<'_, Db> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// A running mock server. Dropping it stops accepting new connections.
+pub struct MockRedis {
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+}
+
+fn script_hash(src: &str) -> String {
+    redis::Script::new(src).get_hash().to_string()
+}
+
+impl MockRedis {
+    /// Bind to an ephemeral loopback port and start serving.
+    pub fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let scripts = [
+            (scripts::IDEM_STORE, ScriptKind::IdemStore),
+            (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
+            (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
+            (scripts::PIN_CAS, ScriptKind::PinCas),
+        ]
+        .into_iter()
+        .map(|(src, k)| (script_hash(src), k))
+        .collect();
+        let shared = Arc::new(Shared {
+            db: Mutex::new(Db::default()),
+            scripts,
+            fail: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            commands: AtomicU64::new(0),
+        });
+        let sh = shared.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if sh.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(s) = stream {
+                    let sh = sh.clone();
+                    thread::spawn(move || serve(s, sh));
+                }
+            }
+        });
+        Ok(Self { addr, shared })
+    }
+
+    /// `redis://127.0.0.1:<port>/`.
+    pub fn url(&self) -> String {
+        format!("redis://{}/", self.addr)
+    }
+
+    /// While `true`, every command gets an `-ERR` reply (outage injection).
+    pub fn set_failing(&self, fail: bool) {
+        self.shared.fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// Forget loaded scripts so the next `EVALSHA` gets `NOSCRIPT`
+    /// (simulates a Redis restart / failover).
+    pub fn flush_scripts(&self) {
+        self.shared.db().loaded.clear();
+    }
+
+    /// Delete every key.
+    pub fn flush_all(&self) {
+        self.shared.db().map.clear();
+    }
+
+    /// Live (non-expired) key names.
+    pub fn key_names(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut out: Vec<String> = self
+            .shared
+            .db()
+            .map
+            .iter()
+            .filter(|(_, e)| e.expires.is_none_or(|t| t > now))
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Remaining TTL of a key in ms (`None` if missing or persistent).
+    pub fn pttl(&self, key_name: &str) -> Option<u64> {
+        let now = Instant::now();
+        self.shared
+            .db()
+            .map
+            .get(key_name.as_bytes())
+            .and_then(|e| e.expires)
+            .and_then(|t| t.checked_duration_since(now))
+            .map(|d| d.as_millis() as u64)
+    }
+
+    /// Expire a key immediately (simulates TTL elapse).
+    pub fn expire_now(&self, key_name: &str) {
+        self.shared.db().map.remove(key_name.as_bytes());
+    }
+
+    /// Total commands served (all connections).
+    pub fn command_count(&self) -> u64 {
+        self.shared.commands.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for MockRedis {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        // Unblock the accept loop.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol
+// ---------------------------------------------------------------------------
+
+/// Read one `\r\n`-terminated header line of at most [`MAX_LINE`] bytes.
+fn read_line(r: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = Vec::with_capacity(16);
+    loop {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        if b[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+                return Some(line);
+            }
+            return None;
+        }
+        if line.len() >= MAX_LINE {
+            return None;
+        }
+        line.push(b[0]);
+    }
+}
+
+fn parse_len(line: &[u8], tag: u8, max: usize) -> Option<usize> {
+    let (&first, rest) = line.split_first()?;
+    if first != tag {
+        return None;
+    }
+    let n: usize = std::str::from_utf8(rest).ok()?.parse().ok()?;
+    (n <= max).then_some(n)
+}
+
+/// Read one command (array of bulk strings).
+fn read_command(r: &mut impl BufRead) -> Option<Vec<Vec<u8>>> {
+    let n = parse_len(&read_line(r)?, b'*', MAX_ARGS)?;
+    if n == 0 {
+        return None;
+    }
+    let mut args = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = parse_len(&read_line(r)?, b'$', MAX_BULK)?;
+        let mut buf = vec![0u8; len + 2];
+        r.read_exact(&mut buf).ok()?;
+        if &buf[len..] != b"\r\n" {
+            return None;
+        }
+        buf.truncate(len);
+        args.push(buf);
+    }
+    Some(args)
+}
+
+fn serve(stream: TcpStream, sh: Arc<Shared>) {
+    let _ = stream.set_nodelay(true);
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut out = Vec::with_capacity(256);
+    while let Some(args) = read_command(&mut reader) {
+        if sh.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        sh.commands.fetch_add(1, Ordering::Relaxed);
+        let reply = if sh.fail.load(Ordering::SeqCst) {
+            Reply::Err("ERR injected failure".into())
+        } else {
+            dispatch(&sh, &args)
+        };
+        out.clear();
+        reply.encode(&mut out);
+        if writer.write_all(&out).is_err() {
+            return;
+        }
+    }
+}
+
+fn upper(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).to_ascii_uppercase()
+}
+
+fn int_arg(b: &[u8]) -> Option<i64> {
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+fn dispatch(sh: &Shared, args: &[Vec<u8>]) -> Reply {
+    let cmd = upper(&args[0]);
+    let rest = &args[1..];
+    match cmd.as_str() {
+        "PING" => Reply::Simple("PONG"),
+        "CLIENT" | "SELECT" | "AUTH" => Reply::Ok,
+        "FLUSHALL" | "FLUSHDB" => {
+            sh.db().map.clear();
+            Reply::Ok
+        }
+        "SCRIPT" => match rest.first().map(|s| upper(s)).as_deref() {
+            Some("LOAD") if rest.len() == 2 => {
+                let src = String::from_utf8_lossy(&rest[1]).into_owned();
+                let h = script_hash(&src);
+                if !sh.scripts.contains_key(&h) {
+                    return Reply::Err("ERR mock: unsupported script".into());
+                }
+                sh.db().loaded.insert(h.clone());
+                Reply::Bulk(h.into_bytes())
+            }
+            _ => Reply::Err("ERR mock: unsupported SCRIPT subcommand".into()),
+        },
+        "EVAL" | "EVALSHA" => {
+            let Some((head, tail)) = rest.split_first() else {
+                return Reply::Err("ERR wrong number of arguments".into());
+            };
+            let mut db = sh.db();
+            let sha = if cmd == "EVAL" {
+                let h = script_hash(&String::from_utf8_lossy(head));
+                db.loaded.insert(h.clone());
+                h
+            } else {
+                let h = String::from_utf8_lossy(head).to_ascii_lowercase();
+                if !db.loaded.contains(&h) {
+                    return Reply::Err("NOSCRIPT No matching script. Please use EVAL.".into());
+                }
+                h
+            };
+            let Some(kind) = sh.scripts.get(&sha).copied() else {
+                return Reply::Err("ERR mock: unsupported script".into());
+            };
+            let Some((nkeys, tail)) = tail.split_first() else {
+                return Reply::Err("ERR wrong number of arguments".into());
+            };
+            let Some(nkeys) = int_arg(nkeys)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= tail.len())
+            else {
+                return Reply::Err("ERR bad numkeys".into());
+            };
+            let (keys, argv) = tail.split_at(nkeys);
+            db.purge_expired();
+            run_script(&mut db, kind, keys, argv)
+        }
+        _ => {
+            let mut db = sh.db();
+            db.purge_expired();
+            db.command(&cmd, rest)
+        }
+    }
+}
+
+impl Db {
+    fn purge_expired(&mut self) {
+        let now = Instant::now();
+        self.map.retain(|_, e| e.expires.is_none_or(|t| t > now));
+    }
+
+    fn get_str(&self, k: &[u8]) -> Result<Option<Vec<u8>>, Reply> {
+        match self.map.get(k).map(|e| &e.data) {
+            None => Ok(None),
+            Some(Data::Str(v)) => Ok(Some(v.clone())),
+            Some(_) => Err(wrong_type()),
+        }
+    }
+
+    fn set_str(&mut self, k: &[u8], v: Vec<u8>, px: Option<u64>) {
+        self.map.insert(
+            k.to_vec(),
+            Entry {
+                data: Data::Str(v),
+                expires: px.map(|ms| Instant::now() + Duration::from_millis(ms)),
+            },
+        );
+    }
+
+    fn hash_mut(&mut self, k: &[u8]) -> Result<&mut Fields, Reply> {
+        let e = self.map.entry(k.to_vec()).or_insert_with(|| Entry {
+            data: Data::Hash(HashMap::new()),
+            expires: None,
+        });
+        match &mut e.data {
+            Data::Hash(h) => Ok(h),
+            _ => Err(wrong_type()),
+        }
+    }
+
+    fn hash(&self, k: &[u8]) -> Result<Option<&Fields>, Reply> {
+        match self.map.get(k).map(|e| &e.data) {
+            None => Ok(None),
+            Some(Data::Hash(h)) => Ok(Some(h)),
+            Some(_) => Err(wrong_type()),
+        }
+    }
+
+    fn set(&self, k: &[u8]) -> Result<Option<&HashSet<Vec<u8>>>, Reply> {
+        match self.map.get(k).map(|e| &e.data) {
+            None => Ok(None),
+            Some(Data::Set(s)) => Ok(Some(s)),
+            Some(_) => Err(wrong_type()),
+        }
+    }
+
+    fn hget(&self, k: &[u8], f: &[u8]) -> Result<Option<Vec<u8>>, Reply> {
+        Ok(self.hash(k)?.and_then(|h| h.get(f).cloned()))
+    }
+
+    fn hdel(&mut self, k: &[u8], f: &[u8]) -> Result<bool, Reply> {
+        let removed = match self.map.get_mut(k).map(|e| &mut e.data) {
+            None => false,
+            Some(Data::Hash(h)) => h.remove(f).is_some(),
+            Some(_) => return Err(wrong_type()),
+        };
+        if matches!(self.map.get(k).map(|e| &e.data), Some(Data::Hash(h)) if h.is_empty()) {
+            self.map.remove(k);
+        }
+        Ok(removed)
+    }
+
+    fn hincrby(&mut self, k: &[u8], f: &[u8], by: i64) -> Result<i64, Reply> {
+        let h = self.hash_mut(k)?;
+        let cur = match h.get(f) {
+            Some(v) => {
+                int_arg(v).ok_or_else(|| Reply::Err("ERR hash value is not an integer".into()))?
+            }
+            None => 0,
+        };
+        let n = cur + by;
+        h.insert(f.to_vec(), n.to_string().into_bytes());
+        Ok(n)
+    }
+
+    fn sadd(&mut self, k: &[u8], m: &[u8]) -> Result<bool, Reply> {
+        let e = self.map.entry(k.to_vec()).or_insert_with(|| Entry {
+            data: Data::Set(HashSet::new()),
+            expires: None,
+        });
+        match &mut e.data {
+            Data::Set(s) => Ok(s.insert(m.to_vec())),
+            _ => Err(wrong_type()),
+        }
+    }
+
+    fn command(&mut self, cmd: &str, a: &[Vec<u8>]) -> Reply {
+        let arity = |n: usize| a.len() == n;
+        let res: Result<Reply, Reply> = (|| match cmd {
+            "GET" if arity(1) => Ok(self.get_str(&a[0])?.map_or(Reply::Nil, Reply::Bulk)),
+            "SET" if a.len() >= 2 => {
+                let (mut nx, mut px) = (false, None);
+                let mut i = 2;
+                while i < a.len() {
+                    match upper(&a[i]).as_str() {
+                        "NX" => nx = true,
+                        "PX" | "EX" => {
+                            let mult = if upper(&a[i]) == "EX" { 1000 } else { 1 };
+                            let v = a
+                                .get(i + 1)
+                                .and_then(|v| int_arg(v))
+                                .filter(|v| *v > 0)
+                                .ok_or_else(|| Reply::Err("ERR invalid expire time".into()))?;
+                            px = Some(v as u64 * mult);
+                            i += 1;
+                        }
+                        _ => return Err(Reply::Err("ERR syntax error".into())),
+                    }
+                    i += 1;
+                }
+                if nx && self.map.contains_key(&a[0]) {
+                    return Ok(Reply::Nil);
+                }
+                self.set_str(&a[0], a[1].clone(), px);
+                Ok(Reply::Ok)
+            }
+            "DEL" if !a.is_empty() => Ok(Reply::Int(
+                a.iter().filter(|k| self.map.remove(*k).is_some()).count() as i64,
+            )),
+            "HGET" if arity(2) => Ok(self.hget(&a[0], &a[1])?.map_or(Reply::Nil, Reply::Bulk)),
+            "HSET" if arity(3) => {
+                let new = self.hash_mut(&a[0])?.insert(a[1].clone(), a[2].clone());
+                Ok(Reply::Int(i64::from(new.is_none())))
+            }
+            "HDEL" if arity(2) => Ok(Reply::Int(i64::from(self.hdel(&a[0], &a[1])?))),
+            "HLEN" if arity(1) => Ok(Reply::Int(self.hash(&a[0])?.map_or(0, |h| h.len() as i64))),
+            "HINCRBY" if arity(3) => {
+                let by = int_arg(&a[2]).ok_or_else(|| Reply::Err("ERR not an integer".into()))?;
+                Ok(Reply::Int(self.hincrby(&a[0], &a[1], by)?))
+            }
+            "SADD" if arity(2) => Ok(Reply::Int(i64::from(self.sadd(&a[0], &a[1])?))),
+            "SISMEMBER" if arity(2) => Ok(Reply::Int(i64::from(
+                self.set(&a[0])?.is_some_and(|s| s.contains(&a[1])),
+            ))),
+            "SCARD" if arity(1) => Ok(Reply::Int(self.set(&a[0])?.map_or(0, |s| s.len() as i64))),
+            _ => Err(Reply::Err(format!("ERR mock: unsupported command '{cmd}'"))),
+        })();
+        res.unwrap_or_else(|e| e)
+    }
+}
+
+/// Native emulation of the Lua scripts, step for step.
+fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>]) -> Reply {
+    let res: Result<Reply, Reply> = (|| {
+        let bad = || Reply::Err("ERR mock: bad script arguments".into());
+        let k = |i: usize| keys.get(i).ok_or_else(bad);
+        let a = |i: usize| argv.get(i).ok_or_else(bad);
+        let num =
+            |i: usize| -> Result<i64, Reply> { a(i).and_then(|v| int_arg(v).ok_or_else(bad)) };
+        match kind {
+            ScriptKind::IdemStore => {
+                if let Some(cur) = db.get_str(k(0)?)? {
+                    return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
+                }
+                let mut v = a(0)?.clone();
+                v.extend_from_slice(a(1)?);
+                db.set_str(k(0)?, v, Some(num(2)? as u64));
+                if a(4)?.as_slice() == b"1" {
+                    let seq = num(3)?;
+                    let cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    db.set_str(
+                        k(1)?,
+                        seq.max(cur).to_string().into_bytes(),
+                        Some(num(5)? as u64),
+                    );
+                }
+                Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::DeviceRegister => {
+                let (active, revoked, dev) = (k(0)?, k(1)?, a(0)?);
+                if db.set(revoked)?.is_some_and(|s| s.contains(dev)) {
+                    return Ok(Reply::Array(vec![Reply::Int(2)]));
+                }
+                if let Some(cur) = db.hget(active, dev)? {
+                    return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
+                }
+                let n_active = db.hash(active)?.map_or(0, |h| h.len()) as i64;
+                let n_revoked = db.set(revoked)?.map_or(0, |s| s.len());
+                if a(2)?.as_slice() == b"1" && (n_active > 0 || n_revoked > 0) {
+                    return Ok(Reply::Array(vec![Reply::Int(3)]));
+                }
+                if n_active >= num(3)? {
+                    return Ok(Reply::Array(vec![Reply::Int(4)]));
+                }
+                db.hash_mut(active)?.insert(dev.clone(), a(1)?.clone());
+                Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::DeviceRevoke => {
+                if db.hdel(k(0)?, a(0)?)? {
+                    db.sadd(k(1)?, a(0)?)?;
+                    Ok(Reply::Int(1))
+                } else {
+                    Ok(Reply::Int(0))
+                }
+            }
+            ScriptKind::PinCas => {
+                let (pin, counts) = (k(0)?, k(1)?);
+                let cur = db.get_str(pin)?;
+                let mismatch = |cur: Option<Vec<u8>>| {
+                    let mut v = vec![Reply::Int(1)];
+                    v.extend(cur.map(Reply::Bulk));
+                    Reply::Array(v)
+                };
+                if a(0)?.as_slice() == b"1" {
+                    if cur.as_deref() != Some(a(1)?.as_slice()) {
+                        return Ok(mismatch(cur));
+                    }
+                } else if cur.is_some() {
+                    return Ok(mismatch(cur));
+                }
+                db.set_str(pin, a(2)?.clone(), None);
+                if let Some(prev) = cur {
+                    let n = db
+                        .hget(counts, &prev)?
+                        .and_then(|v| int_arg(&v))
+                        .unwrap_or(0);
+                    if n > 1 {
+                        db.hincrby(counts, &prev, -1)?;
+                    } else {
+                        db.hdel(counts, &prev)?;
+                    }
+                }
+                db.hincrby(counts, a(2)?, 1)?;
+                Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+        }
+    })();
+    res.unwrap_or_else(|e| e)
+}

@@ -1,0 +1,31 @@
+# Copy to `prod.auto.tfvars` (git-ignored via *.tfvars rules below) or export
+# TF_VAR_* variables. Never commit real values.
+#
+# Secrets — prefer environment variables:
+#   export TF_VAR_hcloud_token=...
+#   export TF_VAR_state_passphrase=...
+#   export TF_VAR_origin_certificate_pem="$(cat origin.pem)"
+#   export TF_VAR_origin_private_key_pem="$(cat origin.key)"
+
+cluster_name = "tamma-brain"
+location     = "fsn1"
+network_zone = "eu-central"
+
+control_plane_type = "cpx21"
+
+autoscaled_pools = {
+  gateway = { server_type = "cpx21", min = 2, max = 6, taint = false }
+  desktop = { server_type = "ccx23", min = 2, max = 10, taint = true }
+  saas    = { server_type = "ccx23", min = 2, max = 10, taint = true }
+}
+
+data_nodes = {
+  redis      = { server_type = "cpx21", data = "redis" }
+  pg-desktop = { server_type = "cpx31", data = "postgres-desktop" }
+  pg-saas    = { server_type = "cpx31", data = "postgres-saas" }
+}
+
+# Break-glass access stays closed unless you list CIDRs here.
+ssh_key_names     = []
+ssh_allowed_cidrs = []
+api_allowed_cidrs = []

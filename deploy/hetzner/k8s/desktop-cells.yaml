@@ -1,0 +1,252 @@
+# Desktop cell pool: Elsa cells (`CELL_POOL=desktop`) and the pool's OWN
+# Postgres (`postgres-desktop`). Nothing here is shared with the other pool:
+# separate namespace, nodes (taint `tamma.dev/pool=desktop`), database,
+# HMAC service key and NetworkPolicies.
+#
+# Required out-of-band Secrets in `tamma-desktop`:
+#   desktop-cell-secrets   BRAIN_SERVICE_KEY (= gateway TAMMA_BRAIN_CELL_KEY_DESKTOP),
+#                         ConnectionStrings__Elsa (Host=postgres-desktop;Database=elsa;Username=elsa;Password=...)
+#   postgres-desktop-auth  POSTGRES_PASSWORD
+apiVersion: v1
+kind: Service
+metadata:
+  name: desktop-cell
+  namespace: tamma-desktop
+  labels:
+    app.kubernetes.io/name: desktop-cell
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: desktop-cell
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: desktop-cell
+  namespace: tamma-desktop
+  labels:
+    app.kubernetes.io/name: desktop-cell
+    app.kubernetes.io/part-of: tamma-brain
+    tamma.dev/pool: desktop
+spec:
+  # Pod names (desktop-cell-0, -1, ...) are the cell ids registered in the
+  # gateway's TAMMA_BRAIN_CELLS_DESKTOP list.
+  serviceName: desktop-cell
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: desktop-cell
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: desktop-cell
+        app.kubernetes.io/part-of: tamma-brain
+        tamma.dev/pool: desktop
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        tamma.dev/pool: desktop
+      tolerations:
+        - key: tamma.dev/pool
+          operator: Equal
+          value: desktop
+          effect: NoSchedule
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: desktop-cell
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cell
+          image: tamma-elsa-server
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CELL_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CELL_POOL
+              value: desktop
+            - name: ASPNETCORE_URLS
+              value: http://0.0.0.0:8080
+            # h2c: the gateway uses HTTP/2 prior knowledge on this hop.
+            - name: Kestrel__EndpointDefaults__Protocols
+              value: Http2
+            - name: BRAIN_SIG_MAX_SKEW_MS
+              value: "30000"
+            - name: DOTNET_gcServer
+              value: "1"
+          envFrom:
+            - secretRef:
+                name: desktop-cell-secrets
+          # HTTP/2-only Kestrel: TCP probes (HTTP/1.1 probes would fail).
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: desktop-cell
+  namespace: tamma-desktop
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: desktop-cell
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-desktop
+  namespace: tamma-desktop
+  labels:
+    app.kubernetes.io/name: postgres-desktop
+spec:
+  selector:
+    app.kubernetes.io/name: postgres-desktop
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-desktop
+  namespace: tamma-desktop
+  labels:
+    app.kubernetes.io/name: postgres-desktop
+    app.kubernetes.io/part-of: tamma-brain
+    tamma.dev/pool: desktop
+spec:
+  serviceName: postgres-desktop
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-desktop
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-desktop
+        app.kubernetes.io/part-of: tamma-brain
+        tamma.dev/pool: desktop
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        tamma.dev/data: postgres-desktop
+      tolerations:
+        - key: tamma.dev/data
+          operator: Equal
+          value: postgres-desktop
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: elsa
+            - name: POSTGRES_USER
+              value: elsa
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-desktop-auth
+                  key: POSTGRES_PASSWORD
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "elsa", "-d", "elsa"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "elsa", "-d", "elsa"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: hcloud-volumes
+        resources:
+          requests:
+            storage: 50Gi

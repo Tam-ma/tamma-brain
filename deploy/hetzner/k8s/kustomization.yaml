@@ -1,0 +1,29 @@
+# kubectl apply -k deploy/hetzner/k8s
+#
+# Secrets and the signed pack ConfigMap are created out of band (never
+# committed) — see docs/HETZNER-DEPLOYMENT.md §4.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - network-policies.yaml
+  - redis-statefulset.yaml
+  - gateway-deployment.yaml
+  - gateway-hpa.yaml
+  - desktop-cells.yaml
+  - saas-cells.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+
+# Point these at your registry and pin immutable tags/digests per release.
+images:
+  - name: tamma-brain-server
+    newName: ghcr.io/tam-ma/tamma-brain-server
+    newTag: "0.1.0"
+  - name: tamma-elsa-server
+    newName: ghcr.io/tam-ma/tamma-elsa-server
+    newTag: "0.1.0"

@@ -14,6 +14,15 @@
 #   ELSA_DESKTOP_DB_PASSWORD=...
 #   ELSA_SAAS_DB_PASSWORD=...
 #
+# Optional shared stores (needed for >1 gateway replica): start with
+# `docker compose --profile shared-stores up` and set
+#
+#   REDIS_PASSWORD=<random>
+#   TAMMA_BRAIN_REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/
+#
+# Without TAMMA_BRAIN_REDIS_URL the gateway uses in-memory stores (single
+# replica only). With it, the gateway refuses to start if Redis is down.
+#
 # `tamma-elsa-server` is the .NET Tamma.ElsaServer image built from Tam-ma/tamma.
 
 name: tamma-cells
@@ -30,10 +39,14 @@ networks:
     internal: true
   db-saas:
     internal: true
+  # Gateway ↔ Redis only.
+  state:
+    internal: true
 
 volumes:
   elsa-desktop-pg: {}
   elsa-saas-pg: {}
+  redis-data: {}
 
 x-cell: &cell
   image: ${TAMMA_ELSA_SERVER_IMAGE:-tamma-elsa-server:latest}
@@ -53,9 +66,12 @@ services:
     read_only: true
     security_opt: ["no-new-privileges:true"]
     ports: ["8080:8080"]
-    networks: [edge, cells-desktop, cells-saas]
+    networks: [edge, cells-desktop, cells-saas, state]
     environment:
       TAMMA_BRAIN_ADDR: 0.0.0.0:8080
+      # Empty = in-memory stores. See the shared-stores profile below.
+      TAMMA_BRAIN_REDIS_URL: ${TAMMA_BRAIN_REDIS_URL:-}
+      TAMMA_BRAIN_REDIS_PREFIX: ${TAMMA_BRAIN_REDIS_PREFIX:-tamma:brain:v1}
       TAMMA_BRAIN_BACKEND: elsa_cells
       TAMMA_BRAIN_SEAT_PUBKEYS: ${TAMMA_BRAIN_SEAT_PUBKEYS:?set in .env}
       TAMMA_BRAIN_TOKEN_KEYS: ${TAMMA_BRAIN_TOKEN_KEYS:?set in .env}
@@ -73,6 +89,33 @@ services:
       TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS: "1000"
     volumes:
       - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
+
+  # ------------------------------------------------------------ Shared stores
+  # DPoP replay ids, idempotency, devices and tenant→cell pins for every
+  # gateway replica. `noeviction` is mandatory (evicting a replay id or a
+  # revocation tombstone would weaken security); AOF keeps devices durable.
+  redis:
+    image: redis:7.4-alpine
+    profiles: [shared-stores]
+    restart: unless-stopped
+    read_only: true
+    user: "999:999"
+    security_opt: ["no-new-privileges:true"]
+    networks: [state]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    tmpfs:
+      - /run/redis:uid=999,gid=999,mode=0700
+    command:
+      - sh
+      - -c
+      - >-
+        test -n "$$REDIS_PASSWORD" || { echo "REDIS_PASSWORD is required" >&2; exit 1; };
+        umask 077; printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /run/redis/auth.conf;
+        unset REDIS_PASSWORD;
+        exec redis-server --include /run/redis/auth.conf --dir /data
+        --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes: [redis-data:/data]
 
   # ------------------------------------------------------------------ Desktop pool
   desktop-cell-1:

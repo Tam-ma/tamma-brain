@@ -1,0 +1,581 @@
+//! Redis-backed shared stores for multi-replica `tamma-brain` gateways.
+//!
+//! The per-process defaults in `tamma-brain-core` are only correct for a
+//! single replica. Behind a load balancer, every replica must agree on:
+//!
+//! * which DPoP proof ids were already used ([`RedisReplayStore`]),
+//! * which `(run, step)` was already answered and the per-run high-water mark
+//!   ([`RedisIdempotencyStore`]),
+//! * which devices are registered or revoked ([`RedisDeviceRegistry`]), and
+//! * where each tenant's new runs are placed ([`RedisTenantCellStore`]).
+//!
+//! All multi-step updates are single atomic Lua scripts ([`scripts`]); keys
+//! are namespaced under a configurable prefix ([`keys`]).
+//!
+//! # Failure policy (fail closed)
+//!
+//! A Redis error never weakens a security decision:
+//!
+//! | Store | On Redis error |
+//! |---|---|
+//! | replay | proof treated as replayed (`403 REPLAY`) |
+//! | idempotency | `lookup`/`store` → `Conflict` (`409`); `high_water` → `u32::MAX` (stale) |
+//! | devices | `get` → unknown device (`401`); `register` → `500`; `revoke` → `false` |
+//! | pins | `get` → none; CAS → mismatch; `tenant_count` → `u64::MAX` (most loaded / full) — a new placement fails with `409` or `503` |
+//!
+//! Errors are logged with the operation name and error kind only — never
+//! keys, proof ids, fingerprints, device keys or the Redis URL.
+#![forbid(unsafe_code)]
+
+pub mod keys;
+#[cfg(feature = "mock")]
+pub mod mock;
+pub mod pool;
+pub mod scripts;
+
+use std::sync::Arc;
+
+use ed25519_dalek::VerifyingKey;
+use redis::{RedisError, Script, Value};
+use tamma_brain_core::{
+    auth::{DeviceRegistry, ReplayStore},
+    cells::TenantCellStore,
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, DEFAULT_HIGH_WATER_TTL_MS},
+    util::{ct_eq, is_valid_id},
+    CoreError, CoreResult,
+};
+use tamma_brain_protocol::CellPool;
+
+pub use keys::{KeySpace, DEFAULT_PREFIX};
+pub use pool::{ConfigError, RedisConfig, RedisPool};
+
+/// Length of an idempotency fingerprint (SHA-256).
+const FP_LEN: usize = 32;
+
+fn log_err(op: &'static str, e: &RedisError) {
+    tracing::error!(
+        store_op = op,
+        error_kind = ?e.kind(),
+        "redis store operation failed (failing closed)"
+    );
+}
+
+/// Shared connection pool + key namespace + prepared scripts.
+pub struct RedisShared {
+    pool: RedisPool,
+    keys: KeySpace,
+    idem_store: Script,
+    dev_register: Script,
+    dev_revoke: Script,
+    pin_cas: Script,
+}
+
+impl std::fmt::Debug for RedisShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisShared")
+            .field("prefix", &self.keys.prefix())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedisShared {
+    /// Build the pool without contacting Redis.
+    pub fn new(cfg: &RedisConfig) -> Result<Arc<Self>, ConfigError> {
+        Ok(Arc::new(Self {
+            pool: RedisPool::new(cfg)?,
+            keys: KeySpace::new(&cfg.prefix)?,
+            idem_store: Script::new(scripts::IDEM_STORE),
+            dev_register: Script::new(scripts::DEVICE_REGISTER),
+            dev_revoke: Script::new(scripts::DEVICE_REVOKE),
+            pin_cas: Script::new(scripts::PIN_CAS),
+        }))
+    }
+
+    /// Build the pool and require a successful `PING` (fail closed at
+    /// startup if Redis is unreachable or rejects our credentials).
+    pub fn connect(cfg: &RedisConfig) -> Result<Arc<Self>, ConfigError> {
+        let shared = Self::new(cfg)?;
+        if !shared.ping() {
+            return Err(ConfigError("redis is unreachable (startup PING failed)"));
+        }
+        Ok(shared)
+    }
+
+    /// Liveness probe used by `/readyz`.
+    pub fn ping(&self) -> bool {
+        self.pool.ping()
+    }
+
+    pub fn pool(&self) -> &RedisPool {
+        &self.pool
+    }
+
+    pub fn keys(&self) -> &KeySpace {
+        &self.keys
+    }
+}
+
+/// Decode a `{status, optional bulk}` script reply.
+fn status_reply(v: Value) -> Option<(i64, Option<Vec<u8>>)> {
+    let Value::Array(items) = v else {
+        return None;
+    };
+    let mut it = items.into_iter();
+    let code = match it.next()? {
+        Value::Int(n) => n,
+        _ => return None,
+    };
+    let data = match it.next() {
+        None | Some(Value::Nil) => None,
+        Some(Value::BulkString(b)) => Some(b),
+        Some(Value::SimpleString(s)) => Some(s.into_bytes()),
+        Some(_) => return None,
+    };
+    Some((code, data))
+}
+
+fn protocol_error() -> RedisError {
+    RedisError::from(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "unexpected redis script reply",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Replay store
+// ---------------------------------------------------------------------------
+
+/// Shared single-use DPoP proof ids: `SET <p>:dpop:<hex> 1 NX PX <ttl>`.
+#[derive(Debug, Clone)]
+pub struct RedisReplayStore {
+    shared: Arc<RedisShared>,
+}
+
+impl RedisReplayStore {
+    pub fn new(shared: Arc<RedisShared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl ReplayStore for RedisReplayStore {
+    fn check_and_insert(&self, id: [u8; 32], expires_at_ms: u64, now_ms: u64) -> bool {
+        let ttl_ms = expires_at_ms.saturating_sub(now_ms).max(1);
+        let rk = self.shared.keys.dpop(&id);
+        let res = self.shared.pool.with_conn(|c| {
+            redis::cmd("SET")
+                .arg(&rk)
+                .arg(1)
+                .arg("NX")
+                .arg("PX")
+                .arg(ttl_ms)
+                .query::<Option<String>>(c)
+        });
+        match res {
+            Ok(reply) => reply.is_some(),
+            Err(e) => {
+                log_err("replay.check_and_insert", &e);
+                false
+            }
+        }
+    }
+
+    /// Entries expire server-side via `PX`; nothing to purge.
+    fn purge(&self, _now_ms: u64) -> usize {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency store
+// ---------------------------------------------------------------------------
+
+/// Shared idempotency cache + per-run high-water marks.
+#[derive(Debug, Clone)]
+pub struct RedisIdempotencyStore {
+    shared: Arc<RedisShared>,
+    ttl_ms: u64,
+    hwm_ttl_ms: u64,
+}
+
+impl RedisIdempotencyStore {
+    /// `ttl_ms` bounds cached responses; high-water marks are kept for
+    /// [`DEFAULT_HIGH_WATER_TTL_MS`].
+    pub fn new(shared: Arc<RedisShared>, ttl_ms: u64) -> Self {
+        Self::with_high_water_ttl(shared, ttl_ms, DEFAULT_HIGH_WATER_TTL_MS)
+    }
+
+    /// `high_water_ttl_ms` must exceed the longest run-token lifetime.
+    pub fn with_high_water_ttl(
+        shared: Arc<RedisShared>,
+        ttl_ms: u64,
+        high_water_ttl_ms: u64,
+    ) -> Self {
+        let ttl_ms = ttl_ms.max(1);
+        Self {
+            shared,
+            ttl_ms,
+            hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
+        }
+    }
+
+    /// Compare a stored `fingerprint ‖ body` against `fingerprint`.
+    fn classify(stored: &[u8], fingerprint: &[u8; 32]) -> IdemOutcome {
+        if stored.len() < FP_LEN {
+            return IdemOutcome::Conflict;
+        }
+        let (fp, body) = stored.split_at(FP_LEN);
+        if ct_eq(fp, fingerprint) {
+            IdemOutcome::Hit(Arc::from(body))
+        } else {
+            IdemOutcome::Conflict
+        }
+    }
+}
+
+impl IdempotencyStore for RedisIdempotencyStore {
+    fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], _now_ms: u64) -> IdemOutcome {
+        let rk = self.shared.keys.idem(&key.scope, key.op, key.step_seq);
+        match self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&rk).query::<Option<Vec<u8>>>(c))
+        {
+            Ok(None) => IdemOutcome::Miss,
+            Ok(Some(stored)) => Self::classify(&stored, fingerprint),
+            Err(e) => {
+                log_err("idempotency.lookup", &e);
+                IdemOutcome::Conflict
+            }
+        }
+    }
+
+    fn store(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        _now_ms: u64,
+    ) -> IdemOutcome {
+        let sh = &self.shared;
+        let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
+        let hwm = sh.keys.hwm(&key.scope);
+        let next = if key.op == Op::NextStep { "1" } else { "0" };
+        let res = sh.pool.with_conn(|c| {
+            sh.idem_store
+                .key(&entry)
+                .key(&hwm)
+                .arg(&fingerprint[..])
+                .arg(&body[..])
+                .arg(self.ttl_ms)
+                .arg(key.step_seq)
+                .arg(next)
+                .arg(self.hwm_ttl_ms)
+                .invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => IdemOutcome::Miss,
+            Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
+            Ok(_) => {
+                log_err("idempotency.store", &protocol_error());
+                IdemOutcome::Conflict
+            }
+            Err(e) => {
+                log_err("idempotency.store", &e);
+                IdemOutcome::Conflict
+            }
+        }
+    }
+
+    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
+        let rk = self.shared.keys.hwm(scope);
+        match self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&rk).query::<Option<String>>(c))
+        {
+            Ok(None) => None,
+            // An unparsable mark is treated like an outage: everything stale.
+            Ok(Some(s)) => Some(s.parse().unwrap_or(u32::MAX)),
+            Err(e) => {
+                log_err("idempotency.high_water", &e);
+                Some(u32::MAX)
+            }
+        }
+    }
+
+    /// Entries expire server-side via `PX`; nothing to purge.
+    fn purge_expired(&self, _now_ms: u64) -> usize {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device registry
+// ---------------------------------------------------------------------------
+
+/// Shared device registry. Every `get` reads Redis, so a revocation on one
+/// replica takes effect on all replicas for the very next request.
+#[derive(Debug, Clone)]
+pub struct RedisDeviceRegistry {
+    shared: Arc<RedisShared>,
+    max_per_seat: u32,
+}
+
+impl RedisDeviceRegistry {
+    pub fn new(shared: Arc<RedisShared>, max_per_seat: u32) -> Self {
+        Self {
+            shared,
+            max_per_seat,
+        }
+    }
+}
+
+impl DeviceRegistry for RedisDeviceRegistry {
+    fn get(&self, tenant: &str, seat: &str, device_id: &str) -> Option<VerifyingKey> {
+        if !is_valid_id(device_id) {
+            return None;
+        }
+        let (active, _) = self.shared.keys.devices(tenant, seat)?;
+        let res = self.shared.pool.with_conn(|c| {
+            redis::cmd("HGET")
+                .arg(&active)
+                .arg(device_id)
+                .query::<Option<Vec<u8>>>(c)
+        });
+        match res {
+            Ok(Some(raw)) => {
+                let bytes: [u8; 32] = raw.try_into().ok()?;
+                VerifyingKey::from_bytes(&bytes).ok()
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log_err("devices.get", &e);
+                None
+            }
+        }
+    }
+
+    fn register(
+        &self,
+        tenant: &str,
+        seat: &str,
+        device_id: &str,
+        key: VerifyingKey,
+        bootstrap_only: bool,
+    ) -> CoreResult<()> {
+        let (active, revoked) = self
+            .shared
+            .keys
+            .devices(tenant, seat)
+            .filter(|_| is_valid_id(device_id))
+            .ok_or_else(|| CoreError::BadRequest("invalid device_id".into()))?;
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            sh.dev_register
+                .key(&active)
+                .key(&revoked)
+                .arg(device_id)
+                .arg(&key.as_bytes()[..])
+                .arg(if bootstrap_only { "1" } else { "0" })
+                .arg(self.max_per_seat)
+                .invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => Ok(()),
+            Ok((1, Some(stored))) => {
+                if ct_eq(&stored, key.as_bytes()) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Conflict(
+                        "device already registered with a different key",
+                    ))
+                }
+            }
+            Ok((2, _)) => Err(CoreError::Forbidden("device has been revoked")),
+            Ok((3, _)) => Err(CoreError::Unauthorized(
+                "additional devices require authorization from a registered device",
+            )),
+            Ok((4, _)) => Err(CoreError::Forbidden("device limit reached for seat")),
+            Ok(_) => {
+                log_err("devices.register", &protocol_error());
+                Err(CoreError::Internal("device registry unavailable".into()))
+            }
+            Err(e) => {
+                log_err("devices.register", &e);
+                Err(CoreError::Internal("device registry unavailable".into()))
+            }
+        }
+    }
+
+    fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool {
+        if !is_valid_id(device_id) {
+            return false;
+        }
+        let Some((active, revoked)) = self.shared.keys.devices(tenant, seat) else {
+            return false;
+        };
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            sh.dev_revoke
+                .key(&active)
+                .key(&revoked)
+                .arg(device_id)
+                .invoke::<i64>(c)
+        });
+        match res {
+            Ok(n) => n == 1,
+            Err(e) => {
+                log_err("devices.revoke", &e);
+                false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tenant → cell pins
+// ---------------------------------------------------------------------------
+
+/// Shared tenant → cell placement. All replicas read the same pins and
+/// counts, so they converge on identical least-loaded placement.
+#[derive(Debug, Clone)]
+pub struct RedisTenantCellStore {
+    shared: Arc<RedisShared>,
+}
+
+impl RedisTenantCellStore {
+    pub fn new(shared: Arc<RedisShared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl TenantCellStore for RedisTenantCellStore {
+    fn get(&self, pool: CellPool, tenant: &str) -> Option<String> {
+        let (pin, _) = self.shared.keys.pin(pool, tenant)?;
+        match self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&pin).query::<Option<String>>(c))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log_err("pins.get", &e);
+                None
+            }
+        }
+    }
+
+    fn compare_and_set(
+        &self,
+        pool: CellPool,
+        tenant: &str,
+        expected: Option<&str>,
+        cell_id: &str,
+    ) -> Result<(), Option<String>> {
+        let Some((pin, counts)) = self.shared.keys.pin(pool, tenant) else {
+            return Err(None);
+        };
+        if !is_valid_id(cell_id) {
+            return Err(None);
+        }
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            sh.pin_cas
+                .key(&pin)
+                .key(&counts)
+                .arg(if expected.is_some() { "1" } else { "0" })
+                .arg(expected.unwrap_or(""))
+                .arg(cell_id)
+                .invoke::<Value>(c)
+                .and_then(|v| status_reply(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, _)) => Ok(()),
+            Ok((1, current)) => Err(current.and_then(|b| String::from_utf8(b).ok())),
+            Ok(_) => {
+                log_err("pins.compare_and_set", &protocol_error());
+                Err(None)
+            }
+            Err(e) => {
+                log_err("pins.compare_and_set", &e);
+                Err(None)
+            }
+        }
+    }
+
+    fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64 {
+        let counts = self.shared.keys.cell_count(pool);
+        let res = self.shared.pool.with_conn(|c| {
+            redis::cmd("HGET")
+                .arg(&counts)
+                .arg(cell_id)
+                .query::<Option<i64>>(c)
+        });
+        match res {
+            Ok(n) => n.map_or(0, |n| u64::try_from(n).unwrap_or(0)),
+            Err(e) => {
+                log_err("pins.tenant_count", &e);
+                u64::MAX
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bundle
+// ---------------------------------------------------------------------------
+
+/// All four shared stores over one pool.
+#[derive(Debug, Clone)]
+pub struct RedisStores {
+    pub shared: Arc<RedisShared>,
+    pub replay: Arc<RedisReplayStore>,
+    pub idempotency: Arc<RedisIdempotencyStore>,
+    pub devices: Arc<RedisDeviceRegistry>,
+    pub pins: Arc<RedisTenantCellStore>,
+}
+
+/// Store tuning shared by every replica.
+#[derive(Debug, Clone, Copy)]
+pub struct StoreSettings {
+    pub idempotency_ttl_ms: u64,
+    pub high_water_ttl_ms: u64,
+    pub max_devices_per_seat: u32,
+}
+
+impl Default for StoreSettings {
+    fn default() -> Self {
+        Self {
+            idempotency_ttl_ms: 15 * 60_000,
+            high_water_ttl_ms: DEFAULT_HIGH_WATER_TTL_MS,
+            max_devices_per_seat: 8,
+        }
+    }
+}
+
+impl RedisStores {
+    /// Build every store over an existing shared pool.
+    pub fn from_shared(shared: Arc<RedisShared>, s: StoreSettings) -> Self {
+        Self {
+            replay: Arc::new(RedisReplayStore::new(shared.clone())),
+            idempotency: Arc::new(RedisIdempotencyStore::with_high_water_ttl(
+                shared.clone(),
+                s.idempotency_ttl_ms,
+                s.high_water_ttl_ms,
+            )),
+            devices: Arc::new(RedisDeviceRegistry::new(
+                shared.clone(),
+                s.max_devices_per_seat,
+            )),
+            pins: Arc::new(RedisTenantCellStore::new(shared.clone())),
+            shared,
+        }
+    }
+
+    /// Connect (startup `PING`, fail closed) and build every store.
+    pub fn connect(cfg: &RedisConfig, s: StoreSettings) -> Result<Self, ConfigError> {
+        Ok(Self::from_shared(RedisShared::connect(cfg)?, s))
+    }
+}

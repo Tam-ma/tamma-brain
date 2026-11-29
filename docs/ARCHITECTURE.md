@@ -98,9 +98,29 @@ All shared-state accelerators are injectable through `BrainSettings`:
   `DEFAULT_HIGH_WATER_TTL_MS` (48 h), and pack validation caps `run_ttl_ms` at that
   value, so no run token can outlive the mark that rejects it. Share it across
   replicas to make stale-token rejection global.
+* `DeviceRegistry` and `TenantCellStore` — registered/revoked devices and tenant → cell
+  pins (see `CELL-ARCHITECTURE.md`).
 * `AuditBackend` — async batches behind a bounded channel; drops and counts on overflow.
 
-The server logs a startup warning while the in-process defaults are in use.
+`crates/tamma-brain-redis` implements the first four over Redis. Setting
+`TAMMA_BRAIN_REDIS_URL` wires all of them in at startup (after a `PING`; startup fails if
+Redis is unreachable) and adds `redis_ok` to `/readyz`:
+
+| Store | Redis layout (prefix `tamma:brain:v1`) | Atomicity |
+|---|---|---|
+| Replay | `dpop:<hex id>` | `SET NX PX` |
+| Idempotency | `idem:{<scope>}:<op>:<seq>` = `fingerprint ‖ body`, `hwm:{<scope>}` | Lua insert-if-absent + `max()` high-water |
+| Devices | `dev:{<tenant>/<seat>}:active` (hash), `…:revoked` (set) | Lua register (tombstone / key / bootstrap / cap checks) and revoke |
+| Pins | `pin:{<pool>}:<tenant>`, `cell_cnt:{<pool>}` (hash) | Lua compare-and-set + count move |
+
+`{…}` are Redis Cluster hash tags, so each script's keys share a slot. Scripts return
+stored fingerprints and device keys, and the client compares them in constant time. Any
+Redis error fails closed: a proof counts as replayed, idempotent paths return `409`,
+devices are unknown, and placement fails rather than guessing. Errors are logged with
+the operation name and error kind only.
+
+Without `TAMMA_BRAIN_REDIS_URL` the in-process defaults are used, and the server logs a
+startup warning that they are only correct for one replica.
 
 ## Security hygiene
 

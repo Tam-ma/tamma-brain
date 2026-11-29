@@ -1,0 +1,275 @@
+# Strict zone isolation, enforced by k3s' embedded NetworkPolicy controller.
+#
+#   internet ─▶ Hetzner LB (10.42.0.5) ─▶ gateway :8080
+#   gateway ─▶ redis :6379
+#   gateway ─▶ desktop-cell :8080 ─▶ postgres-desktop :5432
+#   gateway ─▶ saas-cell    :8080 ─▶ postgres-saas    :5432
+#
+# Everything else is denied in both directions: Desktop cells can ONLY reach
+# postgres-desktop, SaaS cells ONLY postgres-saas, only the gateway reaches
+# cells, only the gateway reaches Redis, and no cell can reach the other pool,
+# Redis, or the internet. (To give cells outbound internet access, e.g. for
+# model APIs, add an explicit egress policy with the required CIDRs/ports.)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: tamma-edge
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: tamma-edge
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: tamma-desktop
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: tamma-desktop
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: tamma-saas
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: tamma-saas
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Gateway: reachable from the private network (LB health checks + NodePort
+# traffic, SNATed to node IPs) on 8080 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway
+  namespace: tamma-edge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tamma-desktop
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desktop-cell
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tamma-saas
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saas-cell
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Redis: only the gateway, no egress beyond DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis
+  namespace: tamma-edge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+# desktop cells: only the gateway in; only postgres-desktop out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desktop-cell
+  namespace: tamma-desktop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desktop-cell
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tamma-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-desktop
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# postgres-desktop: only desktop cells in, nothing out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-desktop
+  namespace: tamma-desktop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-desktop
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desktop-cell
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# saas cells: only the gateway in; only postgres-saas out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: saas-cell
+  namespace: tamma-saas
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: saas-cell
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tamma-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-saas
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# postgres-saas: only saas cells in, nothing out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-saas
+  namespace: tamma-saas
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-saas
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: saas-cell
+      ports:
+        - protocol: TCP
+          port: 5432

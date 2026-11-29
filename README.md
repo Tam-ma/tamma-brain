@@ -9,11 +9,14 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 - **Authenticated & Abuse-Resistant:** Per-seat EdDSA JWT + device-bound Ed25519 DPoP proof, Tamma AI entitlement gate, O(1) token-bucket + sliding-window anomaly limits, receipt idempotency, and per-seat invisible directive watermarking.
 - **Pluggable, Versioned Playbook Packs:** Ships a clean reference pack for open development/testing and loads external **signed** production packs via `TAMMA_BRAIN_PACK_DIR` or the admin publish API, with pin-on-start versioning, canaries, drain, rollback and retire.
 
+- **Multi-Replica Shared Stores:** Set `TAMMA_BRAIN_REDIS_URL` and the DPoP replay store, idempotency cache, per-run high-water marks, device registry and tenant → cell pins move to Redis (atomic Lua scripts, rustls TLS, fail-closed), so any number of gateway replicas can run behind a load balancer.
+
 - **Pool-Isolated Elsa Cells:** With `TAMMA_BRAIN_BACKEND=elsa_cells` the gateway forwards verified requests to the tenant's pinned .NET `Tamma.ElsaServer` cell. Desktop and SaaS cells form **strictly separate pools**. Each pool has its own HMAC service key and its own Postgres. A run is pinned to its pool and cell at start, so a cross-pool resume is refused with `403 CELL.POOL_MISMATCH`.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and
 [`docs/CELL-ARCHITECTURE.md`](docs/CELL-ARCHITECTURE.md) for the cell topology and the
-`/internal/brain/v1/*` contract.
+`/internal/brain/v1/*` contract. [`docs/HETZNER-DEPLOYMENT.md`](docs/HETZNER-DEPLOYMENT.md)
+covers the automated Hetzner Cloud deployment (`deploy/hetzner/`).
 
 ## Workspace
 
@@ -21,6 +24,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and
 |---|---|
 | `crates/tamma-brain-protocol` | Versioned (`v1`) wire DTOs + JSON Schema exporter (`schemas/v1/`) |
 | `crates/tamma-brain-core` | Run tokens, auth/DPoP, pack compiler & registry, engine, cell directory & service signatures, watermarking, limits, idempotency/audit |
+| `crates/tamma-brain-redis` | Redis-backed `ReplayStore`, `IdempotencyStore`, `DeviceRegistry` and `TenantCellStore` + an in-process RESP2 mock (feature `mock`) for tests |
 | `crates/tamma-brain-server` | `axum` HTTP/1.1 + h2c server, `WorkflowBackend` (pack engine / Elsa cells) and the `tamma-brain-packtool` CLI |
 
 ## Endpoints
@@ -46,6 +50,7 @@ All seat endpoints require a paid seat with Tamma AI enabled; otherwise they ret
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+TEST_REDIS_URL=redis://127.0.0.1:6379/ cargo test -p tamma-brain-redis -- --ignored  # optional: real Redis
 cargo run -p tamma-brain-protocol --bin export-schemas   # regenerate schemas/v1
 ./scripts/no-secrets-guard.sh
 ```

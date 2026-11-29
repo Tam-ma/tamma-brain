@@ -1,0 +1,252 @@
+# SaaS cell pool: Elsa cells (`CELL_POOL=saas`) and the pool's OWN
+# Postgres (`postgres-saas`). Nothing here is shared with the other pool:
+# separate namespace, nodes (taint `tamma.dev/pool=saas`), database,
+# HMAC service key and NetworkPolicies.
+#
+# Required out-of-band Secrets in `tamma-saas`:
+#   saas-cell-secrets   BRAIN_SERVICE_KEY (= gateway TAMMA_BRAIN_CELL_KEY_SAAS),
+#                         ConnectionStrings__Elsa (Host=postgres-saas;Database=elsa;Username=elsa;Password=...)
+#   postgres-saas-auth  POSTGRES_PASSWORD
+apiVersion: v1
+kind: Service
+metadata:
+  name: saas-cell
+  namespace: tamma-saas
+  labels:
+    app.kubernetes.io/name: saas-cell
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: saas-cell
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: saas-cell
+  namespace: tamma-saas
+  labels:
+    app.kubernetes.io/name: saas-cell
+    app.kubernetes.io/part-of: tamma-brain
+    tamma.dev/pool: saas
+spec:
+  # Pod names (saas-cell-0, -1, ...) are the cell ids registered in the
+  # gateway's TAMMA_BRAIN_CELLS_SAAS list.
+  serviceName: saas-cell
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: saas-cell
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: saas-cell
+        app.kubernetes.io/part-of: tamma-brain
+        tamma.dev/pool: saas
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        tamma.dev/pool: saas
+      tolerations:
+        - key: tamma.dev/pool
+          operator: Equal
+          value: saas
+          effect: NoSchedule
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: saas-cell
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cell
+          image: tamma-elsa-server
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CELL_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CELL_POOL
+              value: saas
+            - name: ASPNETCORE_URLS
+              value: http://0.0.0.0:8080
+            # h2c: the gateway uses HTTP/2 prior knowledge on this hop.
+            - name: Kestrel__EndpointDefaults__Protocols
+              value: Http2
+            - name: BRAIN_SIG_MAX_SKEW_MS
+              value: "30000"
+            - name: DOTNET_gcServer
+              value: "1"
+          envFrom:
+            - secretRef:
+                name: saas-cell-secrets
+          # HTTP/2-only Kestrel: TCP probes (HTTP/1.1 probes would fail).
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: saas-cell
+  namespace: tamma-saas
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: saas-cell
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-saas
+  namespace: tamma-saas
+  labels:
+    app.kubernetes.io/name: postgres-saas
+spec:
+  selector:
+    app.kubernetes.io/name: postgres-saas
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-saas
+  namespace: tamma-saas
+  labels:
+    app.kubernetes.io/name: postgres-saas
+    app.kubernetes.io/part-of: tamma-brain
+    tamma.dev/pool: saas
+spec:
+  serviceName: postgres-saas
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-saas
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-saas
+        app.kubernetes.io/part-of: tamma-brain
+        tamma.dev/pool: saas
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        tamma.dev/data: postgres-saas
+      tolerations:
+        - key: tamma.dev/data
+          operator: Equal
+          value: postgres-saas
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: elsa
+            - name: POSTGRES_USER
+              value: elsa
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-saas-auth
+                  key: POSTGRES_PASSWORD
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "elsa", "-d", "elsa"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "elsa", "-d", "elsa"]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: hcloud-volumes
+        resources:
+          requests:
+            storage: 50Gi

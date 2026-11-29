@@ -1,0 +1,12 @@
+.terraform/
+.terraform.lock.hcl.bak
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!terraform.tfvars.example
+*.auto.tfvars
+crash.log
+kubeconfig
+*.pem
+*.key

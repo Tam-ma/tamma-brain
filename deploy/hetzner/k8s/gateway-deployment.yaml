@@ -1,0 +1,157 @@
+# tamma-brain gateway: stateless, horizontally scaled; all cross-replica state
+# (DPoP replay, idempotency, devices, tenant→cell pins) lives in Redis.
+#
+# Required out-of-band Secret `tamma-edge/gateway-secrets` (see
+# docs/HETZNER-DEPLOYMENT.md §4): TAMMA_BRAIN_SEAT_PUBKEYS,
+# TAMMA_BRAIN_TOKEN_KEYS, TAMMA_BRAIN_WATERMARK_KEY,
+# TAMMA_BRAIN_ADMIN_TOKEN_SHA256, TAMMA_BRAIN_PACK_PUBKEYS,
+# TAMMA_BRAIN_CELL_KEY_DESKTOP, TAMMA_BRAIN_CELL_KEY_SAAS,
+# TAMMA_BRAIN_REDIS_URL.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: tamma-edge
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: tamma-brain
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: tamma-brain
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        tamma.dev/pool: gateway
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: tamma-brain-server
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: TAMMA_BRAIN_ADDR
+              value: 0.0.0.0:8080
+            - name: TAMMA_BRAIN_BACKEND
+              value: elsa_cells
+            - name: TAMMA_BRAIN_TOKEN_ACTIVE_KID
+              value: "1"
+            - name: TAMMA_BRAIN_PACK_DIR
+              value: /packs
+            - name: TAMMA_BRAIN_DEVICE_BOOTSTRAP
+              value: cnf
+            # Cell ids are the StatefulSet pod names; the list must be
+            # identical on every replica (see the scale-out runbook).
+            - name: TAMMA_BRAIN_CELLS_DESKTOP
+              value: >-
+                desktop-cell-0=http://desktop-cell-0.desktop-cell.tamma-desktop.svc.cluster.local:8080,desktop-cell-1=http://desktop-cell-1.desktop-cell.tamma-desktop.svc.cluster.local:8080
+            - name: TAMMA_BRAIN_CELLS_SAAS
+              value: >-
+                saas-cell-0=http://saas-cell-0.saas-cell.tamma-saas.svc.cluster.local:8080,saas-cell-1=http://saas-cell-1.saas-cell.tamma-saas.svc.cluster.local:8080
+            - name: TAMMA_BRAIN_CELL_H2C
+              value: "1"
+            - name: TAMMA_BRAIN_CELL_TIMEOUT_MS
+              value: "5000"
+            - name: TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS
+              value: "1000"
+            - name: TAMMA_BRAIN_REDIS_PREFIX
+              value: tamma:brain:v1
+            - name: TAMMA_BRAIN_REDIS_POOL_SIZE
+              value: "16"
+            - name: TAMMA_BRAIN_REDIS_TIMEOUT_MS
+              value: "500"
+            - name: RUST_LOG
+              value: info
+          envFrom:
+            - secretRef:
+                name: gateway-secrets
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: packs
+              mountPath: /packs
+              readOnly: true
+      volumes:
+        - name: packs
+          configMap:
+            name: tamma-packs
+---
+# NodePort 30080 is the Hetzner Load Balancer's target port (tofu/main.tf).
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: tamma-edge
+  labels:
+    app.kubernetes.io/name: gateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+  namespace: tamma-edge
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway

@@ -1,0 +1,41 @@
+#cloud-config
+# k3s agent: joins the control plane over the private network on first boot.
+# Rendered by OpenTofu (data nodes) and by the Cluster Autoscaler (pool nodes).
+package_update: false
+write_files:
+  - path: /etc/rancher/k3s/config.yaml
+    permissions: "0600"
+    content: |
+      server: ${k3s_url}
+      token: ${k3s_token}
+      kubelet-arg:
+        - cloud-provider=external
+      node-label:
+%{ for l in labels ~}
+        - ${l}
+%{ endfor ~}
+%{ if length(taints) > 0 ~}
+      node-taint:
+%{ for t in taints ~}
+        - ${t}
+%{ endfor ~}
+%{ endif ~}
+  - path: /usr/local/sbin/tamma-k3s-join
+    permissions: "0700"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      # Wait for the private network interface (attached shortly after boot).
+      IFACE=""
+      for _ in $(seq 1 120); do
+        IFACE=$(ip -4 -o addr show | awk 'index($4, "${private_prefix}") == 1 {print $2; exit}')
+        [ -n "$IFACE" ] && break
+        sleep 2
+      done
+      [ -n "$IFACE" ] || { echo "private network interface not found" >&2; exit 1; }
+      NODE_IP=$(ip -4 -o addr show dev "$IFACE" | awk '{split($4, a, "/"); print a[1]; exit}')
+      printf 'node-ip: %s\nflannel-iface: %s\n' "$NODE_IP" "$IFACE" >> /etc/rancher/k3s/config.yaml
+      curl -sfL https://get.k3s.io \
+        | INSTALL_K3S_VERSION='${k3s_version}' INSTALL_K3S_EXEC='agent' sh -
+runcmd:
+  - [/usr/local/sbin/tamma-k3s-join]

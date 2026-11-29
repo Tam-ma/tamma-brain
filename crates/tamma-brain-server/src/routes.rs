@@ -116,15 +116,24 @@ async fn readyz(State(st): State<AppState>) -> Response {
             .iter()
             .any(|c| c.status == tamma_brain_protocol::admin::CellStatus::Active),
     };
-    if st.audit.is_healthy() && backend_ready {
-        Json(serde_json::json!({"status": "ready"})).into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"status": "unavailable"})),
-        )
-            .into_response()
+    let mut body = serde_json::Map::new();
+    let mut ready = st.audit.is_healthy() && backend_ready;
+    for check in &st.readiness {
+        let probe = check.probe.clone();
+        // Probes may block on network I/O (e.g. a Redis PING).
+        let ok = tokio::task::spawn_blocking(move || probe())
+            .await
+            .unwrap_or(false);
+        ready &= ok;
+        body.insert(format!("{}_ok", check.name), serde_json::Value::Bool(ok));
     }
+    let (status, label) = if ready {
+        (StatusCode::OK, "ready")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    body.insert("status".into(), label.into());
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 async fn metrics_text(State(st): State<AppState>) -> Response {

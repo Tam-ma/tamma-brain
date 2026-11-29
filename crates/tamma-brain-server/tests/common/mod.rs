@@ -21,18 +21,23 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{
-        client, BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatClaims, SeatVerifier,
+        client, BootstrapPolicy, DeviceRegistry, InMemoryDeviceRegistry, ReplayCache, ReplayStore,
+        SeatClaims, SeatVerifier,
     },
     cells::CellDirectory,
     limits::{AnomalyConfig, RateConfig},
     pack::CompiledPack,
-    store::{InMemoryAuditBackend, InMemoryIdempotencyStore},
+    store::{IdempotencyStore, InMemoryAuditBackend, InMemoryIdempotencyStore},
     token::TokenCodec,
     util::{b64e, sha256},
     watermark::Watermarker,
 };
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
-use tamma_brain_server::{build_router, state::BackendChoice, AppState, BrainSettings};
+use tamma_brain_server::{
+    build_router,
+    state::{BackendChoice, ReadinessCheck},
+    AppState, BrainSettings,
+};
 use tower::ServiceExt;
 
 pub const BASE_MS: u64 = 1_800_000_000_000;
@@ -44,6 +49,28 @@ pub struct Options {
     pub anomaly: AnomalyConfig,
     pub backend: BackendChoice,
     pub cells: Arc<CellDirectory>,
+    /// Shared identity for simulating several replicas of one deployment.
+    pub replica: Option<ReplicaIdentity>,
+    /// Shared Redis stores (replay, idempotency, devices) + `/readyz` probe.
+    pub redis: Option<tamma_brain_redis::RedisStores>,
+}
+
+/// Key material every replica of one deployment shares. Generated at runtime.
+#[derive(Clone)]
+pub struct ReplicaIdentity {
+    pub issuer: SigningKey,
+    pub run_token_material: Vec<u8>,
+    pub watermark_material: Vec<u8>,
+}
+
+impl ReplicaIdentity {
+    pub fn generate() -> Self {
+        Self {
+            issuer: SigningKey::generate(&mut OsRng),
+            run_token_material: rand::random::<[u8; 32]>().to_vec(),
+            watermark_material: rand::random::<[u8; 32]>().to_vec(),
+        }
+    }
 }
 
 impl Default for Options {
@@ -59,6 +86,8 @@ impl Default for Options {
             },
             backend: BackendChoice::Pack,
             cells: Arc::new(CellDirectory::default()),
+            replica: None,
+            redis: None,
         }
     }
 }
@@ -93,7 +122,37 @@ impl Harness {
     }
 
     pub fn with(opts: Options) -> Self {
-        let issuer = SigningKey::generate(&mut OsRng);
+        let issuer = opts
+            .replica
+            .as_ref()
+            .map(|r| r.issuer.clone())
+            .unwrap_or_else(|| SigningKey::generate(&mut OsRng));
+        let (tokens, watermark) = match &opts.replica {
+            Some(r) => (
+                TokenCodec::new(vec![(1, r.run_token_material.clone())], 1).expect("tokens"),
+                Watermarker::new(&r.watermark_material).expect("watermark"),
+            ),
+            None => (TokenCodec::generate(1), Watermarker::generate()),
+        };
+        let readiness: Vec<ReadinessCheck> = match &opts.redis {
+            Some(r) => {
+                let shared = r.shared.clone();
+                vec![ReadinessCheck::new("redis", move || shared.ping())]
+            }
+            None => Vec::new(),
+        };
+        let devices: Arc<dyn DeviceRegistry> = match &opts.redis {
+            Some(r) => r.devices.clone(),
+            None => Arc::new(InMemoryDeviceRegistry::new(4)),
+        };
+        let replay_store: Arc<dyn ReplayStore> = match &opts.redis {
+            Some(r) => r.replay.clone(),
+            None => Arc::new(ReplayCache::new(100_000)),
+        };
+        let idempotency: Arc<dyn IdempotencyStore> = match &opts.redis {
+            Some(r) => r.idempotency.clone(),
+            None => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+        };
         let pack_signer = SigningKey::generate(&mut OsRng);
         let admin_bearer = b64e(&rand::random::<[u8; 32]>());
         let mut keys = HashMap::new();
@@ -102,17 +161,17 @@ impl Harness {
         let clock_offset = offset.clone();
         let audit = Arc::new(InMemoryAuditBackend::default());
         let (state, _audit_task) = AppState::new(BrainSettings {
-            tokens: TokenCodec::generate(1),
-            watermark: Watermarker::generate(),
+            tokens,
+            watermark,
             seats: SeatVerifier::new("tamma-id", "tamma-brain", keys),
-            devices: Arc::new(InMemoryDeviceRegistry::new(4)),
+            devices,
             device_bootstrap: BootstrapPolicy::AllowFirstDevice,
             initial_pack: CompiledPack::reference().expect("reference pack"),
             rate: opts.rate,
             anomaly: opts.anomaly,
             dpop_max_skew_ms: 60_000,
-            replay_store: Arc::new(ReplayCache::new(100_000)),
-            idempotency: Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+            replay_store,
+            idempotency,
             audit_backend: audit.clone(),
             admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
             pack_keys: vec![pack_signer.verifying_key()],
@@ -120,6 +179,7 @@ impl Harness {
             clock: Arc::new(move || BASE_MS + clock_offset.load(Ordering::Relaxed)),
             backend: opts.backend,
             cells: opts.cells,
+            readiness,
         });
         Self {
             router: build_router(state.clone()),
