@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tamma-brain-protocol",
+    "crates/tamma-brain-core",
+    "crates/tamma-brain-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "UNLICENSED"
+publish = false
+repository = "https://github.com/Tam-ma/tamma-brain"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+tamma-brain-protocol = { path = "crates/tamma-brain-protocol" }
+tamma-brain-core = { path = "crates/tamma-brain-core" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"
+thiserror = "2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+base64 = "0.22"
+rand = "0.8"
+dashmap = "6"
+arc-swap = "1"
+uuid = { version = "1", features = ["v4"] }
+hex = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "matched-path", "macros", "query"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "request-id", "trace", "limit", "timeout", "sensitive-headers", "util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+http-body-util = "0.1"
+tempfile = "3"
+
+# Crypto in unoptimised test builds is ~30x slower; optimise dependencies even in
+# dev/test so the concurrency latency test measures real behaviour.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

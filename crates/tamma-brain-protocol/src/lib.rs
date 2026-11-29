@@ -1,0 +1,13 @@
+//! Public wire contract for the Tamma Cloud Workflow Brain.
+//!
+//! The contract is versioned by module (`v1`). Breaking changes require a new
+//! module; additive, optional fields may be added to an existing version.
+//! Consumers:
+//! - `Tam-ma/tamma-desktop` (Rust) depends on this crate directly.
+//! - `Tam-ma/tamma` (TypeScript) pins the JSON Schemas exported to `schemas/v1/`.
+#![forbid(unsafe_code)]
+
+pub mod schema;
+pub mod v1;
+
+pub use v1::*;

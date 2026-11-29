@@ -1,0 +1,258 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "StartRunResponse",
+  "type": "object",
+  "required": [
+    "directive",
+    "pack_version",
+    "protocol_version",
+    "run_id",
+    "run_token",
+    "workflow_version"
+  ],
+  "properties": {
+    "directive": {
+      "$ref": "#/definitions/StepDirective"
+    },
+    "pack_version": {
+      "description": "Pack version this run is pinned to (`pack_id@version`).",
+      "type": "string"
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "run_token": {
+      "description": "Opaque, encrypted, authenticated cursor. Echo it back verbatim.",
+      "type": "string"
+    },
+    "workflow_version": {
+      "description": "Workflow version this run is pinned to.",
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and turn budget.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "max_turns",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a pre-approved git action identified by key (e.g. `commit`, `open_pull_request`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.",
+      "type": "string",
+      "enum": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ]
+    },
+    "StepDirective": {
+      "description": "A single, disposable, task-specific work order.",
+      "type": "object",
+      "required": [
+        "acceptance_checks",
+        "compiled_brief",
+        "directive_hash",
+        "expires_at_ms",
+        "max_retries",
+        "pack_version",
+        "recommended_tier",
+        "role",
+        "stage_id",
+        "step_id",
+        "step_seq",
+        "watermark_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "compiled_brief": {
+          "description": "Compiled markdown brief for this step only.",
+          "type": "string"
+        },
+        "directive_hash": {
+          "description": "Hex SHA-256 over the directive's content fields.",
+          "type": "string"
+        },
+        "exact_calls": {
+          "description": "Exact governed operations the client must execute for this step.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "pack_version": {
+          "description": "Pinned pack version (`pack_id@version`).",
+          "type": "string"
+        },
+        "recommended_tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "watermark_id": {
+          "description": "Opaque identifier; carries no client-meaningful information.",
+          "type": "string"
+        },
+        "workflow_version": {
+          "description": "Pinned workflow version.",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,513 @@
+//! Stateless run cursor: an XChaCha20-Poly1305 sealed, compact binary token.
+//!
+//! The token is *encrypted*, not just signed, so clients cannot inspect stage
+//! indices, retry/loop counters or which pack version they are running. Any
+//! replica holding the key set can open it in microseconds — no sticky
+//! sessions, no database round-trip.
+//!
+//! Wire format: `v1.` + base64url( kid:u8 || nonce:24 || ciphertext+tag ).
+//! The AAD binds the format version and key id so ciphertexts cannot be
+//! transplanted between key generations.
+
+use chacha20poly1305::{
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    Key, XChaCha20Poly1305, XNonce,
+};
+use uuid::Uuid;
+
+use crate::{
+    util::{b64d, b64e},
+    CoreError, CoreResult,
+};
+
+const PREFIX: &str = "v1.";
+const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
+const PLAINTEXT_VERSION: u8 = 1;
+const NONCE_LEN: usize = 24;
+/// Upper bound on accepted token length (pre-decode) to bound work per request.
+pub const MAX_TOKEN_CHARS: usize = 8 * 1024;
+
+/// Terminal runs accept no further `next-step` calls.
+pub const FLAG_TERMINAL: u8 = 0b0000_0001;
+/// Terminal outcome markers (exactly one is set together with `FLAG_TERMINAL`).
+pub const FLAG_COMPLETED: u8 = 0b0000_0010;
+pub const FLAG_ESCALATED: u8 = 0b0000_0100;
+pub const FLAG_HALTED: u8 = 0b0000_1000;
+/// Maximum children a single fan-out may spawn.
+pub const MAX_PENDING_CHILDREN: usize = 8;
+
+/// Issue context carried (encrypted) in the token so any replica can compile
+/// follow-up briefs without storage.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompactIssue {
+    pub title: String,
+    pub summary: String,
+    pub labels: Vec<String>,
+    pub language: Option<String>,
+}
+
+/// Everything the brain needs to resume a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunClaims {
+    pub run_id: Uuid,
+    pub tenant_id: String,
+    pub seat_id: String,
+    pub device_id: String,
+    pub workflow_id: String,
+    pub workflow_version: String,
+    pub pack_version: String,
+    pub stage_idx: u16,
+    pub step_seq: u32,
+    pub retry_count: u8,
+    pub loop_count: u8,
+    pub total_steps: u16,
+    pub flags: u8,
+    pub prev_receipt_hash: [u8; 32],
+    /// Parent run for sub-workflow children.
+    pub parent_run_id: Option<Uuid>,
+    /// 0 for root runs; bounded by `MAX_WORKFLOW_DEPTH`.
+    pub depth: u8,
+    /// Children awaiting fan-in at the current (fan-out) stage.
+    pub pending_children: Vec<Uuid>,
+    pub run_started_ms: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub issue: CompactIssue,
+}
+
+impl RunClaims {
+    pub fn is_terminal(&self) -> bool {
+        self.flags & FLAG_TERMINAL != 0
+    }
+
+    pub fn run_id_string(&self) -> String {
+        self.run_id.to_string()
+    }
+}
+
+struct TokenKey {
+    kid: u8,
+    cipher: XChaCha20Poly1305,
+}
+
+/// Seals and opens run tokens. Supports key rotation: tokens are sealed with
+/// the active key and opened with whichever configured key matches `kid`.
+pub struct TokenCodec {
+    active: u8,
+    keys: Vec<TokenKey>,
+}
+
+impl std::fmt::Debug for TokenCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenCodec")
+            .field("active_kid", &self.active)
+            .field("key_count", &self.keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenCodec {
+    /// Build from `(kid, 32-byte key material)` pairs.
+    pub fn new(material: Vec<(u8, Vec<u8>)>, active_kid: u8) -> CoreResult<Self> {
+        let mut keys = Vec::with_capacity(material.len());
+        for (kid, bytes) in material {
+            if bytes.len() != 32 {
+                return Err(CoreError::Internal("token key must be 32 bytes".into()));
+            }
+            if keys.iter().any(|k: &TokenKey| k.kid == kid) {
+                return Err(CoreError::Internal("duplicate token key id".into()));
+            }
+            keys.push(TokenKey {
+                kid,
+                cipher: XChaCha20Poly1305::new(Key::from_slice(&bytes)),
+            });
+        }
+        if !keys.iter().any(|k| k.kid == active_kid) {
+            return Err(CoreError::Internal(
+                "active token key id not configured".into(),
+            ));
+        }
+        Ok(Self {
+            active: active_kid,
+            keys,
+        })
+    }
+
+    /// Random single-key codec (development and tests).
+    pub fn generate(kid: u8) -> Self {
+        let generated = XChaCha20Poly1305::generate_key(&mut OsRng);
+        Self {
+            active: kid,
+            keys: vec![TokenKey {
+                kid,
+                cipher: XChaCha20Poly1305::new(&generated),
+            }],
+        }
+    }
+
+    fn aad(kid: u8) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(AAD_DOMAIN.len() + 1);
+        aad.extend_from_slice(AAD_DOMAIN);
+        aad.push(kid);
+        aad
+    }
+
+    pub fn seal(&self, claims: &RunClaims) -> CoreResult<String> {
+        let k = self
+            .keys
+            .iter()
+            .find(|k| k.kid == self.active)
+            .ok_or_else(|| CoreError::Internal("active key missing".into()))?;
+        let plaintext = encode_claims(claims);
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let aad = Self::aad(k.kid);
+        let ct = k
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CoreError::Internal("seal failed".into()))?;
+        let mut raw = Vec::with_capacity(1 + NONCE_LEN + ct.len());
+        raw.push(k.kid);
+        raw.extend_from_slice(nonce.as_slice());
+        raw.extend_from_slice(&ct);
+        let mut out = String::with_capacity(PREFIX.len() + raw.len() * 4 / 3 + 4);
+        out.push_str(PREFIX);
+        out.push_str(&b64e(&raw));
+        Ok(out)
+    }
+
+    /// Decrypt, authenticate and check expiry. Any tampering yields
+    /// [`CoreError::InvalidRunToken`] without detail.
+    pub fn open(&self, sealed: &str, now_ms: u64) -> CoreResult<RunClaims> {
+        if sealed.len() > MAX_TOKEN_CHARS {
+            return Err(CoreError::InvalidRunToken);
+        }
+        let body = sealed
+            .strip_prefix(PREFIX)
+            .ok_or(CoreError::InvalidRunToken)?;
+        let raw = b64d(body).ok_or(CoreError::InvalidRunToken)?;
+        if raw.len() < 1 + NONCE_LEN + 16 {
+            return Err(CoreError::InvalidRunToken);
+        }
+        let kid = raw[0];
+        let k = self
+            .keys
+            .iter()
+            .find(|k| k.kid == kid)
+            .ok_or(CoreError::InvalidRunToken)?;
+        let nonce = XNonce::from_slice(&raw[1..1 + NONCE_LEN]);
+        let aad = Self::aad(kid);
+        let pt = k
+            .cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &raw[1 + NONCE_LEN..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CoreError::InvalidRunToken)?;
+        let claims = decode_claims(&pt).ok_or(CoreError::InvalidRunToken)?;
+        if now_ms >= claims.expires_at_ms {
+            return Err(CoreError::RunTokenExpired);
+        }
+        Ok(claims)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact binary encoding (length-prefixed, versioned).
+// ---------------------------------------------------------------------------
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        let len = b.len().min(u16::MAX as usize);
+        self.u16(len as u16);
+        self.0.extend_from_slice(&b[..len]);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (h, t) = self.0.split_at(n);
+        self.0 = t;
+        Some(h)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)?.try_into().ok().map(u64::from_le_bytes)
+    }
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u16()? as usize;
+        self.take(n)
+    }
+    fn string(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.to_vec()).ok()
+    }
+}
+
+fn encode_claims(c: &RunClaims) -> Vec<u8> {
+    let mut w = W(Vec::with_capacity(256 + c.issue.summary.len()));
+    w.u8(PLAINTEXT_VERSION);
+    w.0.extend_from_slice(c.run_id.as_bytes());
+    w.str(&c.tenant_id);
+    w.str(&c.seat_id);
+    w.str(&c.device_id);
+    w.str(&c.workflow_id);
+    w.str(&c.workflow_version);
+    w.str(&c.pack_version);
+    w.u16(c.stage_idx);
+    w.u32(c.step_seq);
+    w.u8(c.retry_count);
+    w.u8(c.loop_count);
+    w.u16(c.total_steps);
+    w.u8(c.flags);
+    w.0.extend_from_slice(&c.prev_receipt_hash);
+    match &c.parent_run_id {
+        Some(p) => {
+            w.u8(1);
+            w.0.extend_from_slice(p.as_bytes());
+        }
+        None => w.u8(0),
+    }
+    w.u8(c.depth);
+    let n = c.pending_children.len().min(MAX_PENDING_CHILDREN);
+    w.u8(n as u8);
+    for id in &c.pending_children[..n] {
+        w.0.extend_from_slice(id.as_bytes());
+    }
+    w.u64(c.run_started_ms);
+    w.u64(c.issued_at_ms);
+    w.u64(c.expires_at_ms);
+    w.str(&c.issue.title);
+    w.str(&c.issue.summary);
+    w.u8(c.issue.labels.len().min(u8::MAX as usize) as u8);
+    for l in c.issue.labels.iter().take(u8::MAX as usize) {
+        w.str(l);
+    }
+    match &c.issue.language {
+        Some(l) => {
+            w.u8(1);
+            w.str(l);
+        }
+        None => w.u8(0),
+    }
+    w.0
+}
+
+fn decode_claims(b: &[u8]) -> Option<RunClaims> {
+    let mut r = R(b);
+    if r.u8()? != PLAINTEXT_VERSION {
+        return None;
+    }
+    let run_id = Uuid::from_slice(r.take(16)?).ok()?;
+    let tenant_id = r.string()?;
+    let seat_id = r.string()?;
+    let device_id = r.string()?;
+    let workflow_id = r.string()?;
+    let workflow_version = r.string()?;
+    let pack_version = r.string()?;
+    let stage_idx = r.u16()?;
+    let step_seq = r.u32()?;
+    let retry_count = r.u8()?;
+    let loop_count = r.u8()?;
+    let total_steps = r.u16()?;
+    let flags = r.u8()?;
+    let prev_receipt_hash: [u8; 32] = r.take(32)?.try_into().ok()?;
+    let parent_run_id = match r.u8()? {
+        0 => None,
+        1 => Some(Uuid::from_slice(r.take(16)?).ok()?),
+        _ => return None,
+    };
+    let depth = r.u8()?;
+    let n = r.u8()? as usize;
+    if n > MAX_PENDING_CHILDREN {
+        return None;
+    }
+    let mut pending_children = Vec::with_capacity(n);
+    for _ in 0..n {
+        pending_children.push(Uuid::from_slice(r.take(16)?).ok()?);
+    }
+    let run_started_ms = r.u64()?;
+    let issued_at_ms = r.u64()?;
+    let expires_at_ms = r.u64()?;
+    let title = r.string()?;
+    let summary = r.string()?;
+    let n = r.u8()? as usize;
+    let mut labels = Vec::with_capacity(n);
+    for _ in 0..n {
+        labels.push(r.string()?);
+    }
+    let language = match r.u8()? {
+        0 => None,
+        1 => Some(r.string()?),
+        _ => return None,
+    };
+    if !r.0.is_empty() {
+        return None;
+    }
+    Some(RunClaims {
+        run_id,
+        tenant_id,
+        seat_id,
+        device_id,
+        workflow_id,
+        workflow_version,
+        pack_version,
+        stage_idx,
+        step_seq,
+        retry_count,
+        loop_count,
+        total_steps,
+        flags,
+        prev_receipt_hash,
+        parent_run_id,
+        depth,
+        pending_children,
+        run_started_ms,
+        issued_at_ms,
+        expires_at_ms,
+        issue: CompactIssue {
+            title,
+            summary,
+            labels,
+            language,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(now: u64) -> RunClaims {
+        RunClaims {
+            run_id: Uuid::new_v4(),
+            tenant_id: "t1".into(),
+            seat_id: "s1".into(),
+            device_id: "d1".into(),
+            workflow_id: "issue-to-pr".into(),
+            workflow_version: "1.0.0".into(),
+            pack_version: "reference@1.0.0".into(),
+            stage_idx: 2,
+            step_seq: 3,
+            retry_count: 1,
+            loop_count: 0,
+            total_steps: 3,
+            flags: 0,
+            prev_receipt_hash: crate::util::sha256(&[b"genesis"]),
+            parent_run_id: Some(Uuid::new_v4()),
+            depth: 1,
+            pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
+            run_started_ms: now,
+            issued_at_ms: now,
+            expires_at_ms: now + 60_000,
+            issue: CompactIssue {
+                title: "Fix login".into(),
+                summary: "Users cannot log in".into(),
+                labels: vec!["bug".into()],
+                language: Some("rust".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let codec = TokenCodec::generate(1);
+        let c = claims(1_000);
+        let sealed = codec.seal(&c).expect("seal");
+        let opened = codec.open(&sealed, 2_000).expect("open");
+        assert!(opened == c);
+    }
+
+    #[test]
+    fn ciphertext_is_opaque_and_randomised() {
+        let codec = TokenCodec::generate(1);
+        let c = claims(1_000);
+        let a = codec.seal(&c).expect("seal");
+        let b = codec.seal(&c).expect("seal");
+        assert!(a != b, "nonce must randomise output");
+        assert!(!a.contains("issue-to-pr") && !a.contains("Fix"));
+    }
+
+    #[test]
+    fn tamper_is_rejected() {
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&claims(1_000)).expect("seal");
+        let mut raw = b64d(&sealed[3..]).expect("b64");
+        for i in [0usize, 5, raw.len() / 2, raw.len() - 1] {
+            let mut t = raw.clone();
+            t[i] ^= 0x01;
+            let forged = format!("v1.{}", b64e(&t));
+            assert!(codec.open(&forged, 2_000).is_err());
+        }
+        raw.truncate(raw.len() - 1);
+        assert!(codec.open(&format!("v1.{}", b64e(&raw)), 2_000).is_err());
+        assert!(codec.open("v2.abc", 2_000).is_err());
+        assert!(codec.open(&"v1.".repeat(4000), 2_000).is_err());
+    }
+
+    #[test]
+    fn expiry_is_enforced() {
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&claims(1_000)).expect("seal");
+        assert!(codec.open(&sealed, 61_000) == Err(CoreError::RunTokenExpired));
+    }
+
+    #[test]
+    fn foreign_key_cannot_open() {
+        let a = TokenCodec::generate(1);
+        let b = TokenCodec::generate(1);
+        let sealed = a.seal(&claims(1_000)).expect("seal");
+        assert!(b.open(&sealed, 2_000) == Err(CoreError::InvalidRunToken));
+    }
+
+    #[test]
+    fn key_rotation_opens_old_kid() {
+        let old_material = rand::random::<[u8; 32]>().to_vec();
+        let new_material = rand::random::<[u8; 32]>().to_vec();
+        let old = TokenCodec::new(vec![(1, old_material.clone())], 1).expect("codec");
+        let rotated =
+            TokenCodec::new(vec![(1, old_material), (2, new_material)], 2).expect("codec");
+        let c = claims(1_000);
+        let sealed_old = old.seal(&c).expect("seal");
+        assert!(rotated.open(&sealed_old, 2_000).is_ok());
+        let sealed_new = rotated.seal(&c).expect("seal");
+        assert!(old.open(&sealed_new, 2_000).is_err());
+    }
+}

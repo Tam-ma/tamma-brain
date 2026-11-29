@@ -1,0 +1,20 @@
+[package]
+name = "tamma-brain-protocol"
+description = "Versioned public wire contract for the Tamma Cloud Workflow Brain."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+
+[[bin]]
+name = "export-schemas"
+path = "src/bin/export-schemas.rs"

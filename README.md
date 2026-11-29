@@ -5,6 +5,64 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 ## Architecture Principles
 
 - **Split-Brain IP Protection:** The workflow catalog, stage graphs, branching/repair loops, scoring rubrics, and Orc playbooks live server-side. Clients receive **one compiled, task-specific ephemeral step directive at a time** — never raw reusable templates or full workflow graphs.
-- **Horizontally Stateless & Sub-15ms Hot Path:** Ed25519/HMAC-signed `run_token`s carry compact stage cursor + seat/device binding with zero sticky sessions. Deterministic transitions and brief compilation execute in memory without heavy DB round-trips; audit telemetry and idempotency records flush asynchronously.
-- **Authenticated & Abuse-Resistant:** Per-seat OAuth/JWT + device-bound Ed25519 DPoP proof, O(1) sliding-window token-bucket rate & anomaly limits, stateful step-receipt validation, and per-seat invisible directive watermarking.
-- **Pluggable Playbook Packs:** Ships with a clean reference pack for open development/testing and loads external signed production packs via `TAMMA_BRAIN_PACK_DIR` (ready to flip private once 100% complete).
+- **Horizontally Stateless & Sub-15ms Hot Path:** XChaCha20-Poly1305-sealed `run_token`s carry the compact stage cursor + seat/device binding with zero sticky sessions. Deterministic transitions and brief compilation execute in memory; audit telemetry flushes asynchronously.
+- **Authenticated & Abuse-Resistant:** Per-seat EdDSA JWT + device-bound Ed25519 DPoP proof, Tamma AI entitlement gate, O(1) token-bucket + sliding-window anomaly limits, receipt idempotency, and per-seat invisible directive watermarking.
+- **Pluggable, Versioned Playbook Packs:** Ships a clean reference pack for open development/testing and loads external **signed** production packs via `TAMMA_BRAIN_PACK_DIR` or the admin publish API, with pin-on-start versioning, canaries, drain, rollback and retire.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
+
+## Workspace
+
+| Crate | Purpose |
+|---|---|
+| `crates/tamma-brain-protocol` | Versioned (`v1`) wire DTOs + JSON Schema exporter (`schemas/v1/`) |
+| `crates/tamma-brain-core` | Run tokens, auth/DPoP, pack compiler & registry, engine, watermarking, limits, idempotency/audit |
+| `crates/tamma-brain-server` | `axum` HTTP/1.1 + h2c server and the `tamma-brain-packtool` CLI |
+
+## Endpoints
+
+| Method | Path | Auth |
+|---|---|---|
+| `GET` | `/healthz`, `/readyz`, `/v1/metrics` | none |
+| `POST` | `/v1/devices/register` | seat bearer + self-signed DPoP |
+| `POST` | `/v1/workflows/start` · `/next-step` · `/evaluate` | seat bearer + device DPoP |
+| `POST` | `/v1/orc/decide` | seat bearer + device DPoP |
+| `GET` | `/v1/admin/packs` | admin bearer |
+| `POST` | `/v1/admin/packs/publish` · `/activate` · `/retire` | admin bearer |
+
+All seat endpoints require a paid seat with Tamma AI enabled; otherwise they return
+`403 ENTITLEMENT.TAMMA_AI_REQUIRED` before any engine or rate-limit work.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p tamma-brain-protocol --bin export-schemas   # regenerate schemas/v1
+./scripts/no-secrets-guard.sh
+```
+
+Run locally (dev mode generates ephemeral token/watermark keys and serves the reference pack):
+
+```sh
+TAMMA_BRAIN_DEV_MODE=1 \
+TAMMA_BRAIN_SEAT_PUBKEYS="dev:<base64url ed25519 public key>" \
+cargo run -p tamma-brain-server
+```
+
+Configuration variables are documented in `crates/tamma-brain-server/src/config.rs`.
+
+## Private production packs
+
+This repository is public. Production playbooks are **never** committed: author them
+outside the repo, sign them, and mount or publish them.
+
+```sh
+tamma-brain-packtool keygen ./pack-signing.key          # writes .key (0600) and .key.pub
+tamma-brain-packtool sign   ./my-pack ./pack-signing.key
+tamma-brain-packtool verify ./my-pack "$(cat ./pack-signing.key.pub)"
+tamma-brain-packtool bundle ./my-pack > publish.json    # body for POST /v1/admin/packs/publish
+```
+
+`packs/private/` is git-ignored for local experiments.

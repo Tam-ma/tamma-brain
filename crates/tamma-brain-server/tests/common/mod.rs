@@ -1,0 +1,350 @@
+//! In-process test harness. All key material is generated at runtime.
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{HeaderMap, Method, Request, StatusCode},
+    Router,
+};
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use serde_json::{json, Value};
+use tamma_brain_core::{
+    auth::{
+        client, BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatClaims, SeatVerifier,
+    },
+    limits::{AnomalyConfig, RateConfig},
+    pack::CompiledPack,
+    store::{InMemoryAuditBackend, InMemoryIdempotencyStore},
+    token::TokenCodec,
+    util::{b64e, sha256},
+    watermark::Watermarker,
+};
+use tamma_brain_protocol::{SeatTier, DPOP_HEADER};
+use tamma_brain_server::{build_router, AppState, BrainSettings};
+use tower::ServiceExt;
+
+pub const BASE_MS: u64 = 1_800_000_000_000;
+
+pub struct Options {
+    pub rate: RateConfig,
+    pub anomaly: AnomalyConfig,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            rate: RateConfig {
+                burst: 10_000,
+                per_second: 10_000.0,
+            },
+            anomaly: AnomalyConfig {
+                max_run_starts: 100_000,
+                ..AnomalyConfig::default()
+            },
+        }
+    }
+}
+
+pub struct Harness {
+    pub router: Router,
+    pub state: AppState,
+    pub issuer: SigningKey,
+    pub pack_signer: SigningKey,
+    pub admin_bearer: String,
+    pub audit: Arc<InMemoryAuditBackend>,
+    offset: Arc<AtomicU64>,
+}
+
+pub struct Client<'a> {
+    pub h: &'a Harness,
+    pub bearer: String,
+    pub device: SigningKey,
+    pub device_id: String,
+}
+
+pub struct Resp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+    pub raw: Vec<u8>,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        Self::with(Options::default())
+    }
+
+    pub fn with(opts: Options) -> Self {
+        let issuer = SigningKey::generate(&mut OsRng);
+        let pack_signer = SigningKey::generate(&mut OsRng);
+        let admin_bearer = b64e(&rand::random::<[u8; 32]>());
+        let mut keys = HashMap::new();
+        keys.insert("test-kid".to_string(), issuer.verifying_key());
+        let offset = Arc::new(AtomicU64::new(0));
+        let clock_offset = offset.clone();
+        let audit = Arc::new(InMemoryAuditBackend::default());
+        let (state, _audit_task) = AppState::new(BrainSettings {
+            tokens: TokenCodec::generate(1),
+            watermark: Watermarker::generate(),
+            seats: SeatVerifier::new("tamma-id", "tamma-brain", keys),
+            devices: Arc::new(InMemoryDeviceRegistry::new(4)),
+            device_bootstrap: BootstrapPolicy::AllowFirstDevice,
+            initial_pack: CompiledPack::reference().expect("reference pack"),
+            rate: opts.rate,
+            anomaly: opts.anomaly,
+            dpop_max_skew_ms: 60_000,
+            replay_store: Arc::new(ReplayCache::new(100_000)),
+            idempotency: Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+            audit_backend: audit.clone(),
+            admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
+            pack_keys: vec![pack_signer.verifying_key()],
+            pack_dir: None,
+            clock: Arc::new(move || BASE_MS + clock_offset.load(Ordering::Relaxed)),
+        });
+        Self {
+            router: build_router(state.clone()),
+            state,
+            issuer,
+            pack_signer,
+            admin_bearer,
+            audit,
+            offset,
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        BASE_MS + self.offset.load(Ordering::Relaxed)
+    }
+
+    pub fn advance(&self, ms: u64) {
+        self.offset.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    pub fn bearer_for(&self, tenant: &str, seat: &str, tier: SeatTier, tamma_ai: bool) -> String {
+        client::mint_seat_jwt(
+            &self.issuer,
+            "test-kid",
+            &SeatClaims {
+                iss: "tamma-id".into(),
+                aud: "tamma-brain".into(),
+                sub: seat.into(),
+                tid: tenant.into(),
+                exp: self.now() / 1000 + 365 * 24 * 3600,
+                iat: self.now() / 1000,
+                nbf: None,
+                seat_tier: tier,
+                tamma_ai_enabled: tamma_ai,
+                cnf: None,
+            },
+        )
+    }
+
+    pub async fn send(&self, req: Request<Body>) -> Resp {
+        let resp = self.router.clone().oneshot(req).await.expect("infallible");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let raw = to_bytes(resp.into_body(), 64 * 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec();
+        let body = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        Resp {
+            status,
+            headers,
+            body,
+            raw,
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Resp {
+        self.send(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+    }
+
+    pub async fn admin(&self, method: Method, path: &str, body: Option<Value>) -> Resp {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.admin_bearer));
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.send(b.body(body).expect("req")).await
+    }
+
+    /// A paid, Tamma-AI-enabled seat with a registered device.
+    pub async fn client(&self, tenant: &str, seat: &str) -> Client<'_> {
+        let c = self.unregistered(tenant, seat, SeatTier::Pro, true);
+        let r = c.register().await;
+        assert_eq!(r.status, StatusCode::CREATED, "register: {}", r.body);
+        c
+    }
+
+    pub fn unregistered(
+        &self,
+        tenant: &str,
+        seat: &str,
+        tier: SeatTier,
+        tamma_ai: bool,
+    ) -> Client<'_> {
+        Client {
+            h: self,
+            bearer: self.bearer_for(tenant, seat, tier, tamma_ai),
+            device: SigningKey::generate(&mut OsRng),
+            device_id: format!("dev-{seat}"),
+        }
+    }
+}
+
+impl Client<'_> {
+    pub fn proof(&self, method: &str, path: &str) -> String {
+        client::dpop_proof(
+            &self.device,
+            &self.device_id,
+            method,
+            path,
+            &self.bearer,
+            self.h.now(),
+        )
+    }
+
+    pub async fn register(&self) -> Resp {
+        let path = "/v1/devices/register";
+        let body = json!({
+            "device_id": self.device_id,
+            "public_key": b64e(self.device.verifying_key().as_bytes()),
+            "label": "test device",
+        });
+        self.raw_post(path, body, Some(self.proof("POST", path)))
+            .await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> Resp {
+        let proof = self.proof("POST", path);
+        self.raw_post(path, body, Some(proof)).await
+    }
+
+    pub async fn raw_post(&self, path: &str, body: Value, proof: Option<String>) -> Resp {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer))
+            .header("content-type", "application/json");
+        if let Some(p) = proof {
+            b = b.header(DPOP_HEADER, p);
+        }
+        self.h
+            .send(b.body(Body::from(body.to_string())).expect("req"))
+            .await
+    }
+
+    pub async fn start(&self, workflow: &str) -> Resp {
+        self.post(
+            "/v1/workflows/start",
+            json!({"workflow_id": workflow, "issue": issue()}),
+        )
+        .await
+    }
+
+    pub async fn next(&self, cursor: &Value, step_seq: u64, stage: &str, receipt: Value) -> Resp {
+        self.post(
+            "/v1/workflows/next-step",
+            json!({"run_token": cursor, "step_seq": step_seq, "stage_id": stage, "receipt": receipt}),
+        )
+        .await
+    }
+}
+
+pub fn issue() -> Value {
+    json!({
+        "title": "Login fails with emoji passwords",
+        "summary": "Users with emoji passwords get HTTP 500 from `POST /login`.\nExpected: login succeeds.",
+        "labels": ["bug"],
+        "language": "rust"
+    })
+}
+
+pub fn digest(s: &str) -> String {
+    hex::encode(sha256(&[s.as_bytes()]))
+}
+
+pub fn receipt(kinds: &[&str]) -> Value {
+    json!({
+        "status": "succeeded",
+        "documents": kinds.iter().map(|k| json!({"kind": k, "sha256": digest(k), "byte_len": 10, "summary": format!("{k} done")})).collect::<Vec<_>>(),
+        "tests_passed": true,
+        "lint_passed": true,
+        "review_approved": true
+    })
+}
+
+pub fn failing() -> Value {
+    json!({
+        "status": "failed",
+        "documents": [{"kind": "test_report", "sha256": digest("tr"), "byte_len": 10, "summary": "auth::login test failing"}],
+        "tests_passed": false,
+        "lint_passed": true
+    })
+}
+
+/// Cursor of an in-progress run as seen by a client.
+pub struct Cursor {
+    pub run_token: Value,
+    pub step_seq: u64,
+    pub stage: String,
+}
+
+impl Cursor {
+    pub fn from_start(r: &Resp) -> Self {
+        Self {
+            run_token: r.body["run_token"].clone(),
+            step_seq: r.body["directive"]["step_seq"].as_u64().expect("seq"),
+            stage: r.body["directive"]["stage_id"]
+                .as_str()
+                .expect("stage")
+                .to_string(),
+        }
+    }
+
+    /// Apply a next-step response; returns the decision kind.
+    pub fn apply(&mut self, r: &Resp) -> String {
+        assert_eq!(r.status, StatusCode::OK, "next-step failed: {}", r.body);
+        self.run_token = r.body["run_token"].clone();
+        let kind = r.body["decision"]["kind"]
+            .as_str()
+            .expect("kind")
+            .to_string();
+        let body = &r.body["decision"]["body"];
+        if kind == "execute" || kind == "spawn_sub_workflows" {
+            self.step_seq = body["step_seq"].as_u64().expect("seq");
+            self.stage = body["stage_id"].as_str().expect("stage").to_string();
+        }
+        kind
+    }
+
+    pub async fn step(&mut self, c: &Client<'_>, receipt: Value) -> (String, Resp) {
+        let r = c
+            .next(&self.run_token, self.step_seq, &self.stage, receipt)
+            .await;
+        let k = self.apply(&r);
+        (k, r)
+    }
+}

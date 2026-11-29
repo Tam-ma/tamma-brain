@@ -1,0 +1,93 @@
+//! Core error type and its mapping onto the wire envelope.
+//!
+//! Messages are deliberately generic: they never echo tokens, keys, internal
+//! stage graphs or the precise reason a cryptographic check failed.
+
+use tamma_brain_protocol::{BrainError, ErrorCode};
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CoreError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(&'static str),
+    #[error("forbidden: {0}")]
+    Forbidden(&'static str),
+    #[error("Tamma AI entitlement required")]
+    EntitlementRequired,
+    #[error("workflow version retired")]
+    VersionRetired,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid run token")]
+    InvalidRunToken,
+    #[error("run token expired")]
+    RunTokenExpired,
+    #[error("replay detected")]
+    Replay,
+    #[error("stale or out-of-order step")]
+    StaleStep,
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
+    #[error("rate limited")]
+    RateLimited { retry_after_ms: u64 },
+    #[error("pack error: {0}")]
+    Pack(String),
+    #[error("internal error")]
+    Internal(String),
+}
+
+impl CoreError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            CoreError::BadRequest(_) => ErrorCode::BadRequest,
+            CoreError::Unauthorized(_) => ErrorCode::Unauthorized,
+            CoreError::Forbidden(_) => ErrorCode::Forbidden,
+            CoreError::EntitlementRequired => ErrorCode::EntitlementTammaAiRequired,
+            CoreError::VersionRetired => ErrorCode::WorkflowVersionRetired,
+            CoreError::NotFound(_) => ErrorCode::NotFound,
+            CoreError::InvalidRunToken => ErrorCode::InvalidRunToken,
+            CoreError::RunTokenExpired => ErrorCode::RunTokenExpired,
+            CoreError::Replay => ErrorCode::ReplayDetected,
+            CoreError::StaleStep => ErrorCode::StaleStep,
+            CoreError::Conflict(_) => ErrorCode::Conflict,
+            CoreError::RateLimited { .. } => ErrorCode::RateLimited,
+            CoreError::Pack(_) | CoreError::Internal(_) => ErrorCode::Internal,
+        }
+    }
+
+    /// HTTP status for this error.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            CoreError::BadRequest(_) => 400,
+            CoreError::Unauthorized(_)
+            | CoreError::InvalidRunToken
+            | CoreError::RunTokenExpired => 401,
+            CoreError::Forbidden(_) | CoreError::Replay | CoreError::EntitlementRequired => 403,
+            CoreError::NotFound(_) => 404,
+            CoreError::VersionRetired => 410,
+            CoreError::StaleStep | CoreError::Conflict(_) => 409,
+            CoreError::RateLimited { .. } => 429,
+            CoreError::Pack(_) | CoreError::Internal(_) => 500,
+        }
+    }
+
+    /// Wire envelope; internal details are never exposed.
+    pub fn to_wire(&self, request_id: Option<String>) -> BrainError {
+        let message = match self {
+            CoreError::Pack(_) | CoreError::Internal(_) => "internal error".to_string(),
+            other => other.to_string(),
+        };
+        BrainError {
+            code: self.code(),
+            message,
+            retry_after_ms: match self {
+                CoreError::RateLimited { retry_after_ms } => Some(*retry_after_ms),
+                _ => None,
+            },
+            request_id,
+        }
+    }
+}

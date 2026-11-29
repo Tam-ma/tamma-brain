@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrcDecideResponse",
+  "type": "object",
+  "required": [
+    "fallbacks",
+    "protocol_version",
+    "rationale_code",
+    "role",
+    "stage_id",
+    "tier"
+  ],
+  "properties": {
+    "fallbacks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ProviderSelection"
+      }
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "rationale_code": {
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/definitions/Role"
+    },
+    "selection": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ProviderSelection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stage_id": {
+      "type": "string"
+    },
+    "tier": {
+      "$ref": "#/definitions/ModelTier"
+    }
+  },
+  "definitions": {
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "ProviderSelection": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "provider",
+        "tier"
+      ],
+      "properties": {
+        "model_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        }
+      }
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.",
+      "type": "string",
+      "enum": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ]
+    }
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OrcDecideRequest",
+  "type": "object",
+  "required": [
+    "run_token"
+  ],
+  "properties": {
+    "budget": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BudgetHint"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_provider": {
+      "description": "Provider that executed the previous step, enabling cross-provider review.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "providers": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ProviderOffer"
+      }
+    },
+    "run_token": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "BudgetHint": {
+      "type": "string",
+      "enum": [
+        "economy",
+        "standard",
+        "premium"
+      ]
+    },
+    "ModelOffer": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "tier"
+      ],
+      "properties": {
+        "cost_weight": {
+          "description": "Relative cost weight; lower is cheaper.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "ProviderOffer": {
+      "type": "object",
+      "required": [
+        "models",
+        "provider"
+      ],
+      "properties": {
+        "healthy": {
+          "default": true,
+          "type": "boolean"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelOffer"
+          }
+        },
+        "provider": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

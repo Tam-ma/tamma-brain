@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RegisterDeviceRequest",
+  "description": "Register an Ed25519 device key for the authenticated seat. The request must carry a DPoP proof signed by the key being registered (proof of possession).",
+  "type": "object",
+  "required": [
+    "device_id",
+    "public_key"
+  ],
+  "properties": {
+    "device_id": {
+      "type": "string"
+    },
+    "label": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "public_key": {
+      "description": "Raw 32-byte Ed25519 public key, base64url without padding.",
+      "type": "string"
+    }
+  }
+}

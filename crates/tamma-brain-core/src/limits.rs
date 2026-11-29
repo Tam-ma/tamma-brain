@@ -1,0 +1,259 @@
+//! O(1) per-seat rate limiting and anti-scraping anomaly detection.
+//!
+//! Both structures are sharded (`DashMap`): a request touches exactly one
+//! shard lock for a few nanoseconds, so there is no global contention.
+
+use dashmap::DashMap;
+
+/// Classic token bucket per key.
+pub struct RateLimiter {
+    buckets: DashMap<String, Bucket>,
+    capacity: f64,
+    refill_per_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    last_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RateConfig {
+    pub burst: u32,
+    pub per_second: f64,
+}
+
+impl Default for RateConfig {
+    fn default() -> Self {
+        Self {
+            burst: 60,
+            per_second: 20.0,
+        }
+    }
+}
+
+impl RateLimiter {
+    pub fn new(cfg: RateConfig) -> Self {
+        Self {
+            buckets: DashMap::new(),
+            capacity: cfg.burst.max(1) as f64,
+            refill_per_ms: cfg.per_second.max(0.001) / 1000.0,
+        }
+    }
+
+    /// Consume one token or return the milliseconds until one is available.
+    pub fn check(&self, key: &str, now_ms: u64) -> Result<(), u64> {
+        let mut b = self.buckets.entry(key.to_owned()).or_insert(Bucket {
+            tokens: self.capacity,
+            last_ms: now_ms,
+        });
+        let elapsed = now_ms.saturating_sub(b.last_ms) as f64;
+        b.tokens = (b.tokens + elapsed * self.refill_per_ms).min(self.capacity);
+        b.last_ms = now_ms.max(b.last_ms);
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = ((1.0 - b.tokens) / self.refill_per_ms).ceil() as u64;
+            Err(wait.max(1))
+        }
+    }
+
+    /// Drop buckets that are full again (idle keys).
+    pub fn purge_idle(&self, now_ms: u64) {
+        let cap = self.capacity;
+        let rate = self.refill_per_ms;
+        self.buckets
+            .retain(|_, b| b.tokens + now_ms.saturating_sub(b.last_ms) as f64 * rate < cap);
+    }
+
+    pub fn len(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+}
+
+/// Behaviour signals that indicate scraping or probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// A new run was started (dummy-run harvesting of stage-one briefs).
+    RunStarted,
+    /// A run token failed to authenticate (forgery / fuzzing).
+    InvalidToken,
+    /// Stale, out-of-order or conflicting receipts (graph probing).
+    OutOfOrder,
+    /// Seat authenticated but device proof failed.
+    AuthFailure,
+}
+
+const SIGNALS: usize = 4;
+
+impl Signal {
+    fn idx(self) -> usize {
+        match self {
+            Signal::RunStarted => 0,
+            Signal::InvalidToken => 1,
+            Signal::OutOfOrder => 2,
+            Signal::AuthFailure => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AnomalyConfig {
+    pub window_ms: u64,
+    pub max_run_starts: u32,
+    pub max_invalid_tokens: u32,
+    pub max_out_of_order: u32,
+    pub max_auth_failures: u32,
+    pub block_ms: u64,
+}
+
+impl Default for AnomalyConfig {
+    fn default() -> Self {
+        Self {
+            window_ms: 60_000,
+            max_run_starts: 30,
+            max_invalid_tokens: 10,
+            max_out_of_order: 15,
+            max_auth_failures: 10,
+            block_ms: 120_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SeatWindow {
+    window_start: u64,
+    prev: [u32; SIGNALS],
+    curr: [u32; SIGNALS],
+    blocked_until: u64,
+}
+
+/// Sliding-window (two-bucket interpolation) counters per seat.
+pub struct AnomalyDetector {
+    cfg: AnomalyConfig,
+    seats: DashMap<String, SeatWindow>,
+}
+
+impl AnomalyDetector {
+    pub fn new(cfg: AnomalyConfig) -> Self {
+        Self {
+            cfg,
+            seats: DashMap::new(),
+        }
+    }
+
+    fn limit(&self, s: Signal) -> u32 {
+        match s {
+            Signal::RunStarted => self.cfg.max_run_starts,
+            Signal::InvalidToken => self.cfg.max_invalid_tokens,
+            Signal::OutOfOrder => self.cfg.max_out_of_order,
+            Signal::AuthFailure => self.cfg.max_auth_failures,
+        }
+    }
+
+    fn roll(w: &mut SeatWindow, window: u64, now: u64) {
+        let elapsed = now.saturating_sub(w.window_start);
+        if elapsed >= 2 * window {
+            w.prev = [0; SIGNALS];
+            w.curr = [0; SIGNALS];
+            w.window_start = now;
+        } else if elapsed >= window {
+            w.prev = w.curr;
+            w.curr = [0; SIGNALS];
+            w.window_start += window;
+        }
+    }
+
+    /// Fails with retry-after if the seat is currently blocked.
+    pub fn check(&self, seat: &str, now_ms: u64) -> Result<(), u64> {
+        match self.seats.get(seat) {
+            Some(w) if w.blocked_until > now_ms => Err(w.blocked_until - now_ms),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record a signal; blocks the seat once its sliding-window rate exceeds
+    /// the configured maximum.
+    pub fn record(&self, seat: &str, signal: Signal, now_ms: u64) -> Result<(), u64> {
+        let window = self.cfg.window_ms.max(1);
+        let mut w = self.seats.entry(seat.to_owned()).or_insert(SeatWindow {
+            window_start: now_ms,
+            ..Default::default()
+        });
+        if w.blocked_until > now_ms {
+            return Err(w.blocked_until - now_ms);
+        }
+        Self::roll(&mut w, window, now_ms);
+        let i = signal.idx();
+        w.curr[i] = w.curr[i].saturating_add(1);
+        let into = now_ms.saturating_sub(w.window_start) as f64 / window as f64;
+        let estimate = w.prev[i] as f64 * (1.0 - into).max(0.0) + w.curr[i] as f64;
+        if estimate > self.limit(signal) as f64 {
+            w.blocked_until = now_ms + self.cfg.block_ms;
+            tracing::warn!(signal = ?signal, "anomaly threshold exceeded; seat temporarily blocked");
+            return Err(self.cfg.block_ms);
+        }
+        Ok(())
+    }
+
+    pub fn purge_idle(&self, now_ms: u64) {
+        let window = self.cfg.window_ms;
+        self.seats.retain(|_, w| {
+            w.blocked_until > now_ms || now_ms.saturating_sub(w.window_start) < 2 * window
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_allows_burst_then_limits_then_refills() {
+        let rl = RateLimiter::new(RateConfig {
+            burst: 3,
+            per_second: 1.0,
+        });
+        for _ in 0..3 {
+            assert!(rl.check("s", 0).is_ok());
+        }
+        let wait = rl.check("s", 0).expect_err("limited");
+        assert!((1..=1000).contains(&wait));
+        assert!(rl.check("other", 0).is_ok(), "keys are independent");
+        assert!(rl.check("s", 1000).is_ok(), "refilled");
+    }
+
+    #[test]
+    fn anomaly_blocks_dummy_run_floods() {
+        let ad = AnomalyDetector::new(AnomalyConfig {
+            max_run_starts: 5,
+            ..Default::default()
+        });
+        for i in 0..5 {
+            assert!(ad.record("s", Signal::RunStarted, i).is_ok());
+        }
+        assert!(ad.record("s", Signal::RunStarted, 10).is_err());
+        assert!(ad.check("s", 11).is_err());
+        assert!(ad.check("s", 10 + 120_001).is_ok(), "block expires");
+        assert!(ad.check("t", 11).is_ok());
+    }
+
+    #[test]
+    fn sliding_window_decays() {
+        let ad = AnomalyDetector::new(AnomalyConfig {
+            max_invalid_tokens: 4,
+            ..Default::default()
+        });
+        for i in 0..4 {
+            assert!(ad.record("s", Signal::InvalidToken, i).is_ok());
+        }
+        // Two windows later the history is gone.
+        assert!(ad.record("s", Signal::InvalidToken, 130_000).is_ok());
+    }
+}

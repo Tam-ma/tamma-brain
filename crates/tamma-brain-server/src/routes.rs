@@ -1,0 +1,414 @@
+//! Route table and seat-facing handlers.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use tamma_brain_core::{
+    auth::seat_key,
+    limits::Signal,
+    store::{AuditEvent, AuditKind, IdemKey, IdemOutcome, Op},
+    util::sha256,
+    CoreError,
+};
+use tamma_brain_protocol::{
+    limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
+    RegisterDeviceRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    IDEMPOTENT_REPLAY_HEADER,
+};
+use tower::ServiceBuilder;
+use tower_http::{
+    compression::CompressionLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    sensitive_headers::SetSensitiveRequestHeadersLayer,
+    timeout::TimeoutLayer,
+    trace::TraceLayer,
+};
+
+use crate::{
+    admin,
+    error::ApiError,
+    extract::{Authed, SeatGate, WireJson},
+    metrics,
+    state::AppState,
+};
+
+/// Admin publish bodies carry whole packs.
+pub const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn build_router(state: AppState) -> Router {
+    let seat_api = Router::new()
+        .route("/v1/devices/register", post(register_device))
+        .route("/v1/workflows/start", post(start_run))
+        .route("/v1/workflows/next-step", post(next_step))
+        .route("/v1/workflows/evaluate", post(evaluate))
+        .route("/v1/orc/decide", post(orc_decide))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    let admin_api = Router::new()
+        .route("/v1/admin/packs", get(admin::list))
+        .route("/v1/admin/packs/publish", post(admin::publish))
+        .route("/v1/admin/packs/activate", post(admin::activate))
+        .route("/v1/admin/packs/retire", post(admin::retire))
+        .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
+    let ops = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/metrics", get(metrics_text));
+
+    let sensitive: Arc<[HeaderName]> = Arc::from(vec![
+        header::AUTHORIZATION,
+        HeaderName::from_static(DPOP_HEADER),
+        HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
+    ]);
+    Router::new()
+        .merge(seat_api)
+        .merge(admin_api)
+        .merge(ops)
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
+        .layer(
+            ServiceBuilder::new()
+                .layer(SetSensitiveRequestHeadersLayer::from_shared(sensitive))
+                .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+                .layer(PropagateRequestIdLayer::x_request_id())
+                .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+                    let rid = req
+                        .headers()
+                        .get("x-request-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    // Path only (no query, no headers, no body).
+                    tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
+                }))
+                .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)))
+                .layer(CompressionLayer::new().gzip(true).zstd(true)),
+        )
+        .with_state(state)
+}
+
+async fn not_found() -> ApiError {
+    CoreError::NotFound("route".into()).into()
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn readyz(State(st): State<AppState>) -> Response {
+    if st.audit.is_healthy() && st.engine.registry().active().is_some() {
+        Json(serde_json::json!({"status": "ready"})).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "unavailable"})),
+        )
+            .into_response()
+    }
+}
+
+async fn metrics_text(State(st): State<AppState>) -> Response {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = st.audit.stats();
+    let body = st
+        .metrics
+        .render(s.written.load(Relaxed), s.dropped.load(Relaxed));
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+fn json_bytes(body: Arc<[u8]>, replay: bool) -> Response {
+    let mut resp = (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body.to_vec(),
+    )
+        .into_response();
+    if replay {
+        resp.headers_mut()
+            .insert(IDEMPOTENT_REPLAY_HEADER, HeaderValue::from_static("true"));
+    }
+    resp
+}
+
+fn encode<T: serde::Serialize>(v: &T) -> Result<Arc<[u8]>, ApiError> {
+    serde_json::to_vec(v)
+        .map(Arc::from)
+        .map_err(|e| CoreError::Internal(e.to_string()).into())
+}
+
+fn event(kind: AuditKind, tenant: &str, seat: &str, now: u64, detail: &'static str) -> AuditEvent {
+    AuditEvent {
+        at_ms: now,
+        kind,
+        tenant_id: tenant.into(),
+        seat_id: seat.into(),
+        run_id: None,
+        step_seq: None,
+        stage_id: None,
+        watermark_id: None,
+        detail,
+    }
+}
+
+/// Record an anomaly signal; converts a resulting block into a 429.
+fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError> {
+    st.anomaly.record(seat, s, now).map_err(|ms| {
+        st.metrics.anomaly_blocked();
+        ApiError::rate_limited(ms)
+    })
+}
+
+async fn register_device(
+    State(st): State<AppState>,
+    gate: SeatGate,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    WireJson(body): WireJson<RegisterDeviceRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let proof = headers.get(DPOP_HEADER).and_then(|v| v.to_str().ok());
+    let authorizer = headers
+        .get(DPOP_AUTHORIZER_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let resp = st
+        .auth
+        .register_device(
+            &gate.claims,
+            &gate.bearer,
+            proof,
+            authorizer,
+            method.as_str(),
+            uri.path(),
+            &body,
+            now,
+        )
+        .inspect_err(|_| st.metrics.auth_failure())?;
+    st.audit(event(
+        AuditKind::DeviceRegistered,
+        &gate.claims.tid,
+        &gate.claims.sub,
+        now,
+        "device_registered",
+    ));
+    Ok((StatusCode::CREATED, Json(resp)).into_response())
+}
+
+async fn start_run(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<StartRunRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = ctx.seat_key();
+    let idem = match &req.client_request_id {
+        Some(cid) => {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+            }
+            let scope_full = sha256(&[
+                ctx.tenant_id.as_bytes(),
+                b"\0",
+                ctx.seat_id.as_bytes(),
+                b"\0",
+                cid.as_bytes(),
+            ]);
+            let mut scope = [0u8; 16];
+            scope.copy_from_slice(&scope_full[..16]);
+            let key = IdemKey {
+                scope,
+                step_seq: 0,
+                op: Op::Start,
+            };
+            let fp = sha256(&[&encode(&req)?]);
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into())
+                }
+                IdemOutcome::Miss => Some((key, fp)),
+            }
+        }
+        None => None,
+    };
+    // Dummy-run harvesting detection.
+    signal(&st, &seat, Signal::RunStarted, now)?;
+    let resp = st.engine.start_run(&ctx, &req, now)?;
+    let body = encode(&resp)?;
+    if let Some((key, fp)) = idem {
+        if let IdemOutcome::Hit(existing) = st.idem.store(key, fp, body.clone(), now) {
+            return Ok(json_bytes(existing, true));
+        }
+    }
+    st.metrics.run_started();
+    st.audit(AuditEvent {
+        run_id: Some(resp.run_id.clone()),
+        step_seq: Some(resp.directive.step_seq),
+        stage_id: Some(resp.directive.stage_id.clone()),
+        watermark_id: Some(resp.directive.watermark_id.clone()),
+        ..event(
+            AuditKind::RunStarted,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "run_started",
+        )
+    });
+    Ok(json_bytes(body, false))
+}
+
+async fn next_step(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<NextStepRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
+    let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(e, CoreError::InvalidRunToken | CoreError::Forbidden(_)) {
+                signal(&st, &seat, Signal::InvalidToken, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let key = IdemKey {
+        scope: *claims.run_id.as_bytes(),
+        step_seq: req.step_seq,
+        op: Op::NextStep,
+    };
+    let fp = sha256(&[&encode(&req)?]);
+    match st.idem.lookup(&key, &fp, now) {
+        IdemOutcome::Hit(body) => {
+            st.metrics.idempotent_replay();
+            return Ok(json_bytes(body, true));
+        }
+        IdemOutcome::Conflict => {
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(
+                "a different receipt was already submitted for this step",
+            )
+            .into());
+        }
+        IdemOutcome::Miss => {}
+    }
+    if st
+        .idem
+        .high_water(&key.scope)
+        .is_some_and(|h| h >= req.step_seq)
+    {
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::StaleStep.into());
+    }
+    let run_id = claims.run_id.to_string();
+    let advanced = match st.engine.advance(claims, &req, now) {
+        Ok(a) => a,
+        Err(e) => {
+            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+                signal(&st, &seat, Signal::OutOfOrder, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let body = encode(&advanced.response)?;
+    match st.idem.store(key, fp, body.clone(), now) {
+        IdemOutcome::Miss => {}
+        IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+        IdemOutcome::Conflict => {
+            return Err(CoreError::Conflict(
+                "a different receipt was already submitted for this step",
+            )
+            .into())
+        }
+    }
+    let (kind, detail) = match &advanced.response.decision {
+        Decision::Execute(_) => (AuditKind::StepAdvanced, "execute"),
+        Decision::SpawnSubWorkflows(s) => {
+            st.metrics.children_spawned(s.children.len() as u64);
+            (AuditKind::ChildrenSpawned, "spawn_sub_workflows")
+        }
+        Decision::Complete(_) => (AuditKind::RunCompleted, "complete"),
+        Decision::Escalate(_) => (AuditKind::RunEscalated, "escalate"),
+        Decision::Halt(_) => (AuditKind::RunHalted, "halt"),
+    };
+    st.audit(AuditEvent {
+        run_id: Some(run_id),
+        step_seq: Some(req.step_seq),
+        stage_id: advanced.next_stage_id.clone(),
+        watermark_id: advanced.watermark_ids.first().cloned(),
+        ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
+    });
+    Ok(json_bytes(body, false))
+}
+
+async fn evaluate(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<EvaluateRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
+    let resp = st.engine.evaluate(&claims, &req)?;
+    st.audit(AuditEvent {
+        run_id: Some(claims.run_id.to_string()),
+        ..event(
+            AuditKind::Evaluated,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "evaluate",
+        )
+    });
+    Ok(Json(resp).into_response())
+}
+
+async fn orc_decide(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<OrcDecideRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
+    let resp = st.engine.orc_decide(&claims, &req)?;
+    st.audit(AuditEvent {
+        run_id: Some(claims.run_id.to_string()),
+        ..event(
+            AuditKind::OrcDecided,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "orc_decide",
+        )
+    });
+    Ok(Json(resp).into_response())
+}
+
+fn open_for_read(
+    st: &AppState,
+    ctx: &tamma_brain_core::auth::AuthContext,
+    sealed: &str,
+    now: u64,
+) -> Result<tamma_brain_core::token::RunClaims, ApiError> {
+    st.engine.open_bound(ctx, sealed, now).map_err(|e| {
+        if matches!(e, CoreError::InvalidRunToken | CoreError::Forbidden(_)) {
+            if let Err(blocked) = signal(st, &ctx.seat_key(), Signal::InvalidToken, now) {
+                return blocked;
+            }
+        }
+        e.into()
+    })
+}

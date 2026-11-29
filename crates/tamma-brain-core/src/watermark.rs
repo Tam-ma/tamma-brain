@@ -1,0 +1,332 @@
+//! Per-seat structural/lexical watermark for compiled briefs.
+//!
+//! Each brief ends with a "Working agreements" list of eight lines. Every line
+//! encodes four bits of a 32-bit HMAC tag derived from `(tenant, seat, step)`:
+//!
+//! | bit | carrier            | variants                 |
+//! |-----|--------------------|--------------------------|
+//! | 0   | list marker        | `-` / `*`                |
+//! | 1   | emphasis delimiter | `**label**` / `__label__`|
+//! | 2-3 | phrasing           | four equivalent sentences|
+//!
+//! All variants render identically (or equivalently) in markdown, contain no
+//! invisible characters and never touch code blocks. Lines are located by
+//! label, so the mark survives reordering, re-indentation and reflowing.
+//!
+//! Attribution is a server-side lookup: the extracted tag selects candidate
+//! ledger entries, and each candidate is confirmed by recomputing the HMAC
+//! with the server key. Without the key a tag can be neither forged nor
+//! linked to a seat.
+
+use dashmap::DashMap;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+use crate::util::b64e;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const LINES: [(&str, [&str; 4]); 8] = [
+    (
+        "Scope",
+        [
+            "Stay within the scope of this work order.",
+            "Keep the work inside this work order's scope.",
+            "Limit changes to what this work order asks for.",
+            "Do not expand beyond the scope of this work order.",
+        ],
+    ),
+    (
+        "Evidence",
+        [
+            "Back each claim with concrete evidence.",
+            "Support every claim with concrete evidence.",
+            "Cite concrete evidence for each claim.",
+            "Provide concrete evidence for your claims.",
+        ],
+    ),
+    (
+        "Tests",
+        [
+            "Run the relevant tests before reporting.",
+            "Execute the relevant tests before you report.",
+            "Report only after running the relevant tests.",
+            "Make sure the relevant tests ran before reporting.",
+        ],
+    ),
+    (
+        "Style",
+        [
+            "Follow the conventions already used in the codebase.",
+            "Match the existing conventions of the codebase.",
+            "Keep to the codebase's established conventions.",
+            "Use the conventions the codebase already follows.",
+        ],
+    ),
+    (
+        "Safety",
+        [
+            "Avoid destructive operations without confirmation.",
+            "Do not run destructive operations unconfirmed.",
+            "Ask before any destructive operation.",
+            "Confirm before performing destructive operations.",
+        ],
+    ),
+    (
+        "Secrets",
+        [
+            "Never print or commit credentials.",
+            "Do not print or commit credentials.",
+            "Keep credentials out of output and commits.",
+            "Credentials must never be printed or committed.",
+        ],
+    ),
+    (
+        "Reporting",
+        [
+            "Report the outcome in the step receipt.",
+            "Summarise the outcome in the step receipt.",
+            "Record the outcome in the step receipt.",
+            "Put the outcome in the step receipt.",
+        ],
+    ),
+    (
+        "Handoff",
+        [
+            "Leave the workspace in a consistent state.",
+            "Hand off with the workspace in a consistent state.",
+            "Make sure the workspace is consistent at handoff.",
+            "End the step with a consistent workspace.",
+        ],
+    ),
+];
+
+const HEADING: &str = "## Working agreements";
+
+/// Who a brief was issued to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribution {
+    pub tenant_id: String,
+    pub seat_id: String,
+    pub step_id: String,
+    pub issued_at_ms: u64,
+    pub watermark_id: String,
+}
+
+pub struct Watermarker {
+    mac: HmacSha256,
+    ledger: DashMap<u32, Vec<Attribution>>,
+    ledger_cap_per_tag: usize,
+}
+
+impl std::fmt::Debug for Watermarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Watermarker")
+            .field("ledger_tags", &self.ledger.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Watermarker {
+    /// `material` must be at least 32 bytes.
+    pub fn new(material: &[u8]) -> Option<Self> {
+        if material.len() < 32 {
+            return None;
+        }
+        Some(Self {
+            mac: HmacSha256::new_from_slice(material).ok()?,
+            ledger: DashMap::new(),
+            ledger_cap_per_tag: 64,
+        })
+    }
+
+    /// Random key (development and tests).
+    pub fn generate() -> Self {
+        let material: [u8; 32] = rand::random();
+        Self {
+            mac: HmacSha256::new_from_slice(&material)
+                .unwrap_or_else(|_| unreachable!("hmac accepts any length")),
+            ledger: DashMap::new(),
+            ledger_cap_per_tag: 64,
+        }
+    }
+
+    fn digest(&self, domain: &[u8], tenant: &str, seat: &str, step: &str) -> [u8; 32] {
+        let mut m = self.mac.clone();
+        m.update(domain);
+        for part in [tenant, seat, step] {
+            m.update(&(part.len() as u32).to_le_bytes());
+            m.update(part.as_bytes());
+        }
+        m.finalize().into_bytes().into()
+    }
+
+    pub fn tag(&self, tenant: &str, seat: &str, step: &str) -> u32 {
+        let d = self.digest(b"wm-tag", tenant, seat, step);
+        u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+    }
+
+    /// Opaque handle exposed to the client; unrelated to the embedded bits.
+    pub fn watermark_id(&self, tenant: &str, seat: &str, step: &str) -> String {
+        let d = self.digest(b"wm-id", tenant, seat, step);
+        format!("wm_{}", b64e(&d[..12]))
+    }
+
+    /// Render the watermarked agreements block and record attribution.
+    pub fn embed(&self, tenant: &str, seat: &str, step: &str, now_ms: u64) -> (String, String) {
+        let tag = self.tag(tenant, seat, step);
+        let id = self.watermark_id(tenant, seat, step);
+        let mut entry = self.ledger.entry(tag).or_default();
+        if !entry
+            .iter()
+            .any(|a| a.step_id == step && a.seat_id == seat && a.tenant_id == tenant)
+        {
+            if entry.len() >= self.ledger_cap_per_tag {
+                entry.remove(0);
+            }
+            entry.push(Attribution {
+                tenant_id: tenant.into(),
+                seat_id: seat.into(),
+                step_id: step.into(),
+                issued_at_ms: now_ms,
+                watermark_id: id.clone(),
+            });
+        }
+        drop(entry);
+        (render(tag), id)
+    }
+
+    /// Recover the seat a (possibly reformatted) leaked brief was issued to.
+    pub fn attribute(&self, text: &str) -> Option<Attribution> {
+        let tag = extract(text)?;
+        let candidates = self.ledger.get(&tag)?;
+        candidates
+            .iter()
+            .rev()
+            .find(|a| self.tag(&a.tenant_id, &a.seat_id, &a.step_id) == tag)
+            .cloned()
+    }
+
+    /// Drop ledger entries older than `cutoff_ms` (persist via the audit sink first).
+    pub fn purge_before(&self, cutoff_ms: u64) {
+        self.ledger.retain(|_, v| {
+            v.retain(|a| a.issued_at_ms >= cutoff_ms);
+            !v.is_empty()
+        });
+    }
+}
+
+/// Render the agreements block for a tag.
+pub fn render(tag: u32) -> String {
+    let mut out = String::with_capacity(700);
+    out.push_str(HEADING);
+    out.push_str("\n\n");
+    for (i, (label, phrases)) in LINES.iter().enumerate() {
+        let nibble = (tag >> (4 * i)) & 0xF;
+        let bullet = if nibble & 1 == 0 { '-' } else { '*' };
+        let emph = if nibble & 2 == 0 { "**" } else { "__" };
+        let phrase = phrases[(nibble >> 2) as usize];
+        out.push(bullet);
+        out.push(' ');
+        out.push_str(emph);
+        out.push_str(label);
+        out.push_str(emph);
+        out.push_str(": ");
+        out.push_str(phrase);
+        out.push('\n');
+    }
+    out
+}
+
+/// Recover the 32-bit tag from text containing an agreements block.
+pub fn extract(text: &str) -> Option<u32> {
+    let mut nibbles: [Option<u32>; 8] = [None; 8];
+    for raw in text.lines() {
+        let line = raw.trim();
+        let (bullet_bit, rest) = match line.as_bytes().first() {
+            Some(b'-') => (0u32, &line[1..]),
+            Some(b'*') if !line.starts_with("**") => (1u32, &line[1..]),
+            _ => continue,
+        };
+        let rest = rest.trim_start();
+        let (emph_bit, delim) = if rest.starts_with("**") {
+            (0u32, "**")
+        } else if rest.starts_with("__") {
+            (2u32, "__")
+        } else {
+            continue;
+        };
+        let rest = &rest[2..];
+        let Some(end) = rest.find(delim) else {
+            continue;
+        };
+        let label = &rest[..end];
+        let Some(i) = LINES.iter().position(|(l, _)| *l == label) else {
+            continue;
+        };
+        let body = rest[end + 2..].trim_start_matches(':');
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(p) = LINES[i].1.iter().position(|ph| *ph == body) else {
+            continue;
+        };
+        nibbles[i] = Some(bullet_bit | emph_bit | ((p as u32) << 2));
+    }
+    let mut tag = 0u32;
+    for (i, n) in nibbles.iter().enumerate() {
+        tag |= (*n)? << (4 * i);
+    }
+    Some(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_extract_roundtrip_all_bits() {
+        for tag in [0u32, u32::MAX, 0xDEAD_BEEF, 0x1234_5678, 0x8000_0001] {
+            assert_eq!(extract(&render(tag)), Some(tag));
+        }
+    }
+
+    #[test]
+    fn attribution_survives_reformatting() {
+        let wm = Watermarker::generate();
+        let (block, id) = wm.embed("tenant-a", "seat-7", "stp_abc", 1);
+        assert!(id.starts_with("wm_"));
+        let brief = format!("# Work order\n\nDo things.\n\n{block}");
+        // Reverse line order, indent, double spaces, CRLF.
+        let mangled: String = brief
+            .lines()
+            .rev()
+            .map(|l| format!("   {}\r\n", l.replace(' ', "  ")))
+            .collect();
+        let a = wm.attribute(&mangled).expect("attributed");
+        assert_eq!(
+            (a.tenant_id.as_str(), a.seat_id.as_str(), a.step_id.as_str()),
+            ("tenant-a", "seat-7", "stp_abc")
+        );
+    }
+
+    #[test]
+    fn different_seats_get_different_marks_and_foreign_keys_cannot_attribute() {
+        let wm = Watermarker::generate();
+        let (a, _) = wm.embed("t", "seat-1", "stp_1", 1);
+        let (b, _) = wm.embed("t", "seat-2", "stp_1", 1);
+        assert_ne!(a, b);
+        let other = Watermarker::generate();
+        assert!(other.attribute(&a).is_none());
+    }
+
+    #[test]
+    fn no_invisible_characters() {
+        let block = render(0xFFFF_FFFF);
+        assert!(block.chars().all(|c| c == '\n' || !c.is_control()));
+        assert!(
+            block.is_ascii()
+                || block
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c.is_ascii() || c == '\u{2019}')
+        );
+    }
+}
