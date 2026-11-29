@@ -1,0 +1,162 @@
+name: Deploy Hetzner K3s Stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target GitHub Environment (staging or production)"
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+      brain_image_tag:
+        description: "tamma-brain image tag on ghcr.io/tam-ma/tamma-brain"
+        required: true
+        default: "0.1.0"
+        type: string
+      elsa_image_tag:
+        description: "tamma-elsa-server image tag on ghcr.io/tam-ma/tamma-elsa-server"
+        required: true
+        default: "0.1.0"
+        type: string
+      apply_tofu:
+        description: "Run OpenTofu apply for Hetzner infrastructure before K8s rollout"
+        required: false
+        default: false
+        type: boolean
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: deploy-hetzner-${{ inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+jobs:
+  tofu-apply:
+    name: OpenTofu Hetzner Infra
+    if: github.event_name == 'workflow_dispatch' && inputs.apply_tofu == true
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "1.8.8"
+
+      - name: Apply Hetzner Cloud OpenTofu module
+        working-directory: deploy/hetzner/tofu
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+          TF_VAR_origin_cert_pem: ${{ secrets.TAMMA_ORIGIN_CERT }}
+          TF_VAR_origin_key_pem: ${{ secrets.TAMMA_ORIGIN_KEY }}
+          TF_ENCRYPTION_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HCLOUD_TOKEN" ] || [ -z "$TF_ENCRYPTION_PASSPHRASE" ]; then
+            echo "::error::Missing required secrets: HCLOUD_TOKEN and TOFU_STATE_PASSPHRASE"
+            exit 1
+          fi
+          tofu init -input=false
+          tofu apply -input=false -auto-approve
+
+  deploy-k8s:
+    name: Rollout K8s Manifests (${{ inputs.environment || 'staging' }})
+    needs: [tofu-apply]
+    if: >-
+      always() &&
+      (needs.tofu-apply.result == 'success' || needs.tofu-apply.result == 'skipped') &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    environment: ${{ inputs.environment || 'staging' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check cluster credentials
+        id: creds
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBECONFIG_B64" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::KUBECONFIG_B64 secret is required in the target environment."
+              exit 1
+            fi
+            echo "::notice::KUBECONFIG_B64 is not configured yet; skipping automatic cluster rollout."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install kubectl and kustomize
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl" -o /usr/local/bin/kubectl
+          chmod +x /usr/local/bin/kubectl
+
+      - name: Apply Kustomize manifests and verify rollouts
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
+          ELSA_TAG: ${{ inputs.elsa_image_tag || 'latest' }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          KCFG="$(mktemp)"
+          trap 'rm -f "$KCFG"' EXIT
+          printf '%s' "$KUBECONFIG_B64" | base64 -d > "$KCFG"
+          chmod 600 "$KCFG"
+          export KUBECONFIG="$KCFG"
+
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "$RUN_SHA" ]; then
+            BRAIN_TAG="sha-${RUN_SHA:0:7}"
+          fi
+
+          # Pin image tags cleanly in a temporary copy so tracked manifests stay untouched.
+          TMP_K8S="$(mktemp -d)"
+          trap 'rm -rf "$KCFG" "$TMP_K8S"' EXIT
+          cp -R deploy/hetzner/k8s/. "$TMP_K8S/"
+          python3 - "$TMP_K8S/kustomization.yaml" "$BRAIN_TAG" "$ELSA_TAG" <<'PY'
+          import sys
+          path, brain_tag, elsa_tag = sys.argv[1], sys.argv[2], sys.argv[3]
+          lines = open(path, encoding="utf-8").read().splitlines()
+          out = []
+          current = None
+          for line in lines:
+              stripped = line.strip()
+              if stripped.startswith("- name: tamma-brain-server"):
+                  current = "brain"
+              elif stripped.startswith("- name: tamma-elsa-server"):
+                  current = "elsa"
+              elif stripped.startswith("newTag:") and current == "brain":
+                  indent = line[:len(line) - len(line.lstrip())]
+                  line = f'{indent}newTag: "{brain_tag}"'
+                  current = None
+              elif stripped.startswith("newTag:") and current == "elsa":
+                  indent = line[:len(line) - len(line.lstrip())]
+                  line = f'{indent}newTag: "{elsa_tag}"'
+                  current = None
+              out.append(line)
+          open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+          PY
+
+          kubectl apply -k "$TMP_K8S"
+          kubectl -n tamma-edge rollout status deployment/gateway --timeout=300s
+          kubectl -n tamma-desktop rollout status statefulset/desktop-cell --timeout=300s
+          kubectl -n tamma-saas rollout status statefulset/saas-cell --timeout=300s
