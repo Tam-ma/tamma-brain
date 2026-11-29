@@ -22,13 +22,14 @@ use std::{
     },
 };
 
+use axum::http::StatusCode;
 use axum::{
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode, Uri},
+    body::{to_bytes, Body},
+    extract::{DefaultBodyLimit, Request, State},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellServiceKey, SignedRequest};
@@ -46,6 +47,13 @@ use tamma_brain_protocol::{
 use super::{Clock, BASE_MS};
 
 pub const MOCK_BRIEF_MARKER: &str = "Elsa activity brief";
+
+/// Same bound the gateway applies to client bodies.
+const MAX_BODY_BYTES: usize = tamma_brain_protocol::limits::MAX_BODY_BYTES;
+
+/// Tenant id whose HMAC signature the middleware has verified.
+#[derive(Debug, Clone)]
+struct VerifiedTenant(String);
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -98,10 +106,12 @@ impl MockCell {
             fail_with: AtomicU16::new(0),
         });
         let app = Router::new()
-            .route(PATH_START, post(handle))
-            .route(PATH_NEXT_STEP, post(handle))
-            .route(PATH_EVALUATE, post(handle))
-            .route(PATH_ORC_DECIDE, post(handle))
+            .route(PATH_START, post(start))
+            .route(PATH_NEXT_STEP, post(next))
+            .route(PATH_EVALUATE, post(evaluate))
+            .route(PATH_ORC_DECIDE, post(orc_decide))
+            .layer(middleware::from_fn_with_state(inner.clone(), verify))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -173,13 +183,19 @@ fn reject(inner: &Inner, status: StatusCode) -> Response {
     (status, Json(json!({"error": "refused"}))).into_response()
 }
 
-async fn handle(
-    State(inner): State<Arc<Inner>>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+/// Service-auth middleware: enforce pool/cell headers and the HMAC
+/// signature over the exact body bytes, then re-attach the body for the
+/// typed `Json<T>` handlers.
+async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let h = |n: &str| {
+        parts
+            .headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
     // Pool enforcement first: a cell only ever serves its own pool.
     if h(HEADER_POOL) != inner.pool.as_str() || h(HEADER_CELL_ID) != inner.cell_id {
         return reject(&inner, StatusCode::FORBIDDEN);
@@ -187,81 +203,101 @@ async fn handle(
     let Ok(ts) = h(HEADER_TS).parse::<u64>() else {
         return reject(&inner, StatusCode::UNAUTHORIZED);
     };
+    let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
+        return reject(&inner, StatusCode::PAYLOAD_TOO_LARGE);
+    };
     let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
-    let path = uri.path().to_string();
-    let tenant = h(HEADER_TENANT_ID).to_string();
+    let tenant = h(HEADER_TENANT_ID);
     let signed = SignedRequest {
-        method: "POST",
-        path: &path,
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
         pool: inner.pool,
         cell_id: &inner.cell_id,
         tenant_id: &tenant,
-        body: &body,
+        body: &bytes,
     };
-    if !inner.key.verify(&signed, ts, h(HEADER_SIG), now, 30_000) {
+    if !inner.key.verify(&signed, ts, &h(HEADER_SIG), now, 30_000) {
         return reject(&inner, StatusCode::UNAUTHORIZED);
     }
-    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    parts.extensions.insert(VerifiedTenant(tenant));
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
+}
+
+/// Record a verified, typed request; returns an injected failure if armed.
+fn record<T: serde::Serialize>(
+    inner: &Inner,
+    path: &str,
+    tenant: &str,
+    req: &T,
+) -> Option<Response> {
     inner.hits.lock().expect("lock").push(Hit {
-        path: path.clone(),
-        tenant_id: tenant.clone(),
-        body: value,
+        path: path.into(),
+        tenant_id: tenant.into(),
+        body: serde_json::to_value(req).unwrap_or(Value::Null),
     });
-    let fail = inner.fail_with.swap(0, Ordering::Relaxed);
-    if fail != 0 {
-        return StatusCode::from_u16(fail)
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            .into_response();
+    match inner.fail_with.swap(0, Ordering::Relaxed) {
+        0 => None,
+        code => Some(
+            StatusCode::from_u16(code)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+                .into_response(),
+        ),
     }
-    match path.as_str() {
-        PATH_START => start(&inner, &body, &tenant),
-        PATH_NEXT_STEP => next(&inner, &body, &tenant),
-        PATH_EVALUATE => {
-            let Ok(req) = serde_json::from_slice::<InternalCellEvaluateRequest>(&body) else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            if req.caller.tenant_id != tenant
-                || !known(&inner, &req.elsa_instance_id, &req.bookmark_token)
-            {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            Json(EvaluateResponse {
-                protocol_version: "cell".into(),
-                kind: req.kind,
-                verdict: GateVerdict::Pass,
-                score: 0.8,
-                proceed_autonomously: true,
-                findings: vec![],
-            })
-            .into_response()
-        }
-        PATH_ORC_DECIDE => {
-            let Ok(req) = serde_json::from_slice::<InternalCellOrcRequest>(&body) else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            if !known(&inner, &req.elsa_instance_id, &req.bookmark_token) {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            let stage = inner
-                .instances
-                .lock()
-                .expect("lock")
-                .get(&req.elsa_instance_id)
-                .map(|i| i.stage.clone())
-                .unwrap_or_default();
-            Json(OrcDecideResponse {
-                protocol_version: "cell".into(),
-                stage_id: stage,
-                role: Role::Implementer,
-                tier: ModelTier::Balanced,
-                selection: None,
-                fallbacks: vec![],
-                rationale_code: "elsa_policy".into(),
-            })
-            .into_response()
-        }
-        _ => StatusCode::NOT_FOUND.into_response(),
+}
+
+async fn evaluate(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellEvaluateRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_EVALUATE, &tenant, &req) {
+        return fail;
     }
+    if req.caller.tenant_id != tenant || !known(&inner, &req.elsa_instance_id, &req.bookmark_token)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    Json(EvaluateResponse {
+        protocol_version: "cell".into(),
+        kind: req.kind,
+        verdict: GateVerdict::Pass,
+        score: 0.8,
+        proceed_autonomously: true,
+        findings: vec![],
+    })
+    .into_response()
+}
+
+async fn orc_decide(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellOrcRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_ORC_DECIDE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || !known(&inner, &req.elsa_instance_id, &req.bookmark_token)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let stage = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .map(|i| i.stage.clone())
+        .unwrap_or_default();
+    Json(OrcDecideResponse {
+        protocol_version: "cell".into(),
+        stage_id: stage,
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        selection: None,
+        fallbacks: vec![],
+        rationale_code: "elsa_policy".into(),
+    })
+    .into_response()
 }
 
 fn known(inner: &Inner, instance: &str, bookmark: &str) -> bool {
@@ -300,10 +336,15 @@ fn respond(id: String, bookmark: String, decision: InternalCellDecision) -> Resp
     .into_response()
 }
 
-fn start(inner: &Inner, body: &[u8], tenant: &str) -> Response {
-    let Ok(req) = serde_json::from_slice::<InternalCellStartRequest>(body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
+async fn start(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellStartRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
+        return fail;
+    }
+    let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -326,10 +367,15 @@ fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     i.bookmark.clone()
 }
 
-fn next(inner: &Inner, body: &[u8], tenant: &str) -> Response {
-    let Ok(req) = serde_json::from_slice::<InternalCellNextStepRequest>(body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
+async fn next(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellNextStepRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_NEXT_STEP, &tenant, &req) {
+        return fail;
+    }
+    let inner = &*inner;
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
