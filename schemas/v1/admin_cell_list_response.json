@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdminCellListResponse",
+  "type": "object",
+  "required": [
+    "cells"
+  ],
+  "properties": {
+    "cells": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CellInfo"
+      }
+    }
+  },
+  "definitions": {
+    "CellInfo": {
+      "description": "One Elsa cell. A cell belongs to exactly one pool for its lifetime.",
+      "type": "object",
+      "required": [
+        "base_url",
+        "cell_id",
+        "pool",
+        "status",
+        "weight"
+      ],
+      "properties": {
+        "base_url": {
+          "description": "Internal base URL of the cell's `Tamma.ElsaServer` (`/internal/brain/v1/*` is appended).",
+          "type": "string"
+        },
+        "cell_id": {
+          "type": "string"
+        },
+        "max_tenants": {
+          "description": "Maximum pinned tenants; `0` = unlimited.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "pool": {
+          "$ref": "#/definitions/CellPool"
+        },
+        "region": {
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/CellStatus"
+        },
+        "weight": {
+          "description": "Relative capacity weight (`>= 1`).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    },
+    "CellStatus": {
+      "description": "Lifecycle of an Elsa cell inside its pool.",
+      "oneOf": [
+        {
+          "description": "Accepts new tenants and new runs.",
+          "type": "string",
+          "enum": [
+            "active"
+          ]
+        },
+        {
+          "description": "No new runs; in-flight runs pinned here continue until completion.",
+          "type": "string",
+          "enum": [
+            "draining"
+          ]
+        },
+        {
+          "description": "Unreachable; pinned runs receive `503 CELL.UNAVAILABLE`.",
+          "type": "string",
+          "enum": [
+            "offline"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -33,6 +33,12 @@ pub enum CoreError {
     Conflict(&'static str),
     #[error("rate limited")]
     RateLimited { retry_after_ms: u64 },
+    #[error("run token is pinned to a different cell pool")]
+    PoolMismatch,
+    #[error("workflow cell unavailable")]
+    CellUnavailable { retry_after_ms: u64 },
+    #[error("workflow cell returned an invalid response")]
+    CellUpstream(String),
     #[error("pack error: {0}")]
     Pack(String),
     #[error("internal error")]
@@ -54,6 +60,9 @@ impl CoreError {
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
+            CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
+            CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
+            CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
             CoreError::Pack(_) | CoreError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -65,11 +74,16 @@ impl CoreError {
             CoreError::Unauthorized(_)
             | CoreError::InvalidRunToken
             | CoreError::RunTokenExpired => 401,
-            CoreError::Forbidden(_) | CoreError::Replay | CoreError::EntitlementRequired => 403,
+            CoreError::Forbidden(_)
+            | CoreError::Replay
+            | CoreError::EntitlementRequired
+            | CoreError::PoolMismatch => 403,
             CoreError::NotFound(_) => 404,
             CoreError::VersionRetired => 410,
             CoreError::StaleStep | CoreError::Conflict(_) => 409,
             CoreError::RateLimited { .. } => 429,
+            CoreError::CellUpstream(_) => 502,
+            CoreError::CellUnavailable { .. } => 503,
             CoreError::Pack(_) | CoreError::Internal(_) => 500,
         }
     }
@@ -78,13 +92,16 @@ impl CoreError {
     pub fn to_wire(&self, request_id: Option<String>) -> BrainError {
         let message = match self {
             CoreError::Pack(_) | CoreError::Internal(_) => "internal error".to_string(),
+            // Upstream detail stays in server logs.
+            CoreError::CellUpstream(_) => "workflow cell returned an invalid response".to_string(),
             other => other.to_string(),
         };
         BrainError {
             code: self.code(),
             message,
             retry_after_ms: match self {
-                CoreError::RateLimited { retry_after_ms } => Some(*retry_after_ms),
+                CoreError::RateLimited { retry_after_ms }
+                | CoreError::CellUnavailable { retry_after_ms } => Some(*retry_after_ms),
                 _ => None,
             },
             request_id,

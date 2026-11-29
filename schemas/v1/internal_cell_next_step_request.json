@@ -1,0 +1,258 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellNextStepRequest",
+  "description": "Resume a bookmarked instance with the client's step receipt.",
+  "type": "object",
+  "required": [
+    "bookmark_token",
+    "caller",
+    "elsa_instance_id",
+    "receipt",
+    "run_id",
+    "stage_id",
+    "step_seq"
+  ],
+  "properties": {
+    "bookmark_token": {
+      "type": "string"
+    },
+    "caller": {
+      "$ref": "#/definitions/InternalCaller"
+    },
+    "children": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/InternalChildResult"
+      }
+    },
+    "elsa_instance_id": {
+      "type": "string"
+    },
+    "receipt": {
+      "description": "Client receipt with `child_summaries` removed (the gateway verifies completion proofs itself and forwards `children` instead).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/StepReceipt"
+        }
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "stage_id": {
+      "type": "string"
+    },
+    "step_seq": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    },
+    "ChildOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "escalated",
+        "halted"
+      ]
+    },
+    "ChildRunSummary": {
+      "description": "Completion receipt of a child run, returned to the parent at fan-in.\n\n`completion_proof` is the child's final `run_token` (from the terminal `next-step` response). The brain authenticates it and trusts only the values sealed inside; the other fields must agree with it.",
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "completion_proof",
+        "outcome"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "completion_proof": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/definitions/ChildOutcome"
+        }
+      }
+    },
+    "DocumentKind": {
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
+    "InternalCaller": {
+      "description": "Verified caller identity forwarded to the cell.",
+      "type": "object",
+      "required": [
+        "pool",
+        "seat_id",
+        "seat_tier",
+        "tenant_id"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/definitions/CellPool"
+        },
+        "seat_id": {
+          "type": "string"
+        },
+        "seat_tier": {
+          "$ref": "#/definitions/SeatTier"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalChildResult": {
+      "description": "Verified completion of a child instance, forwarded at fan-in.",
+      "type": "object",
+      "required": [
+        "elsa_instance_id",
+        "outcome"
+      ],
+      "properties": {
+        "elsa_instance_id": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/definitions/ChildOutcome"
+        }
+      }
+    },
+    "ReceiptStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "needs_revision",
+        "blocked"
+      ]
+    },
+    "SeatTier": {
+      "description": "Commercial seat tier, carried in the verified seat token.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pro",
+            "team",
+            "enterprise"
+          ]
+        },
+        {
+          "description": "Free seats run Basic Local Orc on Desktop and never use the Brain.",
+          "type": "string",
+          "enum": [
+            "free"
+          ]
+        }
+      ]
+    },
+    "StepReceipt": {
+      "description": "Compact outcome report for the step that was just executed.",
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "child_summaries": {
+          "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ChildRunSummary"
+          }
+        },
+        "documents": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DocumentSummary"
+          }
+        },
+        "lint_passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_approved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ReceiptStatus"
+        },
+        "tests_passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

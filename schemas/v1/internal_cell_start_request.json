@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellStartRequest",
+  "description": "Start a workflow instance on the cell.",
+  "type": "object",
+  "required": [
+    "caller",
+    "issue",
+    "run_id",
+    "workflow_id"
+  ],
+  "properties": {
+    "caller": {
+      "$ref": "#/definitions/InternalCaller"
+    },
+    "issue": {
+      "$ref": "#/definitions/IssueContext"
+    },
+    "run_id": {
+      "description": "Gateway run id (opaque to the cell; for correlation only).",
+      "type": "string"
+    },
+    "workflow_id": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    },
+    "InternalCaller": {
+      "description": "Verified caller identity forwarded to the cell.",
+      "type": "object",
+      "required": [
+        "pool",
+        "seat_id",
+        "seat_tier",
+        "tenant_id"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/definitions/CellPool"
+        },
+        "seat_id": {
+          "type": "string"
+        },
+        "seat_tier": {
+          "$ref": "#/definitions/SeatTier"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      }
+    },
+    "IssueContext": {
+      "description": "Compact, client-supplied description of the work item.",
+      "type": "object",
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "labels": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "language": {
+          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "SeatTier": {
+      "description": "Commercial seat tier, carried in the verified seat token.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pro",
+            "team",
+            "enterprise"
+          ]
+        },
+        {
+          "description": "Free seats run Basic Local Orc on Desktop and never use the Brain.",
+          "type": "string",
+          "enum": [
+            "free"
+          ]
+        }
+      ]
+    }
+  }
+}

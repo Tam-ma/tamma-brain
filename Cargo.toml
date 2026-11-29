@@ -48,6 +48,8 @@ tower-http = { version = "0.6", features = ["compression-gzip", "compression-zst
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
 http-body-util = "0.1"
+# Gateway → Elsa cell client: rustls only (no OpenSSL), HTTP/2 capable.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 tempfile = "3"
 
 # Crypto in unoptimised test builds is ~30x slower; optimise dependencies even in

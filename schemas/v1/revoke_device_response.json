@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RevokeDeviceResponse",
+  "type": "object",
+  "required": [
+    "revoked"
+  ],
+  "properties": {
+    "revoked": {
+      "description": "`true` if an active device was revoked by this call; `false` if the seat has no such active device (unknown or already revoked).",
+      "type": "boolean"
+    }
+  }
+}

@@ -14,13 +14,14 @@ use tamma_brain_core::{
     auth::seat_key,
     limits::Signal,
     store::{AuditEvent, AuditKind, IdemKey, IdemOutcome, Op},
+    util::is_valid_id,
     util::sha256,
     CoreError,
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    IDEMPOTENT_REPLAY_HEADER,
+    RegisterDeviceRequest, RevokeDeviceRequest, RevokeDeviceResponse, StartRunRequest,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -33,8 +34,9 @@ use tower_http::{
 
 use crate::{
     admin,
+    backend::BackendKind,
     error::ApiError,
-    extract::{Authed, SeatGate, WireJson},
+    extract::{Authed, RevokeCaller, SeatGate, WireJson},
     metrics,
     state::AppState,
 };
@@ -45,6 +47,7 @@ pub const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub fn build_router(state: AppState) -> Router {
     let seat_api = Router::new()
         .route("/v1/devices/register", post(register_device))
+        .route("/v1/devices/revoke", post(revoke_device))
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/evaluate", post(evaluate))
@@ -55,6 +58,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/packs/publish", post(admin::publish))
         .route("/v1/admin/packs/activate", post(admin::activate))
         .route("/v1/admin/packs/retire", post(admin::retire))
+        .route("/v1/admin/cells", get(admin::list_cells))
+        .route("/v1/admin/cells/register", post(admin::register_cell))
+        .route("/v1/admin/cells/drain", post(admin::drain_cell))
+        .route("/v1/admin/cells/offline", post(admin::offline_cell))
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
     let ops = Router::new()
         .route("/healthz", get(healthz))
@@ -101,7 +108,15 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(State(st): State<AppState>) -> Response {
-    if st.audit.is_healthy() && st.engine.registry().active().is_some() {
+    let backend_ready = match st.backend.kind() {
+        BackendKind::Pack => st.engine.registry().active().is_some(),
+        BackendKind::ElsaCells => st
+            .cells
+            .list_cells()
+            .iter()
+            .any(|c| c.status == tamma_brain_protocol::admin::CellStatus::Active),
+    };
+    if st.audit.is_healthy() && backend_ready {
         Json(serde_json::json!({"status": "ready"})).into_response()
     } else {
         (
@@ -201,6 +216,63 @@ async fn register_device(
     Ok((StatusCode::CREATED, Json(resp)).into_response())
 }
 
+fn cell_failure(st: &AppState, e: &CoreError) {
+    if matches!(
+        e,
+        CoreError::CellUnavailable { .. } | CoreError::CellUpstream(_)
+    ) {
+        st.metrics.cell_failure();
+    }
+}
+
+/// Revoke a lost/compromised device. Seat callers may only revoke devices of
+/// their own seat; the admin bearer may revoke any seat's device.
+async fn revoke_device(
+    State(st): State<AppState>,
+    caller: RevokeCaller,
+    WireJson(body): WireJson<RevokeDeviceRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    if !is_valid_id(&body.device_id) {
+        return Err(CoreError::BadRequest("invalid device_id".into()).into());
+    }
+    let (tenant, seat) = match caller {
+        RevokeCaller::Admin => match (body.tenant_id, body.seat_id) {
+            (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => (t, s),
+            _ => {
+                return Err(CoreError::BadRequest(
+                    "admin revocation requires tenant_id and seat_id".into(),
+                )
+                .into())
+            }
+        },
+        RevokeCaller::Seat(ctx) => {
+            let foreign = body
+                .tenant_id
+                .as_deref()
+                .is_some_and(|t| t != ctx.tenant_id)
+                || body.seat_id.as_deref().is_some_and(|s| s != ctx.seat_id);
+            if foreign {
+                st.metrics.auth_failure();
+                return Err(CoreError::Forbidden("cannot revoke a device of another seat").into());
+            }
+            (ctx.tenant_id, ctx.seat_id)
+        }
+    };
+    let revoked = st.auth.devices.revoke(&tenant, &seat, &body.device_id);
+    if revoked {
+        st.metrics.device_revoked();
+        st.audit(event(
+            AuditKind::DeviceRevoked,
+            &tenant,
+            &seat,
+            now,
+            "device_revoked",
+        ));
+    }
+    Ok(Json(RevokeDeviceResponse { revoked }).into_response())
+}
+
 async fn start_run(
     State(st): State<AppState>,
     Authed(ctx): Authed,
@@ -246,7 +318,11 @@ async fn start_run(
     };
     // Dummy-run harvesting detection.
     signal(&st, &seat, Signal::RunStarted, now)?;
-    let resp = st.engine.start_run(&ctx, &req, now)?;
+    let resp = st
+        .backend
+        .start(&ctx, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
     let body = encode(&resp)?;
     if let Some((key, fp)) = idem {
         if let IdemOutcome::Hit(existing) = st.idem.store(key, fp, body.clone(), now) {
@@ -280,7 +356,10 @@ async fn next_step(
     let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
         Ok(c) => c,
         Err(e) => {
-            if matches!(e, CoreError::InvalidRunToken | CoreError::Forbidden(_)) {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
                 signal(&st, &seat, Signal::InvalidToken, now)?;
             }
             return Err(e.into());
@@ -315,9 +394,10 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let advanced = match st.engine.advance(claims, &req, now) {
+    let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
+            cell_failure(&st, &e);
             if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
                 signal(&st, &seat, Signal::OutOfOrder, now)?;
             }
@@ -362,7 +442,11 @@ async fn evaluate(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
-    let resp = st.engine.evaluate(&claims, &req)?;
+    let resp = st
+        .backend
+        .evaluate(&ctx, &claims, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
     st.audit(AuditEvent {
         run_id: Some(claims.run_id.to_string()),
         ..event(
@@ -383,7 +467,11 @@ async fn orc_decide(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
-    let resp = st.engine.orc_decide(&claims, &req)?;
+    let resp = st
+        .backend
+        .orc_decide(&ctx, &claims, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
     st.audit(AuditEvent {
         run_id: Some(claims.run_id.to_string()),
         ..event(
@@ -404,7 +492,10 @@ fn open_for_read(
     now: u64,
 ) -> Result<tamma_brain_core::token::RunClaims, ApiError> {
     st.engine.open_bound(ctx, sealed, now).map_err(|e| {
-        if matches!(e, CoreError::InvalidRunToken | CoreError::Forbidden(_)) {
+        if matches!(
+            e,
+            CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+        ) {
             if let Err(blocked) = signal(st, &ctx.seat_key(), Signal::InvalidToken, now) {
                 return blocked;
             }

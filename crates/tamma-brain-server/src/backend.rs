@@ -1,0 +1,952 @@
+//! Workflow execution backends.
+//!
+//! The gateway (auth, entitlement, rate limits, DPoP, run-token sealing,
+//! idempotency, watermarking) is identical for every backend; only *who
+//! decides the next step* differs:
+//!
+//! * [`PackEngineBackend`] — the in-process deterministic pack engine
+//!   (default; `TAMMA_BRAIN_BACKEND=pack`).
+//! * [`ElsaCellBackend`] — forwards to the tenant's pinned .NET
+//!   `Tamma.ElsaServer` cell over signed internal HTTP
+//!   (`TAMMA_BRAIN_BACKEND=elsa_cells`).
+//!
+//! Handlers only ever call a backend *after* the request has been
+//! authenticated, entitlement-checked and rate-limited, so a Free-tier seat
+//! can never cause traffic to an Elsa cell.
+
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use serde::{de::DeserializeOwned, Serialize};
+use tamma_brain_core::{
+    auth::AuthContext,
+    cells::{CellDirectory, CellServiceKey, SignedRequest},
+    engine::{
+        bounded_expiry, compact_issue, derive_step_id, finalize_directive, genesis_hash,
+        validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
+    },
+    token::{
+        CellCursor, RunClaims, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED, FLAG_TERMINAL,
+        MAX_PENDING_CHILDREN,
+    },
+    util::{ct_eq, is_valid_id, sanitize_line, sanitize_text, sha256},
+    CoreError, CoreResult,
+};
+use tamma_brain_protocol::{
+    admin::CellInfo,
+    internal::{
+        InternalCaller, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEvaluateRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
+        InternalCellStartRequest, InternalChildResult, InternalStep, HEADER_CELL_ID, HEADER_POOL,
+        HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_NEXT_STEP, PATH_ORC_DECIDE,
+        PATH_START,
+    },
+    limits as L, CellPool, Decision, EscalationDirective, EvaluateRequest, EvaluateResponse,
+    Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
+    OrcDecideRequest, OrcDecideResponse, RunSummary, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, SubWorkflowSpawn, PROTOCOL_VERSION,
+};
+use uuid::Uuid;
+
+/// Boxed `Send` future (keeps the trait object-safe).
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Which backend is serving workflow decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Pack,
+    ElsaCells,
+}
+
+/// Executes workflow decisions for already-authenticated, entitled callers.
+///
+/// `advance`, `evaluate` and `orc_decide` receive claims that the gateway has
+/// already opened and bound to the caller (seat, device **and pool**).
+pub trait WorkflowBackend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+
+    fn start<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        req: &'a StartRunRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<StartRunResponse>>;
+
+    fn advance<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: RunClaims,
+        req: &'a NextStepRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>>;
+
+    fn evaluate<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a EvaluateRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<EvaluateResponse>>;
+
+    fn orc_decide<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a OrcDecideRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>>;
+}
+
+// ---------------------------------------------------------------------------
+// Pack engine
+// ---------------------------------------------------------------------------
+
+/// In-process deterministic pack engine (zero-network, sub-millisecond).
+pub struct PackEngineBackend {
+    engine: Arc<Engine>,
+}
+
+impl PackEngineBackend {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl WorkflowBackend for PackEngineBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Pack
+    }
+
+    fn start<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        req: &'a StartRunRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
+        Box::pin(std::future::ready(self.engine.start_run(ctx, req, now_ms)))
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        claims: RunClaims,
+        req: &'a NextStepRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        if claims.cell.is_some() {
+            // A token minted by the Elsa backend cannot drive the pack engine.
+            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
+        }
+        Box::pin(std::future::ready(self.engine.advance(claims, req, now_ms)))
+    }
+
+    fn evaluate<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a EvaluateRequest,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<EvaluateResponse>> {
+        Box::pin(std::future::ready(self.engine.evaluate(claims, req)))
+    }
+
+    fn orc_decide<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a OrcDecideRequest,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
+        Box::pin(std::future::ready(self.engine.orc_decide(claims, req)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Elsa cells
+// ---------------------------------------------------------------------------
+
+/// Bounds on what an Elsa cell may return.
+const MAX_INSTANCE_ID_CHARS: usize = 128;
+const MAX_BOOKMARK_CHARS: usize = 1024;
+const MAX_VERSION_CHARS: usize = 64;
+const MAX_BRIEF_CHARS: usize = 32_000;
+const MAX_ACCEPTANCE_CHECKS: usize = 32;
+const MAX_CHECK_CHARS: usize = 512;
+const MAX_STEP_RETRIES: u8 = 10;
+const MAX_FINDINGS: usize = 32;
+const MAX_MESSAGE_CHARS: usize = 1_000;
+
+/// Configuration for [`ElsaCellBackend`].
+pub struct ElsaCellSettings {
+    /// Pooled client from [`build_cell_http_client`].
+    pub http: reqwest::Client,
+    /// HMAC service key for the Desktop pool.
+    pub desktop_key: Option<CellServiceKey>,
+    /// HMAC service key for the SaaS pool (distinct from Desktop's).
+    pub saas_key: Option<CellServiceKey>,
+    /// Lifetime of a non-terminal step token.
+    pub step_ttl_ms: u64,
+    /// Total run budget (also the lifetime of terminal completion proofs).
+    pub run_ttl_ms: u64,
+    /// Upper bound on a cell response body.
+    pub max_response_bytes: usize,
+}
+
+impl ElsaCellSettings {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            desktop_key: None,
+            saas_key: None,
+            step_ttl_ms: 60 * 60_000,
+            run_ttl_ms: 24 * 60 * 60_000,
+            max_response_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Build the pooled gateway → cell HTTP client.
+///
+/// rustls only (no OpenSSL), HTTP/2 via ALPN on TLS (or prior knowledge for
+/// h2c cells), **no redirects** and **no ambient proxies** (`HTTP(S)_PROXY`
+/// is ignored so internal traffic can never be diverted), bounded connect and
+/// total timeouts.
+pub fn build_cell_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    http2_prior_knowledge: bool,
+) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
+        .user_agent("tamma-brain-gateway");
+    if http2_prior_knowledge {
+        b = b.http2_prior_knowledge();
+    }
+    b.build()
+        .map_err(|_| "failed to build the Elsa cell HTTP client".to_string())
+}
+
+/// Forwards verified requests to the tenant's pinned Elsa cell.
+pub struct ElsaCellBackend {
+    engine: Arc<Engine>,
+    cells: Arc<CellDirectory>,
+    s: ElsaCellSettings,
+}
+
+fn opaque_ok(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn upstream(msg: &'static str) -> CoreError {
+    CoreError::CellUpstream(msg.to_string())
+}
+
+fn caller(ctx: &AuthContext) -> InternalCaller {
+    InternalCaller {
+        tenant_id: ctx.tenant_id.clone(),
+        seat_id: ctx.seat_id.clone(),
+        seat_tier: ctx.seat_tier,
+        pool: ctx.pool,
+    }
+}
+
+fn validate_step(step: &InternalStep) -> CoreResult<()> {
+    let ok = is_valid_id(&step.stage_id)
+        && step.brief.chars().count() <= MAX_BRIEF_CHARS
+        && step.acceptance_checks.len() <= MAX_ACCEPTANCE_CHECKS
+        && step
+            .acceptance_checks
+            .iter()
+            .all(|c| c.chars().count() <= MAX_CHECK_CHARS)
+        && step.exact_calls.len() <= L::MAX_EXACT_CALLS
+        && step.max_retries <= MAX_STEP_RETRIES;
+    if ok {
+        Ok(())
+    } else {
+        Err(upstream("cell returned an out-of-bounds step"))
+    }
+}
+
+fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
+    if opaque_ok(&r.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
+        && opaque_ok(&r.bookmark_token, MAX_BOOKMARK_CHARS)
+        && opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
+        && opaque_ok(&r.pack_version, MAX_VERSION_CHARS)
+    {
+        Ok(())
+    } else {
+        Err(upstream("cell returned an invalid instance envelope"))
+    }
+}
+
+impl ElsaCellBackend {
+    pub fn new(engine: Arc<Engine>, cells: Arc<CellDirectory>, settings: ElsaCellSettings) -> Self {
+        Self {
+            engine,
+            cells,
+            s: settings,
+        }
+    }
+
+    fn key(&self, pool: CellPool) -> CoreResult<&CellServiceKey> {
+        match pool {
+            CellPool::Desktop => self.s.desktop_key.as_ref(),
+            CellPool::Saas => self.s.saas_key.as_ref(),
+        }
+        .ok_or_else(|| CoreError::Internal("no service key configured for cell pool".into()))
+    }
+
+    /// Signed POST to a cell, with bounded body read and clean error mapping.
+    async fn call<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        cell: &CellInfo,
+        expected_pool: CellPool,
+        path: &'static str,
+        tenant_id: &str,
+        body: &Req,
+        now_ms: u64,
+    ) -> CoreResult<Resp> {
+        if cell.pool != expected_pool {
+            return Err(CoreError::PoolMismatch);
+        }
+        let key = self.key(cell.pool)?;
+        let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let sig = key.sign(
+            &SignedRequest {
+                method: "POST",
+                path,
+                pool: cell.pool,
+                cell_id: &cell.cell_id,
+                tenant_id,
+                body: &bytes,
+            },
+            now_ms,
+        );
+        let unavailable = || CoreError::CellUnavailable {
+            retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+        };
+        let mut url = String::with_capacity(cell.base_url.len() + path.len());
+        url.push_str(&cell.base_url);
+        url.push_str(path);
+        let mut resp = self
+            .s
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HEADER_SIG, sig.sig)
+            .header(HEADER_TS, sig.ts_ms.to_string())
+            .header(HEADER_POOL, cell.pool.as_str())
+            .header(HEADER_CELL_ID, cell.cell_id.as_str())
+            .header(HEADER_TENANT_ID, tenant_id)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), timeout = e.is_timeout(), connect = e.is_connect(), "elsa cell request failed");
+                if e.is_connect() || e.is_timeout() {
+                    unavailable()
+                } else {
+                    upstream("cell transport error")
+                }
+            })?;
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => {}
+            400 => return Err(CoreError::BadRequest("rejected by workflow cell".into())),
+            404 => return Err(CoreError::NotFound("workflow".into())),
+            409 => return Err(CoreError::Conflict("workflow cell rejected the step")),
+            410 => return Err(CoreError::VersionRetired),
+            502..=504 => {
+                tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
+                return Err(unavailable());
+            }
+            _ => {
+                tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell error status");
+                return Err(upstream("cell returned an error status"));
+            }
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > self.s.max_response_bytes as u64)
+        {
+            return Err(upstream("cell response too large"));
+        }
+        let mut buf = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len() + chunk.len() > self.s.max_response_bytes {
+                        return Err(upstream("cell response too large"));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) if e.is_timeout() => return Err(unavailable()),
+                Err(_) => return Err(upstream("cell response truncated")),
+            }
+        }
+        serde_json::from_slice(&buf).map_err(|_| upstream("cell response did not match contract"))
+    }
+
+    fn expiry(&self, c: &RunClaims, now_ms: u64) -> u64 {
+        bounded_expiry(
+            self.s.step_ttl_ms,
+            self.s.run_ttl_ms,
+            c.run_started_ms,
+            now_ms,
+        )
+    }
+
+    /// Watermark + hash an Elsa-produced step for the seat in `claims`.
+    fn directive(
+        &self,
+        claims: &RunClaims,
+        step: &InternalStep,
+        now_ms: u64,
+    ) -> CoreResult<StepDirective> {
+        validate_step(step)?;
+        let checks: Vec<String> = step
+            .acceptance_checks
+            .iter()
+            .map(|c| sanitize_line(c, MAX_CHECK_CHARS))
+            .collect();
+        finalize_directive(
+            self.engine.watermarker(),
+            claims,
+            DirectiveParts {
+                step_id: derive_step_id(claims, &step.stage_id),
+                stage_id: &step.stage_id,
+                role: step.role,
+                tier: step.recommended_tier,
+                brief: sanitize_text(&step.brief, MAX_BRIEF_CHARS),
+                acceptance_checks: &checks,
+                exact_calls: &step.exact_calls,
+                max_retries: step.max_retries,
+                pack_version: &claims.pack_version,
+                workflow_version: &claims.workflow_version,
+            },
+            now_ms,
+        )
+    }
+
+    fn pinned_cell(&self, claims: &RunClaims) -> CoreResult<(CellInfo, CellCursor)> {
+        let (Some(cell_id), Some(cursor)) = (&claims.cell_id, &claims.cell) else {
+            // Pack-engine token presented to the Elsa backend.
+            return Err(CoreError::InvalidRunToken);
+        };
+        Ok((
+            self.cells.route_pinned(claims.pool, cell_id)?,
+            cursor.clone(),
+        ))
+    }
+
+    fn terminal(
+        &self,
+        mut next: RunClaims,
+        outcome_flag: u8,
+        decision: Decision,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        next.flags = FLAG_TERMINAL | outcome_flag;
+        next.expires_at_ms = now_ms.saturating_add(self.s.run_ttl_ms);
+        Ok(Advanced {
+            response: NextStepResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                run_token: self.engine.tokens().seal(&next)?,
+                decision,
+            },
+            next_stage_id: None,
+            watermark_ids: Vec::new(),
+        })
+    }
+
+    /// Turn a cell decision into a client decision + sealed cursor.
+    fn apply(
+        &self,
+        mut next: RunClaims,
+        resp: InternalCellDirectiveResponse,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        validate_envelope(&resp)?;
+        // The run stays pinned to its original versions.
+        if !ct_eq(
+            resp.workflow_version.as_bytes(),
+            next.workflow_version.as_bytes(),
+        ) || !ct_eq(resp.pack_version.as_bytes(), next.pack_version.as_bytes())
+        {
+            return Err(upstream("cell changed the pinned workflow version"));
+        }
+        let instance = resp.elsa_instance_id;
+        let bookmark = resp.bookmark_token;
+        match resp.decision {
+            InternalCellDecision::Execute(step) => {
+                next.cell = Some(CellCursor {
+                    elsa_instance_id: instance,
+                    bookmark_token: bookmark,
+                    stage_id: step.stage_id.clone(),
+                });
+                next.expires_at_ms = self.expiry(&next, now_ms);
+                let directive = self.directive(&next, &step, now_ms)?;
+                let wm = directive.watermark_id.clone();
+                let stage = directive.stage_id.clone();
+                Ok(Advanced {
+                    response: NextStepResponse {
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        run_token: self.engine.tokens().seal(&next)?,
+                        decision: Decision::Execute(directive),
+                    },
+                    next_stage_id: Some(stage),
+                    watermark_ids: vec![wm],
+                })
+            }
+            InternalCellDecision::Complete => {
+                let summary = RunSummary {
+                    run_id: next.run_id.to_string(),
+                    parent_run_id: next.parent_run_id.map(|p| p.to_string()),
+                    steps_executed: u32::from(next.total_steps),
+                    receipt_chain_hash: hex::encode(next.prev_receipt_hash),
+                };
+                self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
+            }
+            InternalCellDecision::Escalate(e) => {
+                let d = Decision::Escalate(EscalationDirective {
+                    stage_id: sanitize_line(&e.stage_id, L::MAX_ID_CHARS),
+                    reason_code: sanitize_line(&e.reason_code, L::MAX_ID_CHARS),
+                    message: sanitize_text(&e.message, MAX_MESSAGE_CHARS),
+                });
+                self.terminal(next, FLAG_ESCALATED, d, now_ms)
+            }
+            InternalCellDecision::Halt(h) => {
+                let d = Decision::Halt(HaltReason {
+                    code: h.code,
+                    message: sanitize_text(&h.message, MAX_MESSAGE_CHARS),
+                });
+                self.terminal(next, FLAG_HALTED, d, now_ms)
+            }
+            InternalCellDecision::SpawnSubWorkflows {
+                stage_id,
+                await_all,
+                children,
+            } => self.spawn(
+                next, instance, bookmark, stage_id, await_all, children, now_ms,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        &self,
+        mut parent: RunClaims,
+        instance: String,
+        bookmark: String,
+        stage_id: String,
+        await_all: bool,
+        children: Vec<tamma_brain_protocol::internal::InternalChildSpawn>,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if !is_valid_id(&stage_id) || children.is_empty() || children.len() > MAX_PENDING_CHILDREN {
+            return Err(upstream("cell returned an invalid fan-out"));
+        }
+        let depth = parent.depth.saturating_add(1);
+        if depth > L::MAX_WORKFLOW_DEPTH {
+            let d = Decision::Halt(HaltReason {
+                code: HaltCode::PolicyViolation,
+                message: "maximum workflow depth reached".into(),
+            });
+            return self.terminal(parent, FLAG_HALTED, d, now_ms);
+        }
+        let mut out = Vec::with_capacity(children.len());
+        let mut ids = Vec::with_capacity(children.len());
+        let mut watermark_ids = Vec::with_capacity(children.len());
+        for ch in children {
+            if !opaque_ok(&ch.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
+                || !opaque_ok(&ch.bookmark_token, MAX_BOOKMARK_CHARS)
+                || !is_valid_id(&ch.workflow_id)
+            {
+                return Err(upstream("cell returned an invalid child"));
+            }
+            let child_id = Uuid::new_v4();
+            // Parent → child routing: same pool, same pinned cell.
+            let mut child = RunClaims {
+                run_id: child_id,
+                tenant_id: parent.tenant_id.clone(),
+                seat_id: parent.seat_id.clone(),
+                device_id: parent.device_id.clone(),
+                workflow_id: ch.workflow_id.clone(),
+                workflow_version: parent.workflow_version.clone(),
+                pack_version: parent.pack_version.clone(),
+                stage_idx: 0,
+                step_seq: 1,
+                retry_count: 0,
+                loop_count: 0,
+                total_steps: 0,
+                flags: 0,
+                prev_receipt_hash: genesis_hash(&child_id),
+                parent_run_id: Some(parent.run_id),
+                depth,
+                pending_children: Vec::new(),
+                run_started_ms: now_ms,
+                issued_at_ms: now_ms,
+                expires_at_ms: 0,
+                issue: parent.issue.clone(),
+                pool: parent.pool,
+                cell_id: parent.cell_id.clone(),
+                cell: Some(CellCursor {
+                    elsa_instance_id: ch.elsa_instance_id,
+                    bookmark_token: ch.bookmark_token,
+                    stage_id: ch.step.stage_id.clone(),
+                }),
+            };
+            child.expires_at_ms = self.expiry(&child, now_ms);
+            let directive = self.directive(&child, &ch.step, now_ms)?;
+            watermark_ids.push(directive.watermark_id.clone());
+            out.push(SubWorkflowSpawn {
+                child_run_id: child_id.to_string(),
+                child_run_token: self.engine.tokens().seal(&child)?,
+                workflow_id: ch.workflow_id,
+                role: ch.role,
+                depth,
+                directive,
+            });
+            ids.push(child_id);
+        }
+        parent.pending_children = ids;
+        parent.cell = Some(CellCursor {
+            elsa_instance_id: instance,
+            bookmark_token: bookmark,
+            stage_id: stage_id.clone(),
+        });
+        parent.expires_at_ms = parent.run_started_ms.saturating_add(self.s.run_ttl_ms);
+        Ok(Advanced {
+            response: NextStepResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                run_token: self.engine.tokens().seal(&parent)?,
+                decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+                    step_seq: parent.step_seq,
+                    stage_id: stage_id.clone(),
+                    await_all,
+                    children: out,
+                }),
+            },
+            next_stage_id: Some(stage_id),
+            watermark_ids,
+        })
+    }
+
+    async fn start_impl(
+        &self,
+        ctx: &AuthContext,
+        req: &StartRunRequest,
+        now_ms: u64,
+    ) -> CoreResult<StartRunResponse> {
+        if !is_valid_id(&req.workflow_id) {
+            return Err(CoreError::BadRequest("invalid workflow_id".into()));
+        }
+        let issue = compact_issue(&req.issue)?;
+        // Strict pool isolation: placement only ever looks at ctx.pool.
+        let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
+        let run_id = Uuid::new_v4();
+        let body = InternalCellStartRequest {
+            run_id: run_id.to_string(),
+            caller: caller(ctx),
+            workflow_id: req.workflow_id.clone(),
+            issue: IssueContext {
+                title: issue.title.clone(),
+                summary: issue.summary.clone(),
+                labels: issue.labels.clone(),
+                language: issue.language.clone(),
+            },
+        };
+        let resp: InternalCellDirectiveResponse = self
+            .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
+            .await?;
+        validate_envelope(&resp)?;
+        let InternalCellDecision::Execute(step) = &resp.decision else {
+            return Err(upstream("cell start must return an execute decision"));
+        };
+        let mut claims = RunClaims {
+            run_id,
+            tenant_id: ctx.tenant_id.clone(),
+            seat_id: ctx.seat_id.clone(),
+            device_id: ctx.device_id.clone(),
+            workflow_id: req.workflow_id.clone(),
+            workflow_version: resp.workflow_version.clone(),
+            pack_version: resp.pack_version.clone(),
+            stage_idx: 0,
+            step_seq: 1,
+            retry_count: 0,
+            loop_count: 0,
+            total_steps: 0,
+            flags: 0,
+            prev_receipt_hash: genesis_hash(&run_id),
+            parent_run_id: None,
+            depth: 0,
+            pending_children: Vec::new(),
+            run_started_ms: now_ms,
+            issued_at_ms: now_ms,
+            expires_at_ms: 0,
+            issue,
+            pool: ctx.pool,
+            cell_id: Some(cell.cell_id.clone()),
+            cell: Some(CellCursor {
+                elsa_instance_id: resp.elsa_instance_id.clone(),
+                bookmark_token: resp.bookmark_token.clone(),
+                stage_id: step.stage_id.clone(),
+            }),
+        };
+        claims.expires_at_ms = self.expiry(&claims, now_ms);
+        let directive = self.directive(&claims, step, now_ms)?;
+        Ok(StartRunResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            run_id: run_id.to_string(),
+            pack_version: claims.pack_version.clone(),
+            workflow_version: claims.workflow_version.clone(),
+            run_token: self.engine.tokens().seal(&claims)?,
+            directive,
+        })
+    }
+
+    async fn advance_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: RunClaims,
+        req: &NextStepRequest,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if claims.is_terminal() {
+            return Err(CoreError::Conflict("run already finished"));
+        }
+        let (cell, cursor) = self.pinned_cell(&claims)?;
+        if req.step_seq != claims.step_seq
+            || !ct_eq(req.stage_id.as_bytes(), cursor.stage_id.as_bytes())
+        {
+            return Err(CoreError::StaleStep);
+        }
+        validate_receipt(&req.receipt)?;
+        if now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms) {
+            let mut next = claims;
+            next.step_seq = next.step_seq.saturating_add(1);
+            let d = Decision::Halt(HaltReason {
+                code: HaltCode::RunExpired,
+                message: "run exceeded its time budget".into(),
+            });
+            return self.terminal(next, FLAG_HALTED, d, now_ms);
+        }
+        // Fan-in: the gateway authenticates completion proofs itself and
+        // forwards only verified child instance ids.
+        let children = if req.receipt.child_summaries.is_empty() {
+            if !claims.pending_children.is_empty() {
+                return Err(CoreError::Conflict(
+                    "awaiting child run completion receipts",
+                ));
+            }
+            Vec::new()
+        } else {
+            if claims.pending_children.is_empty() {
+                return Err(CoreError::BadRequest(
+                    "child_summaries are only valid at fan-in".into(),
+                ));
+            }
+            verify_child_proofs(
+                self.engine.tokens(),
+                &claims,
+                &req.receipt.child_summaries,
+                now_ms,
+            )?
+            .into_iter()
+            .map(|(child, outcome)| {
+                child
+                    .cell
+                    .map(|c| InternalChildResult {
+                        elsa_instance_id: c.elsa_instance_id,
+                        outcome,
+                    })
+                    .ok_or_else(|| CoreError::BadRequest("invalid child completion proof".into()))
+            })
+            .collect::<CoreResult<Vec<_>>>()?
+        };
+        let mut receipt = req.receipt.clone();
+        receipt.child_summaries.clear();
+        let body = InternalCellNextStepRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            step_seq: req.step_seq,
+            stage_id: req.stage_id.clone(),
+            receipt,
+            children,
+        };
+        let resp: InternalCellDirectiveResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_NEXT_STEP,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await?;
+        let canonical =
+            serde_json::to_vec(&req.receipt).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let mut next = claims.clone();
+        next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
+        next.total_steps = claims.total_steps.saturating_add(1);
+        next.step_seq = claims.step_seq.saturating_add(1);
+        next.pending_children.clear();
+        next.issued_at_ms = now_ms;
+        self.apply(next, resp, now_ms)
+    }
+
+    async fn evaluate_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        req: &EvaluateRequest,
+        now_ms: u64,
+    ) -> CoreResult<EvaluateResponse> {
+        let (cell, cursor) = self.pinned_cell(claims)?;
+        if let Some(r) = &req.receipt {
+            validate_receipt(r)?;
+        }
+        let issue = match &req.issue {
+            Some(i) => {
+                let c = compact_issue(i)?;
+                Some(IssueContext {
+                    title: c.title,
+                    summary: c.summary,
+                    labels: c.labels,
+                    language: c.language,
+                })
+            }
+            None => None,
+        };
+        let body = InternalCellEvaluateRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            kind: req.kind,
+            autonomy: req.autonomy,
+            issue,
+            receipt: req.receipt.clone(),
+        };
+        let mut resp: EvaluateResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_EVALUATE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await?;
+        if resp.kind != req.kind || !resp.score.is_finite() || resp.findings.len() > MAX_FINDINGS {
+            return Err(upstream("cell returned an invalid evaluation"));
+        }
+        resp.protocol_version = PROTOCOL_VERSION.into();
+        resp.score = resp.score.clamp(0.0, 1.0);
+        resp.findings = resp
+            .findings
+            .into_iter()
+            .map(|f| Finding {
+                code: sanitize_line(&f.code, L::MAX_ID_CHARS),
+                message: sanitize_text(&f.message, MAX_MESSAGE_CHARS),
+            })
+            .collect();
+        Ok(resp)
+    }
+
+    async fn orc_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        req: &OrcDecideRequest,
+        now_ms: u64,
+    ) -> CoreResult<OrcDecideResponse> {
+        let (cell, cursor) = self.pinned_cell(claims)?;
+        if req.providers.len() > L::MAX_PROVIDERS
+            || req
+                .providers
+                .iter()
+                .any(|p| p.models.len() > L::MAX_MODELS_PER_PROVIDER)
+        {
+            return Err(CoreError::BadRequest("too many providers or models".into()));
+        }
+        let body = InternalCellOrcRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            providers: req.providers.clone(),
+            budget: req.budget,
+            previous_provider: req.previous_provider.clone(),
+        };
+        let mut resp: OrcDecideResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_ORC_DECIDE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await?;
+        if resp.fallbacks.len() > L::MAX_PROVIDERS * L::MAX_MODELS_PER_PROVIDER {
+            return Err(upstream("cell returned an invalid orc decision"));
+        }
+        resp.protocol_version = PROTOCOL_VERSION.into();
+        Ok(resp)
+    }
+}
+
+impl WorkflowBackend for ElsaCellBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::ElsaCells
+    }
+
+    fn start<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        req: &'a StartRunRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
+        Box::pin(self.start_impl(ctx, req, now_ms))
+    }
+
+    fn advance<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: RunClaims,
+        req: &'a NextStepRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        Box::pin(self.advance_impl(ctx, claims, req, now_ms))
+    }
+
+    fn evaluate<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a EvaluateRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<EvaluateResponse>> {
+        Box::pin(self.evaluate_impl(ctx, claims, req, now_ms))
+    }
+
+    fn orc_decide<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a OrcDecideRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
+        Box::pin(self.orc_impl(ctx, claims, req, now_ms))
+    }
+}

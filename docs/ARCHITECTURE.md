@@ -1,5 +1,10 @@
 # Tamma Brain — Architecture (Wave 14A)
 
+> Wave 14B adds pool-isolated Elsa cells, pin-on-start cell routing and device
+> revocation. See [`CELL-ARCHITECTURE.md`](CELL-ARCHITECTURE.md). Since 14B the run-token
+> plaintext is version 2: it also carries `pool`, `cell_id` and the sealed Elsa cursor.
+> Version 1 tokens still decode as Desktop-pool pack-engine runs.
+
 ## Request lifecycle
 
 ```

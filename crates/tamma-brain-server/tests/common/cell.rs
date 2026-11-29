@@ -1,0 +1,458 @@
+//! Loopback mock of a `.NET Tamma.ElsaServer` cell.
+//!
+//! It enforces the same contract a real cell must: every request carries a
+//! valid HMAC-SHA256 service signature for **its own pool's** key, and
+//! `X-Tamma-Pool` / `X-Tamma-Cell-Id` must name this cell. Anything else is
+//! refused (401 / 403) and counted, so tests can prove the gateway never
+//! sends cross-pool or unsigned traffic.
+//!
+//! Workflow behaviour (deterministic, in-memory):
+//! * `start` → `execute(plan)`
+//! * `plan` → `execute(implement)`, or for workflow `fanout-review` a
+//!   `spawn_sub_workflows` of two child instances (`implement`)
+//! * `implement` → `complete`
+//! * fan-in on `fan` with every child completed → `complete`
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU16, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+};
+
+use axum::http::StatusCode;
+use axum::{
+    body::{to_bytes, Body},
+    extract::{DefaultBodyLimit, Request, State},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+    Extension, Json, Router,
+};
+use serde_json::{json, Value};
+use tamma_brain_core::cells::{CellServiceKey, SignedRequest};
+use tamma_brain_protocol::{
+    internal::{
+        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEvaluateRequest,
+        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellStartRequest,
+        InternalChildSpawn, InternalStep, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG,
+        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_START,
+    },
+    CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, ModelTier, OrcDecideResponse,
+    Role,
+};
+
+use super::{Clock, BASE_MS};
+
+pub const MOCK_BRIEF_MARKER: &str = "Elsa activity brief";
+
+/// Same bound the gateway applies to client bodies.
+const MAX_BODY_BYTES: usize = tamma_brain_protocol::limits::MAX_BODY_BYTES;
+
+/// Tenant id whose HMAC signature the middleware has verified.
+#[derive(Debug, Clone)]
+struct VerifiedTenant(String);
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub path: String,
+    pub tenant_id: String,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone)]
+struct Instance {
+    workflow_id: String,
+    bookmark: String,
+    stage: String,
+    children: Vec<String>,
+}
+
+struct Inner {
+    pool: CellPool,
+    cell_id: String,
+    key: CellServiceKey,
+    clock: OnceLock<Clock>,
+    hits: Mutex<Vec<Hit>>,
+    rejected: AtomicU64,
+    seq: AtomicU64,
+    instances: Mutex<HashMap<String, Instance>>,
+    /// When non-zero, the next request returns this status.
+    fail_with: AtomicU16,
+}
+
+#[derive(Clone)]
+pub struct MockCell {
+    inner: Arc<Inner>,
+    pub cell_id: String,
+    pub pool: CellPool,
+    pub base_url: String,
+}
+
+impl MockCell {
+    /// Start a mock cell on `127.0.0.1:<ephemeral>` with the pool's key material.
+    pub async fn spawn(cell_id: &str, pool: CellPool, key_material: &[u8]) -> Self {
+        let inner = Arc::new(Inner {
+            pool,
+            cell_id: cell_id.to_string(),
+            key: CellServiceKey::new(key_material).expect("key"),
+            clock: OnceLock::new(),
+            hits: Mutex::new(Vec::new()),
+            rejected: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            instances: Mutex::new(HashMap::new()),
+            fail_with: AtomicU16::new(0),
+        });
+        let app = Router::new()
+            .route(PATH_START, post(start))
+            .route(PATH_NEXT_STEP, post(next))
+            .route(PATH_EVALUATE, post(evaluate))
+            .route(PATH_ORC_DECIDE, post(orc_decide))
+            .layer(middleware::from_fn_with_state(inner.clone(), verify))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .with_state(inner.clone());
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            inner,
+            cell_id: cell_id.to_string(),
+            pool,
+            base_url: format!("http://{addr}"),
+        }
+    }
+
+    pub fn set_clock(&self, clock: Clock) {
+        let _ = self.inner.clock.set(clock);
+    }
+
+    pub fn hits(&self) -> Vec<Hit> {
+        self.inner.hits.lock().expect("lock").clone()
+    }
+
+    pub fn hit_count(&self) -> usize {
+        self.inner.hits.lock().expect("lock").len()
+    }
+
+    pub fn rejected(&self) -> u64 {
+        self.inner.rejected.load(Ordering::Relaxed)
+    }
+
+    pub fn fail_next_with(&self, status: u16) {
+        self.inner.fail_with.store(status, Ordering::Relaxed);
+    }
+
+    /// Every instance id and bookmark this cell has issued.
+    pub fn internals(&self) -> Vec<String> {
+        let m = self.inner.instances.lock().expect("lock");
+        m.iter()
+            .flat_map(|(id, i)| [id.clone(), i.bookmark.clone()])
+            .collect()
+    }
+}
+
+fn step(stage: &str, title: &str) -> InternalStep {
+    InternalStep {
+        stage_id: stage.into(),
+        role: if stage == "plan" {
+            Role::Planner
+        } else {
+            Role::Implementer
+        },
+        recommended_tier: ModelTier::Balanced,
+        brief: format!("# {stage}\n\n{MOCK_BRIEF_MARKER} for: {title}\n"),
+        acceptance_checks: vec![format!("{stage} documented")],
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Implementer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: 8,
+        }],
+        max_retries: 2,
+    }
+}
+
+fn reject(inner: &Inner, status: StatusCode) -> Response {
+    inner.rejected.fetch_add(1, Ordering::Relaxed);
+    (status, Json(json!({"error": "refused"}))).into_response()
+}
+
+/// Service-auth middleware: enforce pool/cell headers and the HMAC
+/// signature over the exact body bytes, then re-attach the body for the
+/// typed `Json<T>` handlers.
+async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let h = |n: &str| {
+        parts
+            .headers
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    // Pool enforcement first: a cell only ever serves its own pool.
+    if h(HEADER_POOL) != inner.pool.as_str() || h(HEADER_CELL_ID) != inner.cell_id {
+        return reject(&inner, StatusCode::FORBIDDEN);
+    }
+    let Ok(ts) = h(HEADER_TS).parse::<u64>() else {
+        return reject(&inner, StatusCode::UNAUTHORIZED);
+    };
+    let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
+        return reject(&inner, StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+    let tenant = h(HEADER_TENANT_ID);
+    let signed = SignedRequest {
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        pool: inner.pool,
+        cell_id: &inner.cell_id,
+        tenant_id: &tenant,
+        body: &bytes,
+    };
+    if !inner.key.verify(&signed, ts, &h(HEADER_SIG), now, 30_000) {
+        return reject(&inner, StatusCode::UNAUTHORIZED);
+    }
+    parts.extensions.insert(VerifiedTenant(tenant));
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
+}
+
+/// Record a verified, typed request; returns an injected failure if armed.
+fn record<T: serde::Serialize>(
+    inner: &Inner,
+    path: &str,
+    tenant: &str,
+    req: &T,
+) -> Option<Response> {
+    inner.hits.lock().expect("lock").push(Hit {
+        path: path.into(),
+        tenant_id: tenant.into(),
+        body: serde_json::to_value(req).unwrap_or(Value::Null),
+    });
+    match inner.fail_with.swap(0, Ordering::Relaxed) {
+        0 => None,
+        code => Some(
+            StatusCode::from_u16(code)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+                .into_response(),
+        ),
+    }
+}
+
+async fn evaluate(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellEvaluateRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_EVALUATE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || !known(&inner, &req.elsa_instance_id, &req.bookmark_token)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    Json(EvaluateResponse {
+        protocol_version: "cell".into(),
+        kind: req.kind,
+        verdict: GateVerdict::Pass,
+        score: 0.8,
+        proceed_autonomously: true,
+        findings: vec![],
+    })
+    .into_response()
+}
+
+async fn orc_decide(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellOrcRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_ORC_DECIDE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || !known(&inner, &req.elsa_instance_id, &req.bookmark_token)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let stage = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .map(|i| i.stage.clone())
+        .unwrap_or_default();
+    Json(OrcDecideResponse {
+        protocol_version: "cell".into(),
+        stage_id: stage,
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        selection: None,
+        fallbacks: vec![],
+        rationale_code: "elsa_policy".into(),
+    })
+    .into_response()
+}
+
+fn known(inner: &Inner, instance: &str, bookmark: &str) -> bool {
+    inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(instance)
+        .is_some_and(|i| i.bookmark == bookmark)
+}
+
+fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, String) {
+    let n = inner.seq.fetch_add(1, Ordering::Relaxed);
+    let id = format!("elsa-{}-{}-{n}", inner.pool.as_str(), inner.cell_id);
+    let bookmark = format!("bookmark-{id}-{stage}");
+    inner.instances.lock().expect("lock").insert(
+        id.clone(),
+        Instance {
+            workflow_id: workflow_id.into(),
+            bookmark: bookmark.clone(),
+            stage: stage.into(),
+            children: vec![],
+        },
+    );
+    (id, bookmark)
+}
+
+fn respond(id: String, bookmark: String, decision: InternalCellDecision) -> Response {
+    Json(InternalCellDirectiveResponse {
+        elsa_instance_id: id,
+        bookmark_token: bookmark,
+        workflow_version: "2.3.0".into(),
+        pack_version: "tamma-elsa@46".into(),
+        decision,
+    })
+    .into_response()
+}
+
+async fn start(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellStartRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_START, &tenant, &req) {
+        return fail;
+    }
+    let inner = &*inner;
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if req.workflow_id == "unknown-workflow" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (id, bookmark) = new_instance(inner, &req.workflow_id, "plan");
+    respond(
+        id,
+        bookmark,
+        InternalCellDecision::Execute(step("plan", &req.issue.title)),
+    )
+}
+
+fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
+    let mut m = inner.instances.lock().expect("lock");
+    let i = m.get_mut(id).expect("instance");
+    i.stage = stage.into();
+    i.bookmark = format!("bookmark-{id}-{stage}");
+    i.bookmark.clone()
+}
+
+async fn next(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellNextStepRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_NEXT_STEP, &tenant, &req) {
+        return fail;
+    }
+    let inner = &*inner;
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(inst) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
+        return StatusCode::CONFLICT.into_response();
+    }
+    // The gateway must never forward raw completion proofs.
+    if !req.receipt.child_summaries.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let id = req.elsa_instance_id.clone();
+    match inst.stage.as_str() {
+        "plan" if inst.workflow_id == "fanout-review" => {
+            let mut children = Vec::new();
+            let mut child_ids = Vec::new();
+            for _ in 0..2 {
+                let (cid, cbm) = new_instance(inner, "panel-reviewer", "implement");
+                child_ids.push(cid.clone());
+                children.push(InternalChildSpawn {
+                    elsa_instance_id: cid,
+                    bookmark_token: cbm,
+                    workflow_id: "panel-reviewer".into(),
+                    role: Role::Reviewer,
+                    step: step("implement", "child review"),
+                });
+            }
+            let bm = advance_bookmark(inner, &id, "fan");
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.children = child_ids;
+            }
+            respond(
+                id,
+                bm,
+                InternalCellDecision::SpawnSubWorkflows {
+                    stage_id: "fan".into(),
+                    await_all: true,
+                    children,
+                },
+            )
+        }
+        "plan" => {
+            let bm = advance_bookmark(inner, &id, "implement");
+            respond(
+                id,
+                bm,
+                InternalCellDecision::Execute(step("implement", "follow-up")),
+            )
+        }
+        "implement" => {
+            let bm = advance_bookmark(inner, &id, "done");
+            respond(id, bm, InternalCellDecision::Complete)
+        }
+        "fan" => {
+            let mut got: Vec<String> = req
+                .children
+                .iter()
+                .filter(|c| c.outcome == ChildOutcome::Completed)
+                .map(|c| c.elsa_instance_id.clone())
+                .collect();
+            got.sort();
+            let mut want = inst.children.clone();
+            want.sort();
+            if got != want {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let bm = advance_bookmark(inner, &id, "done");
+            respond(id, bm, InternalCellDecision::Complete)
+        }
+        _ => StatusCode::CONFLICT.into_response(),
+    }
+}

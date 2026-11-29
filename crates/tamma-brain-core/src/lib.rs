@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod cells;
 pub mod compiler;
 pub mod engine;
 pub mod error;

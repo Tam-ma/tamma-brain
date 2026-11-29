@@ -1,0 +1,158 @@
+# Tamma Brain — Elsa Cell Architecture (Wave 14B)
+
+Tamma's production workflows (`SingleIssueCycleWorkflow`, `DocumentLifecycleWorkflow`,
+`PanelReviewWorkflow`, `TddWithDebugRetryWorkflow`, …) run on the .NET **Elsa** engine
+inside `Tamma.ElsaServer`, deployed as **cells**. This Rust service is the security
+gateway in front of them: it owns authentication, entitlement, rate limits, DPoP,
+run-token sealing, idempotency and watermarking. Cells never face clients.
+
+## Topology: two pools, never mixed
+
+```
+                         ┌──────────────────────── tamma-brain gateway ────────────────────────┐
+ Desktop clients ──────► │ seat JWT (surface=desktop) → entitlement → rate limit → DPoP        │
+ SaaS clients ─────────► │ seat JWT (surface=saas)    → entitlement → rate limit → DPoP        │
+                         │                                                                     │
+                         │  CellDirectory                                                      │
+                         │   ├─ desktop_cells (ArcSwap snapshot)  ── HMAC key K_desktop ──┐    │
+                         │   └─ saas_cells    (ArcSwap snapshot)  ── HMAC key K_saas ───┐ │    │
+                         └──────────────────────────────────────────────────────────────┼─┼────┘
+                                                                                        │ │
+          ┌─────────────────────── SaaS pool ─────────────────────┐   ┌─── Desktop pool ┼─┴───────────────┐
+          │ saas-cell-1   saas-cell-2   …                         │◄──┘ desktop-cell-1  desktop-cell-2  … │
+          │ CELL_POOL=saas                                        │     CELL_POOL=desktop                 │
+          │ Postgres: elsa-saas (own instance)                    │     Postgres: elsa-desktop (own)      │
+          │ own autoscaling / drain lifecycle                     │     own autoscaling / drain lifecycle │
+          └───────────────────────────────────────────────────────┘     └──────────────────────────────────┘
+```
+
+Isolation is enforced at four independent layers:
+
+| Layer | Mechanism |
+|---|---|
+| Identity | The client surface comes from the **signed seat token** (`surface` claim, default `desktop`). Clients cannot choose a pool. |
+| Routing | `CellDirectory` keeps two separate snapshots. Every lookup takes the pool and reads only that snapshot. A cell id is unique across pools and can never change pool. Results are checked against the requested pool before use. |
+| Run tokens | `pool` and `cell_id` are sealed (AEAD) into every run token at start and inherited by child tokens. Resuming from the other surface fails with **`403 CELL.POOL_MISMATCH`** before any cell is contacted. |
+| Cells | Each pool has its **own HMAC service key**, and the gateway refuses to start if both keys are equal. A cell verifies the signature with its pool's key and rejects any request whose `X-Tamma-Pool` is not its own `CELL_POOL`. |
+
+Each pool also has its own Postgres instance, so the data stores are separate too.
+
+## Placement and pin-on-start
+
+* **New run**: if the tenant's pin (in `TenantCellStore`, keyed by `(pool, tenant)`)
+  points at an `Active` cell, use it. Otherwise pick the least-loaded `Active` cell of the
+  pool (pinned tenants ÷ `weight`, honouring `max_tenants`; rendezvous-hash tie-break) and
+  move the pin with compare-and-set.
+* **In-flight run**: route to the `cell_id` sealed in the run token. `Active` and
+  `Draining` cells keep serving it until it finishes. `Offline` returns **`503
+  CELL.UNAVAILABLE`** with `Retry-After`. The gateway never silently re-routes an
+  in-flight run, because its Elsa instance lives in that cell's database.
+* **Scale-out**: registering `desktop-cell-2` leaves every existing pin alone, since they
+  still point at `Active` cells. New tenants fill the new cell first.
+* **Drain**: `drain` stops new runs on a cell. Its in-flight runs, including child
+  sub-workflows spawned later, keep routing to it. Tenants pinned there move to another
+  cell on their next new run.
+
+The in-memory `TenantCellStore` is per process. A multi-replica gateway must inject a
+shared one, such as Redis with a Lua compare-and-set, or a database row with optimistic
+concurrency.
+
+## What clients see (and don't)
+
+The cell returns `elsa_instance_id` + `bookmark_token`. The gateway seals both inside the
+XChaCha20-Poly1305 `run_token` and **never** returns them to clients. Each client-facing
+`StepDirective` is produced by the gateway from the cell's raw step:
+
+* `step_id` = `stp_` + H(run_id, step_seq, stage_id), derived by the gateway;
+* brief sanitized, then the **per-seat working-agreements watermark** appended;
+* `directive_hash` and `expires_at_ms` computed by the gateway;
+* every field from the cell is bounds-checked. If the cell changes the pinned workflow or
+  pack version mid-run, the gateway rejects the response.
+
+At fan-in, the gateway checks each child completion proof itself (terminal, same parent,
+seat, pool and cell, a pending child, outcome matches). It forwards only the verified
+child `elsa_instance_id`s and outcomes. Raw proofs never reach a cell.
+
+## Internal contract — `/internal/brain/v1/*`
+
+All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
+`schemas/v1/internal_cell_*.json`.
+
+| Path | Request | Response |
+|---|---|---|
+| `/internal/brain/v1/workflows/start` | `InternalCellStartRequest` | `InternalCellDirectiveResponse` (decision must be `execute`) |
+| `/internal/brain/v1/workflows/next-step` | `InternalCellNextStepRequest` | `InternalCellDirectiveResponse` |
+| `/internal/brain/v1/workflows/evaluate` | `InternalCellEvaluateRequest` | `EvaluateResponse` |
+| `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
+
+`InternalCellDecision` is one of `execute(InternalStep)`, `complete`,
+`escalate(EscalationDirective)`, `halt(HaltReason)`, or
+`spawn_sub_workflows{stage_id, await_all, children[]}`. Each child carries its own
+`elsa_instance_id`, `bookmark_token` and first `InternalStep`.
+
+### Service authentication headers
+
+| Header | Value |
+|---|---|
+| `X-Tamma-Brain-Ts` | gateway time, ms since the Unix epoch |
+| `X-Tamma-Pool` | `desktop` \| `saas` |
+| `X-Tamma-Cell-Id` | target cell id |
+| `X-Tamma-Tenant-Id` | verified tenant id |
+| `X-Tamma-Brain-Sig` | lowercase hex `HMAC-SHA256(K_pool, signing_string)` |
+
+```text
+signing_string =
+  "tamma-brain-cell:v1\n" +
+  METHOD + "\n" + PATH + "\n" + TS + "\n" + POOL + "\n" + CELL_ID + "\n" +
+  TENANT_ID + "\n" + hex(SHA-256(raw request body)) + "\n"
+```
+
+A `Tamma.ElsaServer` cell **must**:
+
+1. reject (403) if `X-Tamma-Pool` ≠ its `CELL_POOL` or `X-Tamma-Cell-Id` ≠ its `CELL_ID`;
+2. reject (401) if `|now − TS| > 30 s` or the constant-time HMAC comparison fails;
+3. reject (400) if `caller.pool` in the body ≠ `CELL_POOL`, or `caller.tenant_id` ≠
+   `X-Tamma-Tenant-Id`;
+4. listen only on the internal network (no public ingress).
+
+### Error mapping (cell → client)
+
+| Cell outcome | Client sees |
+|---|---|
+| connect failure / timeout / `502`–`504` | `503 CELL.UNAVAILABLE` + `Retry-After` |
+| `400` / `404` / `409` / `410` | `400` / `404` / `409` / `410 WORKFLOW.VERSION_RETIRED` |
+| other status, oversized body, contract violation | `502 CELL.UPSTREAM_ERROR` (detail goes to server logs only) |
+
+## Gateway HTTP client
+
+`reqwest` with **rustls** (no OpenSSL), HTTP/2 (ALPN on TLS, or prior knowledge with
+`TAMMA_BRAIN_CELL_H2C=1`), a pooled keep-alive connection set, **no redirects**,
+**no ambient proxy** (`HTTP(S)_PROXY` is ignored), bounded connect and request timeouts,
+and a 1 MiB response cap.
+
+## Operations
+
+| Endpoint (admin bearer) | Effect |
+|---|---|
+| `GET /v1/admin/cells` | List both pools |
+| `POST /v1/admin/cells/register` | `{cell_id, pool, base_url, region?, weight?, max_tenants?}` (new cells start `active`; re-registering re-activates) |
+| `POST /v1/admin/cells/drain` | `{cell_id}`: no new runs; in-flight runs finish |
+| `POST /v1/admin/cells/offline` | `{cell_id}`: pinned runs get `503 CELL.UNAVAILABLE` |
+
+Configuration: `TAMMA_BRAIN_BACKEND=elsa_cells`, `TAMMA_BRAIN_CELLS_DESKTOP`,
+`TAMMA_BRAIN_CELLS_SAAS`, `TAMMA_BRAIN_CELL_KEY_DESKTOP`, `TAMMA_BRAIN_CELL_KEY_SAAS`,
+`TAMMA_BRAIN_CELL_TIMEOUT_MS`, `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS`,
+`TAMMA_BRAIN_CELL_H2C`. See `deploy/docker-compose.cells.yml` for a reference topology.
+The default `TAMMA_BRAIN_BACKEND=pack` keeps the in-process pack engine. Pool pinning
+and `CELL.POOL_MISMATCH` apply to that backend too.
+
+## Device revocation
+
+`POST /v1/devices/revoke {device_id}` lets a paid seat, authenticated with a DPoP proof
+from one of its **active** devices, revoke any device of its own seat. A seat cannot
+revoke another seat's device. The admin bearer can revoke for any seat by naming
+`tenant_id` and `seat_id`, which recovers a seat whose only device was lost.
+
+A revoked device id is tombstoned. Its next request fails DPoP verification
+(`401 unknown device`), it cannot be re-registered, and it does not reopen first-device
+bootstrap for the seat.

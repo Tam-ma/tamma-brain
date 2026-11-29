@@ -187,6 +187,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
 #[serde(rename_all = "snake_case")]
 pub enum AuditKind {
     DeviceRegistered,
+    DeviceRevoked,
     RunStarted,
     StepAdvanced,
     ChildrenSpawned,

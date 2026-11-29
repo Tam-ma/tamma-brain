@@ -54,6 +54,55 @@ pub enum SeatTier {
     Enterprise,
 }
 
+/// Which product surface a seat belongs to, and therefore which **disjoint**
+/// Elsa cell pool serves it. Carried in the verified seat token (`surface`
+/// claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop
+/// run can never be routed to a SaaS cell and vice versa.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CellPool {
+    /// Tamma Desktop clients.
+    #[default]
+    Desktop,
+    /// Tamma SaaS (hosted) clients.
+    Saas,
+}
+
+/// Alias: the client surface *is* the pool selector.
+pub type ClientSurface = CellPool;
+
+impl CellPool {
+    /// Wire / header spelling (`desktop` | `saas`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CellPool::Desktop => "desktop",
+            CellPool::Saas => "saas",
+        }
+    }
+
+    /// Parse the wire / header spelling.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "desktop" => Some(CellPool::Desktop),
+            "saas" => Some(CellPool::Saas),
+            _ => None,
+        }
+    }
+}
+
 /// Agent role a step must be executed as.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -113,6 +162,28 @@ pub struct RegisterDeviceResponse {
     /// SHA-256 thumbprint of the public key, base64url.
     pub key_thumbprint: String,
     pub registered_at_ms: u64,
+}
+
+/// Revoke a lost or compromised device of the caller's seat.
+///
+/// Seat callers (bearer + DPoP from an active device) may omit `tenant_id` /
+/// `seat_id`; if present they must name the caller's own seat. Admin callers
+/// must supply both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeDeviceRequest {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RevokeDeviceResponse {
+    /// `true` if an active device was revoked by this call; `false` if the
+    /// seat has no such active device (unknown or already revoked).
+    pub revoked: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +581,15 @@ pub enum ErrorCode {
     /// The run is pinned to a workflow version that has been retired.
     #[serde(rename = "WORKFLOW.VERSION_RETIRED")]
     WorkflowVersionRetired,
+    /// The run token is pinned to a cell pool other than the caller's surface.
+    #[serde(rename = "CELL.POOL_MISMATCH")]
+    CellPoolMismatch,
+    /// The pinned (or every eligible) Elsa cell is offline; retry later.
+    #[serde(rename = "CELL.UNAVAILABLE")]
+    CellUnavailable,
+    /// The Elsa cell returned an invalid or failed response.
+    #[serde(rename = "CELL.UPSTREAM_ERROR")]
+    CellUpstreamError,
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +669,235 @@ pub mod admin {
     #[serde(deny_unknown_fields)]
     pub struct PackVersionRequest {
         pub pack_version: String,
+    }
+
+    pub use super::CellPool;
+
+    /// Lifecycle of an Elsa cell inside its pool.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CellStatus {
+        /// Accepts new tenants and new runs.
+        Active,
+        /// No new runs; in-flight runs pinned here continue until completion.
+        Draining,
+        /// Unreachable; pinned runs receive `503 CELL.UNAVAILABLE`.
+        Offline,
+    }
+
+    /// One Elsa cell. A cell belongs to exactly one pool for its lifetime.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct CellInfo {
+        pub cell_id: String,
+        pub pool: CellPool,
+        /// Internal base URL of the cell's `Tamma.ElsaServer`
+        /// (`/internal/brain/v1/*` is appended).
+        pub base_url: String,
+        #[serde(default)]
+        pub region: String,
+        pub status: CellStatus,
+        /// Relative capacity weight (`>= 1`).
+        pub weight: u32,
+        /// Maximum pinned tenants; `0` = unlimited.
+        #[serde(default)]
+        pub max_tenants: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct AdminCellListResponse {
+        pub cells: Vec<CellInfo>,
+    }
+
+    /// Register (or update) a cell. New registrations start `active`; a
+    /// cell's pool can never change.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct AdminRegisterCellRequest {
+        pub cell_id: String,
+        pub pool: CellPool,
+        pub base_url: String,
+        #[serde(default)]
+        pub region: String,
+        #[serde(default = "default_weight")]
+        pub weight: u32,
+        #[serde(default)]
+        pub max_tenants: u32,
+    }
+
+    fn default_weight() -> u32 {
+        100
+    }
+
+    /// Target of `drain` / `offline`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct AdminDrainCellRequest {
+        pub cell_id: String,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal: Rust gateway <-> .NET `Tamma.ElsaServer` cell boundary
+// ---------------------------------------------------------------------------
+
+/// Wire DTOs for the gateway → Elsa cell hop (`/internal/brain/v1/*`).
+///
+/// These never reach Desktop/SaaS clients. Every request is signed with the
+/// pool's HMAC-SHA256 service key (see `cell` headers below); a cell must
+/// reject unsigned requests and requests whose `X-Tamma-Pool` differs from
+/// its own `CELL_POOL`. Elsa instance ids and bookmark tokens are returned
+/// to the gateway only, which seals them inside the encrypted `run_token`.
+pub mod internal {
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        AutonomyLevel, BudgetHint, CellPool, ChildOutcome, EscalationDirective, EvaluateKind,
+        ExactCall, HaltReason, IssueContext, ModelTier, ProviderOffer, Role, SeatTier, StepReceipt,
+    };
+
+    /// Path prefix served by every Elsa cell.
+    pub const PATH_PREFIX: &str = "/internal/brain/v1";
+    pub const PATH_START: &str = "/internal/brain/v1/workflows/start";
+    pub const PATH_NEXT_STEP: &str = "/internal/brain/v1/workflows/next-step";
+    pub const PATH_EVALUATE: &str = "/internal/brain/v1/workflows/evaluate";
+    pub const PATH_ORC_DECIDE: &str = "/internal/brain/v1/orc/decide";
+
+    /// Hex HMAC-SHA256 over the canonical signing string.
+    pub const HEADER_SIG: &str = "x-tamma-brain-sig";
+    /// Milliseconds since the Unix epoch at signing time.
+    pub const HEADER_TS: &str = "x-tamma-brain-ts";
+    /// `desktop` | `saas`; must equal the cell's own pool.
+    pub const HEADER_POOL: &str = "x-tamma-pool";
+    pub const HEADER_CELL_ID: &str = "x-tamma-cell-id";
+    pub const HEADER_TENANT_ID: &str = "x-tamma-tenant-id";
+
+    /// Verified caller identity forwarded to the cell.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCaller {
+        pub tenant_id: String,
+        pub seat_id: String,
+        pub seat_tier: SeatTier,
+        pub pool: CellPool,
+    }
+
+    /// Start a workflow instance on the cell.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellStartRequest {
+        /// Gateway run id (opaque to the cell; for correlation only).
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub workflow_id: String,
+        pub issue: IssueContext,
+    }
+
+    /// Verified completion of a child instance, forwarded at fan-in.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalChildResult {
+        pub elsa_instance_id: String,
+        pub outcome: ChildOutcome,
+    }
+
+    /// Resume a bookmarked instance with the client's step receipt.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellNextStepRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        pub step_seq: u32,
+        pub stage_id: String,
+        /// Client receipt with `child_summaries` removed (the gateway verifies
+        /// completion proofs itself and forwards `children` instead).
+        pub receipt: StepReceipt,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub children: Vec<InternalChildResult>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellEvaluateRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        pub kind: EvaluateKind,
+        pub autonomy: AutonomyLevel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub issue: Option<IssueContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub receipt: Option<StepReceipt>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellOrcRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        #[serde(default)]
+        pub providers: Vec<ProviderOffer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub budget: Option<BudgetHint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub previous_provider: Option<String>,
+    }
+
+    /// The raw content of one step as produced by an Elsa activity. The
+    /// gateway derives `step_id`, appends the per-seat watermark, computes
+    /// `directive_hash` and sets expiry before anything reaches the client.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalStep {
+        pub stage_id: String,
+        pub role: Role,
+        pub recommended_tier: ModelTier,
+        /// Compiled markdown brief (without working agreements).
+        pub brief: String,
+        #[serde(default)]
+        pub acceptance_checks: Vec<String>,
+        #[serde(default)]
+        pub exact_calls: Vec<ExactCall>,
+        #[serde(default)]
+        pub max_retries: u8,
+    }
+
+    /// A child instance started by the cell for a fan-out.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalChildSpawn {
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        pub workflow_id: String,
+        pub role: Role,
+        pub step: InternalStep,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
+    pub enum InternalCellDecision {
+        Execute(InternalStep),
+        Complete,
+        Escalate(EscalationDirective),
+        Halt(HaltReason),
+        SpawnSubWorkflows {
+            /// Parent stage awaiting fan-in.
+            stage_id: String,
+            await_all: bool,
+            children: Vec<InternalChildSpawn>,
+        },
+    }
+
+    /// Response to `start` and `next-step`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellDirectiveResponse {
+        /// Elsa workflow instance id (sealed into the run token; never shown
+        /// to clients).
+        pub elsa_instance_id: String,
+        /// Opaque Elsa bookmark to resume from (sealed; never shown).
+        pub bookmark_token: String,
+        /// Workflow definition version the instance runs (pinned).
+        pub workflow_version: String,
+        /// Deployment/package version of the cell's workflow set.
+        pub pack_version: String,
+        pub decision: InternalCellDecision,
     }
 }
 

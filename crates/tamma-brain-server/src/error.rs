@@ -39,8 +39,14 @@ impl ApiError {
 
 impl From<CoreError> for ApiError {
     fn from(e: CoreError) -> Self {
-        if let CoreError::Internal(detail) | CoreError::Pack(detail) = &e {
-            tracing::error!(error = %detail, "internal error");
+        match &e {
+            CoreError::Internal(detail) | CoreError::Pack(detail) => {
+                tracing::error!(error = %detail, "internal error");
+            }
+            CoreError::CellUpstream(detail) => {
+                tracing::warn!(error = %detail, "elsa cell upstream error");
+            }
+            _ => {}
         }
         Self {
             status: StatusCode::from_u16(e.http_status())

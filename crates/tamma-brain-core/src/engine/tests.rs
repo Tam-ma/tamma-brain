@@ -23,6 +23,8 @@ fn auth() -> AuthContext {
         tenant_id: "tenant-a".into(),
         seat_id: "seat-1".into(),
         device_id: "dev-1".into(),
+        pool: tamma_brain_protocol::CellPool::Desktop,
+        seat_tier: tamma_brain_protocol::SeatTier::Pro,
     }
 }
 
