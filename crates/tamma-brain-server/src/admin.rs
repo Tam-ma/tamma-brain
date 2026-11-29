@@ -94,8 +94,14 @@ fn cell_list(st: &AppState) -> Json<AdminCellListResponse> {
     })
 }
 
-pub async fn list_cells(State(st): State<AppState>, _: Admin) -> Json<AdminCellListResponse> {
-    cell_list(&st)
+/// Always fresh: re-syncs from the shared registry (one `GET` if unchanged)
+/// so an admin sees changes made on other replicas immediately.
+pub async fn list_cells(
+    State(st): State<AppState>,
+    _: Admin,
+) -> Result<Json<AdminCellListResponse>, ApiError> {
+    st.cells.sync_from_registry()?;
+    Ok(cell_list(&st))
 }
 
 pub async fn register_cell(

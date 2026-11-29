@@ -7,6 +7,11 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `tamma-brain-server healthcheck`: container HEALTHCHECK probe for
+    // images without a shell or curl (distroless).
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        return healthcheck();
+    }
     tracing_subscriber::fmt()
         .json()
         .with_current_span(true)
@@ -23,14 +28,16 @@ async fn main() -> ExitCode {
         }
     };
     let addr = cfg.addr;
+    let cell_sync_every = cfg.cell_sync_every;
     if !cfg.shared_stores {
         tracing::warn!(
-            "DPoP replay, idempotency, device and tenant-pin stores are in-process; \
-             run a single replica or set TAMMA_BRAIN_REDIS_URL"
+            "DPoP replay, idempotency, device, tenant-pin and cell-registry stores are \
+             in-process; run a single replica or set TAMMA_BRAIN_REDIS_URL"
         );
     }
     let (state, audit_task) = AppState::new(cfg.settings);
     let maintenance = state.spawn_maintenance(Duration::from_secs(30));
+    let cell_sync = cell_sync_every.and_then(|every| state.spawn_cell_sync(every));
     let app = build_router(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -48,6 +55,9 @@ async fn main() -> ExitCode {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     maintenance.abort();
+    if let Some(t) = cell_sync {
+        t.abort();
+    }
     state.audit.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(5), audit_task).await;
     match served {
@@ -59,6 +69,32 @@ async fn main() -> ExitCode {
             tracing::error!(error = %e, "server error");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `GET /healthz` on the loopback port of `TAMMA_BRAIN_ADDR`; exit 0 iff the
+/// server answers `200` within two seconds. Uses only `std` so it runs before
+/// any configuration is loaded and never touches secrets.
+fn healthcheck() -> ExitCode {
+    use std::io::{Read, Write};
+    let port = std::env::var("TAMMA_BRAIN_ADDR")
+        .ok()
+        .and_then(|a| a.trim().parse::<SocketAddr>().ok())
+        .map_or(8080, |a| a.port());
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_secs(2);
+    let probe = || -> std::io::Result<bool> {
+        let mut s = std::net::TcpStream::connect_timeout(&target, timeout)?;
+        s.set_read_timeout(Some(timeout))?;
+        s.set_write_timeout(Some(timeout))?;
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head)?;
+        Ok(head.starts_with(b"HTTP/1.1 200") || head.starts_with(b"HTTP/1.0 200"))
+    };
+    match probe() {
+        Ok(true) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
 }
 

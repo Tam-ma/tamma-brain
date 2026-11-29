@@ -1,15 +1,17 @@
 //! Two gateway replicas sharing one Redis (in-process RESP2 mock): devices,
-//! DPoP replay, idempotency, stale-step rejection, revocation and `/readyz`
-//! are consistent no matter which replica a request lands on.
+//! DPoP replay, idempotency, stale-step rejection, revocation, the cell
+//! registry (register / drain / offline) and `/readyz` are consistent no
+//! matter which replica a request lands on.
 
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use common::*;
-use serde_json::json;
-use tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER;
+use serde_json::{json, Value};
+use tamma_brain_core::cells::CellDirectory;
+use tamma_brain_protocol::{admin::CellStatus, CellPool, IDEMPOTENT_REPLAY_HEADER};
 use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
 
 fn redis_stores(url: &str) -> RedisStores {
@@ -30,6 +32,35 @@ fn replicas(m: &MockRedis) -> (Harness, Harness) {
         })
     };
     (mk(), mk())
+}
+
+/// Two replicas whose cell directories share the Redis cell registry, exactly
+/// as `ServerConfig::from_env` wires them with `TAMMA_BRAIN_REDIS_URL`.
+fn cell_replicas(m: &MockRedis) -> (Harness, Harness) {
+    let id = ReplicaIdentity::generate();
+    let mk = || {
+        let redis = redis_stores(&m.url());
+        let cells = Arc::new(CellDirectory::with_registry(
+            redis.pins.clone(),
+            redis.cells.clone(),
+        ));
+        cells.sync_from_registry().expect("startup sync");
+        Harness::with(Options {
+            replica: Some(id.clone()),
+            redis: Some(redis),
+            cells,
+            ..Options::default()
+        })
+    };
+    (mk(), mk())
+}
+
+fn cell_status<'a>(list: &'a Value, cell_id: &str) -> Option<&'a str> {
+    list["cells"]
+        .as_array()?
+        .iter()
+        .find(|c| c["cell_id"] == cell_id)?["status"]
+        .as_str()
 }
 
 /// The same seat + device, talking to another replica.
@@ -120,6 +151,122 @@ async fn redis_outage_fails_closed_and_flips_readiness() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_cell_lifecycle_propagates_across_replicas() {
+    let m = MockRedis::start().expect("mock");
+    let (ha, hb) = cell_replicas(&m);
+    let cell = "desktop-cell-1";
+
+    // Registered on A → listed on B immediately (admin reads re-sync).
+    let r = ha
+        .admin(
+            Method::POST,
+            "/v1/admin/cells/register",
+            Some(json!({
+                "cell_id": cell,
+                "pool": "desktop",
+                "base_url": "http://desktop-cell-1.cells.internal:8080",
+                "region": "eu-central"
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(cell_status(&r.body, cell), Some("active"));
+    let r = hb.admin(Method::GET, "/v1/admin/cells", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(cell_status(&r.body, cell), Some("active"));
+    assert_eq!(r.body["cells"][0]["region"], "eu-central");
+    // B places new runs there.
+    assert_eq!(
+        hb.state
+            .cells
+            .assign_tenant(CellPool::Desktop, "tenant-x")
+            .expect("place")
+            .cell_id,
+        cell
+    );
+
+    // Drained on A → B's background sync picks it up without any admin call.
+    let sync_b = hb
+        .state
+        .spawn_cell_sync(Duration::from_millis(20))
+        .expect("registry attached");
+    let r = ha
+        .admin(
+            Method::POST,
+            "/v1/admin/cells/drain",
+            Some(json!({"cell_id": cell})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(cell_status(&r.body, cell), Some("draining"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hb.state.cells.get(cell).map(|c| c.status) != Some(CellStatus::Draining) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B never synced the drain"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sync_b.abort();
+    let r = hb.admin(Method::GET, "/v1/admin/cells", None).await;
+    assert_eq!(cell_status(&r.body, cell), Some("draining"));
+    // In-flight runs keep routing; new placements stop.
+    assert!(hb.state.cells.route_pinned(CellPool::Desktop, cell).is_ok());
+    assert!(hb
+        .state
+        .cells
+        .assign_tenant(CellPool::Desktop, "tenant-y")
+        .is_err());
+
+    // Offline on B → A sees it after sync.
+    let r = hb
+        .admin(
+            Method::POST,
+            "/v1/admin/cells/offline",
+            Some(json!({"cell_id": cell})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(cell_status(&r.body, cell), Some("offline"));
+    assert!(ha.state.cells.sync_from_registry().expect("sync A"));
+    assert_eq!(
+        ha.state.cells.get(cell).expect("cell").status,
+        CellStatus::Offline
+    );
+    let r = ha.admin(Method::GET, "/v1/admin/cells", None).await;
+    assert_eq!(cell_status(&r.body, cell), Some("offline"));
+
+    // A pool change is rejected on the other replica too.
+    let r = hb
+        .admin(
+            Method::POST,
+            "/v1/admin/cells/register",
+            Some(json!({
+                "cell_id": cell,
+                "pool": "saas",
+                "base_url": "http://desktop-cell-1.cells.internal:8080"
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // Unknown cells are 404 on any replica.
+    let r = ha
+        .admin(
+            Method::POST,
+            "/v1/admin/cells/drain",
+            Some(json!({"cell_id": "nope"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // Registry outage: admin reads and writes fail rather than lie.
+    m.set_failing(true);
+    let r = ha.admin(Method::GET, "/v1/admin/cells", None).await;
+    assert!(r.status.is_server_error(), "{}", r.body);
+    m.set_failing(false);
+}
+
 #[tokio::test]
 async fn in_memory_mode_reports_no_redis_probe() {
     let h = Harness::new();
@@ -127,4 +274,5 @@ async fn in_memory_mode_reports_no_redis_probe() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.get("redis_ok").is_none());
     assert_eq!(r.body["status"], "ready");
+    assert!(h.state.spawn_cell_sync(Duration::from_millis(10)).is_none());
 }

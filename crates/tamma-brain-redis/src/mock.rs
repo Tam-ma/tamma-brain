@@ -36,6 +36,9 @@ enum ScriptKind {
     DeviceRegister,
     DeviceRevoke,
     PinCas,
+    CellUpsert,
+    CellSeed,
+    CellSetStatus,
 }
 
 type Fields = HashMap<Vec<u8>, Vec<u8>>;
@@ -138,6 +141,9 @@ impl MockRedis {
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::PIN_CAS, ScriptKind::PinCas),
+            (scripts::CELL_UPSERT, ScriptKind::CellUpsert),
+            (scripts::CELL_SEED, ScriptKind::CellSeed),
+            (scripts::CELL_SET_STATUS, ScriptKind::CellSetStatus),
         ]
         .into_iter()
         .map(|(src, k)| (script_hash(src), k))
@@ -459,6 +465,26 @@ impl Db {
         Ok(n)
     }
 
+    fn incr(&mut self, k: &[u8]) -> Result<i64, Reply> {
+        let cur = match self.get_str(k)? {
+            Some(v) => {
+                int_arg(&v).ok_or_else(|| Reply::Err("ERR value is not an integer".into()))?
+            }
+            None => 0,
+        };
+        let n = cur + 1;
+        // INCR keeps an existing TTL; registry keys never have one.
+        let expires = self.map.get(k).and_then(|e| e.expires);
+        self.map.insert(
+            k.to_vec(),
+            Entry {
+                data: Data::Str(n.to_string().into_bytes()),
+                expires,
+            },
+        );
+        Ok(n)
+    }
+
     fn sadd(&mut self, k: &[u8], m: &[u8]) -> Result<bool, Reply> {
         let e = self.map.entry(k.to_vec()).or_insert_with(|| Entry {
             data: Data::Set(HashSet::new()),
@@ -508,6 +534,16 @@ impl Db {
                 let new = self.hash_mut(&a[0])?.insert(a[1].clone(), a[2].clone());
                 Ok(Reply::Int(i64::from(new.is_none())))
             }
+            "HGETALL" if arity(1) => Ok(Reply::Array(
+                self.hash(&a[0])?
+                    .map(|h| {
+                        h.iter()
+                            .flat_map(|(f, v)| [Reply::Bulk(f.clone()), Reply::Bulk(v.clone())])
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            "INCR" if arity(1) => Ok(Reply::Int(self.incr(&a[0])?)),
             "HDEL" if arity(2) => Ok(Reply::Int(i64::from(self.hdel(&a[0], &a[1])?))),
             "HLEN" if arity(1) => Ok(Reply::Int(self.hash(&a[0])?.map_or(0, |h| h.len() as i64))),
             "HINCRBY" if arity(3) => {
@@ -523,6 +559,12 @@ impl Db {
         })();
         res.unwrap_or_else(|e| e)
     }
+}
+
+/// `pool` of a stored cell entry, mirroring `pcall(cjson.decode, cur).pool`.
+fn stored_pool(raw: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    v.as_object()?.get("pool")?.as_str().map(str::to_string)
 }
 
 /// Native emulation of the Lua scripts, step for step.
@@ -608,6 +650,42 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 }
                 db.hincrby(counts, a(2)?, 1)?;
                 Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::CellUpsert | ScriptKind::CellSeed => {
+                let (map, ver, id) = (k(0)?, k(1)?, a(0)?);
+                if let Some(cur) = db.hget(map, id)? {
+                    if stored_pool(&cur).as_deref().map(str::as_bytes) != Some(a(1)?.as_slice()) {
+                        return Ok(Reply::Array(vec![Reply::Int(1)]));
+                    }
+                    if kind == ScriptKind::CellSeed {
+                        return Ok(Reply::Array(vec![Reply::Int(2)]));
+                    }
+                }
+                db.hash_mut(map)?.insert(id.clone(), a(2)?.clone());
+                let v = db.incr(ver)?;
+                Ok(Reply::Array(vec![Reply::Int(0), Reply::Int(v)]))
+            }
+            ScriptKind::CellSetStatus => {
+                let (map, ver, id) = (k(0)?, k(1)?, a(0)?);
+                let Some(cur) = db.hget(map, id)? else {
+                    return Ok(Reply::Array(vec![Reply::Int(1)]));
+                };
+                let mut obj = match serde_json::from_slice::<serde_json::Value>(&cur) {
+                    Ok(serde_json::Value::Object(o)) => o,
+                    _ => return Ok(Reply::Array(vec![Reply::Int(2)])),
+                };
+                obj.insert(
+                    "status".into(),
+                    serde_json::Value::String(String::from_utf8_lossy(a(1)?).into_owned()),
+                );
+                let updated = serde_json::to_vec(&obj).map_err(|_| bad())?;
+                db.hash_mut(map)?.insert(id.clone(), updated.clone());
+                let v = db.incr(ver)?;
+                Ok(Reply::Array(vec![
+                    Reply::Int(0),
+                    Reply::Int(v),
+                    Reply::Bulk(updated),
+                ]))
             }
         }
     })();

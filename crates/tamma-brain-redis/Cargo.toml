@@ -1,6 +1,6 @@
 [package]
 name = "tamma-brain-redis"
-description = "Redis-backed shared stores (DPoP replay, idempotency, devices, tenant→cell pins) for multi-replica tamma-brain gateways."
+description = "Redis-backed shared stores (DPoP replay, idempotency, devices, tenant→cell pins, cell registry) for multi-replica tamma-brain gateways."
 version.workspace = true
 edition.workspace = true
 # The `redis` 1.x driver requires Rust 1.88.
@@ -21,6 +21,7 @@ tamma-brain-protocol.workspace = true
 tamma-brain-core.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 # Sync client + Lua scripting; TLS via rustls (ring provider) — never OpenSSL.

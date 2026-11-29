@@ -237,65 +237,78 @@ Most scaling is automatic:
 Cells are StatefulSet pods, and each pod name is its cell id. Placement only moves
 **new** tenants onto new capacity: existing pins stay where they are.
 
+With `TAMMA_BRAIN_REDIS_URL` set, the cell list and each cell's status live in the
+shared Redis cell registry. An admin call on **any one** gateway replica reaches every
+replica: the replica that handled it sees the change at once, and the others pick it up
+on their next registry poll (`TAMMA_BRAIN_CELL_SYNC_MS`, default 1 s; an idle poll is a
+single `GET`). `GET /v1/admin/cells` re-syncs before it answers, so it is always current.
+You don't need a per-pod loop, a rolling restart, or an HPA freeze.
+
 ```sh
 # 1. Add the cell (the autoscaler adds a node if needed).
 kubectl -n tamma-desktop scale statefulset desktop-cell --replicas=3
 kubectl -n tamma-desktop rollout status statefulset desktop-cell
 
-# 2. Register it on every gateway replica by appending it to the list. This
-#    triggers a zero-downtime rolling restart (maxUnavailable 0). Pins live in
-#    Redis, so no tenant moves.
-kubectl -n tamma-edge set env deploy/gateway TAMMA_BRAIN_CELLS_DESKTOP="$(kubectl -n tamma-edge \
-  get deploy gateway -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="TAMMA_BRAIN_CELLS_DESKTOP")].value}'),desktop-cell-2=http://desktop-cell-2.desktop-cell.tamma-desktop.svc.cluster.local:8080"
-kubectl -n tamma-edge rollout status deploy/gateway
+# 2. Register it once, through the load balancer or any single pod. The admin
+#    bearer comes from your secret manager.
+curl -fsS -X POST https://brain.example.com/v1/admin/cells/register \
+  -H "authorization: Bearer $ADMIN_BEARER" -H 'content-type: application/json' \
+  -d '{"cell_id":"desktop-cell-2","pool":"desktop","base_url":"http://desktop-cell-2.desktop-cell.tamma-desktop.svc.cluster.local:8080"}'
 ```
 
-Commit the new list to your overlay so the next `apply -k` keeps it. The SaaS pool works
-the same way (`tamma-saas`, `saas-cell`, `TAMMA_BRAIN_CELLS_SAAS`).
+Also append the cell to `TAMMA_BRAIN_CELLS_DESKTOP` in your overlay so a fresh cluster
+(an empty Redis) seeds it. That list only **seeds** the registry: each entry is inserted
+only if the cell id is not registered yet. A gateway pod that restarts, or that the HPA
+adds, therefore never re-activates a cell that an operator drained or took offline.
+Editing the list doesn't need a rollout. The SaaS pool works the same way (`tamma-saas`,
+`saas-cell`, `TAMMA_BRAIN_CELLS_SAAS`, `"pool":"saas"`).
 
 ### Drain and scale in a cell
 
-A StatefulSet always removes the **highest** ordinal, so drain that cell. The cell list
-and each cell's status are held per gateway replica, so the drain call must reach every
-replica, and no new replica may start with the cell still `active` while it drains.
+A StatefulSet always removes the **highest** ordinal, so drain that cell. Send one call,
+to any replica:
 
 ```sh
 CELL=desktop-cell-2
-# 1. Freeze gateway scaling for the drain window.
-N=$(kubectl -n tamma-edge get deploy gateway -o jsonpath='{.spec.replicas}')
-kubectl -n tamma-edge patch hpa gateway -p "{\"spec\":{\"minReplicas\":$N,\"maxReplicas\":$N}}"
+curl -fsS -X POST https://brain.example.com/v1/admin/cells/drain \
+  -H "authorization: Bearer $ADMIN_BEARER" -H 'content-type: application/json' \
+  -d "{\"cell_id\":\"$CELL\"}"
 
-# 2. Drain on every replica (the admin bearer comes from your secret manager).
-for pod in $(kubectl -n tamma-edge get pods -l app.kubernetes.io/name=gateway -o name); do
-  kubectl -n tamma-edge port-forward "$pod" 18080:8080 >/dev/null 2>&1 & pf=$!
-  sleep 1
-  curl -fsS -X POST http://127.0.0.1:18080/v1/admin/cells/drain \
-    -H "authorization: Bearer $ADMIN_BEARER" -H 'content-type: application/json' \
-    -d "{\"cell_id\":\"$CELL\"}"
-  kill "$pf"
-done
+# Every replica reports the same status within one sync interval:
+curl -fsS https://brain.example.com/v1/admin/cells -H "authorization: Bearer $ADMIN_BEARER"
 ```
 
 After the drain, new runs for tenants pinned to the cell move to the least-loaded active
 cell, and the Redis pins update. In-flight runs, including their sub-workflows, keep
-running on the draining cell until they finish. Wait for the longest pack `run_ttl_ms`,
-or watch the cell's metrics until it is idle. Then:
+running on the draining cell until they finish. Gateway pods that the HPA starts during
+the drain load the registry before they serve traffic, so they see the cell as
+`draining` as well. Wait for the longest pack `run_ttl_ms`, or watch the cell's metrics
+until it is idle. Then:
 
 ```sh
-# 3. Remove the cell from TAMMA_BRAIN_CELLS_DESKTOP (rolling restart), then shrink the
-#    StatefulSet, then restore the HPA bounds.
+# Take it out of rotation for good, then shrink the StatefulSet.
+curl -fsS -X POST https://brain.example.com/v1/admin/cells/offline \
+  -H "authorization: Bearer $ADMIN_BEARER" -H 'content-type: application/json' \
+  -d "{\"cell_id\":\"$CELL\"}"
 kubectl -n tamma-desktop scale statefulset desktop-cell --replicas=2
-kubectl -n tamma-edge patch hpa gateway -p '{"spec":{"minReplicas":3,"maxReplicas":12}}'
 ```
 
-The autoscaler removes the idle cell node after about 10 minutes. The cell's Postgres data
-belongs to the pool database, not the cell, so nothing is lost.
+Remove the cell from `TAMMA_BRAIN_CELLS_DESKTOP` in your overlay as well. The registry
+keeps the cell as `offline`, so pinned runs that are somehow still in flight get
+`503 CELL.UNAVAILABLE` rather than an unknown-cell error. The autoscaler removes the idle
+cell node after about 10 minutes. The cell's Postgres data belongs to the pool database,
+not the cell, so nothing is lost.
 
 ### Emergency: a cell is down
 
-Call `POST /v1/admin/cells/offline` on every replica, using the same loop. Pinned
-in-flight runs get `503 CELL.UNAVAILABLE` with `Retry-After`, and new runs are placed on
-the remaining active cells.
+Call `POST /v1/admin/cells/offline` once, on any replica. Every replica applies it within
+one sync interval. Pinned in-flight runs get `503 CELL.UNAVAILABLE` with `Retry-After`,
+and new runs are placed on the remaining active cells. When the cell is healthy again,
+`POST /v1/admin/cells/register` with the same `cell_id`, pool and URL re-activates it.
+
+> **Without Redis** (single replica, in-memory stores) the cell list and statuses are per
+> process and come from `TAMMA_BRAIN_CELLS_*` at startup. Only run one gateway replica in
+> that mode.
 
 ## 7. Gateway ⇄ Redis behaviour
 
@@ -305,13 +318,22 @@ the remaining active cells.
 | `TAMMA_BRAIN_REDIS_PREFIX` | `tamma:brain:v1` | Bump the version suffix for incompatible layout changes |
 | `TAMMA_BRAIN_REDIS_POOL_SIZE` | 16 | Connections per gateway replica |
 | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | 500 | Connect, read/write, and pool-wait bound |
+| `TAMMA_BRAIN_CELL_SYNC_MS` | 1000 | Cell registry poll interval. An idle poll is one `GET` of the version key |
 
-All four stores fail closed on any Redis error:
+All the stores fail closed on any Redis error:
 
 * a DPoP proof counts as replayed (`403`);
 * idempotent paths return `409`;
 * device lookups return "unknown device" (`401`);
-* tenant placement fails rather than guessing.
+* tenant placement fails rather than guessing;
+* admin cell calls (`register`, `drain`, `offline`, and the list) return `500` and change
+  nothing. Each replica keeps routing in-flight runs on its last synced cell list until
+  Redis is back.
+
+The cell registry is the hash `<prefix>:cells:{cells}:map` (`cell_id` → JSON) and the
+version counter `<prefix>:cells:{cells}:ver`. Every write is one Lua script that checks
+the pool (a cell can never change pool), writes the entry and `INCR`s the version. Both
+keys share the `{cells}` hash tag, so this also works on Redis Cluster.
 
 `/readyz` also reports `redis_ok:false` and returns `503`, so the LB health check takes
 replicas out of rotation during an outage and puts them back when Redis recovers. No

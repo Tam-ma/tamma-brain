@@ -6,8 +6,10 @@
 //! * which DPoP proof ids were already used ([`RedisReplayStore`]),
 //! * which `(run, step)` was already answered and the per-run high-water mark
 //!   ([`RedisIdempotencyStore`]),
-//! * which devices are registered or revoked ([`RedisDeviceRegistry`]), and
-//! * where each tenant's new runs are placed ([`RedisTenantCellStore`]).
+//! * which devices are registered or revoked ([`RedisDeviceRegistry`]),
+//! * where each tenant's new runs are placed ([`RedisTenantCellStore`]), and
+//! * which cells exist and whether each is active, draining or offline
+//!   ([`RedisCellRegistryStore`]).
 //!
 //! All multi-step updates are single atomic Lua scripts ([`scripts`]); keys
 //! are namespaced under a configurable prefix ([`keys`]).
@@ -22,6 +24,7 @@
 //! | idempotency | `lookup`/`store` → `Conflict` (`409`); `high_water` → `u32::MAX` (stale) |
 //! | devices | `get` → unknown device (`401`); `register` → `500`; `revoke` → `false` |
 //! | pins | `get` → none; CAS → mismatch; `tenant_count` → `u64::MAX` (most loaded / full) — a new placement fails with `409` or `503` |
+//! | cells | writes → `500` (nothing applied); sync → error, the replica keeps its last snapshot |
 //!
 //! Errors are logged with the operation name and error kind only — never
 //! keys, proof ids, fingerprints, device keys or the Redis URL.
@@ -39,12 +42,15 @@ use ed25519_dalek::VerifyingKey;
 use redis::{RedisError, Script, Value};
 use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore},
-    cells::TenantCellStore,
+    cells::{CellRegistryStore, TenantCellStore},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op, DEFAULT_HIGH_WATER_TTL_MS},
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
 };
-use tamma_brain_protocol::CellPool;
+use tamma_brain_protocol::{
+    admin::{CellInfo, CellStatus},
+    CellPool,
+};
 
 pub use keys::{KeySpace, DEFAULT_PREFIX};
 pub use pool::{ConfigError, RedisConfig, RedisPool};
@@ -68,6 +74,9 @@ pub struct RedisShared {
     dev_register: Script,
     dev_revoke: Script,
     pin_cas: Script,
+    cell_upsert: Script,
+    cell_seed: Script,
+    cell_set_status: Script,
 }
 
 impl std::fmt::Debug for RedisShared {
@@ -88,6 +97,9 @@ impl RedisShared {
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             pin_cas: Script::new(scripts::PIN_CAS),
+            cell_upsert: Script::new(scripts::CELL_UPSERT),
+            cell_seed: Script::new(scripts::CELL_SEED),
+            cell_set_status: Script::new(scripts::CELL_SET_STATUS),
         }))
     }
 
@@ -524,10 +536,225 @@ impl TenantCellStore for RedisTenantCellStore {
 }
 
 // ---------------------------------------------------------------------------
+// Cell registry
+// ---------------------------------------------------------------------------
+
+/// Shared cell list + lifecycle status. Every write is one Lua script that
+/// also `INCR`s the registry version, so replicas detect changes with a single
+/// `GET` and reload the hash only when it moved.
+#[derive(Debug, Clone)]
+pub struct RedisCellRegistryStore {
+    shared: Arc<RedisShared>,
+}
+
+/// Script reply: leading status code followed by raw items.
+fn script_items(v: Value) -> Option<(i64, Vec<Value>)> {
+    let Value::Array(items) = v else {
+        return None;
+    };
+    let mut it = items.into_iter();
+    let Value::Int(code) = it.next()? else {
+        return None;
+    };
+    Some((code, it.collect()))
+}
+
+fn value_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(n) => u64::try_from(*n).ok(),
+        Value::BulkString(b) => std::str::from_utf8(b).ok()?.parse().ok(),
+        Value::SimpleString(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn value_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        Value::BulkString(b) => Some(b),
+        Value::SimpleString(s) => Some(s.into_bytes()),
+        _ => None,
+    }
+}
+
+fn status_str(status: CellStatus) -> &'static str {
+    match status {
+        CellStatus::Active => "active",
+        CellStatus::Draining => "draining",
+        CellStatus::Offline => "offline",
+    }
+}
+
+fn registry_unavailable() -> CoreError {
+    CoreError::Internal("cell registry unavailable".into())
+}
+
+const POOL_CHANGE: CoreError =
+    CoreError::Conflict("cell_id is registered in the other pool; a cell cannot change pool");
+
+/// Decode a stored entry; the hash field must match the embedded id.
+fn decode_cell(field: &[u8], raw: &[u8]) -> Option<CellInfo> {
+    let info: CellInfo = serde_json::from_slice(raw).ok()?;
+    (info.cell_id.as_bytes() == field && is_valid_id(&info.cell_id)).then_some(info)
+}
+
+impl RedisCellRegistryStore {
+    pub fn new(shared: Arc<RedisShared>) -> Self {
+        Self { shared }
+    }
+
+    /// Run the upsert or seed script; `{0, ver}` / `{1}` / `{2}`.
+    fn write(&self, op: &'static str, script: &Script, info: &CellInfo) -> CoreResult<Option<u64>> {
+        if !is_valid_id(&info.cell_id) {
+            return Err(CoreError::BadRequest("invalid cell_id".into()));
+        }
+        let json = serde_json::to_vec(info)
+            .map_err(|_| CoreError::Internal("cell encoding failed".into()))?;
+        let (map, ver) = self.shared.keys.cell_registry();
+        let res = self.shared.pool.with_conn(|c| {
+            script
+                .key(&map)
+                .key(&ver)
+                .arg(&info.cell_id)
+                .arg(info.pool.as_str())
+                .arg(&json[..])
+                .invoke::<Value>(c)
+                .and_then(|v| script_items(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, items)) => match items.first().and_then(value_u64) {
+                Some(v) => Ok(Some(v)),
+                None => {
+                    log_err(op, &protocol_error());
+                    Err(registry_unavailable())
+                }
+            },
+            Ok((1, _)) => Err(POOL_CHANGE),
+            Ok((2, _)) => Ok(None),
+            Ok(_) => {
+                log_err(op, &protocol_error());
+                Err(registry_unavailable())
+            }
+            Err(e) => {
+                log_err(op, &e);
+                Err(registry_unavailable())
+            }
+        }
+    }
+}
+
+impl CellRegistryStore for RedisCellRegistryStore {
+    fn upsert(&self, info: &CellInfo) -> CoreResult<u64> {
+        self.write("cells.upsert", &self.shared.cell_upsert, info)?
+            .ok_or_else(|| {
+                log_err("cells.upsert", &protocol_error());
+                registry_unavailable()
+            })
+    }
+
+    fn seed_if_absent(&self, info: &CellInfo) -> CoreResult<Option<u64>> {
+        self.write("cells.seed", &self.shared.cell_seed, info)
+    }
+
+    fn set_status(&self, cell_id: &str, status: CellStatus) -> CoreResult<(CellInfo, u64)> {
+        if !is_valid_id(cell_id) {
+            return Err(CoreError::NotFound("cell".into()));
+        }
+        let (map, ver) = self.shared.keys.cell_registry();
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            sh.cell_set_status
+                .key(&map)
+                .key(&ver)
+                .arg(cell_id)
+                .arg(status_str(status))
+                .invoke::<Value>(c)
+                .and_then(|v| script_items(v).ok_or_else(protocol_error))
+        });
+        match res {
+            Ok((0, items)) => {
+                let mut it = items.into_iter();
+                let version = it.next().as_ref().and_then(value_u64);
+                let info = it
+                    .next()
+                    .and_then(value_bytes)
+                    .and_then(|raw| decode_cell(cell_id.as_bytes(), &raw));
+                match (info, version) {
+                    (Some(info), Some(version)) => Ok((info, version)),
+                    _ => {
+                        log_err("cells.set_status", &protocol_error());
+                        Err(registry_unavailable())
+                    }
+                }
+            }
+            Ok((1, _)) => Err(CoreError::NotFound("cell".into())),
+            Ok(_) => {
+                log_err("cells.set_status", &protocol_error());
+                Err(registry_unavailable())
+            }
+            Err(e) => {
+                log_err("cells.set_status", &e);
+                Err(registry_unavailable())
+            }
+        }
+    }
+
+    fn version(&self) -> CoreResult<u64> {
+        let (_, ver) = self.shared.keys.cell_registry();
+        match self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&ver).query::<Option<u64>>(c))
+        {
+            Ok(v) => Ok(v.unwrap_or(0)),
+            Err(e) => {
+                log_err("cells.version", &e);
+                Err(registry_unavailable())
+            }
+        }
+    }
+
+    /// Reads the version *before* the hash: the returned list is never older
+    /// than the returned version, so a write racing this call at worst causes
+    /// one extra reload on the next sync.
+    fn load_all(&self) -> CoreResult<(Vec<CellInfo>, u64)> {
+        let version = self.version()?;
+        let (map, _) = self.shared.keys.cell_registry();
+        let res = self.shared.pool.with_conn(|c| {
+            redis::cmd("HGETALL")
+                .arg(&map)
+                .query::<Vec<(Vec<u8>, Vec<u8>)>>(c)
+        });
+        let entries = match res {
+            Ok(e) => e,
+            Err(e) => {
+                log_err("cells.load_all", &e);
+                return Err(registry_unavailable());
+            }
+        };
+        let mut cells = Vec::with_capacity(entries.len());
+        for (field, raw) in entries {
+            match decode_cell(&field, &raw) {
+                Some(info) => cells.push(info),
+                None => {
+                    tracing::error!(
+                        store_op = "cells.load_all",
+                        "cell registry holds an unreadable entry (keeping last snapshot)"
+                    );
+                    return Err(CoreError::Internal(
+                        "cell registry holds an invalid entry".into(),
+                    ));
+                }
+            }
+        }
+        Ok((cells, version))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bundle
 // ---------------------------------------------------------------------------
 
-/// All four shared stores over one pool.
+/// All shared stores over one pool.
 #[derive(Debug, Clone)]
 pub struct RedisStores {
     pub shared: Arc<RedisShared>,
@@ -535,6 +762,7 @@ pub struct RedisStores {
     pub idempotency: Arc<RedisIdempotencyStore>,
     pub devices: Arc<RedisDeviceRegistry>,
     pub pins: Arc<RedisTenantCellStore>,
+    pub cells: Arc<RedisCellRegistryStore>,
 }
 
 /// Store tuning shared by every replica.
@@ -570,6 +798,7 @@ impl RedisStores {
                 s.max_devices_per_seat,
             )),
             pins: Arc::new(RedisTenantCellStore::new(shared.clone())),
+            cells: Arc::new(RedisCellRegistryStore::new(shared.clone())),
             shared,
         }
     }

@@ -98,3 +98,66 @@ end
 redis.call('HINCRBY', KEYS[2], ARGV[3], 1)
 return {0}
 "#;
+
+/// Cell registry upsert (register / update).
+///
+/// * `KEYS[1]` registry hash, `KEYS[2]` version key
+/// * `ARGV[1]` cell id, `ARGV[2]` pool, `ARGV[3]` JSON `CellInfo`
+///
+/// Returns `{0, version}` on success or `{1}` if the id is registered in
+/// another pool (or the stored entry is unreadable — fail closed).
+pub const CELL_UPSERT: &str = r#"
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if cur then
+  local ok, c = pcall(cjson.decode, cur)
+  if (not ok) or type(c) ~= 'table' or c.pool ~= ARGV[2] then
+    return {1}
+  end
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return {0, redis.call('INCR', KEYS[2])}
+"#;
+
+/// Cell registry insert-if-absent (seeding from static configuration). An
+/// existing entry — in particular a `draining` or `offline` one — is never
+/// overwritten.
+///
+/// * `KEYS[1]` registry hash, `KEYS[2]` version key
+/// * `ARGV[1]` cell id, `ARGV[2]` pool, `ARGV[3]` JSON `CellInfo`
+///
+/// Returns `{0, version}` if inserted, `{1}` on a pool conflict, `{2}` if the
+/// cell already exists in the same pool (untouched).
+pub const CELL_SEED: &str = r#"
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if cur then
+  local ok, c = pcall(cjson.decode, cur)
+  if (not ok) or type(c) ~= 'table' or c.pool ~= ARGV[2] then
+    return {1}
+  end
+  return {2}
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return {0, redis.call('INCR', KEYS[2])}
+"#;
+
+/// Cell registry status update (drain / offline).
+///
+/// * `KEYS[1]` registry hash, `KEYS[2]` version key
+/// * `ARGV[1]` cell id, `ARGV[2]` new status (`active`/`draining`/`offline`)
+///
+/// Returns `{0, version, updated JSON}`, `{1}` if the cell is unknown, or
+/// `{2}` if the stored entry is unreadable.
+pub const CELL_SET_STATUS: &str = r#"
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if not cur then
+  return {1}
+end
+local ok, c = pcall(cjson.decode, cur)
+if (not ok) or type(c) ~= 'table' then
+  return {2}
+end
+c.status = ARGV[2]
+local updated = cjson.encode(c)
+redis.call('HSET', KEYS[1], ARGV[1], updated)
+return {0, redis.call('INCR', KEYS[2]), updated}
+"#;

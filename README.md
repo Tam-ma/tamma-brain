@@ -65,6 +65,12 @@ cargo run -p tamma-brain-server
 
 Configuration variables are documented in `crates/tamma-brain-server/src/config.rs`.
 
+Container image: `.github/workflows/release-image.yml` publishes a multi-arch
+(`linux/amd64`, `linux/arm64`) distroless, non-root image to
+`ghcr.io/tam-ma/tamma-brain`. It is tagged `sha-<short>` and `latest` from `main`, and
+`<semver>` from `v*` tags. Build it locally with
+`docker buildx build --platform linux/amd64,linux/arm64 -t tamma-brain-server .`.
+
 ## Private production packs
 
 This repository is public. Production playbooks are **never** committed: author them
