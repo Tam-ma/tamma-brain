@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EvaluateResponse",
+  "type": "object",
+  "required": [
+    "findings",
+    "kind",
+    "proceed_autonomously",
+    "protocol_version",
+    "score",
+    "verdict"
+  ],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Finding"
+      }
+    },
+    "kind": {
+      "$ref": "#/definitions/EvaluateKind"
+    },
+    "proceed_autonomously": {
+      "description": "Whether the client may continue without human confirmation at the requested autonomy level.",
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "score": {
+      "description": "Quality score in `[0, 1]`; higher is better.",
+      "type": "number",
+      "format": "float"
+    },
+    "verdict": {
+      "$ref": "#/definitions/GateVerdict"
+    }
+  },
+  "definitions": {
+    "EvaluateKind": {
+      "oneOf": [
+        {
+          "description": "Score how well-specified the issue is.",
+          "type": "string",
+          "enum": [
+            "ambiguity"
+          ]
+        },
+        {
+          "description": "Critique a plan document digest.",
+          "type": "string",
+          "enum": [
+            "plan_critique"
+          ]
+        },
+        {
+          "description": "Quality gate over a step receipt.",
+          "type": "string",
+          "enum": [
+            "gate"
+          ]
+        }
+      ]
+    },
+    "Finding": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "GateVerdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "revise",
+        "escalate"
+      ]
+    }
+  }
+}

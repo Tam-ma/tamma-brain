@@ -1,0 +1,155 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "NextStepRequest",
+  "type": "object",
+  "required": [
+    "receipt",
+    "run_token",
+    "stage_id",
+    "step_seq"
+  ],
+  "properties": {
+    "receipt": {
+      "$ref": "#/definitions/StepReceipt"
+    },
+    "run_token": {
+      "type": "string"
+    },
+    "stage_id": {
+      "type": "string"
+    },
+    "step_seq": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "ChildOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "escalated",
+        "halted"
+      ]
+    },
+    "ChildRunSummary": {
+      "description": "Completion receipt of a child run, returned to the parent at fan-in.\n\n`completion_proof` is the child's final `run_token` (from the terminal `next-step` response). The brain authenticates it and trusts only the values sealed inside; the other fields must agree with it.",
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "completion_proof",
+        "outcome"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "completion_proof": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/definitions/ChildOutcome"
+        }
+      }
+    },
+    "DocumentKind": {
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
+    "ReceiptStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "needs_revision",
+        "blocked"
+      ]
+    },
+    "StepReceipt": {
+      "description": "Compact outcome report for the step that was just executed.",
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "child_summaries": {
+          "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ChildRunSummary"
+          }
+        },
+        "documents": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DocumentSummary"
+          }
+        },
+        "lint_passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_approved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ReceiptStatus"
+        },
+        "tests_passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

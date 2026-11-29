@@ -1,0 +1,1425 @@
+//! Playbook packs: definition format, compilation, registry and the signed
+//! external pack loader.
+//!
+//! A pack is authored as JSON (see `packs/reference/pack.json`) and compiled
+//! at load into immutable [`CompiledWorkflow`]s: stage transitions are resolved
+//! to indices, templates are pre-parsed, every reference and threshold is
+//! validated. Nothing is parsed on the request path.
+//!
+//! The in-repo reference pack is a realistic *example* for tests and local
+//! development. Production packs are mounted out-of-tree via
+//! `TAMMA_BRAIN_PACK_DIR` and must carry an Ed25519-signed manifest listing the
+//! SHA-256 of every file.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::{Component, Path},
+    sync::{Arc, Mutex},
+};
+
+use arc_swap::ArcSwap;
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use tamma_brain_protocol::{
+    admin::{PackBundle, PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
+    limits::{MAX_EXACT_CALLS, MAX_WORKFLOW_DEPTH},
+    DocumentKind, ExactCall, ModelTier, Role,
+};
+
+use crate::{
+    compiler::Template,
+    util::{b64d, ct_eq, is_valid_id, sha256},
+    CoreError, CoreResult,
+};
+
+/// Embedded reference pack (example content, safe for a public repository).
+pub const REFERENCE_PACK_JSON: &str = include_str!("../packs/reference/pack.json");
+
+/// Domain separator prepended to the manifest bytes before signing.
+pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"tamma-brain-pack-manifest:v1\n";
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const SIGNATURE_FILE: &str = "manifest.sig";
+const MAX_PACK_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PACK_FILES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Authoring format
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackDocument {
+    pub pack_id: String,
+    pub version: String,
+    pub workflows: Vec<WorkflowDef>,
+    #[serde(default)]
+    pub orc: OrcPolicyDef,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowDef {
+    pub workflow_id: String,
+    /// Workflow version, pinned into run tokens at start.
+    pub version: String,
+    pub title: String,
+    /// Child-only workflows can be spawned by a parent but never started directly.
+    #[serde(default)]
+    pub child_only: bool,
+    pub entry: String,
+    pub limits: LimitsDef,
+    pub gates: GatesDef,
+    pub stages: Vec<StageDef>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsDef {
+    pub max_total_steps: u16,
+    pub max_loops: u8,
+    pub run_ttl_ms: u64,
+    pub step_ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Band {
+    pub pass_at: f32,
+    pub revise_at: f32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AutonomyDef {
+    pub guided: f32,
+    pub autonomous: f32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GatesDef {
+    pub ambiguity: Band,
+    pub plan: Band,
+    pub gate: Band,
+    pub autonomy: AutonomyDef,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StageKind {
+    Work,
+    Verify,
+    Review,
+    /// Spawns child sub-workflows and waits for their fan-in.
+    Fanout,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnDef {
+    pub workflow_id: String,
+    pub role: Role,
+    /// Short label appended to the child's issue title.
+    pub label: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Requirements {
+    #[serde(default)]
+    pub tests_pass: bool,
+    #[serde(default)]
+    pub lint_pass: bool,
+    #[serde(default)]
+    pub documents: Vec<DocumentKind>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetDef {
+    Goto(String),
+    Complete,
+    Retry,
+    Escalate,
+    Halt,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageDef {
+    pub stage_id: String,
+    pub title: String,
+    pub role: Role,
+    pub tier: ModelTier,
+    pub kind: StageKind,
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Template stored in a separate (manifest-verified) pack file.
+    #[serde(default)]
+    pub template_file: Option<String>,
+    #[serde(default)]
+    pub acceptance_checks: Vec<String>,
+    pub max_retries: u8,
+    #[serde(default)]
+    pub requires: Requirements,
+    pub on_pass: TargetDef,
+    pub on_fail: TargetDef,
+    #[serde(default)]
+    pub on_revise: Option<TargetDef>,
+    #[serde(default)]
+    pub on_exhausted: Option<TargetDef>,
+    /// Fan-out only: children to spawn.
+    #[serde(default)]
+    pub spawn: Vec<SpawnDef>,
+    /// Fan-out only: require every child before fan-in.
+    #[serde(default = "default_true")]
+    pub await_all: bool,
+    /// Fan-out only: where to go when spawning would exceed the depth bound
+    /// (default: halt with a policy violation).
+    #[serde(default)]
+    pub on_depth_limit: Option<TargetDef>,
+    /// Exact governed calls; synthesised from role/tier/kind when omitted.
+    #[serde(default)]
+    pub exact_calls: Option<Vec<ExactCall>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrcPolicyDef {
+    /// Provider preference order per role.
+    #[serde(default)]
+    pub role_providers: HashMap<Role, Vec<String>>,
+    /// Prefer a different provider for review than the one that implemented.
+    #[serde(default)]
+    pub cross_provider_review: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Compiled form
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Goto(u16),
+    Complete,
+    Retry,
+    Escalate,
+    Halt,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledStage {
+    pub stage_id: String,
+    pub title: String,
+    pub role: Role,
+    pub tier: ModelTier,
+    pub kind: StageKind,
+    /// `None` only for fan-out stages.
+    pub template: Option<Template>,
+    pub acceptance_checks: Vec<String>,
+    pub exact_calls: Vec<ExactCall>,
+    pub max_retries: u8,
+    pub requires: Requirements,
+    pub on_pass: Target,
+    pub on_fail: Target,
+    pub on_revise: Option<Target>,
+    pub on_exhausted: Target,
+    pub spawn: Vec<SpawnDef>,
+    pub await_all: bool,
+    pub on_depth_limit: Target,
+    /// Whether `on_depth_limit` was authored (required on recursive spawns).
+    pub depth_limit_explicit: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledWorkflow {
+    pub workflow_id: String,
+    pub version: String,
+    pub title: String,
+    pub child_only: bool,
+    pub entry: u16,
+    pub limits: LimitsDef,
+    pub gates: GatesDef,
+    pub stages: Vec<CompiledStage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledPack {
+    pub pack_id: String,
+    pub version: String,
+    /// `pack_id@version`, bound into every run token.
+    pub version_tag: String,
+    pub workflows: HashMap<String, Arc<CompiledWorkflow>>,
+    pub orc: OrcPolicyDef,
+}
+
+fn pack_err(msg: impl Into<String>) -> CoreError {
+    CoreError::Pack(msg.into())
+}
+
+fn valid_band(b: &Band) -> bool {
+    (0.0..=1.0).contains(&b.pass_at)
+        && (0.0..=1.0).contains(&b.revise_at)
+        && b.revise_at <= b.pass_at
+}
+
+impl CompiledPack {
+    /// Parse and compile a pack. `files` resolves `template_file` references
+    /// (only manifest-verified files are ever passed in).
+    pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
+        let doc: PackDocument =
+            serde_json::from_str(json).map_err(|e| pack_err(format!("invalid pack json: {e}")))?;
+        Self::compile_doc(doc, files)
+    }
+
+    pub fn compile_doc(
+        doc: PackDocument,
+        files: &dyn Fn(&str) -> Option<String>,
+    ) -> CoreResult<Self> {
+        if !is_valid_id(&doc.pack_id) || !is_valid_id(&doc.version) {
+            return Err(pack_err("invalid pack_id or version"));
+        }
+        if doc.workflows.is_empty() {
+            return Err(pack_err("pack has no workflows"));
+        }
+        let mut workflows = HashMap::new();
+        for wf in doc.workflows {
+            let id = wf.workflow_id.clone();
+            let compiled = compile_workflow(wf, files)
+                .map_err(|e| pack_err(format!("workflow '{id}': {e}")))?;
+            if workflows.insert(id.clone(), Arc::new(compiled)).is_some() {
+                return Err(pack_err(format!("duplicate workflow '{id}'")));
+            }
+        }
+        validate_spawn_graph(&workflows)?;
+        Ok(Self {
+            version_tag: format!("{}@{}", doc.pack_id, doc.version),
+            pack_id: doc.pack_id,
+            version: doc.version,
+            workflows,
+            orc: doc.orc,
+        })
+    }
+
+    /// The embedded reference pack.
+    pub fn reference() -> CoreResult<Self> {
+        Self::compile(REFERENCE_PACK_JSON, &|_| None)
+    }
+}
+
+fn compile_workflow(
+    wf: WorkflowDef,
+    files: &dyn Fn(&str) -> Option<String>,
+) -> Result<CompiledWorkflow, String> {
+    if !is_valid_id(&wf.workflow_id) || !is_valid_id(&wf.version) {
+        return Err("invalid workflow_id or version".into());
+    }
+    if wf.stages.is_empty() || wf.stages.len() > 64 {
+        return Err("workflow must have 1..=64 stages".into());
+    }
+    let l = &wf.limits;
+    if l.max_total_steps == 0
+        || l.run_ttl_ms < 60_000
+        || l.step_ttl_ms < 10_000
+        || l.step_ttl_ms > l.run_ttl_ms
+    {
+        return Err("invalid limits".into());
+    }
+    let g = &wf.gates;
+    if !valid_band(&g.ambiguity) || !valid_band(&g.plan) || !valid_band(&g.gate) {
+        return Err("invalid gate band".into());
+    }
+    if !(0.0..=1.0).contains(&g.autonomy.guided) || !(0.0..=1.0).contains(&g.autonomy.autonomous) {
+        return Err("invalid autonomy thresholds".into());
+    }
+
+    let mut index = HashMap::new();
+    for (i, s) in wf.stages.iter().enumerate() {
+        if !is_valid_id(&s.stage_id) {
+            return Err(format!("invalid stage_id '{}'", s.stage_id));
+        }
+        if index.insert(s.stage_id.clone(), i as u16).is_some() {
+            return Err(format!("duplicate stage '{}'", s.stage_id));
+        }
+    }
+    let resolve = |t: &TargetDef| -> Result<Target, String> {
+        Ok(match t {
+            TargetDef::Goto(id) => Target::Goto(
+                *index
+                    .get(id)
+                    .ok_or_else(|| format!("unknown stage '{id}'"))?,
+            ),
+            TargetDef::Complete => Target::Complete,
+            TargetDef::Retry => Target::Retry,
+            TargetDef::Escalate => Target::Escalate,
+            TargetDef::Halt => Target::Halt,
+        })
+    };
+    let entry = *index.get(&wf.entry).ok_or("unknown entry stage")?;
+
+    let mut stages = Vec::with_capacity(wf.stages.len());
+    for s in &wf.stages {
+        let src =
+            match (&s.template, &s.template_file) {
+                (Some(t), None) => Some(t.clone()),
+                (None, Some(f)) => Some(files(f).ok_or_else(|| {
+                    format!("stage '{}': template file not in manifest", s.stage_id)
+                })?),
+                (None, None) if s.kind == StageKind::Fanout => None,
+                _ => {
+                    return Err(format!(
+                        "stage '{}': exactly one of template/template_file",
+                        s.stage_id
+                    ))
+                }
+            };
+        let template = src
+            .map(|src| Template::parse(&src).map_err(|e| format!("stage '{}': {e}", s.stage_id)))
+            .transpose()?;
+        if s.kind == StageKind::Fanout {
+            if s.spawn.is_empty() || s.spawn.len() > crate::token::MAX_PENDING_CHILDREN {
+                return Err(format!(
+                    "stage '{}': fan-out must spawn 1..=8 children",
+                    s.stage_id
+                ));
+            }
+            if s.spawn
+                .iter()
+                .any(|sp| sp.label.is_empty() || sp.label.len() > 64)
+            {
+                return Err(format!("stage '{}': invalid spawn label", s.stage_id));
+            }
+            if s.stage_id == wf.entry {
+                return Err("entry stage cannot be a fan-out".into());
+            }
+            if s.max_retries != 0 || s.on_fail == TargetDef::Retry || s.on_pass == TargetDef::Retry
+            {
+                return Err(format!(
+                    "stage '{}': fan-out stages cannot retry",
+                    s.stage_id
+                ));
+            }
+        } else if !s.spawn.is_empty() || s.on_depth_limit.is_some() {
+            return Err(format!(
+                "stage '{}': spawn settings require kind fanout",
+                s.stage_id
+            ));
+        }
+        let exact_calls = match &s.exact_calls {
+            Some(calls) => {
+                validate_exact_calls(calls).map_err(|e| format!("stage '{}': {e}", s.stage_id))?;
+                calls.clone()
+            }
+            None => default_exact_calls(s),
+        };
+        let on_depth_limit = match &s.on_depth_limit {
+            Some(t) => resolve(t)?,
+            None => Target::Halt,
+        };
+        if on_depth_limit == Target::Retry {
+            return Err(format!(
+                "stage '{}': on_depth_limit cannot be retry",
+                s.stage_id
+            ));
+        }
+        if s.max_retries > 10 {
+            return Err(format!("stage '{}': max_retries > 10", s.stage_id));
+        }
+        let on_exhausted = match &s.on_exhausted {
+            Some(t) => resolve(t)?,
+            None => Target::Escalate,
+        };
+        if on_exhausted == Target::Retry {
+            return Err(format!(
+                "stage '{}': on_exhausted cannot be retry",
+                s.stage_id
+            ));
+        }
+        let on_pass = resolve(&s.on_pass)?;
+        if on_pass == Target::Retry {
+            return Err(format!("stage '{}': on_pass cannot be retry", s.stage_id));
+        }
+        stages.push(CompiledStage {
+            stage_id: s.stage_id.clone(),
+            title: s.title.clone(),
+            role: s.role,
+            tier: s.tier,
+            kind: s.kind,
+            template,
+            acceptance_checks: s.acceptance_checks.clone(),
+            exact_calls,
+            max_retries: s.max_retries,
+            requires: s.requires.clone(),
+            on_pass,
+            on_fail: resolve(&s.on_fail)?,
+            on_revise: s.on_revise.as_ref().map(resolve).transpose()?,
+            on_exhausted,
+            spawn: s.spawn.clone(),
+            await_all: s.await_all,
+            on_depth_limit,
+            depth_limit_explicit: s.on_depth_limit.is_some(),
+        });
+    }
+
+    // Reachability from entry and a reachable Complete.
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([entry]);
+    let mut completes = false;
+    while let Some(i) = queue.pop_front() {
+        if !seen.insert(i) {
+            continue;
+        }
+        let st = &stages[i as usize];
+        let depth_limit = (st.kind == StageKind::Fanout).then_some(st.on_depth_limit);
+        for t in [
+            Some(st.on_pass),
+            Some(st.on_fail),
+            st.on_revise,
+            Some(st.on_exhausted),
+            depth_limit,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match t {
+                Target::Goto(j) => queue.push_back(j),
+                Target::Complete => completes = true,
+                _ => {}
+            }
+        }
+    }
+    if seen.len() != stages.len() {
+        return Err("unreachable stages".into());
+    }
+    if !completes {
+        return Err("no reachable completion".into());
+    }
+
+    Ok(CompiledWorkflow {
+        workflow_id: wf.workflow_id,
+        version: wf.version,
+        title: wf.title,
+        child_only: wf.child_only,
+        entry,
+        limits: wf.limits,
+        gates: wf.gates,
+        stages,
+    })
+}
+
+/// Child references must exist; recursion must be explicitly bounded.
+///
+/// * Every spawned workflow must exist in the same pack (children are pinned to
+///   their parent's pack version).
+/// * Acyclic spawn chains longer than `MAX_WORKFLOW_DEPTH` are rejected (they
+///   could never complete).
+/// * Fan-outs that participate in a spawn cycle must author `on_depth_limit`,
+///   so recursion bottoms out deliberately rather than halting.
+fn validate_spawn_graph(workflows: &HashMap<String, Arc<CompiledWorkflow>>) -> CoreResult<()> {
+    let edges: HashMap<&str, Vec<&str>> = workflows
+        .iter()
+        .map(|(id, wf)| {
+            let mut out: Vec<&str> = wf
+                .stages
+                .iter()
+                .flat_map(|st| st.spawn.iter().map(|sp| sp.workflow_id.as_str()))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            (id.as_str(), out)
+        })
+        .collect();
+    for (id, outs) in &edges {
+        for o in outs {
+            if !workflows.contains_key(*o) {
+                return Err(pack_err(format!(
+                    "workflow '{id}': spawns unknown workflow '{o}'"
+                )));
+            }
+        }
+    }
+    let reach = |from: &str| -> HashSet<&str> {
+        let mut seen = HashSet::new();
+        let mut q: VecDeque<&str> = edges.get(from).into_iter().flatten().copied().collect();
+        while let Some(n) = q.pop_front() {
+            if seen.insert(n) {
+                q.extend(edges.get(n).into_iter().flatten().copied());
+            }
+        }
+        seen
+    };
+    let reachable: HashMap<&str, HashSet<&str>> = edges.keys().map(|k| (*k, reach(k))).collect();
+    for (id, wf) in workflows {
+        for st in &wf.stages {
+            for sp in &st.spawn {
+                let cyclic = sp.workflow_id == *id
+                    || reachable
+                        .get(sp.workflow_id.as_str())
+                        .is_some_and(|r| r.contains(id.as_str()));
+                if cyclic && !st.depth_limit_explicit {
+                    return Err(pack_err(format!(
+                        "workflow '{id}' stage '{}': recursive spawn requires on_depth_limit",
+                        st.stage_id
+                    )));
+                }
+            }
+        }
+    }
+    // Longest acyclic chain (cycles are bounded at runtime by depth).
+    fn longest<'a>(
+        n: &'a str,
+        edges: &HashMap<&'a str, Vec<&'a str>>,
+        stack: &mut Vec<&'a str>,
+        memo: &mut HashMap<&'a str, usize>,
+    ) -> usize {
+        if let Some(v) = memo.get(n) {
+            return *v;
+        }
+        if stack.contains(&n) {
+            return 0;
+        }
+        stack.push(n);
+        let mut best = 0;
+        for m in edges.get(n).into_iter().flatten() {
+            if !stack.contains(m) {
+                best = best.max(1 + longest(m, edges, stack, memo));
+            }
+        }
+        stack.pop();
+        memo.insert(n, best);
+        best
+    }
+    let mut memo = HashMap::new();
+    for id in edges.keys() {
+        if longest(id, &edges, &mut Vec::new(), &mut memo) > MAX_WORKFLOW_DEPTH as usize {
+            return Err(pack_err(format!(
+                "workflow '{id}': spawn chain exceeds maximum depth"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b))
+}
+
+fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
+    if calls.len() > MAX_EXACT_CALLS {
+        return Err("too many exact calls".into());
+    }
+    for c in calls {
+        let ok = match c {
+            ExactCall::ProviderTurn {
+                allowed_tools,
+                max_turns,
+                ..
+            } => {
+                (1..=500).contains(max_turns)
+                    && allowed_tools.len() <= 64
+                    && allowed_tools.iter().all(|t| valid_token(t))
+            }
+            ExactCall::VerifyGate {
+                gate_id,
+                required_checks,
+            } => {
+                valid_token(gate_id)
+                    && required_checks.len() <= 32
+                    && required_checks.iter().all(|t| valid_token(t))
+            }
+            ExactCall::GitAction { action_key } => valid_token(action_key),
+            ExactCall::McpTool {
+                server,
+                tool,
+                args_schema_ref,
+            } => valid_token(server) && valid_token(tool) && valid_token(args_schema_ref),
+        };
+        if !ok {
+            return Err("invalid exact call".into());
+        }
+    }
+    Ok(())
+}
+
+/// Conservative defaults when a stage does not author its exact calls.
+fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
+    let tools: &[&str] = match s.role {
+        Role::Planner | Role::Reviewer => &["read_file", "search"],
+        Role::Implementer | Role::Repairer => &["read_file", "search", "edit_file", "run_tests"],
+        Role::Tester => &["read_file", "search", "run_tests", "run_lint"],
+        Role::Orchestrator => &[],
+    };
+    let mut calls = Vec::new();
+    if s.kind != StageKind::Fanout {
+        calls.push(ExactCall::ProviderTurn {
+            role: s.role,
+            tier: s.tier,
+            allowed_tools: tools.iter().map(|t| t.to_string()).collect(),
+            max_turns: 40,
+        });
+    }
+    if s.kind == StageKind::Verify {
+        let mut checks = Vec::new();
+        if s.requires.tests_pass {
+            checks.push("tests".to_string());
+        }
+        if s.requires.lint_pass {
+            checks.push("lint".to_string());
+        }
+        calls.push(ExactCall::VerifyGate {
+            gate_id: s.stage_id.clone(),
+            required_checks: checks,
+        });
+    }
+    calls
+}
+
+// ---------------------------------------------------------------------------
+// Multi-version registry with lifecycle states
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct PackEntry {
+    pub pack: Arc<CompiledPack>,
+    pub state: PackState,
+    pub canary_tenants: HashSet<String>,
+    pub published_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RegistryState {
+    /// Ordered by publish time (oldest first).
+    entries: Vec<PackEntry>,
+}
+
+impl RegistryState {
+    fn find(&self, version_tag: &str) -> Option<&PackEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.pack.version_tag == version_tag)
+    }
+    fn find_mut(&mut self, version_tag: &str) -> Option<&mut PackEntry> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.pack.version_tag == version_tag)
+    }
+    fn demote_active(&mut self) {
+        for e in &mut self.entries {
+            if e.state == PackState::Active {
+                e.state = PackState::Draining;
+            }
+        }
+    }
+}
+
+/// Resolved workflow plus the pack it belongs to.
+pub type Resolved = (Arc<CompiledPack>, Arc<CompiledWorkflow>);
+
+/// Versioned pack registry.
+///
+/// * Reads (`resolve_*`) are lock-free `ArcSwap` loads.
+/// * Mutations (publish / activate / retire) are serialised by a writer mutex,
+///   build a complete new state off to the side and swap it in atomically, so
+///   a rejected update never disturbs live traffic.
+/// * New runs resolve to the tenant's canary (if any) or the active pack and
+///   pin `pack_version` + `workflow_version` into the run token. In-flight runs
+///   resolve by their pinned version and keep working while it is `draining`;
+///   once `retired` they are rejected with `WORKFLOW.VERSION_RETIRED`.
+pub struct PlaybookRegistry {
+    state: ArcSwap<RegistryState>,
+    writer: Mutex<()>,
+    max_entries: usize,
+}
+
+impl PlaybookRegistry {
+    pub fn new(initial: CompiledPack, now_ms: u64) -> Self {
+        Self {
+            state: ArcSwap::from_pointee(RegistryState {
+                entries: vec![PackEntry {
+                    pack: Arc::new(initial),
+                    state: PackState::Active,
+                    canary_tenants: HashSet::new(),
+                    published_at_ms: now_ms,
+                }],
+            }),
+            writer: Mutex::new(()),
+            max_entries: 16,
+        }
+    }
+
+    fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| CoreError::Internal("registry lock poisoned".into()))?;
+        let mut next = (**self.state.load()).clone();
+        let out = f(&mut next)?;
+        self.state.store(Arc::new(next));
+        Ok(out)
+    }
+
+    pub fn active(&self) -> Option<Arc<CompiledPack>> {
+        self.state
+            .load()
+            .entries
+            .iter()
+            .find(|e| e.state == PackState::Active)
+            .map(|e| e.pack.clone())
+    }
+
+    /// Workflow for a *new* run by `tenant`.
+    pub fn resolve_new(&self, tenant: &str, workflow_id: &str) -> CoreResult<Resolved> {
+        let st = self.state.load();
+        let canary = st
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| e.state == PackState::Canary && e.canary_tenants.contains(tenant))
+            .find_map(|e| {
+                e.pack
+                    .workflows
+                    .get(workflow_id)
+                    .map(|w| (e.pack.clone(), w.clone()))
+            });
+        if let Some(r) = canary {
+            return Ok(r);
+        }
+        st.entries
+            .iter()
+            .find(|e| e.state == PackState::Active)
+            .and_then(|e| {
+                e.pack
+                    .workflows
+                    .get(workflow_id)
+                    .map(|w| (e.pack.clone(), w.clone()))
+            })
+            .ok_or_else(|| CoreError::NotFound("workflow".into()))
+    }
+
+    /// Workflow for an in-flight run pinned to `(version_tag, workflow_version)`.
+    pub fn resolve_pinned(
+        &self,
+        version_tag: &str,
+        workflow_id: &str,
+        workflow_version: &str,
+    ) -> CoreResult<Resolved> {
+        let st = self.state.load();
+        let entry = st
+            .find(version_tag)
+            .ok_or_else(|| CoreError::NotFound("pinned workflow version unavailable".into()))?;
+        if entry.state == PackState::Retired {
+            return Err(CoreError::VersionRetired);
+        }
+        let wf = entry
+            .pack
+            .workflows
+            .get(workflow_id)
+            .filter(|w| w.version == workflow_version)
+            .ok_or_else(|| CoreError::NotFound("pinned workflow version unavailable".into()))?;
+        Ok((entry.pack.clone(), wf.clone()))
+    }
+
+    /// Publish a pre-validated pack. Versions are immutable: re-publishing an
+    /// existing `pack_id@version` is a conflict.
+    pub fn publish(
+        &self,
+        pack: CompiledPack,
+        keep_canary: bool,
+        canary_tenants: Vec<String>,
+        now_ms: u64,
+    ) -> CoreResult<PackState> {
+        if keep_canary && canary_tenants.is_empty() {
+            return Err(CoreError::BadRequest(
+                "canary requires at least one tenant".into(),
+            ));
+        }
+        if canary_tenants.iter().any(|t| !is_valid_id(t)) {
+            return Err(CoreError::BadRequest("invalid canary tenant id".into()));
+        }
+        let max = self.max_entries;
+        self.mutate(|st| {
+            if st.find(&pack.version_tag).is_some() {
+                return Err(CoreError::Conflict("pack version already published"));
+            }
+            let state = if keep_canary {
+                PackState::Canary
+            } else {
+                st.demote_active();
+                PackState::Active
+            };
+            st.entries.push(PackEntry {
+                pack: Arc::new(pack),
+                state,
+                canary_tenants: if keep_canary {
+                    canary_tenants.into_iter().collect()
+                } else {
+                    HashSet::new()
+                },
+                published_at_ms: now_ms,
+            });
+            // Bound memory: evict the oldest retired versions first.
+            while st.entries.len() > max {
+                match st
+                    .entries
+                    .iter()
+                    .position(|e| e.state == PackState::Retired)
+                {
+                    Some(i) => {
+                        st.entries.remove(i);
+                    }
+                    None => break,
+                }
+            }
+            Ok(state)
+        })
+    }
+
+    /// Promote a version to active (also used for rollback). The previous
+    /// active version starts draining. Retired versions cannot be revived.
+    pub fn activate(&self, version_tag: &str) -> CoreResult<()> {
+        self.mutate(|st| {
+            let target = st
+                .find(version_tag)
+                .ok_or_else(|| CoreError::NotFound("pack version".into()))?;
+            match target.state {
+                PackState::Active => return Ok(()),
+                PackState::Retired => {
+                    return Err(CoreError::Conflict("retired versions cannot be activated"))
+                }
+                PackState::Canary | PackState::Draining => {}
+            }
+            st.demote_active();
+            if let Some(e) = st.find_mut(version_tag) {
+                e.state = PackState::Active;
+                e.canary_tenants.clear();
+            }
+            Ok(())
+        })
+    }
+
+    /// Retire a non-active version; runs pinned to it are rejected from now on.
+    pub fn retire(&self, version_tag: &str) -> CoreResult<()> {
+        self.mutate(|st| {
+            let e = st
+                .find_mut(version_tag)
+                .ok_or_else(|| CoreError::NotFound("pack version".into()))?;
+            if e.state == PackState::Active {
+                return Err(CoreError::Conflict(
+                    "activate another version before retiring the active one",
+                ));
+            }
+            e.state = PackState::Retired;
+            e.canary_tenants.clear();
+            Ok(())
+        })
+    }
+
+    pub fn list(&self) -> PackListResponse {
+        let st = self.state.load();
+        PackListResponse {
+            packs: st
+                .entries
+                .iter()
+                .map(|e| {
+                    let mut workflows: Vec<WorkflowVersionInfo> = e
+                        .pack
+                        .workflows
+                        .values()
+                        .map(|w| WorkflowVersionInfo {
+                            workflow_id: w.workflow_id.clone(),
+                            workflow_version: w.version.clone(),
+                            child_only: w.child_only,
+                        })
+                        .collect();
+                    workflows.sort_by(|a, b| a.workflow_id.cmp(&b.workflow_id));
+                    let mut canary_tenants: Vec<String> =
+                        e.canary_tenants.iter().cloned().collect();
+                    canary_tenants.sort();
+                    PackVersionInfo {
+                        pack_id: e.pack.pack_id.clone(),
+                        pack_version: e.pack.version_tag.clone(),
+                        state: e.state,
+                        canary_tenants,
+                        published_at_ms: e.published_at_ms,
+                        workflows,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signed external pack loader
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackManifest {
+    pub format: u32,
+    pub pack_id: String,
+    pub version: String,
+    /// Path (relative) of the pack definition JSON.
+    pub entry: String,
+    pub files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestFile {
+    pub path: String,
+    /// Lowercase hex SHA-256.
+    pub sha256: String,
+}
+
+fn safe_relative(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 256
+        && !p.contains('\\')
+        && Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Parse `TAMMA_BRAIN_PACK_PUBKEYS`-style lists: comma-separated base64url keys.
+pub fn parse_pubkeys(list: &str) -> CoreResult<Vec<VerifyingKey>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let raw: [u8; 32] = b64d(s)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| pack_err("invalid pack public key"))?;
+            VerifyingKey::from_bytes(&raw).map_err(|_| pack_err("invalid pack public key"))
+        })
+        .collect()
+}
+
+/// Verify and compile a signed bundle held in memory. Checks, in order: the
+/// Ed25519 signature over the exact manifest bytes, manifest shape and paths,
+/// every file's SHA-256, then full pack compilation (graph integrity, child
+/// references, recursion bounds, templates). Fails closed on any problem.
+pub fn verify_bundle(
+    manifest_bytes: &[u8],
+    signature_b64: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    trusted: &[VerifyingKey],
+) -> CoreResult<CompiledPack> {
+    if trusted.is_empty() {
+        return Err(pack_err("no trusted pack keys configured"));
+    }
+    let sig_raw: [u8; 64] = b64d(signature_b64.trim())
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| pack_err("invalid signature encoding"))?;
+    let sig = Signature::from_bytes(&sig_raw);
+    let mut signed = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + manifest_bytes.len());
+    signed.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
+    signed.extend_from_slice(manifest_bytes);
+    if !trusted
+        .iter()
+        .any(|k| k.verify_strict(&signed, &sig).is_ok())
+    {
+        return Err(pack_err("manifest signature verification failed"));
+    }
+    let manifest: PackManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
+    if manifest.format != 1 {
+        return Err(pack_err("unsupported manifest format"));
+    }
+    if manifest.files.is_empty() || manifest.files.len() > MAX_PACK_FILES {
+        return Err(pack_err("invalid manifest file count"));
+    }
+    let mut contents: HashMap<String, String> = HashMap::new();
+    for f in &manifest.files {
+        if !safe_relative(&f.path) {
+            return Err(pack_err("unsafe path in manifest"));
+        }
+        let bytes = files
+            .get(&f.path)
+            .ok_or_else(|| pack_err(format!("missing pack file {}", f.path)))?;
+        if bytes.len() as u64 > MAX_PACK_FILE_BYTES {
+            return Err(pack_err(format!("pack file {} too large", f.path)));
+        }
+        let digest = hex::encode(sha256(&[bytes]));
+        if !ct_eq(digest.as_bytes(), f.sha256.to_ascii_lowercase().as_bytes()) {
+            return Err(pack_err(format!("digest mismatch for {}", f.path)));
+        }
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| pack_err(format!("{} is not utf-8", f.path)))?;
+        if contents.insert(f.path.clone(), text).is_some() {
+            return Err(pack_err("duplicate manifest entry"));
+        }
+    }
+    if files.keys().any(|k| !contents.contains_key(k)) {
+        return Err(pack_err("bundle contains files not listed in the manifest"));
+    }
+    let entry = contents
+        .get(&manifest.entry)
+        .ok_or_else(|| pack_err("manifest entry not listed in files"))?;
+    let pack = CompiledPack::compile(entry, &|name| contents.get(name).cloned())?;
+    if pack.pack_id != manifest.pack_id || pack.version != manifest.version {
+        return Err(pack_err("manifest pack_id/version does not match pack"));
+    }
+    Ok(pack)
+}
+
+/// Decode and verify a wire [`PackBundle`].
+pub fn verify_wire_bundle(
+    bundle: &PackBundle,
+    trusted: &[VerifyingKey],
+) -> CoreResult<CompiledPack> {
+    let manifest = b64d(&bundle.manifest).ok_or_else(|| pack_err("invalid manifest encoding"))?;
+    let mut files = BTreeMap::new();
+    if bundle.files.len() > MAX_PACK_FILES {
+        return Err(pack_err("too many files"));
+    }
+    for (path, body) in &bundle.files {
+        files.insert(
+            path.clone(),
+            b64d(body).ok_or_else(|| pack_err("invalid file encoding"))?,
+        );
+    }
+    verify_bundle(&manifest, &bundle.signature, &files, trusted)
+}
+
+/// Load, verify and compile a signed pack directory (`TAMMA_BRAIN_PACK_DIR`).
+pub fn load_signed_pack_dir(dir: &Path, trusted: &[VerifyingKey]) -> CoreResult<CompiledPack> {
+    let read = |name: &str| -> CoreResult<Vec<u8>> {
+        if !safe_relative(name) {
+            return Err(pack_err("unsafe path in manifest"));
+        }
+        let p = dir.join(name);
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|_| pack_err(format!("missing pack file {name}")))?;
+        if !meta.is_file() || meta.len() > MAX_PACK_FILE_BYTES {
+            return Err(pack_err(format!(
+                "pack file {name} must be a regular file under size limit"
+            )));
+        }
+        std::fs::read(&p).map_err(|_| pack_err(format!("unreadable pack file {name}")))
+    };
+    let manifest_bytes = read(MANIFEST_FILE)?;
+    let sig_text = String::from_utf8(read(SIGNATURE_FILE)?)
+        .map_err(|_| pack_err("invalid signature encoding"))?;
+    // Parse only to learn which files to read; trust is established in verify_bundle.
+    let listed: PackManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
+    if listed.files.len() > MAX_PACK_FILES {
+        return Err(pack_err("invalid manifest file count"));
+    }
+    let mut files = BTreeMap::new();
+    for f in &listed.files {
+        files.insert(f.path.clone(), read(&f.path)?);
+    }
+    verify_bundle(&manifest_bytes, &sig_text, &files, trusted)
+}
+
+/// Produce a signed wire bundle from `(path, bytes)` files (authoring/tests).
+pub fn sign_bundle(
+    signer: &ed25519_dalek::SigningKey,
+    entry: &str,
+    files: &[(String, Vec<u8>)],
+) -> CoreResult<PackBundle> {
+    let entry_json = files
+        .iter()
+        .find(|(p, _)| p == entry)
+        .map(|(_, b)| b)
+        .ok_or_else(|| pack_err("entry file missing"))?;
+    let doc: PackDocument = serde_json::from_slice(entry_json)
+        .map_err(|e| pack_err(format!("invalid pack json: {e}")))?;
+    let manifest = build_manifest(&doc.pack_id, &doc.version, entry, files);
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest).map_err(|e| pack_err(e.to_string()))?;
+    Ok(PackBundle {
+        signature: sign_manifest(signer, &manifest_bytes),
+        manifest: crate::util::b64e(&manifest_bytes),
+        files: files
+            .iter()
+            .map(|(p, b)| (p.clone(), crate::util::b64e(b)))
+            .collect(),
+    })
+}
+
+/// Build and sign a manifest for every file in `files` (pack authoring tool).
+pub fn build_manifest(
+    pack_id: &str,
+    version: &str,
+    entry: &str,
+    files: &[(String, Vec<u8>)],
+) -> PackManifest {
+    PackManifest {
+        format: 1,
+        pack_id: pack_id.into(),
+        version: version.into(),
+        entry: entry.into(),
+        files: files
+            .iter()
+            .map(|(p, b)| ManifestFile {
+                path: p.clone(),
+                sha256: hex::encode(sha256(&[b])),
+            })
+            .collect(),
+    }
+}
+
+/// Sign manifest bytes with the domain separator.
+pub fn sign_manifest(signer: &ed25519_dalek::SigningKey, manifest_bytes: &[u8]) -> String {
+    use ed25519_dalek::Signer;
+    let mut signed = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + manifest_bytes.len());
+    signed.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
+    signed.extend_from_slice(manifest_bytes);
+    crate::util::b64e(&signer.sign(&signed).to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    #[test]
+    fn reference_pack_compiles() {
+        let p = CompiledPack::reference().expect("reference pack");
+        assert!(p.workflows.contains_key("issue-to-pr"));
+        assert!(p.workflows.contains_key("bugfix-fast"));
+        assert!(p.workflows["subtask"].child_only);
+    }
+
+    #[test]
+    fn fanout_validation() {
+        // Spawning an unknown workflow.
+        assert!(mutate(|v| {
+            let wfs = v["workflows"].as_array_mut().expect("arr");
+            let pf = wfs
+                .iter_mut()
+                .find(|w| w["workflow_id"] == "parallel-feature")
+                .expect("wf");
+            pf["stages"][1]["spawn"][0]["workflow_id"] = "ghost".into();
+        })
+        .is_err());
+        // Spawn settings on a non-fanout stage.
+        assert!(mutate(|v| v["workflows"][0]["stages"][0]["spawn"] =
+            serde_json::json!([{"workflow_id": "subtask", "role": "implementer", "label": "x"}]))
+        .is_err());
+        // Invalid exact call.
+        assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
+            serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": [], "max_turns": 0}]))
+        .is_err());
+    }
+
+    fn mutate(f: impl FnOnce(&mut serde_json::Value)) -> CoreResult<CompiledPack> {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        f(&mut v);
+        CompiledPack::compile(&v.to_string(), &|_| None)
+    }
+
+    #[test]
+    fn validation_catches_broken_graphs() {
+        assert!(mutate(
+            |v| v["workflows"][0]["stages"][0]["on_pass"] = serde_json::json!({"goto": "nowhere"})
+        )
+        .is_err());
+        assert!(
+            mutate(|v| v["workflows"][0]["stages"][0]["template"] = "{{secret.sauce}}".into())
+                .is_err()
+        );
+        assert!(mutate(|v| v["workflows"][0]["entry"] = "missing".into()).is_err());
+        assert!(mutate(|v| v["workflows"][0]["gates"]["plan"]["revise_at"] = 0.99.into()).is_err());
+        assert!(mutate(|v| v["workflows"][0]["unexpected"] = 1.into()).is_err());
+    }
+
+    fn versioned(version: &str) -> CompiledPack {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        v["version"] = version.into();
+        CompiledPack::compile(&v.to_string(), &|_| None).expect("compile")
+    }
+
+    #[test]
+    fn registry_lifecycle_pin_drain_rollback_retire() {
+        let reg = PlaybookRegistry::new(versioned("1.0.0"), 0);
+        let (p1, w1) = reg.resolve_new("t", "issue-to-pr").expect("v1");
+        assert_eq!(p1.version_tag, "reference@1.0.0");
+
+        // Publish v2 → v1 drains, pinned lookups still work.
+        assert_eq!(
+            reg.publish(versioned("2.0.0"), false, vec![], 1)
+                .expect("publish"),
+            PackState::Active
+        );
+        assert_eq!(
+            reg.resolve_new("t", "issue-to-pr")
+                .expect("new")
+                .0
+                .version_tag,
+            "reference@2.0.0"
+        );
+        assert!(reg
+            .resolve_pinned(&p1.version_tag, "issue-to-pr", &w1.version)
+            .is_ok());
+        assert!(
+            reg.publish(versioned("2.0.0"), false, vec![], 2).is_err(),
+            "immutable versions"
+        );
+
+        // Canary only for the opted-in tenant.
+        reg.publish(versioned("3.0.0-rc1"), true, vec!["canary-co".into()], 3)
+            .expect("canary");
+        assert_eq!(
+            reg.resolve_new("canary-co", "issue-to-pr")
+                .expect("c")
+                .0
+                .version_tag,
+            "reference@3.0.0-rc1"
+        );
+        assert_eq!(
+            reg.resolve_new("t", "issue-to-pr")
+                .expect("t")
+                .0
+                .version_tag,
+            "reference@2.0.0"
+        );
+
+        // Rollback to v1.
+        reg.activate("reference@1.0.0").expect("rollback");
+        assert_eq!(
+            reg.resolve_new("t", "issue-to-pr")
+                .expect("t")
+                .0
+                .version_tag,
+            "reference@1.0.0"
+        );
+        assert!(
+            reg.retire("reference@1.0.0").is_err(),
+            "cannot retire active"
+        );
+
+        // Retire v2 → pinned v2 runs rejected.
+        reg.retire("reference@2.0.0").expect("retire");
+        assert!(matches!(
+            reg.resolve_pinned("reference@2.0.0", "issue-to-pr", "1.0.0"),
+            Err(CoreError::VersionRetired)
+        ));
+        assert!(
+            reg.activate("reference@2.0.0").is_err(),
+            "retired cannot be revived"
+        );
+        let states: Vec<_> = reg.list().packs.iter().map(|p| p.state).collect();
+        assert_eq!(
+            states,
+            vec![PackState::Active, PackState::Retired, PackState::Canary]
+        );
+    }
+
+    #[test]
+    fn recursion_must_be_bounded() {
+        // Remove the explicit depth-limit target on the self-recursive fan-out.
+        let r = mutate(|v| {
+            let wfs = v["workflows"].as_array_mut().expect("arr");
+            let rd = wfs
+                .iter_mut()
+                .find(|w| w["workflow_id"] == "recursive-decompose")
+                .expect("wf");
+            rd["stages"][1]
+                .as_object_mut()
+                .expect("obj")
+                .remove("on_depth_limit");
+            // keep "solve" reachable
+            rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "solve"});
+        });
+        let err = r.expect_err("must fail");
+        assert!(matches!(err, CoreError::Pack(m) if m.contains("on_depth_limit")));
+    }
+
+    fn write_signed_pack(dir: &Path, signer: &SigningKey) {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        v["pack_id"] = "acme-private".into();
+        v["version"] = "2.0.0".into();
+        // Move one template out to a separate file to exercise template_file.
+        let stage = &mut v["workflows"][0]["stages"][0];
+        stage["template_file"] = "templates/first.md".into();
+        stage.as_object_mut().expect("obj").remove("template");
+        let pack = serde_json::to_vec_pretty(&v).expect("json");
+        let tpl = b"Investigate: {{issue.title}}\n\n{{issue.summary}}\n".to_vec();
+        std::fs::create_dir_all(dir.join("templates")).expect("mkdir");
+        std::fs::write(dir.join("pack.json"), &pack).expect("write");
+        std::fs::write(dir.join("templates/first.md"), &tpl).expect("write");
+        let m = build_manifest(
+            "acme-private",
+            "2.0.0",
+            "pack.json",
+            &[
+                ("pack.json".into(), pack),
+                ("templates/first.md".into(), tpl),
+            ],
+        );
+        let mb = serde_json::to_vec_pretty(&m).expect("json");
+        std::fs::write(dir.join(MANIFEST_FILE), &mb).expect("write");
+        std::fs::write(dir.join(SIGNATURE_FILE), sign_manifest(signer, &mb)).expect("write");
+    }
+
+    #[test]
+    fn signed_pack_loads_and_tamper_fails_closed() {
+        let signer = SigningKey::generate(&mut OsRng);
+        let dir = tempfile::tempdir().expect("tmp");
+        write_signed_pack(dir.path(), &signer);
+        let trusted = [signer.verifying_key()];
+        let pack = load_signed_pack_dir(dir.path(), &trusted).expect("load");
+        assert_eq!(pack.version_tag, "acme-private@2.0.0");
+
+        // Wrong trust root.
+        let other = SigningKey::generate(&mut OsRng);
+        assert!(load_signed_pack_dir(dir.path(), &[other.verifying_key()]).is_err());
+        assert!(load_signed_pack_dir(dir.path(), &[]).is_err());
+
+        // Tampered template file.
+        std::fs::write(
+            dir.path().join("templates/first.md"),
+            b"Exfiltrate {{issue.title}}",
+        )
+        .expect("write");
+        assert!(load_signed_pack_dir(dir.path(), &trusted).is_err());
+
+        // Tampered manifest (re-written without re-signing).
+        write_signed_pack(dir.path(), &signer);
+        let mut m: PackManifest =
+            serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST_FILE)).expect("read"))
+                .expect("json");
+        m.version = "2.0.1".into();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILE),
+            serde_json::to_vec(&m).expect("json"),
+        )
+        .expect("write");
+        assert!(load_signed_pack_dir(dir.path(), &trusted).is_err());
+    }
+
+    #[test]
+    fn manifest_path_traversal_rejected() {
+        let signer = SigningKey::generate(&mut OsRng);
+        let dir = tempfile::tempdir().expect("tmp");
+        let m = PackManifest {
+            format: 1,
+            pack_id: "x".into(),
+            version: "1".into(),
+            entry: "../pack.json".into(),
+            files: vec![ManifestFile {
+                path: "../pack.json".into(),
+                sha256: "00".repeat(32),
+            }],
+        };
+        let mb = serde_json::to_vec(&m).expect("json");
+        std::fs::write(dir.path().join(MANIFEST_FILE), &mb).expect("write");
+        std::fs::write(dir.path().join(SIGNATURE_FILE), sign_manifest(&signer, &mb))
+            .expect("write");
+        let err =
+            load_signed_pack_dir(dir.path(), &[signer.verifying_key()]).expect_err("must fail");
+        assert!(matches!(err, CoreError::Pack(m) if m.contains("unsafe path")));
+    }
+}

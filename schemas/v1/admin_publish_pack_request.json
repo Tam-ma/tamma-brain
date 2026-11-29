@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PublishPackRequest",
+  "type": "object",
+  "properties": {
+    "bundle": {
+      "description": "Inline bundle; when omitted the server re-reads `TAMMA_BRAIN_PACK_DIR`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PackBundle"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "canary_tenants": {
+      "description": "Tenants that receive the canary for new runs.",
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "keep_canary": {
+      "description": "Publish as `canary` instead of replacing the active version.",
+      "default": false,
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "PackBundle": {
+      "description": "A signed pack bundle: the exact `manifest.json` bytes, its detached Ed25519 signature and every file the manifest lists.",
+      "type": "object",
+      "required": [
+        "files",
+        "manifest",
+        "signature"
+      ],
+      "properties": {
+        "files": {
+          "description": "Relative path → base64url file contents.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "manifest": {
+          "description": "base64url of the raw `manifest.json` bytes.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "base64url Ed25519 signature (contents of `manifest.sig`).",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,436 @@
+//! Idempotency and write-behind audit telemetry.
+//!
+//! * [`IdempotencyStore`] — duplicate `(run_id, step_seq)` requests return the
+//!   cached response bytes; a *different* request for an already-answered step
+//!   is a conflict. A per-run high-water mark rejects stale tokens. The trait
+//!   is synchronous because it sits on the hot path; a shared backend (Redis,
+//!   Postgres) should front itself with a local cache.
+//! * [`WriteBehindAuditor`] — requests enqueue events with a non-blocking
+//!   `try_send`; a background task batches them into a pluggable
+//!   [`AuditBackend`]. A slow audit database can never stall a step request;
+//!   overflow is counted and dropped.
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use dashmap::DashMap;
+use serde::Serialize;
+use tokio::sync::{mpsc, Notify};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Op {
+    Start,
+    NextStep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdemKey {
+    pub scope: [u8; 16],
+    pub step_seq: u32,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdemOutcome {
+    /// Nothing cached (lookup) / our response was stored (store).
+    Miss,
+    /// Same request already answered: replay these bytes.
+    Hit(Arc<[u8]>),
+    /// A different request already claimed this key.
+    Conflict,
+}
+
+pub trait IdempotencyStore: Send + Sync {
+    fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome;
+    /// Insert-if-absent. Returns `Miss` when inserted.
+    fn store(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        now_ms: u64,
+    ) -> IdemOutcome;
+    /// Highest step sequence answered for a run scope.
+    fn high_water(&self, scope: &[u8; 16]) -> Option<u32>;
+    fn purge_expired(&self, now_ms: u64) -> usize;
+}
+
+struct Cached {
+    fingerprint: [u8; 32],
+    body: Arc<[u8]>,
+    stored_at_ms: u64,
+}
+
+pub struct InMemoryIdempotencyStore {
+    entries: DashMap<IdemKey, Cached>,
+    hwm: DashMap<[u8; 16], (u32, u64)>,
+    ttl_ms: u64,
+}
+
+impl InMemoryIdempotencyStore {
+    pub fn new(ttl_ms: u64) -> Self {
+        Self {
+            entries: DashMap::new(),
+            hwm: DashMap::new(),
+            ttl_ms,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl IdempotencyStore for InMemoryIdempotencyStore {
+    fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome {
+        match self.entries.get(key) {
+            Some(c) if now_ms.saturating_sub(c.stored_at_ms) < self.ttl_ms => {
+                if crate::util::ct_eq(&c.fingerprint, fingerprint) {
+                    IdemOutcome::Hit(c.body.clone())
+                } else {
+                    IdemOutcome::Conflict
+                }
+            }
+            _ => IdemOutcome::Miss,
+        }
+    }
+
+    fn store(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        now_ms: u64,
+    ) -> IdemOutcome {
+        use dashmap::mapref::entry::Entry;
+        let outcome = match self.entries.entry(key) {
+            Entry::Occupied(mut e) => {
+                if now_ms.saturating_sub(e.get().stored_at_ms) >= self.ttl_ms {
+                    e.insert(Cached {
+                        fingerprint,
+                        body,
+                        stored_at_ms: now_ms,
+                    });
+                    IdemOutcome::Miss
+                } else if crate::util::ct_eq(&e.get().fingerprint, &fingerprint) {
+                    IdemOutcome::Hit(e.get().body.clone())
+                } else {
+                    IdemOutcome::Conflict
+                }
+            }
+            Entry::Vacant(v) => {
+                v.insert(Cached {
+                    fingerprint,
+                    body,
+                    stored_at_ms: now_ms,
+                });
+                IdemOutcome::Miss
+            }
+        };
+        if outcome == IdemOutcome::Miss && key.op == Op::NextStep {
+            let mut h = self.hwm.entry(key.scope).or_insert((key.step_seq, now_ms));
+            if key.step_seq > h.0 {
+                h.0 = key.step_seq;
+            }
+            h.1 = now_ms;
+        }
+        outcome
+    }
+
+    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
+        self.hwm.get(scope).map(|h| h.0)
+    }
+
+    fn purge_expired(&self, now_ms: u64) -> usize {
+        let before = self.entries.len();
+        let ttl = self.ttl_ms;
+        self.entries
+            .retain(|_, c| now_ms.saturating_sub(c.stored_at_ms) < ttl);
+        // Keep high-water marks longer than responses so stale tokens stay
+        // rejected after their cached response has been evicted.
+        self.hwm
+            .retain(|_, h| now_ms.saturating_sub(h.1) < ttl.saturating_mul(24));
+        before - self.entries.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKind {
+    DeviceRegistered,
+    RunStarted,
+    StepAdvanced,
+    ChildrenSpawned,
+    RunCompleted,
+    RunEscalated,
+    RunHalted,
+    Evaluated,
+    OrcDecided,
+    SecurityRejected,
+}
+
+/// Audit record. Contains identifiers only — never briefs, tokens or keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditEvent {
+    pub at_ms: u64,
+    pub kind: AuditKind,
+    pub tenant_id: String,
+    pub seat_id: String,
+    pub run_id: Option<String>,
+    pub step_seq: Option<u32>,
+    pub stage_id: Option<String>,
+    pub watermark_id: Option<String>,
+    pub detail: &'static str,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait AuditBackend: Send + Sync + 'static {
+    fn write_batch(&self, batch: Vec<AuditEvent>) -> BoxFuture<'_, Result<(), String>>;
+}
+
+/// Test/dev backend that keeps events in memory.
+#[derive(Default)]
+pub struct InMemoryAuditBackend {
+    events: Mutex<Vec<AuditEvent>>,
+}
+
+impl InMemoryAuditBackend {
+    pub fn events(&self) -> Vec<AuditEvent> {
+        self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+}
+
+impl AuditBackend for InMemoryAuditBackend {
+    fn write_batch(&self, batch: Vec<AuditEvent>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .map_err(|_| "audit mutex poisoned".to_string())?
+                .extend(batch);
+            Ok(())
+        })
+    }
+}
+
+/// Emits audit events as structured `tracing` records (target `audit`).
+#[derive(Default)]
+pub struct TracingAuditBackend;
+
+impl AuditBackend for TracingAuditBackend {
+    fn write_batch(&self, batch: Vec<AuditEvent>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            for e in batch {
+                tracing::info!(
+                    target: "audit",
+                    kind = ?e.kind,
+                    tenant = %e.tenant_id,
+                    seat = %e.seat_id,
+                    run = e.run_id.as_deref().unwrap_or(""),
+                    step_seq = e.step_seq.unwrap_or(0),
+                    stage = e.stage_id.as_deref().unwrap_or(""),
+                    detail = e.detail,
+                    "audit"
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AuditStats {
+    pub enqueued: AtomicU64,
+    pub dropped: AtomicU64,
+    pub written: AtomicU64,
+    pub failed_batches: AtomicU64,
+}
+
+pub struct WriteBehindAuditor {
+    tx: mpsc::Sender<AuditEvent>,
+    stats: Arc<AuditStats>,
+    shutdown: Arc<Notify>,
+}
+
+impl WriteBehindAuditor {
+    /// Spawn the background flusher on the current Tokio runtime.
+    pub fn spawn(
+        backend: Arc<dyn AuditBackend>,
+        capacity: usize,
+        batch_size: usize,
+        flush_every: Duration,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::channel::<AuditEvent>(capacity.max(1));
+        let stats = Arc::new(AuditStats::default());
+        let shutdown = Arc::new(Notify::new());
+        let (st, sd) = (stats.clone(), shutdown.clone());
+        let batch_size = batch_size.max(1);
+        let handle = tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(batch_size);
+            let mut tick = tokio::time::interval(flush_every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let stop = tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(ev) => { buf.push(ev); buf.len() >= batch_size && { flush(&*backend, &mut buf, &st).await; false } }
+                        None => true,
+                    },
+                    _ = tick.tick() => { flush(&*backend, &mut buf, &st).await; false }
+                    _ = sd.notified() => true,
+                };
+                if stop {
+                    while let Ok(ev) = rx.try_recv() {
+                        buf.push(ev);
+                    }
+                    flush(&*backend, &mut buf, &st).await;
+                    break;
+                }
+            }
+        });
+        (
+            Self {
+                tx,
+                stats,
+                shutdown,
+            },
+            handle,
+        )
+    }
+
+    /// Non-blocking enqueue; drops (and counts) on overflow.
+    pub fn record(&self, ev: AuditEvent) {
+        match self.tx.try_send(ev) {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stats(&self) -> &AuditStats {
+        &self.stats
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
+    /// Ask the flusher to drain and stop.
+    pub fn shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+}
+
+async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &AuditStats) {
+    if buf.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(buf);
+    let n = batch.len() as u64;
+    match backend.write_batch(batch).await {
+        Ok(()) => {
+            stats.written.fetch_add(n, Ordering::Relaxed);
+        }
+        Err(_) => {
+            stats.failed_batches.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(events = n, "audit batch write failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idem_at(seq: u32) -> IdemKey {
+        IdemKey {
+            scope: [7; 16],
+            step_seq: seq,
+            op: Op::NextStep,
+        }
+    }
+
+    #[test]
+    fn idempotency_hit_conflict_and_high_water() {
+        let s = InMemoryIdempotencyStore::new(10_000);
+        let fp = [1u8; 32];
+        assert_eq!(s.lookup(&idem_at(1), &fp, 0), IdemOutcome::Miss);
+        let body: Arc<[u8]> = Arc::from(&b"{}"[..]);
+        assert_eq!(s.store(idem_at(1), fp, body.clone(), 0), IdemOutcome::Miss);
+        assert_eq!(
+            s.lookup(&idem_at(1), &fp, 1),
+            IdemOutcome::Hit(body.clone())
+        );
+        assert_eq!(s.lookup(&idem_at(1), &[2u8; 32], 1), IdemOutcome::Conflict);
+        assert_eq!(
+            s.store(idem_at(1), [2u8; 32], body, 1),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(s.high_water(&[7; 16]), Some(1));
+        assert_eq!(s.lookup(&idem_at(1), &fp, 20_000), IdemOutcome::Miss, "ttl");
+        assert_eq!(s.purge_expired(20_000), 1);
+        assert_eq!(s.high_water(&[7; 16]), Some(1), "hwm outlives cache");
+    }
+
+    struct Slow;
+    impl AuditBackend for Slow {
+        fn write_batch(&self, _batch: Vec<AuditEvent>) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(())
+            })
+        }
+    }
+
+    fn ev() -> AuditEvent {
+        AuditEvent {
+            at_ms: 0,
+            kind: AuditKind::RunStarted,
+            tenant_id: "t".into(),
+            seat_id: "s".into(),
+            run_id: None,
+            step_seq: None,
+            stage_id: None,
+            watermark_id: None,
+            detail: "",
+        }
+    }
+
+    #[tokio::test]
+    async fn write_behind_never_blocks_and_drains() {
+        let mem = Arc::new(InMemoryAuditBackend::default());
+        let (a, h) = WriteBehindAuditor::spawn(mem.clone(), 64, 8, Duration::from_millis(5));
+        for _ in 0..20 {
+            a.record(ev());
+        }
+        a.shutdown();
+        h.await.expect("join");
+        assert_eq!(mem.events().len(), 20);
+
+        // A stalled backend: record() must still return immediately.
+        let (slow, _h) = WriteBehindAuditor::spawn(Arc::new(Slow), 4, 1, Duration::from_millis(5));
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            slow.record(ev());
+        }
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(slow.stats().dropped.load(Ordering::Relaxed) > 0);
+    }
+}

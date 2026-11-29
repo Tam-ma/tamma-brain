@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RegisterDeviceResponse",
+  "type": "object",
+  "required": [
+    "device_id",
+    "key_thumbprint",
+    "registered_at_ms"
+  ],
+  "properties": {
+    "device_id": {
+      "type": "string"
+    },
+    "key_thumbprint": {
+      "description": "SHA-256 thumbprint of the public key, base64url.",
+      "type": "string"
+    },
+    "registered_at_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  }
+}

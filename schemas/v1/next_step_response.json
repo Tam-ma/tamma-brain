@@ -1,0 +1,475 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "NextStepResponse",
+  "type": "object",
+  "required": [
+    "decision",
+    "protocol_version",
+    "run_token"
+  ],
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/Decision"
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "run_token": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "Decision": {
+      "description": "What the client must do next.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/StepDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/RunSummary"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "complete"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/EscalationDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "escalate"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/HaltReason"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "halt"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Start child sub-workflows. Each child advances through its own `next-step` calls; when they finish, send their completion receipts in `StepReceipt::child_summaries` to the parent at (`step_seq`, `stage_id`).",
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/SpawnSubWorkflows"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "spawn_sub_workflows"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "EscalationDirective": {
+      "type": "object",
+      "required": [
+        "message",
+        "reason_code",
+        "stage_id"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and turn budget.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "max_turns",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a pre-approved git action identified by key (e.g. `commit`, `open_pull_request`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HaltCode": {
+      "type": "string",
+      "enum": [
+        "step_budget_exhausted",
+        "run_expired",
+        "policy_violation"
+      ]
+    },
+    "HaltReason": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/HaltCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.",
+      "type": "string",
+      "enum": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ]
+    },
+    "RunSummary": {
+      "type": "object",
+      "required": [
+        "receipt_chain_hash",
+        "run_id",
+        "steps_executed"
+      ],
+      "properties": {
+        "parent_run_id": {
+          "description": "Set for child runs; pass the final `run_token` as `completion_proof`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receipt_chain_hash": {
+          "description": "Hex SHA-256 receipt chain head, for client-side audit.",
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "steps_executed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SpawnSubWorkflows": {
+      "type": "object",
+      "required": [
+        "await_all",
+        "children",
+        "stage_id",
+        "step_seq"
+      ],
+      "properties": {
+        "await_all": {
+          "description": "Whether every child must finish before fan-in.",
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SubWorkflowSpawn"
+          }
+        },
+        "stage_id": {
+          "description": "Parent stage awaiting fan-in.",
+          "type": "string"
+        },
+        "step_seq": {
+          "description": "Parent step sequence to report fan-in against.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "StepDirective": {
+      "description": "A single, disposable, task-specific work order.",
+      "type": "object",
+      "required": [
+        "acceptance_checks",
+        "compiled_brief",
+        "directive_hash",
+        "expires_at_ms",
+        "max_retries",
+        "pack_version",
+        "recommended_tier",
+        "role",
+        "stage_id",
+        "step_id",
+        "step_seq",
+        "watermark_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "compiled_brief": {
+          "description": "Compiled markdown brief for this step only.",
+          "type": "string"
+        },
+        "directive_hash": {
+          "description": "Hex SHA-256 over the directive's content fields.",
+          "type": "string"
+        },
+        "exact_calls": {
+          "description": "Exact governed operations the client must execute for this step.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "pack_version": {
+          "description": "Pinned pack version (`pack_id@version`).",
+          "type": "string"
+        },
+        "recommended_tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "watermark_id": {
+          "description": "Opaque identifier; carries no client-meaningful information.",
+          "type": "string"
+        },
+        "workflow_version": {
+          "description": "Pinned workflow version.",
+          "type": "string"
+        }
+      }
+    },
+    "SubWorkflowSpawn": {
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "child_run_token",
+        "depth",
+        "directive",
+        "role",
+        "workflow_id"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "child_run_token": {
+          "description": "Pre-minted, encrypted run token for the child.",
+          "type": "string"
+        },
+        "depth": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "directive": {
+          "$ref": "#/definitions/StepDirective"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

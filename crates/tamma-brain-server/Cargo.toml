@@ -1,0 +1,40 @@
+[package]
+name = "tamma-brain-server"
+description = "Stateless, authenticated axum server for the Tamma Cloud Workflow Brain."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tamma-brain-protocol.workspace = true
+tamma-brain-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "tamma-brain-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "tamma-brain-packtool"
+path = "src/bin/tamma-brain-packtool.rs"

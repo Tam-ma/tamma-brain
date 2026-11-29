@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BrainError",
+  "description": "Error envelope returned with every non-2xx response.",
+  "type": "object",
+  "required": [
+    "code",
+    "message"
+  ],
+  "properties": {
+    "code": {
+      "$ref": "#/definitions/ErrorCode"
+    },
+    "message": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "retry_after_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "ErrorCode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "bad_request",
+            "unauthorized",
+            "forbidden",
+            "not_found",
+            "invalid_run_token",
+            "run_token_expired",
+            "replay_detected",
+            "stale_step",
+            "conflict",
+            "payload_too_large",
+            "rate_limited",
+            "internal",
+            "unavailable"
+          ]
+        },
+        {
+          "description": "Seat is not entitled to Tamma AI (Free tier or disabled).",
+          "type": "string",
+          "enum": [
+            "ENTITLEMENT.TAMMA_AI_REQUIRED"
+          ]
+        },
+        {
+          "description": "The run is pinned to a workflow version that has been retired.",
+          "type": "string",
+          "enum": [
+            "WORKFLOW.VERSION_RETIRED"
+          ]
+        }
+      ]
+    }
+  }
+}

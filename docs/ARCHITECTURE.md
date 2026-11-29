@@ -1,0 +1,80 @@
+# Tamma Brain — Architecture (Wave 14A)
+
+## Request lifecycle
+
+```
+client ──► bearer (EdDSA JWT, cached) ──► entitlement gate ──► anomaly + rate limit
+       ──► DPoP (device Ed25519, ±60 s, single-use jti, ath binding)
+       ──► open run token (XChaCha20-Poly1305, bound to tenant/seat/device)
+       ──► idempotency lookup (run_id, step_seq) ──► engine.advance ──► seal next token
+       ──► store response ──► enqueue audit (non-blocking)
+```
+
+Cheapest checks run first: an unentitled or rate-limited seat never reaches DPoP
+verification or the engine.
+
+## Run tokens
+
+`v1.` + base64url(`kid` ‖ 24-byte random nonce ‖ AEAD ciphertext). The plaintext is a
+compact length-prefixed binary record:
+
+`run_id, tenant_id, seat_id, device_id, workflow_id, workflow_version, pack_version,
+stage_idx, step_seq, retry_count, loop_count, total_steps, flags, prev_receipt_hash,
+parent_run_id, depth, pending_children, run_started_ms, issued_at_ms, expires_at_ms, issue`
+
+Encryption (not just signing) hides stage indices, counters and pack versions from the
+client. Key rotation: tokens are sealed with the active `kid` and opened with any
+configured key. Terminal tokens (complete / escalate / halt) are flagged and double as
+**child completion proofs**.
+
+## Engine
+
+Each step is classified (`pass` / `fail` / `revise` / `blocked`) against the stage's
+requirements (tests, lint, required document kinds, review approval) and routed through
+the pre-compiled stage graph: `goto`, `retry` (bounded by `max_retries`, then
+`on_exhausted`), `complete`, `escalate`, `halt`. Backward edges count against
+`max_loops`; `max_total_steps` and `run_ttl_ms` bound every run. Directives carry typed
+`exact_calls` (`provider_turn`, `verify_gate`, `git_action`, `mcp_tool`).
+
+### Sub-workflows
+
+A `fanout` stage returns `spawn_sub_workflows` with one pre-minted child token and
+initial directive per child. Children run through their own `next-step` calls. At fan-in
+the client sends each child's final token as `completion_proof`; the brain decrypts it
+and checks terminal flag, parent binding, seat binding, membership in the parent's
+`pending_children`, uniqueness and claimed outcome. Depth is bounded by
+`MAX_WORKFLOW_DEPTH` (root = 0); recursive fan-outs must declare `on_depth_limit`.
+
+## Brief compiler & watermark
+
+Templates are parsed into literal/variable segments at pack load; unknown placeholders
+fail the load, so a brief can never contain template syntax. Client text is sanitised
+(braces, control and zero-width characters). Each brief ends with a "Working agreements"
+list whose bullet markers, emphasis delimiters and phrasing encode a 32-bit HMAC tag of
+`(tenant, seat, step_id)`. Attribution recomputes the HMAC for ledger candidates; the
+tag survives reordering and whitespace changes and contains no invisible characters.
+
+## Packs & versioning
+
+* Authoring format: `crates/tamma-brain-core/packs/reference/pack.json` (example only).
+* Signed packs: `manifest.json` (`format`, `pack_id`, `version`, `entry`, file SHA-256s)
+  + `manifest.sig` (Ed25519 over `"tamma-brain-pack-manifest:v1\n" ‖ manifest bytes`).
+* Validation before swap: signature → paths → digests → unlisted files → full compile
+  (targets, reachability, child references, recursion bound, exact calls, templates).
+* Registry states: `active` (new runs), `canary` (opted-in tenants), `draining`
+  (pinned runs only), `retired` (`410 WORKFLOW.VERSION_RETIRED`). Reads are lock-free
+  (`ArcSwap`); writes build a new state and swap atomically. Versions are immutable.
+
+## Stores
+
+`IdempotencyStore` (sync, hot path; in-memory sharded implementation with per-run
+high-water marks) and `AuditBackend` (async batches behind a bounded channel; drops and
+counts on overflow). Multi-replica deployments should back both with shared storage;
+the traits are designed for Redis/Postgres implementations.
+
+## Security hygiene
+
+* `unsafe_code = "forbid"` across the workspace.
+* Secrets are never `Debug`-printed or logged; `Authorization` and `X-Tamma-DPoP` are
+  marked sensitive for tracing; metrics carry no identifiers.
+* Tests generate all key material at runtime.

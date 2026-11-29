@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PackListResponse",
+  "type": "object",
+  "required": [
+    "packs"
+  ],
+  "properties": {
+    "packs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PackVersionInfo"
+      }
+    }
+  },
+  "definitions": {
+    "PackState": {
+      "description": "Lifecycle of a loaded pack version.",
+      "oneOf": [
+        {
+          "description": "Default for new runs (exactly one pack is active).",
+          "type": "string",
+          "enum": [
+            "active"
+          ]
+        },
+        {
+          "description": "New runs only for opted-in tenants.",
+          "type": "string",
+          "enum": [
+            "canary"
+          ]
+        },
+        {
+          "description": "No new runs; in-flight runs continue on their pinned version.",
+          "type": "string",
+          "enum": [
+            "draining"
+          ]
+        },
+        {
+          "description": "Pinned runs are rejected with `WORKFLOW.VERSION_RETIRED`.",
+          "type": "string",
+          "enum": [
+            "retired"
+          ]
+        }
+      ]
+    },
+    "PackVersionInfo": {
+      "type": "object",
+      "required": [
+        "canary_tenants",
+        "pack_id",
+        "pack_version",
+        "published_at_ms",
+        "state",
+        "workflows"
+      ],
+      "properties": {
+        "canary_tenants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pack_id": {
+          "type": "string"
+        },
+        "pack_version": {
+          "description": "Immutable `pack_id@version` key.",
+          "type": "string"
+        },
+        "published_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "state": {
+          "$ref": "#/definitions/PackState"
+        },
+        "workflows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkflowVersionInfo"
+          }
+        }
+      }
+    },
+    "WorkflowVersionInfo": {
+      "type": "object",
+      "required": [
+        "child_only",
+        "workflow_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "child_only": {
+          "type": "boolean"
+        },
+        "workflow_id": {
+          "type": "string"
+        },
+        "workflow_version": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

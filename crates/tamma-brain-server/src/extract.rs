@@ -1,0 +1,141 @@
+//! Request extractors: JSON with envelope errors, seat + device authentication
+//! and admin authentication.
+//!
+//! Seat authentication order is deliberate and cheapest-first:
+//! 1. bearer signature (cached after first sight),
+//! 2. **entitlement gate** — Free / non-Tamma-AI seats are rejected here,
+//!    before any rate-limit, anomaly or engine work,
+//! 3. anomaly block + token-bucket rate limit,
+//! 4. device-bound DPoP proof (one Ed25519 verify + replay cache insert).
+
+use axum::{
+    extract::{FromRequest, FromRequestParts, Request},
+    http::{header::AUTHORIZATION, request::Parts},
+    Json,
+};
+use serde::de::DeserializeOwned;
+use tamma_brain_core::{
+    auth::{bearer_from_header, seat_key, AuthContext, SeatClaims},
+    limits::Signal,
+    util::{ct_eq, sha256},
+    CoreError,
+};
+use tamma_brain_protocol::DPOP_HEADER;
+
+use crate::{error::ApiError, state::AppState};
+
+/// `Json<T>` whose rejections use the `BrainError` envelope.
+pub struct WireJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for WireJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let Json(v) = Json::<T>::from_request(req, state).await?;
+        Ok(WireJson(v))
+    }
+}
+
+fn header_str<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
+    parts.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Seat bearer verified + entitlement + rate limit (no device proof yet).
+pub struct SeatGate {
+    pub claims: SeatClaims,
+    pub bearer: String,
+}
+
+impl SeatGate {
+    fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
+        let now = st.now();
+        let bearer = bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
+            .inspect_err(|_| st.metrics.auth_failure())?;
+        let claims = st
+            .auth
+            .verify_seat(bearer, now)
+            .inspect_err(|_| st.metrics.auth_failure())?;
+        // Entitlement before any further compute.
+        claims
+            .require_tamma_ai()
+            .inspect_err(|_| st.metrics.entitlement_denied())?;
+        let key = seat_key(&claims.tid, &claims.sub);
+        if let Err(ms) = st.anomaly.check(&key, now) {
+            st.metrics.anomaly_blocked();
+            return Err(ApiError::rate_limited(ms));
+        }
+        if let Err(ms) = st.limiter.check(&key, now) {
+            st.metrics.rate_limited();
+            return Err(ApiError::rate_limited(ms));
+        }
+        Ok(Self {
+            claims,
+            bearer: bearer.to_string(),
+        })
+    }
+}
+
+impl FromRequestParts<AppState> for SeatGate {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        Self::run(st, parts)
+    }
+}
+
+/// Fully authenticated seat + registered device.
+pub struct Authed(pub AuthContext);
+
+impl FromRequestParts<AppState> for Authed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let gate = SeatGate::run(st, parts)?;
+        let now = st.now();
+        let proof = header_str(parts, DPOP_HEADER);
+        match st.auth.verify_device(
+            &gate.claims,
+            &gate.bearer,
+            proof,
+            parts.method.as_str(),
+            parts.uri.path(),
+            now,
+        ) {
+            Ok(ctx) => Ok(Authed(ctx)),
+            Err(e) => {
+                st.metrics.auth_failure();
+                let key = seat_key(&gate.claims.tid, &gate.claims.sub);
+                if let Err(ms) = st.anomaly.record(&key, Signal::AuthFailure, now) {
+                    st.metrics.anomaly_blocked();
+                    return Err(ApiError::rate_limited(ms));
+                }
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Admin bearer (separate credential from seats; compared by SHA-256 digest
+/// in constant time).
+pub struct Admin;
+
+impl FromRequestParts<AppState> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let Some(expected) = st.admin_token_sha256 else {
+            return Err(CoreError::NotFound("route".into()).into());
+        };
+        let presented = bearer_from_header(header_str(parts, AUTHORIZATION.as_str()))
+            .inspect_err(|_| st.metrics.auth_failure())?;
+        if !ct_eq(&sha256(&[presented.as_bytes()]), &expected) {
+            st.metrics.auth_failure();
+            return Err(CoreError::Unauthorized("invalid admin credential").into());
+        }
+        Ok(Admin)
+    }
+}

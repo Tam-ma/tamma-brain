@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "StartRunRequest",
+  "description": "Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow; user-authored workflow definitions are not accepted (unknown fields are rejected).",
+  "type": "object",
+  "required": [
+    "issue",
+    "workflow_id"
+  ],
+  "properties": {
+    "client_request_id": {
+      "description": "Optional client idempotency key; retries with the same key return the original response.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "issue": {
+      "$ref": "#/definitions/IssueContext"
+    },
+    "workflow_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "IssueContext": {
+      "description": "Compact, client-supplied description of the work item.",
+      "type": "object",
+      "required": [
+        "title"
+      ],
+      "properties": {
+        "labels": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "language": {
+          "description": "Primary language of the repository, e.g. `rust`, `typescript`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

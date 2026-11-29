@@ -1,0 +1,126 @@
+//! Shared application state.
+
+use std::{ops::Deref, path::PathBuf, sync::Arc, time::Duration};
+
+use ed25519_dalek::VerifyingKey;
+use tamma_brain_core::{
+    auth::{Authenticator, DeviceRegistry, DpopVerifier, SeatVerifier},
+    engine::Engine,
+    limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
+    pack::{CompiledPack, PlaybookRegistry},
+    store::{
+        AuditBackend, AuditEvent, IdempotencyStore, InMemoryIdempotencyStore, WriteBehindAuditor,
+    },
+    token::TokenCodec,
+    watermark::Watermarker,
+};
+
+use crate::metrics::Metrics;
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Everything needed to build an [`AppState`].
+pub struct BrainSettings {
+    pub tokens: TokenCodec,
+    pub watermark: Watermarker,
+    pub seats: SeatVerifier,
+    pub devices: Arc<dyn DeviceRegistry>,
+    pub initial_pack: CompiledPack,
+    pub rate: RateConfig,
+    pub anomaly: AnomalyConfig,
+    pub dpop_max_skew_ms: u64,
+    pub idempotency_ttl_ms: u64,
+    pub audit_backend: Arc<dyn AuditBackend>,
+    /// SHA-256 of the admin bearer; `None` disables the admin API.
+    pub admin_token_sha256: Option<[u8; 32]>,
+    /// Trusted Ed25519 keys for pack manifests.
+    pub pack_keys: Vec<VerifyingKey>,
+    pub pack_dir: Option<PathBuf>,
+    pub clock: Clock,
+}
+
+pub struct Inner {
+    pub engine: Engine,
+    pub auth: Authenticator,
+    pub limiter: RateLimiter,
+    pub anomaly: AnomalyDetector,
+    pub idem: Arc<dyn IdempotencyStore>,
+    pub audit: WriteBehindAuditor,
+    pub metrics: Metrics,
+    pub admin_token_sha256: Option<[u8; 32]>,
+    pub pack_keys: Vec<VerifyingKey>,
+    pub pack_dir: Option<PathBuf>,
+    clock: Clock,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<Inner>);
+
+impl Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl Inner {
+    pub fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub fn audit(&self, ev: AuditEvent) {
+        self.audit.record(ev);
+    }
+}
+
+impl AppState {
+    /// Build the state and spawn the audit flusher (requires a Tokio runtime).
+    pub fn new(s: BrainSettings) -> (Self, tokio::task::JoinHandle<()>) {
+        let now = (s.clock)();
+        let registry = Arc::new(PlaybookRegistry::new(s.initial_pack, now));
+        let (audit, handle) =
+            WriteBehindAuditor::spawn(s.audit_backend, 65_536, 512, Duration::from_millis(250));
+        let inner = Inner {
+            engine: Engine::new(registry, s.tokens, s.watermark),
+            auth: Authenticator {
+                seats: s.seats,
+                devices: s.devices,
+                dpop: DpopVerifier::new(s.dpop_max_skew_ms),
+            },
+            limiter: RateLimiter::new(s.rate),
+            anomaly: AnomalyDetector::new(s.anomaly),
+            idem: Arc::new(InMemoryIdempotencyStore::new(s.idempotency_ttl_ms)),
+            audit,
+            metrics: Metrics::new(),
+            admin_token_sha256: s.admin_token_sha256,
+            pack_keys: s.pack_keys,
+            pack_dir: s.pack_dir,
+            clock: s.clock,
+        };
+        (Self(Arc::new(inner)), handle)
+    }
+
+    /// Periodic housekeeping: TTL purges for every in-memory structure.
+    pub fn spawn_maintenance(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let st = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let now = st.now();
+                st.idem.purge_expired(now);
+                st.auth.dpop.replay_cache().purge(now);
+                st.limiter.purge_idle(now);
+                st.anomaly.purge_idle(now);
+                st.engine
+                    .watermarker()
+                    .purge_before(now.saturating_sub(7 * 24 * 3_600_000));
+            }
+        })
+    }
+}
+
+/// Wall-clock [`Clock`].
+pub fn system_clock() -> Clock {
+    Arc::new(tamma_brain_core::now_ms)
+}

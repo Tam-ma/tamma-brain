@@ -1,0 +1,651 @@
+{
+  "pack_id": "reference",
+  "version": "1.0.0",
+  "orc": {
+    "role_providers": {
+      "planner": [
+        "anthropic",
+        "openai",
+        "google"
+      ],
+      "implementer": [
+        "anthropic",
+        "openai",
+        "google"
+      ],
+      "tester": [
+        "openai",
+        "anthropic",
+        "google"
+      ],
+      "repairer": [
+        "anthropic",
+        "openai",
+        "google"
+      ],
+      "reviewer": [
+        "openai",
+        "google",
+        "anthropic"
+      ],
+      "orchestrator": [
+        "anthropic",
+        "openai"
+      ]
+    },
+    "cross_provider_review": true
+  },
+  "workflows": [
+    {
+      "workflow_id": "issue-to-pr",
+      "version": "1.0.0",
+      "title": "Issue to pull request (reference)",
+      "entry": "clarify",
+      "limits": {
+        "max_total_steps": 40,
+        "max_loops": 4,
+        "run_ttl_ms": 86400000,
+        "step_ttl_ms": 7200000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.7,
+          "revise_at": 0.45
+        },
+        "plan": {
+          "pass_at": 0.7,
+          "revise_at": 0.4
+        },
+        "gate": {
+          "pass_at": 0.8,
+          "revise_at": 0.5
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.7
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "clarify",
+          "title": "Clarify the request",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Restate the request below in your own words and list any open questions.\n\n### Request\n\n{{issue.summary}}\n\nLabels: {{issue.labels}} \u00b7 Language: {{issue.language}}\n\nProduce a short summary document. If the request cannot be understood without more information, report the step as blocked and list exactly what is missing.",
+          "acceptance_checks": [
+            "Summary restates the goal in one paragraph",
+            "Open questions are explicit or marked as none"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "summary"
+            ]
+          },
+          "on_pass": {
+            "goto": "plan"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "plan",
+          "title": "Plan the change",
+          "role": "planner",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Write an implementation plan for: {{issue.title}}\n\n{{issue.summary}}\n\nPrevious step: {{prior.summary}}\n\nThe plan should name the files or modules you expect to touch, the order of changes, how each change will be tested, and any risk with its rollback.",
+          "acceptance_checks": [
+            "Plan lists ordered steps",
+            "Each step has a verification method",
+            "Risks and rollback are stated"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "plan"
+            ]
+          },
+          "on_pass": {
+            "goto": "implement"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "implement",
+          "title": "Implement the plan",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Implement the agreed plan for: {{issue.title}}\n\nContext from the previous step ({{prior.status}}):\n{{prior.summary}}\n\nMake the smallest change that satisfies the request. Add or update tests alongside the change. Report the patch digest when done.",
+          "acceptance_checks": [
+            "Change is limited to the planned scope",
+            "New behaviour is covered by tests"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "verify"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read_file",
+                "search",
+                "edit_file",
+                "run_tests"
+              ],
+              "max_turns": 60
+            },
+            {
+              "type": "git_action",
+              "action_key": "commit_work_in_progress"
+            }
+          ]
+        },
+        {
+          "stage_id": "verify",
+          "title": "Verify the change",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Run the project's test suite and linters against the current change for: {{issue.title}}\n\nReport pass/fail for tests and lint separately, and attach a short test report. Do not modify code in this step.",
+          "acceptance_checks": [
+            "Full test suite executed",
+            "Linters executed",
+            "Failures are reported with the failing test names"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true,
+            "lint_pass": true,
+            "documents": [
+              "test_report"
+            ]
+          },
+          "on_pass": {
+            "goto": "review"
+          },
+          "on_fail": {
+            "goto": "repair"
+          },
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "fast",
+              "allowed_tools": [
+                "read_file",
+                "run_tests",
+                "run_lint"
+              ],
+              "max_turns": 20
+            },
+            {
+              "type": "verify_gate",
+              "gate_id": "ci-equivalent",
+              "required_checks": [
+                "tests",
+                "lint"
+              ]
+            }
+          ]
+        },
+        {
+          "stage_id": "repair",
+          "title": "Repair failures",
+          "role": "repairer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Verification failed for: {{issue.title}}\n\nFailure report:\n{{prior.summary}}\n\nFix the root cause of the failures without weakening or deleting tests. Attempt {{attempt}} of {{max_attempts}}.",
+          "acceptance_checks": [
+            "Root cause is identified",
+            "No tests were removed or weakened"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "verify"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "review",
+          "title": "Review the change",
+          "role": "reviewer",
+          "tier": "frontier",
+          "kind": "review",
+          "template": "Review the verified change for: {{issue.title}}\n\n{{issue.summary}}\n\nVerification result: {{prior.summary}}\n\nCheck correctness, edge cases, security and readability. Approve, or request changes with a concrete list of required fixes.",
+          "acceptance_checks": [
+            "Every requested change is actionable",
+            "Security-relevant code paths were examined"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "review"
+            ]
+          },
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_revise": {
+            "goto": "implement"
+          },
+          "on_exhausted": "escalate",
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read_file",
+                "search"
+              ],
+              "max_turns": 30
+            },
+            {
+              "type": "mcp_tool",
+              "server": "github",
+              "tool": "get_pull_request_diff",
+              "args_schema_ref": "schemas/github/pr-diff.json"
+            },
+            {
+              "type": "git_action",
+              "action_key": "open_pull_request"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "workflow_id": "bugfix-fast",
+      "version": "1.0.0",
+      "title": "Fast bug fix (reference)",
+      "entry": "reproduce",
+      "limits": {
+        "max_total_steps": 20,
+        "max_loops": 3,
+        "run_ttl_ms": 43200000,
+        "step_ttl_ms": 3600000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.6,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.6,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.5
+        },
+        "autonomy": {
+          "guided": 0.8,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "reproduce",
+          "title": "Reproduce the bug",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Write a failing test that reproduces: {{issue.title}}\n\n{{issue.summary}}",
+          "acceptance_checks": [
+            "A test fails for the reported reason"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "test_report"
+            ]
+          },
+          "on_pass": {
+            "goto": "fix"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "fix",
+          "title": "Fix the bug",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Make the reproduction test pass for: {{issue.title}}\n\nPrevious step: {{prior.summary}}",
+          "acceptance_checks": [
+            "Reproduction test passes",
+            "No unrelated changes"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "check"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "check",
+          "title": "Check the fix",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Run the full test suite for: {{issue.title}}",
+          "acceptance_checks": [
+            "Full suite passes"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true
+          },
+          "on_pass": "complete",
+          "on_fail": {
+            "goto": "fix"
+          }
+        }
+      ]
+    },
+    {
+      "workflow_id": "parallel-feature",
+      "version": "1.0.0",
+      "title": "Parallel feature delivery (reference)",
+      "entry": "plan",
+      "limits": {
+        "max_total_steps": 30,
+        "max_loops": 3,
+        "run_ttl_ms": 86400000,
+        "step_ttl_ms": 7200000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.7,
+          "revise_at": 0.45
+        },
+        "plan": {
+          "pass_at": 0.7,
+          "revise_at": 0.4
+        },
+        "gate": {
+          "pass_at": 0.8,
+          "revise_at": 0.5
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.7
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "plan",
+          "title": "Split the feature",
+          "role": "planner",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Split the feature below into an implementation track and a test-coverage track that can proceed in parallel.\n\n### Feature\n\n{{issue.title}}\n\n{{issue.summary}}",
+          "acceptance_checks": [
+            "Each track has a clear, independent deliverable"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "plan"
+            ]
+          },
+          "on_pass": {
+            "goto": "delegate"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "delegate",
+          "title": "Delegate tracks",
+          "role": "orchestrator",
+          "tier": "balanced",
+          "kind": "fanout",
+          "max_retries": 0,
+          "await_all": true,
+          "spawn": [
+            {
+              "workflow_id": "subtask",
+              "role": "implementer",
+              "label": "implementation track"
+            },
+            {
+              "workflow_id": "subtask",
+              "role": "tester",
+              "label": "test coverage track"
+            }
+          ],
+          "on_pass": {
+            "goto": "integrate"
+          },
+          "on_fail": "escalate",
+          "on_depth_limit": "escalate"
+        },
+        {
+          "stage_id": "integrate",
+          "title": "Integrate and review",
+          "role": "reviewer",
+          "tier": "frontier",
+          "kind": "review",
+          "template": "Both tracks for {{issue.title}} have finished.\n\nTrack results: {{prior.summary}}\n\nReview the combined change for consistency between the tracks, then approve or request changes.",
+          "acceptance_checks": [
+            "Tracks are consistent with each other"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "review"
+            ]
+          },
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_revise": {
+            "goto": "delegate"
+          },
+          "on_exhausted": "escalate"
+        }
+      ]
+    },
+    {
+      "workflow_id": "subtask",
+      "version": "1.0.0",
+      "title": "Delegated sub-task (reference)",
+      "child_only": true,
+      "entry": "execute",
+      "limits": {
+        "max_total_steps": 12,
+        "max_loops": 2,
+        "run_ttl_ms": 43200000,
+        "step_ttl_ms": 3600000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.7,
+          "revise_at": 0.45
+        },
+        "plan": {
+          "pass_at": 0.7,
+          "revise_at": 0.4
+        },
+        "gate": {
+          "pass_at": 0.8,
+          "revise_at": 0.5
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.7
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "execute",
+          "title": "Execute the track",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Deliver this track: {{issue.title}}\n\nParent context:\n{{issue.summary}}\n\nKeep the change focused on this track only.",
+          "acceptance_checks": [
+            "Track deliverable is complete"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "check"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "check",
+          "title": "Check the track",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Run the tests relevant to: {{issue.title}}",
+          "acceptance_checks": [
+            "Relevant tests pass"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true
+          },
+          "on_pass": "complete",
+          "on_fail": {
+            "goto": "execute"
+          }
+        }
+      ]
+    },
+    {
+      "workflow_id": "recursive-decompose",
+      "version": "1.0.0",
+      "title": "Recursive decomposition (reference)",
+      "entry": "assess",
+      "limits": {
+        "max_total_steps": 20,
+        "max_loops": 2,
+        "run_ttl_ms": 86400000,
+        "step_ttl_ms": 7200000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.7,
+          "revise_at": 0.45
+        },
+        "plan": {
+          "pass_at": 0.7,
+          "revise_at": 0.4
+        },
+        "gate": {
+          "pass_at": 0.8,
+          "revise_at": 0.5
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.7
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "assess",
+          "title": "Assess the task",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Assess whether this task should be decomposed further: {{issue.title}}\n\n{{issue.summary}}",
+          "acceptance_checks": [
+            "Decomposition rationale is stated"
+          ],
+          "max_retries": 0,
+          "on_pass": {
+            "goto": "split"
+          },
+          "on_fail": "escalate"
+        },
+        {
+          "stage_id": "split",
+          "title": "Decompose",
+          "role": "orchestrator",
+          "tier": "balanced",
+          "kind": "fanout",
+          "max_retries": 0,
+          "await_all": true,
+          "spawn": [
+            {
+              "workflow_id": "recursive-decompose",
+              "role": "planner",
+              "label": "sub-problem"
+            }
+          ],
+          "on_pass": {
+            "goto": "merge"
+          },
+          "on_fail": "escalate",
+          "on_depth_limit": {
+            "goto": "solve"
+          }
+        },
+        {
+          "stage_id": "solve",
+          "title": "Solve directly",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Solve this task directly without further decomposition: {{issue.title}}",
+          "acceptance_checks": [
+            "Solution addresses the task"
+          ],
+          "max_retries": 1,
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "merge",
+          "title": "Merge sub-results",
+          "role": "planner",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Combine the sub-problem results into one answer for: {{issue.title}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Combined result is coherent"
+          ],
+          "max_retries": 1,
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        }
+      ]
+    }
+  ]
+}
