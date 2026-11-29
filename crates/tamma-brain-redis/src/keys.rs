@@ -13,6 +13,8 @@
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
 //! | `<p>:cell_cnt:{<pool>}` | hash | `cell_id → pinned tenant count` |
+//! | `<p>:cells:{cells}:map` | hash | `cell_id → JSON CellInfo` (both pools) |
+//! | `<p>:cells:{cells}:ver` | string | cell registry version (`INCR` on every write) |
 //!
 //! Tenant, seat, device and cell ids are validated with
 //! [`tamma_brain_core::util::is_valid_id`] (`[A-Za-z0-9._:-]`), which excludes
@@ -104,6 +106,13 @@ impl KeySpace {
     pub fn cell_count(&self, pool: CellPool) -> String {
         format!("{}:cell_cnt:{{{}}}", self.prefix, pool.as_str())
     }
+
+    /// `(map, ver)` keys of the shared cell registry. Both pools share one
+    /// hash so a cell id stays unique across pools in a single atomic check.
+    pub fn cell_registry(&self) -> (String, String) {
+        let base = format!("{}:cells:{{cells}}", self.prefix);
+        (format!("{base}:map"), format!("{base}:ver"))
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +134,13 @@ mod tests {
         assert_eq!(
             k.devices("t", "s").expect("dev").1,
             "tamma:brain:v1:dev:{t/s}:revoked"
+        );
+        assert_eq!(
+            k.cell_registry(),
+            (
+                "tamma:brain:v1:cells:{cells}:map".to_string(),
+                "tamma:brain:v1:cells:{cells}:ver".to_string()
+            )
         );
         assert!(k.devices("t/x", "s").is_none());
         assert!(k.pin(CellPool::Desktop, "a}b").is_none());

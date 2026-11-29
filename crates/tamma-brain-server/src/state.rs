@@ -179,6 +179,34 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// Poll the shared cell registry so drains, offlines and registrations
+    /// made on other replicas take effect here within one interval. An idle
+    /// tick is a single Redis `GET`. Without a registry this returns `None`.
+    pub fn spawn_cell_sync(&self, every: Duration) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.cells.has_registry() {
+            return None;
+        }
+        let cells = self.cells.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let cells = cells.clone();
+                match tokio::task::spawn_blocking(move || cells.sync_from_registry()).await {
+                    Ok(Ok(true)) => tracing::info!("cell registry changed; snapshots reloaded"),
+                    Ok(Ok(false)) => {}
+                    // Keep serving the last known snapshot; already logged by
+                    // the store without sensitive detail.
+                    Ok(Err(e)) => tracing::warn!(error = %e, "cell registry sync failed"),
+                    Err(_) => tracing::warn!("cell registry sync task aborted"),
+                }
+            }
+        }))
+    }
+}
+
 /// Wall-clock [`Clock`].
 pub fn system_clock() -> Clock {
     Arc::new(tamma_brain_core::now_ms)

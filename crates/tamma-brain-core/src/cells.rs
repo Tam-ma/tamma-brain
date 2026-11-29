@@ -25,8 +25,21 @@
 //!
 //! Adding a cell therefore never moves an existing tenant: their pin still
 //! points at an `Active` cell, so only *new* tenants see the new capacity.
+//!
+//! # Multi-replica cell lifecycle
+//!
+//! Without a [`CellRegistryStore`] the cell list and each cell's status are
+//! per process. With one ([`CellDirectory::with_registry`]) every
+//! register / drain / offline is written through to the shared registry
+//! first, then the local snapshots are rebuilt from it. Other replicas pick
+//! the change up on their next [`CellDirectory::sync_from_registry`], which is
+//! a single version read when nothing changed. The hot path never touches the
+//! registry: it keeps reading the lock-free snapshots.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -135,6 +148,110 @@ impl TenantCellStore for InMemoryTenantCellStore {
 }
 
 // ---------------------------------------------------------------------------
+// Shared cell registry
+// ---------------------------------------------------------------------------
+
+/// Shared cell list + lifecycle status, so a register / drain / offline on one
+/// gateway replica reaches every replica.
+///
+/// Every write bumps a monotonic version, so replicas poll [`version`] cheaply
+/// and only [`load_all`] when it changed. A cell id is unique across both
+/// pools and a cell can never change pool; implementations enforce that
+/// atomically with the write.
+///
+/// [`version`]: CellRegistryStore::version
+/// [`load_all`]: CellRegistryStore::load_all
+pub trait CellRegistryStore: Send + Sync {
+    /// Atomically register or update a cell. Rejects a pool change with
+    /// [`CoreError::Conflict`]. Returns the new registry version.
+    fn upsert(&self, info: &CellInfo) -> CoreResult<u64>;
+    /// Atomically insert a cell only if its id is not registered yet, so a
+    /// booting replica never re-activates a draining or offline cell.
+    /// Returns `Some(version)` if inserted, `None` if it already existed (in
+    /// the same pool). A different pool is a [`CoreError::Conflict`].
+    fn seed_if_absent(&self, info: &CellInfo) -> CoreResult<Option<u64>>;
+    /// Atomically update an existing cell's status. [`CoreError::NotFound`]
+    /// if the cell is not registered. Returns the updated cell and version.
+    fn set_status(&self, cell_id: &str, status: CellStatus) -> CoreResult<(CellInfo, u64)>;
+    /// Current registry version (`0` for an empty registry).
+    fn version(&self) -> CoreResult<u64>;
+    /// Every registered cell plus a version no newer than the returned list.
+    fn load_all(&self) -> CoreResult<(Vec<CellInfo>, u64)>;
+}
+
+/// Process-local [`CellRegistryStore`] with the same semantics as the shared
+/// implementations. Several [`CellDirectory`] instances sharing one value
+/// behave like replicas sharing Redis (tests, single-process embedding).
+#[derive(Default)]
+pub struct InMemoryCellRegistryStore {
+    state: Mutex<(std::collections::BTreeMap<String, CellInfo>, u64)>,
+}
+
+impl InMemoryCellRegistryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (std::collections::BTreeMap<String, CellInfo>, u64)> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+const POOL_CHANGE: CoreError =
+    CoreError::Conflict("cell_id is registered in the other pool; a cell cannot change pool");
+
+impl CellRegistryStore for InMemoryCellRegistryStore {
+    fn upsert(&self, info: &CellInfo) -> CoreResult<u64> {
+        let mut st = self.lock();
+        if st.0.get(&info.cell_id).is_some_and(|c| c.pool != info.pool) {
+            return Err(POOL_CHANGE);
+        }
+        st.0.insert(info.cell_id.clone(), info.clone());
+        st.1 += 1;
+        Ok(st.1)
+    }
+
+    fn seed_if_absent(&self, info: &CellInfo) -> CoreResult<Option<u64>> {
+        let mut st = self.lock();
+        match st.0.get(&info.cell_id) {
+            Some(c) if c.pool != info.pool => Err(POOL_CHANGE),
+            Some(_) => Ok(None),
+            None => {
+                st.0.insert(info.cell_id.clone(), info.clone());
+                st.1 += 1;
+                Ok(Some(st.1))
+            }
+        }
+    }
+
+    fn set_status(&self, cell_id: &str, status: CellStatus) -> CoreResult<(CellInfo, u64)> {
+        let mut st = self.lock();
+        let cell =
+            st.0.get_mut(cell_id)
+                .ok_or_else(|| CoreError::NotFound("cell".into()))?;
+        cell.status = status;
+        let out = cell.clone();
+        st.1 += 1;
+        Ok((out, st.1))
+    }
+
+    fn version(&self) -> CoreResult<u64> {
+        Ok(self.lock().1)
+    }
+
+    fn load_all(&self) -> CoreResult<(Vec<CellInfo>, u64)> {
+        let st = self.lock();
+        Ok((st.0.values().cloned().collect(), st.1))
+    }
+}
+
+/// Sentinel for "never synced": forces the first [`CellDirectory::sync_from_registry`]
+/// to load.
+const NEVER_SYNCED: u64 = u64::MAX;
+
+// ---------------------------------------------------------------------------
 // Directory
 // ---------------------------------------------------------------------------
 
@@ -163,6 +280,11 @@ pub struct CellDirectory {
     desktop_cells: ArcSwap<PoolSnapshot>,
     saas_cells: ArcSwap<PoolSnapshot>,
     pins: Arc<dyn TenantCellStore>,
+    /// Shared registry (multi-replica); `None` keeps cells per process.
+    registry: Option<Arc<dyn CellRegistryStore>>,
+    /// Registry version the snapshots were last built from.
+    synced_version: AtomicU64,
+    /// Serialises writers and registry syncs (never taken by readers).
     write: Mutex<()>,
     retry_after_ms: u64,
 }
@@ -172,6 +294,7 @@ impl std::fmt::Debug for CellDirectory {
         f.debug_struct("CellDirectory")
             .field("desktop_cells", &self.desktop_cells.load().cells.len())
             .field("saas_cells", &self.saas_cells.load().cells.len())
+            .field("shared_registry", &self.registry.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -216,9 +339,95 @@ impl CellDirectory {
             desktop_cells: ArcSwap::from_pointee(PoolSnapshot::default()),
             saas_cells: ArcSwap::from_pointee(PoolSnapshot::default()),
             pins,
+            registry: None,
+            synced_version: AtomicU64::new(NEVER_SYNCED),
             write: Mutex::new(()),
             retry_after_ms: DEFAULT_CELL_RETRY_AFTER_MS,
         }
+    }
+
+    /// A directory whose cell list and statuses live in a shared
+    /// [`CellRegistryStore`]. Call [`Self::sync_from_registry`] at startup
+    /// and periodically to pick up changes made by other replicas.
+    pub fn with_registry(
+        pins: Arc<dyn TenantCellStore>,
+        registry: Arc<dyn CellRegistryStore>,
+    ) -> Self {
+        let mut d = Self::new(pins);
+        d.registry = Some(registry);
+        d
+    }
+
+    /// Whether cells are shared through a [`CellRegistryStore`].
+    pub fn has_registry(&self) -> bool {
+        self.registry.is_some()
+    }
+
+    /// Registry version the local snapshots reflect (`None` before the first
+    /// successful sync, or without a registry).
+    pub fn synced_version(&self) -> Option<u64> {
+        match self.synced_version.load(Ordering::Acquire) {
+            NEVER_SYNCED => None,
+            v => Some(v),
+        }
+    }
+
+    /// Refresh the local snapshots from the shared registry if its version
+    /// changed. Returns `true` when the snapshots were rebuilt. Without a
+    /// registry this is a no-op returning `false`.
+    ///
+    /// On error the previous snapshots stay in place (routing continues on the
+    /// last known state; new placements still fail closed through the pin
+    /// store).
+    pub fn sync_from_registry(&self) -> CoreResult<bool> {
+        let Some(registry) = &self.registry else {
+            return Ok(false);
+        };
+        let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        self.sync_locked(registry.as_ref())
+    }
+
+    /// Caller holds `self.write`. Holding it across the load keeps
+    /// concurrent syncs from publishing an older list over a newer one.
+    fn sync_locked(&self, registry: &dyn CellRegistryStore) -> CoreResult<bool> {
+        let current = registry.version()?;
+        if current == self.synced_version.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let (cells, version) = registry.load_all()?;
+        let (desktop, saas) = Self::partition(cells)?;
+        self.desktop_cells
+            .store(Arc::new(PoolSnapshot { cells: desktop }));
+        self.saas_cells
+            .store(Arc::new(PoolSnapshot { cells: saas }));
+        self.synced_version.store(version, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Split a registry listing into the two sorted, disjoint pool snapshots.
+    fn partition(cells: Vec<CellInfo>) -> CoreResult<(Vec<CellInfo>, Vec<CellInfo>)> {
+        let (mut desktop, mut saas): (Vec<_>, Vec<_>) =
+            cells.into_iter().partition(|c| c.pool == CellPool::Desktop);
+        desktop.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+        saas.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+        let corrupt = || CoreError::Internal("cell registry holds an invalid entry".into());
+        for pool in [&desktop, &saas] {
+            if pool
+                .iter()
+                .any(|c| !is_valid_id(&c.cell_id) || c.weight == 0)
+                || pool.windows(2).any(|w| w[0].cell_id == w[1].cell_id)
+            {
+                return Err(corrupt());
+            }
+        }
+        // A cell id is unique across both pools.
+        if desktop
+            .iter()
+            .any(|d| saas.binary_search_by(|s| s.cell_id.cmp(&d.cell_id)).is_ok())
+        {
+            return Err(corrupt());
+        }
+        Ok((desktop, saas))
     }
 
     /// Override the `Retry-After` hint returned for unavailable cells.
@@ -260,10 +469,8 @@ impl CellDirectory {
             .cloned()
     }
 
-    /// Register a new cell (status `Active`) or update an existing one's
-    /// address/weight/capacity. Re-registering a draining or offline cell
-    /// re-activates it. A cell's pool is immutable.
-    pub fn register_cell(&self, req: &AdminRegisterCellRequest) -> CoreResult<CellInfo> {
+    /// Validate a registration request into an `Active` [`CellInfo`].
+    fn validated(req: &AdminRegisterCellRequest) -> CoreResult<CellInfo> {
         if !is_valid_id(&req.cell_id) {
             return Err(CoreError::BadRequest("invalid cell_id".into()));
         }
@@ -275,7 +482,7 @@ impl CellDirectory {
         {
             return Err(CoreError::BadRequest("invalid region".into()));
         }
-        let info = CellInfo {
+        Ok(CellInfo {
             cell_id: req.cell_id.clone(),
             pool: req.pool,
             base_url: normalize_base_url(&req.base_url)?,
@@ -283,29 +490,75 @@ impl CellDirectory {
             status: CellStatus::Active,
             weight: req.weight,
             max_tenants: req.max_tenants,
-        };
+        })
+    }
+
+    /// Register a new cell (status `Active`) or update an existing one's
+    /// address/weight/capacity. Re-registering a draining or offline cell
+    /// re-activates it. A cell's pool is immutable.
+    ///
+    /// With a shared registry the write goes to the registry first (atomic
+    /// pool check), then the local snapshots are re-synced.
+    pub fn register_cell(&self, req: &AdminRegisterCellRequest) -> CoreResult<CellInfo> {
+        let info = Self::validated(req)?;
         let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
-        let other = match req.pool {
+        if let Some(registry) = &self.registry {
+            registry.upsert(&info)?;
+            self.sync_locked(registry.as_ref())?;
+            return Ok(info);
+        }
+        self.upsert_local(&info, true)?;
+        Ok(info)
+    }
+
+    /// Seed a cell from static configuration (`TAMMA_BRAIN_CELLS_*`) only if
+    /// it is not registered yet. An existing cell, including a `Draining` or
+    /// `Offline` one, is left untouched, so a newly started replica never
+    /// re-activates it. Returns `true` if the cell was inserted.
+    pub fn seed_cell(&self, req: &AdminRegisterCellRequest) -> CoreResult<bool> {
+        let info = Self::validated(req)?;
+        let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(registry) = &self.registry {
+            let inserted = registry.seed_if_absent(&info)?.is_some();
+            self.sync_locked(registry.as_ref())?;
+            return Ok(inserted);
+        }
+        self.upsert_local(&info, false)
+    }
+
+    /// Caller holds `self.write`. Inserts, or replaces when `replace` is set.
+    /// Returns `true` if the snapshot changed.
+    fn upsert_local(&self, info: &CellInfo, replace: bool) -> CoreResult<bool> {
+        let other = match info.pool {
             CellPool::Desktop => CellPool::Saas,
             CellPool::Saas => CellPool::Desktop,
         };
-        if self.pool(other).load().get(&req.cell_id).is_some() {
+        if self.pool(other).load().get(&info.cell_id).is_some() {
             return Err(CoreError::Conflict(
                 "cell_id is registered in the other pool; a cell cannot change pool",
             ));
         }
-        let slot = self.pool(req.pool);
+        let slot = self.pool(info.pool);
         let mut cells = slot.load().cells.clone();
         match cells.binary_search_by(|c| c.cell_id.cmp(&info.cell_id)) {
+            Ok(_) if !replace => return Ok(false),
             Ok(i) => cells[i] = info.clone(),
             Err(i) => cells.insert(i, info.clone()),
         }
         slot.store(Arc::new(PoolSnapshot { cells }));
-        Ok(info)
+        Ok(true)
     }
 
     fn set_status(&self, cell_id: &str, status: CellStatus) -> CoreResult<CellInfo> {
         let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(registry) = &self.registry {
+            if !is_valid_id(cell_id) {
+                return Err(CoreError::NotFound("cell".into()));
+            }
+            let (info, _) = registry.set_status(cell_id, status)?;
+            self.sync_locked(registry.as_ref())?;
+            return Ok(info);
+        }
         for pool in [CellPool::Desktop, CellPool::Saas] {
             let slot = self.pool(pool);
             let snap = slot.load();
@@ -651,6 +904,114 @@ mod tests {
         d.set_offline("desktop-cell-2").expect("offline");
         assert!(d.assign_tenant(CellPool::Desktop, "tenant-z").is_err());
         assert!(d.drain_cell("nope").is_err());
+    }
+
+    fn replicas() -> (CellDirectory, CellDirectory, Arc<InMemoryCellRegistryStore>) {
+        let registry = Arc::new(InMemoryCellRegistryStore::new());
+        let pins: Arc<dyn TenantCellStore> = Arc::new(InMemoryTenantCellStore::new());
+        let a = CellDirectory::with_registry(pins.clone(), registry.clone());
+        let b = CellDirectory::with_registry(pins, registry.clone());
+        (a, b, registry)
+    }
+
+    #[test]
+    fn registry_propagates_lifecycle_between_replicas() {
+        let (a, b, _) = replicas();
+        assert!(a.has_registry());
+        assert_eq!(b.synced_version(), None);
+        assert!(b.sync_from_registry().expect("first sync loads"));
+        assert_eq!(b.synced_version(), Some(0));
+
+        a.register_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("register");
+        // The writer sees its own write synchronously.
+        assert_eq!(a.list_cells().len(), 1);
+        assert!(b.get("desktop-cell-1").is_none(), "not yet synced");
+        assert!(b.sync_from_registry().expect("sync"));
+        assert!(
+            !b.sync_from_registry().expect("unchanged"),
+            "version unchanged"
+        );
+        assert_eq!(b.synced_version(), a.synced_version());
+        assert_eq!(
+            b.assign_tenant(CellPool::Desktop, "t1")
+                .expect("place")
+                .cell_id,
+            "desktop-cell-1"
+        );
+
+        a.drain_cell("desktop-cell-1").expect("drain");
+        b.sync_from_registry().expect("sync");
+        assert!(matches!(
+            b.assign_tenant(CellPool::Desktop, "t2"),
+            Err(CoreError::CellUnavailable { .. })
+        ));
+        assert_eq!(
+            b.route_pinned(CellPool::Desktop, "desktop-cell-1")
+                .expect("pinned")
+                .status,
+            CellStatus::Draining
+        );
+
+        b.set_offline("desktop-cell-1").expect("offline");
+        a.sync_from_registry().expect("sync");
+        assert!(matches!(
+            a.route_pinned(CellPool::Desktop, "desktop-cell-1"),
+            Err(CoreError::CellUnavailable { .. })
+        ));
+        assert!(matches!(a.drain_cell("nope"), Err(CoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn registry_rejects_pool_change_and_seed_never_reactivates() {
+        let (a, b, _) = replicas();
+        a.register_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("register");
+        // B has not synced yet, but the registry still rejects the move.
+        assert!(matches!(
+            b.register_cell(&reg("desktop-cell-1", CellPool::Saas)),
+            Err(CoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            b.seed_cell(&reg("desktop-cell-1", CellPool::Saas)),
+            Err(CoreError::Conflict(_))
+        ));
+        a.drain_cell("desktop-cell-1").expect("drain");
+        // A new replica seeding its static list leaves the draining cell alone.
+        assert!(!b
+            .seed_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("seed"));
+        assert_eq!(
+            b.get("desktop-cell-1").expect("synced by seed").status,
+            CellStatus::Draining
+        );
+        assert!(b
+            .seed_cell(&reg("desktop-cell-2", CellPool::Desktop))
+            .expect("seed"));
+        a.sync_from_registry().expect("sync");
+        assert_eq!(a.list_pool(CellPool::Desktop).len(), 2);
+        // Explicit re-registration does re-activate.
+        a.register_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("reactivate");
+        assert_eq!(
+            a.get("desktop-cell-1").expect("cell").status,
+            CellStatus::Active
+        );
+    }
+
+    #[test]
+    fn local_seed_is_insert_only() {
+        let d = dir();
+        d.drain_cell("desktop-cell-1").expect("drain");
+        assert!(!d
+            .seed_cell(&reg("desktop-cell-1", CellPool::Desktop))
+            .expect("seed"));
+        assert_eq!(
+            d.get("desktop-cell-1").expect("cell").status,
+            CellStatus::Draining
+        );
+        assert!(d.seed_cell(&reg("saas-cell-1", CellPool::Desktop)).is_err());
+        assert!(!d.sync_from_registry().expect("no registry"));
     }
 
     #[test]

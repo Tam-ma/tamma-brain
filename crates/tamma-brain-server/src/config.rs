@@ -23,10 +23,15 @@
 //! | `TAMMA_BRAIN_REDIS_PREFIX` | Key prefix (default `tamma:brain:v1`) |
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
+//! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
 //!
 //! With `TAMMA_BRAIN_REDIS_URL` set, the DPoP replay store, idempotency store,
-//! device registry and tenant → cell pins all live in Redis, so any number of
-//! gateway replicas can run behind a load balancer. Startup fails (closed) if
+//! device registry, tenant → cell pins and the cell registry (cell list +
+//! `active`/`draining`/`offline` status) all live in Redis, so any number of
+//! gateway replicas can run behind a load balancer and an admin cell call on
+//! any replica reaches all of them. `TAMMA_BRAIN_CELLS_*` then only *seeds*
+//! cells that are not registered yet; it never re-activates a draining or
+//! offline cell. Startup fails (closed) if
 //! Redis does not answer `PING`, and `/readyz` reports `redis_ok`. Without it
 //! the in-memory defaults are used, which are only correct for one replica.
 
@@ -64,6 +69,8 @@ pub struct ServerConfig {
     pub settings: BrainSettings,
     /// `true` when the shared Redis stores are active (multi-replica safe).
     pub shared_stores: bool,
+    /// How often to poll the shared cell registry (`None` without Redis).
+    pub cell_sync_every: Option<Duration>,
 }
 
 /// Build the shared Redis stores from `TAMMA_BRAIN_REDIS_*`, or `None` when
@@ -139,7 +146,9 @@ fn parse_ms(name: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-/// `cell_id=base_url,...` for one pool.
+/// `cell_id=base_url,...` for one pool. Each cell is *seeded*: inserted only
+/// if not registered yet, so a restarting or newly autoscaled replica never
+/// overrides a drain or offline made through the admin API.
 fn load_cells(dir: &CellDirectory, name: &str, pool: CellPool) -> Result<usize, String> {
     let Some(raw) = var(name) else {
         return Ok(0);
@@ -149,7 +158,7 @@ fn load_cells(dir: &CellDirectory, name: &str, pool: CellPool) -> Result<usize, 
         let (id, url) = entry
             .split_once('=')
             .ok_or_else(|| format!("{name}: expected cell_id=base_url"))?;
-        dir.register_cell(&AdminRegisterCellRequest {
+        dir.seed_cell(&AdminRegisterCellRequest {
             cell_id: id.trim().to_string(),
             pool,
             base_url: url.trim().to_string(),
@@ -328,9 +337,22 @@ impl ServerConfig {
         let redis = redis_from_env()?;
         let shared_stores = redis.is_some();
         let cells = Arc::new(match &redis {
-            Some(r) => CellDirectory::new(r.pins.clone()),
+            Some(r) => CellDirectory::with_registry(r.pins.clone(), r.cells.clone()),
             None => CellDirectory::default(),
         });
+        let cell_sync_every = match &redis {
+            Some(_) => {
+                // Load what other replicas registered before seeding.
+                cells
+                    .sync_from_registry()
+                    .map_err(|e| format!("cell registry: {e}"))?;
+                Some(Duration::from_millis(parse_ms(
+                    "TAMMA_BRAIN_CELL_SYNC_MS",
+                    1_000,
+                )?))
+            }
+            None => None,
+        };
         let backend = backend_from_env(dev, &cells)?;
 
         // Shared Redis stores when configured; otherwise per-process
@@ -379,6 +401,7 @@ impl ServerConfig {
                 readiness,
             },
             shared_stores,
+            cell_sync_every,
         })
     }
 }

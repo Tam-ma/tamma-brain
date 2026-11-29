@@ -1,5 +1,6 @@
 # tamma-brain gateway: stateless, horizontally scaled; all cross-replica state
-# (DPoP replay, idempotency, devices, tenant→cell pins) lives in Redis.
+# (DPoP replay, idempotency, devices, tenant→cell pins, cell registry) lives
+# in Redis.
 #
 # Required out-of-band Secret `tamma-edge/gateway-secrets` (see
 # docs/HETZNER-DEPLOYMENT.md §4): TAMMA_BRAIN_SEAT_PUBKEYS,
@@ -67,8 +68,10 @@ spec:
               value: /packs
             - name: TAMMA_BRAIN_DEVICE_BOOTSTRAP
               value: cnf
-            # Cell ids are the StatefulSet pod names; the list must be
-            # identical on every replica (see the scale-out runbook).
+            # Cell ids are the StatefulSet pod names. With Redis these only
+            # seed the shared cell registry (insert-if-absent): a booting
+            # replica never re-activates a draining/offline cell, and admin
+            # register/drain/offline calls on any replica reach all of them.
             - name: TAMMA_BRAIN_CELLS_DESKTOP
               value: >-
                 desktop-cell-0=http://desktop-cell-0.desktop-cell.tamma-desktop.svc.cluster.local:8080,desktop-cell-1=http://desktop-cell-1.desktop-cell.tamma-desktop.svc.cluster.local:8080
@@ -87,6 +90,8 @@ spec:
               value: "16"
             - name: TAMMA_BRAIN_REDIS_TIMEOUT_MS
               value: "500"
+            - name: TAMMA_BRAIN_CELL_SYNC_MS
+              value: "1000"
             - name: RUST_LOG
               value: info
           envFrom:

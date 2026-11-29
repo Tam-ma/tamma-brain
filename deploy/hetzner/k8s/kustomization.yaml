@@ -21,8 +21,10 @@ labels:
 
 # Point these at your registry and pin immutable tags/digests per release.
 images:
+  # Published by .github/workflows/release-image.yml (linux/amd64 + arm64):
+  # :sha-<short> and :latest from main, :<semver> from v* tags.
   - name: tamma-brain-server
-    newName: ghcr.io/tam-ma/tamma-brain-server
+    newName: ghcr.io/tam-ma/tamma-brain
     newTag: "0.1.0"
   - name: tamma-elsa-server
     newName: ghcr.io/tam-ma/tamma-elsa-server

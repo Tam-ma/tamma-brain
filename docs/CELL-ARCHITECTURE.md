@@ -56,9 +56,27 @@ Each pool also has its own Postgres instance, so the data stores are separate to
 The in-memory `TenantCellStore` is per process. With `TAMMA_BRAIN_REDIS_URL` set, the
 gateway uses `RedisTenantCellStore` instead: pins and per-cell tenant counts live in Redis
 and move with one Lua compare-and-set, so every replica places a tenant on the same cell
-and balances load as one. The cell *list* (and each cell's `active`/`draining`/`offline`
-status) is still per replica. It comes from `TAMMA_BRAIN_CELLS_*` at startup, and admin
-cell calls must reach every replica. `docs/HETZNER-DEPLOYMENT.md` has the runbook.
+and balances load as one.
+
+The cell *list*, and each cell's `active`/`draining`/`offline` status, is shared the same
+way through a `CellRegistryStore` (`RedisCellRegistryStore` with Redis):
+
+* **Writes go through.** `register`, `drain` and `offline` run an atomic Lua script in
+  Redis first. The script rejects a pool change and bumps a version counter. Then the
+  replica rebuilds its local Desktop and SaaS snapshots from the registry, so it sees
+  its own write at once.
+* **Reads stay local.** Placement and pinned routing keep reading the lock-free
+  `ArcSwap` snapshots. The hot path never calls Redis for the cell list.
+* **Other replicas converge.** Each replica polls the version every
+  `TAMMA_BRAIN_CELL_SYNC_MS` (default 1 s) and reloads only when it changed. An idle poll
+  is a single `GET`. `GET /v1/admin/cells` syncs before it answers.
+* **Seeding never clobbers.** `TAMMA_BRAIN_CELLS_*` inserts a cell only if its id is not
+  registered yet. A newly autoscaled replica can never flip a `draining` or `offline`
+  cell back to `active`. Only an explicit `register` re-activates a cell.
+
+So one admin call on any replica reaches every replica, with no per-pod loop and no HPA
+freeze. `docs/HETZNER-DEPLOYMENT.md` has the runbooks. Without Redis, the list is per
+process and only a single replica is supported.
 
 ## What clients see (and don't)
 
@@ -142,8 +160,10 @@ and a 1 MiB response cap.
 | `POST /v1/admin/cells/drain` | `{cell_id}`: no new runs; in-flight runs finish |
 | `POST /v1/admin/cells/offline` | `{cell_id}`: pinned runs get `503 CELL.UNAVAILABLE` |
 
+Admin calls can go to any replica. With Redis they reach all replicas (see above).
+
 Configuration: `TAMMA_BRAIN_BACKEND=elsa_cells`, `TAMMA_BRAIN_CELLS_DESKTOP`,
-`TAMMA_BRAIN_CELLS_SAAS`, `TAMMA_BRAIN_CELL_KEY_DESKTOP`, `TAMMA_BRAIN_CELL_KEY_SAAS`,
+`TAMMA_BRAIN_CELLS_SAAS` (seed lists), `TAMMA_BRAIN_CELL_SYNC_MS`, `TAMMA_BRAIN_CELL_KEY_DESKTOP`, `TAMMA_BRAIN_CELL_KEY_SAAS`,
 `TAMMA_BRAIN_CELL_TIMEOUT_MS`, `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS`,
 `TAMMA_BRAIN_CELL_H2C`. See `deploy/docker-compose.cells.yml` for a reference topology.
 The default `TAMMA_BRAIN_BACKEND=pack` keeps the in-process pack engine. Pool pinning

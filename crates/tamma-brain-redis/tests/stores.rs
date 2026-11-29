@@ -11,11 +11,14 @@ use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore},
-    cells::{CellDirectory, TenantCellStore},
+    cells::{CellDirectory, CellRegistryStore, TenantCellStore},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
     CoreError,
 };
-use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
+use tamma_brain_protocol::{
+    admin::{AdminRegisterCellRequest, CellStatus},
+    CellPool,
+};
 use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
 
 fn settings() -> StoreSettings {
@@ -299,6 +302,110 @@ mod suite {
         assert_ne!(before, after_a);
         assert_eq!(after_a, after_b);
     }
+
+    /// A gateway replica's cell directory backed by the shared registry.
+    pub fn cell_replica(s: &RedisStores) -> CellDirectory {
+        let d = CellDirectory::with_registry(s.pins.clone(), s.cells.clone());
+        d.sync_from_registry().expect("initial sync");
+        d
+    }
+
+    /// Cell lifecycle changes made on any replica reach every replica.
+    pub fn cell_registry(a: &RedisStores, b: &RedisStores, c: &RedisStores) {
+        let (ra, rb) = (cell_replica(a), cell_replica(b));
+        let cell = "desktop-cell-1";
+
+        // 1. Registered on A → B syncs and routes new runs there.
+        ra.register_cell(&reg(cell, CellPool::Desktop))
+            .expect("register on A");
+        assert_eq!(
+            ra.get(cell).expect("A sees its write").status,
+            CellStatus::Active
+        );
+        assert!(rb.sync_from_registry().expect("sync B"), "B reloads");
+        assert!(
+            !rb.sync_from_registry().expect("sync B"),
+            "unchanged → no reload"
+        );
+        assert_eq!(rb.synced_version(), ra.synced_version());
+        let t = format!("tenant-{}", hex::encode(rand::random::<[u8; 4]>()));
+        assert_eq!(
+            rb.assign_tenant(CellPool::Desktop, &t)
+                .expect("place on B")
+                .cell_id,
+            cell
+        );
+
+        // 2. Drained on A → B stops placing new runs, pinned runs continue.
+        ra.drain_cell(cell).expect("drain on A");
+        assert!(rb.sync_from_registry().expect("sync B"));
+        let fresh = format!("{t}-new");
+        assert!(matches!(
+            rb.assign_tenant(CellPool::Desktop, &fresh),
+            Err(CoreError::CellUnavailable { .. })
+        ));
+        assert!(matches!(
+            rb.assign_tenant(CellPool::Desktop, &t),
+            Err(CoreError::CellUnavailable { .. })
+        ));
+        assert_eq!(
+            rb.route_pinned(CellPool::Desktop, cell)
+                .expect("in-flight continues")
+                .status,
+            CellStatus::Draining
+        );
+
+        // 5. A new replica C boots and seeds its static list while the cell
+        //    drains: the cell stays draining (never re-activated).
+        let rc = cell_replica(c);
+        assert!(!rc
+            .seed_cell(&reg(cell, CellPool::Desktop))
+            .expect("seed on C"));
+        assert_eq!(rc.get(cell).expect("C synced").status, CellStatus::Draining);
+        let (all, _) = c.cells.load_all().expect("load");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, CellStatus::Draining);
+        assert_eq!(c.cells.seed_if_absent(&all[0]).expect("seed"), None);
+
+        // 3. Marked offline on B → A syncs and returns 503 CELL.UNAVAILABLE.
+        let (info, _) = b
+            .cells
+            .set_status(cell, CellStatus::Offline)
+            .expect("offline");
+        assert_eq!(info.status, CellStatus::Offline);
+        assert_eq!(info.base_url, format!("http://{cell}.cells.internal:8080"));
+        rb.sync_from_registry().expect("sync B");
+        rb.set_offline(cell).expect("offline on B (idempotent)");
+        assert!(ra.sync_from_registry().expect("sync A"));
+        assert!(matches!(
+            ra.route_pinned(CellPool::Desktop, cell),
+            Err(CoreError::CellUnavailable { retry_after_ms }) if retry_after_ms > 0
+        ));
+        assert!(matches!(
+            ra.drain_cell("never-registered"),
+            Err(CoreError::NotFound(_))
+        ));
+
+        // 4. The same id in the SaaS pool is rejected atomically, from any
+        //    replica, synced or not — and nothing is written.
+        let before = a.cells.version().expect("version");
+        for d in [&ra, &rb, &rc] {
+            assert!(matches!(
+                d.register_cell(&reg(cell, CellPool::Saas)),
+                Err(CoreError::Conflict(_))
+            ));
+            assert!(matches!(
+                d.seed_cell(&reg(cell, CellPool::Saas)),
+                Err(CoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(a.cells.version().expect("version"), before, "no write");
+        for d in [&ra, &rb, &rc] {
+            d.sync_from_registry().expect("sync");
+            assert!(d.list_pool(CellPool::Saas).is_empty());
+            assert_eq!(d.get(cell).expect("cell").pool, CellPool::Desktop);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +602,122 @@ fn outage_fails_closed_everywhere() {
 }
 
 #[test]
+fn cell_registry_is_shared_across_replicas() {
+    let (m, a, b) = mock_pair();
+    let c = replica(&m.url(), "tamma:brain:v1");
+    suite::cell_registry(&a, &b, &c);
+    let names = m.key_names();
+    assert!(names.contains(&"tamma:brain:v1:cells:{cells}:map".to_string()));
+    assert!(names.contains(&"tamma:brain:v1:cells:{cells}:ver".to_string()));
+    assert_eq!(
+        m.pttl("tamma:brain:v1:cells:{cells}:map"),
+        None,
+        "persistent"
+    );
+}
+
+#[test]
+fn cell_sync_is_one_get_when_unchanged() {
+    let (m, a, b) = mock_pair();
+    let ra = suite::cell_replica(&a);
+    let rb = suite::cell_replica(&b);
+    ra.register_cell(&AdminRegisterCellRequest {
+        cell_id: "desktop-cell-1".into(),
+        pool: CellPool::Desktop,
+        base_url: "http://c1:8080".into(),
+        region: String::new(),
+        weight: 100,
+        max_tenants: 0,
+    })
+    .expect("register");
+    rb.sync_from_registry().expect("sync");
+    let before = m.command_count();
+    for _ in 0..10 {
+        assert!(!rb.sync_from_registry().expect("sync"));
+    }
+    assert_eq!(m.command_count() - before, 10, "one GET per idle sync");
+}
+
+#[test]
+fn cell_registry_outage_keeps_last_snapshot_and_rejects_writes() {
+    let (m, a, _b) = mock_pair();
+    let dir = suite::cell_replica(&a);
+    let req = |id: &str| AdminRegisterCellRequest {
+        cell_id: id.into(),
+        pool: CellPool::Desktop,
+        base_url: format!("http://{id}:8080"),
+        region: String::new(),
+        weight: 100,
+        max_tenants: 0,
+    };
+    dir.register_cell(&req("c1")).expect("register");
+
+    m.set_failing(true);
+    assert!(matches!(
+        dir.sync_from_registry(),
+        Err(CoreError::Internal(_))
+    ));
+    assert!(matches!(
+        dir.register_cell(&req("c2")),
+        Err(CoreError::Internal(_))
+    ));
+    assert!(matches!(dir.drain_cell("c1"), Err(CoreError::Internal(_))));
+    assert!(matches!(
+        dir.seed_cell(&req("c3")),
+        Err(CoreError::Internal(_))
+    ));
+    // In-flight routing continues on the last known snapshot.
+    assert_eq!(
+        dir.route_pinned(CellPool::Desktop, "c1")
+            .expect("pinned")
+            .status,
+        CellStatus::Active
+    );
+
+    m.set_failing(false);
+    dir.sync_from_registry().expect("recovered");
+    assert_eq!(dir.list_cells().len(), 1, "failed writes left no trace");
+}
+
+#[test]
+fn corrupt_cell_entry_fails_closed() {
+    let (m, a, b) = mock_pair();
+    let ra = suite::cell_replica(&a);
+    ra.register_cell(&AdminRegisterCellRequest {
+        cell_id: "c1".into(),
+        pool: CellPool::Desktop,
+        base_url: "http://c1:8080".into(),
+        region: String::new(),
+        weight: 100,
+        max_tenants: 0,
+    })
+    .expect("register");
+    let rb = suite::cell_replica(&b);
+    // Hand-written garbage under the registry hash.
+    a.shared
+        .pool()
+        .with_conn(|c| {
+            redis::cmd("HSET")
+                .arg("tamma:brain:v1:cells:{cells}:map")
+                .arg("c2")
+                .arg("not json")
+                .query::<i64>(c)?;
+            redis::cmd("SET")
+                .arg("tamma:brain:v1:cells:{cells}:ver")
+                .arg(99)
+                .query::<()>(c)
+        })
+        .expect("corrupt");
+    assert!(matches!(
+        rb.sync_from_registry(),
+        Err(CoreError::Internal(_))
+    ));
+    assert_eq!(rb.list_cells().len(), 1, "last good snapshot kept");
+    assert!(matches!(rb.drain_cell("c2"), Err(CoreError::Internal(_))));
+    drop(m);
+}
+
+#[test]
 fn connect_fails_closed_when_unreachable() {
     let m = MockRedis::start().expect("mock");
     let url = m.url();
@@ -607,6 +830,16 @@ fn live_pins_and_placement() {
     let (a, b) = live().expect("TEST_REDIS_URL");
     suite::pins(&a, &b);
     suite::placement_converges(&a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_cell_registry() {
+    let url = std::env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL");
+    let prefix = unique_prefix();
+    let (a, b) = pair(&url, &prefix);
+    let c = replica(&url, &prefix);
+    suite::cell_registry(&a, &b, &c);
 }
 
 /// `rediss://` builds a rustls client (ring provider) and fails closed — no
