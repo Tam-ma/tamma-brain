@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RevokeDeviceRequest",
+  "description": "Revoke a lost or compromised device of the caller's seat.\n\nSeat callers (bearer + DPoP from an active device) may omit `tenant_id` / `seat_id`; if present they must name the caller's own seat. Admin callers must supply both.",
+  "type": "object",
+  "required": [
+    "device_id"
+  ],
+  "properties": {
+    "device_id": {
+      "type": "string"
+    },
+    "seat_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tenant_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

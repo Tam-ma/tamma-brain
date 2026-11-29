@@ -96,6 +96,7 @@ async fn bearer_and_dpop_are_required_and_bound() {
             seat_tier: SeatTier::Enterprise,
             tamma_ai_enabled: true,
             cnf: None,
+            surface: Default::default(),
         },
     );
     assert_eq!(

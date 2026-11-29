@@ -36,6 +36,46 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
             "admin_pack_version_request",
             schema_for!(v1::admin::PackVersionRequest),
         ),
+        (
+            "revoke_device_request",
+            schema_for!(v1::RevokeDeviceRequest),
+        ),
+        (
+            "revoke_device_response",
+            schema_for!(v1::RevokeDeviceResponse),
+        ),
+        (
+            "admin_cell_list_response",
+            schema_for!(v1::admin::AdminCellListResponse),
+        ),
+        (
+            "admin_register_cell_request",
+            schema_for!(v1::admin::AdminRegisterCellRequest),
+        ),
+        (
+            "admin_drain_cell_request",
+            schema_for!(v1::admin::AdminDrainCellRequest),
+        ),
+        (
+            "internal_cell_start_request",
+            schema_for!(v1::internal::InternalCellStartRequest),
+        ),
+        (
+            "internal_cell_next_step_request",
+            schema_for!(v1::internal::InternalCellNextStepRequest),
+        ),
+        (
+            "internal_cell_evaluate_request",
+            schema_for!(v1::internal::InternalCellEvaluateRequest),
+        ),
+        (
+            "internal_cell_orc_request",
+            schema_for!(v1::internal::InternalCellOrcRequest),
+        ),
+        (
+            "internal_cell_directive_response",
+            schema_for!(v1::internal::InternalCellDirectiveResponse),
+        ),
     ]
 }
 

@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdminRegisterCellRequest",
+  "description": "Register (or update) a cell. New registrations start `active`; a cell's pool can never change.",
+  "type": "object",
+  "required": [
+    "base_url",
+    "cell_id",
+    "pool"
+  ],
+  "properties": {
+    "base_url": {
+      "type": "string"
+    },
+    "cell_id": {
+      "type": "string"
+    },
+    "max_tenants": {
+      "default": 0,
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "pool": {
+      "$ref": "#/definitions/CellPool"
+    },
+    "region": {
+      "default": "",
+      "type": "string"
+    },
+    "weight": {
+      "default": 100,
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    }
+  }
+}

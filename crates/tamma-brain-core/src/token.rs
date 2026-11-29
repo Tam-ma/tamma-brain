@@ -9,6 +9,8 @@
 //! The AAD binds the format version and key id so ciphertexts cannot be
 //! transplanted between key generations.
 
+use tamma_brain_protocol::CellPool;
+
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Key, XChaCha20Poly1305, XNonce,
@@ -22,7 +24,11 @@ use crate::{
 
 const PREFIX: &str = "v1.";
 const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
-const PLAINTEXT_VERSION: u8 = 1;
+/// v2 appends `pool`, `cell_id` and the Elsa cell cursor; v1 tokens still
+/// decode (as Desktop-pool, pack-engine runs) so a rolling deploy does not
+/// strand in-flight runs.
+const PLAINTEXT_VERSION: u8 = 2;
+const PLAINTEXT_VERSION_V1: u8 = 1;
 const NONCE_LEN: usize = 24;
 /// Upper bound on accepted token length (pre-decode) to bound work per request.
 pub const MAX_TOKEN_CHARS: usize = 8 * 1024;
@@ -44,6 +50,16 @@ pub struct CompactIssue {
     pub summary: String,
     pub labels: Vec<String>,
     pub language: Option<String>,
+}
+
+/// Opaque Elsa cell state for a run served by the `elsa_cells` backend.
+/// Sealed inside the run token so clients never see Elsa internals.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CellCursor {
+    pub elsa_instance_id: String,
+    pub bookmark_token: String,
+    /// Stage the client must report against next.
+    pub stage_id: String,
 }
 
 /// Everything the brain needs to resume a run.
@@ -73,6 +89,14 @@ pub struct RunClaims {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub issue: CompactIssue,
+    /// Pool the run was started in (pin-on-start). Resuming from another
+    /// surface fails with `CELL.POOL_MISMATCH`.
+    pub pool: CellPool,
+    /// Elsa cell the run is pinned to (`None` for the pack engine). Children
+    /// inherit it, so a whole run tree stays on one cell.
+    pub cell_id: Option<String>,
+    /// Elsa instance cursor (`None` for the pack engine).
+    pub cell: Option<CellCursor>,
 }
 
 impl RunClaims {
@@ -327,12 +351,34 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
+    // v2 extension.
+    w.u8(match c.pool {
+        CellPool::Desktop => 0,
+        CellPool::Saas => 1,
+    });
+    match &c.cell_id {
+        Some(id) => {
+            w.u8(1);
+            w.str(id);
+        }
+        None => w.u8(0),
+    }
+    match &c.cell {
+        Some(cur) => {
+            w.u8(1);
+            w.str(&cur.elsa_instance_id);
+            w.str(&cur.bookmark_token);
+            w.str(&cur.stage_id);
+        }
+        None => w.u8(0),
+    }
     w.0
 }
 
 fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let mut r = R(b);
-    if r.u8()? != PLAINTEXT_VERSION {
+    let version = r.u8()?;
+    if version != PLAINTEXT_VERSION && version != PLAINTEXT_VERSION_V1 {
         return None;
     }
     let run_id = Uuid::from_slice(r.take(16)?).ok()?;
@@ -378,6 +424,30 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         1 => Some(r.string()?),
         _ => return None,
     };
+    let (pool, cell_id, cell) = if version == PLAINTEXT_VERSION_V1 {
+        (CellPool::Desktop, None, None)
+    } else {
+        let pool = match r.u8()? {
+            0 => CellPool::Desktop,
+            1 => CellPool::Saas,
+            _ => return None,
+        };
+        let cell_id = match r.u8()? {
+            0 => None,
+            1 => Some(r.string()?),
+            _ => return None,
+        };
+        let cell = match r.u8()? {
+            0 => None,
+            1 => Some(CellCursor {
+                elsa_instance_id: r.string()?,
+                bookmark_token: r.string()?,
+                stage_id: r.string()?,
+            }),
+            _ => return None,
+        };
+        (pool, cell_id, cell)
+    };
     if !r.0.is_empty() {
         return None;
     }
@@ -408,6 +478,9 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
             labels,
             language,
         },
+        pool,
+        cell_id,
+        cell,
     })
 }
 
@@ -443,6 +516,13 @@ mod tests {
                 labels: vec!["bug".into()],
                 language: Some("rust".into()),
             },
+            pool: CellPool::Saas,
+            cell_id: Some("saas-cell-1".into()),
+            cell: Some(CellCursor {
+                elsa_instance_id: "elsa-instance-abc".into(),
+                bookmark_token: "bookmark-xyz".into(),
+                stage_id: "plan".into(),
+            }),
         }
     }
 
@@ -453,6 +533,32 @@ mod tests {
         let sealed = codec.seal(&c).expect("seal");
         let opened = codec.open(&sealed, 2_000).expect("open");
         assert!(opened == c);
+    }
+
+    #[test]
+    fn v1_plaintext_decodes_as_desktop_pack_run() {
+        let mut c = claims(1_000);
+        c.pool = CellPool::Desktop;
+        c.cell_id = None;
+        c.cell = None;
+        let mut v1 = encode_claims(&c);
+        // Strip the three v2 extension bytes (pool, no cell_id, no cursor).
+        v1.truncate(v1.len() - 3);
+        v1[0] = PLAINTEXT_VERSION_V1;
+        assert!(decode_claims(&v1) == Some(c.clone()));
+        // A v2 body labelled v1 (trailing bytes) is rejected.
+        let mut bad = encode_claims(&c);
+        bad[0] = PLAINTEXT_VERSION_V1;
+        assert!(decode_claims(&bad).is_none());
+    }
+
+    #[test]
+    fn elsa_internals_are_not_visible_in_token() {
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&claims(1_000)).expect("seal");
+        for needle in ["elsa-instance", "bookmark", "saas-cell"] {
+            assert!(!sealed.contains(needle));
+        }
     }
 
     #[test]

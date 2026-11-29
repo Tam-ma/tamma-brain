@@ -45,3 +45,28 @@ fn receipt_optional_fields_default() {
     assert!(r.documents.is_empty());
     assert_eq!(r.tests_passed, None);
 }
+
+#[test]
+fn cell_pool_wire_and_error_codes() {
+    assert_eq!(serde_json::to_value(CellPool::Saas).expect("ser"), "saas");
+    assert_eq!(CellPool::default(), CellPool::Desktop);
+    for p in [CellPool::Desktop, CellPool::Saas] {
+        assert_eq!(CellPool::parse(p.as_str()), Some(p));
+    }
+    assert_eq!(CellPool::parse("Desktop"), None);
+    assert_eq!(
+        serde_json::to_value(ErrorCode::CellPoolMismatch).expect("ser"),
+        "CELL.POOL_MISMATCH"
+    );
+    assert_eq!(
+        serde_json::to_value(ErrorCode::CellUnavailable).expect("ser"),
+        "CELL.UNAVAILABLE"
+    );
+    assert_eq!(
+        serde_json::to_value(ErrorCode::CellUpstreamError).expect("ser"),
+        "CELL.UPSTREAM_ERROR"
+    );
+    let r: RevokeDeviceRequest = serde_json::from_str(r#"{"device_id":"dev-1"}"#).expect("parse");
+    assert!(r.tenant_id.is_none());
+    assert!(serde_json::from_str::<RevokeDeviceRequest>(r#"{"device_id":"d","x":1}"#).is_err());
+}

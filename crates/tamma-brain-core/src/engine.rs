@@ -262,6 +262,9 @@ impl Engine {
             issued_at_ms: now_ms,
             expires_at_ms: step_expiry(&wf, now_ms, now_ms),
             issue,
+            pool: auth.pool,
+            cell_id: None,
+            cell: None,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
@@ -282,6 +285,11 @@ impl Engine {
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open(sealed, now_ms)?;
+        // Pin-on-start: the sealed pool is authentic, so a mismatch is a
+        // cross-surface resume attempt and is refused before anything else.
+        if c.pool != auth.pool {
+            return Err(CoreError::PoolMismatch);
+        }
         let bound = ct_eq(c.tenant_id.as_bytes(), auth.tenant_id.as_bytes())
             & ct_eq(c.seat_id.as_bytes(), auth.seat_id.as_bytes())
             & ct_eq(c.device_id.as_bytes(), auth.device_id.as_bytes());
@@ -581,6 +589,9 @@ impl Engine {
                 issued_at_ms: now_ms,
                 expires_at_ms: step_expiry(child_wf, now_ms, now_ms),
                 issue,
+                pool: parent.pool,
+                cell_id: parent.cell_id.clone(),
+                cell: None,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -621,37 +632,13 @@ impl Engine {
         r: &StepReceipt,
         now_ms: u64,
     ) -> CoreResult<Outcome> {
-        let invalid = || CoreError::BadRequest("invalid child completion proof".into());
         if parent.pending_children.is_empty() {
             return Err(CoreError::Conflict("no child runs pending"));
         }
-        let mut seen: HashSet<Uuid> = HashSet::new();
-        let mut all_completed = true;
-        for s in &r.child_summaries {
-            let child = self
-                .tokens
-                .open(&s.completion_proof, now_ms)
-                .map_err(|_| invalid())?;
-            let flags_outcome = if child.flags & FLAG_COMPLETED != 0 {
-                ChildOutcome::Completed
-            } else if child.flags & FLAG_ESCALATED != 0 {
-                ChildOutcome::Escalated
-            } else {
-                ChildOutcome::Halted
-            };
-            let ok = child.is_terminal()
-                && child.parent_run_id == Some(parent.run_id)
-                && ct_eq(child.tenant_id.as_bytes(), parent.tenant_id.as_bytes())
-                && ct_eq(child.seat_id.as_bytes(), parent.seat_id.as_bytes())
-                && child.run_id.to_string() == s.child_run_id
-                && parent.pending_children.contains(&child.run_id)
-                && flags_outcome == s.outcome;
-            if !ok || !seen.insert(child.run_id) {
-                return Err(invalid());
-            }
-            all_completed &= flags_outcome == ChildOutcome::Completed;
-        }
-        if seen.is_empty() || (stage.await_all && seen.len() != parent.pending_children.len()) {
+        let verified = verify_child_proofs(&self.tokens, parent, &r.child_summaries, now_ms)?;
+        let all_completed = verified.iter().all(|(_, o)| *o == ChildOutcome::Completed);
+        let seen = verified.len();
+        if seen == 0 || (stage.await_all && seen != parent.pending_children.len()) {
             return Err(CoreError::Conflict(
                 "awaiting child run completion receipts",
             ));
@@ -680,76 +667,37 @@ impl Engine {
             .template
             .as_ref()
             .ok_or_else(|| CoreError::Internal("executable stage without template".into()))?;
-        let step_id = format!(
-            "stp_{}",
-            hex_prefix(
-                &sha256(&[
-                    claims.run_id.as_bytes(),
-                    &claims.step_seq.to_le_bytes(),
-                    stage.stage_id.as_bytes()
-                ]),
-                20
-            )
-        );
+        let step_id = derive_step_id(claims, &stage.stage_id);
         let ctx = BriefContext {
             issue: &claims.issue,
             prior,
             attempt: claims.retry_count + 1,
             max_attempts: stage.max_retries + 1,
         };
-        let mut brief = compile_brief(
+        let brief = compile_brief(
             &stage.title,
             stage.role,
             template,
             &stage.acceptance_checks,
             &ctx,
         );
-        let (agreements, watermark_id) =
-            self.watermark
-                .embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
-        brief.push('\n');
-        brief.push_str(&agreements);
-
-        let tier = stage.tier;
-        let exact = serde_json::to_vec(&stage.exact_calls)
-            .map_err(|e| CoreError::Internal(e.to_string()))?;
-        let checks = stage.acceptance_checks.join("\u{1f}");
-        let directive_hash = hex::encode(sha256(&[
-            step_id.as_bytes(),
-            b"\0",
-            &claims.step_seq.to_le_bytes(),
-            stage.stage_id.as_bytes(),
-            b"\0",
-            pack.version_tag.as_bytes(),
-            b"\0",
-            wf.version.as_bytes(),
-            b"\0",
-            format!("{:?}{:?}", stage.role, tier).as_bytes(),
-            b"\0",
-            brief.as_bytes(),
-            b"\0",
-            checks.as_bytes(),
-            b"\0",
-            &exact,
-            &[stage.max_retries],
-            &claims.expires_at_ms.to_le_bytes(),
-        ]));
-        Ok(StepDirective {
-            step_id,
-            step_seq: claims.step_seq,
-            stage_id: stage.stage_id.clone(),
-            pack_version: pack.version_tag.clone(),
-            workflow_version: wf.version.clone(),
-            role: stage.role,
-            recommended_tier: tier,
-            compiled_brief: brief,
-            acceptance_checks: stage.acceptance_checks.clone(),
-            exact_calls: stage.exact_calls.clone(),
-            max_retries: stage.max_retries,
-            directive_hash,
-            expires_at_ms: claims.expires_at_ms,
-            watermark_id,
-        })
+        finalize_directive(
+            &self.watermark,
+            claims,
+            DirectiveParts {
+                step_id,
+                stage_id: &stage.stage_id,
+                role: stage.role,
+                tier: stage.tier,
+                brief,
+                acceptance_checks: &stage.acceptance_checks,
+                exact_calls: &stage.exact_calls,
+                max_retries: stage.max_retries,
+                pack_version: &pack.version_tag,
+                workflow_version: &wf.version,
+            },
+            now_ms,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -947,10 +895,160 @@ impl Engine {
     }
 }
 
-fn step_expiry(wf: &CompiledWorkflow, run_started_ms: u64, now_ms: u64) -> u64 {
+/// Opaque, deterministic step id for `(run, step_seq, stage)`.
+pub fn derive_step_id(claims: &RunClaims, stage_id: &str) -> String {
+    format!(
+        "stp_{}",
+        hex_prefix(
+            &sha256(&[
+                claims.run_id.as_bytes(),
+                &claims.step_seq.to_le_bytes(),
+                stage_id.as_bytes()
+            ]),
+            20
+        )
+    )
+}
+
+/// Content of a step before server-side watermarking and hashing.
+pub struct DirectiveParts<'a> {
+    pub step_id: String,
+    pub stage_id: &'a str,
+    pub role: Role,
+    pub tier: ModelTier,
+    /// Brief without the working-agreements block.
+    pub brief: String,
+    pub acceptance_checks: &'a [String],
+    pub exact_calls: &'a [tamma_brain_protocol::ExactCall],
+    pub max_retries: u8,
+    pub pack_version: &'a str,
+    pub workflow_version: &'a str,
+}
+
+/// The single path every directive takes to the client, whichever backend
+/// produced it: append the per-seat watermark, compute `directive_hash` and
+/// stamp the expiry from the sealed claims.
+pub fn finalize_directive(
+    watermark: &Watermarker,
+    claims: &RunClaims,
+    parts: DirectiveParts<'_>,
+    now_ms: u64,
+) -> CoreResult<StepDirective> {
+    let DirectiveParts {
+        step_id,
+        stage_id,
+        role,
+        tier,
+        mut brief,
+        acceptance_checks,
+        exact_calls,
+        max_retries,
+        pack_version,
+        workflow_version,
+    } = parts;
+    let (agreements, watermark_id) =
+        watermark.embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
+    brief.push('\n');
+    brief.push_str(&agreements);
+    let exact = serde_json::to_vec(exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let checks = acceptance_checks.join("\u{1f}");
+    let directive_hash = hex::encode(sha256(&[
+        step_id.as_bytes(),
+        b"\0",
+        &claims.step_seq.to_le_bytes(),
+        stage_id.as_bytes(),
+        b"\0",
+        pack_version.as_bytes(),
+        b"\0",
+        workflow_version.as_bytes(),
+        b"\0",
+        format!("{role:?}{tier:?}").as_bytes(),
+        b"\0",
+        brief.as_bytes(),
+        b"\0",
+        checks.as_bytes(),
+        b"\0",
+        &exact,
+        &[max_retries],
+        &claims.expires_at_ms.to_le_bytes(),
+    ]));
+    Ok(StepDirective {
+        step_id,
+        step_seq: claims.step_seq,
+        stage_id: stage_id.to_string(),
+        pack_version: pack_version.to_string(),
+        workflow_version: workflow_version.to_string(),
+        role,
+        recommended_tier: tier,
+        compiled_brief: brief,
+        acceptance_checks: acceptance_checks.to_vec(),
+        exact_calls: exact_calls.to_vec(),
+        max_retries,
+        directive_hash,
+        expires_at_ms: claims.expires_at_ms,
+        watermark_id,
+    })
+}
+
+/// Authenticate child completion proofs submitted at fan-in. Each proof must
+/// be a terminal token of a pending child of `parent`, on the same seat, pool
+/// and cell, with an outcome matching the claimed one; duplicates rejected.
+pub fn verify_child_proofs(
+    tokens: &TokenCodec,
+    parent: &RunClaims,
+    summaries: &[tamma_brain_protocol::ChildRunSummary],
+    now_ms: u64,
+) -> CoreResult<Vec<(RunClaims, ChildOutcome)>> {
+    let invalid = || CoreError::BadRequest("invalid child completion proof".into());
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    let mut out = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        let child = tokens
+            .open(&s.completion_proof, now_ms)
+            .map_err(|_| invalid())?;
+        let flags_outcome = if child.flags & FLAG_COMPLETED != 0 {
+            ChildOutcome::Completed
+        } else if child.flags & FLAG_ESCALATED != 0 {
+            ChildOutcome::Escalated
+        } else {
+            ChildOutcome::Halted
+        };
+        let ok = child.is_terminal()
+            && child.parent_run_id == Some(parent.run_id)
+            && ct_eq(child.tenant_id.as_bytes(), parent.tenant_id.as_bytes())
+            && ct_eq(child.seat_id.as_bytes(), parent.seat_id.as_bytes())
+            && child.pool == parent.pool
+            && child.cell_id == parent.cell_id
+            && child.run_id.to_string() == s.child_run_id
+            && parent.pending_children.contains(&child.run_id)
+            && flags_outcome == s.outcome;
+        if !ok || !seen.insert(child.run_id) {
+            return Err(invalid());
+        }
+        out.push((child, flags_outcome));
+    }
+    Ok(out)
+}
+
+/// Expiry of the next step token: one step TTL, capped by the run budget.
+pub fn bounded_expiry(step_ttl_ms: u64, run_ttl_ms: u64, run_started_ms: u64, now_ms: u64) -> u64 {
     now_ms
-        .saturating_add(wf.limits.step_ttl_ms)
-        .min(run_started_ms.saturating_add(wf.limits.run_ttl_ms))
+        .saturating_add(step_ttl_ms)
+        .min(run_started_ms.saturating_add(run_ttl_ms))
+}
+
+/// Genesis receipt-chain hash for a new run.
+pub fn genesis_hash(run_id: &Uuid) -> [u8; 32] {
+    genesis(run_id)
+}
+
+fn step_expiry(wf: &CompiledWorkflow, run_started_ms: u64, now_ms: u64) -> u64 {
+    bounded_expiry(
+        wf.limits.step_ttl_ms,
+        wf.limits.run_ttl_ms,
+        run_started_ms,
+        now_ms,
+    )
 }
 
 fn finding(code: &str, message: &str) -> Finding {

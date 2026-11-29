@@ -1,0 +1,141 @@
+# Reference topology: tamma-brain gateway in front of two STRICTLY SEPARATE
+# Elsa cell pools (Desktop vs SaaS), each with its own Postgres instance and
+# its own HMAC service key. See docs/CELL-ARCHITECTURE.md.
+#
+# No secrets are stored here. Supply them from your environment / secret
+# manager, e.g. an untracked `.env` next to this file:
+#
+#   TAMMA_BRAIN_SEAT_PUBKEYS=kid:<base64url ed25519 public key>
+#   TAMMA_BRAIN_TOKEN_KEYS=1:<base64url 32 random bytes>
+#   TAMMA_BRAIN_WATERMARK_KEY=<base64url >= 32 random bytes>
+#   TAMMA_BRAIN_ADMIN_TOKEN_SHA256=<hex sha256 of admin bearer>
+#   CELL_KEY_DESKTOP=<base64url >= 32 random bytes>
+#   CELL_KEY_SAAS=<base64url >= 32 random bytes, different from desktop>
+#   ELSA_DESKTOP_DB_PASSWORD=...
+#   ELSA_SAAS_DB_PASSWORD=...
+#
+# `tamma-elsa-server` is the .NET Tamma.ElsaServer image built from Tam-ma/tamma.
+
+name: tamma-cells
+
+networks:
+  edge: {}
+  # Internal-only networks: cells are never reachable from outside, and the
+  # two pools cannot reach each other's databases.
+  cells-desktop:
+    internal: true
+  cells-saas:
+    internal: true
+  db-desktop:
+    internal: true
+  db-saas:
+    internal: true
+
+volumes:
+  elsa-desktop-pg: {}
+  elsa-saas-pg: {}
+
+x-cell: &cell
+  image: ${TAMMA_ELSA_SERVER_IMAGE:-tamma-elsa-server:latest}
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  environment: &cell-env
+    ASPNETCORE_URLS: http://0.0.0.0:8080
+    # h2c so the gateway can use HTTP/2 prior knowledge on the internal hop.
+    Kestrel__EndpointDefaults__Protocols: Http2
+    BRAIN_SIG_MAX_SKEW_MS: "30000"
+
+services:
+  gateway:
+    image: ${TAMMA_BRAIN_IMAGE:-tamma-brain-server:latest}
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    ports: ["8080:8080"]
+    networks: [edge, cells-desktop, cells-saas]
+    environment:
+      TAMMA_BRAIN_ADDR: 0.0.0.0:8080
+      TAMMA_BRAIN_BACKEND: elsa_cells
+      TAMMA_BRAIN_SEAT_PUBKEYS: ${TAMMA_BRAIN_SEAT_PUBKEYS:?set in .env}
+      TAMMA_BRAIN_TOKEN_KEYS: ${TAMMA_BRAIN_TOKEN_KEYS:?set in .env}
+      TAMMA_BRAIN_TOKEN_ACTIVE_KID: "1"
+      TAMMA_BRAIN_WATERMARK_KEY: ${TAMMA_BRAIN_WATERMARK_KEY:?set in .env}
+      TAMMA_BRAIN_ADMIN_TOKEN_SHA256: ${TAMMA_BRAIN_ADMIN_TOKEN_SHA256:?set in .env}
+      TAMMA_BRAIN_PACK_DIR: /packs
+      TAMMA_BRAIN_PACK_PUBKEYS: ${TAMMA_BRAIN_PACK_PUBKEYS:-}
+      TAMMA_BRAIN_CELL_KEY_DESKTOP: ${CELL_KEY_DESKTOP:?set in .env}
+      TAMMA_BRAIN_CELL_KEY_SAAS: ${CELL_KEY_SAAS:?set in .env}
+      TAMMA_BRAIN_CELLS_DESKTOP: desktop-cell-1=http://desktop-cell-1:8080,desktop-cell-2=http://desktop-cell-2:8080
+      TAMMA_BRAIN_CELLS_SAAS: saas-cell-1=http://saas-cell-1:8080,saas-cell-2=http://saas-cell-2:8080
+      TAMMA_BRAIN_CELL_H2C: "1"
+      TAMMA_BRAIN_CELL_TIMEOUT_MS: "5000"
+      TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS: "1000"
+    volumes:
+      - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
+
+  # ------------------------------------------------------------------ Desktop pool
+  desktop-cell-1:
+    <<: *cell
+    networks: [cells-desktop, db-desktop]
+    environment:
+      <<: *cell-env
+      CELL_ID: desktop-cell-1
+      CELL_POOL: desktop
+      BRAIN_SERVICE_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      ConnectionStrings__Elsa: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
+    depends_on: [elsa-desktop-db]
+
+  desktop-cell-2:
+    <<: *cell
+    networks: [cells-desktop, db-desktop]
+    environment:
+      <<: *cell-env
+      CELL_ID: desktop-cell-2
+      CELL_POOL: desktop
+      BRAIN_SERVICE_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      ConnectionStrings__Elsa: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
+    depends_on: [elsa-desktop-db]
+
+  elsa-desktop-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks: [db-desktop]
+    environment:
+      POSTGRES_DB: elsa
+      POSTGRES_USER: elsa
+      POSTGRES_PASSWORD: ${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
+    volumes: [elsa-desktop-pg:/var/lib/postgresql/data]
+
+  # --------------------------------------------------------------------- SaaS pool
+  saas-cell-1:
+    <<: *cell
+    networks: [cells-saas, db-saas]
+    environment:
+      <<: *cell-env
+      CELL_ID: saas-cell-1
+      CELL_POOL: saas
+      BRAIN_SERVICE_KEY: ${CELL_KEY_SAAS:?set in .env}
+      ConnectionStrings__Elsa: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
+    depends_on: [elsa-saas-db]
+
+  saas-cell-2:
+    <<: *cell
+    networks: [cells-saas, db-saas]
+    environment:
+      <<: *cell-env
+      CELL_ID: saas-cell-2
+      CELL_POOL: saas
+      BRAIN_SERVICE_KEY: ${CELL_KEY_SAAS:?set in .env}
+      ConnectionStrings__Elsa: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
+    depends_on: [elsa-saas-db]
+
+  elsa-saas-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks: [db-saas]
+    environment:
+      POSTGRES_DB: elsa
+      POSTGRES_USER: elsa
+      POSTGRES_PASSWORD: ${ELSA_SAAS_DB_PASSWORD:?set in .env}
+    volumes: [elsa-saas-pg:/var/lib/postgresql/data]

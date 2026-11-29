@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use dashmap::DashMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use tamma_brain_protocol::{RegisterDeviceRequest, RegisterDeviceResponse, SeatTier};
+use tamma_brain_protocol::{CellPool, RegisterDeviceRequest, RegisterDeviceResponse, SeatTier};
 
 use crate::{
     util::{b64d, b64e, ct_eq, is_valid_id, sha256},
@@ -35,6 +35,10 @@ pub struct AuthContext {
     pub tenant_id: String,
     pub seat_id: String,
     pub device_id: String,
+    /// Verified client surface (from the seat token), selecting the cell pool.
+    pub pool: CellPool,
+    /// Verified commercial tier (forwarded to Elsa cells).
+    pub seat_tier: SeatTier,
 }
 
 impl AuthContext {
@@ -80,6 +84,10 @@ pub struct SeatClaims {
     /// only usable with the device key whose thumbprint is `cnf.jkt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cnf: Option<Confirmation>,
+    /// Product surface the identity service issued this seat for. Selects
+    /// the (strictly disjoint) Elsa cell pool. Missing ⇒ `desktop`.
+    #[serde(default)]
+    pub surface: CellPool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,11 +248,24 @@ pub trait DeviceRegistry: Send + Sync {
         key: VerifyingKey,
         bootstrap_only: bool,
     ) -> CoreResult<()>;
+    /// Revoke an active device of a seat. Returns `true` if a device was
+    /// revoked by this call. A revoked device id is tombstoned: it can never
+    /// authenticate or be re-registered for that seat, and its revocation
+    /// counts as "the seat has had devices" for bootstrap purposes (so losing
+    /// the last device does not reopen first-device enrolment to a thief).
+    fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SeatDevices {
+    active: u32,
+    revoked: u32,
 }
 
 pub struct InMemoryDeviceRegistry {
     devices: DashMap<String, VerifyingKey>,
-    per_seat: DashMap<String, u32>,
+    revoked: DashMap<String, ()>,
+    per_seat: DashMap<String, SeatDevices>,
     max_per_seat: u32,
 }
 
@@ -252,6 +273,7 @@ impl InMemoryDeviceRegistry {
     pub fn new(max_per_seat: u32) -> Self {
         Self {
             devices: DashMap::new(),
+            revoked: DashMap::new(),
             per_seat: DashMap::new(),
             max_per_seat,
         }
@@ -280,8 +302,12 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
         use dashmap::mapref::entry::Entry;
         // Lock order: per-seat counter, then device map. Holding the counter
         // entry makes the "seat has no devices" check atomic with the insert.
-        let mut count = self.per_seat.entry(seat_key(tenant, seat)).or_insert(0);
-        match self.devices.entry(Self::key(tenant, seat, device_id)) {
+        let mut count = self.per_seat.entry(seat_key(tenant, seat)).or_default();
+        let dkey = Self::key(tenant, seat, device_id);
+        if self.revoked.contains_key(&dkey) {
+            return Err(CoreError::Forbidden("device has been revoked"));
+        }
+        match self.devices.entry(dkey) {
             Entry::Occupied(e) => {
                 if ct_eq(e.get().as_bytes(), key.as_bytes()) {
                     Ok(())
@@ -292,19 +318,34 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
                 }
             }
             Entry::Vacant(v) => {
-                if bootstrap_only && *count > 0 {
+                if bootstrap_only && (count.active > 0 || count.revoked > 0) {
                     return Err(CoreError::Unauthorized(
                         "additional devices require authorization from a registered device",
                     ));
                 }
-                if *count >= self.max_per_seat {
+                if count.active >= self.max_per_seat {
                     return Err(CoreError::Forbidden("device limit reached for seat"));
                 }
-                *count += 1;
+                count.active += 1;
                 v.insert(key);
                 Ok(())
             }
         }
+    }
+
+    fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool {
+        // Same lock order as `register`: seat counter, then device maps.
+        let Some(mut count) = self.per_seat.get_mut(&seat_key(tenant, seat)) else {
+            return false;
+        };
+        let dkey = Self::key(tenant, seat, device_id);
+        if self.devices.remove(&dkey).is_none() {
+            return false;
+        }
+        self.revoked.insert(dkey, ());
+        count.active = count.active.saturating_sub(1);
+        count.revoked = count.revoked.saturating_add(1);
+        true
     }
 }
 
@@ -556,6 +597,8 @@ impl Authenticator {
             tenant_id: seat.tid.clone(),
             seat_id: seat.sub.clone(),
             device_id: verified.device_id,
+            pool: seat.surface,
+            seat_tier: seat.seat_tier,
         })
     }
 
@@ -766,6 +809,7 @@ mod tests {
             seat_tier: SeatTier::Pro,
             tamma_ai_enabled: true,
             cnf: None,
+            surface: CellPool::Desktop,
         }
     }
 
@@ -897,6 +941,62 @@ mod tests {
             reg.register("t", "s", "d3", b, false).is_err(),
             "limit of 2"
         );
+    }
+
+    #[test]
+    fn revoked_device_is_tombstoned() {
+        let f = fixture();
+        let reg = &f.auth.devices;
+        let a = SigningKey::generate(&mut OsRng).verifying_key();
+        let b = SigningKey::generate(&mut OsRng).verifying_key();
+        assert!(!reg.revoke("t", "s", "d1"), "unknown seat");
+        reg.register("t", "s", "d1", a, true).expect("bootstrap");
+        assert!(!reg.revoke("t", "s", "nope"), "unknown device");
+        assert!(!reg.revoke("t", "other", "d1"), "other seat");
+        assert!(reg.get("t", "s", "d1").is_some());
+        assert!(reg.revoke("t", "s", "d1"));
+        assert!(!reg.revoke("t", "s", "d1"), "already revoked");
+        assert!(reg.get("t", "s", "d1").is_none());
+        // Cannot come back, even with the same key.
+        assert!(reg.register("t", "s", "d1", a, false).is_err());
+        // Losing the last device does not reopen bootstrap enrolment.
+        assert!(reg.register("t", "s", "d2", b, true).is_err());
+        // An authorized replacement still fits under the active limit.
+        reg.register("t", "s", "d2", b, false).expect("replacement");
+    }
+
+    #[test]
+    fn surface_claim_defaults_to_desktop_and_reaches_context() {
+        let parsed: SeatClaims =
+            serde_json::from_str(r#"{"iss":"i","aud":"a","sub":"s","tid":"t","exp":1}"#)
+                .expect("parse");
+        assert_eq!(parsed.surface, CellPool::Desktop);
+        let f = fixture();
+        let mut claims = seat(NOW / 1000 + 600);
+        claims.surface = CellPool::Saas;
+        let bearer = mint_seat_jwt(&f.issuer, "k1", &claims);
+        let sc = f.auth.verify_seat(&bearer, NOW).expect("seat");
+        let path = "/v1/devices/register";
+        let p = dpop_proof(&f.device, "dev-1", "POST", path, &bearer, NOW);
+        f.auth
+            .register_device(
+                &sc,
+                &bearer,
+                Some(&p),
+                None,
+                "POST",
+                path,
+                &reg_req("dev-1", &f.device),
+                NOW,
+            )
+            .expect("register");
+        let path = "/v1/workflows/start";
+        let p = dpop_proof(&f.device, "dev-1", "POST", path, &bearer, NOW);
+        let ctx = f
+            .auth
+            .verify_device(&sc, &bearer, Some(&p), "POST", path, NOW)
+            .expect("auth");
+        assert_eq!(ctx.pool, CellPool::Saas);
     }
 
     #[test]

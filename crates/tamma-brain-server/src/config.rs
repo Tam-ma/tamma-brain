@@ -14,12 +14,18 @@
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
 //! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
 //! | `TAMMA_BRAIN_RATE_BURST` / `TAMMA_BRAIN_RATE_PER_SEC` | Per-seat token bucket |
+//! | `TAMMA_BRAIN_BACKEND` | `pack` (default) or `elsa_cells` |
+//! | `TAMMA_BRAIN_CELLS_DESKTOP` / `TAMMA_BRAIN_CELLS_SAAS` | `cell_id=base_url,...` initial cells of each pool |
+//! | `TAMMA_BRAIN_CELL_KEY_DESKTOP` / `TAMMA_BRAIN_CELL_KEY_SAAS` | base64url (≥ 32 bytes) HMAC service key per pool (must differ) |
+//! | `TAMMA_BRAIN_CELL_TIMEOUT_MS` / `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS` | Cell request / connect timeout (default 5000 / 1000) |
+//! | `TAMMA_BRAIN_CELL_H2C` | `1` = HTTP/2 prior knowledge for plaintext cells |
 
-use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatVerifier},
+    cells::{CellDirectory, CellServiceKey},
     limits::{AnomalyConfig, RateConfig},
     pack::{load_signed_pack_dir, parse_pubkeys, CompiledPack},
     store::{InMemoryIdempotencyStore, TracingAuditBackend},
@@ -28,7 +34,12 @@ use tamma_brain_core::{
     watermark::Watermarker,
 };
 
-use crate::state::{system_clock, BrainSettings};
+use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
+
+use crate::{
+    backend::{build_cell_http_client, ElsaCellSettings},
+    state::{system_clock, BackendChoice, BrainSettings},
+};
 
 pub struct ServerConfig {
     pub addr: SocketAddr,
@@ -57,6 +68,93 @@ fn parse_kid_list(name: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
             Ok((kid.to_string(), bytes))
         })
         .collect()
+}
+
+fn parse_ms(name: &str, default: u64) -> Result<u64, String> {
+    match var(name) {
+        Some(v) => v
+            .parse()
+            .ok()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| format!("{name} must be a positive integer")),
+        None => Ok(default),
+    }
+}
+
+/// `cell_id=base_url,...` for one pool.
+fn load_cells(dir: &CellDirectory, name: &str, pool: CellPool) -> Result<usize, String> {
+    let Some(raw) = var(name) else {
+        return Ok(0);
+    };
+    let mut n = 0;
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (id, url) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("{name}: expected cell_id=base_url"))?;
+        dir.register_cell(&AdminRegisterCellRequest {
+            cell_id: id.trim().to_string(),
+            pool,
+            base_url: url.trim().to_string(),
+            region: String::new(),
+            weight: 100,
+            max_tenants: 0,
+        })
+        .map_err(|e| format!("{name}: {e}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn cell_key(name: &str) -> Result<Option<(CellServiceKey, [u8; 32])>, String> {
+    match var(name) {
+        Some(v) => {
+            let material = b64d(&v).ok_or_else(|| format!("{name} must be base64url"))?;
+            let key = CellServiceKey::new(&material)
+                .ok_or_else(|| format!("{name} must be at least 32 bytes"))?;
+            Ok(Some((key, tamma_brain_core::util::sha256(&[&material]))))
+        }
+        None => Ok(None),
+    }
+}
+
+fn backend_from_env(dev: bool, cells: &CellDirectory) -> Result<BackendChoice, String> {
+    match var("TAMMA_BRAIN_BACKEND").as_deref() {
+        None | Some("pack") => Ok(BackendChoice::Pack),
+        Some("elsa_cells") => {
+            let desktop = cell_key("TAMMA_BRAIN_CELL_KEY_DESKTOP")?;
+            let saas = cell_key("TAMMA_BRAIN_CELL_KEY_SAAS")?;
+            if let (Some((_, a)), Some((_, b))) = (&desktop, &saas) {
+                if tamma_brain_core::util::ct_eq(a, b) {
+                    return Err(
+                        "Desktop and SaaS cell service keys must differ (pool isolation)".into(),
+                    );
+                }
+            }
+            let n_desktop = load_cells(cells, "TAMMA_BRAIN_CELLS_DESKTOP", CellPool::Desktop)?;
+            let n_saas = load_cells(cells, "TAMMA_BRAIN_CELLS_SAAS", CellPool::Saas)?;
+            if (n_desktop > 0 && desktop.is_none()) || (n_saas > 0 && saas.is_none()) {
+                return Err("every pool with cells needs its TAMMA_BRAIN_CELL_KEY_*".into());
+            }
+            if !dev && desktop.is_none() && saas.is_none() {
+                return Err("elsa_cells backend requires at least one cell pool key".into());
+            }
+            let http = build_cell_http_client(
+                Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS", 1_000)?),
+                Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_TIMEOUT_MS", 5_000)?),
+                var("TAMMA_BRAIN_CELL_H2C").is_some_and(|v| v == "1"),
+            )?;
+            let mut settings = ElsaCellSettings::new(http);
+            settings.desktop_key = desktop.map(|(k, _)| k);
+            settings.saas_key = saas.map(|(k, _)| k);
+            tracing::info!(
+                desktop_cells = n_desktop,
+                saas_cells = n_saas,
+                "elsa_cells backend enabled"
+            );
+            Ok(BackendChoice::ElsaCells(Box::new(settings)))
+        }
+        Some(_) => Err("TAMMA_BRAIN_BACKEND must be `pack` or `elsa_cells`".into()),
+    }
 }
 
 impl ServerConfig {
@@ -169,9 +267,14 @@ impl ServerConfig {
                 .map_err(|_| "TAMMA_BRAIN_RATE_PER_SEC must be a number".to_string())?;
         }
 
+        let cells = Arc::new(CellDirectory::default());
+        let backend = backend_from_env(dev, &cells)?;
+
         Ok(Self {
             addr,
             settings: BrainSettings {
+                backend,
+                cells,
                 tokens,
                 watermark,
                 seats,

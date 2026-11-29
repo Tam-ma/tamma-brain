@@ -11,7 +11,10 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    admin::{PackListResponse, PackVersionRequest, PublishPackRequest},
+    admin::{
+        AdminCellListResponse, AdminDrainCellRequest, AdminRegisterCellRequest, PackListResponse,
+        PackVersionRequest, PublishPackRequest,
+    },
     ErrorCode,
 };
 
@@ -79,4 +82,48 @@ pub async fn retire(
     st.engine.registry().retire(&req.pack_version)?;
     tracing::info!(pack_version = %req.pack_version, "pack retired");
     Ok(Json(st.engine.registry().list()))
+}
+
+// ---------------------------------------------------------------------------
+// Elsa cell pools
+// ---------------------------------------------------------------------------
+
+fn cell_list(st: &AppState) -> Json<AdminCellListResponse> {
+    Json(AdminCellListResponse {
+        cells: st.cells.list_cells(),
+    })
+}
+
+pub async fn list_cells(State(st): State<AppState>, _: Admin) -> Json<AdminCellListResponse> {
+    cell_list(&st)
+}
+
+pub async fn register_cell(
+    State(st): State<AppState>,
+    _: Admin,
+    WireJson(req): WireJson<AdminRegisterCellRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let info = st.cells.register_cell(&req)?;
+    tracing::info!(cell_id = %info.cell_id, pool = info.pool.as_str(), "cell registered");
+    Ok((StatusCode::CREATED, cell_list(&st)))
+}
+
+pub async fn drain_cell(
+    State(st): State<AppState>,
+    _: Admin,
+    WireJson(req): WireJson<AdminDrainCellRequest>,
+) -> Result<Json<AdminCellListResponse>, ApiError> {
+    let info = st.cells.drain_cell(&req.cell_id)?;
+    tracing::info!(cell_id = %info.cell_id, pool = info.pool.as_str(), "cell draining");
+    Ok(cell_list(&st))
+}
+
+pub async fn offline_cell(
+    State(st): State<AppState>,
+    _: Admin,
+    WireJson(req): WireJson<AdminDrainCellRequest>,
+) -> Result<Json<AdminCellListResponse>, ApiError> {
+    let info = st.cells.set_offline(&req.cell_id)?;
+    tracing::warn!(cell_id = %info.cell_id, pool = info.pool.as_str(), "cell offline");
+    Ok(cell_list(&st))
 }

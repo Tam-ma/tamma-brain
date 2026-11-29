@@ -1,6 +1,8 @@
 //! In-process test harness. All key material is generated at runtime.
 #![allow(dead_code)]
 
+pub mod cell;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -21,6 +23,7 @@ use tamma_brain_core::{
     auth::{
         client, BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatClaims, SeatVerifier,
     },
+    cells::CellDirectory,
     limits::{AnomalyConfig, RateConfig},
     pack::CompiledPack,
     store::{InMemoryAuditBackend, InMemoryIdempotencyStore},
@@ -28,15 +31,19 @@ use tamma_brain_core::{
     util::{b64e, sha256},
     watermark::Watermarker,
 };
-use tamma_brain_protocol::{SeatTier, DPOP_HEADER};
-use tamma_brain_server::{build_router, AppState, BrainSettings};
+use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
+use tamma_brain_server::{build_router, state::BackendChoice, AppState, BrainSettings};
 use tower::ServiceExt;
 
 pub const BASE_MS: u64 = 1_800_000_000_000;
 
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 pub struct Options {
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
+    pub backend: BackendChoice,
+    pub cells: Arc<CellDirectory>,
 }
 
 impl Default for Options {
@@ -50,6 +57,8 @@ impl Default for Options {
                 max_run_starts: 100_000,
                 ..AnomalyConfig::default()
             },
+            backend: BackendChoice::Pack,
+            cells: Arc::new(CellDirectory::default()),
         }
     }
 }
@@ -109,6 +118,8 @@ impl Harness {
             pack_keys: vec![pack_signer.verifying_key()],
             pack_dir: None,
             clock: Arc::new(move || BASE_MS + clock_offset.load(Ordering::Relaxed)),
+            backend: opts.backend,
+            cells: opts.cells,
         });
         Self {
             router: build_router(state.clone()),
@@ -129,7 +140,24 @@ impl Harness {
         self.offset.fetch_add(ms, Ordering::Relaxed);
     }
 
+    /// The harness clock, for loopback mock services.
+    pub fn clock(&self) -> Clock {
+        let offset = self.offset.clone();
+        Arc::new(move || BASE_MS + offset.load(Ordering::Relaxed))
+    }
+
     pub fn bearer_for(&self, tenant: &str, seat: &str, tier: SeatTier, tamma_ai: bool) -> String {
+        self.bearer_on(tenant, seat, tier, tamma_ai, CellPool::Desktop)
+    }
+
+    pub fn bearer_on(
+        &self,
+        tenant: &str,
+        seat: &str,
+        tier: SeatTier,
+        tamma_ai: bool,
+        surface: CellPool,
+    ) -> String {
         client::mint_seat_jwt(
             &self.issuer,
             "test-kid",
@@ -144,6 +172,7 @@ impl Harness {
                 seat_tier: tier,
                 tamma_ai_enabled: tamma_ai,
                 cnf: None,
+                surface,
             },
         )
     }
@@ -212,9 +241,36 @@ impl Harness {
             device_id: format!("dev-{seat}"),
         }
     }
+
+    /// A paid seat on `surface` with a registered device.
+    pub async fn client_on(&self, tenant: &str, seat: &str, surface: CellPool) -> Client<'_> {
+        let c = Client {
+            h: self,
+            bearer: self.bearer_on(tenant, seat, SeatTier::Pro, true, surface),
+            device: SigningKey::generate(&mut OsRng),
+            device_id: format!("dev-{seat}"),
+        };
+        let r = c.register().await;
+        assert_eq!(r.status, StatusCode::CREATED, "register: {}", r.body);
+        c
+    }
 }
 
-impl Client<'_> {
+impl<'a> Client<'a> {
+    /// Same seat and device, but a bearer issued for another surface.
+    pub fn on_surface(&self, surface: CellPool) -> Client<'a> {
+        let claims_tenant_seat = self.h.state.auth.seats.verify(&self.bearer, self.h.now());
+        let sc = claims_tenant_seat.expect("own bearer verifies");
+        Client {
+            h: self.h,
+            bearer: self
+                .h
+                .bearer_on(&sc.tid, &sc.sub, sc.seat_tier, sc.tamma_ai_enabled, surface),
+            device: self.device.clone(),
+            device_id: self.device_id.clone(),
+        }
+    }
+
     pub fn proof(&self, method: &str, path: &str) -> String {
         client::dpop_proof(
             &self.device,

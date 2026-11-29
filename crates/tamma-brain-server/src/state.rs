@@ -7,6 +7,7 @@ use tamma_brain_core::{
     auth::{
         Authenticator, BootstrapPolicy, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier,
     },
+    cells::CellDirectory,
     engine::Engine,
     limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
     pack::{CompiledPack, PlaybookRegistry},
@@ -15,7 +16,18 @@ use tamma_brain_core::{
     watermark::Watermarker,
 };
 
-use crate::metrics::Metrics;
+use crate::{
+    backend::{ElsaCellBackend, ElsaCellSettings, PackEngineBackend, WorkflowBackend},
+    metrics::Metrics,
+};
+
+/// Which workflow backend serves decisions.
+pub enum BackendChoice {
+    /// In-process pack engine (default).
+    Pack,
+    /// Signed forwarding to pool-isolated .NET Elsa cells.
+    ElsaCells(Box<ElsaCellSettings>),
+}
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -44,10 +56,15 @@ pub struct BrainSettings {
     pub pack_keys: Vec<VerifyingKey>,
     pub pack_dir: Option<PathBuf>,
     pub clock: Clock,
+    pub backend: BackendChoice,
+    /// Desktop + SaaS cell pools (empty with the pack backend).
+    pub cells: Arc<CellDirectory>,
 }
 
 pub struct Inner {
-    pub engine: Engine,
+    pub engine: Arc<Engine>,
+    pub backend: Arc<dyn WorkflowBackend>,
+    pub cells: Arc<CellDirectory>,
     pub auth: Authenticator,
     pub limiter: RateLimiter,
     pub anomaly: AnomalyDetector,
@@ -87,8 +104,19 @@ impl AppState {
         let registry = Arc::new(PlaybookRegistry::new(s.initial_pack, now));
         let (audit, handle) =
             WriteBehindAuditor::spawn(s.audit_backend, 65_536, 512, Duration::from_millis(250));
+        let engine = Arc::new(Engine::new(registry, s.tokens, s.watermark));
+        let backend: Arc<dyn WorkflowBackend> = match s.backend {
+            BackendChoice::Pack => Arc::new(PackEngineBackend::new(engine.clone())),
+            BackendChoice::ElsaCells(settings) => Arc::new(ElsaCellBackend::new(
+                engine.clone(),
+                s.cells.clone(),
+                *settings,
+            )),
+        };
         let inner = Inner {
-            engine: Engine::new(registry, s.tokens, s.watermark),
+            engine,
+            backend,
+            cells: s.cells,
             auth: Authenticator {
                 seats: s.seats,
                 devices: s.devices,

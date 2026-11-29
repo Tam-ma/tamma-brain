@@ -63,6 +63,27 @@
           "enum": [
             "WORKFLOW.VERSION_RETIRED"
           ]
+        },
+        {
+          "description": "The run token is pinned to a cell pool other than the caller's surface.",
+          "type": "string",
+          "enum": [
+            "CELL.POOL_MISMATCH"
+          ]
+        },
+        {
+          "description": "The pinned (or every eligible) Elsa cell is offline; retry later.",
+          "type": "string",
+          "enum": [
+            "CELL.UNAVAILABLE"
+          ]
+        },
+        {
+          "description": "The Elsa cell returned an invalid or failed response.",
+          "type": "string",
+          "enum": [
+            "CELL.UPSTREAM_ERROR"
+          ]
         }
       ]
     }

@@ -9,15 +9,19 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 - **Authenticated & Abuse-Resistant:** Per-seat EdDSA JWT + device-bound Ed25519 DPoP proof, Tamma AI entitlement gate, O(1) token-bucket + sliding-window anomaly limits, receipt idempotency, and per-seat invisible directive watermarking.
 - **Pluggable, Versioned Playbook Packs:** Ships a clean reference pack for open development/testing and loads external **signed** production packs via `TAMMA_BRAIN_PACK_DIR` or the admin publish API, with pin-on-start versioning, canaries, drain, rollback and retire.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
+- **Pool-Isolated Elsa Cells:** With `TAMMA_BRAIN_BACKEND=elsa_cells` the gateway forwards verified requests to the tenant's pinned .NET `Tamma.ElsaServer` cell. Desktop and SaaS cells form **strictly separate pools**. Each pool has its own HMAC service key and its own Postgres. A run is pinned to its pool and cell at start, so a cross-pool resume is refused with `403 CELL.POOL_MISMATCH`.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and
+[`docs/CELL-ARCHITECTURE.md`](docs/CELL-ARCHITECTURE.md) for the cell topology and the
+`/internal/brain/v1/*` contract.
 
 ## Workspace
 
 | Crate | Purpose |
 |---|---|
 | `crates/tamma-brain-protocol` | Versioned (`v1`) wire DTOs + JSON Schema exporter (`schemas/v1/`) |
-| `crates/tamma-brain-core` | Run tokens, auth/DPoP, pack compiler & registry, engine, watermarking, limits, idempotency/audit |
-| `crates/tamma-brain-server` | `axum` HTTP/1.1 + h2c server and the `tamma-brain-packtool` CLI |
+| `crates/tamma-brain-core` | Run tokens, auth/DPoP, pack compiler & registry, engine, cell directory & service signatures, watermarking, limits, idempotency/audit |
+| `crates/tamma-brain-server` | `axum` HTTP/1.1 + h2c server, `WorkflowBackend` (pack engine / Elsa cells) and the `tamma-brain-packtool` CLI |
 
 ## Endpoints
 
@@ -25,10 +29,13 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
 |---|---|---|
 | `GET` | `/healthz`, `/readyz`, `/v1/metrics` | none |
 | `POST` | `/v1/devices/register` | seat bearer + self-signed DPoP |
+| `POST` | `/v1/devices/revoke` | seat bearer + active-device DPoP (own seat), or admin bearer |
 | `POST` | `/v1/workflows/start` · `/next-step` · `/evaluate` | seat bearer + device DPoP |
 | `POST` | `/v1/orc/decide` | seat bearer + device DPoP |
 | `GET` | `/v1/admin/packs` | admin bearer |
 | `POST` | `/v1/admin/packs/publish` · `/activate` · `/retire` | admin bearer |
+| `GET` | `/v1/admin/cells` | admin bearer |
+| `POST` | `/v1/admin/cells/register` · `/drain` · `/offline` | admin bearer |
 
 All seat endpoints require a paid seat with Tamma AI enabled; otherwise they return
 `403 ENTITLEMENT.TAMMA_AI_REQUIRED` before any engine or rate-limit work.

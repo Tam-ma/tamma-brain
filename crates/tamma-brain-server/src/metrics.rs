@@ -15,11 +15,12 @@ use axum::{
 
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 12] = [
+pub const ROUTES: [&str; 17] = [
     "/healthz",
     "/readyz",
     "/v1/metrics",
     "/v1/devices/register",
+    "/v1/devices/revoke",
     "/v1/workflows/start",
     "/v1/workflows/next-step",
     "/v1/workflows/evaluate",
@@ -28,6 +29,10 @@ pub const ROUTES: [&str; 12] = [
     "/v1/admin/packs/publish",
     "/v1/admin/packs/activate",
     "/v1/admin/packs/retire",
+    "/v1/admin/cells",
+    "/v1/admin/cells/register",
+    "/v1/admin/cells/drain",
+    "/v1/admin/cells/offline",
 ];
 const OTHER: usize = ROUTES.len();
 /// Histogram bucket upper bounds in microseconds.
@@ -53,6 +58,8 @@ pub struct Metrics {
     idempotent_replays: AtomicU64,
     runs_started: AtomicU64,
     children_spawned: AtomicU64,
+    devices_revoked: AtomicU64,
+    cell_failures: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -73,6 +80,8 @@ impl Metrics {
             idempotent_replays: AtomicU64::new(0),
             runs_started: AtomicU64::new(0),
             children_spawned: AtomicU64::new(0),
+            devices_revoked: AtomicU64::new(0),
+            cell_failures: AtomicU64::new(0),
         }
     }
 
@@ -96,6 +105,13 @@ impl Metrics {
     }
     pub fn children_spawned(&self, n: u64) {
         self.children_spawned.fetch_add(n, Relaxed);
+    }
+
+    pub fn device_revoked(&self) {
+        self.devices_revoked.fetch_add(1, Relaxed);
+    }
+    pub fn cell_failure(&self) {
+        self.cell_failures.fetch_add(1, Relaxed);
     }
 
     pub fn runs_started_total(&self) -> u64 {
@@ -198,6 +214,16 @@ impl Metrics {
                 "tamma_brain_children_spawned_total",
                 &self.children_spawned,
                 "Child sub-workflows spawned.",
+            ),
+            (
+                "tamma_brain_devices_revoked_total",
+                &self.devices_revoked,
+                "Devices revoked.",
+            ),
+            (
+                "tamma_brain_cell_failures_total",
+                &self.cell_failures,
+                "Elsa cell requests that failed (unavailable or upstream error).",
             ),
         ];
         for (name, v, help) in counters {

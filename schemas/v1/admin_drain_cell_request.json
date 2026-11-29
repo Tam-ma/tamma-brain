@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdminDrainCellRequest",
+  "description": "Target of `drain` / `offline`.",
+  "type": "object",
+  "required": [
+    "cell_id"
+  ],
+  "properties": {
+    "cell_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

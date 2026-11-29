@@ -94,6 +94,12 @@ impl FromRequestParts<AppState> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        Self::run(st, parts)
+    }
+}
+
+impl Authed {
+    fn run(st: &AppState, parts: &Parts) -> Result<Self, ApiError> {
         let gate = SeatGate::run(st, parts)?;
         let now = st.now();
         let proof = header_str(parts, DPOP_HEADER);
@@ -116,6 +122,29 @@ impl FromRequestParts<AppState> for Authed {
                 Err(e.into())
             }
         }
+    }
+}
+
+/// Caller of `POST /v1/devices/revoke`: the admin bearer, or a fully
+/// authenticated seat (bearer + DPoP from one of its *active* devices).
+pub enum RevokeCaller {
+    Admin,
+    Seat(AuthContext),
+}
+
+impl FromRequestParts<AppState> for RevokeCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        if let (Some(expected), Ok(presented)) = (
+            st.admin_token_sha256,
+            bearer_from_header(header_str(parts, AUTHORIZATION.as_str())),
+        ) {
+            if ct_eq(&sha256(&[presented.as_bytes()]), &expected) {
+                return Ok(RevokeCaller::Admin);
+            }
+        }
+        Authed::run(st, parts).map(|Authed(ctx)| RevokeCaller::Seat(ctx))
     }
 }
 
