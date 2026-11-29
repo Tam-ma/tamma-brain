@@ -95,6 +95,7 @@ async fn bearer_and_dpop_are_required_and_bound() {
             nbf: None,
             seat_tier: SeatTier::Enterprise,
             tamma_ai_enabled: true,
+            cnf: None,
         },
     );
     assert_eq!(
@@ -179,6 +180,50 @@ async fn device_registration_hijack_is_rejected() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     // Re-registering the same key is idempotent.
     assert_eq!(c.register().await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn stolen_bearer_cannot_enrol_a_new_device_without_authorization() {
+    let h = Harness::new();
+    let owner = h.client("tenant-a", "seat-1").await;
+    // Attacker has the bearer but not the owner's device key.
+    let mut attacker = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);
+    attacker.bearer = owner.bearer.clone();
+    attacker.device_id = "evil".into();
+    let r = attacker.register().await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // So the stolen bearer is useless for workflow calls.
+    assert_eq!(
+        attacker.start("issue-to-pr").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The owner can approve a second device of their own.
+    let mut laptop = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);
+    laptop.bearer = owner.bearer.clone();
+    laptop.device_id = "laptop".into();
+    let path = "/v1/devices/register";
+    let body = json!({
+        "device_id": "laptop",
+        "public_key": b64e(laptop.device.verifying_key().as_bytes()),
+    });
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {}", owner.bearer))
+        .header(
+            tamma_brain_protocol::DPOP_HEADER,
+            laptop.proof("POST", path),
+        )
+        .header(
+            tamma_brain_protocol::DPOP_AUTHORIZER_HEADER,
+            owner.proof("POST", path),
+        )
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("req");
+    assert_eq!(h.send(req).await.status, StatusCode::CREATED);
+    assert_eq!(laptop.start("issue-to-pr").await.status, StatusCode::OK);
 }
 
 #[tokio::test]

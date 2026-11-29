@@ -19,7 +19,8 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, StartRunRequest, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    RegisterDeviceRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    IDEMPOTENT_REPLAY_HEADER,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -63,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
     let sensitive: Arc<[HeaderName]> = Arc::from(vec![
         header::AUTHORIZATION,
         HeaderName::from_static(DPOP_HEADER),
+        HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
     ]);
     Router::new()
         .merge(seat_api)
@@ -173,12 +175,16 @@ async fn register_device(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let proof = headers.get(DPOP_HEADER).and_then(|v| v.to_str().ok());
+    let authorizer = headers
+        .get(DPOP_AUTHORIZER_HEADER)
+        .and_then(|v| v.to_str().ok());
     let resp = st
         .auth
         .register_device(
             &gate.claims,
             &gate.bearer,
             proof,
+            authorizer,
             method.as_str(),
             uri.path(),
             &body,

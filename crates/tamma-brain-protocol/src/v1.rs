@@ -16,6 +16,9 @@ pub const PROTOCOL_VERSION: &str = "v1";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
+/// Header carrying a DPoP proof from an already-registered device that
+/// authorizes registering an additional device for the same seat.
+pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 

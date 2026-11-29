@@ -13,6 +13,19 @@ client ──► bearer (EdDSA JWT, cached) ──► entitlement gate ──►
 Cheapest checks run first: an unentitled or rate-limited seat never reaches DPoP
 verification or the engine.
 
+### Device enrolment
+
+A self-signed registration proof only shows possession of the *new* key, so a stolen
+bearer must not be enough to enrol one. Registration is authorized by exactly one of:
+
+1. `cnf.jkt` in the seat JWT equal to the new key's thumbprint (the identity service
+   binds the bearer to one device; every request is then checked against it);
+2. an `X-Tamma-DPoP-Authorizer` proof signed by a device already registered to the seat;
+3. bootstrap — the seat has no devices yet (checked atomically with the insert).
+
+Re-registering an identical `(device_id, key)` is idempotent; a different key for an
+existing device id is a conflict.
+
 ## Run tokens
 
 `v1.` + base64url(`kid` ‖ 24-byte random nonce ‖ AEAD ciphertext). The plaintext is a

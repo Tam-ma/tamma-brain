@@ -139,6 +139,7 @@ impl Harness {
                 nbf: None,
                 seat_tier: tier,
                 tamma_ai_enabled: tamma_ai,
+                cnf: None,
             },
         )
     }
