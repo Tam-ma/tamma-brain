@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tamma-brain-protocol.workspace = true
 tamma-brain-core.workspace = true
+tamma-brain-redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
@@ -30,6 +31,7 @@ reqwest.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tamma-brain-redis = { workspace = true, features = ["mock"] }
 http-body-util.workspace = true
 tempfile.workspace = true
 

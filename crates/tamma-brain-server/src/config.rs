@@ -19,31 +19,89 @@
 //! | `TAMMA_BRAIN_CELL_KEY_DESKTOP` / `TAMMA_BRAIN_CELL_KEY_SAAS` | base64url (≥ 32 bytes) HMAC service key per pool (must differ) |
 //! | `TAMMA_BRAIN_CELL_TIMEOUT_MS` / `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS` | Cell request / connect timeout (default 5000 / 1000) |
 //! | `TAMMA_BRAIN_CELL_H2C` | `1` = HTTP/2 prior knowledge for plaintext cells |
+//! | `TAMMA_BRAIN_REDIS_URL` | `redis://` / `rediss://` URL; enables the shared multi-replica stores (never logged) |
+//! | `TAMMA_BRAIN_REDIS_PREFIX` | Key prefix (default `tamma:brain:v1`) |
+//! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
+//! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
+//!
+//! With `TAMMA_BRAIN_REDIS_URL` set, the DPoP replay store, idempotency store,
+//! device registry and tenant → cell pins all live in Redis, so any number of
+//! gateway replicas can run behind a load balancer. Startup fails (closed) if
+//! Redis does not answer `PING`, and `/readyz` reports `redis_ok`. Without it
+//! the in-memory defaults are used, which are only correct for one replica.
 
 use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{BootstrapPolicy, InMemoryDeviceRegistry, ReplayCache, SeatVerifier},
+    auth::{
+        BootstrapPolicy, DeviceRegistry, InMemoryDeviceRegistry, ReplayCache, ReplayStore,
+        SeatVerifier,
+    },
     cells::{CellDirectory, CellServiceKey},
     limits::{AnomalyConfig, RateConfig},
     pack::{load_signed_pack_dir, parse_pubkeys, CompiledPack},
-    store::{InMemoryIdempotencyStore, TracingAuditBackend},
+    store::{IdempotencyStore, InMemoryIdempotencyStore, TracingAuditBackend},
     token::TokenCodec,
     util::b64d,
     watermark::Watermarker,
 };
 
 use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
+use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
-    state::{system_clock, BackendChoice, BrainSettings},
+    state::{system_clock, BackendChoice, BrainSettings, ReadinessCheck},
 };
+
+/// Cached idempotent responses live this long.
+const IDEMPOTENCY_TTL_MS: u64 = 15 * 60_000;
+const MAX_DEVICES_PER_SEAT: u32 = 8;
 
 pub struct ServerConfig {
     pub addr: SocketAddr,
     pub settings: BrainSettings,
+    /// `true` when the shared Redis stores are active (multi-replica safe).
+    pub shared_stores: bool,
+}
+
+/// Build the shared Redis stores from `TAMMA_BRAIN_REDIS_*`, or `None` when
+/// `TAMMA_BRAIN_REDIS_URL` is unset. Requires a successful startup `PING`.
+pub fn redis_from_env() -> Result<Option<RedisStores>, String> {
+    let Some(url) = var("TAMMA_BRAIN_REDIS_URL") else {
+        return Ok(None);
+    };
+    let mut cfg = RedisConfig::new(url).with_timeout(Duration::from_millis(parse_ms(
+        "TAMMA_BRAIN_REDIS_TIMEOUT_MS",
+        500,
+    )?));
+    if let Some(prefix) = var("TAMMA_BRAIN_REDIS_PREFIX") {
+        cfg = cfg.with_prefix(prefix);
+    }
+    if let Some(n) = var("TAMMA_BRAIN_REDIS_POOL_SIZE") {
+        cfg = cfg.with_pool_size(
+            n.parse()
+                .map_err(|_| "TAMMA_BRAIN_REDIS_POOL_SIZE must be an integer".to_string())?,
+        );
+    }
+    let tls = cfg.is_tls();
+    let stores = RedisStores::connect(
+        &cfg,
+        StoreSettings {
+            idempotency_ttl_ms: IDEMPOTENCY_TTL_MS,
+            max_devices_per_seat: MAX_DEVICES_PER_SEAT,
+            ..StoreSettings::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    tracing::info!(
+        tls,
+        prefix = stores.shared.keys().prefix(),
+        pool_size = cfg.pool_size,
+        "shared redis stores enabled"
+    );
+    Ok(Some(stores))
 }
 
 fn var(name: &str) -> Option<String> {
@@ -267,8 +325,35 @@ impl ServerConfig {
                 .map_err(|_| "TAMMA_BRAIN_RATE_PER_SEC must be a number".to_string())?;
         }
 
-        let cells = Arc::new(CellDirectory::default());
+        let redis = redis_from_env()?;
+        let shared_stores = redis.is_some();
+        let cells = Arc::new(match &redis {
+            Some(r) => CellDirectory::new(r.pins.clone()),
+            None => CellDirectory::default(),
+        });
         let backend = backend_from_env(dev, &cells)?;
+
+        // Shared Redis stores when configured; otherwise per-process
+        // defaults, correct only for a single replica.
+        let readiness: Vec<ReadinessCheck> = match &redis {
+            Some(r) => {
+                let shared = r.shared.clone();
+                vec![ReadinessCheck::new("redis", move || shared.ping())]
+            }
+            None => Vec::new(),
+        };
+        let devices: Arc<dyn DeviceRegistry> = match &redis {
+            Some(r) => r.devices.clone(),
+            None => Arc::new(InMemoryDeviceRegistry::new(MAX_DEVICES_PER_SEAT)),
+        };
+        let replay_store: Arc<dyn ReplayStore> = match &redis {
+            Some(r) => r.replay.clone(),
+            None => Arc::new(ReplayCache::new(500_000)),
+        };
+        let idempotency: Arc<dyn IdempotencyStore> = match &redis {
+            Some(r) => r.idempotency.clone(),
+            None => Arc::new(InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS)),
+        };
 
         Ok(Self {
             addr,
@@ -278,22 +363,22 @@ impl ServerConfig {
                 tokens,
                 watermark,
                 seats,
-                devices: Arc::new(InMemoryDeviceRegistry::new(8)),
+                devices,
                 device_bootstrap,
                 initial_pack,
                 rate,
                 anomaly: AnomalyConfig::default(),
                 dpop_max_skew_ms: 60_000,
-                // Per-process defaults: correct for a single replica. Inject
-                // shared implementations before scaling out.
-                replay_store: Arc::new(ReplayCache::new(500_000)),
-                idempotency: Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+                replay_store,
+                idempotency,
                 audit_backend: Arc::new(TracingAuditBackend),
                 admin_token_sha256,
                 pack_keys,
                 pack_dir,
                 clock: system_clock(),
+                readiness,
             },
+            shared_stores,
         })
     }
 }

@@ -31,6 +31,24 @@ pub enum BackendChoice {
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// A named readiness probe for an external dependency (e.g. `redis`). It may
+/// block on network I/O, so `/readyz` runs it on the blocking pool. The name
+/// is reported as `<name>_ok` in the `/readyz` body.
+#[derive(Clone)]
+pub struct ReadinessCheck {
+    pub name: &'static str,
+    pub probe: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ReadinessCheck {
+    pub fn new(name: &'static str, probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            name,
+            probe: Arc::new(probe),
+        }
+    }
+}
+
 /// Everything needed to build an [`AppState`].
 pub struct BrainSettings {
     pub tokens: TokenCodec,
@@ -59,6 +77,9 @@ pub struct BrainSettings {
     pub backend: BackendChoice,
     /// Desktop + SaaS cell pools (empty with the pack backend).
     pub cells: Arc<CellDirectory>,
+    /// External dependency probes added to `/readyz` (empty in single-replica
+    /// in-memory mode).
+    pub readiness: Vec<ReadinessCheck>,
 }
 
 pub struct Inner {
@@ -74,6 +95,7 @@ pub struct Inner {
     pub admin_token_sha256: Option<[u8; 32]>,
     pub pack_keys: Vec<VerifyingKey>,
     pub pack_dir: Option<PathBuf>,
+    pub readiness: Vec<ReadinessCheck>,
     clock: Clock,
 }
 
@@ -131,6 +153,7 @@ impl AppState {
             admin_token_sha256: s.admin_token_sha256,
             pack_keys: s.pack_keys,
             pack_dir: s.pack_dir,
+            readiness: s.readiness,
             clock: s.clock,
         };
         (Self(Arc::new(inner)), handle)

@@ -1,0 +1,121 @@
+# Applied automatically by k3s from /var/lib/rancher/k3s/server/manifests.
+# Rendered by OpenTofu; values come from encrypted state only.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hcloud
+  namespace: kube-system
+type: Opaque
+data:
+  token: ${hcloud_token_b64}
+  network: ${network_b64}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-autoscaler-hcloud
+  namespace: kube-system
+type: Opaque
+data:
+  cluster-config: ${cluster_config_b64}
+---
+# Hetzner Cloud Controller Manager: node addresses/zones and LB integration.
+# Pod networking stays on flannel over the private interface, so the CCM's
+# route controller is disabled.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: hcloud-cloud-controller-manager
+  namespace: kube-system
+spec:
+  repo: https://charts.hetzner.cloud
+  chart: hcloud-cloud-controller-manager
+  version: 1.21.0
+  targetNamespace: kube-system
+  bootstrap: true
+  valuesContent: |-
+    networking:
+      enabled: true
+      clusterCIDR: ${cluster_cidr}
+    env:
+      HCLOUD_NETWORK_ROUTES_ENABLED:
+        value: "false"
+      HCLOUD_LOAD_BALANCERS_ENABLED:
+        value: "false"
+---
+# Hetzner CSI: ReadWriteOnce volumes for Redis and Postgres (StorageClass
+# `hcloud-volumes`, Retain-friendly, encrypted at rest by Hetzner).
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: hcloud-csi
+  namespace: kube-system
+spec:
+  repo: https://charts.hetzner.cloud
+  chart: hcloud-csi
+  version: 2.11.0
+  targetNamespace: kube-system
+  valuesContent: |-
+    controller:
+      hcloudToken:
+        existingSecret:
+          name: hcloud
+          key: token
+    storageClasses:
+      - name: hcloud-volumes
+        defaultStorageClass: true
+        reclaimPolicy: Retain
+---
+# Cluster Autoscaler (Hetzner provider): adds/removes gateway, desktop and
+# saas nodes when pods are pending / nodes idle. New nodes boot from the same
+# cloud-init as above and join k3s without operator action.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: cluster-autoscaler
+  namespace: kube-system
+spec:
+  repo: https://kubernetes.github.io/autoscaler
+  chart: cluster-autoscaler
+  version: 9.43.2
+  targetNamespace: kube-system
+  valuesContent: |-
+    cloudProvider: hetzner
+    autoscalingGroups:
+%{ for name, p in pools ~}
+      - name: ${name}
+        minSize: ${p.min}
+        maxSize: ${p.max}
+        instanceType: ${upper(p.server_type)}
+        region: ${upper(location)}
+%{ endfor ~}
+    extraArgs:
+      enforce-node-group-min-size: true
+      balance-similar-node-groups: true
+      scale-down-unneeded-time: 10m
+      scale-down-delay-after-add: 10m
+      skip-nodes-with-local-storage: false
+      expander: least-waste
+    extraEnv:
+      HCLOUD_IMAGE: ${image}
+      HCLOUD_NETWORK: ${network_name}
+      HCLOUD_FIREWALL: ${firewall_name}
+      HCLOUD_PUBLIC_IPV4: "true"
+      HCLOUD_PUBLIC_IPV6: "true"
+%{ if ssh_key != "" ~}
+      HCLOUD_SSH_KEY: ${ssh_key}
+%{ endif ~}
+    extraEnvSecrets:
+      HCLOUD_TOKEN:
+        name: hcloud
+        key: token
+      HCLOUD_CLUSTER_CONFIG:
+        name: cluster-autoscaler-hcloud
+        key: cluster-config
+    nodeSelector:
+      node-role.kubernetes.io/control-plane: "true"
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule

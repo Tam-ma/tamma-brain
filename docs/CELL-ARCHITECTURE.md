@@ -53,9 +53,12 @@ Each pool also has its own Postgres instance, so the data stores are separate to
   sub-workflows spawned later, keep routing to it. Tenants pinned there move to another
   cell on their next new run.
 
-The in-memory `TenantCellStore` is per process. A multi-replica gateway must inject a
-shared one, such as Redis with a Lua compare-and-set, or a database row with optimistic
-concurrency.
+The in-memory `TenantCellStore` is per process. With `TAMMA_BRAIN_REDIS_URL` set, the
+gateway uses `RedisTenantCellStore` instead: pins and per-cell tenant counts live in Redis
+and move with one Lua compare-and-set, so every replica places a tenant on the same cell
+and balances load as one. The cell *list* (and each cell's `active`/`draining`/`offline`
+status) is still per replica. It comes from `TAMMA_BRAIN_CELLS_*` at startup, and admin
+cell calls must reach every replica. `docs/HETZNER-DEPLOYMENT.md` has the runbook.
 
 ## What clients see (and don't)
 

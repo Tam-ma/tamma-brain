@@ -1,0 +1,33 @@
+[package]
+name = "tamma-brain-redis"
+description = "Redis-backed shared stores (DPoP replay, idempotency, devices, tenant→cell pins) for multi-replica tamma-brain gateways."
+version.workspace = true
+edition.workspace = true
+# The `redis` 1.x driver requires Rust 1.88.
+rust-version = "1.88"
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# In-process RESP2 mock server for tests of this crate and its dependants.
+mock = []
+
+[dependencies]
+tamma-brain-protocol.workspace = true
+tamma-brain-core.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# Sync client + Lua scripting; TLS via rustls (ring provider) — never OpenSSL.
+redis = { version = "1.8", default-features = false, features = ["script", "tls-rustls", "tls-rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[dev-dependencies]
+tamma-brain-redis = { path = ".", features = ["mock"] }
+rand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

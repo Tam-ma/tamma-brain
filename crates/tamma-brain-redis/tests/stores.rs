@@ -1,0 +1,621 @@
+//! Shared-store behaviour across two independent gateway "replicas".
+//!
+//! Each replica owns its own connection pool (its own `RedisShared`), exactly
+//! as two gateway processes would. By default the tests run against the
+//! in-process RESP2 mock; the `live_*` variants run the same suite against a
+//! real Redis when `TEST_REDIS_URL` is set (`cargo test -- --ignored`).
+
+use std::{sync::Arc, time::Duration};
+
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use tamma_brain_core::{
+    auth::{DeviceRegistry, ReplayStore},
+    cells::{CellDirectory, TenantCellStore},
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
+    CoreError,
+};
+use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
+use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
+
+fn settings() -> StoreSettings {
+    StoreSettings {
+        idempotency_ttl_ms: 60_000,
+        high_water_ttl_ms: 120_000,
+        max_devices_per_seat: 3,
+    }
+}
+
+fn replica(url: &str, prefix: &str) -> RedisStores {
+    let cfg = RedisConfig::new(url)
+        .with_prefix(prefix)
+        .with_pool_size(4)
+        .with_timeout(Duration::from_millis(2_000));
+    RedisStores::connect(&cfg, settings()).expect("connect")
+}
+
+fn pair(url: &str, prefix: &str) -> (RedisStores, RedisStores) {
+    (replica(url, prefix), replica(url, prefix))
+}
+
+fn unique_prefix() -> String {
+    format!(
+        "tamma:brain:test:{}",
+        hex::encode(rand::random::<[u8; 6]>())
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Suite (backend-agnostic)
+// ---------------------------------------------------------------------------
+
+mod suite {
+    use super::*;
+
+    pub fn replay(a: &RedisStores, b: &RedisStores) {
+        let id: [u8; 32] = rand::random();
+        assert!(a.replay.check_and_insert(id, 61_000, 1_000), "first use");
+        assert!(
+            !b.replay.check_and_insert(id, 61_000, 1_000),
+            "replayed on B"
+        );
+        assert!(
+            !a.replay.check_and_insert(id, 61_000, 2_000),
+            "replayed on A"
+        );
+        let other: [u8; 32] = rand::random();
+        assert!(b.replay.check_and_insert(other, 61_000, 1_000));
+        assert_eq!(a.replay.purge(10_000_000), 0);
+    }
+
+    fn k(scope: [u8; 16], seq: u32, op: Op) -> IdemKey {
+        IdemKey {
+            scope,
+            step_seq: seq,
+            op,
+        }
+    }
+
+    pub fn idempotency(a: &RedisStores, b: &RedisStores) {
+        let scope: [u8; 16] = rand::random();
+        let fp: [u8; 32] = rand::random();
+        let other_fp: [u8; 32] = rand::random();
+        let body: Arc<[u8]> = Arc::from(&br#"{"step":1}"#[..]);
+
+        assert_eq!(b.idempotency.high_water(&scope), None);
+        assert_eq!(
+            a.idempotency.lookup(&k(scope, 1, Op::NextStep), &fp, 0),
+            IdemOutcome::Miss
+        );
+        assert_eq!(
+            a.idempotency
+                .store(k(scope, 1, Op::NextStep), fp, body.clone(), 0),
+            IdemOutcome::Miss
+        );
+        // Replica B sees A's answer, high-water mark and conflicts.
+        assert_eq!(
+            b.idempotency.lookup(&k(scope, 1, Op::NextStep), &fp, 0),
+            IdemOutcome::Hit(body.clone())
+        );
+        assert_eq!(
+            b.idempotency
+                .lookup(&k(scope, 1, Op::NextStep), &other_fp, 0),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(b.idempotency.high_water(&scope), Some(1));
+        // Concurrent duplicate store on B returns A's bytes, not a second Miss.
+        assert_eq!(
+            b.idempotency
+                .store(k(scope, 1, Op::NextStep), fp, Arc::from(&b"other"[..]), 0),
+            IdemOutcome::Hit(body.clone())
+        );
+        assert_eq!(
+            b.idempotency
+                .store(k(scope, 1, Op::NextStep), other_fp, body.clone(), 0),
+            IdemOutcome::Conflict
+        );
+        // High-water is a max, and only next-step ops move it.
+        b.idempotency
+            .store(k(scope, 5, Op::NextStep), fp, body.clone(), 0);
+        a.idempotency
+            .store(k(scope, 3, Op::NextStep), fp, body.clone(), 0);
+        assert_eq!(a.idempotency.high_water(&scope), Some(5));
+        let start_scope: [u8; 16] = rand::random();
+        assert_eq!(
+            a.idempotency
+                .store(k(start_scope, 0, Op::Start), fp, body.clone(), 0),
+            IdemOutcome::Miss
+        );
+        assert_eq!(b.idempotency.high_water(&start_scope), None);
+        // Start and next-step keys never collide.
+        assert_eq!(
+            b.idempotency
+                .lookup(&k(start_scope, 0, Op::NextStep), &fp, 0),
+            IdemOutcome::Miss
+        );
+        // Empty and binary bodies round-trip exactly.
+        let bin: Arc<[u8]> = Arc::from((0u8..=255).collect::<Vec<_>>());
+        a.idempotency
+            .store(k(scope, 9, Op::NextStep), fp, bin.clone(), 0);
+        assert_eq!(
+            b.idempotency.lookup(&k(scope, 9, Op::NextStep), &fp, 0),
+            IdemOutcome::Hit(bin)
+        );
+        let empty: Arc<[u8]> = Arc::from(&b""[..]);
+        a.idempotency
+            .store(k(scope, 10, Op::NextStep), fp, empty.clone(), 0);
+        assert_eq!(
+            b.idempotency.lookup(&k(scope, 10, Op::NextStep), &fp, 0),
+            IdemOutcome::Hit(empty)
+        );
+        assert_eq!(a.idempotency.purge_expired(u64::MAX), 0);
+    }
+
+    pub fn devices(a: &RedisStores, b: &RedisStores) {
+        let tenant = format!("tenant-{}", hex::encode(rand::random::<[u8; 4]>()));
+        let seat = "seat-1";
+        let d1 = SigningKey::generate(&mut OsRng).verifying_key();
+        let d2 = SigningKey::generate(&mut OsRng).verifying_key();
+        let intruder = SigningKey::generate(&mut OsRng).verifying_key();
+
+        // Bootstrap: first device on A.
+        a.devices
+            .register(&tenant, seat, "dev-1", d1, true)
+            .expect("bootstrap");
+        assert_eq!(
+            b.devices.get(&tenant, seat, "dev-1").map(|v| v.to_bytes()),
+            Some(d1.to_bytes())
+        );
+        // Idempotent re-register on B; different key conflicts.
+        b.devices
+            .register(&tenant, seat, "dev-1", d1, true)
+            .expect("idempotent");
+        assert!(matches!(
+            b.devices.register(&tenant, seat, "dev-1", intruder, false),
+            Err(CoreError::Conflict(_))
+        ));
+        // A second bootstrap-only device is refused once the seat has one.
+        assert!(matches!(
+            b.devices.register(&tenant, seat, "dev-2", d2, true),
+            Err(CoreError::Unauthorized(_))
+        ));
+        b.devices
+            .register(&tenant, seat, "dev-2", d2, false)
+            .expect("authorized second device");
+
+        // Revocation on B is immediately visible on A.
+        assert!(b.devices.revoke(&tenant, seat, "dev-1"));
+        assert!(a.devices.get(&tenant, seat, "dev-1").is_none());
+        assert!(!a.devices.revoke(&tenant, seat, "dev-1"), "already revoked");
+        assert!(matches!(
+            a.devices.register(&tenant, seat, "dev-1", d1, false),
+            Err(CoreError::Forbidden(_))
+        ));
+        // Losing the last device does not reopen bootstrap.
+        assert!(a.devices.revoke(&tenant, seat, "dev-2"));
+        assert!(matches!(
+            b.devices.register(&tenant, seat, "dev-3", intruder, true),
+            Err(CoreError::Unauthorized(_))
+        ));
+
+        // Per-seat cap (3) counts only active devices.
+        let seat2 = "seat-2";
+        for i in 0..3 {
+            let vk = SigningKey::generate(&mut OsRng).verifying_key();
+            let r = if i % 2 == 0 { a } else { b };
+            r.devices
+                .register(&tenant, seat2, &format!("d{i}"), vk, false)
+                .expect("under cap");
+        }
+        let extra = SigningKey::generate(&mut OsRng).verifying_key();
+        assert!(matches!(
+            b.devices.register(&tenant, seat2, "d3", extra, false),
+            Err(CoreError::Forbidden(_))
+        ));
+        // Same device id on another seat / tenant is independent.
+        assert!(a.devices.get(&tenant, "seat-x", "dev-2").is_none());
+        assert!(a.devices.get("other-tenant", seat, "dev-2").is_none());
+        // Invalid ids never reach Redis key space.
+        assert!(a.devices.get(&tenant, "bad/seat", "d0").is_none());
+        assert!(matches!(
+            a.devices.register(&tenant, seat2, "bad id", extra, false),
+            Err(CoreError::BadRequest(_))
+        ));
+    }
+
+    fn reg(id: &str, pool: CellPool) -> AdminRegisterCellRequest {
+        AdminRegisterCellRequest {
+            cell_id: id.into(),
+            pool,
+            base_url: format!("http://{id}.cells.internal:8080"),
+            region: "eu-1".into(),
+            weight: 100,
+            max_tenants: 0,
+        }
+    }
+
+    pub fn pins(a: &RedisStores, b: &RedisStores) {
+        let t = format!("tenant-{}", hex::encode(rand::random::<[u8; 4]>()));
+        let p = CellPool::Desktop;
+        assert_eq!(a.pins.get(p, &t), None);
+        assert_eq!(a.pins.compare_and_set(p, &t, Some("c1"), "c2"), Err(None));
+        assert_eq!(a.pins.compare_and_set(p, &t, None, "c1"), Ok(()));
+        // B loses the race for the first pin and learns the winner.
+        assert_eq!(
+            b.pins.compare_and_set(p, &t, None, "c2"),
+            Err(Some("c1".into()))
+        );
+        assert_eq!(b.pins.get(p, &t).as_deref(), Some("c1"));
+        assert_eq!(
+            b.pins.compare_and_set(p, &t, Some("c9"), "c2"),
+            Err(Some("c1".into()))
+        );
+        assert_eq!(b.pins.compare_and_set(p, &t, Some("c1"), "c2"), Ok(()));
+        assert_eq!(a.pins.tenant_count(p, "c1"), 0);
+        assert_eq!(a.pins.tenant_count(p, "c2"), 1);
+        // Same tenant id in the other pool is pinned independently.
+        assert_eq!(a.pins.get(CellPool::Saas, &t), None);
+    }
+
+    /// Two `CellDirectory` replicas over the same Redis converge on identical
+    /// sticky, least-loaded placement.
+    pub fn placement_converges(a: &RedisStores, b: &RedisStores) {
+        let sfx = hex::encode(rand::random::<[u8; 3]>());
+        let ra = CellDirectory::new(a.pins.clone());
+        let rb = CellDirectory::new(b.pins.clone());
+        for d in [&ra, &rb] {
+            d.register_cell(&reg(&format!("desk-{sfx}-1"), CellPool::Desktop))
+                .expect("c1");
+            d.register_cell(&reg(&format!("desk-{sfx}-2"), CellPool::Desktop))
+                .expect("c2");
+            d.register_cell(&reg(&format!("saas-{sfx}-1"), CellPool::Saas))
+                .expect("s1");
+        }
+        let mut counts = std::collections::HashMap::<String, u32>::new();
+        for i in 0..40 {
+            let t = format!("t-{sfx}-{i}");
+            // Alternate which replica places the tenant first.
+            let (first, second) = if i % 2 == 0 { (&ra, &rb) } else { (&rb, &ra) };
+            let c1 = first.assign_tenant(CellPool::Desktop, &t).expect("place");
+            let c2 = second.assign_tenant(CellPool::Desktop, &t).expect("sticky");
+            assert_eq!(c1.cell_id, c2.cell_id, "replicas agree for {t}");
+            assert_eq!(
+                second.assign_tenant(CellPool::Saas, &t).expect("saas").pool,
+                CellPool::Saas
+            );
+            *counts.entry(c1.cell_id).or_default() += 1;
+        }
+        // Shared counts mean the two replicas balance as one.
+        assert_eq!(counts.len(), 2);
+        assert!(counts.values().all(|n| *n == 20), "{counts:?}");
+
+        // Draining a cell on both replicas moves new runs off it, identically.
+        let t = format!("t-{sfx}-0");
+        let before = ra.assign_tenant(CellPool::Desktop, &t).expect("a").cell_id;
+        ra.drain_cell(&before).expect("drain a");
+        rb.drain_cell(&before).expect("drain b");
+        let after_a = ra.assign_tenant(CellPool::Desktop, &t).expect("a2").cell_id;
+        let after_b = rb.assign_tenant(CellPool::Desktop, &t).expect("b2").cell_id;
+        assert_ne!(before, after_a);
+        assert_eq!(after_a, after_b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock-backed (always run)
+// ---------------------------------------------------------------------------
+
+fn mock_pair() -> (MockRedis, RedisStores, RedisStores) {
+    let m = MockRedis::start().expect("mock");
+    let (a, b) = pair(&m.url(), "tamma:brain:v1");
+    (m, a, b)
+}
+
+#[test]
+fn replay_is_shared_across_replicas() {
+    let (m, a, b) = mock_pair();
+    suite::replay(&a, &b);
+    // Keys are namespaced and carry a TTL.
+    let names = m.key_names();
+    assert!(names.iter().all(|k| k.starts_with("tamma:brain:v1:dpop:")));
+    assert!(names.iter().all(|k| m.pttl(k).is_some_and(|t| t <= 60_000)));
+}
+
+#[test]
+fn replay_entry_expiry_allows_reuse_after_ttl() {
+    let (m, a, b) = mock_pair();
+    let id: [u8; 32] = rand::random();
+    assert!(a.replay.check_and_insert(id, 2_000, 1_000));
+    let k = m.key_names().pop().expect("key");
+    assert!(m.pttl(&k).is_some_and(|t| t <= 1_000));
+    m.expire_now(&k);
+    assert!(b.replay.check_and_insert(id, 2_000, 1_000));
+}
+
+#[test]
+fn idempotency_is_shared_across_replicas() {
+    let (m, a, b) = mock_pair();
+    suite::idempotency(&a, &b);
+    let names = m.key_names();
+    assert!(names.iter().any(|k| k.starts_with("tamma:brain:v1:idem:{")));
+    let hwm = names
+        .iter()
+        .find(|k| k.starts_with("tamma:brain:v1:hwm:{"))
+        .expect("hwm key");
+    assert!(m.pttl(hwm).is_some_and(|t| t > 60_000 && t <= 120_000));
+}
+
+#[test]
+fn devices_are_shared_and_revocation_is_immediate() {
+    let (_m, a, b) = mock_pair();
+    suite::devices(&a, &b);
+}
+
+#[test]
+fn tenant_pins_are_shared() {
+    let (_m, a, b) = mock_pair();
+    suite::pins(&a, &b);
+}
+
+#[test]
+fn placement_converges_across_replicas() {
+    let (_m, a, b) = mock_pair();
+    suite::placement_converges(&a, &b);
+}
+
+#[test]
+fn concurrent_first_placement_from_many_threads_pins_once() {
+    let (_m, a, b) = mock_pair();
+    let dirs: Vec<Arc<CellDirectory>> = [&a, &b]
+        .iter()
+        .map(|s| {
+            let d = CellDirectory::new(s.pins.clone());
+            for i in 1..=4 {
+                d.register_cell(&AdminRegisterCellRequest {
+                    cell_id: format!("cell-{i}"),
+                    pool: CellPool::Saas,
+                    base_url: format!("http://cell-{i}:8080"),
+                    region: String::new(),
+                    weight: 100,
+                    max_tenants: 0,
+                })
+                .expect("cell");
+            }
+            Arc::new(d)
+        })
+        .collect();
+    let handles: Vec<_> = (0..16)
+        .map(|i| {
+            let d = dirs[i % 2].clone();
+            std::thread::spawn(move || {
+                d.assign_tenant(CellPool::Saas, "hot-tenant")
+                    .map(|c| c.cell_id)
+            })
+        })
+        .collect();
+    let chosen: Vec<String> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join").expect("placed"))
+        .collect();
+    assert!(chosen.windows(2).all(|w| w[0] == w[1]), "{chosen:?}");
+    let total: u64 = (1..=4)
+        .map(|i| a.pins.tenant_count(CellPool::Saas, &format!("cell-{i}")))
+        .sum();
+    assert_eq!(total, 1, "exactly one pin counted");
+}
+
+#[test]
+fn scripts_reload_after_redis_restart() {
+    let (m, a, b) = mock_pair();
+    let scope: [u8; 16] = rand::random();
+    let fp: [u8; 32] = rand::random();
+    let body: Arc<[u8]> = Arc::from(&b"x"[..]);
+    let ik = |seq| IdemKey {
+        scope,
+        step_seq: seq,
+        op: Op::NextStep,
+    };
+    assert_eq!(
+        a.idempotency.store(ik(1), fp, body.clone(), 0),
+        IdemOutcome::Miss
+    );
+    m.flush_scripts();
+    assert_eq!(
+        b.idempotency.store(ik(2), fp, body.clone(), 0),
+        IdemOutcome::Miss
+    );
+    assert_eq!(a.idempotency.high_water(&scope), Some(2));
+}
+
+#[test]
+fn outage_fails_closed_everywhere() {
+    let (m, a, _b) = mock_pair();
+    let tenant = "tenant-outage";
+    let d1 = SigningKey::generate(&mut OsRng).verifying_key();
+    a.devices
+        .register(tenant, "seat", "dev-1", d1, true)
+        .expect("register");
+    a.pins
+        .compare_and_set(CellPool::Desktop, tenant, None, "c1")
+        .expect("pin");
+    let dir = CellDirectory::new(a.pins.clone());
+    dir.register_cell(&AdminRegisterCellRequest {
+        cell_id: "c1".into(),
+        pool: CellPool::Desktop,
+        base_url: "http://c1:8080".into(),
+        region: String::new(),
+        weight: 100,
+        max_tenants: 0,
+    })
+    .expect("cell");
+
+    m.set_failing(true);
+    assert!(!a.shared.ping());
+    assert!(
+        !a.replay.check_and_insert(rand::random(), 10_000, 0),
+        "replay"
+    );
+    let ik = IdemKey {
+        scope: rand::random(),
+        step_seq: 1,
+        op: Op::NextStep,
+    };
+    assert_eq!(
+        a.idempotency.lookup(&ik, &[0; 32], 0),
+        IdemOutcome::Conflict
+    );
+    assert_eq!(
+        a.idempotency.store(ik, [0; 32], Arc::from(&b"{}"[..]), 0),
+        IdemOutcome::Conflict
+    );
+    assert_eq!(a.idempotency.high_water(&ik.scope), Some(u32::MAX));
+    assert!(a.devices.get(tenant, "seat", "dev-1").is_none());
+    assert!(matches!(
+        a.devices.register(tenant, "seat", "dev-2", d1, false),
+        Err(CoreError::Internal(_))
+    ));
+    assert!(!a.devices.revoke(tenant, "seat", "dev-1"));
+    assert_eq!(a.pins.get(CellPool::Desktop, tenant), None);
+    assert_eq!(a.pins.tenant_count(CellPool::Desktop, "c1"), u64::MAX);
+    assert!(matches!(
+        dir.assign_tenant(CellPool::Desktop, "new-tenant"),
+        Err(CoreError::Conflict(_) | CoreError::CellUnavailable { .. })
+    ));
+
+    // Recovery: state written before the outage is intact.
+    m.set_failing(false);
+    assert!(a.shared.ping());
+    assert!(a.devices.get(tenant, "seat", "dev-1").is_some());
+    assert_eq!(
+        dir.assign_tenant(CellPool::Desktop, tenant)
+            .expect("pinned")
+            .cell_id,
+        "c1"
+    );
+}
+
+#[test]
+fn connect_fails_closed_when_unreachable() {
+    let m = MockRedis::start().expect("mock");
+    let url = m.url();
+    drop(m);
+    // Give the accept loop a moment to observe the stop flag.
+    std::thread::sleep(Duration::from_millis(50));
+    let cfg = RedisConfig::new(url).with_timeout(Duration::from_millis(200));
+    // Either the port is closed (refused) or the stopped mock drops us.
+    let r = RedisStores::connect(&cfg, settings());
+    assert!(r.is_err());
+
+    for bad in ["http://x", "", "redis://"] {
+        let cfg = RedisConfig::new(bad);
+        assert!(RedisStores::connect(&cfg, settings()).is_err());
+    }
+    let cfg = RedisConfig::new("redis://127.0.0.1:1/").with_prefix("bad prefix");
+    assert!(RedisStores::connect(&cfg, settings()).is_err());
+    let cfg = RedisConfig::new("redis://127.0.0.1:1/").with_pool_size(0);
+    assert!(RedisStores::connect(&cfg, settings()).is_err());
+}
+
+#[test]
+fn config_debug_redacts_url() {
+    let marker = hex::encode(rand::random::<[u8; 8]>());
+    let cfg = RedisConfig::new(format!("rediss://u:{marker}@redis.internal:6380/"));
+    let shown = format!("{cfg:?}");
+    assert!(!shown.contains(marker.as_str()));
+    assert!(shown.contains("redacted"));
+    assert!(cfg.is_tls());
+}
+
+#[test]
+fn pool_reuses_connections_and_is_bounded() {
+    let m = MockRedis::start().expect("mock");
+    let cfg = RedisConfig::new(m.url())
+        .with_pool_size(2)
+        .with_timeout(Duration::from_millis(2_000));
+    let s = Arc::new(RedisStores::connect(&cfg, settings()).expect("connect"));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    assert!(s.replay.check_and_insert(rand::random(), 10_000, 0));
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("join");
+    }
+    assert!(s.shared.pool().idle_connections() <= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn works_inside_multithreaded_tokio_handlers() {
+    let (_m, a, b) = mock_pair();
+    let a = Arc::new(a);
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let a = a.clone();
+            tokio::spawn(async move { a.replay.check_and_insert(rand::random(), 10_000, 0) })
+        })
+        .collect();
+    for t in tasks {
+        assert!(t.await.expect("task"));
+    }
+    suite::pins(&a, &b);
+}
+
+#[tokio::test]
+async fn works_inside_current_thread_tokio_runtime() {
+    let (_m, a, b) = mock_pair();
+    suite::replay(&a, &b);
+}
+
+// ---------------------------------------------------------------------------
+// Live Redis (opt-in): TEST_REDIS_URL=redis://127.0.0.1:6379/ cargo test -- --ignored
+// ---------------------------------------------------------------------------
+
+fn live() -> Option<(RedisStores, RedisStores)> {
+    let url = std::env::var("TEST_REDIS_URL").ok()?;
+    Some(pair(&url, &unique_prefix()))
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_replay() {
+    let (a, b) = live().expect("TEST_REDIS_URL");
+    suite::replay(&a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_idempotency() {
+    let (a, b) = live().expect("TEST_REDIS_URL");
+    suite::idempotency(&a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_devices() {
+    let (a, b) = live().expect("TEST_REDIS_URL");
+    suite::devices(&a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_pins_and_placement() {
+    let (a, b) = live().expect("TEST_REDIS_URL");
+    suite::pins(&a, &b);
+    suite::placement_converges(&a, &b);
+}
+
+/// `rediss://` builds a rustls client (ring provider) and fails closed — no
+/// panic — when the peer does not speak TLS.
+#[test]
+fn rediss_uses_rustls_and_fails_closed_on_non_tls_peer() {
+    let m = MockRedis::start().expect("mock");
+    let url = m.url().replacen("redis://", "rediss://", 1);
+    let cfg = RedisConfig::new(url).with_timeout(Duration::from_millis(500));
+    assert!(cfg.is_tls());
+    assert!(RedisStores::connect(&cfg, settings()).is_err());
+}
