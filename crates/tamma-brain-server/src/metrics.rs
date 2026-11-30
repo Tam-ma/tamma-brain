@@ -13,9 +13,11 @@ use axum::{
     response::Response,
 };
 
+use tamma_brain_protocol::admin::{AnalyticsTotals, RouteMetricsSnapshot};
+
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 17] = [
+pub const ROUTES: [&str; 18] = [
     "/healthz",
     "/readyz",
     "/v1/metrics",
@@ -25,6 +27,7 @@ pub const ROUTES: [&str; 17] = [
     "/v1/workflows/next-step",
     "/v1/workflows/evaluate",
     "/v1/orc/decide",
+    "/v1/admin/analytics",
     "/v1/admin/packs",
     "/v1/admin/packs/publish",
     "/v1/admin/packs/activate",
@@ -242,6 +245,106 @@ impl Metrics {
         );
         o
     }
+
+    /// Structured JSON snapshot of live counters and per-route latency stats
+    /// for `GET /v1/admin/analytics`. Contains no tenant, seat, device or run IDs.
+    pub fn snapshot(
+        &self,
+        audit_written: u64,
+        audit_dropped: u64,
+    ) -> (u64, AnalyticsTotals, Vec<RouteMetricsSnapshot>) {
+        let mut requests_total = 0u64;
+        let mut status_2xx = 0u64;
+        let mut status_4xx = 0u64;
+        let mut status_5xx = 0u64;
+        let mut routes = Vec::with_capacity(self.routes.len());
+
+        for (i, r) in self.routes.iter().enumerate() {
+            let s2 = r.status[0].load(Relaxed);
+            let s4 = r.status[1].load(Relaxed);
+            let s5 = r.status[2].load(Relaxed);
+            let total = r.count.load(Relaxed).max(s2 + s4 + s5);
+            requests_total += total;
+            status_2xx += s2;
+            status_4xx += s4;
+            status_5xx += s5;
+
+            let name = ROUTES.get(i).copied().unwrap_or("other");
+            if i == OTHER && total == 0 {
+                continue;
+            }
+            let sum_us = r.sum_us.load(Relaxed);
+            let mut buckets = [0u64; BUCKETS_US.len()];
+            for (slot, b) in buckets.iter_mut().zip(r.buckets.iter()) {
+                *slot = b.load(Relaxed);
+            }
+            let avg_ms = if total == 0 {
+                0.0
+            } else {
+                round2((sum_us as f64 / total as f64) / 1000.0)
+            };
+            let p50_ms = quantile_ms(&buckets, total, sum_us, 0.50);
+            let p95_ms = quantile_ms(&buckets, total, sum_us, 0.95).max(p50_ms);
+            let p99_ms = quantile_ms(&buckets, total, sum_us, 0.99).max(p95_ms);
+
+            routes.push(RouteMetricsSnapshot {
+                route: name.to_string(),
+                total,
+                status_2xx: s2,
+                status_4xx: s4,
+                status_5xx: s5,
+                avg_ms,
+                p50_ms,
+                p95_ms,
+                p99_ms,
+            });
+        }
+
+        let totals = AnalyticsTotals {
+            requests_total,
+            status_2xx,
+            status_4xx,
+            status_5xx,
+            runs_started: self.runs_started.load(Relaxed),
+            children_spawned: self.children_spawned.load(Relaxed),
+            idempotent_replays: self.idempotent_replays.load(Relaxed),
+            auth_failures: self.auth_failures.load(Relaxed),
+            entitlement_denied: self.entitlement_denied.load(Relaxed),
+            rate_limited: self.rate_limited.load(Relaxed),
+            anomaly_blocked: self.anomaly_blocked.load(Relaxed),
+            devices_revoked: self.devices_revoked.load(Relaxed),
+            cell_failures: self.cell_failures.load(Relaxed),
+            audit_written,
+            audit_dropped,
+        };
+
+        (self.started.elapsed().as_secs(), totals, routes)
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn quantile_ms(buckets: &[u64; BUCKETS_US.len()], total: u64, sum_us: u64, q: f64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let target = (total as f64 * q).ceil().max(1.0);
+    let mut cum = 0u64;
+    let mut prev_bound = 0.0f64;
+    for (i, &b) in buckets.iter().enumerate() {
+        let next_cum = cum.saturating_add(b);
+        if b > 0 && (next_cum as f64) >= target {
+            let frac = ((target - cum as f64) / b as f64).clamp(0.0, 1.0);
+            let us = prev_bound + (BUCKETS_US[i] as f64 - prev_bound) * frac;
+            return round2(us / 1000.0);
+        }
+        cum = next_cum;
+        prev_bound = BUCKETS_US[i] as f64;
+    }
+    let avg_us = sum_us as f64 / total as f64;
+    round2(avg_us.max(BUCKETS_US[BUCKETS_US.len() - 1] as f64) / 1000.0)
 }
 
 /// Middleware recording per-route latency and status.

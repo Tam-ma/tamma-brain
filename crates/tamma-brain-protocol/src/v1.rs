@@ -734,6 +734,79 @@ pub mod admin {
     pub struct AdminDrainCellRequest {
         pub cell_id: String,
     }
+
+    /// Aggregate request, workload, security and audit counters (zero PII).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct AnalyticsTotals {
+        pub requests_total: u64,
+        pub status_2xx: u64,
+        pub status_4xx: u64,
+        pub status_5xx: u64,
+        pub runs_started: u64,
+        pub children_spawned: u64,
+        pub idempotent_replays: u64,
+        pub auth_failures: u64,
+        pub entitlement_denied: u64,
+        pub rate_limited: u64,
+        pub anomaly_blocked: u64,
+        pub devices_revoked: u64,
+        pub cell_failures: u64,
+        pub audit_written: u64,
+        pub audit_dropped: u64,
+    }
+
+    /// Per-route volume and bucket-estimated latency percentiles (in ms).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    pub struct RouteMetricsSnapshot {
+        pub route: String,
+        pub total: u64,
+        pub status_2xx: u64,
+        pub status_4xx: u64,
+        pub status_5xx: u64,
+        pub avg_ms: f64,
+        pub p50_ms: f64,
+        pub p95_ms: f64,
+        pub p99_ms: f64,
+    }
+
+    /// Summary of loaded playbook packs by lifecycle state.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct PackAnalyticsSummary {
+        pub total: u64,
+        pub active: u64,
+        pub canary: u64,
+        pub draining: u64,
+        pub retired: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub active_version: Option<String>,
+    }
+
+    /// Summary of registered Elsa cells by status and pool.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct CellAnalyticsSummary {
+        pub total: u64,
+        pub active: u64,
+        pub draining: u64,
+        pub offline: u64,
+        pub desktop_total: u64,
+        pub desktop_active: u64,
+        pub saas_total: u64,
+        pub saas_active: u64,
+    }
+
+    /// Live JSON snapshot for the Brainalytics Admin Console (`GET /v1/admin/analytics`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    pub struct AdminAnalyticsResponse {
+        pub generated_at_ms: u64,
+        pub uptime_seconds: u64,
+        /// `"pack"` or `"elsa_cells"`.
+        pub backend: String,
+        pub audit_healthy: bool,
+        pub totals: AnalyticsTotals,
+        pub routes: Vec<RouteMetricsSnapshot>,
+        pub packs: PackAnalyticsSummary,
+        pub cells: CellAnalyticsSummary,
+    }
 }
 
 // ---------------------------------------------------------------------------
