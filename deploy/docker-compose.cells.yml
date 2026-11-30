@@ -54,7 +54,7 @@ volumes:
   redis-data: {}
 
 x-cell: &cell
-  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:latest}
+  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:main}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]

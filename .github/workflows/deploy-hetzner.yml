@@ -28,7 +28,7 @@ on:
       elsa_image_tag:
         description: "tamma-elsa image tag on ghcr.io/tam-ma/tamma-elsa"
         required: true
-        default: "latest"
+        default: "main"
         type: string
       backend:
         description: "Workflow backend (elsa_cells for full stack, pack for gateway+redis only)"
@@ -95,7 +95,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           INPUT_BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
-          INPUT_ELSA_TAG: ${{ inputs.elsa_image_tag || 'latest' }}
+          INPUT_ELSA_TAG: ${{ inputs.elsa_image_tag || 'main' }}
           INPUT_BACKEND: ${{ inputs.backend || '' }}
           BOOTSTRAP_HOST: ${{ inputs.bootstrap_host || false }}
           DEFAULT_BACKEND: ${{ vars.TAMMA_BRAIN_BACKEND || 'elsa_cells' }}
