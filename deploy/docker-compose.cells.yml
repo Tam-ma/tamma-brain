@@ -102,7 +102,7 @@ services:
   # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound
   # ports on the Hetzner firewall. Enable with `--profile tunnel`.
   cloudflared:
-    image: cloudflare/cloudflared:2025.4.0
+    image: cloudflare/cloudflared:2026.11.2
     profiles: [tunnel]
     restart: unless-stopped
     read_only: true
