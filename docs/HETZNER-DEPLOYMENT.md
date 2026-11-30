@@ -33,20 +33,40 @@ pools (Desktop and SaaS) on Hetzner with Cloudflare in front.
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Step 1 — Provision one Hetzner server
+### Step 1 — Provision one Hetzner server (or let CI bootstrap it)
 
-Create a single **Ubuntu 24.04 (x86_64)** server in Hetzner Cloud (`console.hetzner.cloud` → `CPX31` or `CPX41`) or a Hetzner dedicated server (`robot.hetzner.com`), attach a Hetzner Firewall allowing only SSH from your IP (or Tailscale), and install Docker Engine + Compose plugin:
+Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot.hetzner.com` → e.g. `AX41`) or Hetzner Cloud (`console.hetzner.cloud` → `CPX31`/`CPX41`) with your SSH public key attached, and allow only SSH in the Hetzner firewall.
 
-```sh
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker "$USER"
-```
+### Step 2 — Automated CI deployment (recommended)
 
-### Step 2 — Create a Cloudflare Tunnel
+[`.github/workflows/deploy-hetzner.yml`](../.github/workflows/deploy-hetzner.yml) handles first-time host bootstrap (Docker Engine, `unattended-upgrades`, SSH-only UFW firewall), `.env` secret sync over SSH stdin (`0600`), image pulls, Docker Compose rollout, and `/readyz` verification.
+
+1. Create a **`production`** GitHub Environment in `Tam-ma/tamma-brain` (`Settings → Environments → production`) and add these secrets:
+
+   | Secret | Required | Description |
+   |---|---|---|
+   | `HETZNER_HOST` | yes | Server IPv4 address or hostname |
+   | `HETZNER_SSH_PRIVATE_KEY` | yes | Ed25519 private key authorized on the server |
+   | `HETZNER_SSH_HOST_KEY` | yes | Output of `ssh-keyscan -t ed25519 <HETZNER_HOST>` (pinned for `StrictHostKeyChecking=yes`) |
+   | `HETZNER_SSH_USER` / `HETZNER_SSH_PORT` | optional | Defaults to `root` / `22` |
+   | `TAMMA_BRAIN_SEAT_PUBKEYS` | yes | `tamma_brain_seat_pubkeys` from `tamma-desktop-web` `/.well-known/tamma-seat-keys.json` |
+   | `TAMMA_BRAIN_TOKEN_KEYS` | yes | `1:<base64url 32 random bytes>` |
+   | `TAMMA_BRAIN_WATERMARK_KEY` | yes | `<base64url >= 32 random bytes>` |
+   | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | yes | Hex SHA-256 of your `ADMIN_BEARER` |
+   | `REDIS_PASSWORD` | yes | Random hex password for Redis |
+   | `CELL_KEY_DESKTOP` / `CELL_KEY_SAAS` | for `elsa_cells` | Distinct base64url >= 32-byte HMAC service keys |
+   | `ELSA_DESKTOP_DB_PASSWORD` / `ELSA_SAAS_DB_PASSWORD` | for `elsa_cells` | Distinct Postgres passwords |
+   | `CLOUDFLARE_TUNNEL_TOKEN` | recommended | Token from Cloudflare Zero Trust → Tunnels (enables `--profile tunnel` automatically) |
+   | `GHCR_PULL_TOKEN` | optional | GitHub PAT (`read:packages`) if `tamma-elsa` is a private GHCR package |
+
+2. Run **Actions → Deploy Hetzner Docker Compose → Run workflow** with `environment: production` and **`bootstrap_host: true`** on the first run.
+3. Subsequent merges to `main` automatically trigger a rollout after `Release image` publishes the new `:sha-<short>` image.
+
+### Step 3 — Create the Cloudflare Tunnel (one-time)
 
 In **Cloudflare Zero Trust → Networks → Tunnels → Create a tunnel** (`Cloudflared`):
 
-1. Name the tunnel (e.g. `tamma-brain-prod`) and copy the **Tunnel Token** (`CLOUDFLARE_TUNNEL_TOKEN`).
+1. Name the tunnel (e.g. `tamma-brain-prod`) and store its **Tunnel Token** in the `CLOUDFLARE_TUNNEL_TOKEN` GitHub Environment secret.
 2. Add a **Public Hostname**:
    * Hostname: `brain.tamma.dev`
    * Service: `HTTP` → `gateway:8080`
@@ -55,9 +75,9 @@ In **Cloudflare Zero Trust → Networks → Tunnels → Create a tunnel** (`Clou
    * Add a cache-bypass rule for `/v1/*` (responses are per-seat).
    * Add rate-limiting rules for `/v1/devices/register` and `/v1/workflows/start`.
 
-### Step 3 — Generate `.env` secrets on the server
+### Manual fallback (without GitHub Actions)
 
-Clone `Tam-ma/tamma-brain` (or copy `deploy/docker-compose.cells.yml`) onto the VPS and create an untracked `0600` `.env` file next to `docker-compose.cells.yml`:
+If you prefer manual SSH setup instead of CI, install Docker (`curl -fsSL https://get.docker.com | sh`), copy `deploy/docker-compose.cells.yml`, and generate a `0600` `.env` file on the host:
 
 ```sh
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }

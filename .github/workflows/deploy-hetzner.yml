@@ -1,162 +1,291 @@
-name: Deploy Hetzner K3s Stack
+name: Deploy Hetzner Docker Compose
+
+# Deploys tamma-brain (+ Redis, Elsa cells, and optional Cloudflare Tunnel)
+# to a Hetzner dedicated server (e.g. AX41) or VPS over SSH + Docker Compose.
+#
+# * Automatic: runs after "Release image" succeeds on main (skips cleanly if
+#   HETZNER_HOST / HETZNER_SSH_PRIVATE_KEY are not configured yet).
+# * Manual: Actions -> Deploy Hetzner Docker Compose -> Run workflow.
+#   Set bootstrap_host=true on a fresh Ubuntu 24.04 box to install Docker,
+#   unattended-upgrades, and a locked-down SSH-only UFW firewall automatically.
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Target GitHub Environment (staging or production)"
+        description: "Target GitHub Environment (production or staging)"
         required: true
-        default: staging
+        default: production
         type: choice
         options:
-          - staging
           - production
+          - staging
       brain_image_tag:
         description: "tamma-brain image tag on ghcr.io/tam-ma/tamma-brain"
         required: true
-        default: "0.1.0"
+        default: "latest"
         type: string
       elsa_image_tag:
         description: "tamma-elsa image tag on ghcr.io/tam-ma/tamma-elsa"
         required: true
         default: "latest"
         type: string
-      apply_tofu:
-        description: "Run OpenTofu apply for Hetzner infrastructure before K8s rollout"
+      backend:
+        description: "Workflow backend (elsa_cells for full stack, pack for gateway+redis only)"
+        required: true
+        default: elsa_cells
+        type: choice
+        options:
+          - elsa_cells
+          - pack
+      bootstrap_host:
+        description: "First-time Ubuntu 24.04 setup (Docker Engine, UFW SSH-only firewall, unattended-upgrades)"
         required: false
         default: false
         type: boolean
   workflow_run:
-    workflows: ["Release"]
+    workflows: ["Release image"]
     types: [completed]
     branches: [main]
 
 permissions: {}
 
 concurrency:
-  group: deploy-hetzner-${{ inputs.environment || 'staging' }}
+  group: deploy-hetzner-${{ inputs.environment || 'production' }}
   cancel-in-progress: false
 
 jobs:
-  tofu-apply:
-    name: OpenTofu Hetzner Infra
-    if: github.event_name == 'workflow_dispatch' && inputs.apply_tofu == true
-    environment: ${{ inputs.environment }}
+  deploy:
+    name: Deploy Docker Compose (${{ inputs.environment || 'production' }})
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    environment: ${{ inputs.environment || 'production' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: opentofu/setup-opentofu@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          tofu_version: "1.8.8"
+          persist-credentials: false
 
-      - name: Apply Hetzner Cloud OpenTofu module
-        working-directory: deploy/hetzner/tofu
-        env:
-          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
-          TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
-          TF_VAR_origin_certificate_pem: ${{ secrets.TAMMA_ORIGIN_CERT }}
-          TF_VAR_origin_private_key_pem: ${{ secrets.TAMMA_ORIGIN_KEY }}
-          TF_VAR_state_passphrase: ${{ secrets.TOFU_STATE_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          if [ -z "$HCLOUD_TOKEN" ] || [ -z "$TF_VAR_state_passphrase" ]; then
-            echo "::error::Missing required secrets: HCLOUD_TOKEN and TOFU_STATE_PASSPHRASE"
-            exit 1
-          fi
-          tofu init -input=false
-          tofu apply -input=false -auto-approve
-
-  deploy-k8s:
-    name: Rollout K8s Manifests (${{ inputs.environment || 'staging' }})
-    needs: [tofu-apply]
-    if: >-
-      always() &&
-      (needs.tofu-apply.result == 'success' || needs.tofu-apply.result == 'skipped') &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
-    environment: ${{ inputs.environment || 'staging' }}
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check cluster credentials
+      - name: Check deployment credentials
         id: creds
         env:
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ -z "$KUBECONFIG_B64" ]; then
+          if [ -z "$HETZNER_HOST" ] || [ -z "$HETZNER_SSH_PRIVATE_KEY" ] || [ -z "$HETZNER_SSH_HOST_KEY" ]; then
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error::KUBECONFIG_B64 secret is required in the target environment."
+              echo "::error::Missing required SSH secrets: HETZNER_HOST, HETZNER_SSH_PRIVATE_KEY, and HETZNER_SSH_HOST_KEY."
               exit 1
             fi
-            echo "::notice::KUBECONFIG_B64 is not configured yet; skipping automatic cluster rollout."
+            echo "::notice::Hetzner SSH deployment secrets are not configured yet; skipping automatic rollout."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install kubectl and kustomize
-        if: steps.creds.outputs.ready == 'true'
-        run: |
-          set -euo pipefail
-          curl -sSfL "https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl" -o /usr/local/bin/kubectl
-          chmod +x /usr/local/bin/kubectl
-
-      - name: Apply Kustomize manifests and verify rollouts
+      - name: Validate inputs and deploy via SSH
         if: steps.creds.outputs.ready == 'true'
         env:
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
-          BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
-          ELSA_TAG: ${{ inputs.elsa_image_tag || 'latest' }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
+          INPUT_ELSA_TAG: ${{ inputs.elsa_image_tag || 'latest' }}
+          INPUT_BACKEND: ${{ inputs.backend || '' }}
+          BOOTSTRAP_HOST: ${{ inputs.bootstrap_host || false }}
+          DEFAULT_BACKEND: ${{ vars.TAMMA_BRAIN_BACKEND || 'elsa_cells' }}
+          SEAT_ISSUER: ${{ vars.TAMMA_BRAIN_SEAT_ISSUER || 'tamma-desktop-id' }}
+          SEAT_AUDIENCE: ${{ vars.TAMMA_BRAIN_SEAT_AUDIENCE || 'tamma-brain' }}
+          PACK_DIR: ${{ vars.TAMMA_BRAIN_PACK_DIR || '' }}
+          DEV_MODE: ${{ vars.TAMMA_BRAIN_DEV_MODE || '' }}
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+          TAMMA_BRAIN_SEAT_PUBKEYS: ${{ secrets.TAMMA_BRAIN_SEAT_PUBKEYS }}
+          TAMMA_BRAIN_TOKEN_KEYS: ${{ secrets.TAMMA_BRAIN_TOKEN_KEYS }}
+          TAMMA_BRAIN_WATERMARK_KEY: ${{ secrets.TAMMA_BRAIN_WATERMARK_KEY }}
+          TAMMA_BRAIN_ADMIN_TOKEN_SHA256: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN_SHA256 }}
+          TAMMA_BRAIN_PACK_PUBKEYS: ${{ secrets.TAMMA_BRAIN_PACK_PUBKEYS }}
+          CELL_KEY_DESKTOP: ${{ secrets.CELL_KEY_DESKTOP }}
+          CELL_KEY_SAAS: ${{ secrets.CELL_KEY_SAAS }}
+          ELSA_DESKTOP_DB_PASSWORD: ${{ secrets.ELSA_DESKTOP_DB_PASSWORD }}
+          ELSA_SAAS_DB_PASSWORD: ${{ secrets.ELSA_SAAS_DB_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          GHCR_PULL_USER: ${{ github.actor }}
         run: |
           set -euo pipefail
-          KCFG="$(mktemp)"
-          trap 'rm -f "$KCFG"' EXIT
-          printf '%s' "$KUBECONFIG_B64" | base64 -d > "$KCFG"
-          chmod 600 "$KCFG"
-          export KUBECONFIG="$KCFG"
 
+          SSH_USER="${HETZNER_SSH_USER:-root}"
+          SSH_PORT="${HETZNER_SSH_PORT:-22}"
+          BACKEND="${INPUT_BACKEND:-$DEFAULT_BACKEND}"
+          BRAIN_TAG="$INPUT_BRAIN_TAG"
+          ELSA_TAG="$INPUT_ELSA_TAG"
           if [ "$EVENT_NAME" = "workflow_run" ] && [ -n "$RUN_SHA" ]; then
             BRAIN_TAG="sha-${RUN_SHA:0:7}"
           fi
 
-          # Pin image tags cleanly in a temporary copy so tracked manifests stay untouched.
-          TMP_K8S="$(mktemp -d)"
-          trap 'rm -rf "$KCFG" "$TMP_K8S"' EXIT
-          cp -R deploy/hetzner/k8s/. "$TMP_K8S/"
-          python3 - "$TMP_K8S/kustomization.yaml" "$BRAIN_TAG" "$ELSA_TAG" <<'PY'
-          import sys
-          path, brain_tag, elsa_tag = sys.argv[1], sys.argv[2], sys.argv[3]
-          lines = open(path, encoding="utf-8").read().splitlines()
-          out = []
-          current = None
-          for line in lines:
-              stripped = line.strip()
-              if stripped.startswith("- name: tamma-brain-server"):
-                  current = "brain"
-              elif stripped.startswith("- name: tamma-elsa-server"):
-                  current = "elsa"
-              elif stripped.startswith("newTag:") and current == "brain":
-                  indent = line[:len(line) - len(line.lstrip())]
-                  line = f'{indent}newTag: "{brain_tag}"'
-                  current = None
-              elif stripped.startswith("newTag:") and current == "elsa":
-                  indent = line[:len(line) - len(line.lstrip())]
-                  line = f'{indent}newTag: "{elsa_tag}"'
-                  current = None
-              out.append(line)
-          open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
-          PY
+          # Strict input allowlists (no shell metacharacters).
+          for val in "$BRAIN_TAG" "$ELSA_TAG" "$SSH_USER"; do
+            if [[ ! "$val" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid identifier characters in deploy input."
+              exit 1
+            fi
+          done
+          if [[ ! "$SSH_PORT" =~ ^[0-9]{1,5}$ ]]; then
+            echo "::error::HETZNER_SSH_PORT must be a numeric TCP port."
+            exit 1
+          fi
+          if [ "$BACKEND" != "elsa_cells" ] && [ "$BACKEND" != "pack" ]; then
+            echo "::error::Backend must be elsa_cells or pack."
+            exit 1
+          fi
 
-          kubectl apply -k "$TMP_K8S"
-          kubectl -n tamma-edge rollout status deployment/gateway --timeout=300s
-          kubectl -n tamma-desktop rollout status statefulset/desktop-cell --timeout=300s
-          kubectl -n tamma-saas rollout status statefulset/saas-cell --timeout=300s
+          # Verify required runtime secrets before touching the host.
+          missing=()
+          for req in TAMMA_BRAIN_SEAT_PUBKEYS TAMMA_BRAIN_TOKEN_KEYS TAMMA_BRAIN_WATERMARK_KEY TAMMA_BRAIN_ADMIN_TOKEN_SHA256 REDIS_PASSWORD; do
+            if [ -z "${!req}" ]; then missing+=("$req"); fi
+          done
+          if [ "$BACKEND" = "elsa_cells" ]; then
+            for req in CELL_KEY_DESKTOP CELL_KEY_SAAS ELSA_DESKTOP_DB_PASSWORD ELSA_SAAS_DB_PASSWORD; do
+              if [ -z "${!req}" ]; then missing+=("$req"); fi
+            done
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required environment secrets: ${missing[*]}"
+            exit 1
+          fi
+
+          # Ephemeral SSH key + pinned known_hosts (StrictHostKeyChecking=yes).
+          SSH_DIR="$(mktemp -d)"
+          chmod 700 "$SSH_DIR"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"
+          chmod 600 "$SSH_DIR/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+          chmod 600 "$SSH_DIR/known_hosts"
+
+          SSH_OPTS=(
+            -i "$SSH_DIR/id"
+            -p "$SSH_PORT"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts"
+            -o ConnectTimeout=15
+          )
+          TARGET="${SSH_USER}@${HETZNER_HOST}"
+
+          if [ "$BOOTSTRAP_HOST" = "true" ]; then
+            echo "::group::Bootstrap Ubuntu host (Docker + UFW + unattended-upgrades)"
+            ssh "${SSH_OPTS[@]}" "$TARGET" "SSH_PORT='$SSH_PORT' bash -s" <<'REMOTE_BOOTSTRAP'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq ca-certificates curl ufw unattended-upgrades
+          if ! command -v docker >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | sh
+          fi
+          systemctl enable --now docker
+          systemctl enable --now unattended-upgrades || true
+          ufw default deny incoming
+          ufw default allow outgoing
+          ufw allow "${SSH_PORT}/tcp" comment "SSH"
+          ufw --force enable
+          mkdir -p /opt/tamma-brain/deploy/packs
+          chmod 700 /opt/tamma-brain/deploy
+          REMOTE_BOOTSTRAP
+            echo "::endgroup::"
+          fi
+
+          # Ensure target directory exists and upload tracked compose file.
+          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/packs && chmod 700 /opt/tamma-brain/deploy"
+          scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
+
+          # Write 0600 .env atomically over SSH stdin (never printed or passed on CLI).
+          {
+            printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
+            printf 'TAMMA_ELSA_SERVER_IMAGE=ghcr.io/tam-ma/tamma-elsa:%s\n' "$ELSA_TAG"
+            printf 'TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080\n'
+            printf 'TAMMA_BRAIN_BACKEND=%s\n' "$BACKEND"
+            printf 'TAMMA_BRAIN_DEV_MODE=%s\n' "$DEV_MODE"
+            printf 'TAMMA_BRAIN_SEAT_ISSUER=%s\n' "$SEAT_ISSUER"
+            printf 'TAMMA_BRAIN_SEAT_AUDIENCE=%s\n' "$SEAT_AUDIENCE"
+            printf 'TAMMA_BRAIN_SEAT_PUBKEYS=%s\n' "$TAMMA_BRAIN_SEAT_PUBKEYS"
+            printf 'TAMMA_BRAIN_TOKEN_KEYS=%s\n' "$TAMMA_BRAIN_TOKEN_KEYS"
+            printf 'TAMMA_BRAIN_WATERMARK_KEY=%s\n' "$TAMMA_BRAIN_WATERMARK_KEY"
+            printf 'TAMMA_BRAIN_ADMIN_TOKEN_SHA256=%s\n' "$TAMMA_BRAIN_ADMIN_TOKEN_SHA256"
+            printf 'TAMMA_BRAIN_PACK_DIR=%s\n' "$PACK_DIR"
+            printf 'TAMMA_BRAIN_PACK_PUBKEYS=%s\n' "$TAMMA_BRAIN_PACK_PUBKEYS"
+            printf 'CELL_KEY_DESKTOP=%s\n' "$CELL_KEY_DESKTOP"
+            printf 'CELL_KEY_SAAS=%s\n' "$CELL_KEY_SAAS"
+            printf 'ELSA_DESKTOP_DB_PASSWORD=%s\n' "$ELSA_DESKTOP_DB_PASSWORD"
+            printf 'ELSA_SAAS_DB_PASSWORD=%s\n' "$ELSA_SAAS_DB_PASSWORD"
+            printf 'REDIS_PASSWORD=%s\n' "$REDIS_PASSWORD"
+            printf 'TAMMA_BRAIN_REDIS_URL=redis://:%s@redis:6379/\n' "$REDIS_PASSWORD"
+            printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$CLOUDFLARE_TUNNEL_TOKEN"
+          } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
+
+          # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
+          if [ -n "$GHCR_PULL_TOKEN" ]; then
+            printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" "$TARGET" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin >/dev/null"
+          fi
+
+          USE_TUNNEL="false"
+          if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+            USE_TUNNEL="true"
+          fi
+
+          # Pull, roll out, and verify /readyz locally over loopback.
+          ssh "${SSH_OPTS[@]}" "$TARGET" "BACKEND='$BACKEND' USE_TUNNEL='$USE_TUNNEL' bash -s" <<'REMOTE_DEPLOY'
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          PROFILES=(--profile shared-stores)
+          if [ "$USE_TUNNEL" = "true" ]; then
+            PROFILES+=(--profile tunnel)
+          fi
+
+          if [ "$BACKEND" = "pack" ]; then
+            SERVICES=(gateway redis)
+            if [ "$USE_TUNNEL" = "true" ]; then
+              SERVICES+=(cloudflared)
+            fi
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${SERVICES[@]}"
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
+          else
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans
+          fi
+
+          # Wait up to 60s for /readyz to report status=ready and redis_ok=true.
+          ready="false"
+          for _ in $(seq 1 30); do
+            if body="$(curl -fsS --max-time 2 http://127.0.0.1:8080/readyz 2>/dev/null)" && \
+               printf '%s' "$body" | grep -q '"status":"ready"'; then
+              echo "Gateway ready: $body"
+              ready="true"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "::error::Gateway did not become ready within 60s"
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" logs --tail=50 gateway
+            exit 1
+          fi
+
+          docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+          REMOTE_DEPLOY

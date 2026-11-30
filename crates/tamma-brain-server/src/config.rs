@@ -288,6 +288,7 @@ impl ServerConfig {
             None => return Err("TAMMA_BRAIN_WATERMARK_KEY is required outside dev mode".into()),
         };
 
+        let is_elsa_cells = var("TAMMA_BRAIN_BACKEND").as_deref() == Some("elsa_cells");
         let pack_keys = match var("TAMMA_BRAIN_PACK_PUBKEYS") {
             Some(list) => parse_pubkeys(&list).map_err(|e| e.to_string())?,
             None => Vec::new(),
@@ -296,7 +297,7 @@ impl ServerConfig {
         let initial_pack = match &pack_dir {
             Some(dir) => load_signed_pack_dir(dir, &pack_keys)
                 .map_err(|e| format!("failed to load signed pack: {e:?}"))?,
-            None if dev => CompiledPack::reference().map_err(|e| e.to_string())?,
+            None if dev || is_elsa_cells => CompiledPack::reference().map_err(|e| e.to_string())?,
             None => return Err("TAMMA_BRAIN_PACK_DIR is required outside dev mode".into()),
         };
 
