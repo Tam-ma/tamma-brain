@@ -66,7 +66,7 @@ x-cell: &cell
 
 services:
   gateway:
-    image: ${TAMMA_BRAIN_IMAGE:-ghcr.io/tam-ma/tamma-brain:0.1.0}
+    image: ${TAMMA_BRAIN_IMAGE:-ghcr.io/tam-ma/tamma-brain:latest}
     restart: unless-stopped
     read_only: true
     security_opt: ["no-new-privileges:true"]
@@ -74,19 +74,22 @@ services:
     networks: [edge, cells-desktop, cells-saas, state]
     environment:
       TAMMA_BRAIN_ADDR: 0.0.0.0:8080
+      TAMMA_BRAIN_DEV_MODE: ${TAMMA_BRAIN_DEV_MODE:-}
       # Empty = in-memory stores. See the shared-stores profile below.
       TAMMA_BRAIN_REDIS_URL: ${TAMMA_BRAIN_REDIS_URL:-}
       TAMMA_BRAIN_REDIS_PREFIX: ${TAMMA_BRAIN_REDIS_PREFIX:-tamma:brain:v1}
-      TAMMA_BRAIN_BACKEND: elsa_cells
+      TAMMA_BRAIN_BACKEND: ${TAMMA_BRAIN_BACKEND:-elsa_cells}
+      TAMMA_BRAIN_SEAT_ISSUER: ${TAMMA_BRAIN_SEAT_ISSUER:-tamma-desktop-id}
+      TAMMA_BRAIN_SEAT_AUDIENCE: ${TAMMA_BRAIN_SEAT_AUDIENCE:-tamma-brain}
       TAMMA_BRAIN_SEAT_PUBKEYS: ${TAMMA_BRAIN_SEAT_PUBKEYS:?set in .env}
       TAMMA_BRAIN_TOKEN_KEYS: ${TAMMA_BRAIN_TOKEN_KEYS:?set in .env}
       TAMMA_BRAIN_TOKEN_ACTIVE_KID: "1"
       TAMMA_BRAIN_WATERMARK_KEY: ${TAMMA_BRAIN_WATERMARK_KEY:?set in .env}
       TAMMA_BRAIN_ADMIN_TOKEN_SHA256: ${TAMMA_BRAIN_ADMIN_TOKEN_SHA256:?set in .env}
-      TAMMA_BRAIN_PACK_DIR: /packs
+      TAMMA_BRAIN_PACK_DIR: ${TAMMA_BRAIN_PACK_DIR:-}
       TAMMA_BRAIN_PACK_PUBKEYS: ${TAMMA_BRAIN_PACK_PUBKEYS:-}
-      TAMMA_BRAIN_CELL_KEY_DESKTOP: ${CELL_KEY_DESKTOP:?set in .env}
-      TAMMA_BRAIN_CELL_KEY_SAAS: ${CELL_KEY_SAAS:?set in .env}
+      TAMMA_BRAIN_CELL_KEY_DESKTOP: ${CELL_KEY_DESKTOP:-}
+      TAMMA_BRAIN_CELL_KEY_SAAS: ${CELL_KEY_SAAS:-}
       TAMMA_BRAIN_CELLS_DESKTOP: desktop-cell-1=http://desktop-cell-1:8080,desktop-cell-2=http://desktop-cell-2:8080
       TAMMA_BRAIN_CELLS_SAAS: saas-cell-1=http://saas-cell-1:8080,saas-cell-2=http://saas-cell-2:8080
       TAMMA_BRAIN_CELL_H2C: "1"
