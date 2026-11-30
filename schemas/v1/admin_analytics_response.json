@@ -1,0 +1,306 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdminAnalyticsResponse",
+  "description": "Live JSON snapshot for the Brainalytics Admin Console (`GET /v1/admin/analytics`).",
+  "type": "object",
+  "required": [
+    "audit_healthy",
+    "backend",
+    "cells",
+    "generated_at_ms",
+    "packs",
+    "routes",
+    "totals",
+    "uptime_seconds"
+  ],
+  "properties": {
+    "audit_healthy": {
+      "type": "boolean"
+    },
+    "backend": {
+      "description": "`\"pack\"` or `\"elsa_cells\"`.",
+      "type": "string"
+    },
+    "cells": {
+      "$ref": "#/definitions/CellAnalyticsSummary"
+    },
+    "generated_at_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "packs": {
+      "$ref": "#/definitions/PackAnalyticsSummary"
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RouteMetricsSnapshot"
+      }
+    },
+    "totals": {
+      "$ref": "#/definitions/AnalyticsTotals"
+    },
+    "uptime_seconds": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "AnalyticsTotals": {
+      "description": "Aggregate request, workload, security and audit counters (zero PII).",
+      "type": "object",
+      "required": [
+        "anomaly_blocked",
+        "audit_dropped",
+        "audit_written",
+        "auth_failures",
+        "cell_failures",
+        "children_spawned",
+        "devices_revoked",
+        "entitlement_denied",
+        "idempotent_replays",
+        "rate_limited",
+        "requests_total",
+        "runs_started",
+        "status_2xx",
+        "status_4xx",
+        "status_5xx"
+      ],
+      "properties": {
+        "anomaly_blocked": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "audit_dropped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "audit_written": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "auth_failures": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "cell_failures": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "children_spawned": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "devices_revoked": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "entitlement_denied": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "idempotent_replays": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "rate_limited": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "requests_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "runs_started": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status_2xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status_4xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status_5xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "CellAnalyticsSummary": {
+      "description": "Summary of registered Elsa cells by status and pool.",
+      "type": "object",
+      "required": [
+        "active",
+        "desktop_active",
+        "desktop_total",
+        "draining",
+        "offline",
+        "saas_active",
+        "saas_total",
+        "total"
+      ],
+      "properties": {
+        "active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "desktop_active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "desktop_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "draining": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "offline": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "saas_active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "saas_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PackAnalyticsSummary": {
+      "description": "Summary of loaded playbook packs by lifecycle state.",
+      "type": "object",
+      "required": [
+        "active",
+        "canary",
+        "draining",
+        "retired",
+        "total"
+      ],
+      "properties": {
+        "active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "active_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "canary": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "draining": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "retired": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "RouteMetricsSnapshot": {
+      "description": "Per-route volume and bucket-estimated latency percentiles (in ms).",
+      "type": "object",
+      "required": [
+        "avg_ms",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "route",
+        "status_2xx",
+        "status_4xx",
+        "status_5xx",
+        "total"
+      ],
+      "properties": {
+        "avg_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "p50_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "p95_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "p99_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "route": {
+          "type": "string"
+        },
+        "status_2xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status_4xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status_5xx": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}

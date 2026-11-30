@@ -57,6 +57,10 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
             schema_for!(v1::admin::AdminDrainCellRequest),
         ),
         (
+            "admin_analytics_response",
+            schema_for!(v1::admin::AdminAnalyticsResponse),
+        ),
+        (
             "internal_cell_start_request",
             schema_for!(v1::internal::InternalCellStartRequest),
         ),

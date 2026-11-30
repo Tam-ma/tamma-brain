@@ -5,6 +5,8 @@
 //! The registry then swaps in a new state atomically, so a rejected update
 //! never disturbs live traffic.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use tamma_brain_core::{
     pack::{load_signed_pack_dir, verify_wire_bundle},
@@ -12,13 +14,15 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     admin::{
-        AdminCellListResponse, AdminDrainCellRequest, AdminRegisterCellRequest, PackListResponse,
-        PackVersionRequest, PublishPackRequest,
+        AdminAnalyticsResponse, AdminCellListResponse, AdminDrainCellRequest,
+        AdminRegisterCellRequest, CellAnalyticsSummary, CellStatus, PackAnalyticsSummary,
+        PackListResponse, PackState, PackVersionRequest, PublishPackRequest,
     },
-    ErrorCode,
+    CellPool, ErrorCode,
 };
 
 use crate::{
+    backend::BackendKind,
     error::ApiError,
     extract::{Admin, WireJson},
     state::AppState,
@@ -132,4 +136,91 @@ pub async fn offline_cell(
     let info = st.cells.set_offline(&req.cell_id)?;
     tracing::warn!(cell_id = %info.cell_id, pool = info.pool.as_str(), "cell offline");
     Ok(cell_list(&st))
+}
+
+// ---------------------------------------------------------------------------
+// Brainalytics JSON snapshot
+// ---------------------------------------------------------------------------
+
+/// Live analytics snapshot for the Brainalytics Admin Console.
+/// Re-syncs cells best-effort so a Redis hiccup never blocks observability.
+pub async fn analytics(State(st): State<AppState>, _: Admin) -> Json<AdminAnalyticsResponse> {
+    if let Err(e) = st.cells.sync_from_registry() {
+        tracing::warn!(error = %e, "cell registry sync failed during analytics snapshot");
+    }
+    let audit_stats = st.audit.stats();
+    let (uptime_seconds, totals, routes) = st.metrics.snapshot(
+        audit_stats.written.load(Relaxed),
+        audit_stats.dropped.load(Relaxed),
+    );
+
+    let pack_list = st.engine.registry().list();
+    let mut packs = PackAnalyticsSummary {
+        total: pack_list.packs.len() as u64,
+        active: 0,
+        canary: 0,
+        draining: 0,
+        retired: 0,
+        active_version: None,
+    };
+    for p in &pack_list.packs {
+        match p.state {
+            PackState::Active => {
+                packs.active += 1;
+                packs.active_version = Some(p.pack_version.clone());
+            }
+            PackState::Canary => packs.canary += 1,
+            PackState::Draining => packs.draining += 1,
+            PackState::Retired => packs.retired += 1,
+        }
+    }
+
+    let cell_list = st.cells.list_cells();
+    let mut cells = CellAnalyticsSummary {
+        total: cell_list.len() as u64,
+        active: 0,
+        draining: 0,
+        offline: 0,
+        desktop_total: 0,
+        desktop_active: 0,
+        saas_total: 0,
+        saas_active: 0,
+    };
+    for c in &cell_list {
+        match c.status {
+            CellStatus::Active => cells.active += 1,
+            CellStatus::Draining => cells.draining += 1,
+            CellStatus::Offline => cells.offline += 1,
+        }
+        match c.pool {
+            CellPool::Desktop => {
+                cells.desktop_total += 1;
+                if c.status == CellStatus::Active {
+                    cells.desktop_active += 1;
+                }
+            }
+            CellPool::Saas => {
+                cells.saas_total += 1;
+                if c.status == CellStatus::Active {
+                    cells.saas_active += 1;
+                }
+            }
+        }
+    }
+
+    let backend = match st.backend.kind() {
+        BackendKind::Pack => "pack",
+        BackendKind::ElsaCells => "elsa_cells",
+    };
+
+    Json(AdminAnalyticsResponse {
+        generated_at_ms: st.now(),
+        uptime_seconds,
+        backend: backend.to_string(),
+        audit_healthy: st.audit.is_healthy(),
+        totals,
+        routes,
+        packs,
+        cells,
+    })
 }

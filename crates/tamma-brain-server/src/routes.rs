@@ -54,6 +54,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let admin_api = Router::new()
+        .route("/v1/admin/analytics", get(admin::analytics))
         .route("/v1/admin/packs", get(admin::list))
         .route("/v1/admin/packs/publish", post(admin::publish))
         .route("/v1/admin/packs/activate", post(admin::activate))
