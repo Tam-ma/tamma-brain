@@ -27,5 +27,5 @@ images:
     newName: ghcr.io/tam-ma/tamma-brain
     newTag: "0.1.0"
   - name: tamma-elsa-server
-    newName: ghcr.io/tam-ma/tamma-elsa-server
-    newTag: "0.1.0"
+    newName: ghcr.io/tam-ma/tamma-elsa
+    newTag: "latest"

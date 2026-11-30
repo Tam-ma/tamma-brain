@@ -23,7 +23,12 @@
 # Without TAMMA_BRAIN_REDIS_URL the gateway uses in-memory stores (single
 # replica only). With it, the gateway refuses to start if Redis is down.
 #
-# `tamma-elsa-server` is the .NET Tamma.ElsaServer image built from Tam-ma/tamma.
+# Optional Cloudflare Tunnel (recommended on a single Hetzner VPS — zero open
+# inbound ports): start with `--profile tunnel` and set
+#
+#   CLOUDFLARE_TUNNEL_TOKEN=<token from Cloudflare Zero Trust → Tunnels>
+#
+# `tamma-elsa` is the .NET Tamma.ElsaServer image published from Tam-ma/tamma.
 
 name: tamma-cells
 
@@ -49,7 +54,7 @@ volumes:
   redis-data: {}
 
 x-cell: &cell
-  image: ${TAMMA_ELSA_SERVER_IMAGE:-tamma-elsa-server:latest}
+  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:latest}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]
@@ -61,11 +66,11 @@ x-cell: &cell
 
 services:
   gateway:
-    image: ${TAMMA_BRAIN_IMAGE:-tamma-brain-server:latest}
+    image: ${TAMMA_BRAIN_IMAGE:-ghcr.io/tam-ma/tamma-brain:0.1.0}
     restart: unless-stopped
     read_only: true
     security_opt: ["no-new-privileges:true"]
-    ports: ["8080:8080"]
+    ports: ["${TAMMA_BRAIN_HOST_BIND:-127.0.0.1:8080}:8080"]
     networks: [edge, cells-desktop, cells-saas, state]
     environment:
       TAMMA_BRAIN_ADDR: 0.0.0.0:8080
@@ -89,6 +94,21 @@ services:
       TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS: "1000"
     volumes:
       - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
+
+  # -------------------------------------------------------- Cloudflare Tunnel
+  # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound
+  # ports on the Hetzner firewall. Enable with `--profile tunnel`.
+  cloudflared:
+    image: cloudflare/cloudflared:2025.4.0
+    profiles: [tunnel]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on: [gateway]
 
   # ------------------------------------------------------------ Shared stores
   # DPoP replay ids, idempotency, devices and tenant→cell pins for every
