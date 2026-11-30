@@ -16,7 +16,9 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design and
 [`docs/CELL-ARCHITECTURE.md`](docs/CELL-ARCHITECTURE.md) for the cell topology and the
 `/internal/brain/v1/*` contract. [`docs/HETZNER-DEPLOYMENT.md`](docs/HETZNER-DEPLOYMENT.md)
-covers the automated Hetzner Cloud deployment (`deploy/hetzner/`).
+covers deploying on Hetzner (recommended single-VPS Docker Compose + Cloudflare Tunnel
+in `deploy/docker-compose.cells.yml`, plus optional multi-node OpenTofu/K3s reference
+manifests in `deploy/hetzner/`).
 
 ## Workspace
 

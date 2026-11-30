@@ -17,9 +17,9 @@ on:
         default: "0.1.0"
         type: string
       elsa_image_tag:
-        description: "tamma-elsa-server image tag on ghcr.io/tam-ma/tamma-elsa-server"
+        description: "tamma-elsa image tag on ghcr.io/tam-ma/tamma-elsa"
         required: true
-        default: "0.1.0"
+        default: "latest"
         type: string
       apply_tofu:
         description: "Run OpenTofu apply for Hetzner infrastructure before K8s rollout"
@@ -57,12 +57,12 @@ jobs:
         env:
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
           TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
-          TF_VAR_origin_cert_pem: ${{ secrets.TAMMA_ORIGIN_CERT }}
-          TF_VAR_origin_key_pem: ${{ secrets.TAMMA_ORIGIN_KEY }}
-          TF_ENCRYPTION_PASSPHRASE: ${{ secrets.TOFU_STATE_PASSPHRASE }}
+          TF_VAR_origin_certificate_pem: ${{ secrets.TAMMA_ORIGIN_CERT }}
+          TF_VAR_origin_private_key_pem: ${{ secrets.TAMMA_ORIGIN_KEY }}
+          TF_VAR_state_passphrase: ${{ secrets.TOFU_STATE_PASSPHRASE }}
         run: |
           set -euo pipefail
-          if [ -z "$HCLOUD_TOKEN" ] || [ -z "$TF_ENCRYPTION_PASSPHRASE" ]; then
+          if [ -z "$HCLOUD_TOKEN" ] || [ -z "$TF_VAR_state_passphrase" ]; then
             echo "::error::Missing required secrets: HCLOUD_TOKEN and TOFU_STATE_PASSPHRASE"
             exit 1
           fi
