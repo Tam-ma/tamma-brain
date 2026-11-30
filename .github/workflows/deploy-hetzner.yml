@@ -61,6 +61,7 @@ jobs:
     environment: ${{ inputs.environment || 'production' }}
     permissions:
       contents: read
+      packages: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -118,7 +119,7 @@ jobs:
           ELSA_SAAS_DB_PASSWORD: ${{ secrets.ELSA_SAAS_DB_PASSWORD }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
-          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
           GHCR_PULL_USER: ${{ github.actor }}
         run: |
           set -euo pipefail
@@ -254,6 +255,12 @@ jobs:
           PROFILES=(--profile shared-stores)
           if [ "$USE_TUNNEL" = "true" ]; then
             PROFILES+=(--profile tunnel)
+          fi
+
+          # Start Cloudflare Tunnel early (public image) so edge connectivity is live immediately.
+          if [ "$USE_TUNNEL" = "true" ]; then
+            docker compose -f docker-compose.cells.yml --profile tunnel pull cloudflared
+            docker compose -f docker-compose.cells.yml --profile tunnel up -d --no-deps cloudflared
           fi
 
           if [ "$BACKEND" = "pack" ]; then
