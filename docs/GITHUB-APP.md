@@ -262,7 +262,8 @@ The app settings the owner enters:
 * Callback URL `https://brain.tamma.dev/v2/github/callback`, wildcard matching
   off. No other callback URLs.
 * "Request user authorization (OAuth) during installation" **on**, so the
-  setup URL is unused. "Expire user authorization tokens" on. Device flow off.
+  setup URL is unused. "Redirect on update" on. "Expire user authorization
+  tokens" on. Device flow off.
 * Permissions, all read-only: Metadata, Issues, Pull requests, Checks, Actions.
   Contents: none.
 * Events: `issues`, `issue_comment`, `sub_issues`, `issue_dependencies`,
@@ -323,8 +324,11 @@ seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>
    `docker compose -f /opt/tamma-brain/deploy/docker-compose.cells.yml logs gateway | grep -c '<a word from the issue title>'`
    → `0`.
 9. **Remove a repo.** In the installation settings, remove the test repo from
-   the selection. The seat gets an `installation_repositories` event with
-   `repos_removed`; new activity in that repo no longer queues events.
+   the selection. GitHub redirects to the callback with
+   `setup_action=update`, and the browser shows **Updated**. The seat gets an
+   `installation_repositories` event with `repos_removed`; new activity in that
+   repo no longer queues events. Opening that update URL again with no code
+   shows **Connect from Tamma Desktop**.
 10. **Uninstall.** Uninstall the app. The seat gets an `installation`
     `deleted` event; `POST /v2/github/bindings` for it now answers `403`.
 11. **Account deletion.** `POST /v1/seats/erase` (admin) for the test seat
