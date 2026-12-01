@@ -1,0 +1,99 @@
+# Backups and restore
+
+The Hetzner host keeps three stateful stores. They are backed up off the box
+every night.
+
+| Store | What it holds | Backup object |
+|---|---|---|
+| `elsa-desktop-db` (PostgreSQL 16) | Desktop-pool Elsa cell: workflow definitions, instances, bookmarks | `elsa-desktop.pgdump.gz.age` |
+| `elsa-saas-db` (PostgreSQL 16) | SaaS-pool Elsa cell | `elsa-saas.pgdump.gz.age` |
+| `redis` (7.4) | Gateway state: devices, seats, revocations, run state | `redis.rdb.gz.age` |
+
+## How it works
+
+- **`.github/workflows/backup.yml`** runs nightly at 02:30 UTC, and can also be
+  run by hand. Over SSH it does three things:
+  - Runs `pg_dump -Fc` in each cell's database container.
+  - Runs Redis `BGSAVE`, waits for it, then copies `dump.rdb`.
+  - Gzips each dump and encrypts it with [age](https://age-encryption.org) to the
+    public key `age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r`.
+    This happens **on the server**, so plaintext never leaves the host. The
+    server never holds the private key.
+
+  The runner then copies the encrypted files and checks each one's size and
+  SHA-256 against the server's. It uploads them to R2 and reads each one back
+  to compare. Any mismatch, a missing store, or a file that is too small fails
+  the run.
+- **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
+  jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
+  objects after **30 days**.
+- **Key:** the age private key exists only as the GitHub secret
+  `BACKUP_AGE_PRIVATE_KEY` (tamma-brain, environment `production`). Never put it
+  on the server.
+- **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
+  and can also be run by hand with an optional `date`. It downloads the newest
+  backup, decrypts it, and restores it into throwaway Postgres and Redis
+  containers on the runner (`--network none`). It then checks that:
+  - the Elsa tables exist;
+  - Redis loaded the RDB.
+
+  It never contacts production.
+
+## Restoring production
+
+Pick the backup date first. A restore brings back data **up to 30 days old**,
+so see "After a restore" below.
+
+1. **Download and decrypt** on a trusted machine (not the server). Use the
+   private key from the secret's owner, never a copy on disk that outlives this.
+   ```sh
+   for o in elsa-desktop.pgdump elsa-saas.pgdump redis.rdb; do
+     wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
+     age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
+   done
+   ```
+2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
+   cells, and leave the databases and Redis running:
+   ```sh
+   docker compose -f docker-compose.cells.yml stop gateway desktop-cell-1 saas-cell-1
+   ```
+   Use `docker compose ps` for the exact cell service names.
+3. **Restore each Postgres.** Copy the dump to the host, then:
+   ```sh
+   c=$(docker compose -f docker-compose.cells.yml ps -q elsa-desktop-db)
+   docker exec -i "$c" pg_restore -U elsa -d elsa --clean --if-exists --no-owner --exit-on-error < elsa-desktop.pgdump
+   ```
+   Repeat for `elsa-saas-db` with `elsa-saas.pgdump`.
+4. **Restore Redis.** Remove the AOF so Redis starts from the snapshot. Redis 7
+   with `appendonly yes` and no AOF loads `dump.rdb` and then writes a new AOF
+   from it.
+   ```sh
+   docker compose -f docker-compose.cells.yml stop redis
+   v=$(docker volume ls -q | grep redis-data)
+   docker run --rm -v "$v:/data" -v "$PWD:/in:ro" alpine sh -c \
+     'rm -rf /data/appendonlydir && cp /in/redis.rdb /data/dump.rdb && chown 999:999 /data/dump.rdb'
+   docker compose -f docker-compose.cells.yml --profile shared-stores up -d redis
+   docker compose -f docker-compose.cells.yml logs redis | grep -E 'DB loaded|AOF'
+   ```
+   Check the key count against the restore test's figure for that date:
+   `REDISCLI_AUTH=... redis-cli DBSIZE` inside the container. Read the password
+   from `/run/redis/auth.conf`, and never paste it into a shell history.
+5. **Start everything** with the normal deploy (**Deploy Hetzner Docker
+   Compose**), or with `docker compose ... up -d`. Check `/healthz` and run a
+   Desktop probe.
+
+## After a restore
+
+The restored data can be up to 30 days old, which is older than the retention
+the host normally enforces. So re-run the sweeps right after a restore:
+
+- the **48-hour Elsa run-data sweep**, in each cell. Finished runs older than
+  48 hours must go again.
+- the **30-day log retention** (#16).
+
+Until they run, the host holds data past policy. Run them before reopening
+traffic if you can.
+
+Seats and devices revoked after the backup was taken come back as active in
+Redis. Re-apply recent revocations from the sign-in service after a Redis
+restore.

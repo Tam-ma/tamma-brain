@@ -1,0 +1,171 @@
+name: Backup Hetzner stores
+
+# Nightly off-box backup of the Hetzner host's stateful stores:
+#   - each Elsa cell's PostgreSQL (desktop, saas): pg_dump custom format
+#   - the gateway's Redis: BGSAVE, then the RDB file
+# Each dump is gzipped and encrypted with age ON THE SERVER, to the public key
+# below; the server never sees the private key and plaintext never leaves it.
+# The runner copies the encrypted files, checks their size and hash, uploads
+# them to R2 (tamma-backups, EU jurisdiction, 30-day expiry) and reads each
+# one back to confirm.
+#
+# Restore: docs/BACKUPS.md. Weekly restore test: backup-restore-test.yml.
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-hetzner
+  cancel-in-progress: false
+
+env:
+  # Public key only. The private key is BACKUP_AGE_PRIVATE_KEY (production env).
+  AGE_RECIPIENT: age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r
+  BUCKET: tamma-backups
+  WRANGLER: npx --yes wrangler@4.169.1
+
+jobs:
+  backup:
+    name: Dump, encrypt, upload
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up SSH
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HETZNER_HOST" ] || [ -z "$HETZNER_SSH_PRIVATE_KEY" ] || [ -z "$HETZNER_SSH_HOST_KEY" ]; then
+            echo "::error::Missing HETZNER_HOST / HETZNER_SSH_PRIVATE_KEY / HETZNER_SSH_HOST_KEY"; exit 1
+          fi
+          user="${HETZNER_SSH_USER:-root}"; port="${HETZNER_SSH_PORT:-22}"
+          [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad HETZNER_SSH_USER"; exit 1; }
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] || { echo "::error::bad HETZNER_SSH_PORT"; exit 1; }
+          d="$RUNNER_TEMP/ssh"; mkdir -m 700 "$d"
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$d/id"; chmod 600 "$d/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$d/known_hosts"
+          cat > "$d/config" <<EOF
+          Host brain
+            HostName $HETZNER_HOST
+            User $user
+            Port $port
+            IdentityFile $d/id
+            UserKnownHostsFile $d/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+            ServerAliveInterval 30
+          EOF
+          echo "SSH_CONFIG=$d/config" >> "$GITHUB_ENV"
+
+      - name: Dump and encrypt on the server
+        run: |
+          set -euo pipefail
+          # Prints "<name> <bytes> <sha256>" per file, then "DIR <path>".
+          ssh -F "$SSH_CONFIG" brain "AGE_RECIPIENT='$AGE_RECIPIENT' bash -s" > manifest.txt <<'REMOTE'
+          set -euo pipefail
+          if ! command -v age >/dev/null 2>&1; then
+            apt-get update -qq >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq age >/dev/null
+          fi
+          ctr() {
+            local id
+            id=$(docker ps -q --filter "label=com.docker.compose.project=deploy" \
+                 --filter "label=com.docker.compose.service=$1")
+            [ -n "$id" ] || id=$(docker ps -q --filter "label=com.docker.compose.service=$1")
+            [ "$(printf '%s\n' "$id" | grep -c .)" = 1 ] || { echo "expected one running $1 container" >&2; exit 1; }
+            printf '%s' "$id"
+          }
+          dir=$(mktemp -d /var/tmp/tamma-backup.XXXXXX)
+          chmod 700 "$dir"
+          for cell in desktop saas; do
+            c=$(ctr "elsa-$cell-db")
+            docker exec "$c" pg_dump -U elsa -d elsa -Fc -Z0 \
+              | gzip -6 | age -r "$AGE_RECIPIENT" > "$dir/elsa-$cell.pgdump.gz.age"
+          done
+          r=$(ctr redis)
+          rcli() { docker exec "$r" sh -c 'REDISCLI_AUTH="$(sed -n "s/^requirepass //p" /run/redis/auth.conf)" exec redis-cli --no-auth-warning "$@"' rcli "$@"; }
+          before=$(rcli LASTSAVE)
+          rcli BGSAVE >/dev/null || true   # "already in progress" is fine; we wait for a newer save
+          for i in $(seq 1 120); do
+            [ "$(rcli LASTSAVE)" -gt "$before" ] && break
+            sleep 1
+          done
+          [ "$(rcli LASTSAVE)" -gt "$before" ] || { echo "redis BGSAVE did not finish in 120s" >&2; exit 1; }
+          rcli INFO persistence | grep -q '^rdb_last_bgsave_status:ok' || { echo "redis BGSAVE failed" >&2; exit 1; }
+          docker exec "$r" cat /data/dump.rdb | gzip -6 | age -r "$AGE_RECIPIENT" > "$dir/redis.rdb.gz.age"
+          cd "$dir"
+          for f in *.age; do
+            printf '%s %s %s\n' "$f" "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+          done
+          echo "DIR $dir"
+          REMOTE
+          cat manifest.txt
+          [ "$(grep -c '\.age ' manifest.txt)" = 3 ] || { echo "::error::expected 3 backup files"; exit 1; }
+          dir=$(sed -n 's/^DIR //p' manifest.txt)
+          [[ "$dir" =~ ^/var/tmp/tamma-backup\.[A-Za-z0-9]+$ ]] || { echo "::error::bad remote dir"; exit 1; }
+          echo "REMOTE_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Copy to the runner and verify
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          while read -r name size sha; do
+            [ "$name" = DIR ] && continue
+            ssh -n -F "$SSH_CONFIG" brain "cat '$REMOTE_DIR/$name'" > "out/$name"
+            got_size=$(stat -c %s "out/$name"); got_sha=$(sha256sum "out/$name" | cut -d' ' -f1)
+            [ "$got_size" = "$size" ] && [ "$got_sha" = "$sha" ] \
+              || { echo "::error::$name: copy does not match the server ($got_size vs $size bytes)"; exit 1; }
+            head -c 22 "out/$name" | grep -q '^age-encryption.org/v1' \
+              || { echo "::error::$name is not an age file"; exit 1; }
+            # An empty dump still encrypts to ~250 bytes; real stores are far larger.
+            min=1024; case "$name" in redis.*) min=300 ;; esac
+            [ "$size" -ge "$min" ] || { echo "::error::$name is only $size bytes"; exit 1; }
+          done < manifest.txt
+
+      - name: Upload to R2 and read back
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          day=$(date -u +%F)
+          {
+            echo "### Backups for $day (r2://$BUCKET/brain/$day/, EU)"
+            echo "| object | bytes | sha256 |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in out/*.age; do
+            name=$(basename "$f"); key="$BUCKET/brain/$day/$name"
+            $WRANGLER r2 object put "$key" --file "$f" --content-type application/octet-stream \
+              --jurisdiction eu --remote </dev/null
+            $WRANGLER r2 object get "$key" --file "$RUNNER_TEMP/check.age" --jurisdiction eu --remote </dev/null >/dev/null
+            cmp -s "$f" "$RUNNER_TEMP/check.age" || { echo "::error::$key read back differs"; exit 1; }
+            echo "| $name | $(stat -c %s "$f") | \`$(sha256sum "$f" | cut -c1-16)…\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Remove the server's temporary copies
+        if: always() && env.REMOTE_DIR != ''
+        run: ssh -F "$SSH_CONFIG" brain "rm -rf -- '$REMOTE_DIR'"
+
+      - name: Remove local credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh" out
