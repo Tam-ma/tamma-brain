@@ -668,3 +668,119 @@ async fn admin_cell_api_is_authenticated_and_validated() {
         "ready with active cells"
     );
 }
+
+/// Real Postgres-backed Elsa hosts from tests/cell-contract/run.sh.
+#[tokio::test]
+#[ignore = "requires the two compose cells"]
+async fn real_cell_contract() {
+    use std::env::var;
+    use tamma_brain_core::util::b64d;
+
+    let directory = Arc::new(CellDirectory::default());
+    let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
+        .expect("cell HTTP/2 client");
+    let mut settings = ElsaCellSettings::new(http.clone());
+    for (pool, url_env, key_env) in [
+        (CellPool::Desktop, "DESKTOP_CELL_URL", "CELL_KEY_DESKTOP"),
+        (CellPool::Saas, "SAAS_CELL_URL", "CELL_KEY_SAAS"),
+    ] {
+        let url = var(url_env).expect("cell URL");
+        directory
+            .register_cell(&AdminRegisterCellRequest {
+                pool,
+                cell_id: format!("{}-cell-1", pool.as_str()),
+                base_url: url.clone(),
+                region: "local".into(),
+                weight: 100,
+                max_tenants: 0,
+            })
+            .expect("register cell");
+        let key = CellServiceKey::new(
+            &b64d(&var(key_env).expect("pool key environment")).expect("base64url pool key"),
+        )
+        .expect("valid pool key");
+        match pool {
+            CellPool::Desktop => {
+                settings.desktop_key = Some(key);
+                let rejected = http
+                    .post(format!(
+                        "{url}/elsa/api/workflow-definitions/single-issue-cycle/execute"
+                    ))
+                    .send()
+                    .await
+                    .expect("POST classic workflow");
+                assert_eq!(rejected.status().as_u16(), 422);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(
+                        &rejected.bytes().await.expect("read rejection")
+                    )
+                    .expect("typed rejection")["code"],
+                    "CELL.UNSUPPORTED_IN_POOL"
+                );
+            }
+            CellPool::Saas => settings.saas_key = Some(key),
+        }
+    }
+    let h = Harness::with(Options {
+        initial_ms: tamma_brain_core::now_ms(),
+        backend: BackendChoice::ElsaCells(Box::new(settings)),
+        cells: directory,
+        ..Options::default()
+    });
+    let c = h.client_on("contract", "seat", CellPool::Desktop).await;
+    let saas = c.on_surface(CellPool::Saas);
+    let saas_start = saas.start("desktop-issue-cycle").await;
+    assert_eq!(saas_start.status, StatusCode::OK, "{}", saas_start.body);
+    let unsupported = c.start("single-issue-cycle").await;
+    assert_eq!(
+        unsupported.body["code"], "CELL.UNSUPPORTED_IN_POOL",
+        "{}",
+        unsupported.body
+    );
+
+    let mut epic = issue();
+    epic["labels"] = json!(["fanout:2"]);
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id":"desktop-issue-cycle","issue":epic}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut root = Cursor::from_start(&start);
+    assert_eq!(root.stage, "plan");
+    let evaluate = json!({"run_token":root.run_token,"kind":"ambiguity","autonomy":"guided"});
+    let wrong_pool = saas.post("/v1/workflows/evaluate", evaluate.clone()).await;
+    assert_eq!(wrong_pool.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong_pool.body["code"], "CELL.POOL_MISMATCH");
+    let evaluated = c.post("/v1/workflows/evaluate", evaluate).await;
+    assert_eq!(evaluated.status, StatusCode::OK, "{}", evaluated.body);
+    let (kind, spawn) = root.step(&c, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows");
+    let children = spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("spawned children");
+    assert_eq!(children.len(), 2);
+    let mut summaries = Vec::new();
+    for child in children {
+        let mut cur = Cursor {
+            run_token: child["child_run_token"].clone(),
+            step_seq: child["directive"]["step_seq"]
+                .as_u64()
+                .expect("child sequence"),
+            stage: child["directive"]["stage_id"]
+                .as_str()
+                .expect("child stage")
+                .into(),
+        };
+        assert_eq!(cur.step(&c, receipt(&["patch"])).await.0, "execute");
+        assert_eq!(cur.step(&c, receipt(&["test_report"])).await.0, "complete");
+        summaries.push(json!({"child_run_id":child["child_run_id"], "outcome":"completed","completion_proof":cur.run_token}));
+    }
+    let mut join = receipt(&[]);
+    join["child_summaries"] = json!(summaries);
+    assert_eq!(root.step(&c, join).await.0, "execute");
+    assert_eq!(root.stage, "verify");
+    assert_eq!(root.step(&c, receipt(&["test_report"])).await.0, "execute");
+    assert_eq!(root.step(&c, receipt(&["review"])).await.0, "complete");
+}

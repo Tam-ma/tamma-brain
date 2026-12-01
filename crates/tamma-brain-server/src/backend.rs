@@ -361,6 +361,7 @@ impl ElsaCellBackend {
             400 => return Err(CoreError::BadRequest("rejected by workflow cell".into())),
             404 => return Err(CoreError::NotFound("workflow".into())),
             409 => return Err(CoreError::Conflict("workflow cell rejected the step")),
+            422 => return Err(CoreError::UnsupportedInPool),
             410 => return Err(CoreError::VersionRetired),
             502..=504 => {
                 tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");

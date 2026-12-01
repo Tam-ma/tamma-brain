@@ -45,6 +45,7 @@ pub const BASE_MS: u64 = 1_800_000_000_000;
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Options {
+    pub initial_ms: u64,
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub backend: BackendChoice,
@@ -76,6 +77,7 @@ impl ReplicaIdentity {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            initial_ms: BASE_MS,
             rate: RateConfig {
                 burst: 10_000,
                 per_second: 10_000.0,
@@ -99,7 +101,7 @@ pub struct Harness {
     pub pack_signer: SigningKey,
     pub admin_bearer: String,
     pub audit: Arc<InMemoryAuditBackend>,
-    offset: Arc<AtomicU64>,
+    now_ms: Arc<AtomicU64>,
 }
 
 pub struct Client<'a> {
@@ -157,8 +159,8 @@ impl Harness {
         let admin_bearer = b64e(&rand::random::<[u8; 32]>());
         let mut keys = HashMap::new();
         keys.insert("test-kid".to_string(), issuer.verifying_key());
-        let offset = Arc::new(AtomicU64::new(0));
-        let clock_offset = offset.clone();
+        let now_ms = Arc::new(AtomicU64::new(opts.initial_ms));
+        let clock_ms = now_ms.clone();
         let audit = Arc::new(InMemoryAuditBackend::default());
         let (state, _audit_task) = AppState::new(BrainSettings {
             tokens,
@@ -176,7 +178,7 @@ impl Harness {
             admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
             pack_keys: vec![pack_signer.verifying_key()],
             pack_dir: None,
-            clock: Arc::new(move || BASE_MS + clock_offset.load(Ordering::Relaxed)),
+            clock: Arc::new(move || clock_ms.load(Ordering::Relaxed)),
             backend: opts.backend,
             cells: opts.cells,
             readiness,
@@ -188,22 +190,22 @@ impl Harness {
             pack_signer,
             admin_bearer,
             audit,
-            offset,
+            now_ms,
         }
     }
 
     pub fn now(&self) -> u64 {
-        BASE_MS + self.offset.load(Ordering::Relaxed)
+        self.now_ms.load(Ordering::Relaxed)
     }
 
     pub fn advance(&self, ms: u64) {
-        self.offset.fetch_add(ms, Ordering::Relaxed);
+        self.now_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// The harness clock, for loopback mock services.
     pub fn clock(&self) -> Clock {
-        let offset = self.offset.clone();
-        Arc::new(move || BASE_MS + offset.load(Ordering::Relaxed))
+        let clock_ms = self.now_ms.clone();
+        Arc::new(move || clock_ms.load(Ordering::Relaxed))
     }
 
     pub fn bearer_for(&self, tenant: &str, seat: &str, tier: SeatTier, tamma_ai: bool) -> String {

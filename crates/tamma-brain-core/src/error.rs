@@ -35,6 +35,8 @@ pub enum CoreError {
     RateLimited { retry_after_ms: u64 },
     #[error("run token is pinned to a different cell pool")]
     PoolMismatch,
+    #[error("workflow unsupported in this pool")]
+    UnsupportedInPool,
     #[error("workflow cell unavailable")]
     CellUnavailable { retry_after_ms: u64 },
     #[error("workflow cell returned an invalid response")]
@@ -60,6 +62,7 @@ impl CoreError {
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
+            CoreError::UnsupportedInPool => ErrorCode::CellUnsupportedInPool,
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
             CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
             CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
@@ -81,6 +84,7 @@ impl CoreError {
             CoreError::NotFound(_) => 404,
             CoreError::VersionRetired => 410,
             CoreError::StaleStep | CoreError::Conflict(_) => 409,
+            CoreError::UnsupportedInPool => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) => 502,
             CoreError::CellUnavailable { .. } => 503,

@@ -584,6 +584,8 @@ pub enum ErrorCode {
     /// The run token is pinned to a cell pool other than the caller's surface.
     #[serde(rename = "CELL.POOL_MISMATCH")]
     CellPoolMismatch,
+    #[serde(rename = "CELL.UNSUPPORTED_IN_POOL")]
+    CellUnsupportedInPool,
     /// The pinned (or every eligible) Elsa cell is offline; retry later.
     #[serde(rename = "CELL.UNAVAILABLE")]
     CellUnavailable,

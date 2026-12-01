@@ -47,7 +47,8 @@
             "payload_too_large",
             "rate_limited",
             "internal",
-            "unavailable"
+            "unavailable",
+            "CELL.UNSUPPORTED_IN_POOL"
           ]
         },
         {

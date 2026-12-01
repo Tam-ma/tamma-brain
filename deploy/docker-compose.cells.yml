@@ -58,11 +58,15 @@ x-cell: &cell
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp, /app/App_Data:mode=1777]
+  healthcheck:
+    test: ["CMD", "curl", "--http2-prior-knowledge", "-fsS", "http://localhost:8080/internal/brain/v1/health"]
   environment: &cell-env
     ASPNETCORE_URLS: http://0.0.0.0:8080
     # h2c so the gateway can use HTTP/2 prior knowledge on the internal hop.
     Kestrel__EndpointDefaults__Protocols: Http2
-    BRAIN_SIG_MAX_SKEW_MS: "30000"
+    TAMMA_BRAIN_CELL_ENABLED: "true"
+    TAMMA_BRAIN_CELL_MAX_SKEW_SECONDS: "30"
 
 services:
   gateway:
@@ -148,9 +152,11 @@ services:
       <<: *cell-env
       CELL_ID: desktop-cell-1
       CELL_POOL: desktop
-      BRAIN_SERVICE_KEY: ${CELL_KEY_DESKTOP:?set in .env}
-      ConnectionStrings__Elsa: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
-    depends_on: [elsa-desktop-db]
+      TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
+    depends_on:
+      elsa-desktop-db:
+        condition: service_healthy
 
   desktop-cell-2:
     <<: *cell
@@ -159,12 +165,19 @@ services:
       <<: *cell-env
       CELL_ID: desktop-cell-2
       CELL_POOL: desktop
-      BRAIN_SERVICE_KEY: ${CELL_KEY_DESKTOP:?set in .env}
-      ConnectionStrings__Elsa: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
-    depends_on: [elsa-desktop-db]
+      TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
+    depends_on:
+      elsa-desktop-db:
+        condition: service_healthy
 
   elsa-desktop-db:
     image: postgres:16-alpine
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     restart: unless-stopped
     networks: [db-desktop]
     environment:
@@ -181,9 +194,11 @@ services:
       <<: *cell-env
       CELL_ID: saas-cell-1
       CELL_POOL: saas
-      BRAIN_SERVICE_KEY: ${CELL_KEY_SAAS:?set in .env}
-      ConnectionStrings__Elsa: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
-    depends_on: [elsa-saas-db]
+      TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
+    depends_on:
+      elsa-saas-db:
+        condition: service_healthy
 
   saas-cell-2:
     <<: *cell
@@ -192,12 +207,19 @@ services:
       <<: *cell-env
       CELL_ID: saas-cell-2
       CELL_POOL: saas
-      BRAIN_SERVICE_KEY: ${CELL_KEY_SAAS:?set in .env}
-      ConnectionStrings__Elsa: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
-    depends_on: [elsa-saas-db]
+      TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
+    depends_on:
+      elsa-saas-db:
+        condition: service_healthy
 
   elsa-saas-db:
     image: postgres:16-alpine
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     restart: unless-stopped
     networks: [db-saas]
     environment:
