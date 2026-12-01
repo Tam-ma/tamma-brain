@@ -9,6 +9,11 @@ every night.
 | `elsa-saas-db` (PostgreSQL 16) | SaaS-pool Elsa cell | `elsa-saas.pgdump.gz.age` |
 | `redis` (7.4) | Gateway state: devices, seats, revocations, run state | `redis.rdb.gz.age` |
 
+Each night's set also has `manifest.json`: plain JSON with `taken_at_ms` (the
+Unix time in milliseconds just before the first dump started) and each object's
+size and SHA-256. It holds no personal data. A restore uses `taken_at_ms` to
+replay seat erasures made after the backup (step 5 of "Restoring production").
+
 ## How it works
 
 - **`.github/workflows/backup.yml`** runs nightly at 02:30 UTC, and can also be
@@ -17,13 +22,15 @@ every night.
   - Runs Redis `BGSAVE`, waits for it, then copies `dump.rdb`.
   - Gzips each dump and encrypts it with [age](https://age-encryption.org) to the
     public key `age1jkek6e7ud4kg6xw26lz778ph464ca935r3h6fxvuh5jg58wmwfusqzzp6r`.
-    This happens **on the server**, so plaintext never leaves the host. The
-    server never holds the private key.
+    This happens **on the server**: the nightly job never moves plaintext off
+    the host, and the server never holds the private key. (The weekly restore
+    test, below, does decrypt backups, on a GitHub-hosted runner.)
 
   The runner then copies the encrypted files and checks each one's size and
   SHA-256 against the server's. It uploads them to R2 and reads each one back
-  to compare. Any mismatch, a missing store, or a file that is too small fails
-  the run.
+  to compare. Last, it uploads `manifest.json`. Any mismatch, a missing store, a
+  file that is too small, or a server clock more than 10 minutes off the runner's
+  fails the run.
 - **Where:** R2 bucket `tamma-backups` on the Tamma Cloudflare account, EU
   jurisdiction, at `brain/<YYYY-MM-DD>/<object>`. A bucket lifecycle rule deletes
   objects after **30 days**.
@@ -33,20 +40,36 @@ every night.
 - **`.github/workflows/backup-restore-test.yml`** runs weekly (Sunday 04:00 UTC),
   and can also be run by hand with an optional `date`. It downloads the newest
   backup, decrypts it, and restores it into throwaway Postgres and Redis
-  containers on the runner (`--network none`). It then checks that:
+  containers on the runner, with no network route out. It then checks that:
   - the Elsa tables exist;
-  - Redis loaded the RDB.
+  - Redis loaded the RDB;
+  - an erased seat stays erased: it seeds two synthetic seats into the restored
+    Redis, feeds `tamma-brain-server erase-seats` (built from this repo) a
+    synthetic erasure log, with one erasure after the backup's `taken_at_ms` and
+    one well before it, and checks that only the first seat is erased, and that a
+    second run changes nothing;
+  - the real erasure log exists and can be listed. It only counts the entries.
 
-  It never contacts production. It also checks that `pg_restore --clean` works
-  over a populated database, and that Redis keeps the same keys after an
-  AOF-on restart.
+  The backups are **decrypted on that GitHub-hosted runner**, with the private
+  key from the `production` environment, and restored into throwaway containers
+  with no network route out. Plaintext exists only on that runner, for the run,
+  and is deleted at the end. The test never contacts production stores and never
+  writes to the erasure log. It uses a synthetic log, not the real one, so the
+  check does not depend on whether anyone deleted an account recently. The real
+  log's ids pass through the runner only to be counted; they are never stored,
+  printed or replayed there. It also checks that `pg_restore --clean` works
+  over a populated database, and that Redis keeps the same keys after an AOF-on
+  restart.
 - **Size limit:** each backup is one R2 upload, so it is limited to about 300 MB.
   If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
 ## Restoring production
 
 Pick the backup date first. A restore brings back data **up to 30 days old**,
-so see "After a restore" below.
+so see "After a restore" below. **Do not let the gateway take traffic until step
+5 (replay seat erasures) has succeeded.** The privacy policy promises that every
+account deletion made since the backup is repeated before the service is used
+again.
 
 1. **Download and decrypt** on a trusted machine (not the server). Use the
    private key from the secret's owner, never a copy on disk that outlives this.
@@ -55,7 +78,12 @@ so see "After a restore" below.
      wrangler r2 object get "tamma-backups/brain/<date>/$o.gz.age" --file "$o.gz.age" --jurisdiction eu --remote
      age -d -i <key-file> "$o.gz.age" | gunzip > "$o"
    done
+   wrangler r2 object get "tamma-backups/brain/<date>/manifest.json" --file manifest.json --jurisdiction eu --remote
+   jq .taken_at_ms manifest.json   # the backup time for step 5
    ```
+   A backup made before `manifest.json` existed has none: use midnight UTC of its
+   date (`$(( $(date -u -d <date> +%s) * 1000 ))`). That is earlier than the 02:30
+   run, so the replay repeats more erasures, never fewer.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh
@@ -91,22 +119,70 @@ so see "After a restore" below.
    The one-off container has no password and no network ports. Its only
    network is Docker's default bridge, so remove it as soon as the rewrite is
    done.
-5. **Start everything** with the normal deploy (**Deploy Hetzner Docker
-   Compose**), or with `docker compose ... up -d`. Check `/healthz` and run a
-   Desktop probe.
+5. **Replay seat erasures (required, before any traffic).** The restored Redis
+   holds every seat erased after the backup. The router logged each of those
+   erasures in the erasure log (`docs/LITE-CLOUDFLARE.md`, "Erasure log"). Replay
+   them into the restored Redis with the gateway's own erase code, while the
+   gateway is still stopped. Lite is not restored (it lives on Cloudflare), so
+   only Redis needs it.
+
+   On the trusted machine, with the backup time from step 1, **at least two
+   minutes after the gateway stopped** (step 2). A KV listing can lag new writes
+   by a minute or more, and an erase answered just before the stop must be in it.
+   List it twice, a minute apart; if the counts differ, wait and list again until
+   they match:
+   ```sh
+   ns=$(scripts/erasure-log-namespace.sh)        # from a tamma-brain checkout
+   npx --yes wrangler@4.169.1 kv key list --namespace-id "$ns" --prefix erase/ --remote > erasure-log.json
+   jq length erasure-log.json                    # count only; it holds seat ids
+   scp erasure-log.json <host>:/opt/tamma-brain/deploy/
+   ```
+   On the host (Redis running, gateway stopped):
+   ```sh
+   $dc run --rm --no-deps -T gateway erase-seats --since-ms <taken_at_ms> < erasure-log.json
+   # prints {"logged":…,"selected":…,"erased":…,"failed":0,"devices_removed":…}
+   shred -u erasure-log.json                     # and delete the local copy
+   ```
+   It erases every seat logged at or after the backup time (less one hour, for
+   clock skew), using the same registry call as `POST /v1/seats/erase`. It prints
+   counts only. It exits non-zero, and you must run it again, if any seat failed,
+   if Redis is unreachable, if the input is not the log, or if the backup is older
+   than the log keeps (30 days less two hours: restore a newer backup). It is
+   idempotent, so running it twice is safe.
+
+   **Erasures not yet in the log.** The log holds every erase the router
+   answered with `"logged":true`. Callers treat only that answer as complete
+   (`docs/CELL-ARCHITECTURE.md`, "Seat erasure"). Any other erase, for example
+   one made while the `brain.tamma.dev/*` route was off, is still pending in the
+   sign-in service: tamma-desktop-web's D1 table `erasure_jobs WHERE brain_done = 0`.
+   That table is outside the Hetzner backups. Its jobs keep retrying, and they
+   reach both engines and the log once the gateway is back behind the router. If
+   any are pending, the restored gateway must not serve those seats before the
+   retries land. So start the gateway with `cloudflared` still stopped, send each
+   pending job's `{tenant_id, seat_id}` to
+   `POST http://127.0.0.1:8080/v1/seats/erase` on the host with the admin bearer,
+   then open traffic. The jobs' own retries then also reach Lite and the log.
+6. **Start the cells, then the gateway.** Start Redis, the databases and the
+   cells. Before the gateway (or `cloudflared`) takes traffic, wait for
+   the Desktop cell's run-data sweep (see "After a restore"). Then start the
+   gateway with the normal deploy (**Deploy Hetzner Docker Compose**), or with
+   `docker compose ... up -d`. Check `/healthz` and run a Desktop probe.
 
 ## After a restore
 
 The restored data can be up to 30 days old, which is older than the retention
-the host normally enforces. So re-run the sweeps right after a restore:
+the host normally enforces.
 
-- the **48-hour Elsa run-data sweep**, in each cell. Finished runs older than
-  48 hours must go again.
-- the **30-day log retention** (#16).
-
-Until they run, the host holds data past policy. Run them before reopening
-traffic if you can.
-
-Seats and devices revoked after the backup was taken come back as active in
-Redis. Re-apply recent revocations from the sign-in service after a Redis
-restore.
+- **Seat erasures (required before traffic):** step 5 above. Without it, a seat
+  erased after the backup comes back with its devices.
+- **The Desktop cell's 48-hour run-data sweep.** Only Desktop-pool cells run it
+  (`DesktopCellRetentionService`, tamma #599); the SaaS cell has none. It deletes
+  finished runs older than 48 hours, which a restore brings back. It runs on its
+  own every 30 minutes once the cell starts. So start the Desktop cell and keep
+  traffic off (gateway and `cloudflared` stopped) until one sweep has run, or run
+  the sweep yourself before reopening.
+- **The 30-day log retention** (#16) runs daily. Run it by hand if the restore
+  brought back old logs.
+- **Revocations.** Seats and devices revoked after the backup was taken come back
+  as active in Redis. Re-apply recent revocations from the sign-in service after a
+  Redis restore.

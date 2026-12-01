@@ -2,18 +2,19 @@
 //!
 //! Fail open: any error in the routing logic, and a broken Lite for a request
 //! Hetzner can also answer, sends the request to Hetzner (see the crate docs).
-//! A seat erase is the exception: any router error answers `503`.
+//! A seat erase is the exception: any router error, or a failed write to the
+//! erasure log, answers `503`.
 
 use worker::{
-    console_error, event, js_sys, Context, Env, Fetch, Headers, Method, Request, RequestInit,
+    console_error, event, js_sys, Context, Date, Env, Fetch, Headers, Method, Request, RequestInit,
     Response, Result,
 };
 
 use crate::{
-    after_lite, need, on_router_error, pick_erase, pick_revoke, route_by_tier, route_by_token,
-    AfterLite, EraseAnswer, LiteReason, Need, OnRouterError, RevokeAnswer, Target, DPOP_HEADER,
-    ERASE_INCOMPLETE_BODY, ERASE_PATH, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
-    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
+    after_lite, logged_erase_body, need, on_router_error, pick_revoke, route_by_tier,
+    route_by_token, settle_erase, AfterLite, EraseOutcome, LiteReason, Need, OnRouterError,
+    RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING,
+    LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -111,6 +112,25 @@ fn too_large() -> Result<Response> {
     json(413, PAYLOAD_TOO_LARGE_BODY, None)
 }
 
+/// Write one erasure-log entry (see [`settle_erase`]). The log lines name
+/// no ids, and not the KV error either, which could echo the key.
+async fn put_erasure(env: &Env, key: String, ttl_s: u64) -> std::result::Result<(), ()> {
+    let Ok(kv) = env.kv(ERASURE_LOG_BINDING) else {
+        console_error!("erasure log binding {ERASURE_LOG_BINDING} missing; 503");
+        return Err(());
+    };
+    let written = match kv.put(&key, "1") {
+        Ok(put) => put.expiration_ttl(ttl_s).execute().await.is_ok(),
+        Err(_) => false,
+    };
+    if written {
+        Ok(())
+    } else {
+        console_error!("erasure log write failed; 503");
+        Err(())
+    }
+}
+
 /// The outcome of routing a buffered request.
 enum Routed {
     Done(Response),
@@ -169,7 +189,7 @@ async fn route(
         Target::Both => {
             // Both at once; the same DPoP proof is valid once per backend
             // (separate replay stores). No proof means the admin bearer. A
-            // seat erase is admin only and is settled by `pick_erase`.
+            // seat erase is admin only and is settled by `settle_erase`.
             let admin = headers.get(DPOP_HEADER)?.is_none();
             let what = if path == ERASE_PATH {
                 "erase"
@@ -194,12 +214,26 @@ async fn route(
                 },
             );
             if path == ERASE_PATH {
-                let pick = pick_erase(
+                let outcome = settle_erase(
                     l.as_ref().map(|(s, b)| (*s, b.as_slice())),
                     h.as_ref().map(|(s, b)| (*s, b.as_slice())),
-                );
-                return Ok(match (pick, h) {
-                    (EraseAnswer::Hetzner, Some((status, b))) => match answer(status, b) {
+                    body,
+                    Date::now().as_millis(),
+                    |key, ttl| put_erasure(env, key, ttl),
+                )
+                .await;
+                let h_status = h.as_ref().map(|(s, _)| *s);
+                return Ok(match (outcome, h) {
+                    (EraseOutcome::Logged, Some(_)) => {
+                        match answer(200, logged_erase_body().into_bytes()) {
+                            Ok(r) => Routed::Done(r),
+                            Err(e) => {
+                                console_error!("erase answer could not be built: {e}");
+                                Routed::RetryErase
+                            }
+                        }
+                    }
+                    (EraseOutcome::Refused, Some((status, b))) => match answer(status, b) {
                         Ok(r) => Routed::Done(r),
                         Err(e) => {
                             console_error!("erase answer could not be built: {e}");
@@ -208,7 +242,7 @@ async fn route(
                     },
                     _ => {
                         console_error!(
-                            "erase not confirmed by both engines (lite {:?})",
+                            "erase not settled (lite {:?}, hetzner {h_status:?})",
                             l.as_ref().map(|(s, _)| *s)
                         );
                         Routed::RetryErase

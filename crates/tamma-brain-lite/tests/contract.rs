@@ -178,9 +178,14 @@ fn router_over_http() {
         let r = erase(&admin);
         assert_eq!(r.status, 200, "admin erase via router: {}", r.body);
         assert_eq!(r.body["erased"], true, "{}", r.body);
+        // Only the router says the erase is in the erasure log.
+        assert_eq!(r.body["logged"], true, "{}", r.body);
         assert_eq!(e.start_v2("issue-to-pr").status, 401);
         assert_eq!(e.other_device(&keys, "dev-e2").register().status, 403);
         println!("PASS via router: admin erases a seat on both engines");
+        // deploy-lite.yml checks that the router logged this erase (synthetic
+        // ids only) in the seat-erasure log.
+        println!("ERASURE_LOG_PROBE {tenant}/seat-e");
     }
 
     // A paid seat goes to Hetzner (which rejects the test key) — Lite would

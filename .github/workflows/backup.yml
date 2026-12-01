@@ -7,7 +7,9 @@ name: Backup Hetzner stores
 # below; the server never sees the private key and plaintext never leaves it.
 # The runner copies the encrypted files, checks their size and hash, uploads
 # them to R2 (tamma-backups, EU jurisdiction, 30-day expiry) and reads each
-# one back to confirm.
+# one back to confirm. It also uploads manifest.json (plain JSON: the time the
+# dumps started, and each object's size and hash). After a restore, every seat
+# erasure logged since that time is replayed (docs/BACKUPS.md).
 #
 # Restore: docs/BACKUPS.md. Weekly restore test: backup-restore-test.yml.
 
@@ -79,7 +81,8 @@ jobs:
       - name: Dump and encrypt on the server
         run: |
           set -euo pipefail
-          # Prints "<name> <bytes> <sha256>" per file, then "DIR <path>".
+          # Prints "TAKEN_AT_MS <ms>" (before any dump starts), then
+          # "<name> <bytes> <sha256>" per file, then "DIR <path>".
           ssh -F "$SSH_CONFIG" brain "AGE_RECIPIENT='$AGE_RECIPIENT' bash -s" > manifest.txt <<'REMOTE'
           set -euo pipefail
           if ! command -v age >/dev/null 2>&1; then
@@ -99,6 +102,9 @@ jobs:
           chmod 700 "$dir"
           ok=0
           trap '[ "$ok" = 1 ] || rm -rf -- "$dir"' EXIT
+          # Every change before this instant is in the dumps. A restore replays
+          # the erasure log from here (less a margin for clock skew).
+          echo "TAKEN_AT_MS $(date -u +%s%3N)"
           for cell in desktop saas; do
             c=$(ctr "elsa-$cell-db")
             docker exec "$c" pg_dump -U elsa -d elsa -Fc -Z0 \
@@ -126,6 +132,13 @@ jobs:
           REMOTE
           cat manifest.txt
           [ "$(grep -c '\.age ' manifest.txt)" = 3 ] || { echo "::error::expected 3 backup files"; exit 1; }
+          taken=$(sed -n 's/^TAKEN_AT_MS //p' manifest.txt)
+          [[ "$taken" =~ ^[0-9]{13}$ ]] || { echo "::error::bad TAKEN_AT_MS"; exit 1; }
+          # The replay trusts this time: the server clock must agree with the runner's.
+          skew=$(( $(date -u +%s%3N) - taken ))
+          [ "$skew" -ge -600000 ] && [ "$skew" -le 3600000 ] \
+            || { echo "::error::server time is off by $skew ms"; exit 1; }
+          echo "TAKEN_AT_MS=$taken" >> "$GITHUB_ENV"
           dir=$(sed -n 's/^DIR //p' manifest.txt)
           [[ "$dir" =~ ^/var/tmp/tamma-backup\.[A-Za-z0-9]+$ ]] || { echo "::error::bad remote dir"; exit 1; }
           echo "REMOTE_DIR=$dir" >> "$GITHUB_ENV"
@@ -135,7 +148,7 @@ jobs:
           set -euo pipefail
           mkdir -p out
           while read -r name size sha; do
-            [ "$name" = DIR ] && continue
+            case "$name" in DIR|TAKEN_AT_MS) continue ;; esac
             ssh -n -F "$SSH_CONFIG" brain "cat '$REMOTE_DIR/$name'" > "out/$name"
             got_size=$(stat -c %s "out/$name"); got_sha=$(sha256sum "out/$name" | cut -d' ' -f1)
             [ "$got_size" = "$size" ] && [ "$got_sha" = "$sha" ] \
@@ -167,6 +180,20 @@ jobs:
             cmp -s "$f" "$RUNNER_TEMP/check.age" || { echo "::error::$key read back differs"; exit 1; }
             echo "| $name | $(stat -c %s "$f") | \`$(sha256sum "$f" | cut -c1-16)…\` |" >> "$GITHUB_STEP_SUMMARY"
           done
+          # Last, so a manifest only names objects that are there. No personal
+          # data: a time, names, sizes and hashes.
+          # shellcheck disable=SC2046 # one word per field, by design
+          jq -n --argjson ms "$TAKEN_AT_MS" '{
+              taken_at_ms: $ms,
+              taken_at: ($ms / 1000 | floor | todate),
+              objects: [$ARGS.positional | _nwise(3) | {name: .[0], bytes: (.[1] | tonumber), sha256: .[2]}]
+            }' --args $(grep '\.age ' manifest.txt) > out/manifest.json
+          key="$BUCKET/brain/$day/manifest.json"
+          $WRANGLER r2 object put "$key" --file out/manifest.json --content-type application/json \
+            --jurisdiction eu --remote </dev/null
+          $WRANGLER r2 object get "$key" --file "$RUNNER_TEMP/check.json" --jurisdiction eu --remote </dev/null >/dev/null
+          cmp -s out/manifest.json "$RUNNER_TEMP/check.json" || { echo "::error::$key read back differs"; exit 1; }
+          echo "Taken at $(jq -r .taken_at out/manifest.json) (taken_at_ms $TAKEN_AT_MS)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove the server's temporary copies
         if: always() && env.REMOTE_DIR != ''

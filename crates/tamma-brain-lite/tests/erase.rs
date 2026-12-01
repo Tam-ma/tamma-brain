@@ -47,7 +47,9 @@ fn erase_clears_seat_state_and_keeps_tombstones() {
         &json!({"tenant_id": "tenant-e", "seat_id": "seat-1"}),
     )));
     assert_eq!(r.status, 200, "{}", r.body);
+    // Exactly this: Lite never claims `logged` (only the router can).
     assert_eq!(r.body, json!({"erased": true}));
+    assert!(r.body.get("logged").is_none());
 
     // Runs, events and counters are gone; the binding stays until the wipe.
     assert!(st.events_after(&run_id, 0).is_empty());

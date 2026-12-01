@@ -11,7 +11,7 @@
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
-//! | `seats/erase` (admin) | both at once; done only if both erased; see [`pick_erase`] |
+//! | `seats/erase` (admin) | both at once; done only if both erased and the erasure is logged; see [`pick_erase`] and [`erasure_log_entry`] |
 //! | anything else | Hetzner |
 //!
 //! **Fail open.** The router must never be the reason a request fails. If its
@@ -22,11 +22,20 @@
 //! a clear `503 CELL.UNAVAILABLE` (see [`after_lite`]). A seat erase never
 //! fails open either: any router error answers `503` (see [`on_router_error`]).
 //!
+//! **Erasure log.** Every erase both engines confirmed is recorded in the
+//! Workers KV namespace bound as [`ERASURE_LOG_BINDING`] (opaque ids and a
+//! time, kept 30 days; see `tamma_brain_protocol::erasure_log`) before the
+//! router answers `2xx`. A backup restore replays it, so an erased seat stays
+//! erased (`docs/BACKUPS.md`). If the write fails, or the binding is missing,
+//! the router answers `503` and the caller retries the idempotent erase, which
+//! writes the entry again: a `2xx` always means the erasure is logged.
+//!
 //! Beta accounts are issued `pro`, so they stay on Hetzner (full Elsa) until
 //! the beta ends and they are issued their real tier.
 #![forbid(unsafe_code)]
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use tamma_brain_protocol::erasure_log;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_main;
@@ -270,6 +279,95 @@ pub fn pick_erase(lite: Option<(u16, &[u8])>, hetzner: Option<(u16, &[u8])>) -> 
         (Some(l), Some(h)) if ok(l) && ok(h) => EraseAnswer::Hetzner,
         _ => EraseAnswer::Incomplete,
     }
+}
+
+/// The Workers KV binding that holds the seat-erasure log.
+pub const ERASURE_LOG_BINDING: &str = "ERASURE_LOG";
+
+/// What the erasure log needs for a seat erase the router is about to answer
+/// with Hetzner's status (that is, [`EraseAnswer::Hetzner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EraseLog {
+    /// Not an erase: Hetzner refused it (4xx), so there is nothing to log.
+    NotNeeded,
+    /// Write this key (value `1`, TTL [`erasure_log::RETENTION_S`]) before
+    /// answering.
+    Write(String),
+    /// Both engines erased, but the router cannot name the entry (it could
+    /// not read the ids back). Answer `503`: a `2xx` must never leave a gap
+    /// in the log.
+    Unloggable,
+}
+
+/// Decide the erasure-log entry for an erase Hetzner answered with
+/// `hetzner_status` (both engines confirmed a `2xx`, see [`pick_erase`]).
+/// `body` is the request body (`{tenant_id, seat_id}`); `now_ms` the time of
+/// the answer.
+pub fn erasure_log_entry(hetzner_status: u16, body: &[u8], now_ms: u64) -> EraseLog {
+    if !(200..300).contains(&hetzner_status) {
+        return EraseLog::NotNeeded;
+    }
+    match serde_json::from_slice::<tamma_brain_protocol::EraseSeatRequest>(body) {
+        Ok(r) => erasure_log::key(now_ms, &r.tenant_id, &r.seat_id)
+            .map_or(EraseLog::Unloggable, EraseLog::Write),
+        Err(_) => EraseLog::Unloggable,
+    }
+}
+
+/// What the router answers to a seat erase sent to both engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseOutcome {
+    /// Both engines erased and the erasure is logged: answer `200` with
+    /// [`logged_erase_body`] (`{"erased":true,"logged":true}`).
+    Logged,
+    /// Hetzner refused the request (a 4xx; nothing was erased): pass its
+    /// answer on, as without the router.
+    Refused,
+    /// Answer `503` with [`ERASE_INCOMPLETE_BODY`]: an engine did not confirm
+    /// the erase, or the erasure log was not written. The caller retries the
+    /// idempotent erase, which writes the log entry again.
+    Retry,
+}
+
+/// Settle a seat erase: combine the engines' answers ([`pick_erase`]) and,
+/// for a completed erase, write the erasure-log entry with `write(key,
+/// ttl_seconds)` before reporting it done. `write` is the Workers KV put in
+/// the Worker; any `Err` (a failed put, a missing binding) means
+/// [`EraseOutcome::Retry`]. `body` is the request body, `now_ms` the time.
+pub async fn settle_erase<W, Fut>(
+    lite: Option<(u16, &[u8])>,
+    hetzner: Option<(u16, &[u8])>,
+    body: &[u8],
+    now_ms: u64,
+    write: W,
+) -> EraseOutcome
+where
+    W: FnOnce(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ()>>,
+{
+    let status = match (pick_erase(lite, hetzner), hetzner) {
+        (EraseAnswer::Hetzner, Some((s, _))) => s,
+        _ => return EraseOutcome::Retry,
+    };
+    match erasure_log_entry(status, body, now_ms) {
+        EraseLog::NotNeeded => EraseOutcome::Refused,
+        EraseLog::Unloggable => EraseOutcome::Retry,
+        EraseLog::Write(key) => match write(key, erasure_log::RETENTION_S).await {
+            Ok(()) => EraseOutcome::Logged,
+            Err(()) => EraseOutcome::Retry,
+        },
+    }
+}
+
+/// The router's `200` body for [`EraseOutcome::Logged`]:
+/// `{"erased":true,"logged":true}`. Only the router sets `logged`; callers
+/// treat an erase as complete only when it is `true`.
+pub fn logged_erase_body() -> String {
+    serde_json::to_string(&tamma_brain_protocol::EraseSeatResponse {
+        erased: true,
+        logged: Some(true),
+    })
+    .unwrap_or_else(|_| r#"{"erased":true,"logged":true}"#.to_string())
 }
 
 /// What the router does when its own logic fails (an `Err` while routing,
@@ -545,6 +643,189 @@ mod tests {
         for s in [None, Some(500), Some(502), Some(504)] {
             assert_eq!(after_lite(LiteToken, s), Unavailable, "{s:?}");
         }
+    }
+
+    #[test]
+    fn completed_erases_are_logged_and_refusals_are_not() {
+        let body = br#"{"tenant_id":"t-1","seat_id":"s:1"}"#;
+        assert_eq!(
+            erasure_log_entry(200, body, 1_700_000_000_123),
+            EraseLog::Write("erase/1700000000123/t-1/s:1".into())
+        );
+        assert_eq!(
+            erasure_log_entry(204, body, 5),
+            EraseLog::Write("erase/0000000000005/t-1/s:1".into())
+        );
+        // Hetzner's refusal is passed through: nothing was erased.
+        for s in [400, 401, 403, 404, 413] {
+            assert_eq!(erasure_log_entry(s, body, 1), EraseLog::NotNeeded, "{s}");
+        }
+    }
+
+    #[test]
+    fn an_erase_the_router_cannot_log_is_never_reported_done() {
+        // Both engines said 2xx, but the ids cannot be read back or would
+        // not make a key: the caller must retry, never get a 2xx.
+        for body in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            br#"{"tenant_id":"t"}"#,
+            br#"{"tenant_id":"t/x","seat_id":"s"}"#,
+            br#"{"tenant_id":"","seat_id":"s"}"#,
+        ] {
+            assert_eq!(
+                erasure_log_entry(200, body, 1),
+                EraseLog::Unloggable,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert_eq!(
+            erasure_log_entry(200, br#"{"tenant_id":"t","seat_id":"s"}"#, 10u64.pow(13)),
+            EraseLog::Unloggable
+        );
+    }
+
+    /// Run a future that never waits (the fake log writers below).
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        use std::{
+            sync::Arc,
+            task::{Context, Poll, Wake, Waker},
+        };
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(Noop));
+        let mut cx = Context::from_waker(&waker);
+        let mut f = std::pin::pin!(f);
+        match f.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("the fake writer never waits"),
+        }
+    }
+
+    const ERASE_BODY: &[u8] = br#"{"tenant_id":"t-1","seat_id":"s-1"}"#;
+
+    /// Settle an erase with a fake log; returns the outcome and every write.
+    fn settle(
+        lite: Option<(u16, &[u8])>,
+        hetzner: Option<(u16, &[u8])>,
+        log_ok: bool,
+    ) -> (EraseOutcome, Vec<(String, u64)>) {
+        settle_body(lite, hetzner, ERASE_BODY, log_ok)
+    }
+
+    fn settle_body(
+        lite: Option<(u16, &[u8])>,
+        hetzner: Option<(u16, &[u8])>,
+        body: &[u8],
+        log_ok: bool,
+    ) -> (EraseOutcome, Vec<(String, u64)>) {
+        let writes = std::cell::RefCell::new(Vec::new());
+        let out = block_on(settle_erase(lite, hetzner, body, 42, |k, ttl| {
+            writes.borrow_mut().push((k, ttl));
+            async move {
+                if log_ok {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+        }));
+        (out, writes.into_inner())
+    }
+
+    #[test]
+    fn a_completed_erase_is_answered_only_after_it_is_logged() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        let (out, writes) = settle(Some((200, yes)), Some((200, yes)), true);
+        assert_eq!(out, EraseOutcome::Logged);
+        assert_eq!(
+            writes,
+            vec![("erase/0000000000042/t-1/s-1".to_string(), 30 * 24 * 3600)]
+        );
+    }
+
+    #[test]
+    fn a_logged_erase_says_so_and_the_engines_never_do() {
+        let v: serde_json::Value = serde_json::from_str(&logged_erase_body()).expect("json body");
+        assert_eq!(v, serde_json::json!({"erased": true, "logged": true}));
+        // The engines' answer (no `logged`) serializes without the field.
+        let engine = tamma_brain_protocol::EraseSeatResponse {
+            erased: true,
+            logged: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&engine).expect("json"),
+            serde_json::json!({"erased": true})
+        );
+        // And an engine answer still parses (the field is optional).
+        let parsed: tamma_brain_protocol::EraseSeatResponse =
+            serde_json::from_str(r#"{"erased":true}"#).expect("parse");
+        assert_eq!(parsed.logged, None);
+    }
+
+    #[test]
+    fn an_erase_that_cannot_be_logged_is_retried_without_a_write() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        // Both engines said 2xx, but the router cannot name the entry.
+        for body in [
+            &b"not json"[..],
+            b"{}",
+            br#"{"tenant_id":"t/x","seat_id":"s"}"#,
+            br#"{"tenant_id":"t","seat_id":""}"#,
+        ] {
+            let (out, writes) = settle_body(Some((200, yes)), Some((200, yes)), body, true);
+            assert_eq!(
+                (out, writes.len()),
+                (EraseOutcome::Retry, 0),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_log_write_turns_a_completed_erase_into_a_retry() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        let (out, writes) = settle(Some((200, yes)), Some((200, yes)), false);
+        assert_eq!(out, EraseOutcome::Retry);
+        assert_eq!(writes.len(), 1, "the write was attempted");
+        // The retry erases again (idempotent) and writes the same entry.
+        let (again, writes) = settle(Some((200, yes)), Some((200, yes)), true);
+        assert_eq!(again, EraseOutcome::Logged);
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_logged_unless_both_engines_erased() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        let err = br#"{"code":"unauthorized"}"#.as_slice();
+        let boom = br#"internal error"#.as_slice();
+        // Hetzner refused: its answer stands, nothing was erased or logged.
+        let (out, writes) = settle(Some((200, yes)), Some((401, err)), false);
+        assert_eq!((out, writes.len()), (EraseOutcome::Refused, 0));
+        // An engine did not confirm: retry, and no entry for a partial erase.
+        for (l, h) in [
+            (None, Some((200, yes))),
+            (Some((500, boom)), Some((200, yes))),
+            (Some((200, yes)), None),
+            (Some((200, yes)), Some((503, boom))),
+        ] {
+            let (out, writes) = settle(l, h, true);
+            assert_eq!((out, writes.len()), (EraseOutcome::Retry, 0), "{l:?} {h:?}");
+        }
+    }
+
+    #[test]
+    fn the_log_binding_is_configured_in_every_environment() {
+        let toml = include_str!("../wrangler.toml");
+        let n = toml.matches(r#"binding = "ERASURE_LOG""#).count();
+        assert_eq!(ERASURE_LOG_BINDING, "ERASURE_LOG");
+        // Production and staging (KV bindings are not inherited by envs).
+        assert_eq!(n, 2, "ERASURE_LOG bindings in wrangler.toml");
     }
 
     #[test]

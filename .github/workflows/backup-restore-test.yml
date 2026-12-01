@@ -1,7 +1,9 @@
 name: Backup restore test
 
-# Weekly proof that the latest backups decrypt and restore. Everything runs on
-# the GitHub runner in throwaway containers; production is never contacted.
+# Weekly proof that the latest backups decrypt and restore, and that a seat
+# erased after the backup stays erased once the erasure log is replayed.
+# Everything runs on the GitHub runner in throwaway containers; production is
+# never contacted (the erasure log is only counted, never read into a store).
 # See docs/BACKUPS.md.
 
 on:
@@ -28,8 +30,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -61,6 +66,18 @@ jobs:
           get "$day" elsa-saas.pgdump.gz.age || { echo "::error::elsa-saas missing for $day"; exit 1; }
           get "$day" redis.rdb.gz.age || { echo "::error::redis missing for $day"; exit 1; }
           echo "DAY=$day" >> "$GITHUB_ENV"
+          # The backup's time, for the erasure replay. Backups made before the
+          # manifest existed fall back to midnight UTC of their day: earlier
+          # than the 02:30 run, so it replays more, never less.
+          if get "$day" manifest.json; then
+            taken=$(jq -er '.taken_at_ms' enc/manifest.json)
+            mv enc/manifest.json "$RUNNER_TEMP/manifest.json"
+          else
+            echo "::warning::brain/$day has no manifest.json; using midnight UTC"
+            taken=$(( $(date -u -d "$day" +%s) * 1000 ))
+          fi
+          [[ "$taken" =~ ^[0-9]{13}$ ]] || { echo "::error::bad backup time $taken"; exit 1; }
+          echo "TAKEN_AT_MS=$taken" >> "$GITHUB_ENV"
           { echo "### Restore test of brain/$day"; echo "| object | bytes |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
           for f in enc/*.age; do echo "| $(basename "$f") | $(stat -c %s "$f") |" >> "$GITHUB_STEP_SUMMARY"; done
 
@@ -116,6 +133,8 @@ jobs:
       - name: Restore Redis snapshot (the runbook's procedure)
         run: |
           set -euo pipefail
+          # No route out: the replay below reaches this Redis and nothing else.
+          docker network create --internal restore-net >/dev/null
           d="$RUNNER_TEMP/redis"; mkdir -p "$d"; cp plain/redis.rdb "$d/dump.rdb"; chmod -R a+rwX "$d"
           ping() {
             for _ in $(seq 1 30); do
@@ -144,7 +163,7 @@ jobs:
           fi
           docker rm -f restore-redis >/dev/null
           # 3. Restart as production does (AOF on) and expect the same keys.
-          docker run -d --name restore-redis --network none -v "$d:/data" redis:7.4-alpine \
+          docker run -d --name restore-redis --network restore-net -v "$d:/data" redis:7.4-alpine \
             redis-server --dir /data --appendonly yes >/dev/null
           ping restore-redis
           after=$(docker exec restore-redis redis-cli DBSIZE)
@@ -152,11 +171,73 @@ jobs:
           brain=$(docker exec restore-redis redis-cli --scan --pattern 'tamma:brain:*' | wc -l)
           echo "redis: $keys keys ($brain under tamma:brain:), same after an AOF restart"
           { echo; echo "Redis: $keys keys, $brain under \`tamma:brain:\`, same after an AOF restart"; } >> "$GITHUB_STEP_SUMMARY"
+          # Kept running for the erasure replay below.
+
+      - name: The erasure log exists and is readable
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # A restore depends on this log. Count its entries; never print them
+          # (they are opaque seat ids) and never replay them here.
+          ns=$(scripts/erasure-log-namespace.sh)
+          n=$($WRANGLER kv key list --namespace-id "$ns" --prefix erase/ --remote </dev/null | jq -e 'length')
+          echo "erasure log: $n entries"
+          { echo; echo "Erasure log: $n entries (not read)"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the gateway image
+        run: docker build -q -t restore-gateway . >/dev/null
+
+      - name: An erased seat stays erased after the restore
+        run: |
+          set -euo pipefail
+          # A synthetic fixture in the erasure log's own format, not the real
+          # log: the check must not depend on who deleted an account this
+          # month, and real seat ids stay off the runner. Two seeded seats:
+          # one erased after the backup (must go), one erased well before it
+          # and enrolled again since (must stay).
+          prefix=tamma:brain:v1
+          t="restore-test-$GITHUB_RUN_ID"
+          rc() { docker exec restore-redis redis-cli "$@"; }
+          active() { printf '%s:dev:{%s/%s}:active' "$prefix" "$t" "$1"; }
+          revoked() { printf '%s:dev:{%s/%s}:revoked' "$prefix" "$t" "$1"; }
+          key32=$(head -c 32 /dev/zero | tr '\0' 'k')
+          for seat in erased kept; do
+            [ "$(rc EXISTS "$(active "$seat")")" = 0 ] || { echo "::error::test seat already in the backup"; exit 1; }
+            rc HSET "$(active "$seat")" dev-1 "$key32" >/dev/null
+          done
+          rc HSET "$(active erased)" dev-2 "$key32" >/dev/null
+          after=$(( TAKEN_AT_MS + 60000 ))
+          before=$(( TAKEN_AT_MS - 2 * 86400000 ))
+          ms() { printf '%013d' "$1"; }
+          jq -n --arg a "erase/$(ms "$after")/$t/erased" --arg b "erase/$(ms "$before")/$t/kept" \
+            '[{name: $a, expiration: 0}, {name: $b, expiration: 0}]' > "$RUNNER_TEMP/erasure-log.json"
+          # The runbook's command, against the restored store only.
+          report=$(docker run --rm -i --network restore-net \
+            -e TAMMA_BRAIN_REDIS_URL=redis://restore-redis:6379 -e TAMMA_BRAIN_REDIS_PREFIX="$prefix" \
+            restore-gateway erase-seats --since-ms "$TAKEN_AT_MS" < "$RUNNER_TEMP/erasure-log.json")
+          echo "replay: $report"
+          jq -e '.logged == 2 and .selected == 1 and .erased == 1 and .failed == 0 and .devices_removed == 2' \
+            <<<"$report" >/dev/null || { echo "::error::unexpected replay report"; exit 1; }
+          [ "$(rc EXISTS "$(active erased)")" = 0 ] || { echo "::error::the erased seat still has devices"; exit 1; }
+          [ "$(rc SISMEMBER "$(revoked erased)" '!erased')" = 1 ] || { echo "::error::no erased-seat marker"; exit 1; }
+          [ "$(rc HLEN "$(active kept)")" = 1 ] || { echo "::error::a seat erased before the backup was touched"; exit 1; }
+          # Idempotent: the runbook says to re-run it after any failure.
+          again=$(docker run --rm -i --network restore-net \
+            -e TAMMA_BRAIN_REDIS_URL=redis://restore-redis:6379 -e TAMMA_BRAIN_REDIS_PREFIX="$prefix" \
+            restore-gateway erase-seats --since-ms "$TAKEN_AT_MS" < "$RUNNER_TEMP/erasure-log.json")
+          jq -e '.erased == 1 and .failed == 0 and .devices_removed == 0' <<<"$again" >/dev/null \
+            || { echo "::error::a second replay was not a no-op: $again"; exit 1; }
+          { echo; echo "Erasure replay: a seat erased after the backup is erased again; one erased before it is untouched."; } >> "$GITHUB_STEP_SUMMARY"
           docker rm -f restore-redis >/dev/null
 
       - name: Clean up
         if: always()
         run: |
           docker rm -f restore-pg-desktop restore-pg-saas restore-redis >/dev/null 2>&1 || true
+          docker network rm restore-net >/dev/null 2>&1 || true
+          docker image rm restore-gateway >/dev/null 2>&1 || true
           # Redis writes its AOF as the container's user, so the runner needs sudo.
-          sudo rm -rf enc plain "$RUNNER_TEMP/redis" "$RUNNER_TEMP/age.key"
+          sudo rm -rf enc plain "$RUNNER_TEMP/redis" "$RUNNER_TEMP/age.key" "$RUNNER_TEMP/manifest.json" \
+            "$RUNNER_TEMP/erasure-log.json"

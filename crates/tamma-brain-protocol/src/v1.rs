@@ -211,6 +211,14 @@ pub struct EraseSeatResponse {
     /// Always `true` on success: the seat's state is erased (or there was
     /// none). Repeating the call is safe.
     pub erased: bool,
+    /// Set (`true`) only by the edge router at `brain.tamma.dev`: both engines
+    /// erased the seat **and** the erasure is in the erasure log, so a backup
+    /// restore will repeat it. The engines never set it. A caller must treat
+    /// an erase as complete only when this is `true`; an answer without it
+    /// (for example straight from the gateway while the router's route is
+    /// off) means "erased here, not yet logged": keep the job and retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

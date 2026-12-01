@@ -282,6 +282,17 @@ Any storage failure is a `5xx`, so the caller retries. Behind the router the cal
 goes to the gateway and to Lite, and it succeeds only when both erased the seat
 (see `docs/LITE-CLOUDFLARE.md`).
 
+**When an erase is complete.** Only the router answers
+`200 {"erased":true,"logged":true}`. That answer means both engines erased the
+seat and the erasure is in the erasure log, so a backup restore will repeat it.
+The engines never set `logged`. **Callers must treat an erase as complete only
+when `logged` is `true`.** Any other answer, including a plain
+`{"erased":true}` from the gateway while the router's route is off, means
+"not yet": keep the job pending and retry. The sign-in service
+(Tam-ma/tamma-desktop-web#18) must do this. Its D1 table
+`erasure_jobs WHERE brain_done = 0` is then the record of every erase that is
+not yet logged, and it is held outside the Hetzner backups.
+
 On the gateway it:
 
 * deletes every device of the seat (its public key included);
@@ -311,7 +322,12 @@ Elsa cell stores (workflow instances and the Desktop event ledger, which carry
 tenant and seat ids). Cell data needs its own erasure path.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
-router error answers `503`, so a `2xx` always means both engines erased. If its
+router error answers `503`, so a `2xx` always means both engines erased. It also
+records each completed erase in the erasure log (Workers KV, outside the
+backups) before answering `2xx`. After a backup restore, the log is replayed
+into the restored Redis with `tamma-brain-server erase-seats`, before the gateway
+takes traffic (`docs/BACKUPS.md`, `docs/LITE-CLOUDFLARE.md` "Erasure log"). If its
 Cloudflare route is switched off, the call reaches Hetzner directly, which answers
-`200` with Lite untouched; the runbook for switching the route off must include
-re-running every erase made while it was off.
+`200 {"erased":true}` with Lite untouched and nothing logged. There is no `logged`,
+so the caller keeps the job pending and retries it until the route is back, when
+the retry reaches both engines and the log.
