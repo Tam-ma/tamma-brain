@@ -101,6 +101,39 @@ fn router_over_http() {
         assert_eq!(r.body["revoked"], true, "{}", r.body);
         assert_eq!(c.start_v2("issue-to-pr").status, 401);
         println!("PASS via router: admin revoke");
+
+        // Account deletion through the router: both engines must erase (Hetzner
+        // never saw this seat, so its erase is a no-op that still answers 200).
+        let e = Seat::new(&t, &keys, &tenant, "seat-e");
+        assert_eq!(e.register().status, 201);
+        let erase = |bearer: &str| {
+            common::to_resp(
+                t.send(tamma_brain_lite::LiteRequest {
+                    method: "POST".into(),
+                    path: "/v1/seats/erase".into(),
+                    headers: vec![
+                        ("authorization".into(), format!("Bearer {bearer}")),
+                        ("content-type".into(), "application/json".into()),
+                    ],
+                    body: serde_json::to_vec(
+                        &serde_json::json!({"tenant_id": tenant, "seat_id": "seat-e"}),
+                    )
+                    .expect("json"),
+                }),
+            )
+        };
+        let r = erase(&e.bearer);
+        assert_eq!(
+            r.status, 401,
+            "seat bearer erased its seat via router: {}",
+            r.body
+        );
+        let r = erase(&admin);
+        assert_eq!(r.status, 200, "admin erase via router: {}", r.body);
+        assert_eq!(r.body["erased"], true, "{}", r.body);
+        assert_eq!(e.start_v2("issue-to-pr").status, 401);
+        assert_eq!(e.other_device(&keys, "dev-e2").register().status, 403);
+        println!("PASS via router: admin erases a seat on both engines");
     }
 
     // A paid seat goes to Hetzner (which rejects the test key) — Lite would

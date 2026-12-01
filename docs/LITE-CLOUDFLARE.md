@@ -164,7 +164,7 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
   before the channel), deploys Lite with its secrets and the router, records the
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
-  then runs the 15-check router contract against `https://brain.tamma.dev`. Any
+  then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`. Any
   failure or cancellation deletes the route. Lite is redeployed without the
   contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
   route that points at another Worker, and refuses to publish an older channel
