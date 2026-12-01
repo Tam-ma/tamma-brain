@@ -29,8 +29,13 @@ new_sqlite_classes = ["SeatObject"]
 binding = "PACKS"
 bucket_name = "tamma-brain-lite-packs"
 
+# Keep Workers Logs for our own console output, but no per-request invocation
+# logs: those would record callers' IP addresses (privacy policy: "not logged").
 [observability]
 enabled = true
+
+[observability.logs]
+invocation_logs = false
 
 [vars]
 CHANNEL = "lite"
@@ -60,6 +65,9 @@ bucket_name = "tamma-brain-lite-packs-staging"
 
 [env.staging.observability]
 enabled = true
+
+[env.staging.observability.logs]
+invocation_logs = false
 
 [env.staging.vars]
 CHANNEL = "lite"
