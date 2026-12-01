@@ -180,17 +180,26 @@ async fn v1_clients_resume_like_elsa_and_never_wait() {
 }
 
 #[tokio::test]
-async fn idle_maintenance_purges_run_events_after_48_hours() {
+async fn idle_maintenance_purges_run_events_within_48_hours() {
+    use tamma_brain_core::store::RUN_DATA_RETENTION_MS;
     let h = Harness::new();
     let c = h.client("tenant-p", "seat-1").await;
     let s = c.start_v2("issue-to-pr").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
-    // What the maintenance task calls each tick, with no run started since.
-    assert_eq!(h.state.backend.purge_expired(h.now()), 0);
+    // What the maintenance task calls each tick (every 30 s), with no run
+    // started since: the run is gone 47 hours after its last event.
+    let t0 = h.now();
+    assert_eq!(h.state.backend.purge_expired(t0), 0);
     assert_eq!(
         h.state
             .backend
-            .purge_expired(h.now() + tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS),
+            .purge_expired(t0 + RUN_DATA_RETENTION_MS - 60_000),
+        0
+    );
+    assert_eq!(
+        h.state
+            .backend
+            .purge_expired(t0 + RUN_DATA_RETENTION_MS + 30_000),
         1
     );
 }

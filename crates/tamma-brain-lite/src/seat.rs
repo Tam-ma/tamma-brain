@@ -44,7 +44,8 @@ use crate::{
     adapters::{SeatDevices, SeatIdempotency, SeatReplay},
     channel::LitePacks,
     http::{LiteRequest, LiteResponse},
-    settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS, RUN_TTL_MS},
+    retention::RETENTION,
+    settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RUN_TTL_MS},
     storage::SeatStorage,
 };
 
@@ -141,7 +142,9 @@ impl<S: SeatStorage> SeatService<S> {
     /// Serve one request. `packs` is the engine for the current channel.
     pub fn handle(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> LiteResponse {
         if self.requests.fetch_add(1, Ordering::Relaxed) % PURGE_EVERY == PURGE_EVERY - 1 {
-            self.store.purge(now, IDEMPOTENCY_TTL_MS, RETENTION_MS);
+            // Opportunistic; the Durable Object's alarm is what bounds
+            // retention (see `crate::retention`).
+            self.store.purge(now, &RETENTION);
         }
         if req.body.len() > MAX_BODY_BYTES {
             return LiteResponse::payload_too_large();

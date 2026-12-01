@@ -10,7 +10,10 @@
 
 use serde::Deserialize;
 use tamma_brain_core::auth::ERASED_SEAT_MARKER;
-use tamma_brain_lite::storage::{IdemRow, SeatStorage, StorageError};
+use tamma_brain_lite::{
+    retention::{Retention, ERASE_AT_KEY},
+    storage::{IdemRow, SeatStorage, StorageError},
+};
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
 
@@ -22,6 +25,10 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS hwm (scope TEXT PRIMARY KEY, seq REAL NOT NULL, at REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, n REAL NOT NULL, at REAL NOT NULL)",
     "CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL, seq REAL NOT NULL, ev TEXT NOT NULL, PRIMARY KEY (run_id, seq))",
+    // A run's start time, for the max-age cap. A separate table so objects
+    // created before it need no migration; a run without a row here (one
+    // started before this table existed) falls back to its last activity.
+    "CREATE TABLE IF NOT EXISTS run_starts (run_id TEXT PRIMARY KEY, started REAL NOT NULL)",
 ];
 
 pub struct SqlSeatStorage {
@@ -218,6 +225,9 @@ impl SeatStorage for SqlSeatStorage {
             "INSERT OR REPLACE INTO runs (run_id, n, at) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), num(now_ms)],
         ) && self.exec(
+            "INSERT OR IGNORE INTO run_starts (run_id, started) VALUES (?, ?)",
+            vec![s(run_id), num(now_ms)],
+        ) && self.exec(
             "INSERT INTO run_events (run_id, seq, ev) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), V::String(json)],
         );
@@ -276,8 +286,19 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM hwm", vec![])
             && self.exec("DELETE FROM run_events", vec![])
             && self.exec("DELETE FROM runs", vec![])
+            && self.exec("DELETE FROM run_starts", vec![])
             && self.exec("DELETE FROM dpop", vec![])
-            && self.exec("DELETE FROM meta WHERE k <> 'seat'", vec![]);
+            && self.exec("DELETE FROM meta WHERE k <> 'seat'", vec![])
+            // Last, so a pending erase is marked only once the rows are gone.
+            && self.exec(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                vec![
+                    s(ERASE_AT_KEY),
+                    s(&now_ms
+                        .saturating_add(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS)
+                        .to_string()),
+                ],
+            );
         if ok {
             Ok(active)
         } else {
@@ -285,16 +306,46 @@ impl SeatStorage for SqlSeatStorage {
         }
     }
 
-    fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {
-        let idem_cut = num(now_ms.saturating_sub(idem_ttl_ms));
-        let keep_cut = num(now_ms.saturating_sub(retention_ms));
-        self.exec("DELETE FROM dpop WHERE exp <= ?", vec![num(now_ms)]);
-        self.exec("DELETE FROM idem WHERE at < ?", vec![idem_cut]);
-        self.exec("DELETE FROM hwm WHERE at < ?", vec![keep_cut.clone()]);
-        self.exec(
-            "DELETE FROM run_events WHERE run_id IN (SELECT run_id FROM runs WHERE at < ?)",
-            vec![keep_cut.clone()],
-        );
-        self.exec("DELETE FROM runs WHERE at < ?", vec![keep_cut]);
+    fn purge(&self, now_ms: u64, r: &Retention) -> bool {
+        let now = num(now_ms);
+        // A row expires at its time + its lifetime; delete it once that is
+        // at or before `now`.
+        let cut = |ms: u64| num(now_ms.saturating_sub(ms));
+        self.exec("DELETE FROM dpop WHERE exp <= ?", vec![now])
+            & self.exec("DELETE FROM idem WHERE at <= ?", vec![cut(r.idem_ttl_ms)])
+            & self.exec("DELETE FROM hwm WHERE at <= ?", vec![cut(r.hwm_ms)])
+            & self.exec(
+                "DELETE FROM runs WHERE at <= ? OR run_id IN \
+                 (SELECT run_id FROM run_starts WHERE started <= ?)",
+                vec![cut(r.run_idle_ms), cut(r.run_max_age_ms)],
+            )
+            // Events and start times of runs gone above (or orphaned by an
+            // earlier failed purge).
+            & self.exec(
+                "DELETE FROM run_events WHERE run_id NOT IN (SELECT run_id FROM runs)",
+                vec![],
+            )
+            & self.exec(
+                "DELETE FROM run_starts WHERE run_id NOT IN (SELECT run_id FROM runs)",
+                vec![],
+            )
+    }
+
+    fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError> {
+        self.first::<One<Option<f64>>>(
+            "SELECT MIN(e) AS v FROM ( \
+               SELECT MIN(r.at + ?, COALESCE(s.started, r.at) + ?) AS e \
+                 FROM runs r LEFT JOIN run_starts s ON s.run_id = r.run_id \
+               UNION ALL SELECT at + ? AS e FROM hwm \
+               UNION ALL SELECT at + ? AS e FROM idem)",
+            vec![
+                num(r.run_idle_ms),
+                num(r.run_max_age_ms),
+                num(r.hwm_ms),
+                num(r.idem_ttl_ms),
+            ],
+        )
+        .map(|row| row.and_then(|o| o.v).map(|v| v as u64))
+        .map_err(|()| StorageError)
     }
 }

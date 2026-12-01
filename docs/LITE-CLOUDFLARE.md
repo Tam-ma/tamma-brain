@@ -38,6 +38,38 @@ daily start cap is in storage, so it survives restarts.
 Device rows and revocation tombstones are kept for the life of the seat object; only
 proofs, cached answers, high-water marks and run events expire.
 
+**Retention.** The privacy policy promises that run data is deleted within 48 hours
+of the run's last activity, and never kept more than 7 days after the run starts.
+Lite keeps that promise with the object's alarm, not with requests, so a seat that
+goes quiet (or whose object is evicted) loses its data on time all the same
+(`tamma_brain_lite::retention`):
+
+| Rows | Deleted |
+|---|---|
+| Runs and their events | 47 hours after the run's last event, or 7 days less an hour after its first (`RUN_DATA_RETENTION_MS`, `RUN_DATA_MAX_AGE_MS`), whichever is sooner |
+| Cached answers (idempotency) | 15 minutes after they were stored |
+| High-water marks (a 16-byte run scope and a step number; no run content) | 48 hours after their last write. They must outlive any run token (`run_ttl_ms` ≤ 48 h) |
+| Used proof ids | at their expiry (minutes), with any purge |
+
+After every request the object makes sure its alarm fires no later than the moment
+the oldest stored row expires (`retention::after_request`; it moves the alarm only
+earlier). When the alarm fires it purges what has expired and sets the alarm for the
+next expiry, or clears it when nothing is left (`retention::on_alarm`). A purge that
+fails, or storage that cannot be read, sets the alarm again a minute later. The hour
+of margin covers a late or retried alarm. Each request also purges opportunistically
+(every 256th request an object instance serves).
+
+A run cannot be active for long anyway: the engine ends it at its pack's
+`run_ttl_ms`, which pack validation caps at 48 hours, so its last activity is within
+48 hours of its start. The 7-day cap does not depend on that. A run's start time is
+kept in `run_starts`; a run stored before that table existed counts its last
+activity as its start.
+
+The object has a single alarm, and an erase owns it (below): the erase records when
+the storage is to be deleted (`erase_at`), and while that is pending requests never
+touch the alarm, and an alarm that fires early is set back to the erase time, never
+later. The erase has already deleted the run data, so retention has nothing to do.
+
 **Seat erasure** (`POST /v1/seats/erase`, admin bearer only, for account deletion).
 The front sends it to the seat's object, which serves it before loading packs: an
 erase does not depend on R2 and never writes the channel high-water mark. If the
@@ -47,9 +79,11 @@ seat binding, turns every device into a tombstone with its key cleared, and adds
 erased-seat marker that refuses any further device registration. An object that
 never served the seat stores only the seat binding and that opaque marker, as the
 gateway does, so a bearer issued before the erase cannot enrol a first device. It
-then sets a Durable Object alarm for `SEAT_ERASE_GRACE_MS` (1 hour 5 minutes)
-later; the alarm deletes all of the object's storage, marker, tombstones and
-binding included. If the alarm cannot be set the call answers `503` and is retried.
+then records the time `SEAT_ERASE_GRACE_MS` (1 hour 5 minutes) later as `erase_at`
+and sets the Durable Object alarm for it, replacing any retention alarm; when the
+alarm finds the erase due it deletes all of the object's storage, marker, tombstones
+and binding included. If the alarm cannot be set the call answers `503` and is
+retried.
 
 The grace period must outlive every seat bearer issued before the erase. The
 verifier refuses a bearer whose `exp - iat` exceeds `MAX_SEAT_BEARER_TTL_S`

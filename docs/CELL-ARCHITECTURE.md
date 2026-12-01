@@ -303,7 +303,9 @@ On the gateway it:
 
 It does not reach: idempotent answers and per-run high-water marks (keyed by run,
 not seat; they expire after 15 minutes and 48 hours by default), the pack engine's
-in-memory run events (keyed by run; purged by the maintenance task after 48 hours),
+in-memory run events (keyed by run; hidden and then purged by the 30-second
+maintenance task 47 hours after the run's last event, or 7 days less an hour after
+its first, whichever is sooner),
 audit events already written, and anything an
 Elsa cell stores (workflow instances and the Desktop event ledger, which carry
 tenant and seat ids). Cell data needs its own erasure path.

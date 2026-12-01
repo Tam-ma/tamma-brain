@@ -13,6 +13,8 @@ use std::{collections::HashMap, sync::Mutex};
 
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 
+use crate::retention::{Retention, ERASE_AT_KEY};
+
 /// A storage read failed. Callers fail closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageError;
@@ -52,7 +54,8 @@ pub trait SeatStorage: Send + Sync + 'static {
     fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool;
 
     /// Append a run event, assigning the next `seq` (1-based). Events past
-    /// `MAX_RUN_EVENTS` for a run are dropped (`None`).
+    /// `MAX_RUN_EVENTS` for a run are dropped (`None`). The first event of a
+    /// run records its start time; every event records its last activity.
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32>;
     /// Events of a run with `seq > after_seq`, in order.
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent>;
@@ -67,15 +70,22 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// the seat binding, and turn every device into a revoked tombstone with
     /// its key cleared. Also add the erased-seat marker tombstone
     /// ([`ERASED_SEAT_MARKER`](tamma_brain_core::auth::ERASED_SEAT_MARKER)),
-    /// so first-device enrolment stays closed. The tombstones and the binding
-    /// remain until the whole storage is deleted (the Durable Object's alarm).
+    /// so first-device enrolment stays closed, and record
+    /// [`ERASE_AT_KEY`] = `now_ms` + [`SEAT_ERASE_GRACE_MS`](tamma_brain_core::auth::SEAT_ERASE_GRACE_MS),
+    /// the time the whole storage is deleted (the Durable Object's alarm).
+    /// The tombstones and the binding remain until then.
     /// Returns the number of active devices removed.
     fn erase(&self, now_ms: u64) -> Result<usize, StorageError>;
 
-    /// Drop expired rows: idempotent responses older than `idem_ttl_ms`,
-    /// replay ids past expiry, high-water marks and run events untouched for
-    /// `retention_ms`.
-    fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64);
+    /// Drop every row whose expiry under `r` is at or before `now_ms`, and
+    /// replay ids past their expiry. `false` if a delete failed (the purge is
+    /// idempotent; retry it).
+    fn purge(&self, now_ms: u64, r: &Retention) -> bool;
+
+    /// The earliest time a stored cached answer, high-water mark or run
+    /// expires under `r`; `None` if there is none. Replay ids are not
+    /// counted: they hold no run data and are dropped by any purge.
+    fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError>;
 }
 
 /// In-memory [`SeatStorage`] (tests and the in-process contract harness).
@@ -92,8 +102,20 @@ struct MemInner {
     replay: HashMap<[u8; 32], u64>,
     idem: HashMap<String, IdemRow>,
     hwm: HashMap<String, (u32, u64)>,
-    events: HashMap<String, (u64, Vec<RunEvent>)>,
+    runs: HashMap<String, MemRun>,
     meta: HashMap<String, String>,
+}
+
+struct MemRun {
+    started_ms: u64,
+    updated_ms: u64,
+    events: Vec<RunEvent>,
+}
+
+fn run_expiry(run: &MemRun, r: &Retention) -> u64 {
+    run.updated_ms
+        .saturating_add(r.run_idle_ms)
+        .min(run.started_ms.saturating_add(r.run_max_age_ms))
 }
 
 impl MemSeatStorage {
@@ -168,25 +190,32 @@ impl SeatStorage for MemSeatStorage {
     }
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
         self.with(|m| {
-            let (updated, list) = m
-                .events
-                .entry(run_id.to_string())
-                .or_insert_with(|| (now_ms, Vec::new()));
-            *updated = now_ms;
-            if list.len() >= MAX_RUN_EVENTS {
+            let run = m.runs.entry(run_id.to_string()).or_insert_with(|| MemRun {
+                started_ms: now_ms,
+                updated_ms: now_ms,
+                events: Vec::new(),
+            });
+            run.updated_ms = now_ms;
+            if run.events.len() >= MAX_RUN_EVENTS {
                 return None;
             }
             let mut ev = event.clone();
-            ev.seq = list.len() as u32 + 1;
-            list.push(ev);
-            Some(list.len() as u32)
+            ev.seq = run.events.len() as u32 + 1;
+            run.events.push(ev);
+            Some(run.events.len() as u32)
         })
     }
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent> {
         self.with(|m| {
-            m.events
+            m.runs
                 .get(run_id)
-                .map(|(_, l)| l.iter().filter(|e| e.seq > after_seq).cloned().collect())
+                .map(|r| {
+                    r.events
+                        .iter()
+                        .filter(|e| e.seq > after_seq)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default()
         })
     }
@@ -210,20 +239,36 @@ impl SeatStorage for MemSeatStorage {
             m.replay.clear();
             m.idem.clear();
             m.hwm.clear();
-            m.events.clear();
+            m.runs.clear();
             m.meta.clear();
+            m.meta.insert(
+                ERASE_AT_KEY.into(),
+                now_ms
+                    .saturating_add(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS)
+                    .to_string(),
+            );
             n
         }))
     }
-    fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {
+    fn purge(&self, now_ms: u64, r: &Retention) -> bool {
         self.with(|m| {
             m.replay.retain(|_, exp| *exp > now_ms);
             m.idem
-                .retain(|_, r| now_ms.saturating_sub(r.stored_at_ms) < idem_ttl_ms);
-            m.hwm
-                .retain(|_, h| now_ms.saturating_sub(h.1) < retention_ms);
-            m.events
-                .retain(|_, e| now_ms.saturating_sub(e.0) < retention_ms);
+                .retain(|_, i| i.stored_at_ms.saturating_add(r.idem_ttl_ms) > now_ms);
+            m.hwm.retain(|_, h| h.1.saturating_add(r.hwm_ms) > now_ms);
+            m.runs.retain(|_, run| run_expiry(run, r) > now_ms);
         });
+        true
+    }
+    fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError> {
+        Ok(self.with(|m| {
+            let idem = m
+                .idem
+                .values()
+                .map(|i| i.stored_at_ms.saturating_add(r.idem_ttl_ms));
+            let hwm = m.hwm.values().map(|h| h.1.saturating_add(r.hwm_ms));
+            let runs = m.runs.values().map(|run| run_expiry(run, r));
+            idem.chain(hwm).chain(runs).min()
+        }))
     }
 }

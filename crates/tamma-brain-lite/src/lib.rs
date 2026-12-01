@@ -16,6 +16,7 @@ pub mod adapters;
 pub mod channel;
 pub mod front;
 pub mod http;
+pub mod retention;
 pub mod seat;
 pub mod settings;
 pub mod storage;

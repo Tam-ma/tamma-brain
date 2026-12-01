@@ -1,28 +1,33 @@
 //! Worker and Durable Object entry points.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::{
-    seat::ERASE_PATH, Front, LiteRequest, LiteResponse, LiteSettings, SeatService,
+    retention::{self, AlarmAction},
+    seat::ERASE_PATH,
+    Front, LiteRequest, LiteResponse, LiteSettings, SeatService,
 };
 use tamma_brain_protocol::limits::MAX_BODY_BYTES;
 use worker::{
     console_error, durable_object, event, js_sys, Context, Date, DurableObject, Env, Headers,
-    Method, Request, RequestInit, Response, Result, State,
+    Method, Request, RequestInit, Response, Result, ScheduledTime, State,
 };
 
 use crate::{packs::PackCache, sql::SqlSeatStorage};
 
 const SEATS: &str = "SEATS";
-/// After an admin seat erase, the Durable Object deletes all its storage
-/// (tombstones, erased-seat marker and seat binding included) this long
-/// afterwards: longer than any seat bearer's lifetime plus clock skew (see
-/// `tamma_brain_core::auth::SEAT_ERASE_GRACE_MS`).
-const ERASE_ALARM_MS: i64 = tamma_brain_core::auth::SEAT_ERASE_GRACE_MS as i64;
 
 fn now() -> u64 {
     Date::now().as_millis()
+}
+
+fn at(ms: u64) -> ScheduledTime {
+    ScheduledTime::new(js_sys::Date::new(&(ms as f64).into()))
 }
 
 fn settings(env: &Env) -> std::result::Result<LiteSettings, String> {
@@ -138,6 +143,10 @@ pub struct SeatObject {
     service: RefCell<Option<Rc<SeatService<SqlSeatStorage>>>>,
     settings: RefCell<Option<Rc<LiteSettings>>>,
     packs: PackCache,
+    /// The alarm as last read or set by this instance: `None` until known.
+    /// Only this object sets its alarm, so the cache stays true until the
+    /// object is evicted.
+    alarm: Cell<Option<Option<u64>>>,
 }
 
 impl SeatObject {
@@ -157,6 +166,47 @@ impl SeatObject {
         *self.settings.borrow_mut() = Some(cfg.clone());
         Ok((svc, cfg))
     }
+
+    async fn current_alarm(&self) -> Result<Option<u64>> {
+        if let Some(a) = self.alarm.get() {
+            return Ok(a);
+        }
+        let a = self
+            .state
+            .storage()
+            .get_alarm()
+            .await?
+            .map(|ms| ms.max(0) as u64);
+        self.alarm.set(Some(a));
+        Ok(a)
+    }
+
+    async fn set_alarm(&self, ms: u64) -> Result<()> {
+        // Unknown until the write is confirmed.
+        self.alarm.set(None);
+        self.state.storage().set_alarm(at(ms)).await?;
+        self.alarm.set(Some(Some(ms)));
+        Ok(())
+    }
+
+    /// After a request: make sure the alarm fires by the time the oldest
+    /// stored row expires (see `tamma_brain_lite::retention`). A failure is
+    /// logged, not answered: the request's own work is done, and the next
+    /// request tries again.
+    async fn keep_retention_alarm(&self, svc: &SeatService<SqlSeatStorage>) {
+        let current = match self.current_alarm().await {
+            Ok(a) => a,
+            Err(e) => {
+                console_error!("seat alarm could not be read: {e}");
+                return;
+            }
+        };
+        if let Some(t) = retention::after_request(svc.storage().as_ref(), current, now()) {
+            if let Err(e) = self.set_alarm(t).await {
+                console_error!("seat retention alarm could not be set: {e}");
+            }
+        }
+    }
 }
 
 impl DurableObject for SeatObject {
@@ -167,6 +217,7 @@ impl DurableObject for SeatObject {
             service: RefCell::new(None),
             settings: RefCell::new(None),
             packs: PackCache::default(),
+            alarm: Cell::new(None),
         }
     }
 
@@ -184,10 +235,15 @@ impl DurableObject for SeatObject {
             // the channel high-water mark into the seat's storage.
             let resp = svc.handle_erase(&lreq, now());
             if resp.status == 200 {
-                // The erase is committed; schedule the final wipe. If
-                // scheduling fails, answer 503 so the caller retries (erase is
-                // idempotent).
-                if let Err(e) = self.state.storage().set_alarm(ERASE_ALARM_MS).await {
+                // The erase is committed and recorded when the final wipe is
+                // due; schedule it. This replaces any retention alarm (the
+                // erase deleted those rows). If scheduling fails, answer 503
+                // so the caller retries (erase is idempotent).
+                let set = match retention::erase_due_at(svc.storage().as_ref()) {
+                    Ok(Some(t)) => self.set_alarm(t).await,
+                    _ => Err(worker::Error::RustError("erase time unreadable".into())),
+                };
+                if let Err(e) = set {
                     console_error!("seat erase alarm could not be set: {e}");
                     return to_response(LiteResponse::from(CoreError::CellUnavailable {
                         retry_after_ms: 5_000,
@@ -210,17 +266,42 @@ impl DurableObject for SeatObject {
             Ok(p) => p,
             Err(e) => return to_response(LiteResponse::from(e)),
         };
-        // No await from here on: the request runs to completion atomically.
-        to_response(svc.handle(&packs, &lreq, now()))
+        // No await until the request is served: it runs to completion
+        // atomically.
+        let resp = svc.handle(&packs, &lreq, now());
+        self.keep_retention_alarm(&svc).await;
+        to_response(resp)
     }
 
-    /// The erase grace period is over: delete everything this seat's object
-    /// stores, including the tombstones and the seat binding.
+    /// Erase or retention (see `tamma_brain_lite::retention`). Once an erase
+    /// is due, delete everything this seat's object stores, including the
+    /// tombstones and the seat binding. Otherwise purge expired rows and set
+    /// the alarm for the next expiry, or clear it when nothing is left.
     async fn alarm(&self) -> Result<Response> {
-        self.state.storage().delete_all().await?;
-        // The cached service points at tables that no longer exist; the next
-        // request rebuilds the schema on an empty, unbound storage.
-        *self.service.borrow_mut() = None;
-        Response::ok("erased")
+        // The alarm needs no settings: read the storage directly.
+        let store = SqlSeatStorage::new(self.state.storage().sql())?;
+        // The runtime clears a fired alarm; whatever happens next is known.
+        self.alarm.set(Some(None));
+        match retention::on_alarm(&store, now()) {
+            AlarmAction::DeleteAll => {
+                self.state.storage().delete_all().await?;
+                // The cached service points at tables that no longer exist;
+                // the next request rebuilds the schema on an empty, unbound
+                // storage.
+                *self.service.borrow_mut() = None;
+                self.alarm.set(None);
+                Response::ok("erased")
+            }
+            AlarmAction::SetAt(t) => {
+                // An error fails the alarm, and the runtime retries it.
+                self.set_alarm(t).await?;
+                Response::ok("purged")
+            }
+            AlarmAction::Clear => {
+                self.state.storage().delete_alarm().await?;
+                self.alarm.set(Some(None));
+                Response::ok("purged")
+            }
+        }
     }
 }
