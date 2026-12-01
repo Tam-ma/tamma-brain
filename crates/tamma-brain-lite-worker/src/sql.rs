@@ -137,6 +137,14 @@ impl SeatStorage for SqlSeatStorage {
             Ok(None)
         )
     }
+    fn seat_erased(&self) -> Result<bool, StorageError> {
+        self.first::<One<String>>(
+            "SELECT id AS v FROM devices WHERE id = ? AND revoked_at IS NOT NULL",
+            vec![s(ERASED_SEAT_MARKER)],
+        )
+        .map(|r| r.is_some())
+        .map_err(|()| StorageError)
+    }
     fn device_insert(&self, device_id: &str, key: [u8; 32], _now_ms: u64) {
         self.exec(
             "INSERT OR IGNORE INTO devices (id, key, revoked_at) VALUES (?, ?, NULL)",
@@ -289,7 +297,10 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM run_starts", vec![])
             && self.exec("DELETE FROM dpop", vec![])
             && self.exec(
-                "DELETE FROM meta WHERE k NOT IN ('seat', ?)",
+                // Keep the seat binding and a readable erase time; a corrupt
+                // erase time (not all digits) is replaced below.
+                "DELETE FROM meta WHERE k <> 'seat' \
+                 AND NOT (k = ? AND v <> '' AND v NOT GLOB '*[^0-9]*')",
                 vec![s(ERASE_AT_KEY)],
             )
             // Last, so a pending erase is marked only once the rows are gone.

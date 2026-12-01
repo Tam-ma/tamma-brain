@@ -37,7 +37,12 @@ pub trait SeatStorage: Send + Sync + 'static {
     fn device_key(&self, device_id: &str) -> Option<[u8; 32]>;
     /// `(active, revoked)` device counts.
     fn device_counts(&self) -> (u32, u32);
+    /// Fails closed (`true`) on a read error: use it only to refuse access.
     fn device_is_revoked(&self, device_id: &str) -> bool;
+    /// Whether the erased-seat marker tombstone is present. Unlike
+    /// [`device_is_revoked`](Self::device_is_revoked), a read error is an
+    /// error: this decides whether to schedule a full wipe.
+    fn seat_erased(&self) -> Result<bool, StorageError>;
     fn device_insert(&self, device_id: &str, key: [u8; 32], now_ms: u64);
     /// Move an active device to the tombstones. `false` if it was not active.
     fn device_revoke(&self, device_id: &str, now_ms: u64) -> bool;
@@ -73,7 +78,7 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// so first-device enrolment stays closed, and record
     /// [`ERASE_AT_KEY`] = `now_ms` + [`SEAT_ERASE_GRACE_MS`](tamma_brain_core::auth::SEAT_ERASE_GRACE_MS),
     /// the time the whole storage is deleted (the Durable Object's alarm). A
-    /// repeated erase keeps the time already recorded.
+    /// repeated erase keeps the time already recorded, if it is readable.
     /// The tombstones and the binding remain until then.
     /// Returns the number of active devices removed.
     fn erase(&self, now_ms: u64) -> Result<usize, StorageError>;
@@ -144,6 +149,12 @@ impl SeatStorage for MemSeatStorage {
     }
     fn device_is_revoked(&self, device_id: &str) -> bool {
         self.with(|m| m.revoked.contains_key(device_id))
+    }
+    fn seat_erased(&self) -> Result<bool, StorageError> {
+        Ok(self.with(|m| {
+            m.revoked
+                .contains_key(tamma_brain_core::auth::ERASED_SEAT_MARKER)
+        }))
     }
     fn device_insert(&self, device_id: &str, key: [u8; 32], _now_ms: u64) {
         self.with(|m| {
@@ -241,8 +252,12 @@ impl SeatStorage for MemSeatStorage {
             m.idem.clear();
             m.hwm.clear();
             m.runs.clear();
-            // A repeated erase keeps the first erase time: never later.
-            let first = m.meta.remove(ERASE_AT_KEY);
+            // A repeated erase keeps the first erase time (never later), if
+            // it is readable; a corrupt one is replaced.
+            let first = m
+                .meta
+                .remove(ERASE_AT_KEY)
+                .filter(|v| v.parse::<u64>().is_ok());
             m.meta.clear();
             m.meta.insert(
                 ERASE_AT_KEY.into(),

@@ -4,9 +4,10 @@
 //!
 //! * **Erase.** After an admin seat erase, [`SeatStorage::erase`] records the
 //!   time the whole storage must be deleted ([`ERASE_AT_KEY`]). While that
-//!   marker is present, the alarm belongs to the erase: requests never touch
-//!   it, and when it fires before the erase is due it is set back to the
-//!   erase time, never later.
+//!   marker is present, the alarm belongs to the erase: a request only
+//!   restores it to the erase time when it is missing or later, and when it
+//!   fires before the erase is due it is set back to the erase time, never
+//!   later.
 //! * **Retention.** Otherwise the alarm is kept no later than the moment the
 //!   oldest stored row expires ([`SeatStorage::next_expiry`]). When it fires,
 //!   expired rows are purged and the alarm is set for the next expiry, or
@@ -18,7 +19,7 @@
 //! decisions.
 
 use tamma_brain_core::{
-    auth::{ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
+    auth::SEAT_ERASE_GRACE_MS,
     store::{RUN_DATA_MAX_AGE_MS, RUN_DATA_RETENTION_MS},
 };
 
@@ -74,7 +75,10 @@ pub enum AlarmAction {
 /// A seat erased before [`ERASE_AT_KEY`] existed carries only the erased-seat
 /// marker tombstone. For such a seat the time is recorded now, a full grace
 /// period from `now`, so the wipe still happens (and never sooner than the
-/// grace period promises). Writing it fails as unreadable storage.
+/// grace period promises). The original erase's alarm already waited one
+/// grace period, so such a seat is wiped up to two grace periods after its
+/// erase; its run data was deleted at the erase itself. A failed read or
+/// write is an error, never a reason to schedule a wipe.
 pub fn erase_due_at<S: SeatStorage + ?Sized>(
     store: &S,
     now: u64,
@@ -83,7 +87,7 @@ pub fn erase_due_at<S: SeatStorage + ?Sized>(
         // Only `erase` writes it: unparseable means corrupt. Do not guess a
         // time in either direction.
         Some(v) => v.parse().map(Some).map_err(|_| StorageError),
-        None if store.device_is_revoked(ERASED_SEAT_MARKER) => {
+        None if store.seat_erased()? => {
             let at = now.saturating_add(SEAT_ERASE_GRACE_MS);
             if store.meta_put(ERASE_AT_KEY, &at.to_string()) {
                 Ok(Some(at))
@@ -148,6 +152,7 @@ pub fn on_alarm<S: SeatStorage + ?Sized>(store: &S, now: u64) -> AlarmAction {
 mod tests {
     use super::*;
     use crate::storage::{IdemRow, MemSeatStorage};
+    use tamma_brain_core::auth::ERASED_SEAT_MARKER;
     use tamma_brain_protocol::RunEvent;
 
     const H: u64 = 3_600_000;
@@ -290,6 +295,17 @@ mod tests {
         st.erase(5_000).expect("erase again");
         assert_eq!(
             erase_due_at(&st, 5_000).expect("read"),
+            Some(100 + SEAT_ERASE_GRACE_MS)
+        );
+    }
+
+    #[test]
+    fn a_repeated_erase_replaces_a_corrupt_erase_time() {
+        let st = MemSeatStorage::default();
+        assert!(st.meta_put(ERASE_AT_KEY, "soon"));
+        st.erase(100).expect("erase");
+        assert_eq!(
+            erase_due_at(&st, 100).expect("read"),
             Some(100 + SEAT_ERASE_GRACE_MS)
         );
     }
