@@ -124,6 +124,15 @@ services:
       TAMMA_BRAIN_CELL_H2C: "1"
       TAMMA_BRAIN_CELL_TIMEOUT_MS: "5000"
       TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS: "1000"
+      # Tamma Desktop GitHub App (docs/GITHUB-APP.md). Unset = its endpoints
+      # answer 503. Secret values may be `base64:<base64>`.
+      GH_APP_WEBHOOK_SECRET: ${GH_APP_WEBHOOK_SECRET:-}
+      GH_APP_WEBHOOK_SECRET_PREVIOUS: ${GH_APP_WEBHOOK_SECRET_PREVIOUS:-}
+      GH_APP_ID: ${GH_APP_ID:-}
+      GH_APP_CLIENT_ID: ${GH_APP_CLIENT_ID:-}
+      GH_APP_CLIENT_SECRET: ${GH_APP_CLIENT_SECRET:-}
+      GH_APP_PRIVATE_KEY: ${GH_APP_PRIVATE_KEY:-}
+      GH_APP_SLUG: ${GH_APP_SLUG:-}
     volumes:
       - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
 

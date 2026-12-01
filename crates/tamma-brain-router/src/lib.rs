@@ -12,6 +12,7 @@
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
 //! | `seats/erase` (admin) | both at once; done only if both erased and the erasure is logged; see [`pick_erase`] and [`erasure_log_entry`] |
+//! | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, streamed untouched; see [`is_github_app`] |
 //! | anything else | Hetzner |
 //!
 //! **Fail open.** The router must never be the reason a request fails. If its
@@ -71,8 +72,18 @@ pub enum Need {
     Both,
 }
 
+/// The Tamma Desktop GitHub App's paths (webhook, install, callback,
+/// bindings, event queue). The router never parses or logs them: in
+/// production they pass through to Hetzner with the body streamed (on the
+/// staging hostname the body is re-sent from memory, as for every
+/// pass-through). The router's own log lines name only the path, and
+/// invocation logs are off in `wrangler.toml`.
+pub fn is_github_app(path: &str) -> bool {
+    path.starts_with("/v2/github/") || path == "/v2/events"
+}
+
 pub fn need(method: &str, path: &str) -> Need {
-    if method != "POST" {
+    if method != "POST" || is_github_app(path) {
         return Need::Nothing;
     }
     match path {
@@ -409,6 +420,23 @@ mod tests {
             URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA"}"#),
             URL_SAFE_NO_PAD.encode(claims)
         )
+    }
+
+    #[test]
+    fn github_app_paths_pass_through_unread() {
+        for (m, p) in [
+            ("POST", "/v2/github/webhook"),
+            ("GET", "/v2/github/install"),
+            ("GET", "/v2/github/callback"),
+            ("POST", "/v2/github/bindings"),
+            ("DELETE", "/v2/github/bindings"),
+            ("GET", "/v2/events"),
+        ] {
+            assert!(is_github_app(p));
+            assert_eq!(need(m, p), Need::Nothing, "{m} {p}");
+        }
+        assert!(!is_github_app("/v1/workflows/events"));
+        assert!(!is_github_app("/v2/eventsx"));
     }
 
     #[test]
