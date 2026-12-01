@@ -162,10 +162,10 @@ impl SeatStorage for SqlSeatStorage {
             stored_at_ms: r.at as u64,
         })
     }
-    fn idem_put(&self, key: &str, row: IdemRow) {
+    fn idem_put(&self, key: &str, row: IdemRow) -> bool {
         let Ok(body) = String::from_utf8(row.body) else {
             console_error!("idempotent body is not UTF-8; not cached");
-            return;
+            return false;
         };
         self.exec(
             "INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (?, ?, ?, ?)",
@@ -175,7 +175,7 @@ impl SeatStorage for SqlSeatStorage {
                 V::String(body),
                 num(row.stored_at_ms),
             ],
-        );
+        )
     }
     fn hwm_get(&self, scope: &str) -> Option<u32> {
         match self.first::<One<f64>>("SELECT seq AS v FROM hwm WHERE scope = ?", vec![s(scope)]) {
@@ -183,12 +183,12 @@ impl SeatStorage for SqlSeatStorage {
             Err(()) => Some(u32::MAX),
         }
     }
-    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) {
+    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool {
         self.exec(
             "INSERT INTO hwm (scope, seq, at) VALUES (?, ?, ?) \
              ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at",
             vec![s(scope), num(step_seq.into()), num(now_ms)],
-        );
+        )
     }
 
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {

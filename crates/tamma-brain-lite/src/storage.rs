@@ -40,9 +40,11 @@ pub trait SeatStorage: Send + Sync + 'static {
 
     // Idempotency and high-water marks.
     fn idem_get(&self, key: &str) -> Option<IdemRow>;
-    fn idem_put(&self, key: &str, row: IdemRow);
+    /// `false` if the row could not be written.
+    fn idem_put(&self, key: &str, row: IdemRow) -> bool;
     fn hwm_get(&self, scope: &str) -> Option<u32>;
-    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64);
+    /// `false` if the mark could not be written.
+    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool;
 
     /// Append a run event, assigning the next `seq` (1-based). Events past
     /// `MAX_RUN_EVENTS` for a run are dropped (`None`).
@@ -131,20 +133,22 @@ impl SeatStorage for MemSeatStorage {
     fn idem_get(&self, key: &str) -> Option<IdemRow> {
         self.with(|m| m.idem.get(key).cloned())
     }
-    fn idem_put(&self, key: &str, row: IdemRow) {
+    fn idem_put(&self, key: &str, row: IdemRow) -> bool {
         self.with(|m| {
             m.idem.insert(key.to_string(), row);
         });
+        true
     }
     fn hwm_get(&self, scope: &str) -> Option<u32> {
         self.with(|m| m.hwm.get(scope).map(|h| h.0))
     }
-    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) {
+    fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool {
         self.with(|m| {
             let h = m.hwm.entry(scope.to_string()).or_insert((step_seq, now_ms));
             h.0 = h.0.max(step_seq);
             h.1 = now_ms;
         });
+        true
     }
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
         self.with(|m| {

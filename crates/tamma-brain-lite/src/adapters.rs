@@ -161,7 +161,7 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 };
             }
         }
-        self.store.idem_put(
+        let stored = self.store.idem_put(
             &k,
             IdemRow {
                 fingerprint,
@@ -169,11 +169,18 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 stored_at_ms: now_ms,
             },
         );
-        if matches!(key.op, Op::NextStep | Op::Respond) {
-            self.store
+        let marked = !matches!(key.op, Op::NextStep | Op::Respond)
+            || self
+                .store
                 .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms);
+        if stored && marked {
+            IdemOutcome::Miss
+        } else {
+            // Fail closed: a step whose answer or high-water mark was not
+            // recorded is not sent, so its token can never be replayed into
+            // a second branch.
+            IdemOutcome::Conflict
         }
-        IdemOutcome::Miss
     }
 
     fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
