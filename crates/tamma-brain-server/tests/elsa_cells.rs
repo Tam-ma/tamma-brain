@@ -1714,8 +1714,15 @@ async fn real_cell_contract() {
         );
 
         // Poll /v1/workflows/events WITHOUT calling /respond — the restored timer must fire on its own!
+        // The cell's health endpoint can answer before the gateway's next call to it
+        // succeeds, so a 502/503 right after the restart is retried, for at most
+        // MAX_TRANSIENT polls (10 s). Those retries do not use up the 60 polls the
+        // timer gets to fire, and any other status still fails at once.
+        const MAX_TRANSIENT: u32 = 20;
         let mut fired_after_restart = false;
-        for _ in 0..60 {
+        let mut transient = 0u32;
+        let mut polls = 0u32;
+        while polls < 60 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let poll = c
                 .post(
@@ -1723,6 +1730,15 @@ async fn real_cell_contract() {
                     json!({"run_token": restart_cur.run_token}),
                 )
                 .await;
+            if matches!(
+                poll.status,
+                StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+            ) && transient < MAX_TRANSIENT
+            {
+                transient += 1;
+                continue;
+            }
+            polls += 1;
             assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
             let kinds: Vec<&str> = poll.body["events"]
                 .as_array()
