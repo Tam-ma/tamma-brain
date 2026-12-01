@@ -1,12 +1,17 @@
 //! Worker entry: read just enough to route, then forward the request as is.
+//!
+//! Fail open: any error in the routing logic, and a broken Lite for a request
+//! Hetzner can also answer, sends the request to Hetzner (see the crate docs).
 
 use worker::{
-    event, js_sys, Context, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result,
+    console_error, event, js_sys, Context, Env, Fetch, Headers, Method, Request, RequestInit,
+    Response, Result,
 };
 
 use crate::{
-    need, pick_revoke, route_by_tier, route_by_token, Need, RevokeAnswer, Target, DPOP_HEADER,
-    MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
+    after_lite, need, pick_revoke, route_by_tier, route_by_token, AfterLite, LiteReason, Need,
+    RevokeAnswer, Target, DPOP_HEADER, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
+    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -58,12 +63,12 @@ async fn settle(r: Result<Response>) -> Option<(u16, Vec<u8>)> {
         Ok(mut r) => match r.bytes().await {
             Ok(b) => Some((r.status_code(), b)),
             Err(e) => {
-                worker::console_error!("revoke answer unreadable: {e}");
+                console_error!("revoke answer unreadable: {e}");
                 None
             }
         },
         Err(e) => {
-            worker::console_error!("revoke backend unreachable: {e}");
+            console_error!("revoke backend unreachable: {e}");
             None
         }
     }
@@ -80,19 +85,132 @@ async fn to_hetzner(
         .await
 }
 
-fn too_large() -> Result<Response> {
+fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response> {
     let h = Headers::new();
     h.set("content-type", "application/json")?;
-    Ok(Response::ok(PAYLOAD_TOO_LARGE_BODY)?
-        .with_status(413)
-        .with_headers(h))
+    if let Some(s) = retry_after_s {
+        h.set("retry-after", s)?;
+    }
+    Ok(Response::ok(body)?.with_status(status).with_headers(h))
+}
+
+fn too_large() -> Result<Response> {
+    json(413, PAYLOAD_TOO_LARGE_BODY, None)
+}
+
+/// The outcome of routing a buffered request.
+enum Routed {
+    Done(Response),
+    /// Send it to Hetzner, as without the router.
+    Hetzner,
+    /// A revoke both backends already saw: answer "retry", never resend.
+    RetryRevoke,
+}
+
+/// Route a buffered request. Any `Err` here also ends at Hetzner.
+async fn route(
+    env: &Env,
+    n: Need,
+    path: &str,
+    method: Method,
+    headers: &Headers,
+    body: &[u8],
+    upstream: &str,
+) -> Result<Routed> {
+    let lite_url = format!("https://lite.internal{path}");
+    let (target, reason) = match n {
+        Need::RunToken => (route_by_token(body), LiteReason::LiteToken),
+        Need::SeatTier => (
+            route_by_tier(headers.get("authorization")?.as_deref()),
+            LiteReason::FreeTier,
+        ),
+        Need::Both => (Target::Both, LiteReason::FreeTier),
+        Need::Nothing => (Target::Hetzner, LiteReason::FreeTier),
+    };
+    match target {
+        Target::Hetzner => Ok(Routed::Hetzner),
+        Target::Lite => {
+            let lite = to_lite(env, &lite_url, method, headers, body).await;
+            let status = match &lite {
+                Ok(r) => Some(r.status_code()),
+                Err(e) => {
+                    console_error!("lite unreachable for {path}: {e}");
+                    None
+                }
+            };
+            match (after_lite(reason, status), lite) {
+                (AfterLite::Serve, Ok(r)) => Ok(Routed::Done(r)),
+                (AfterLite::Hetzner, _) => {
+                    console_error!("lite broken for {path} ({status:?}); sending to Hetzner");
+                    Ok(Routed::Hetzner)
+                }
+                _ => {
+                    console_error!("lite down for a lite-only {path} ({status:?}); 503");
+                    Ok(Routed::Done(json(503, LITE_UNAVAILABLE_BODY, Some("5"))?))
+                }
+            }
+        }
+        Target::Both => {
+            // Both at once; the same DPoP proof is valid once per backend
+            // (separate replay stores). No proof means the admin bearer.
+            let admin = headers.get(DPOP_HEADER)?.is_none();
+            let lite_method = method.clone();
+            let (l, h) = futures_util::join!(
+                async { settle(to_lite(env, &lite_url, lite_method, headers, body).await).await },
+                async { settle(to_hetzner(upstream, method, headers, Some(body)).await).await },
+            );
+            match &l {
+                Some((s, _)) if *s < 300 => {}
+                Some((s, _)) if !admin && *s < 500 => {} // device not on Lite
+                other => console_error!(
+                    "revoke not accepted by lite ({:?}, admin={admin})",
+                    other.as_ref().map(|(s, _)| *s)
+                ),
+            }
+            let pick = pick_revoke(
+                admin,
+                l.as_ref().map(|(s, b)| (*s, b.as_slice())),
+                h.as_ref().map(|(s, b)| (*s, b.as_slice())),
+            );
+            let (status, b) = match (pick, l, h) {
+                (RevokeAnswer::Lite, Some(l), _) => l,
+                (RevokeAnswer::Hetzner, _, Some(h)) => h,
+                _ => return Ok(Routed::RetryRevoke),
+            };
+            // Both backends have seen it: from here an error must not send it
+            // to Hetzner again.
+            let built = (|| {
+                // The body was already decoded; send only what describes it.
+                let out = Headers::new();
+                out.set("content-type", "application/json")?;
+                Ok::<_, worker::Error>(
+                    Response::from_bytes(b)?
+                        .with_status(status)
+                        .with_headers(out),
+                )
+            })();
+            Ok(match built {
+                Ok(r) => Routed::Done(r),
+                Err(e) => {
+                    console_error!("revoke answer could not be built: {e}");
+                    Routed::RetryRevoke
+                }
+            })
+        }
+    }
 }
 
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();
     let path = req.path();
-    let upstream = hetzner_url(&req, &env)?;
+    let upstream = match hetzner_url(&req, &env) {
+        Ok(u) => u,
+        Err(e) => {
+            console_error!("router error for {path}; passing through: {e}");
+            return Fetch::Request(req).send().await;
+        }
+    };
     let n = need(method.as_ref(), &path);
     if n == Need::Nothing {
         // Untouched pass-through (body streamed, not buffered).
@@ -111,7 +229,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
     let too_big = req
         .headers()
-        .get("content-length")?
+        .get("content-length")
+        .ok()
+        .flatten()
         .and_then(|l| l.parse::<usize>().ok())
         .is_some_and(|l| l > MAX_ROUTED_BODY);
     if too_big {
@@ -124,46 +244,13 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // No (or a wrong) content-length.
         return too_large();
     }
-    let lite_url = format!("https://lite.internal{path}");
-    let target = match n {
-        Need::RunToken => route_by_token(&body),
-        Need::SeatTier => route_by_tier(headers.get("authorization")?.as_deref()),
-        Need::Both => Target::Both,
-        Need::Nothing => Target::Hetzner,
-    };
-    match target {
-        Target::Lite => to_lite(&env, &lite_url, method, &headers, &body).await,
-        Target::Hetzner => to_hetzner(&upstream, method, &headers, Some(&body)).await,
-        Target::Both => {
-            // Both at once; the same DPoP proof is valid once per backend
-            // (separate replay stores). No proof means the admin bearer.
-            let admin = headers.get(DPOP_HEADER)?.is_none();
-            let lite_method = method.clone();
-            let (l, h) = futures_util::join!(
-                async {
-                    settle(to_lite(&env, &lite_url, lite_method, &headers, &body).await).await
-                },
-                async { settle(to_hetzner(&upstream, method, &headers, Some(&body)).await).await },
-            );
-            let pick = pick_revoke(
-                admin,
-                l.as_ref().map(|(s, b)| (*s, b.as_slice())),
-                h.as_ref().map(|(s, b)| (*s, b.as_slice())),
-            );
-            let (status, b) = match (pick, l, h) {
-                (RevokeAnswer::Lite, Some(l), _) => l,
-                (RevokeAnswer::Hetzner, _, Some(h)) => h,
-                _ => (503, REVOKE_INCOMPLETE_BODY.as_bytes().to_vec()),
-            };
-            // The body was already decoded; send only what describes it.
-            let out = Headers::new();
-            out.set("content-type", "application/json")?;
-            if status == 503 {
-                out.set("retry-after", "5")?;
-            }
-            Ok(Response::from_bytes(b)?
-                .with_status(status)
-                .with_headers(out))
+    match route(&env, n, &path, method.clone(), &headers, &body, &upstream).await {
+        Ok(Routed::Done(r)) => Ok(r),
+        Ok(Routed::Hetzner) => to_hetzner(&upstream, method, &headers, Some(&body)).await,
+        Ok(Routed::RetryRevoke) => json(503, REVOKE_INCOMPLETE_BODY, Some("5")),
+        Err(e) => {
+            console_error!("router error for {path}; sending to Hetzner: {e}");
+            to_hetzner(&upstream, method, &headers, Some(&body)).await
         }
     }
 }
