@@ -189,6 +189,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
 pub enum AuditKind {
     DeviceRegistered,
     DeviceRevoked,
+    SeatErased,
     RunStarted,
     StepAdvanced,
     ChildrenSpawned,

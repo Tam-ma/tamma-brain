@@ -10,7 +10,7 @@
 //! | `<p>:idem:{<hex scope>}:<op>:<step_seq>` | string | `fingerprint(32) ‖ response body` (`PX` TTL) |
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
-//! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones |
+//! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
 //! | `<p>:cell_cnt:{<pool>}` | hash | `cell_id → pinned tenant count` |
 //! | `<p>:cells:{cells}:map` | hash | `cell_id → JSON CellInfo` (both pools) |

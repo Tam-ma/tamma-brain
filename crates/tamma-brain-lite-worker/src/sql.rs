@@ -9,6 +9,7 @@
 //! or channel seq as unavailable. Device counts read as "full" on error.
 
 use serde::Deserialize;
+use tamma_brain_core::auth::ERASED_SEAT_MARKER;
 use tamma_brain_lite::storage::{IdemRow, SeatStorage, StorageError};
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
@@ -252,6 +253,36 @@ impl SeatStorage for SqlSeatStorage {
             "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
             vec![s(key), s(value)],
         )
+    }
+
+    fn erase(&self, now_ms: u64) -> Result<usize, StorageError> {
+        let active = match self.first::<Counts>(
+            "SELECT COALESCE(SUM(revoked_at IS NULL), 0) AS active, 0.0 AS revoked FROM devices",
+            vec![],
+        ) {
+            Ok(c) => c.map_or(0, |c| c.active as usize),
+            Err(()) => return Err(StorageError),
+        };
+        let at = num(now_ms.max(1));
+        // Every statement must succeed; on any failure the caller answers
+        // 5xx and the erase is retried (each statement is idempotent).
+        let ok = self.exec(
+            "UPDATE devices SET key = '', revoked_at = COALESCE(revoked_at, ?)",
+            vec![at.clone()],
+        ) && self.exec(
+            "INSERT OR REPLACE INTO devices (id, key, revoked_at) VALUES (?, '', ?)",
+            vec![s(ERASED_SEAT_MARKER), at],
+        ) && self.exec("DELETE FROM idem", vec![])
+            && self.exec("DELETE FROM hwm", vec![])
+            && self.exec("DELETE FROM run_events", vec![])
+            && self.exec("DELETE FROM runs", vec![])
+            && self.exec("DELETE FROM dpop", vec![])
+            && self.exec("DELETE FROM meta WHERE k <> 'seat'", vec![]);
+        if ok {
+            Ok(active)
+        } else {
+            Err(StorageError)
+        }
     }
 
     fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {

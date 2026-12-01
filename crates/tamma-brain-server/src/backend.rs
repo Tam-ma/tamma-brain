@@ -74,6 +74,12 @@ pub trait WorkflowBackend: Send + Sync {
         24 * 60 * 60_000
     }
 
+    /// Drop expired in-memory state (run events). Called by the gateway's
+    /// maintenance task, so it expires even when no run is started.
+    fn purge_expired(&self, _now_ms: u64) -> usize {
+        0
+    }
+
     fn start<'a>(
         &'a self,
         ctx: &'a AuthContext,
@@ -154,6 +160,10 @@ impl PackEngineBackend {
 impl WorkflowBackend for PackEngineBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Pack
+    }
+
+    fn purge_expired(&self, now_ms: u64) -> usize {
+        self.events.purge_expired(now_ms)
     }
 
     fn start<'a>(

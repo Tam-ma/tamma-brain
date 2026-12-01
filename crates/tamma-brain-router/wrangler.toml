@@ -21,8 +21,13 @@ command = "worker-build --release"
 binding = "LITE"
 service = "tamma-brain-lite"
 
+# Keep Workers Logs for our own console output, but no per-request invocation
+# logs: those would record callers' IP addresses (privacy policy: "not logged").
 [observability]
 enabled = true
+
+[observability.logs]
+invocation_logs = false
 
 [env.staging]
 name = "tamma-brain-router-staging"
@@ -37,3 +42,6 @@ UPSTREAM_ORIGIN = "https://brain.tamma.dev"
 
 [env.staging.observability]
 enabled = true
+
+[env.staging.observability.logs]
+invocation_logs = false

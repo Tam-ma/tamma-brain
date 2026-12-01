@@ -33,10 +33,11 @@ use tamma_brain_core::{
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
-    RunEventsRequest, RunEventsResponse, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    limits::MAX_BODY_BYTES, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
+    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+    PROTOCOL_VERSION_V2,
 };
 
 use crate::{
@@ -54,6 +55,9 @@ const STORAGE_UNAVAILABLE: CoreError = CoreError::CellUnavailable {
 const PURGE_EVERY: u64 = 256;
 
 type Res = Result<LiteResponse, CoreError>;
+
+/// Admin seat erasure (account deletion).
+pub const ERASE_PATH: &str = "/v1/seats/erase";
 
 pub struct SeatService<S: SeatStorage> {
     store: Arc<S>,
@@ -148,6 +152,7 @@ impl<S: SeatStorage> SeatService<S> {
         let res = match req.path.as_str() {
             "/v1/devices/register" => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
+            ERASE_PATH => self.erase_seat(req, now),
             "/v1/workflows/start" => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
@@ -157,6 +162,19 @@ impl<S: SeatStorage> SeatService<S> {
             _ => Err(CoreError::NotFound("route".into())),
         };
         res.unwrap_or_else(LiteResponse::from)
+    }
+
+    /// Serve an admin seat erase ([`ERASE_PATH`]). It needs no packs, so the
+    /// worker calls it before loading the channel: an erase must not depend on
+    /// R2, nor write the channel high-water mark into the seat's storage.
+    pub fn handle_erase(&self, req: &LiteRequest, now: u64) -> LiteResponse {
+        if req.body.len() > MAX_BODY_BYTES {
+            return LiteResponse::payload_too_large();
+        }
+        if req.method != "POST" || req.path != ERASE_PATH {
+            return CoreError::NotFound("route".into()).into();
+        }
+        self.erase_seat(req, now).unwrap_or_else(LiteResponse::from)
     }
 
     // -- authentication ----------------------------------------------------
@@ -337,6 +355,34 @@ impl<S: SeatStorage> SeatService<S> {
         self.bind(&tenant, &seat)?;
         let revoked = self.auth.devices.revoke(&tenant, &seat, &body.device_id);
         Ok(LiteResponse::json(200, &RevokeDeviceResponse { revoked }))
+    }
+
+    /// Admin seat erasure (account deletion). Only the admin bearer; a seat
+    /// bearer is refused like a wrong admin token.
+    fn erase_seat(&self, req: &LiteRequest, now: u64) -> Res {
+        let Some(expected) = self.admin_token_sha256 else {
+            return Err(CoreError::NotFound("route".into()));
+        };
+        let presented = bearer_from_header(req.header("authorization"))?;
+        if !ct_eq(&sha256(&[presented.as_bytes()]), &expected) {
+            return Err(CoreError::Unauthorized("invalid admin credential"));
+        }
+        let body: EraseSeatRequest = parse(&req.body)?;
+        if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
+            return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()));
+        }
+        // A never-used storage is bound to the seat first, so the erased-seat
+        // marker is written there too (as on Hetzner): a bearer issued before
+        // the erase cannot enrol a first device during the grace period. The
+        // Durable Object's alarm deletes the binding and marker afterwards.
+        self.bind(&body.tenant_id, &body.seat_id)?;
+        let key = seat_key(&body.tenant_id, &body.seat_id);
+        self.auth
+            .devices
+            .erase_seat(&body.tenant_id, &body.seat_id, now)?;
+        self.limiter.forget(&key);
+        self.anomaly.forget(&key);
+        Ok(LiteResponse::json(200, &EraseSeatResponse { erased: true }))
     }
 
     // -- runs --------------------------------------------------------------

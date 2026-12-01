@@ -9,7 +9,7 @@ use tamma_brain_core::{
     util::{ct_eq, is_valid_id, sha256},
     CoreError,
 };
-use tamma_brain_protocol::{limits::MAX_BODY_BYTES, RevokeDeviceRequest};
+use tamma_brain_protocol::{limits::MAX_BODY_BYTES, EraseSeatRequest, RevokeDeviceRequest};
 
 use crate::{
     http::{LiteRequest, LiteResponse},
@@ -39,6 +39,21 @@ impl Front {
             return Err(LiteResponse::payload_too_large());
         }
         let bearer = bearer_from_header(req.header("authorization"))?;
+        if req.path == crate::seat::ERASE_PATH {
+            // Admin only: a seat bearer never reaches a seat's storage here.
+            let Some(expected) = self.admin_token_sha256 else {
+                return Err(CoreError::NotFound("route".into()).into());
+            };
+            if !ct_eq(&sha256(&[bearer.as_bytes()]), &expected) {
+                return Err(CoreError::Unauthorized("invalid admin credential").into());
+            }
+            let body: EraseSeatRequest = serde_json::from_slice(&req.body)
+                .map_err(|_| LiteResponse::bad_request("invalid JSON body"))?;
+            if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
+                return Err(LiteResponse::bad_request("invalid tenant_id or seat_id"));
+            }
+            return Ok(seat_key(&body.tenant_id, &body.seat_id));
+        }
         if req.path == "/v1/devices/revoke" {
             if let Some(expected) = self.admin_token_sha256 {
                 if ct_eq(&sha256(&[bearer.as_bytes()]), &expected) {

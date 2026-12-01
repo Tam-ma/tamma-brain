@@ -41,7 +41,7 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use redis::{RedisError, Script, Value};
 use tamma_brain_core::{
-    auth::{DeviceRegistry, ReplayStore},
+    auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, TenantCellStore},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op, DEFAULT_HIGH_WATER_TTL_MS},
     util::{ct_eq, is_valid_id},
@@ -73,6 +73,7 @@ pub struct RedisShared {
     idem_store: Script,
     dev_register: Script,
     dev_revoke: Script,
+    dev_erase: Script,
     pin_cas: Script,
     cell_upsert: Script,
     cell_seed: Script,
@@ -96,6 +97,7 @@ impl RedisShared {
             idem_store: Script::new(scripts::IDEM_STORE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
+            dev_erase: Script::new(scripts::DEVICE_ERASE),
             pin_cas: Script::new(scripts::PIN_CAS),
             cell_upsert: Script::new(scripts::CELL_UPSERT),
             cell_seed: Script::new(scripts::CELL_SEED),
@@ -395,6 +397,7 @@ impl DeviceRegistry for RedisDeviceRegistry {
                 .arg(&key.as_bytes()[..])
                 .arg(if bootstrap_only { "1" } else { "0" })
                 .arg(self.max_per_seat)
+                .arg(ERASED_SEAT_MARKER)
                 .invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
         });
@@ -414,6 +417,7 @@ impl DeviceRegistry for RedisDeviceRegistry {
                 "additional devices require authorization from a registered device",
             )),
             Ok((4, _)) => Err(CoreError::Forbidden("device limit reached for seat")),
+            Ok((5, _)) => Err(CoreError::Forbidden("seat has been erased")),
             Ok(_) => {
                 log_err("devices.register", &protocol_error());
                 Err(CoreError::Internal("device registry unavailable".into()))
@@ -445,6 +449,30 @@ impl DeviceRegistry for RedisDeviceRegistry {
             Err(e) => {
                 log_err("devices.revoke", &e);
                 false
+            }
+        }
+    }
+
+    fn erase_seat(&self, tenant: &str, seat: &str, _now_ms: u64) -> CoreResult<usize> {
+        let (active, revoked) = self
+            .shared
+            .keys
+            .devices(tenant, seat)
+            .ok_or_else(|| CoreError::BadRequest("invalid tenant_id or seat_id".into()))?;
+        let sh = &self.shared;
+        let res = sh.pool.with_conn(|c| {
+            sh.dev_erase
+                .key(&active)
+                .key(&revoked)
+                .arg(ERASED_SEAT_MARKER)
+                .arg(SEAT_ERASE_GRACE_MS)
+                .invoke::<i64>(c)
+        });
+        match res {
+            Ok(n) => Ok(usize::try_from(n).unwrap_or(0)),
+            Err(e) => {
+                log_err("devices.erase", &e);
+                Err(CoreError::Internal("device registry unavailable".into()))
             }
         }
     }

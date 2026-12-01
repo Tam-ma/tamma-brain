@@ -19,9 +19,9 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
-    RunEventsRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    limits::MAX_BODY_BYTES, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
+    NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    RevokeDeviceResponse, RunEventsRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
     IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
@@ -37,7 +37,7 @@ use crate::{
     admin,
     backend::BackendKind,
     error::ApiError,
-    extract::{Authed, RevokeCaller, SeatGate, WireJson},
+    extract::{Admin, Authed, RevokeCaller, SeatGate, WireJson},
     metrics,
     state::AppState,
 };
@@ -49,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
     let seat_api = Router::new()
         .route("/v1/devices/register", post(register_device))
         .route("/v1/devices/revoke", post(revoke_device))
+        .route("/v1/seats/erase", post(erase_seat))
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/respond", post(respond))
@@ -284,6 +285,47 @@ async fn revoke_device(
         ));
     }
     Ok(Json(RevokeDeviceResponse { revoked }).into_response())
+}
+
+/// Erase a seat for account deletion (admin bearer only).
+///
+/// Removes every device of the seat (tombstoned for
+/// [`SEAT_ERASE_GRACE_MS`](tamma_brain_core::auth::SEAT_ERASE_GRACE_MS), then
+/// deleted), and this replica's rate-limit, anomaly and watermark-ledger
+/// entries for it. Idempotent: an erased or unknown seat answers
+/// `{"erased":true}`. A registry failure is a 5xx, so the caller retries.
+async fn erase_seat(
+    State(st): State<AppState>,
+    _admin: Admin,
+    WireJson(body): WireJson<EraseSeatRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
+        return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()).into());
+    }
+    let (tenant, seat) = (body.tenant_id, body.seat_id);
+    let devices = {
+        let st = st.clone();
+        let (t, s) = (tenant.clone(), seat.clone());
+        // The Redis registry blocks on network I/O.
+        tokio::task::spawn_blocking(move || st.auth.devices.erase_seat(&t, &s, now))
+            .await
+            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
+    };
+    let key = seat_key(&tenant, &seat);
+    st.limiter.forget(&key);
+    st.anomaly.forget(&key);
+    st.engine.watermarker().forget_seat(&tenant, &seat);
+    st.metrics.seat_erased();
+    tracing::info!(devices, "seat erased");
+    st.audit(event(
+        AuditKind::SeatErased,
+        &tenant,
+        &seat,
+        now,
+        "seat_erased",
+    ));
+    Ok(Json(EraseSeatResponse { erased: true }).into_response())
 }
 
 async fn start_run(

@@ -69,4 +69,12 @@ fn cell_pool_wire_and_error_codes() {
     let r: RevokeDeviceRequest = serde_json::from_str(r#"{"device_id":"dev-1"}"#).expect("parse");
     assert!(r.tenant_id.is_none());
     assert!(serde_json::from_str::<RevokeDeviceRequest>(r#"{"device_id":"d","x":1}"#).is_err());
+    let e: EraseSeatRequest =
+        serde_json::from_str(r#"{"tenant_id":"t","seat_id":"s"}"#).expect("parse");
+    assert_eq!((e.tenant_id.as_str(), e.seat_id.as_str()), ("t", "s"));
+    assert!(serde_json::from_str::<EraseSeatRequest>(r#"{"tenant_id":"t"}"#).is_err());
+    assert!(
+        serde_json::from_str::<EraseSeatRequest>(r#"{"tenant_id":"t","seat_id":"s","x":1}"#)
+            .is_err()
+    );
 }

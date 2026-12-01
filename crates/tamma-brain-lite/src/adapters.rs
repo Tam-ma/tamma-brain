@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
-    auth::{seat_key, DeviceRegistry, ReplayStore},
+    auth::{seat_key, DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
     util::ct_eq,
     CoreError, CoreResult,
@@ -60,6 +60,9 @@ impl<S: SeatStorage> DeviceRegistry for SeatDevices<S> {
         if !self.owns(tenant, seat) {
             return Err(CoreError::Forbidden("seat mismatch"));
         }
+        if self.store.device_is_revoked(ERASED_SEAT_MARKER) {
+            return Err(CoreError::Forbidden("seat has been erased"));
+        }
         if self.store.device_is_revoked(device_id) {
             return Err(CoreError::Forbidden("device has been revoked"));
         }
@@ -87,6 +90,17 @@ impl<S: SeatStorage> DeviceRegistry for SeatDevices<S> {
 
     fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool {
         self.owns(tenant, seat) && self.store.device_revoke(device_id, 0)
+    }
+
+    fn erase_seat(&self, tenant: &str, seat: &str, now_ms: u64) -> CoreResult<usize> {
+        if !self.owns(tenant, seat) {
+            return Err(CoreError::Forbidden("seat mismatch"));
+        }
+        self.store
+            .erase(now_ms)
+            .map_err(|_| CoreError::CellUnavailable {
+                retry_after_ms: 5_000,
+            })
     }
 }
 

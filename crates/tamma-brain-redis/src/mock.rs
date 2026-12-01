@@ -35,6 +35,7 @@ enum ScriptKind {
     IdemStore,
     DeviceRegister,
     DeviceRevoke,
+    DeviceErase,
     PinCas,
     CellUpsert,
     CellSeed,
@@ -140,6 +141,7 @@ impl MockRedis {
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
+            (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
             (scripts::PIN_CAS, ScriptKind::PinCas),
             (scripts::CELL_UPSERT, ScriptKind::CellUpsert),
             (scripts::CELL_SEED, ScriptKind::CellSeed),
@@ -596,6 +598,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
             }
             ScriptKind::DeviceRegister => {
                 let (active, revoked, dev) = (k(0)?, k(1)?, a(0)?);
+                let marker = a(4)?;
+                if db.set(revoked)?.is_some_and(|s| s.contains(marker)) {
+                    return Ok(Reply::Array(vec![Reply::Int(5)]));
+                }
                 if db.set(revoked)?.is_some_and(|s| s.contains(dev)) {
                     return Ok(Reply::Array(vec![Reply::Int(2)]));
                 }
@@ -620,6 +626,25 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 } else {
                     Ok(Reply::Int(0))
                 }
+            }
+            ScriptKind::DeviceErase => {
+                let (active, revoked) = (k(0)?, k(1)?);
+                let ids: Vec<Vec<u8>> = db
+                    .hash(active)?
+                    .map(|h| h.keys().cloned().collect())
+                    .unwrap_or_default();
+                // Check the tombstone key's type before mutating anything.
+                db.set(revoked)?;
+                for id in &ids {
+                    db.sadd(revoked, id)?;
+                }
+                db.map.remove(active);
+                db.sadd(revoked, a(0)?)?;
+                let ms = u64::try_from(num(1)?).map_err(|_| bad())?;
+                if let Some(e) = db.map.get_mut(revoked) {
+                    e.expires = Some(Instant::now() + Duration::from_millis(ms));
+                }
+                Ok(Reply::Int(ids.len() as i64))
             }
             ScriptKind::PinCas => {
                 let (pin, counts) = (k(0)?, k(1)?);

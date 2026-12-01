@@ -92,7 +92,7 @@ async fn bearer_and_dpop_are_required_and_bound() {
             sub: "seat-1".into(),
             tid: "tenant-a".into(),
             exp: h.now() / 1000 + 600,
-            iat: 0,
+            iat: h.now() / 1000,
             nbf: None,
             seat_tier: SeatTier::Enterprise,
             tamma_ai_enabled: true,

@@ -235,6 +235,10 @@ impl Transport for InProcess {
                 ))
             })
             .clone();
+        // As the worker does: an erase is served before the packs load.
+        if req.path == tamma_brain_lite::seat::ERASE_PATH {
+            return svc.handle_erase(&req, now);
+        }
         svc.handle(&inst.packs, &req, now)
     }
 
@@ -757,6 +761,32 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         assert_eq!(r.body["revoked"], true);
         assert_eq!(c.start_v2("issue-to-pr").status, 401);
         done.push("admin revokes a seat's device");
+
+        // Account deletion: the admin erases a seat; nothing can be enrolled.
+        let e = Seat::new(t, k, &tenant, "seat-e");
+        assert_eq!(e.register().status, 201);
+        let erase = |bearer: &str| {
+            to_resp(
+                t.send(LiteRequest {
+                    method: "POST".into(),
+                    path: "/v1/seats/erase".into(),
+                    headers: vec![
+                        ("authorization".into(), format!("Bearer {bearer}")),
+                        ("content-type".into(), "application/json".into()),
+                    ],
+                    body: serde_json::to_vec(&json!({"tenant_id": tenant, "seat_id": "seat-e"}))
+                        .expect("json"),
+                }),
+            )
+        };
+        let r = erase(&e.bearer);
+        assert_eq!(r.status, 401, "seat bearer erased its seat: {}", r.body);
+        let r = erase(admin);
+        assert_eq!(r.status, 200, "admin erase: {}", r.body);
+        assert_eq!(r.body["erased"], true);
+        assert_eq!(e.start_v2("issue-to-pr").status, 401);
+        assert_eq!(e.other_device(k, "dev-e2").register().status, 403);
+        done.push("admin erases a seat; no device can be enrolled");
     }
     done
 }

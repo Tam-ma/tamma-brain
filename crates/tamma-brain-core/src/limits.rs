@@ -60,6 +60,11 @@ impl RateLimiter {
         }
     }
 
+    /// Forget a key's bucket (seat erasure).
+    pub fn forget(&self, key: &str) {
+        self.buckets.remove(key);
+    }
+
     /// Drop buckets that are full again (idle keys).
     pub fn purge_idle(&self, now_ms: u64) {
         let cap = self.capacity;
@@ -200,6 +205,11 @@ impl AnomalyDetector {
             return Err(self.cfg.block_ms);
         }
         Ok(())
+    }
+
+    /// Forget a seat's counters and block (seat erasure).
+    pub fn forget(&self, seat: &str) {
+        self.seats.remove(seat);
     }
 
     pub fn purge_idle(&self, now_ms: u64) {

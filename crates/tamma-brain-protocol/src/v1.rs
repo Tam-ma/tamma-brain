@@ -197,6 +197,22 @@ pub struct RevokeDeviceResponse {
     pub revoked: bool,
 }
 
+/// Erase everything the engines hold for a seat (account deletion). Admin
+/// bearer only; both ids are required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EraseSeatRequest {
+    pub tenant_id: String,
+    pub seat_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EraseSeatResponse {
+    /// Always `true` on success: the seat's state is erased (or there was
+    /// none). Repeating the call is safe.
+    pub erased: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Runs & steps
 // ---------------------------------------------------------------------------
