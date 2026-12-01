@@ -1,0 +1,18 @@
+services:
+  desktop-cell-1:
+    ports: ["127.0.0.1::8080"]
+    networks: [smoke]
+    environment:
+      Tamma__ApiUrl: http://dispatch-observer
+      OpenSearch__Enabled: "false"
+  saas-cell-1:
+    ports: ["127.0.0.1::8080"]
+    networks: [smoke]
+    environment:
+      OpenSearch__Enabled: "false"
+  # AgentDispatchService sends workflow_dispatch requests via the Tamma API.
+  dispatch-observer:
+    image: nginx:alpine
+    networks: [cells-desktop]
+networks:
+  smoke: {}

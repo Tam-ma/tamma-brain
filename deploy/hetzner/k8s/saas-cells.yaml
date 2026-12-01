@@ -4,8 +4,8 @@
 # HMAC service key and NetworkPolicies.
 #
 # Required out-of-band Secrets in `tamma-saas`:
-#   saas-cell-secrets   BRAIN_SERVICE_KEY (= gateway TAMMA_BRAIN_CELL_KEY_SAAS),
-#                         ConnectionStrings__Elsa (Host=postgres-saas;Database=elsa;Username=elsa;Password=...)
+#   saas-cell-secrets   TAMMA_BRAIN_CELL_KEY (= gateway TAMMA_BRAIN_CELL_KEY_SAAS),
+#                         ConnectionStrings__DefaultConnection (Host=postgres-saas;Database=elsa;Username=elsa;Password=...)
 #   postgres-saas-auth  POSTGRES_PASSWORD
 apiVersion: v1
 kind: Service
@@ -69,6 +69,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 1654
         runAsGroup: 1654
+        fsGroup: 1654
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -89,17 +90,19 @@ spec:
             # h2c: the gateway uses HTTP/2 prior knowledge on this hop.
             - name: Kestrel__EndpointDefaults__Protocols
               value: Http2
-            - name: BRAIN_SIG_MAX_SKEW_MS
-              value: "30000"
+            - name: TAMMA_BRAIN_CELL_ENABLED
+              value: "true"
+            - name: TAMMA_BRAIN_CELL_MAX_SKEW_SECONDS
+              value: "30"
             - name: DOTNET_gcServer
               value: "1"
           envFrom:
             - secretRef:
                 name: saas-cell-secrets
-          # HTTP/2-only Kestrel: TCP probes (HTTP/1.1 probes would fail).
+          # Probe the signed bridge's readiness route using HTTP/2 prior knowledge.
           readinessProbe:
-            tcpSocket:
-              port: http
+            exec:
+              command: ["curl", "--http2-prior-knowledge", "-fsS", "http://localhost:8080/internal/brain/v1/health"]
             periodSeconds: 5
           livenessProbe:
             tcpSocket:
@@ -118,9 +121,13 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: elsa-data
+              mountPath: /app/App_Data
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: elsa-data
+          emptyDir: {}
         - name: tmp
           emptyDir:
             sizeLimit: 512Mi

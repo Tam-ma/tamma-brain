@@ -272,7 +272,7 @@ jobs:
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
           else
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 180
           fi
 
           # Wait up to 60s for /readyz to report status=ready and redis_ok=true.

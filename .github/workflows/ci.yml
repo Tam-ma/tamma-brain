@@ -58,3 +58,22 @@ jobs:
             | tar -xz gitleaks
       - name: scan history
         run: ./gitleaks detect --source . --redact --no-banner
+
+  cell-contract:
+    name: Gateway and Elsa cell contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Tam-ma/tamma
+          ref: 18de5dce66838ca69fbb6b32be9e7f8108e75896
+          path: elsa-source
+          sparse-checkout: apps/tamma-elsa
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise the gateway with both PostgreSQL-backed pools
+        env:
+          TAMMA_CHECKOUT: elsa-source
+        run: tests/cell-contract/run.sh
