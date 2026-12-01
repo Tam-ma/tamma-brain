@@ -154,12 +154,20 @@ fn no_webhook_body_reaches_any_log() {
         logs.contains("/v2/github/webhook"),
         "the sink captured the trace spans"
     );
-    assert!(
-        !logs.contains(CANARY),
-        "payload text reached a log:\n{logs}"
+    // Failure messages name what leaked and where, never the log text
+    // (which could then hold a secret).
+    let leaked_lines = logs.lines().filter(|l| l.contains(CANARY)).count();
+    assert_eq!(
+        leaked_lines, 0,
+        "payload text reached {leaked_lines} log line(s)"
     );
     // Secrets and tokens never reach a log either.
-    for secret in [WEBHOOK_SECRET, USER_TOKEN, CLIENT_SECRET, "ghs_test"] {
-        assert!(!logs.contains(secret), "{secret} reached a log");
+    for (label, secret) in [
+        ("webhook secret", WEBHOOK_SECRET),
+        ("user token", USER_TOKEN),
+        ("client secret", CLIENT_SECRET),
+        ("installation token", "ghs_test"),
+    ] {
+        assert!(!logs.contains(secret), "the {label} reached a log");
     }
 }
