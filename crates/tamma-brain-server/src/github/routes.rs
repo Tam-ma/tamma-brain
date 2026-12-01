@@ -26,7 +26,7 @@ use tamma_brain_core::{
 use tamma_brain_protocol::{
     github::{
         BindingRequest, BindingResponse, EventsResponse, GitHubEvent, InstallResponse,
-        DEFAULT_WAIT_S, MAX_EVENTS_PER_READ, MAX_WAIT_S,
+        InstallationsResponse, DEFAULT_WAIT_S, MAX_EVENTS_PER_READ, MAX_WAIT_S,
     },
     ErrorCode,
 };
@@ -609,6 +609,18 @@ pub async fn bind(
         }),
     )
         .into_response())
+}
+
+/// `GET /v2/github/installations`: installations linked to the caller's
+/// tenant, so Desktop can bind repos after the browser flow (it never sees
+/// the callback).
+pub async fn installations(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+) -> Result<Response, ApiError> {
+    let seat = seat_of(&ctx)?;
+    let installation_ids = st.github.store().tenant_installations(&seat.tenant_id)?;
+    Ok(Json(InstallationsResponse { installation_ids }).into_response())
 }
 
 #[derive(Deserialize)]

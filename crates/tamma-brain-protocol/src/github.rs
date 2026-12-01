@@ -11,6 +11,7 @@
 //! | `POST` | `/v2/github/webhook` | GitHub HMAC (`X-Hub-Signature-256`) |
 //! | `GET` | `/v2/github/install` | seat bearer + device DPoP |
 //! | `GET` | `/v2/github/callback` | single-use `state` from `/install` |
+//! | `GET` | `/v2/github/installations` | seat bearer + device DPoP |
 //! | `POST` | `/v2/github/bindings` | seat bearer + device DPoP |
 //! | `DELETE` | `/v2/github/bindings?installation_id=&repo_id=` | seat bearer + device DPoP |
 //! | `GET` | `/v2/events?cursor=&wait=` | seat bearer + device DPoP |
@@ -24,6 +25,8 @@ pub const PATH_WEBHOOK: &str = "/v2/github/webhook";
 pub const PATH_INSTALL: &str = "/v2/github/install";
 /// The GitHub App's callback URL.
 pub const PATH_CALLBACK: &str = "/v2/github/callback";
+/// Installations linked to the caller's tenant.
+pub const PATH_INSTALLATIONS: &str = "/v2/github/installations";
 /// Repo → seat bindings.
 pub const PATH_BINDINGS: &str = "/v2/github/bindings";
 /// The per-seat event queue (long-poll).
@@ -177,4 +180,11 @@ pub struct InstallResponse {
     pub install_url: String,
     /// The `state` in it stops working at this time (Unix ms).
     pub expires_at_ms: u64,
+}
+
+/// `GET /v2/github/installations` answer: the GitHub App installations linked
+/// to the caller's tenant (through the install flow). Bind repos with these.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InstallationsResponse {
+    pub installation_ids: Vec<u64>,
 }

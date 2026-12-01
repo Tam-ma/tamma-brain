@@ -161,6 +161,17 @@ async fn install_link_bind_and_receive_ids_only() {
         "the user token is revoked right after the check"
     );
 
+    // Every seat of the tenant sees the linked installation; others do not.
+    for (c, want) in [
+        (&a, json!([INSTALLATION])),
+        (&b, json!([INSTALLATION])),
+        (&outsider, json!([])),
+    ] {
+        let r = seat_get(c, "/v2/github/installations", false).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["installation_ids"], want);
+    }
+
     // Any seat of the tenant can bind; GitHub confirms the repo.
     assert_eq!(
         bind(&a, INSTALLATION, REPO).await.status,
@@ -407,6 +418,8 @@ async fn uninstall_and_removed_repos_clean_up_bindings() {
         bind(&a, INSTALLATION, REPO).await.status,
         StatusCode::FORBIDDEN
     );
+    let r = seat_get(&a, "/v2/github/installations", false).await;
+    assert_eq!(r.body["installation_ids"], json!([]));
 }
 
 #[tokio::test]

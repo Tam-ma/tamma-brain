@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InstallationsResponse",
+  "description": "`GET /v2/github/installations` answer: the GitHub App installations linked to the caller's tenant (through the install flow). Bind repos with these.",
+  "type": "object",
+  "required": [
+    "installation_ids"
+  ],
+  "properties": {
+    "installation_ids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0.0
+      }
+    }
+  }
+}

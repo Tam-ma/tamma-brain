@@ -9,6 +9,7 @@
 //! | `<p>:gh:inst:{<id>}:repo:<repo>` | zset | `tenant/seat` scored by binding expiry |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:binds` | zset | `<installation>:<repo>` scored by expiry (reverse index) |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:links` | set | installations this seat linked (reverse index) |
+//! | `<p>:gh:tenant:{<tenant>}:insts` | set | installations linked to the tenant (reverse index) |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:q` | list | `<seq> <at_ms> <event json>`, oldest first |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:seq` | string | last `seq` |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:gap` | string | highest dropped, unacknowledged `seq` |
@@ -168,6 +169,10 @@ impl RedisGitHubStore {
         format!("{}:gh:inst:{{{inst}}}:repo:{repo}", self.p())
     }
 
+    fn tenant_insts(&self, tenant: &str) -> String {
+        format!("{}:gh:tenant:{{{tenant}}}:insts", self.p())
+    }
+
     fn seat(&self, seat: &SeatRef) -> SeatKeys {
         let base = format!("{}:gh:seat:{{{}}}", self.p(), seat.key());
         SeatKeys {
@@ -280,6 +285,7 @@ impl GitHubStore for RedisGitHubStore {
             let prev: Option<String> = c.hget(&links, &link.seat.tenant_id)?;
             let _: i64 = c.hset(&links, &link.seat.tenant_id, &value)?;
             let _: i64 = c.sadd(&seat_links, installation_id)?;
+            let _: i64 = c.sadd(self.tenant_insts(&link.seat.tenant_id), installation_id)?;
             // The tenant's earlier link by another seat no longer exists.
             if let Some(prev) = prev.and_then(|p| parse_link(&p, &link.seat.tenant_id)) {
                 if prev != link.seat {
@@ -288,6 +294,25 @@ impl GitHubStore for RedisGitHubStore {
             }
             Ok(())
         })
+    }
+
+    fn tenant_installations(&self, tenant_id: &str) -> CoreResult<Vec<u64>> {
+        let key = self.tenant_insts(tenant_id);
+        let mut v = self.run("github.tenant_installations", |c| {
+            let ids: Vec<u64> = c.smembers(&key)?;
+            // The index is advisory: keep only installations still linked.
+            let mut live = Vec::with_capacity(ids.len());
+            for id in ids {
+                if c.hexists(self.inst_links(id), tenant_id)? {
+                    live.push(id);
+                } else {
+                    let _: i64 = c.srem(&key, id)?;
+                }
+            }
+            Ok(live)
+        })?;
+        v.sort_unstable();
+        Ok(v)
     }
 
     fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>> {
@@ -396,6 +421,7 @@ impl GitHubStore for RedisGitHubStore {
             let l: Vec<(String, String)> = c.hgetall(&links)?;
             for seat in l.iter().filter_map(|(t, v)| parse_link(v, t)) {
                 let _: i64 = c.srem(self.seat(&seat).links, installation_id)?;
+                let _: i64 = c.srem(self.tenant_insts(&seat.tenant_id), installation_id)?;
             }
             let _: i64 = c.del(&[&links, &repos])?;
             Ok(())
@@ -490,6 +516,7 @@ impl GitHubStore for RedisGitHubStore {
                     .is_some_and(|s| &s == seat)
                 {
                     let _: i64 = c.hdel(&links, &seat.tenant_id)?;
+                    let _: i64 = c.srem(self.tenant_insts(&seat.tenant_id), inst)?;
                 }
             }
             let _: i64 = c.del(&[&k.q, &k.seq, &k.gap, &k.binds, &k.links])?;

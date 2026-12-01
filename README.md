@@ -50,6 +50,7 @@ manifests in `deploy/hetzner/`).
 | `POST` | `/v2/github/webhook` | GitHub HMAC (`X-Hub-Signature-256`); payload reduced to ids, never stored or logged |
 | `GET` | `/v2/github/install` | seat bearer + device DPoP |
 | `GET` | `/v2/github/callback` | single-use `state` from `/install` |
+| `GET` | `/v2/github/installations` | seat bearer + device DPoP |
 | `POST` / `DELETE` | `/v2/github/bindings` | seat bearer + device DPoP |
 | `GET` | `/v2/events?cursor=&wait=` | seat bearer + device DPoP (long-poll, up to 55 s) |
 

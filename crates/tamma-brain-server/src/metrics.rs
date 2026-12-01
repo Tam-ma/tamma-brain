@@ -17,7 +17,7 @@ use tamma_brain_protocol::admin::{AnalyticsTotals, RouteMetricsSnapshot};
 
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 26] = [
+pub const ROUTES: [&str; 27] = [
     "/healthz",
     "/readyz",
     "/v1/metrics",
@@ -42,6 +42,7 @@ pub const ROUTES: [&str; 26] = [
     "/v2/github/webhook",
     "/v2/github/install",
     "/v2/github/callback",
+    "/v2/github/installations",
     "/v2/github/bindings",
     "/v2/events",
 ];

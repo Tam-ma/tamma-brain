@@ -20,6 +20,7 @@ calls), `crates/tamma-brain-core/src/github.rs` (store trait, in-memory store),
 | `POST` | `/v2/github/webhook` | GitHub HMAC | Verify, reduce to ids, queue for bound seats |
 | `GET` | `/v2/github/install` | seat + DPoP | Mint a `state`, send the user to GitHub's install page |
 | `GET` | `/v2/github/callback` | `state` | Prove the user can access the installation, link it to the tenant |
+| `GET` | `/v2/github/installations` | seat + DPoP | `{"installation_ids": [...]}` linked to the seat's tenant |
 | `POST` | `/v2/github/bindings` | seat + DPoP | `{installation_id, repo_id}`: deliver this repo's events to this seat |
 | `DELETE` | `/v2/github/bindings?installation_id=&repo_id=` | seat + DPoP | Stop them |
 | `GET` | `/v2/events?cursor=&wait=&limit=` | seat + DPoP | Acknowledge up to `cursor`, then return queued events |
@@ -68,7 +69,8 @@ Body limit: 25 MB (GitHub's maximum). Timeout: 30 s.
    is never stored.
 4. Only if the check passed it links `installation_id → tenant`, recording the
    seat and the GitHub user id. Any seat of that tenant can then bind repos of
-   that installation. Other tenants cannot.
+   that installation. Other tenants cannot. Desktop never sees the callback,
+   so it reads the linked ids from `GET /v2/github/installations`.
 5. The browser shows a plain page: "GitHub connected" or "Couldn't confirm
    this installation". The page has no scripts, no external resources,
    `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.

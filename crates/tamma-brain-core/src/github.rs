@@ -133,6 +133,8 @@ pub trait GitHubStore: Send + Sync {
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool>;
     /// Every tenant's link to the installation.
     fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>>;
+    /// Installations linked to a tenant, ascending.
+    fn tenant_installations(&self, tenant_id: &str) -> CoreResult<Vec<u64>>;
 
     /// Bind a repo of an installation to a seat, or renew the binding, for
     /// [`BINDING_TTL_MS`].
@@ -279,6 +281,18 @@ impl GitHubStore for InMemoryGitHubStore {
             .or_default()
             .insert(link.seat.tenant_id.clone(), link.clone());
         Ok(())
+    }
+
+    fn tenant_installations(&self, tenant_id: &str) -> CoreResult<Vec<u64>> {
+        let mut v: Vec<u64> = self
+            .mem()
+            .links
+            .iter()
+            .filter(|(_, l)| l.contains_key(tenant_id))
+            .map(|(i, _)| *i)
+            .collect();
+        v.sort_unstable();
+        Ok(v)
     }
 
     fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>> {
@@ -529,6 +543,14 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .installation_links(inst + 1)
         .expect("links")
         .is_empty());
+    assert_eq!(
+        store.tenant_installations("t-conf").expect("insts"),
+        vec![inst]
+    );
+    assert!(store
+        .tenant_installations("t-other")
+        .expect("insts")
+        .is_empty());
 
     // Repo bindings.
     store.bind_repo(inst, 1, &s1, now).expect("bind");
@@ -571,6 +593,10 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
     store.remove_installation(inst).expect("remove");
     assert!(store.repo_seats(inst, 1, now).expect("seats").is_empty());
     assert!(!store.is_linked(inst, "t-conf").expect("linked"));
+    assert!(store
+        .tenant_installations("t-conf")
+        .expect("insts")
+        .is_empty());
     assert!(store
         .installation_seats(inst, now)
         .expect("seats")
@@ -671,6 +697,10 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         vec![s2.clone()]
     );
     assert!(!store.is_linked(inst, "t-conf").expect("linked"));
+    assert!(store
+        .tenant_installations("t-conf")
+        .expect("insts")
+        .is_empty());
     assert!(!store
         .read(&s2, 0, 10, later)
         .expect("read")
