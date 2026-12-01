@@ -72,7 +72,8 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// ([`ERASED_SEAT_MARKER`](tamma_brain_core::auth::ERASED_SEAT_MARKER)),
     /// so first-device enrolment stays closed, and record
     /// [`ERASE_AT_KEY`] = `now_ms` + [`SEAT_ERASE_GRACE_MS`](tamma_brain_core::auth::SEAT_ERASE_GRACE_MS),
-    /// the time the whole storage is deleted (the Durable Object's alarm).
+    /// the time the whole storage is deleted (the Durable Object's alarm). A
+    /// repeated erase keeps the time already recorded.
     /// The tombstones and the binding remain until then.
     /// Returns the number of active devices removed.
     fn erase(&self, now_ms: u64) -> Result<usize, StorageError>;
@@ -240,12 +241,16 @@ impl SeatStorage for MemSeatStorage {
             m.idem.clear();
             m.hwm.clear();
             m.runs.clear();
+            // A repeated erase keeps the first erase time: never later.
+            let first = m.meta.remove(ERASE_AT_KEY);
             m.meta.clear();
             m.meta.insert(
                 ERASE_AT_KEY.into(),
-                now_ms
-                    .saturating_add(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS)
-                    .to_string(),
+                first.unwrap_or_else(|| {
+                    now_ms
+                        .saturating_add(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS)
+                        .to_string()
+                }),
             );
             n
         }))

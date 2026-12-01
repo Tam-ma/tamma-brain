@@ -239,7 +239,7 @@ impl DurableObject for SeatObject {
                 // due; schedule it. This replaces any retention alarm (the
                 // erase deleted those rows). If scheduling fails, answer 503
                 // so the caller retries (erase is idempotent).
-                let set = match retention::erase_due_at(svc.storage().as_ref()) {
+                let set = match retention::erase_due_at(svc.storage().as_ref(), now()) {
                     Ok(Some(t)) => self.set_alarm(t).await,
                     _ => Err(worker::Error::RustError("erase time unreadable".into())),
                 };

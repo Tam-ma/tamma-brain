@@ -295,7 +295,7 @@ impl Transport for InProcess {
         if req.path == tamma_brain_lite::seat::ERASE_PATH {
             let resp = svc.handle_erase(&req, now);
             if resp.status == 200 {
-                let at = retention::erase_due_at(svc.storage().as_ref())
+                let at = retention::erase_due_at(svc.storage().as_ref(), now)
                     .expect("read")
                     .expect("erase time recorded");
                 self.set_alarm(&seat, Some(at));

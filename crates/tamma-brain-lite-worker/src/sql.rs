@@ -288,10 +288,14 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM runs", vec![])
             && self.exec("DELETE FROM run_starts", vec![])
             && self.exec("DELETE FROM dpop", vec![])
-            && self.exec("DELETE FROM meta WHERE k <> 'seat'", vec![])
-            // Last, so a pending erase is marked only once the rows are gone.
             && self.exec(
-                "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                "DELETE FROM meta WHERE k NOT IN ('seat', ?)",
+                vec![s(ERASE_AT_KEY)],
+            )
+            // Last, so a pending erase is marked only once the rows are gone.
+            // OR IGNORE: a repeated erase keeps the first time, never later.
+            && self.exec(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)",
                 vec![
                     s(ERASE_AT_KEY),
                     s(&now_ms

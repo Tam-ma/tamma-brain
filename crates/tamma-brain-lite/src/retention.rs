@@ -17,7 +17,10 @@
 //! (`tamma-brain-lite-worker`) and the in-process test harness drive the same
 //! decisions.
 
-use tamma_brain_core::store::{RUN_DATA_MAX_AGE_MS, RUN_DATA_RETENTION_MS};
+use tamma_brain_core::{
+    auth::{ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
+    store::{RUN_DATA_MAX_AGE_MS, RUN_DATA_RETENTION_MS},
+};
 
 use crate::{
     settings::{IDEMPOTENCY_TTL_MS, RETENTION_MS},
@@ -67,28 +70,54 @@ pub enum AlarmAction {
 }
 
 /// When an erased seat's storage is due for deletion, if it was erased.
-pub fn erase_due_at<S: SeatStorage + ?Sized>(store: &S) -> Result<Option<u64>, StorageError> {
+///
+/// A seat erased before [`ERASE_AT_KEY`] existed carries only the erased-seat
+/// marker tombstone. For such a seat the time is recorded now, a full grace
+/// period from `now`, so the wipe still happens (and never sooner than the
+/// grace period promises). Writing it fails as unreadable storage.
+pub fn erase_due_at<S: SeatStorage + ?Sized>(
+    store: &S,
+    now: u64,
+) -> Result<Option<u64>, StorageError> {
     match store.meta_get(ERASE_AT_KEY)? {
-        None => Ok(None),
         // Only `erase` writes it: unparseable means corrupt. Do not guess a
         // time in either direction.
         Some(v) => v.parse().map(Some).map_err(|_| StorageError),
+        None if store.device_is_revoked(ERASED_SEAT_MARKER) => {
+            let at = now.saturating_add(SEAT_ERASE_GRACE_MS);
+            if store.meta_put(ERASE_AT_KEY, &at.to_string()) {
+                Ok(Some(at))
+            } else {
+                Err(StorageError)
+            }
+        }
+        None => Ok(None),
     }
 }
 
-/// After a request: the alarm time to set, if the current alarm (`current`)
-/// is missing or would fire after the oldest stored row expires. `None`
-/// means leave the alarm alone, which is always the answer while an erase is
-/// pending (or cannot be ruled out).
+/// After a request: the alarm time to set, or `None` to leave the alarm
+/// alone. The alarm is only ever moved earlier:
+///
+/// * while an erase is pending, to the erase time if the alarm is missing or
+///   later;
+/// * otherwise, to the oldest stored row's expiry if the alarm is missing or
+///   later;
+/// * if storage cannot be read, to a retry shortly, if the alarm is missing
+///   or later, so stored data never waits on a further request.
 pub fn after_request<S: SeatStorage + ?Sized>(
     store: &S,
     current: Option<u64>,
     now: u64,
 ) -> Option<u64> {
-    if !matches!(erase_due_at(store), Ok(None)) {
-        return None;
-    }
-    let due = store.next_expiry(&RETENTION).ok()??.max(now);
+    let due = match erase_due_at(store, now) {
+        Ok(Some(at)) => at,
+        Ok(None) => match store.next_expiry(&RETENTION) {
+            Ok(Some(t)) => t.max(now),
+            Ok(None) => return None,
+            Err(_) => now + ALARM_RETRY_MS,
+        },
+        Err(_) => now + ALARM_RETRY_MS,
+    };
     match current {
         Some(c) if c <= due => None,
         _ => Some(due),
@@ -97,7 +126,7 @@ pub fn after_request<S: SeatStorage + ?Sized>(
 
 /// The alarm fired: erase, or purge and pick the next alarm.
 pub fn on_alarm<S: SeatStorage + ?Sized>(store: &S, now: u64) -> AlarmAction {
-    match erase_due_at(store) {
+    match erase_due_at(store, now) {
         Ok(Some(at)) if now >= at => return AlarmAction::DeleteAll,
         // Early (clock skew): back to the erase time, never later.
         Ok(Some(at)) => return AlarmAction::SetAt(at),
@@ -210,12 +239,15 @@ mod tests {
         st.event_append("r", &ev(), 0);
         assert!(st.bind_seat("t/s"));
         st.erase(100).expect("erase");
-        let at = erase_due_at(&st).expect("read").expect("pending");
+        let at = erase_due_at(&st, 100).expect("read").expect("pending");
         assert_eq!(at, 100 + tamma_brain_core::auth::SEAT_ERASE_GRACE_MS);
         // Requests leave it alone, whatever the current alarm.
         st.event_append("late", &ev(), 200);
-        assert_eq!(after_request(&st, None, 200), None);
         assert_eq!(after_request(&st, Some(at), 200), None);
+        assert_eq!(after_request(&st, Some(at - 1), 200), None);
+        // ...except to restore a missing or later alarm, never past the erase.
+        assert_eq!(after_request(&st, None, 200), Some(at));
+        assert_eq!(after_request(&st, Some(at + 1), 200), Some(at));
         // Fired early: back to the erase time. Due: delete everything.
         assert_eq!(on_alarm(&st, at - 1), AlarmAction::SetAt(at));
         assert_eq!(on_alarm(&st, at), AlarmAction::DeleteAll);
@@ -225,7 +257,40 @@ mod tests {
     fn a_corrupt_erase_marker_is_neither_purged_over_nor_erased() {
         let st = MemSeatStorage::default();
         assert!(st.meta_put(ERASE_AT_KEY, "soon"));
-        assert_eq!(after_request(&st, None, 5), None);
+        assert_eq!(after_request(&st, None, 5), Some(5 + ALARM_RETRY_MS));
+        assert_eq!(after_request(&st, Some(1), 5), None);
         assert_eq!(on_alarm(&st, 5), AlarmAction::SetAt(5 + ALARM_RETRY_MS));
+        assert_eq!(
+            st.meta_get(ERASE_AT_KEY).expect("read").as_deref(),
+            Some("soon")
+        );
+    }
+
+    #[test]
+    fn a_seat_erased_before_the_erase_time_was_recorded_is_still_wiped() {
+        // The old erase wrote the marker tombstone and an alarm, no erase_at.
+        let st = MemSeatStorage::default();
+        assert!(st.bind_seat("t/s"));
+        st.device_insert("d", [1; 32], 0);
+        assert!(st.device_revoke("d", 0));
+        st.device_insert(ERASED_SEAT_MARKER, [0; 32], 0);
+        assert!(st.device_revoke(ERASED_SEAT_MARKER, 0));
+        // Its alarm fires after the new code deploys: the wipe is scheduled
+        // a full grace period out and then happens.
+        let at = 1_000 + SEAT_ERASE_GRACE_MS;
+        assert_eq!(on_alarm(&st, 1_000), AlarmAction::SetAt(at));
+        assert_eq!(erase_due_at(&st, 5_000).expect("read"), Some(at));
+        assert_eq!(on_alarm(&st, at), AlarmAction::DeleteAll);
+    }
+
+    #[test]
+    fn a_repeated_erase_keeps_the_first_erase_time() {
+        let st = MemSeatStorage::default();
+        st.erase(100).expect("erase");
+        st.erase(5_000).expect("erase again");
+        assert_eq!(
+            erase_due_at(&st, 5_000).expect("read"),
+            Some(100 + SEAT_ERASE_GRACE_MS)
+        );
     }
 }
