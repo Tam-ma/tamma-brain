@@ -4,20 +4,22 @@ name: Deploy Tamma AI Lite
 # account that owns the live tamma.dev zone (org secrets CLOUDFLARE_API_TOKEN
 # and CLOUDFLARE_ACCOUNT_ID), then switches the route.
 #
-#   route=on   deploy, add brain.tamma.dev/* → tamma-brain-router, wait for the
-#              router to answer, run the router contract against the live host.
-#              Any failure deletes the route and fails the job.
-#   route=off  deploy, then delete the route. This is the rollback: traffic goes
-#              straight to Hetzner again.
+#   route=on   publish the signed channel, deploy both Workers, add
+#              brain.tamma.dev/* → tamma-brain-router, wait for the router to
+#              answer, run the router contract against the live host. Any
+#              failure or cancellation deletes the route.
+#   route=off  delete the route and nothing else. This is the rollback:
+#              traffic goes straight to Hetzner again.
 #
 # Production environment secrets used here:
 #   LITE_TOKEN_KEYS, LITE_WATERMARK_KEY    Lite's run-token and watermark keys
 #   TAMMA_BRAIN_ADMIN_TOKEN_SHA256         the gateway's admin hash; Lite uses the same
 #   LITE_CONTRACT_ADMIN_TOKEN              the admin token behind that hash
-#   LITE_CONTRACT_SEAT_KEY                 seed of the contract test seat key
 #
-# The admin token is rotated outside this job (see docs/LITE-CLOUDFLARE.md):
-# GITHUB_TOKEN cannot write the gateway's or the sign-in service's secrets.
+# The contract mints seats with a key pair generated in the job; Lite trusts
+# it only until the contract ends. The admin token is rotated outside this
+# job (see docs/LITE-CLOUDFLARE.md): GITHUB_TOKEN cannot write the gateway's
+# or the sign-in service's secrets.
 
 on:
   workflow_dispatch:
@@ -42,144 +44,203 @@ env:
   ROUTE_PATTERN: brain.tamma.dev/*
   ROUTER_SCRIPT: tamma-brain-router
   BUCKET: tamma-brain-lite-packs
-  ROUTE: ${{ inputs.route }}
   HOST: https://brain.tamma.dev
-  # Public half of the contract test seat key (its seed is LITE_CONTRACT_SEAT_KEY).
-  CONTRACT_SEAT_KID: lite-contract
-  CONTRACT_SEAT_PUB: kGLWcZZLYeP8pfVTNEuqSoq_Lq2UfJFgW74g5apqhVk # public key; gitleaks:allow
+  ROUTE: ${{ inputs.route }}
 
 jobs:
   deploy:
     name: Deploy Lite + router (route=${{ inputs.route }})
+    # Production secrets only for the workflow as merged on main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 45
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
 
-      - name: Check secrets
+      - name: Find the zone and record the current routes
         env:
-          LITE_TOKEN_KEYS: ${{ secrets.LITE_TOKEN_KEYS }}
-          LITE_WATERMARK_KEY: ${{ secrets.LITE_WATERMARK_KEY }}
-          ADMIN_HASH: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN_SHA256 }}
-          ADMIN_TOKEN: ${{ secrets.LITE_CONTRACT_ADMIN_TOKEN }}
-          SEAT_KEY: ${{ secrets.LITE_CONTRACT_SEAT_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          missing=0
-          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID LITE_TOKEN_KEYS LITE_WATERMARK_KEY ADMIN_HASH ADMIN_TOKEN SEAT_KEY; do
-            if [ -z "${!v}" ]; then echo "::error::missing secret for $v"; missing=1; fi
-          done
-          [ "$missing" = 0 ]
-          # The contract's admin token must be the one the gateway trusts.
-          got=$(printf '%s' "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)
-          if [ "$got" != "$(printf '%s' "$ADMIN_HASH" | tr 'A-F' 'a-f' | tr -d '[:space:]')" ]; then
-            echo "::error::LITE_CONTRACT_ADMIN_TOKEN does not match TAMMA_BRAIN_ADMIN_TOKEN_SHA256"
-            exit 1
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not available"; exit 1
           fi
-
-      - name: Find the zone
-        run: |
           zone=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
             "https://api.cloudflare.com/client/v4/zones?name=$ZONE_NAME&account.id=$CLOUDFLARE_ACCOUNT_ID" \
             | jq -r '[.result[] | select(.status=="active")][0].id // empty')
           if [ -z "$zone" ]; then echo "::error::no active $ZONE_NAME zone in this account"; exit 1; fi
           echo "ZONE_ID=$zone" >> "$GITHUB_ENV"
-
-      - name: Record the current routes
-        run: |
           curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-            "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/workers/routes" \
+            "https://api.cloudflare.com/client/v4/zones/$zone/workers/routes" \
             | jq -r '.result[] | "\(.id)\t\(.pattern)\t\(.script // "-")"' > routes-before.tsv
           {
             echo "### Routes before (zone $ZONE_NAME)"
             echo '```'
-            if [ -s routes-before.tsv ]; then cat routes-before.tsv; else echo "(none)"; fi
+            if [ -s routes-before.tsv ]; then cut -f2,3 routes-before.tsv; else echo "(none)"; fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Install worker-build
-        run: cargo install worker-build --version 0.9.0 --locked
-
-      - name: Check the signed channel and pack
-        run: |
-          pack_pubkeys=$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)
-          cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- \
-            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite
-
-      - name: Ensure the R2 bucket and upload the pack, then the channel
-        run: |
-          if ! $WRANGLER r2 bucket info "$BUCKET" >/dev/null 2>&1; then
-            $WRANGLER r2 bucket create "$BUCKET"
-          fi
-          cd deploy/lite/r2
-          # Bundles first: the channel must never name a bundle that is not there.
-          find packs -name bundle.json | sort | while read -r f; do
-            $WRANGLER r2 object put "$BUCKET/$f" --file "$f" --content-type application/json --remote
-          done
-          $WRANGLER r2 object put "$BUCKET/channels/lite.json" --file channels/lite.json \
-            --content-type application/json --remote
-
-      - name: Deploy Lite
-        working-directory: crates/tamma-brain-lite-worker
-        run: |
-          prod=$(sed -n 's/^SEAT_PUBKEYS = "\([^"]*\)".*/\1/p' wrangler.toml | head -1)
-          if [ "$ROUTE" = "on" ]; then
-            # Trust the contract test seat key only for the contract run.
-            $WRANGLER deploy --var "SEAT_PUBKEYS:$prod,$CONTRACT_SEAT_KID:$CONTRACT_SEAT_PUB"
-          else
-            $WRANGLER deploy
+          # Never take over a route that serves something else.
+          other=$(awk -F'\t' -v p="$ROUTE_PATTERN" -v s="$ROUTER_SCRIPT" '$2==p && $3!=s {print $3}' routes-before.tsv)
+          if [ -n "$other" ]; then
+            echo "::error::$ROUTE_PATTERN already routes to '$other'; remove it by hand first"; exit 1
           fi
 
-      - name: Set Lite secrets
-        working-directory: crates/tamma-brain-lite-worker
+      - name: Check secrets
+        if: env.ROUTE == 'on'
         env:
           LITE_TOKEN_KEYS: ${{ secrets.LITE_TOKEN_KEYS }}
           LITE_WATERMARK_KEY: ${{ secrets.LITE_WATERMARK_KEY }}
           ADMIN_HASH: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN_SHA256 }}
+          ADMIN_TOKEN: ${{ secrets.LITE_CONTRACT_ADMIN_TOKEN }}
         run: |
-          f="$RUNNER_TEMP/lite-secrets.json"
+          missing=0
+          for v in LITE_TOKEN_KEYS LITE_WATERMARK_KEY ADMIN_HASH ADMIN_TOKEN; do
+            if [ -z "${!v}" ]; then echo "::error::missing secret for $v"; missing=1; fi
+          done
+          [ "$missing" = 0 ]
+          hash=$(printf '%s' "$ADMIN_HASH" | tr 'A-F' 'a-f' | tr -d '[:space:]')
+          if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::TAMMA_BRAIN_ADMIN_TOKEN_SHA256 is not a SHA-256 hex digest"; exit 1
+          fi
+          # The contract's admin token must be the one the gateway trusts.
+          if [ "$(printf '%s' "$ADMIN_TOKEN" | sha256sum | cut -d' ' -f1)" != "$hash" ]; then
+            echo "::error::LITE_CONTRACT_ADMIN_TOKEN does not match TAMMA_BRAIN_ADMIN_TOKEN_SHA256"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.ROUTE == 'on'
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        if: env.ROUTE == 'on'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install worker-build
+        if: env.ROUTE == 'on'
+        run: cargo install worker-build --version 0.9.0 --locked
+
+      - name: Check the signed channel and pack
+        if: env.ROUTE == 'on'
+        run: |
+          pack_pubkeys=$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)
+          [ -n "$pack_pubkeys" ]
+          cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- \
+            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite
+
+      - name: Ensure the R2 bucket and upload the pack, then the channel
+        if: env.ROUTE == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          seq_of() {
+            python3 -I -c 'import base64,json,sys
+          p=json.load(open(sys.argv[1]))["payload"]
+          print(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))["seq"])' "$1"
+          }
+          if ! $WRANGLER r2 bucket info "$BUCKET" >/dev/null 2>&1 </dev/null; then
+            $WRANGLER r2 bucket create "$BUCKET" </dev/null
+          fi
+          cd deploy/lite/r2
+          # Bundles first: the channel must never name a bundle that is not there.
+          while IFS= read -r -u 3 f; do
+            $WRANGLER r2 object put "$BUCKET/$f" --file "$f" --content-type application/json --remote </dev/null
+          done 3< <(find packs -name bundle.json | sort)
+          local_seq=$(seq_of channels/lite.json)
+          remote_seq=0
+          if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" --remote >/dev/null 2>&1 </dev/null; then
+            remote_seq=$(seq_of "$RUNNER_TEMP/remote-lite.json")
+          fi
+          if [ "$remote_seq" -gt "$local_seq" ]; then
+            echo "::error::R2 channel seq $remote_seq is newer than the committed seq $local_seq"; exit 1
+          elif [ "$remote_seq" -lt "$local_seq" ]; then
+            $WRANGLER r2 object put "$BUCKET/channels/lite.json" --file channels/lite.json \
+              --content-type application/json --remote </dev/null
+          else
+            echo "channel seq $local_seq already published"
+          fi
+
+      - name: Generate the contract seat key
+        if: env.ROUTE == 'on'
+        run: |
           umask 077
-          jq -n --arg t "$LITE_TOKEN_KEYS" --arg w "$LITE_WATERMARK_KEY" --arg a "$ADMIN_HASH" \
+          k="$RUNNER_TEMP/contract-seat.pem"
+          openssl genpkey -algorithm ed25519 -out "$k"
+          b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+          seed=$(openssl pkey -in "$k" -outform DER | tail -c 32 | b64url)
+          pub=$(openssl pkey -in "$k" -pubout -outform DER | tail -c 32 | b64url)
+          rm -f "$k"
+          echo "::add-mask::$seed"
+          {
+            echo "CONTRACT_SEAT_KEY=$seed"
+            echo "CONTRACT_SEAT_PUB=$pub"
+            echo "CONTRACT_SEAT_KID=contract-${{ github.run_id }}"
+          } >> "$GITHUB_ENV"
+
+      - name: Deploy Lite (trusting the contract key)
+        if: env.ROUTE == 'on'
+        working-directory: crates/tamma-brain-lite-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          prod=$(sed -n 's/^SEAT_PUBKEYS = "\([^"]*\)".*/\1/p' wrangler.toml | head -1)
+          if [ -z "$prod" ]; then echo "::error::SEAT_PUBKEYS not found in wrangler.toml"; exit 1; fi
+          echo "LITE_DEPLOYED=1" >> "$GITHUB_ENV"
+          $WRANGLER deploy --var "SEAT_PUBKEYS:$prod,$CONTRACT_SEAT_KID:$CONTRACT_SEAT_PUB"
+
+      - name: Set Lite secrets
+        if: env.ROUTE == 'on'
+        working-directory: crates/tamma-brain-lite-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LITE_TOKEN_KEYS: ${{ secrets.LITE_TOKEN_KEYS }}
+          LITE_WATERMARK_KEY: ${{ secrets.LITE_WATERMARK_KEY }}
+          ADMIN_HASH: ${{ secrets.TAMMA_BRAIN_ADMIN_TOKEN_SHA256 }}
+        run: |
+          hash=$(printf '%s' "$ADMIN_HASH" | tr 'A-F' 'a-f' | tr -d '[:space:]')
+          f="$RUNNER_TEMP/lite-secrets.json"
+          trap 'rm -f "$f"' EXIT
+          umask 077
+          jq -n --arg t "$LITE_TOKEN_KEYS" --arg w "$LITE_WATERMARK_KEY" --arg a "$hash" \
             '{TOKEN_KEYS: $t, WATERMARK_KEY: $w, ADMIN_TOKEN_SHA256: $a}' > "$f"
-          status=0
-          $WRANGLER secret bulk "$f" || status=$?
-          rm -f "$f"
-          exit $status
+          $WRANGLER secret bulk "$f"
 
       - name: Deploy the router
+        if: env.ROUTE == 'on'
         working-directory: crates/tamma-brain-router
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: $WRANGLER deploy
 
       - name: Route on
-        if: inputs.route == 'on'
+        if: env.ROUTE == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
+          # Mark first: a request that lands but reports an error still needs rollback.
+          echo "ROUTE_TOUCHED=1" >> "$GITHUB_ENV"
           api="https://api.cloudflare.com/client/v4/zones/$ZONE_ID/workers/routes"
-          body=$(jq -n --arg p "$ROUTE_PATTERN" --arg s "$ROUTER_SCRIPT" '{pattern: $p, script: $s}')
-          existing=$(awk -F'\t' -v p="$ROUTE_PATTERN" '$2==p {print $1; exit}' routes-before.tsv)
-          if [ -n "$existing" ]; then
-            curl -fsS -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-              -H "Content-Type: application/json" -d "$body" "$api/$existing" >/dev/null
+          if awk -F'\t' -v p="$ROUTE_PATTERN" '$2==p {f=1} END {exit !f}' routes-before.tsv; then
+            echo "route already points at $ROUTER_SCRIPT"
           else
+            body=$(jq -n --arg p "$ROUTE_PATTERN" --arg s "$ROUTER_SCRIPT" '{pattern: $p, script: $s}')
             curl -fsS -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
               -H "Content-Type: application/json" -d "$body" "$api" >/dev/null
           fi
-          echo "ROUTE_TOUCHED=1" >> "$GITHUB_ENV"
 
       - name: Wait for the router to answer
-        if: inputs.route == 'on'
+        if: env.ROUTE == 'on'
         run: |
           # Hetzner answers an unauthenticated revoke with 401; the router
           # answers 503 (no backend revoked it). 503 means the route is live.
+          code=000
           for i in $(seq 1 60); do
             code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HOST/v1/devices/revoke" \
               -H 'content-type: application/json' -d '{"device_id":"gate"}' || true)
@@ -190,48 +251,55 @@ jobs:
           exit 1
 
       - name: Router contract against the live host
-        if: inputs.route == 'on'
+        if: env.ROUTE == 'on'
         env:
           LITE_ROUTER_URL: ${{ env.HOST }}
-          LITE_CONTRACT_SEAT_KID: ${{ env.CONTRACT_SEAT_KID }}
-          LITE_CONTRACT_SEAT_KEY: ${{ secrets.LITE_CONTRACT_SEAT_KEY }}
           LITE_CONTRACT_ADMIN_TOKEN: ${{ secrets.LITE_CONTRACT_ADMIN_TOKEN }}
         run: |
           set -o pipefail
+          export LITE_CONTRACT_SEAT_KEY="$CONTRACT_SEAT_KEY" LITE_CONTRACT_SEAT_KID="$CONTRACT_SEAT_KID"
           cargo test -q -p tamma-brain-lite --test contract router_over_http -- --nocapture --test-threads 1 \
             | tee contract.log
           passed=$(grep -c '^PASS via router' contract.log || true)
           {
             echo "### Router contract: $passed checks passed"
             echo '```'
-            grep '^PASS via router' contract.log
+            grep '^PASS via router' contract.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$passed" -lt 15 ]; then echo "::error::expected 15 checks, got $passed"; exit 1; fi
 
-      - name: Roll back the route on failure
-        if: failure() && env.ROUTE_TOUCHED == '1'
-        run: echo "ROUTE_OFF=1" >> "$GITHUB_ENV"
+      # Runs on success, failure and cancellation. Its own failure fails the
+      # job, which then turns the route off below.
+      - name: Drop the contract key from Lite
+        if: always() && env.LITE_DEPLOYED == '1'
+        working-directory: crates/tamma-brain-lite-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: $WRANGLER deploy
 
       - name: Route off
-        if: always() && (inputs.route == 'off' || env.ROUTE_OFF == '1') && env.ZONE_ID != ''
+        if: >-
+          always() && env.ZONE_ID != '' &&
+          (env.ROUTE == 'off' || (env.ROUTE_TOUCHED == '1' && job.status != 'success'))
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           api="https://api.cloudflare.com/client/v4/zones/$ZONE_ID/workers/routes"
           ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api" \
-            | jq -r --arg p "$ROUTE_PATTERN" '.result[] | select(.pattern==$p) | .id')
+            | jq -r --arg p "$ROUTE_PATTERN" --arg s "$ROUTER_SCRIPT" \
+                '.result[] | select(.pattern==$p and .script==$s) | .id')
           for id in $ids; do
             curl -fsS -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/$id" >/dev/null
             echo "deleted route $id"
           done
           echo "### Route $ROUTE_PATTERN removed (traffic goes straight to Hetzner)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Drop the contract test key from Lite
-        if: always() && inputs.route == 'on' && env.ZONE_ID != ''
-        working-directory: crates/tamma-brain-lite-worker
-        run: $WRANGLER deploy
-
       - name: Routes after
         if: always() && env.ZONE_ID != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           {
             echo "### Routes after"

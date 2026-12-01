@@ -125,8 +125,9 @@ Both Workers build with `worker-build` (`cargo install worker-build`) and deploy
 revocations reach both engines).
 
 The staging Lite Worker also trusts a test seat key (`lite-staging-test` in
-`SEAT_PUBKEYS`) so the contract suite can mint seats. Production does not, except
-for the few minutes the deploy workflow runs the contract.
+`SEAT_PUBKEYS`) so the contract suite can mint seats. Production does not: the
+deploy workflow generates a fresh key pair per run and trusts it only while the
+contract runs.
 
 ### Production (`.github/workflows/deploy-lite.yml`)
 
@@ -139,13 +140,17 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
   then runs the 15-check router contract against `https://brain.tamma.dev`. Any
-  failure deletes the route and fails the run. Lite is redeployed without the
-  contract test key at the end.
-- `route=off`: the rollback. Deploys, then deletes the route, so traffic goes
-  straight to Hetzner again.
+  failure or cancellation deletes the route. Lite is redeployed without the
+  contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
+  route that points at another Worker, and refuses to publish an older channel
+  over a newer one in R2.
+- `route=off`: the rollback. Only deletes the route, so traffic goes straight to
+  Hetzner again within a minute.
+
+The workflow runs only from `main`.
 
 The `production` environment holds `LITE_TOKEN_KEYS`, `LITE_WATERMARK_KEY`,
-`LITE_CONTRACT_SEAT_KEY`, `LITE_CONTRACT_ADMIN_TOKEN` and the gateway's
+`LITE_CONTRACT_ADMIN_TOKEN` and the gateway's
 `TAMMA_BRAIN_ADMIN_TOKEN_SHA256`, which Lite reuses.
 
 **Rotating the admin token** takes two steps, because `GITHUB_TOKEN` cannot write
