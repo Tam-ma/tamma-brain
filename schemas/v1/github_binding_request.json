@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BindingRequest",
+  "description": "`POST /v2/github/bindings` body.",
+  "type": "object",
+  "required": [
+    "installation_id",
+    "repo_id"
+  ],
+  "properties": {
+    "installation_id": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "repo_id": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "additionalProperties": false
+}

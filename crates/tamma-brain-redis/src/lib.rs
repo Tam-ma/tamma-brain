@@ -30,6 +30,7 @@
 //! keys, proof ids, fingerprints, device keys or the Redis URL.
 #![forbid(unsafe_code)]
 
+pub mod github;
 pub mod keys;
 #[cfg(feature = "mock")]
 pub mod mock;
@@ -52,13 +53,14 @@ use tamma_brain_protocol::{
     CellPool,
 };
 
+pub use github::RedisGitHubStore;
 pub use keys::{KeySpace, DEFAULT_PREFIX};
 pub use pool::{ConfigError, RedisConfig, RedisPool};
 
 /// Length of an idempotency fingerprint (SHA-256).
 const FP_LEN: usize = 32;
 
-fn log_err(op: &'static str, e: &RedisError) {
+pub(crate) fn log_err(op: &'static str, e: &RedisError) {
     tracing::error!(
         store_op = op,
         error_kind = ?e.kind(),
@@ -795,6 +797,7 @@ pub struct RedisStores {
     pub devices: Arc<RedisDeviceRegistry>,
     pub pins: Arc<RedisTenantCellStore>,
     pub cells: Arc<RedisCellRegistryStore>,
+    pub github: Arc<RedisGitHubStore>,
 }
 
 /// Store tuning shared by every replica.
@@ -831,6 +834,10 @@ impl RedisStores {
             )),
             pins: Arc::new(RedisTenantCellStore::new(shared.clone())),
             cells: Arc::new(RedisCellRegistryStore::new(shared.clone())),
+            github: Arc::new(RedisGitHubStore::new(
+                shared.clone(),
+                tamma_brain_core::github::QueueLimits::default(),
+            )),
             shared,
         }
     }

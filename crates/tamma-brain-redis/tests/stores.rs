@@ -939,3 +939,26 @@ fn rediss_uses_rustls_and_fails_closed_on_non_tls_peer() {
     assert!(cfg.is_tls());
     assert!(RedisStores::connect(&cfg, settings()).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// GitHub App store (real Redis only: its Lua scripts are not emulated by the
+// mock). CI runs these against a Redis service container.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs TEST_REDIS_URL"]
+fn live_github_store_conforms() {
+    use tamma_brain_core::github::{conformance, QueueLimits};
+    use tamma_brain_redis::RedisGitHubStore;
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = format!("test:gh:{}", rand::random::<u64>());
+    let stores = replica(&url, &prefix);
+    let limits = QueueLimits {
+        cap: 5,
+        ttl_ms: 60_000,
+    };
+    let store = RedisGitHubStore::new(stores.shared.clone(), limits);
+    conformance(&store, limits, 1_800_000_000_000, &|_| {});
+}

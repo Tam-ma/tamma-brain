@@ -10,6 +10,7 @@ pub mod cells;
 pub mod compiler;
 pub mod engine;
 pub mod error;
+pub mod github;
 pub mod limits;
 pub mod pack;
 pub mod run_events;

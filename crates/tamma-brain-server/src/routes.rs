@@ -33,12 +33,14 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+use tamma_brain_protocol::github as gh;
+
 use crate::{
     admin,
     backend::BackendKind,
     error::ApiError,
     extract::{Admin, Authed, RevokeCaller, SeatGate, WireJson},
-    metrics,
+    github, metrics,
     state::AppState,
 };
 
@@ -72,6 +74,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/metrics", get(metrics_text));
+    // GitHub App endpoints call GitHub (several round trips at install time)
+    // or take large webhook bodies, so they get a longer timeout; the event
+    // long-poll holds for up to `MAX_WAIT_S`.
+    let github_api = Router::new()
+        .route(
+            gh::PATH_WEBHOOK,
+            post(github::routes::webhook)
+                .layer(DefaultBodyLimit::max(github::routes::MAX_WEBHOOK_BYTES)),
+        )
+        .route(gh::PATH_INSTALL, get(github::routes::install))
+        .route(gh::PATH_CALLBACK, get(github::routes::callback))
+        .route(
+            gh::PATH_BINDINGS,
+            post(github::routes::bind)
+                .delete(github::routes::unbind)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ));
+    let long_poll = Router::new()
+        .route(gh::PATH_EVENTS, get(github::routes::events))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(gh::MAX_WAIT_S + 10),
+        ));
 
     let sensitive: Arc<[HeaderName]> = Arc::from(vec![
         header::AUTHORIZATION,
@@ -82,6 +111,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(seat_api)
         .merge(admin_api)
         .merge(ops)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(10),
+        ))
+        .merge(github_api)
+        .merge(long_poll)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
         .layer(
@@ -98,7 +133,6 @@ pub fn build_router(state: AppState) -> Router {
                     // Path only (no query, no headers, no body).
                     tracing::info_span!("http", method = %req.method(), path = %req.uri().path(), request_id = %rid)
                 }))
-                .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)))
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
         .with_state(state)
@@ -312,6 +346,15 @@ async fn erase_seat(
             .await
             .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
     };
+    // GitHub App state of the seat: event queue, repo bindings, and any
+    // installation link it made.
+    {
+        let st = st.clone();
+        let seat_ref = tamma_brain_core::github::SeatRef::new(&tenant, &seat)?;
+        tokio::task::spawn_blocking(move || st.github.store().erase_seat(&seat_ref))
+            .await
+            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??;
+    }
     let key = seat_key(&tenant, &seat);
     st.limiter.forget(&key);
     st.anomaly.forget(&key);

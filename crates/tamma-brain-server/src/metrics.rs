@@ -17,7 +17,7 @@ use tamma_brain_protocol::admin::{AnalyticsTotals, RouteMetricsSnapshot};
 
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 21] = [
+pub const ROUTES: [&str; 26] = [
     "/healthz",
     "/readyz",
     "/v1/metrics",
@@ -39,6 +39,11 @@ pub const ROUTES: [&str; 21] = [
     "/v1/admin/cells/register",
     "/v1/admin/cells/drain",
     "/v1/admin/cells/offline",
+    "/v2/github/webhook",
+    "/v2/github/install",
+    "/v2/github/callback",
+    "/v2/github/bindings",
+    "/v2/events",
 ];
 const OTHER: usize = ROUTES.len();
 /// Histogram bucket upper bounds in microseconds.

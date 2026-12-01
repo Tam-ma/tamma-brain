@@ -47,9 +47,17 @@ manifests in `deploy/hetzner/`).
 | `POST` | `/v1/admin/packs/publish` · `/activate` · `/retire` | admin bearer |
 | `GET` | `/v1/admin/cells` | admin bearer |
 | `POST` | `/v1/admin/cells/register` · `/drain` · `/offline` | admin bearer |
+| `POST` | `/v2/github/webhook` | GitHub HMAC (`X-Hub-Signature-256`); payload reduced to ids, never stored or logged |
+| `GET` | `/v2/github/install` | seat bearer + device DPoP |
+| `GET` | `/v2/github/callback` | single-use `state` from `/install` |
+| `POST` / `DELETE` | `/v2/github/bindings` | seat bearer + device DPoP |
+| `GET` | `/v2/events?cursor=&wait=` | seat bearer + device DPoP (long-poll, up to 55 s) |
 
 All seat endpoints require a paid seat with Tamma AI enabled; otherwise they return
 `403 ENTITLEMENT.TAMMA_AI_REQUIRED` before any engine or rate-limit work.
+
+The `/v2/github/*` and `/v2/events` endpoints serve the Tamma Desktop GitHub App; see
+[`docs/GITHUB-APP.md`](docs/GITHUB-APP.md).
 
 ## Development
 

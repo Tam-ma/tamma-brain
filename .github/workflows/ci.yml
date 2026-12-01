@@ -20,6 +20,14 @@ jobs:
   rust:
     name: fmt · clippy · test
     runs-on: ubuntu-latest
+    # Real Redis for the GitHub App store's Lua scripts (the in-process mock
+    # does not emulate them).
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,6 +40,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      - name: GitHub App store against real Redis
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/
+        run: cargo test -p tamma-brain-redis --test stores live_github -- --ignored
       - name: JSON Schemas are up to date
         run: |
           cargo run -q -p tamma-brain-protocol --bin export-schemas

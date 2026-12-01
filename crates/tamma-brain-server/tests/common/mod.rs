@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod cell;
+pub mod github;
 
 use std::{
     collections::HashMap,
@@ -54,6 +55,8 @@ pub struct Options {
     pub replica: Option<ReplicaIdentity>,
     /// Shared Redis stores (replay, idempotency, devices) + `/readyz` probe.
     pub redis: Option<tamma_brain_redis::RedisStores>,
+    /// GitHub App settings (unconfigured by default: its endpoints answer 503).
+    pub github: tamma_brain_server::github::GitHubSettings,
 }
 
 /// Key material every replica of one deployment shares. Generated at runtime.
@@ -90,6 +93,7 @@ impl Default for Options {
             cells: Arc::new(CellDirectory::default()),
             replica: None,
             redis: None,
+            github: tamma_brain_server::github::GitHubSettings::unconfigured(),
         }
     }
 }
@@ -183,6 +187,7 @@ impl Harness {
             backend: opts.backend,
             cells: opts.cells,
             readiness,
+            github: opts.github,
         });
         Self {
             router: build_router(state.clone()),

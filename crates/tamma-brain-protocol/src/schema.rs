@@ -27,6 +27,23 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
         ("orc_decide_response", schema_for!(v1::OrcDecideResponse)),
         ("brain_error", schema_for!(v1::BrainError)),
+        ("github_event", schema_for!(crate::github::GitHubEvent)),
+        (
+            "github_events_response",
+            schema_for!(crate::github::EventsResponse),
+        ),
+        (
+            "github_binding_request",
+            schema_for!(crate::github::BindingRequest),
+        ),
+        (
+            "github_binding_response",
+            schema_for!(crate::github::BindingResponse),
+        ),
+        (
+            "github_install_response",
+            schema_for!(crate::github::InstallResponse),
+        ),
         (
             "admin_pack_list_response",
             schema_for!(v1::admin::PackListResponse),
