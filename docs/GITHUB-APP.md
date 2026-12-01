@@ -238,7 +238,7 @@ does the other gateway secrets. Names avoid GitHub's reserved `GITHUB_` prefix.
 | `GH_APP_WEBHOOK_SECRET_PREVIOUS` (optional) | the old secret, accepted during a rotation |
 | `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | callback (code exchange, token revocation) |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | app JWTs: bindings, and the slug lookup |
-| `GH_APP_SLUG` (optional variable) | install URL; otherwise read once from `GET /app` |
+| `GH_APP_SLUG` (environment variable or secret) | install URL (`github.com/apps/<slug>`); if unset, read once from `GET /app`, which needs the private key |
 
 * Until a secret is set, the endpoints that need it answer `503`; the rest of
   the gateway is unaffected. A malformed private key is logged and treated as
