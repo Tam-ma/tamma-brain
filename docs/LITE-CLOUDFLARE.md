@@ -147,7 +147,9 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
 - `route=off`: the rollback. Only deletes the route, so traffic goes straight to
   Hetzner again within a minute.
 
-The workflow runs only from `main`.
+The workflow runs only from `main`. Runs share one queue, so a `route=off` waits behind a
+running `route=on`: to roll back fast, cancel that run first (cancelling also
+turns the route off), then run `route=off` if the route is still there.
 
 The `production` environment holds `LITE_TOKEN_KEYS`, `LITE_WATERMARK_KEY`,
 `LITE_CONTRACT_ADMIN_TOKEN` and the gateway's

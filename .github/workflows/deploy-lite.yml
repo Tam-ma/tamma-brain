@@ -152,8 +152,15 @@ jobs:
           done 3< <(find packs -name bundle.json | sort)
           local_seq=$(seq_of channels/lite.json)
           remote_seq=0
-          if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" --remote >/dev/null 2>&1 </dev/null; then
+          if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" \
+              --remote >"$RUNNER_TEMP/r2-get.log" 2>&1 </dev/null; then
             remote_seq=$(seq_of "$RUNNER_TEMP/remote-lite.json")
+          elif grep -qiE 'not found|does not exist|NoSuchKey|10007|404' "$RUNNER_TEMP/r2-get.log"; then
+            echo "no channel in R2 yet"
+          else
+            # Only a missing object counts as seq 0; anything else could hide a newer channel.
+            cat "$RUNNER_TEMP/r2-get.log"
+            echo "::error::could not read the R2 channel"; exit 1
           fi
           if [ "$remote_seq" -gt "$local_seq" ]; then
             echo "::error::R2 channel seq $remote_seq is newer than the committed seq $local_seq"; exit 1
