@@ -39,6 +39,11 @@ pub const FLAG_TERMINAL: u8 = 0b0000_0001;
 pub const FLAG_COMPLETED: u8 = 0b0000_0010;
 pub const FLAG_ESCALATED: u8 = 0b0000_0100;
 pub const FLAG_HALTED: u8 = 0b0000_1000;
+/// Non-terminal pause waiting for human input via `POST /v1/workflows/respond`.
+pub const FLAG_AWAITING_HUMAN: u8 = 0b0001_0000;
+/// Protocol v2 negotiated at run start (enables `await_human`, v2 delivery
+/// stages, `not_delivered`, and `wait_expired`).
+pub const FLAG_PROTOCOL_V2: u8 = 0b0010_0000;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
 
@@ -102,6 +107,22 @@ pub struct RunClaims {
 impl RunClaims {
     pub fn is_terminal(&self) -> bool {
         self.flags & FLAG_TERMINAL != 0
+    }
+
+    pub fn is_awaiting_human(&self) -> bool {
+        self.flags & FLAG_AWAITING_HUMAN != 0
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.flags & FLAG_PROTOCOL_V2 != 0
+    }
+
+    pub fn protocol_version(&self) -> &'static str {
+        if self.is_v2() {
+            tamma_brain_protocol::PROTOCOL_VERSION_V2
+        } else {
+            tamma_brain_protocol::PROTOCOL_VERSION
+        }
     }
 
     pub fn run_id_string(&self) -> String {
@@ -208,6 +229,17 @@ impl TokenCodec {
     /// Decrypt, authenticate and check expiry. Any tampering yields
     /// [`CoreError::InvalidRunToken`] without detail.
     pub fn open(&self, sealed: &str, now_ms: u64) -> CoreResult<RunClaims> {
+        let claims = self.open_unchecked_expiry(sealed)?;
+        if now_ms >= claims.expires_at_ms {
+            return Err(CoreError::RunTokenExpired);
+        }
+        Ok(claims)
+    }
+
+    /// Decrypt and authenticate without checking `expires_at_ms`. Callers MUST
+    /// enforce their own deadline (e.g. `run_ttl_ms` for late `resume_state`
+    /// expiry so the parked workflow instance can be terminated cleanly).
+    pub fn open_unchecked_expiry(&self, sealed: &str) -> CoreResult<RunClaims> {
         if sealed.len() > MAX_TOKEN_CHARS {
             return Err(CoreError::InvalidRunToken);
         }
@@ -236,11 +268,7 @@ impl TokenCodec {
                 },
             )
             .map_err(|_| CoreError::InvalidRunToken)?;
-        let claims = decode_claims(&pt).ok_or(CoreError::InvalidRunToken)?;
-        if now_ms >= claims.expires_at_ms {
-            return Err(CoreError::RunTokenExpired);
-        }
-        Ok(claims)
+        decode_claims(&pt).ok_or(CoreError::InvalidRunToken)
     }
 }
 

@@ -1,0 +1,93 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellEventsRequest",
+  "description": "Query run/stage events recorded on the cell for an owned instance.",
+  "type": "object",
+  "required": [
+    "caller",
+    "elsa_instance_id",
+    "run_id"
+  ],
+  "properties": {
+    "after_seq": {
+      "default": 0,
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "caller": {
+      "$ref": "#/definitions/InternalCaller"
+    },
+    "elsa_instance_id": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    },
+    "InternalCaller": {
+      "description": "Verified caller identity forwarded to the cell.",
+      "type": "object",
+      "required": [
+        "pool",
+        "seat_id",
+        "seat_tier",
+        "tenant_id"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/definitions/CellPool"
+        },
+        "seat_id": {
+          "type": "string"
+        },
+        "seat_tier": {
+          "$ref": "#/definitions/SeatTier"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      }
+    },
+    "SeatTier": {
+      "description": "Commercial seat tier, carried in the verified seat token.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pro",
+            "team",
+            "enterprise"
+          ]
+        },
+        {
+          "description": "Free seats run Basic Local Orc on Desktop and never use the Brain.",
+          "type": "string",
+          "enum": [
+            "free"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -13,6 +13,10 @@
 #   CELL_KEY_SAAS=<base64url >= 32 random bytes, different from desktop>
 #   ELSA_DESKTOP_DB_PASSWORD=...
 #   ELSA_SAAS_DB_PASSWORD=...
+#   ELSA_DESKTOP_SIGNING_KEY=<random >= 32 bytes, distinct from saas>
+#   ELSA_SAAS_SIGNING_KEY=<random >= 32 bytes, distinct from desktop>
+#   ELSA_DESKTOP_ADMIN_PASSWORD=<random >= 12 chars, distinct from saas>
+#   ELSA_SAAS_ADMIN_PASSWORD=<random >= 12 chars, distinct from desktop>
 #
 # Optional shared stores (needed for >1 gateway replica): start with
 # `docker compose --profile shared-stores up` and set
@@ -27,6 +31,15 @@
 # inbound ports): start with `--profile tunnel` and set
 #
 #   CLOUDFLARE_TUNNEL_TOKEN=<token from Cloudflare Zero Trust → Tunnels>
+#
+# Optional internal admin-only Elsa Studio (platform team only — separate
+# Studio instance and tunnel per pool, never exposed to customers): start with
+# `--profile studio` (and `--profile studio-tunnel` with Cloudflare Access):
+#
+#   STUDIO_DESKTOP_SERVER_URL=https://elsa-desktop.tamma.dev/elsa/api
+#   STUDIO_SAAS_SERVER_URL=https://elsa-saas.tamma.dev/elsa/api
+#   CLOUDFLARE_STUDIO_DESKTOP_TUNNEL_TOKEN=<desktop admin tunnel token>
+#   CLOUDFLARE_STUDIO_SAAS_TUNNEL_TOKEN=<saas admin tunnel token>
 #
 # `tamma-elsa` is the .NET Tamma.ElsaServer image published from Tam-ma/tamma.
 
@@ -153,6 +166,10 @@ services:
       CELL_ID: desktop-cell-1
       CELL_POOL: desktop
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
+      Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
+      Elsa__Identity__AdminApiKey: ${ELSA_DESKTOP_ADMIN_API_KEY:-}
+      Cors__StudioUrl: ${STUDIO_DESKTOP_ORIGIN:-https://elsa-desktop.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-desktop-db:
@@ -166,6 +183,10 @@ services:
       CELL_ID: desktop-cell-2
       CELL_POOL: desktop
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
+      Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
+      Elsa__Identity__AdminApiKey: ${ELSA_DESKTOP_ADMIN_API_KEY:-}
+      Cors__StudioUrl: ${STUDIO_DESKTOP_ORIGIN:-https://elsa-desktop.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-desktop-db:
@@ -195,6 +216,10 @@ services:
       CELL_ID: saas-cell-1
       CELL_POOL: saas
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
+      Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
+      Elsa__Identity__AdminApiKey: ${ELSA_SAAS_ADMIN_API_KEY:-}
+      Cors__StudioUrl: ${STUDIO_SAAS_ORIGIN:-https://elsa-saas.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-saas-db:
@@ -208,6 +233,10 @@ services:
       CELL_ID: saas-cell-2
       CELL_POOL: saas
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
+      Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
+      Elsa__Identity__AdminApiKey: ${ELSA_SAAS_ADMIN_API_KEY:-}
+      Cors__StudioUrl: ${STUDIO_SAAS_ORIGIN:-https://elsa-saas.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-saas-db:
@@ -227,3 +256,55 @@ services:
       POSTGRES_USER: elsa
       POSTGRES_PASSWORD: ${ELSA_SAAS_DB_PASSWORD:?set in .env}
     volumes: [elsa-saas-pg:/var/lib/postgresql/data]
+
+  # ------------------------------------------ Internal admin-only Elsa Studio
+  # Platform team only (never customer-facing). Separate Studio instances target
+  # the Desktop pool and SaaS pool independently; expose only through Cloudflare
+  # Access (`--profile studio --profile studio-tunnel`) or an SSH tunnel.
+  studio-desktop:
+    image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
+    profiles: [studio]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    environment:
+      ELSASERVER__URL: ${STUDIO_DESKTOP_SERVER_URL:-https://elsa-desktop.tamma.dev/elsa/api}
+      ELSA_ADMIN_PASSWORD: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
+
+  studio-saas:
+    image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
+    profiles: [studio]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    environment:
+      ELSASERVER__URL: ${STUDIO_SAAS_SERVER_URL:-https://elsa-saas.tamma.dev/elsa/api}
+      ELSA_ADMIN_PASSWORD: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
+
+  # Separate per-pool admin tunnels so neither tunnel ever bridges cells-desktop
+  # and cells-saas, and the public client tunnel (`cloudflared`) stays on `edge`
+  # only. Gate each hostname with Cloudflare Access (platform team SSO) and
+  # configure `originRequest.http2Origin: true` for `/elsa/*` -> cell:8080.
+  cloudflared-studio-desktop:
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [studio-tunnel]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge, cells-desktop]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_STUDIO_DESKTOP_TUNNEL_TOKEN:-}
+    depends_on: [studio-desktop, desktop-cell-1]
+
+  cloudflared-studio-saas:
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [studio-tunnel]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge, cells-saas]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_STUDIO_SAAS_TUNNEL_TOKEN:-}
+    depends_on: [studio-saas, saas-cell-1]

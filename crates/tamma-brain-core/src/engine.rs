@@ -148,6 +148,11 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad("invalid child summary"));
     }
+    if let Some(key) = &r.action_key {
+        if !is_valid_id(key) || key.len() > 64 {
+            return Err(bad("invalid action_key"));
+        }
+    }
     Ok(())
 }
 
@@ -285,6 +290,29 @@ impl Engine {
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open(sealed, now_ms)?;
+        Self::verify_binding(auth, c)
+    }
+
+    /// Open a run token for `POST /v1/workflows/respond` with `resume_state`,
+    /// allowing an expired step token through as long as the run is still
+    /// within its total `run_ttl_ms` so the gateway can notify the cell to
+    /// terminate the parked workflow cleanly with `wait_expired` / `run_expired`.
+    pub fn open_bound_for_resume(
+        &self,
+        auth: &AuthContext,
+        sealed: &str,
+        now_ms: u64,
+        run_ttl_ms: u64,
+    ) -> CoreResult<RunClaims> {
+        let c = self.tokens.open_unchecked_expiry(sealed)?;
+        let c = Self::verify_binding(auth, c)?;
+        if now_ms >= c.run_started_ms.saturating_add(run_ttl_ms) {
+            return Err(CoreError::RunTokenExpired);
+        }
+        Ok(c)
+    }
+
+    fn verify_binding(auth: &AuthContext, c: RunClaims) -> CoreResult<RunClaims> {
         // Pin-on-start: the sealed pool is authentic, so a mismatch is a
         // cross-surface resume attempt and is refused before anything else.
         if c.pool != auth.pool {
@@ -511,6 +539,7 @@ impl Engine {
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                 steps_executed: next.total_steps as u32,
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
+                outcome: None,
             }),
             FLAG_ESCALATED => Decision::Escalate(EscalationDirective {
                 stage_id,

@@ -51,6 +51,32 @@
     }
   },
   "definitions": {
+    "ActionOutcome": {
+      "description": "Per-action outcome reported by the client after applying the user's autonomy dial against the requested action's threshold.",
+      "oneOf": [
+        {
+          "description": "Action was allowed by the dial (or previously approved) and ran.",
+          "type": "string",
+          "enum": [
+            "done"
+          ]
+        },
+        {
+          "description": "Action requires explicit approval; workflow suspends on a durable bookmark.",
+          "type": "string",
+          "enum": [
+            "needs_approval"
+          ]
+        },
+        {
+          "description": "Action was denied by policy/dial; workflow routes to its stage fallback (not a run failure), ending as `not_delivered` if all delivery options are denied.",
+          "type": "string",
+          "enum": [
+            "denied"
+          ]
+        }
+      ]
+    },
     "AutonomyLevel": {
       "description": "Client-side autonomy dial.",
       "type": "string",
@@ -261,6 +287,24 @@
         "status"
       ],
       "properties": {
+        "action_key": {
+          "description": "Optional action key associated with `action_outcome` (e.g. `push`, `open_pull_request`, `merge`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_outcome": {
+          "description": "Per-action outcome reported after applying the user's autonomy dial.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ActionOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "child_summaries": {
           "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",
           "type": "array",

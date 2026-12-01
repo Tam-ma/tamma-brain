@@ -20,8 +20,9 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, RevokeDeviceRequest, RevokeDeviceResponse, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -50,6 +51,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/devices/revoke", post(revoke_device))
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
+        .route("/v1/workflows/respond", post(respond))
+        .route("/v1/workflows/events", post(run_events))
         .route("/v1/workflows/evaluate", post(evaluate))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
@@ -286,10 +289,39 @@ async fn revoke_device(
 async fn start_run(
     State(st): State<AppState>,
     Authed(ctx): Authed,
-    WireJson(req): WireJson<StartRunRequest>,
+    headers: HeaderMap,
+    WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let seat = ctx.seat_key();
+    if let Some(hdr) = headers
+        .get(PROTOCOL_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+            return Err(
+                CoreError::BadRequest("unsupported x-tamma-protocol-version".into()).into(),
+            );
+        }
+        match req.protocol_version.as_deref() {
+            None => req.protocol_version = Some(hdr.to_string()),
+            Some(body_v) if body_v == hdr => {}
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version in body disagrees with x-tamma-protocol-version header"
+                        .into(),
+                )
+                .into());
+            }
+        }
+    }
+    if let Some(v) = req.protocol_version.as_deref() {
+        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
+            return Err(
+                CoreError::BadRequest("protocol_version must be 'v1' or 'v2'".into()).into(),
+            );
+        }
+    }
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {
@@ -434,6 +466,7 @@ async fn next_step(
         Decision::Complete(_) => (AuditKind::RunCompleted, "complete"),
         Decision::Escalate(_) => (AuditKind::RunEscalated, "escalate"),
         Decision::Halt(_) => (AuditKind::RunHalted, "halt"),
+        Decision::AwaitHuman(_) => (AuditKind::RunAwaitingHuman, "await_human"),
     };
     st.audit(AuditEvent {
         run_id: Some(run_id),
@@ -443,6 +476,166 @@ async fn next_step(
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
     Ok(json_bytes(body, false))
+}
+
+async fn respond(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<RespondRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
+    let fp = sha256(&[&encode(&req)?]);
+    let cid_idem = match &req.client_request_id {
+        Some(cid) => {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+            }
+            let scope_full = sha256(&[
+                ctx.tenant_id.as_bytes(),
+                b"\0",
+                ctx.seat_id.as_bytes(),
+                b"\0respond\0",
+                cid.as_bytes(),
+            ]);
+            let mut scope = [0u8; 16];
+            scope.copy_from_slice(&scope_full[..16]);
+            let key = IdemKey {
+                scope,
+                step_seq: 0,
+                op: Op::Respond,
+            };
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into());
+                }
+                IdemOutcome::Miss => Some(key),
+            }
+        }
+        None => None,
+    };
+    let claims_res = if req.resume_state.is_some() {
+        st.engine
+            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms())
+    } else {
+        st.engine.open_bound(&ctx, &req.run_token, now)
+    };
+    let claims = match claims_res {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
+                signal(&st, &seat, Signal::InvalidToken, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let step_seq = claims.step_seq;
+    let key = IdemKey {
+        scope: *claims.run_id.as_bytes(),
+        step_seq,
+        op: Op::Respond,
+    };
+    match st.idem.lookup(&key, &fp, now) {
+        IdemOutcome::Hit(body) => {
+            st.metrics.idempotent_replay();
+            return Ok(json_bytes(body, true));
+        }
+        IdemOutcome::Conflict => {
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(
+                "a different response was already submitted for this wait",
+            )
+            .into());
+        }
+        IdemOutcome::Miss => {}
+    }
+    if st
+        .idem
+        .high_water(&key.scope)
+        .is_some_and(|h| h >= step_seq)
+    {
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::StaleStep.into());
+    }
+    let run_id = claims.run_id.to_string();
+    let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
+        Ok(a) => a,
+        Err(e) => {
+            cell_failure(&st, &e);
+            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+                signal(&st, &seat, Signal::OutOfOrder, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let body = encode(&advanced.response)?;
+    match st.idem.store(key, fp, body.clone(), now) {
+        IdemOutcome::Miss => {}
+        IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+        IdemOutcome::Conflict => {
+            return Err(CoreError::Conflict(
+                "a different response was already submitted for this wait",
+            )
+            .into())
+        }
+    }
+    if let Some(cid_key) = cid_idem {
+        let _ = st.idem.store(cid_key, fp, body.clone(), now);
+    }
+    let (kind, detail) = match &advanced.response.decision {
+        Decision::Execute(_) => (AuditKind::RunResumed, "respond_execute"),
+        Decision::SpawnSubWorkflows(s) => {
+            st.metrics.children_spawned(s.children.len() as u64);
+            (AuditKind::ChildrenSpawned, "respond_spawn")
+        }
+        Decision::Complete(_) => (AuditKind::RunCompleted, "respond_complete"),
+        Decision::Escalate(_) => (AuditKind::RunEscalated, "respond_escalate"),
+        Decision::Halt(_) => (AuditKind::RunHalted, "respond_halt"),
+        Decision::AwaitHuman(_) => (AuditKind::RunAwaitingHuman, "respond_await_human"),
+    };
+    st.audit(AuditEvent {
+        run_id: Some(run_id),
+        step_seq: Some(step_seq),
+        stage_id: advanced.next_stage_id.clone(),
+        watermark_id: advanced.watermark_ids.first().cloned(),
+        ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
+    });
+    Ok(json_bytes(body, false))
+}
+
+async fn run_events(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<RunEventsRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
+    let resp = st
+        .backend
+        .events(&ctx, &claims, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    st.audit(AuditEvent {
+        run_id: Some(claims.run_id.to_string()),
+        ..event(
+            AuditKind::EventsQueried,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "run_events",
+        )
+    });
+    Ok(Json(resp).into_response())
 }
 
 async fn evaluate(

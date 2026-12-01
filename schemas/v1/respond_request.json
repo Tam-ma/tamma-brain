@@ -1,0 +1,83 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RespondRequest",
+  "description": "Client request resuming a run paused on `Decision::AwaitHuman` or a client-suspended / interrupted run (`resume_state`).",
+  "type": "object",
+  "required": [
+    "run_token"
+  ],
+  "properties": {
+    "answer": {
+      "description": "Optional guidance or answer (up to `MAX_ANSWER_CHARS`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "answered_by": {
+      "description": "Audit-only attribution: `\"auto\"` (Desktop orchestrator within user's automation level) or `\"user\"` (human answered). Accepted identically.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AnsweredBy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "choice": {
+      "description": "Selected option `id` from `AwaitHumanDirective.options`. Required when answering an active wait; omit when resuming via `resume_state`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "client_request_id": {
+      "description": "Optional client idempotency key; retries with the same key return the original response.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "resume_state": {
+      "description": "Resume a client-suspended or interrupted run (with no `wait_id`) within the bounded suspension window.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ResumeState"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_token": {
+      "type": "string"
+    },
+    "wait_id": {
+      "description": "Wait id from `AwaitHumanDirective.wait_id`. Required when answering an active wait; omit when resuming via `resume_state`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AnsweredBy": {
+      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "type": "string",
+      "enum": [
+        "auto",
+        "user"
+      ]
+    },
+    "ResumeState": {
+      "description": "Client-side pause state when resuming a suspended or interrupted run with no active `wait_id` (within a bounded suspension window).",
+      "type": "string",
+      "enum": [
+        "suspended",
+        "interrupted"
+      ]
+    }
+  }
+}

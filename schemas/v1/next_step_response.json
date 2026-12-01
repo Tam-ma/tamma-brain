@@ -19,6 +19,61 @@
     }
   },
   "definitions": {
+    "AwaitHumanDirective": {
+      "description": "Non-terminal human wait directive with question, options and expiry.",
+      "type": "object",
+      "required": [
+        "expires_at_ms",
+        "kind",
+        "question",
+        "stage_id",
+        "step_seq",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
     "Decision": {
       "description": "What the client must do next.",
       "oneOf": [
@@ -109,6 +164,25 @@
               "type": "string",
               "enum": [
                 "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Non-terminal pause: the workflow is suspended on a durable bookmark waiting for the user's answer via `POST /v1/workflows/respond`.",
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/AwaitHumanDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
               ]
             }
           }
@@ -252,11 +326,22 @@
       ]
     },
     "HaltCode": {
-      "type": "string",
-      "enum": [
-        "step_budget_exhausted",
-        "run_expired",
-        "policy_violation"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        }
       ]
     },
     "HaltReason": {
@@ -273,6 +358,16 @@
           "type": "string"
         }
       }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
     },
     "ModelTier": {
       "description": "Capability/cost tier for model selection.",
@@ -295,6 +390,27 @@
         "orchestrator"
       ]
     },
+    "RunOutcome": {
+      "description": "Explicit terminal outcome of a completed workflow run.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "succeeded",
+            "escalated",
+            "halted",
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The change was verified, but all delivery actions (`push`, `open_pull_request`, `merge`) were denied so it remains on the local branch. Normal terminal finish, not a failure.",
+          "type": "string",
+          "enum": [
+            "not_delivered"
+          ]
+        }
+      ]
+    },
     "RunSummary": {
       "type": "object",
       "required": [
@@ -303,6 +419,17 @@
         "steps_executed"
       ],
       "properties": {
+        "outcome": {
+          "description": "Terminal outcome (`succeeded` or `not_delivered`, populated on v2 runs).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "parent_run_id": {
           "description": "Set for child runs; pass the final `run_token` as `completion_proof`.",
           "type": [
@@ -467,6 +594,22 @@
           "$ref": "#/definitions/Role"
         },
         "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
           "type": "string"
         }
       }

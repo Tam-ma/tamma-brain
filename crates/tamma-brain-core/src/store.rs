@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, Notify};
 pub enum Op {
     Start,
     NextStep,
+    Respond,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,7 +153,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 IdemOutcome::Miss
             }
         };
-        if outcome == IdemOutcome::Miss && key.op == Op::NextStep {
+        if outcome == IdemOutcome::Miss && matches!(key.op, Op::NextStep | Op::Respond) {
             let mut h = self.hwm.entry(key.scope).or_insert((key.step_seq, now_ms));
             if key.step_seq > h.0 {
                 h.0 = key.step_seq;
@@ -194,6 +195,9 @@ pub enum AuditKind {
     RunCompleted,
     RunEscalated,
     RunHalted,
+    RunAwaitingHuman,
+    RunResumed,
+    EventsQueried,
     Evaluated,
     OrcDecided,
     SecurityRejected,

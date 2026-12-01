@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Tam-ma/tamma
-          ref: 18de5dce66838ca69fbb6b32be9e7f8108e75896
+          ref: b7fafcbe236ba932186fd0cdec502ee66ccb2ada
           path: elsa-source
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable

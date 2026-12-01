@@ -1,0 +1,149 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellRespondRequest",
+  "description": "Resume a human-wait bookmark or a client-suspended/interrupted run.",
+  "type": "object",
+  "required": [
+    "bookmark_token",
+    "caller",
+    "elsa_instance_id",
+    "run_id"
+  ],
+  "properties": {
+    "answer": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "answered_by": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AnsweredBy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "bookmark_token": {
+      "type": "string"
+    },
+    "caller": {
+      "$ref": "#/definitions/InternalCaller"
+    },
+    "choice": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "elsa_instance_id": {
+      "type": "string"
+    },
+    "expired": {
+      "description": "True when the gateway determined the client's bounded suspension window expired; instructs the cell to terminate the parked instance cleanly (`wait_expired` / `run_expired`) and record `run.finished`.",
+      "type": "boolean"
+    },
+    "resume_state": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ResumeState"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "wait_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "definitions": {
+    "AnsweredBy": {
+      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "type": "string",
+      "enum": [
+        "auto",
+        "user"
+      ]
+    },
+    "CellPool": {
+      "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
+      "oneOf": [
+        {
+          "description": "Tamma Desktop clients.",
+          "type": "string",
+          "enum": [
+            "desktop"
+          ]
+        },
+        {
+          "description": "Tamma SaaS (hosted) clients.",
+          "type": "string",
+          "enum": [
+            "saas"
+          ]
+        }
+      ]
+    },
+    "InternalCaller": {
+      "description": "Verified caller identity forwarded to the cell.",
+      "type": "object",
+      "required": [
+        "pool",
+        "seat_id",
+        "seat_tier",
+        "tenant_id"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/definitions/CellPool"
+        },
+        "seat_id": {
+          "type": "string"
+        },
+        "seat_tier": {
+          "$ref": "#/definitions/SeatTier"
+        },
+        "tenant_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ResumeState": {
+      "description": "Client-side pause state when resuming a suspended or interrupted run with no active `wait_id` (within a bounded suspension window).",
+      "type": "string",
+      "enum": [
+        "suspended",
+        "interrupted"
+      ]
+    },
+    "SeatTier": {
+      "description": "Commercial seat tier, carried in the verified seat token.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pro",
+            "team",
+            "enterprise"
+          ]
+        },
+        {
+          "description": "Free seats run Basic Local Orc on Desktop and never use the Brain.",
+          "type": "string",
+          "enum": [
+            "free"
+          ]
+        }
+      ]
+    }
+  }
+}

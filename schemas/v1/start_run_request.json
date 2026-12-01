@@ -18,6 +18,13 @@
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },
+    "protocol_version": {
+      "description": "Optional protocol version negotiation (`\"v1\"` or `\"v2\"`). When omitted, defaults to `\"v1\"` (or `x-tamma-protocol-version` header if supplied) so older v1 clients never receive `await_human` or v2 delivery stages.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "workflow_id": {
       "type": "string"
     }

@@ -169,11 +169,22 @@
       ]
     },
     "HaltCode": {
-      "type": "string",
-      "enum": [
-        "step_budget_exhausted",
-        "run_expired",
-        "policy_violation"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        }
       ]
     },
     "HaltReason": {
@@ -187,6 +198,65 @@
           "$ref": "#/definitions/HaltCode"
         },
         "message": {
+          "type": "string"
+        }
+      }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "InternalAwaitHuman": {
+      "description": "Non-terminal human wait payload produced by an Elsa activity.",
+      "type": "object",
+      "required": [
+        "expires_at_ms",
+        "kind",
+        "question",
+        "stage_id",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "wait_id": {
           "type": "string"
         }
       }
@@ -221,6 +291,21 @@
               "type": "string",
               "enum": [
                 "complete"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Verified change finished without delivery (all delivery actions denied).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "not_delivered"
               ]
             }
           }
@@ -295,6 +380,24 @@
               "type": "string",
               "enum": [
                 "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalAwaitHuman"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
               ]
             }
           }
@@ -394,6 +497,22 @@
         "reviewer",
         "orchestrator"
       ]
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
     }
   }
 }

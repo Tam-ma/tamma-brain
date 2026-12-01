@@ -103,13 +103,106 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 |---|---|---|
 | `/internal/brain/v1/workflows/start` | `InternalCellStartRequest` | `InternalCellDirectiveResponse` (decision must be `execute`) |
 | `/internal/brain/v1/workflows/next-step` | `InternalCellNextStepRequest` | `InternalCellDirectiveResponse` |
+| `/internal/brain/v1/workflows/respond` | `InternalCellRespondRequest` | `InternalCellDirectiveResponse` |
+| `/internal/brain/v1/workflows/events` | `InternalCellEventsRequest` | `RunEventsResponse` |
 | `/internal/brain/v1/workflows/evaluate` | `InternalCellEvaluateRequest` | `EvaluateResponse` |
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 
-`InternalCellDecision` is one of `execute(InternalStep)`, `complete`,
-`escalate(EscalationDirective)`, `halt(HaltReason)`, or
+`InternalCellDecision` is one of `execute(InternalStep)`, `await_human(InternalAwaitHuman)`,
+`complete`, `not_delivered`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or
 `spawn_sub_workflows{stage_id, await_all, children[]}`. Each child carries its own
 `elsa_instance_id`, `bookmark_token` and first `InternalStep`.
+
+### Pause/resume, per-action outcomes, version gating, and run events
+
+* **Protocol version gating (`v1` vs. `v2`):** Clients that omit `protocol_version` (or
+  send `"v1"`, e.g. Desktop v0.1.10/0.1.11) never receive `await_human` or the delivery
+  stages (`push`, `open_pull_request`, `merge`) — the Desktop cycle runs unchanged as
+  `plan → implement → verify ⇄ repair → review → complete`, with expiry mapped to
+  `halt(run_expired)`. Clients opt into the new behavior by sending
+  `protocol_version: "v2"` on `POST /v1/workflows/start` (or the
+  `x-tamma-protocol-version: v2` header).
+* **Pause/resume (`POST /v1/workflows/respond`):** When a v2 Elsa workflow needs an
+  approval or decision (question, plan decision, per-action approval, escalation), it
+  suspends on a durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable
+  expiry timer and returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional
+  `reason_code`, optional `action_key`, `question`, `options: [{id, label}]`,
+  `expires_at_ms`). The gateway seals `FLAG_AWAITING_HUMAN` into the `run_token`, rejects
+  `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
+  (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
+  to `/internal/brain/v1/workflows/respond`. Desktop answers either automatically
+  (`answered_by: "auto"`) or after asking the user (`answered_by: "user"`). Workflows treat
+  both identically and record `answered_by` for audit only. A client-suspended or
+  interrupted run (with no active `wait_id`) can also resume within its bounded suspension
+  window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
+  to `halt(wait_expired)` on v2 (`halt(run_expired)` on v1).
+* **Per-action outcomes (autonomy dial):** v2 Desktop workflows request one delivery action
+  per stage (`push`, `open_pull_request`, `merge`). Desktop applies the user's autonomy
+  dial and reports `receipt.action_outcome` (`done`, `needs_approval`, or `denied`) with
+  `receipt.action_key`. `done` advances, `needs_approval` suspends on `await_human`, and
+  `denied` is **not** a run failure — it routes to the stage's fallback (denied `push` or
+  `open_pull_request` falls back to local `merge`; if `merge` is also denied without an
+  opened PR, the run finishes normally with `outcome: "not_delivered"`).
+* **Run/stage events (`POST /v1/workflows/events`):** Cells append structured events
+  (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`,
+  `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
+  enforces owning-seat and pool checks (`open_for_read`) before forwarding to the pinned cell.
+
+## Desktop vs. SaaS capability gating & seeding
+
+Both pools run the full `Tamma.ElsaServer` stack (management API, runtime, Postgres
+persistence, Elsa Identity, scheduling, and `WorkflowSeeder`). Pool safety is enforced by
+**capability gating** (`ICellCapabilityPolicy`), not by stripping Elsa:
+
+* In **Desktop cells**, SaaS-only execution capabilities (`GitHubActionsExecutor` /
+  `workflow_dispatch`, `IAgentDispatchService`, `AdlLoopWatchdogService`, orphan recovery,
+  and remote SaaS event drain) are gated off and return typed `CELL.UNSUPPORTED_IN_POOL`
+  results without making outbound network calls.
+* Desktop workflows (`desktop-issue-cycle`, `desktop-subtask`) are defined with
+  JSON-serializable Elsa `[Activity]` nodes and seeded in-process by `WorkflowSeeder` into
+  the pool's Postgres as editable, versioned definitions (`IsReadonly = false`). Studio
+  edits are preserved across restarts (`Tamma:SeedHash`), and in-flight runs remain pinned
+  to the definition version they started on.
+
+## Admin-only Elsa Studio (internal platform tool)
+
+Elsa Studio is an **internal Tamma platform-team tool** (never customer-facing, no
+per-tenant copies). Connect separate Studio instances to the Desktop pool and SaaS pool so
+workflow changes stay strictly scoped to the intended pool:
+
+1. **Distinct per-pool Elsa Identity secrets (required — no defaults):** Set distinct
+   `ELSA_DESKTOP_SIGNING_KEY` / `ELSA_SAAS_SIGNING_KEY` (>= 32 bytes) and
+   `ELSA_DESKTOP_ADMIN_PASSWORD` / `ELSA_SAAS_ADMIN_PASSWORD` (>= 12 chars) in `.env`
+   (and optionally `ELSA_*_ADMIN_API_KEY`). Cells refuse to start in Production or cell
+   mode with any committed/default signing key, `admin`/`password`, or Elsa's default
+   all-zeros API key. A Studio admin JWT minted by the Desktop pool cannot authenticate
+   against the SaaS pool, and vice versa.
+2. **Start Studio and separate per-pool admin tunnels:**
+   ```sh
+   docker compose -f deploy/docker-compose.cells.yml \
+     --profile shared-stores --profile tunnel \
+     --profile studio --profile studio-tunnel up -d
+   ```
+   The public client tunnel (`cloudflared`) remains on `edge` only and cannot reach cells.
+   Each pool gets its own admin tunnel (`cloudflared-studio-desktop` on `edge` +
+   `cells-desktop`; `cloudflared-studio-saas` on `edge` + `cells-saas`) gated by
+   **Cloudflare Access** (Tamma platform-team SSO only), so neither admin tunnel ever
+   bridges the two pool networks.
+3. **Cloudflare Tunnel routes (with `originRequest.http2Origin: true` for h2c cells):**
+   * **Desktop pool (`https://elsa-desktop.tamma.dev`):**
+     * `/elsa/*` → `http://desktop-cell-1:8080` (`http2Origin: true`)
+     * `/*` → `http://studio-desktop:80` (`ELSASERVER__URL=https://elsa-desktop.tamma.dev/elsa/api`)
+   * **SaaS pool (`https://elsa-saas.tamma.dev`):**
+     * `/elsa/*` → `http://saas-cell-1:8080` (`http2Origin: true`)
+     * `/*` → `http://studio-saas:80` (`ELSASERVER__URL=https://elsa-saas.tamma.dev/elsa/api`)
+4. **Authentication:** Unauthenticated requests to `/elsa/api/*` return `401 Unauthorized`.
+   After passing Cloudflare Access, platform admins authenticate to Elsa Identity
+   (`/elsa/api/identity/login`) or present the pool's Elsa admin API key.
+5. **Local / SSH fallback (without Cloudflare):** Configure an additional HTTP/1.1 Kestrel
+   endpoint on loopback (`Kestrel__Endpoints__Admin__Protocols=Http1`,
+   `Kestrel__Endpoints__Admin__Url=http://127.0.0.1:8081`) alongside the internal h2c
+   endpoint (`:8080`), forward port `8081` over SSH, and point a local `Tamma.Studio`
+   instance at `http://localhost:8081/elsa/api`.
 
 ### Service authentication headers
 

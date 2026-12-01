@@ -11,8 +11,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Protocol version string echoed in every response.
+/// Default wire protocol version (backward-compatible with older v1 clients).
 pub const PROTOCOL_VERSION: &str = "v1";
+/// Protocol v2 adds non-terminal `Decision::AwaitHuman`, delivery action
+/// stages (`push`, `open_pull_request`, `merge`), `HaltCode::WaitExpired`,
+/// `RunOutcome::NotDelivered`, and `POST /v1/workflows/respond`.
+pub const PROTOCOL_VERSION_V2: &str = "v2";
+/// Optional request header allowing clients to negotiate protocol version (`v1` | `v2`).
+pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -37,6 +43,11 @@ pub mod limits {
     pub const MAX_BODY_BYTES: usize = 256 * 1024;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
+    pub const MAX_WAIT_OPTIONS: usize = 8;
+    pub const MAX_WAIT_OPTION_LABEL_CHARS: usize = 128;
+    pub const MAX_QUESTION_CHARS: usize = 1_000;
+    pub const MAX_ANSWER_CHARS: usize = 4_000;
+    pub const MAX_RUN_EVENTS: usize = 256;
     /// Root runs have depth 0; a child may be spawned only while
     /// `child_depth <= MAX_WORKFLOW_DEPTH`.
     pub const MAX_WORKFLOW_DEPTH: u8 = 3;
@@ -202,6 +213,11 @@ pub struct StartRunRequest {
     /// original response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
+    /// Optional protocol version negotiation (`"v1"` or `"v2"`). When omitted,
+    /// defaults to `"v1"` (or `x-tamma-protocol-version` header if supplied)
+    /// so older v1 clients never receive `await_human` or v2 delivery stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -281,6 +297,42 @@ pub enum ReceiptStatus {
     Blocked,
 }
 
+/// Canonical delivery action keys requested by workflows (one action per stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAction {
+    /// Push the verified branch to the remote (`action_key = "push"`).
+    Push,
+    /// Open a pull request for the pushed branch (`action_key = "open_pull_request"`).
+    OpenPullRequest,
+    /// Merge the verified change locally or remotely (`action_key = "merge"`).
+    Merge,
+}
+
+impl DeliveryAction {
+    pub const fn action_key(self) -> &'static str {
+        match self {
+            DeliveryAction::Push => "push",
+            DeliveryAction::OpenPullRequest => "open_pull_request",
+            DeliveryAction::Merge => "merge",
+        }
+    }
+}
+
+/// Per-action outcome reported by the client after applying the user's
+/// autonomy dial against the requested action's threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    /// Action was allowed by the dial (or previously approved) and ran.
+    Done,
+    /// Action requires explicit approval; workflow suspends on a durable bookmark.
+    NeedsApproval,
+    /// Action was denied by policy/dial; workflow routes to its stage fallback
+    /// (not a run failure), ending as `not_delivered` if all delivery options are denied.
+    Denied,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentKind {
@@ -322,6 +374,13 @@ pub struct StepReceipt {
     /// the previous `spawn_sub_workflows` decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_summaries: Vec<ChildRunSummary>,
+    /// Per-action outcome reported after applying the user's autonomy dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_outcome: Option<ActionOutcome>,
+    /// Optional action key associated with `action_outcome` (e.g. `push`,
+    /// `open_pull_request`, `merge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -371,6 +430,139 @@ pub enum Decision {
     /// `next-step` calls; when they finish, send their completion receipts in
     /// `StepReceipt::child_summaries` to the parent at (`step_seq`, `stage_id`).
     SpawnSubWorkflows(SpawnSubWorkflows),
+    /// Non-terminal pause: the workflow is suspended on a durable bookmark
+    /// waiting for the user's answer via `POST /v1/workflows/respond`.
+    AwaitHuman(AwaitHumanDirective),
+}
+
+/// Kind of human decision/input the paused workflow is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanWaitKind {
+    Question,
+    PlanDecision,
+    ActionApproval,
+    Escalation,
+}
+
+/// One selectable choice offered by an `AwaitHumanDirective`.
+/// Stable `id` is the contract echoed back in `RespondRequest::choice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// Non-terminal human wait directive with question, options and expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AwaitHumanDirective {
+    pub wait_id: String,
+    pub step_seq: u32,
+    pub stage_id: String,
+    pub kind: HumanWaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<WaitOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+/// Who answered a paused decision/approval request (recorded for audit only;
+/// workflows accept both identically).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    Auto,
+    User,
+}
+
+/// Client-side pause state when resuming a suspended or interrupted run with
+/// no active `wait_id` (within a bounded suspension window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeState {
+    Suspended,
+    Interrupted,
+}
+
+/// Client request resuming a run paused on `Decision::AwaitHuman` or a
+/// client-suspended / interrupted run (`resume_state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RespondRequest {
+    pub run_token: String,
+    /// Wait id from `AwaitHumanDirective.wait_id`. Required when answering an
+    /// active wait; omit when resuming via `resume_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    /// Selected option `id` from `AwaitHumanDirective.options`. Required when
+    /// answering an active wait; omit when resuming via `resume_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    /// Optional guidance or answer (up to `MAX_ANSWER_CHARS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Audit-only attribution: `"auto"` (Desktop orchestrator within user's
+    /// automation level) or `"user"` (human answered). Accepted identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    /// Resume a client-suspended or interrupted run (with no `wait_id`) within
+    /// the bounded suspension window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state: Option<ResumeState>,
+    /// Optional client idempotency key; retries with the same key return the
+    /// original response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+/// One lifecycle or stage event recorded by the cell for a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunEvent {
+    pub seq: u32,
+    pub at_ms: u64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Query run/stage events for a run owned by the authenticated seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventsRequest {
+    pub run_token: String,
+    /// Return only events with `seq > after_seq`.
+    #[serde(default)]
+    pub after_seq: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunEventsResponse {
+    pub protocol_version: String,
+    pub run_id: String,
+    pub workflow_version: String,
+    pub events: Vec<RunEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -395,6 +587,20 @@ pub struct SubWorkflowSpawn {
     pub directive: StepDirective,
 }
 
+/// Explicit terminal outcome of a completed workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Succeeded,
+    /// The change was verified, but all delivery actions (`push`,
+    /// `open_pull_request`, `merge`) were denied so it remains on the local
+    /// branch. Normal terminal finish, not a failure.
+    NotDelivered,
+    Escalated,
+    Halted,
+    WaitExpired,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunSummary {
     pub run_id: String,
@@ -404,6 +610,9 @@ pub struct RunSummary {
     pub steps_executed: u32,
     /// Hex SHA-256 receipt chain head, for client-side audit.
     pub receipt_chain_hash: String,
+    /// Terminal outcome (`succeeded` or `not_delivered`, populated on v2 runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RunOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -419,6 +628,8 @@ pub enum HaltCode {
     StepBudgetExhausted,
     RunExpired,
     PolicyViolation,
+    /// A human wait or client suspension exceeded its bounded resume window (v2+).
+    WaitExpired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -827,14 +1038,17 @@ pub mod internal {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        AutonomyLevel, BudgetHint, CellPool, ChildOutcome, EscalationDirective, EvaluateKind,
-        ExactCall, HaltReason, IssueContext, ModelTier, ProviderOffer, Role, SeatTier, StepReceipt,
+        AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, EscalationDirective,
+        EvaluateKind, ExactCall, HaltReason, HumanWaitKind, IssueContext, ModelTier, ProviderOffer,
+        ResumeState, Role, SeatTier, StepReceipt, WaitOption,
     };
 
     /// Path prefix served by every Elsa cell.
     pub const PATH_PREFIX: &str = "/internal/brain/v1";
     pub const PATH_START: &str = "/internal/brain/v1/workflows/start";
     pub const PATH_NEXT_STEP: &str = "/internal/brain/v1/workflows/next-step";
+    pub const PATH_RESPOND: &str = "/internal/brain/v1/workflows/respond";
+    pub const PATH_EVENTS: &str = "/internal/brain/v1/workflows/events";
     pub const PATH_EVALUATE: &str = "/internal/brain/v1/workflows/evaluate";
     pub const PATH_ORC_DECIDE: &str = "/internal/brain/v1/orc/decide";
 
@@ -864,6 +1078,9 @@ pub mod internal {
         pub caller: InternalCaller,
         pub workflow_id: String,
         pub issue: IssueContext,
+        /// Negotiated wire protocol version (`"v1"` or `"v2"`, omitted = `"v1"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub protocol_version: Option<String>,
     }
 
     /// Verified completion of a child instance, forwarded at fan-in.
@@ -945,11 +1162,67 @@ pub mod internal {
         pub step: InternalStep,
     }
 
+    fn is_false(b: &bool) -> bool {
+        !*b
+    }
+
+    /// Resume a human-wait bookmark or a client-suspended/interrupted run.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellRespondRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub choice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answered_by: Option<AnsweredBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resume_state: Option<ResumeState>,
+        /// True when the gateway determined the client's bounded suspension
+        /// window expired; instructs the cell to terminate the parked instance
+        /// cleanly (`wait_expired` / `run_expired`) and record `run.finished`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub expired: bool,
+    }
+
+    /// Query run/stage events recorded on the cell for an owned instance.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellEventsRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        #[serde(default)]
+        pub after_seq: u32,
+    }
+
+    /// Non-terminal human wait payload produced by an Elsa activity.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalAwaitHuman {
+        pub wait_id: String,
+        pub stage_id: String,
+        pub kind: HumanWaitKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason_code: Option<String>,
+        pub question: String,
+        #[serde(default)]
+        pub options: Vec<WaitOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub action_key: Option<String>,
+        pub expires_at_ms: u64,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
     pub enum InternalCellDecision {
         Execute(InternalStep),
         Complete,
+        /// Verified change finished without delivery (all delivery actions denied).
+        NotDelivered,
         Escalate(EscalationDirective),
         Halt(HaltReason),
         SpawnSubWorkflows {
@@ -958,6 +1231,7 @@ pub mod internal {
             await_all: bool,
             children: Vec<InternalChildSpawn>,
         },
+        AwaitHuman(InternalAwaitHuman),
     }
 
     /// Response to `start` and `next-step`.

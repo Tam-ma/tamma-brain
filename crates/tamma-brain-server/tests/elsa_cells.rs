@@ -425,6 +425,8 @@ async fn free_tier_is_blocked_before_any_cell_traffic() {
             for path in [
                 "/v1/workflows/start",
                 "/v1/workflows/next-step",
+                "/v1/workflows/respond",
+                "/v1/workflows/events",
                 "/v1/workflows/evaluate",
                 "/v1/orc/decide",
             ] {
@@ -669,6 +671,406 @@ async fn admin_cell_api_is_authenticated_and_validated() {
     );
 }
 
+#[tokio::test]
+async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-h", "seat-owner", CellPool::Desktop)
+            .await;
+    let other_seat =
+        t.h.client_on("tenant-h", "seat-other", CellPool::Desktop)
+            .await;
+    let wrong_pool = owner.on_surface(CellPool::Saas);
+
+    // Opt into protocol v2 to receive await_human, wait_expired, and not_delivered.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(started.body["protocol_version"], "v2");
+    let mut cur = Cursor::from_start(&started);
+
+    // Calling respond without resume_state while not awaiting human is rejected (409) before hitting the cell.
+    let hits_before = t.desktop[0].hit_count();
+    let premature = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-none",
+                "choice": "approve",
+                "answered_by": "auto"
+            }),
+        )
+        .await;
+    assert_eq!(premature.status, StatusCode::CONFLICT, "{}", premature.body);
+    assert_eq!(t.desktop[0].hit_count(), hits_before);
+
+    // Unknown fields on RespondRequest are rejected (deny_unknown_fields).
+    let unknown_field = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "resume_state": "suspended",
+                "unexpected": true
+            }),
+        )
+        .await;
+    assert_eq!(unknown_field.status, StatusCode::BAD_REQUEST);
+
+    // Client-suspended resume (no wait_id) succeeds within the bounded suspension window.
+    let resumed_susp = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "resume_state": "suspended",
+                "client_request_id": "resume-susp-1"
+            }),
+        )
+        .await;
+    assert_eq!(resumed_susp.status, StatusCode::OK, "{}", resumed_susp.body);
+    assert_eq!(cur.apply(&resumed_susp), "execute");
+
+    // Step reports action_outcome = needs_approval -> workflow suspends on AwaitHuman.
+    let mut needs_approval = receipt(&["plan"]);
+    needs_approval["action_key"] = json!("push");
+    needs_approval["action_outcome"] = json!("needs_approval");
+    let (kind, paused) = cur.step(&owner, needs_approval).await;
+    assert_eq!(kind, "await_human", "{}", paused.body);
+    assert_eq!(paused.body["protocol_version"], "v2");
+    let wait_body = &paused.body["decision"]["body"];
+    let wait_id = wait_body["wait_id"].as_str().expect("wait_id").to_string();
+    assert_eq!(wait_body["kind"], "action_approval");
+    assert_eq!(wait_body["reason_code"], "action_approval_required");
+    assert_eq!(wait_body["action_key"], "push");
+    assert_eq!(
+        wait_body["options"],
+        json!([
+            {"id": "approve", "label": "Approve"},
+            {"id": "deny", "label": "Deny"}
+        ])
+    );
+    let paused_text = String::from_utf8_lossy(&paused.raw);
+    assert!(!paused_text.contains("elsa-") && !paused_text.contains("bookmark"));
+
+    // Answers longer than 4000 chars are rejected; 4000 chars are accepted.
+    let too_long = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answer": "x".repeat(4001)
+            }),
+        )
+        .await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
+
+    // While paused, next-step is rejected with 409.
+    let blocked_next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(
+        blocked_next.status,
+        StatusCode::CONFLICT,
+        "{}",
+        blocked_next.body
+    );
+
+    // Another seat or the wrong pool cannot respond or read events (and never touches the cell).
+    let hits_before = t.desktop[0].hit_count();
+    let other_resp = other_seat
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+        .await;
+    assert_eq!(
+        other_resp.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        other_resp.body
+    );
+    let pool_resp = wrong_pool
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+        .await;
+    assert_eq!(
+        pool_resp.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        pool_resp.body
+    );
+    assert_eq!(pool_resp.body["code"], "CELL.POOL_MISMATCH");
+
+    let other_events = other_seat
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(
+        other_events.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        other_events.body
+    );
+    let pool_events = wrong_pool
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(
+        pool_events.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        pool_events.body
+    );
+    assert_eq!(pool_events.body["code"], "CELL.POOL_MISMATCH");
+    assert_eq!(t.desktop[0].hit_count(), hits_before);
+
+    // Owning seat responds with answered_by = "auto", a 4000-char answer, and client_request_id.
+    let paused_token = cur.run_token.clone();
+    let respond_req = json!({
+        "run_token": paused_token,
+        "wait_id": wait_id,
+        "choice": "approve",
+        "answered_by": "auto",
+        "answer": "a".repeat(4000),
+        "client_request_id": "cid-approve-1"
+    });
+    let resumed = owner
+        .post("/v1/workflows/respond", respond_req.clone())
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    let replay = owner.post("/v1/workflows/respond", respond_req).await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+    assert_eq!(replay.body, resumed.body);
+
+    let resumed_kind = cur.apply(&resumed);
+    assert_eq!(resumed_kind, "execute");
+
+    // Advance plan -> implement -> pause again -> respond with answered_by = "user" & choice = "deny".
+    // Denied is NOT a run failure: ends cleanly as Complete(outcome = not_delivered).
+    let (k2, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(k2, "execute");
+    let mut needs_merge = receipt(&["patch"]);
+    needs_merge["action_key"] = json!("merge");
+    needs_merge["action_outcome"] = json!("needs_approval");
+    let (k3, paused2) = cur.step(&owner, needs_merge).await;
+    assert_eq!(k3, "await_human");
+    let wait_id_2 = paused2.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id_2")
+        .to_string();
+    let denied = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id_2,
+                "choice": "deny",
+                "answered_by": "user"
+            }),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::OK, "{}", denied.body);
+    assert_eq!(denied.body["decision"]["kind"], "complete");
+    assert_eq!(denied.body["decision"]["body"]["outcome"], "not_delivered");
+
+    // Owning seat reads the run event ledger, including answered_by audit values and pagination.
+    let ev = owner
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": denied.body["run_token"], "after_seq": 0}),
+        )
+        .await;
+    assert_eq!(ev.status, StatusCode::OK, "{}", ev.body);
+    assert_eq!(ev.body["protocol_version"], "v2");
+    let events = ev.body["events"].as_array().expect("events");
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "run.started",
+            "run.resumed",
+            "run.awaiting_human",
+            "run.resumed",
+            "run.awaiting_human",
+            "run.resumed",
+        ]
+    );
+    assert_eq!(events[1]["reason_code"], "suspended");
+    assert_eq!(events[3]["answered_by"], "auto");
+    assert_eq!(events[5]["answered_by"], "user");
+    let tail = owner
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": denied.body["run_token"], "after_seq": 4}),
+        )
+        .await;
+    assert_eq!(tail.status, StatusCode::OK, "{}", tail.body);
+    assert_eq!(tail.body["events"].as_array().expect("tail").len(), 2);
+
+    // Direct action_outcome = denied on next-step finishes cleanly as not_delivered (not halt).
+    let started2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(started2.status, StatusCode::OK);
+    let mut cur2 = Cursor::from_start(&started2);
+    let mut denied_receipt = receipt(&["plan"]);
+    denied_receipt["action_key"] = json!("push");
+    denied_receipt["action_outcome"] = json!("denied");
+    let (done_kind, done_resp) = cur2.step(&owner, denied_receipt).await;
+    assert_eq!(done_kind, "complete");
+    assert_eq!(
+        done_resp.body["decision"]["body"]["outcome"],
+        "not_delivered"
+    );
+
+    // Suspension window expiry (aligned with step_ttl_ms = 60 min):
+    // Gateway forwards `expired: true` to the cell so the parked Elsa instance terminates cleanly!
+    let v2_susp = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(v2_susp.status, StatusCode::OK);
+    let v1_susp = owner.start("single-issue-cycle").await;
+    assert_eq!(v1_susp.status, StatusCode::OK);
+    assert_eq!(v1_susp.body["protocol_version"], "v1");
+
+    // At minute 45 (within aligned 60-min window), resume_state still succeeds!
+    t.h.advance(45 * 60_000);
+    let v2_mid = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": v2_susp.body["run_token"], "resume_state": "suspended"}),
+        )
+        .await;
+    assert_eq!(v2_mid.status, StatusCode::OK, "{}", v2_mid.body);
+    assert_eq!(v2_mid.body["decision"]["kind"], "execute");
+
+    // Advance past the 60-min window (still within 24h run_ttl_ms): gateway forwards expired=true to cell.
+    t.h.advance(61 * 60_000);
+    let hits_before_exp = t.desktop[0].hit_count();
+    let v2_expired = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": v2_mid.body["run_token"], "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(v2_expired.status, StatusCode::OK, "{}", v2_expired.body);
+    assert_eq!(v2_expired.body["decision"]["kind"], "halt");
+    assert_eq!(v2_expired.body["decision"]["body"]["code"], "wait_expired");
+    assert_eq!(
+        t.desktop[0].hit_count(),
+        hits_before_exp + 1,
+        "expiry must be forwarded to the cell so the parked instance finishes cleanly"
+    );
+    let exp_events = owner
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": v2_expired.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(exp_events.status, StatusCode::OK);
+    assert!(
+        exp_events.body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["kind"] == "run.finished"),
+        "cell must record run.finished on suspension expiry"
+    );
+
+    let v1_expired = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": v1_susp.body["run_token"], "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(v1_expired.status, StatusCode::OK, "{}", v1_expired.body);
+    assert_eq!(v1_expired.body["decision"]["kind"], "halt");
+    assert_eq!(v1_expired.body["decision"]["body"]["code"], "run_expired");
+
+    // Defense-in-depth full v1 gating in the gateway (S4):
+    // 1. A v1 client NEVER receives await_human (downgraded to escalate).
+    let v1_run = owner.start("single-issue-cycle").await;
+    assert_eq!(v1_run.status, StatusCode::OK);
+    assert_eq!(v1_run.body["protocol_version"], "v1");
+    let mut v1_cur = Cursor::from_start(&v1_run);
+    let mut v1_needs = receipt(&["plan"]);
+    v1_needs["action_key"] = json!("push");
+    v1_needs["action_outcome"] = json!("needs_approval");
+    let (v1_kind, v1_resp) = v1_cur.step(&owner, v1_needs).await;
+    assert_eq!(
+        v1_kind, "escalate",
+        "v1 must never receive await_human: {}",
+        v1_resp.body
+    );
+    assert_eq!(v1_resp.body["protocol_version"], "v1");
+
+    // 2. A v1 client NEVER receives v2-only delivery stages (push / open_pull_request / merge).
+    let v1_stage_leak = owner.start("v2-leak-stage").await;
+    assert_eq!(v1_stage_leak.status, StatusCode::OK);
+    let v1_stage_cur = Cursor::from_start(&v1_stage_leak);
+    let leaked_stage = owner
+        .next(
+            &v1_stage_cur.run_token,
+            v1_stage_cur.step_seq,
+            &v1_stage_cur.stage,
+            receipt(&["plan"]),
+        )
+        .await;
+    assert_eq!(
+        leaked_stage.status,
+        StatusCode::BAD_GATEWAY,
+        "v1 must never receive v2 stage open_pull_request: {}",
+        leaked_stage.body
+    );
+    assert_eq!(leaked_stage.body["code"], "CELL.UPSTREAM_ERROR");
+
+    // 3. A v1 client NEVER receives v2-only NotDelivered.
+    let v1_nd_run = owner.start("single-issue-cycle").await;
+    assert_eq!(v1_nd_run.status, StatusCode::OK);
+    let v1_nd_cur = Cursor::from_start(&v1_nd_run);
+    let mut v1_denied = receipt(&["plan"]);
+    v1_denied["action_outcome"] = json!("denied");
+    let leaked_nd = owner
+        .next(
+            &v1_nd_cur.run_token,
+            v1_nd_cur.step_seq,
+            &v1_nd_cur.stage,
+            v1_denied,
+        )
+        .await;
+    assert_eq!(
+        leaked_nd.status,
+        StatusCode::BAD_GATEWAY,
+        "v1 must never receive not_delivered: {}",
+        leaked_nd.body
+    );
+    assert_eq!(leaked_nd.body["code"], "CELL.UPSTREAM_ERROR");
+}
+
 /// Real Postgres-backed Elsa hosts from tests/cell-contract/run.sh.
 #[tokio::test]
 #[ignore = "requires the two compose cells"]
@@ -680,16 +1082,21 @@ async fn real_cell_contract() {
     let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
         .expect("cell HTTP/2 client");
     let mut settings = ElsaCellSettings::new(http.clone());
-    for (pool, url_env, key_env) in [
-        (CellPool::Desktop, "DESKTOP_CELL_URL", "CELL_KEY_DESKTOP"),
-        (CellPool::Saas, "SAAS_CELL_URL", "CELL_KEY_SAAS"),
+    let desktop_url = var("DESKTOP_CELL_URL").expect("DESKTOP_CELL_URL");
+    let desktop_2_url = var("DESKTOP_CELL_2_URL").ok();
+    let saas_url = var("SAAS_CELL_URL").expect("SAAS_CELL_URL");
+    let saas_2_url = var("SAAS_CELL_2_URL").ok();
+    let desktop_admin_password =
+        var("ELSA_DESKTOP_ADMIN_PASSWORD").expect("ELSA_DESKTOP_ADMIN_PASSWORD");
+    for (pool, url, key_env) in [
+        (CellPool::Desktop, desktop_url.clone(), "CELL_KEY_DESKTOP"),
+        (CellPool::Saas, saas_url.clone(), "CELL_KEY_SAAS"),
     ] {
-        let url = var(url_env).expect("cell URL");
         directory
             .register_cell(&AdminRegisterCellRequest {
                 pool,
                 cell_id: format!("{}-cell-1", pool.as_str()),
-                base_url: url.clone(),
+                base_url: url,
                 region: "local".into(),
                 weight: 100,
                 max_tenants: 0,
@@ -700,27 +1107,160 @@ async fn real_cell_contract() {
         )
         .expect("valid pool key");
         match pool {
-            CellPool::Desktop => {
-                settings.desktop_key = Some(key);
-                let rejected = http
-                    .post(format!(
-                        "{url}/elsa/api/workflow-definitions/single-issue-cycle/execute"
-                    ))
-                    .send()
-                    .await
-                    .expect("POST classic workflow");
-                assert_eq!(rejected.status().as_u16(), 422);
-                assert_eq!(
-                    serde_json::from_slice::<Value>(
-                        &rejected.bytes().await.expect("read rejection")
-                    )
-                    .expect("typed rejection")["code"],
-                    "CELL.UNSUPPORTED_IN_POOL"
-                );
-            }
+            CellPool::Desktop => settings.desktop_key = Some(key),
             CellPool::Saas => settings.saas_key = Some(key),
         }
     }
+
+    // 1. B1: Admin auth hardening & S1/S2: Seeded editable JSON workflows across both cells.
+    //    Unauthenticated calls, default admin/password, and Elsa's default all-zeros API key
+    //    must all be rejected; configured per-pool admin password authenticates Desktop only.
+    let unauth = http
+        .get(format!("{desktop_url}/elsa/api/workflow-definitions"))
+        .send()
+        .await
+        .expect("GET workflow-definitions unauthenticated");
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let default_api_key = http
+        .get(format!("{desktop_url}/elsa/api/workflow-definitions"))
+        .header(
+            "authorization",
+            "ApiKey 00000000-0000-0000-0000-000000000000",
+        )
+        .send()
+        .await
+        .expect("GET workflow-definitions with default API key");
+    assert_eq!(
+        default_api_key.status().as_u16(),
+        401,
+        "default all-zeros Elsa API key must be rejected"
+    );
+
+    let default_login = http
+        .post(format!("{desktop_url}/elsa/api/identity/login"))
+        .header("content-type", "application/json")
+        .body(json!({"username": "admin", "password": "password"}).to_string())
+        .send()
+        .await
+        .expect("POST identity/login with default password");
+    let default_login_status = default_login.status().as_u16();
+    let default_login_body: Value =
+        serde_json::from_slice(&default_login.bytes().await.expect("default login bytes"))
+            .unwrap_or_else(|_| json!({}));
+    assert!(
+        default_login_status == 401 || default_login_body["isAuthenticated"] == json!(false),
+        "default admin/password must be rejected: status={default_login_status} body={default_login_body}"
+    );
+
+    let login = http
+        .post(format!("{desktop_url}/elsa/api/identity/login"))
+        .header("content-type", "application/json")
+        .body(json!({"username": "admin", "password": desktop_admin_password}).to_string())
+        .send()
+        .await
+        .expect("POST identity/login with configured password");
+    assert_eq!(login.status().as_u16(), 200);
+    let login_body: Value =
+        serde_json::from_slice(&login.bytes().await.expect("login bytes")).expect("login json");
+    assert_eq!(login_body["isAuthenticated"], json!(true), "{login_body}");
+    let desktop_admin_jwt = login_body["accessToken"]
+        .as_str()
+        .expect("accessToken")
+        .to_string();
+
+    let defs = http
+        .get(format!(
+            "{desktop_url}/elsa/api/workflow-definitions?versionOptions=Latest"
+        ))
+        .header("authorization", format!("Bearer {desktop_admin_jwt}"))
+        .send()
+        .await
+        .expect("GET workflow-definitions authenticated");
+    assert_eq!(defs.status().as_u16(), 200);
+    let defs_body: Value =
+        serde_json::from_slice(&defs.bytes().await.expect("defs bytes")).expect("defs json");
+    let items = defs_body["items"].as_array().expect("items");
+    let mut cell1_versions = std::collections::HashMap::new();
+    for required_id in ["desktop-issue-cycle", "desktop-subtask"] {
+        let def = items
+            .iter()
+            .find(|d| d["definitionId"] == required_id && d["isLatest"] == json!(true))
+            .unwrap_or_else(|| {
+                panic!("latest seeded workflow '{required_id}' missing from {defs_body}")
+            });
+        assert_eq!(
+            def["isPublished"],
+            json!(true),
+            "latest seeded workflow '{required_id}' must be published: {def}"
+        );
+        assert_eq!(
+            def["isReadonly"],
+            json!(false),
+            "seeded workflow '{required_id}' must be editable in Studio: {def}"
+        );
+        assert_eq!(
+            def["materializerName"],
+            json!("Json"),
+            "S1: seeded workflow '{required_id}' must be Json-materialized (not CLR): {def}"
+        );
+        cell1_versions.insert(required_id, def["version"].as_i64().expect("version"));
+    }
+
+    // S2: Verify the peer Desktop cell (desktop-cell-2) and SaaS cell (saas-cell-2) are healthy
+    // and desktop-cell-2 sees the exact same seeded Json versions (no concurrent seeding race).
+    if let Some(ref peer_desktop) = desktop_2_url {
+        let h2 = http
+            .get(format!("{peer_desktop}/internal/brain/v1/health"))
+            .send()
+            .await
+            .expect("GET desktop-cell-2 health");
+        assert_eq!(h2.status().as_u16(), 200);
+        let defs2 = http
+            .get(format!(
+                "{peer_desktop}/elsa/api/workflow-definitions?versionOptions=Latest"
+            ))
+            .header("authorization", format!("Bearer {desktop_admin_jwt}"))
+            .send()
+            .await
+            .expect("GET desktop-cell-2 workflow-definitions");
+        assert_eq!(defs2.status().as_u16(), 200);
+        let defs2_body: Value =
+            serde_json::from_slice(&defs2.bytes().await.expect("defs2 bytes")).expect("defs2 json");
+        let items2 = defs2_body["items"].as_array().expect("items2");
+        for (required_id, v1) in &cell1_versions {
+            let def2 = items2
+                .iter()
+                .find(|d| d["definitionId"] == *required_id && d["isLatest"] == json!(true))
+                .expect("peer cell latest seeded workflow");
+            assert_eq!(def2["materializerName"], json!("Json"));
+            assert_eq!(def2["isReadonly"], json!(false));
+            assert_eq!(def2["isPublished"], json!(true));
+            assert_eq!(
+                def2["version"].as_i64(),
+                Some(*v1),
+                "peer cells must converge on one seeded version"
+            );
+        }
+    }
+    if let Some(ref peer_saas) = saas_2_url {
+        let h2 = http
+            .get(format!("{peer_saas}/internal/brain/v1/health"))
+            .send()
+            .await
+            .expect("GET saas-cell-2 health");
+        assert_eq!(h2.status().as_u16(), 200);
+    }
+
+    // Desktop pool's Elsa Identity JWT must be rejected by the SaaS pool.
+    let cross_pool_studio = http
+        .get(format!("{saas_url}/elsa/api/workflow-definitions"))
+        .header("authorization", format!("Bearer {desktop_admin_jwt}"))
+        .send()
+        .await
+        .expect("cross-pool admin JWT check");
+    assert_eq!(cross_pool_studio.status().as_u16(), 401);
+
     let h = Harness::with(Options {
         initial_ms: tamma_brain_core::now_ms(),
         backend: BackendChoice::ElsaCells(Box::new(settings)),
@@ -728,7 +1268,13 @@ async fn real_cell_contract() {
         ..Options::default()
     });
     let c = h.client_on("contract", "seat", CellPool::Desktop).await;
+    let other_seat = h
+        .client_on("contract", "other-seat", CellPool::Desktop)
+        .await;
     let saas = c.on_surface(CellPool::Saas);
+
+    // 2. Pool capability gating: SaaS can start desktop-issue-cycle; Desktop rejects
+    //    classic SaaS-only single-issue-cycle with CELL.UNSUPPORTED_IN_POOL.
     let saas_start = saas.start("desktop-issue-cycle").await;
     assert_eq!(saas_start.status, StatusCode::OK, "{}", saas_start.body);
     let unsupported = c.start("single-issue-cycle").await;
@@ -738,15 +1284,44 @@ async fn real_cell_contract() {
         unsupported.body
     );
 
+    // 2.5. Strict v1 backward compatibility: a v1 client (omitting protocol_version)
+    //      runs the Desktop cycle unchanged (plan -> implement -> verify -> review -> complete)
+    //      and NEVER receives push / open_pull_request / merge or await_human.
+    let v1_start = c.start("desktop-issue-cycle").await;
+    assert_eq!(v1_start.status, StatusCode::OK, "{}", v1_start.body);
+    assert_eq!(v1_start.body["protocol_version"], "v1");
+    let mut v1_cur = Cursor::from_start(&v1_start);
+    assert_eq!(v1_cur.stage, "plan");
+    assert_eq!(v1_cur.step(&c, receipt(&["plan"])).await.0, "execute");
+    assert_eq!(v1_cur.stage, "implement");
+    assert_eq!(v1_cur.step(&c, receipt(&["patch"])).await.0, "execute");
+    assert_eq!(v1_cur.stage, "verify");
+    assert_eq!(
+        v1_cur.step(&c, receipt(&["test_report"])).await.0,
+        "execute"
+    );
+    assert_eq!(v1_cur.stage, "review");
+    let (v1_end_kind, v1_end) = v1_cur.step(&c, receipt(&["review"])).await;
+    assert_eq!(v1_end_kind, "complete", "{}", v1_end.body);
+    assert_eq!(v1_end.body["protocol_version"], "v1");
+
+    // 3. Full v2 Desktop cycle with fan-out, per-action outcomes (needs_approval -> respond
+    //    with auto & user, {id, label} options, reason_code, client_request_id, 4000-char
+    //    answer -> done / skip -> complete), and owning-seat run/stage events.
     let mut epic = issue();
     epic["labels"] = json!(["fanout:2"]);
     let start = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id":"desktop-issue-cycle","issue":epic}),
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": epic,
+                "protocol_version": "v2"
+            }),
         )
         .await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.body["protocol_version"], "v2");
     let mut root = Cursor::from_start(&start);
     assert_eq!(root.stage, "plan");
     let evaluate = json!({"run_token":root.run_token,"kind":"ambiguity","autonomy":"guided"});
@@ -755,6 +1330,27 @@ async fn real_cell_contract() {
     assert_eq!(wrong_pool.body["code"], "CELL.POOL_MISMATCH");
     let evaluated = c.post("/v1/workflows/evaluate", evaluate).await;
     assert_eq!(evaluated.status, StatusCode::OK, "{}", evaluated.body);
+
+    // Client-interrupted resume (no wait_id) re-issues the active step cleanly.
+    let interrupted_resume = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": root.run_token,
+                "resume_state": "interrupted",
+                "client_request_id": "real-interrupt-1"
+            }),
+        )
+        .await;
+    assert_eq!(
+        interrupted_resume.status,
+        StatusCode::OK,
+        "{}",
+        interrupted_resume.body
+    );
+    assert_eq!(root.apply(&interrupted_resume), "execute");
+    assert_eq!(root.stage, "plan");
+
     let (kind, spawn) = root.step(&c, receipt(&["plan"])).await;
     assert_eq!(kind, "spawn_sub_workflows");
     let children = spawn.body["decision"]["body"]["children"]
@@ -782,5 +1378,501 @@ async fn real_cell_contract() {
     assert_eq!(root.step(&c, join).await.0, "execute");
     assert_eq!(root.stage, "verify");
     assert_eq!(root.step(&c, receipt(&["test_report"])).await.0, "execute");
-    assert_eq!(root.step(&c, receipt(&["review"])).await.0, "complete");
+    assert_eq!(root.stage, "review");
+    assert_eq!(root.step(&c, receipt(&["review"])).await.0, "execute");
+    assert_eq!(root.stage, "push");
+
+    // Push requires approval -> suspends on durable Elsa bookmark -> Desktop answers auto.
+    let mut push_needs_approval = receipt(&[]);
+    push_needs_approval["action_key"] = json!("push");
+    push_needs_approval["action_outcome"] = json!("needs_approval");
+    let (push_wait_kind, push_wait) = root.step(&c, push_needs_approval).await;
+    assert_eq!(push_wait_kind, "await_human", "{}", push_wait.body);
+    let push_wait_body = &push_wait.body["decision"]["body"];
+    let push_wait_id = push_wait_body["wait_id"]
+        .as_str()
+        .expect("push wait_id")
+        .to_string();
+    assert_eq!(push_wait_body["kind"], "action_approval");
+    assert_eq!(push_wait_body["reason_code"], "action_approval_required");
+    assert_eq!(push_wait_body["action_key"], "push");
+    let opts = push_wait_body["options"].as_array().expect("options");
+    assert_eq!(opts[0]["id"], "approve");
+    assert!(opts[0]["label"].as_str().is_some_and(|l| !l.is_empty()));
+
+    // Another seat cannot answer or inspect events for this run.
+    let foreign_respond = other_seat
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": root.run_token,
+                "wait_id": push_wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+        .await;
+    assert_eq!(foreign_respond.status, StatusCode::FORBIDDEN);
+    let foreign_events = other_seat
+        .post("/v1/workflows/events", json!({"run_token": root.run_token}))
+        .await;
+    assert_eq!(foreign_events.status, StatusCode::FORBIDDEN);
+
+    // Owning seat responds with answered_by = "auto", client_request_id, and 4000-char answer.
+    let push_resumed = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": root.run_token,
+                "wait_id": push_wait_id,
+                "choice": "approve",
+                "answered_by": "auto",
+                "answer": "a".repeat(4000),
+                "client_request_id": "real-push-approve-1"
+            }),
+        )
+        .await;
+    assert_eq!(push_resumed.status, StatusCode::OK, "{}", push_resumed.body);
+    assert_eq!(root.apply(&push_resumed), "execute");
+    assert_eq!(root.stage, "push");
+
+    // Push succeeds -> open_pull_request -> needs_approval -> user chooses "skip" -> merge -> complete.
+    let mut push_done = receipt(&[]);
+    push_done["action_key"] = json!("push");
+    push_done["action_outcome"] = json!("done");
+    assert_eq!(root.step(&c, push_done).await.0, "execute");
+    assert_eq!(root.stage, "open_pull_request");
+
+    let mut pr_needs_approval = receipt(&[]);
+    pr_needs_approval["action_key"] = json!("open_pull_request");
+    pr_needs_approval["action_outcome"] = json!("needs_approval");
+    let (pr_wait_kind, pr_wait) = root.step(&c, pr_needs_approval).await;
+    assert_eq!(pr_wait_kind, "await_human", "{}", pr_wait.body);
+    let pr_wait_id = pr_wait.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("pr wait_id")
+        .to_string();
+    let pr_resumed = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": root.run_token,
+                "wait_id": pr_wait_id,
+                "choice": "skip",
+                "answered_by": "user",
+                "answer": "merge locally instead"
+            }),
+        )
+        .await;
+    assert_eq!(pr_resumed.status, StatusCode::OK, "{}", pr_resumed.body);
+    assert_eq!(root.apply(&pr_resumed), "execute");
+    assert_eq!(root.stage, "merge");
+
+    let mut merge_done = receipt(&[]);
+    merge_done["action_key"] = json!("merge");
+    merge_done["action_outcome"] = json!("done");
+    let (final_kind, final_resp) = root.step(&c, merge_done).await;
+    assert_eq!(final_kind, "complete");
+    assert_eq!(final_resp.body["decision"]["body"]["outcome"], "succeeded");
+
+    // Owning seat reads persisted run/stage/action/wait events from Postgres.
+    let events_resp = c
+        .post("/v1/workflows/events", json!({"run_token": root.run_token}))
+        .await;
+    assert_eq!(events_resp.status, StatusCode::OK, "{}", events_resp.body);
+    let events = events_resp.body["events"].as_array().expect("events");
+    let event_kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
+    assert!(event_kinds.contains(&"run.started"), "{event_kinds:?}");
+    assert!(event_kinds.contains(&"stage.changed"), "{event_kinds:?}");
+    assert!(event_kinds.contains(&"action.outcome"), "{event_kinds:?}");
+    assert!(
+        event_kinds.contains(&"run.awaiting_human"),
+        "{event_kinds:?}"
+    );
+    assert!(event_kinds.contains(&"run.resumed"), "{event_kinds:?}");
+    assert!(event_kinds.contains(&"run.finished"), "{event_kinds:?}");
+    let resumed_by: Vec<&str> = events
+        .iter()
+        .filter(|e| e["kind"] == "run.resumed")
+        .filter_map(|e| e["answered_by"].as_str())
+        .collect();
+    assert_eq!(resumed_by, vec!["auto", "user"]);
+
+    // 4. Per-action denied fallback chain: denied push falls back to local merge;
+    //    if merge is denied too, the run ends normally with outcome = "not_delivered".
+    let start_denied = c
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": issue(),
+                "protocol_version": "v2"
+            }),
+        )
+        .await;
+    assert_eq!(start_denied.status, StatusCode::OK, "{}", start_denied.body);
+    let mut denied_cur = Cursor::from_start(&start_denied);
+    assert_eq!(denied_cur.step(&c, receipt(&["plan"])).await.0, "execute");
+    assert_eq!(denied_cur.step(&c, receipt(&["patch"])).await.0, "execute");
+    assert_eq!(
+        denied_cur.step(&c, receipt(&["test_report"])).await.0,
+        "execute"
+    );
+    assert_eq!(denied_cur.step(&c, receipt(&["review"])).await.0, "execute");
+    assert_eq!(denied_cur.stage, "push");
+    let mut denied_push = receipt(&[]);
+    denied_push["action_key"] = json!("push");
+    denied_push["action_outcome"] = json!("denied");
+    assert_eq!(denied_cur.step(&c, denied_push).await.0, "execute");
+    assert_eq!(denied_cur.stage, "merge");
+    let mut denied_merge = receipt(&[]);
+    denied_merge["action_key"] = json!("merge");
+    denied_merge["action_outcome"] = json!("denied");
+    let (denied_kind, denied_resp) = denied_cur.step(&c, denied_merge).await;
+    assert_eq!(denied_kind, "complete", "{}", denied_resp.body);
+    assert_eq!(
+        denied_resp.body["decision"]["body"]["outcome"],
+        "not_delivered"
+    );
+
+    // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
+    let mut timed = issue();
+    timed["labels"] = json!(["plan-approval", "wait-timeout:2"]);
+    let start_timed = c
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": timed,
+                "protocol_version": "v2"
+            }),
+        )
+        .await;
+    assert_eq!(start_timed.status, StatusCode::OK, "{}", start_timed.body);
+    let mut timed_cur = Cursor::from_start(&start_timed);
+    let (plan_wait_kind, plan_wait) = timed_cur.step(&c, receipt(&["plan"])).await;
+    assert_eq!(plan_wait_kind, "await_human", "{}", plan_wait.body);
+    let plan_wait_id = plan_wait.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("plan wait_id")
+        .to_string();
+
+    // Do NOT call /respond yet! Poll /v1/workflows/events until Elsa's DelayFor fires on its own.
+    let mut fired_autonomously = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let poll = c
+            .post(
+                "/v1/workflows/events",
+                json!({"run_token": timed_cur.run_token}),
+            )
+            .await;
+        assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+        let kinds: Vec<&str> = poll.body["events"]
+            .as_array()
+            .expect("poll events")
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        if kinds.contains(&"run.human_wait_expired") && kinds.contains(&"run.finished") {
+            fired_autonomously = true;
+            break;
+        }
+    }
+    assert!(
+        fired_autonomously,
+        "S7: DelayFor timer must fire autonomously without /respond"
+    );
+
+    // Late /respond after autonomous timer expiry returns Halt(WaitExpired) with no duplicate events.
+    let late_respond = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": timed_cur.run_token,
+                "wait_id": plan_wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+        .await;
+    assert_eq!(late_respond.status, StatusCode::OK, "{}", late_respond.body);
+    assert_eq!(late_respond.body["decision"]["kind"], "halt");
+    assert_eq!(
+        late_respond.body["decision"]["body"]["code"], "wait_expired",
+        "{}",
+        late_respond.body
+    );
+    let expired_events = c
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": late_respond.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(
+        expired_events.status,
+        StatusCode::OK,
+        "{}",
+        expired_events.body
+    );
+    let expired_kinds: Vec<&str> = expired_events.body["events"]
+        .as_array()
+        .expect("expired events")
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert_eq!(
+        expired_kinds
+            .iter()
+            .filter(|k| **k == "run.human_wait_expired")
+            .count(),
+        1,
+        "expected exactly one run.human_wait_expired: {expired_kinds:?}"
+    );
+    assert_eq!(
+        expired_kinds
+            .iter()
+            .filter(|k| **k == "run.finished")
+            .count(),
+        1,
+        "expected exactly one run.finished: {expired_kinds:?}"
+    );
+
+    // 6. S7 (restart durability): Start a wait-timeout:8 run, restart desktop-cell-1 while the
+    //    timer is pending, and verify the timer STILL fires autonomously after the restart!
+    if let Ok(compose_project) = var("CELL_CONTRACT_COMPOSE_PROJECT") {
+        let mut restart_issue = issue();
+        restart_issue["labels"] = json!(["plan-approval", "wait-timeout:8"]);
+        let start_restart = c
+            .post(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "desktop-issue-cycle",
+                    "issue": restart_issue,
+                    "protocol_version": "v2"
+                }),
+            )
+            .await;
+        assert_eq!(
+            start_restart.status,
+            StatusCode::OK,
+            "{}",
+            start_restart.body
+        );
+        let mut restart_cur = Cursor::from_start(&start_restart);
+        let (rw_kind, rw_resp) = restart_cur.step(&c, receipt(&["plan"])).await;
+        assert_eq!(rw_kind, "await_human", "{}", rw_resp.body);
+        let rw_id = rw_resp.body["decision"]["body"]["wait_id"]
+            .as_str()
+            .expect("restart wait_id")
+            .to_string();
+
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let status = std::process::Command::new("docker")
+            .current_dir(repo_root)
+            .args([
+                "compose",
+                "-p",
+                &compose_project,
+                "-f",
+                "deploy/docker-compose.cells.yml",
+                "-f",
+                "tests/cell-contract/compose.yml",
+                "restart",
+                "desktop-cell-1",
+            ])
+            .status()
+            .expect("docker compose restart desktop-cell-1");
+        assert!(
+            status.success(),
+            "docker compose restart desktop-cell-1 failed"
+        );
+
+        // Wait for desktop-cell-1 readiness after restart.
+        let mut healthy = false;
+        for _ in 0..80 {
+            if let Ok(resp) = http
+                .get(format!("{desktop_url}/internal/brain/v1/health"))
+                .send()
+                .await
+            {
+                if resp.status().as_u16() == 200 {
+                    healthy = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(
+            healthy,
+            "desktop-cell-1 did not become healthy after restart"
+        );
+
+        // Poll /v1/workflows/events WITHOUT calling /respond — the restored timer must fire on its own!
+        let mut fired_after_restart = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let poll = c
+                .post(
+                    "/v1/workflows/events",
+                    json!({"run_token": restart_cur.run_token}),
+                )
+                .await;
+            assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+            let kinds: Vec<&str> = poll.body["events"]
+                .as_array()
+                .expect("post-restart poll events")
+                .iter()
+                .filter_map(|e| e["kind"].as_str())
+                .collect();
+            if kinds.contains(&"run.human_wait_expired") && kinds.contains(&"run.finished") {
+                fired_after_restart = true;
+                break;
+            }
+        }
+        assert!(
+            fired_after_restart,
+            "S7: durable wait timer must fire autonomously after desktop-cell-1 restart"
+        );
+
+        let late_after_restart = c
+            .post(
+                "/v1/workflows/respond",
+                json!({
+                    "run_token": restart_cur.run_token,
+                    "wait_id": rw_id,
+                    "choice": "approve",
+                    "answered_by": "user"
+                }),
+            )
+            .await;
+        assert_eq!(
+            late_after_restart.status,
+            StatusCode::OK,
+            "{}",
+            late_after_restart.body
+        );
+        assert_eq!(late_after_restart.body["decision"]["kind"], "halt");
+        assert_eq!(
+            late_after_restart.body["decision"]["body"]["code"],
+            "wait_expired"
+        );
+
+        // 7. N3 (two-cell timer vs respond race): Start a wait-timeout:6 run on desktop-cell-1
+        //    (scheduling the timer in memory + Postgres), restart desktop-cell-2 so BOTH cells
+        //    schedule the same stored timer from Postgres, then race /respond at the deadline.
+        //    The shared PostgreSQL advisory lock `workflow-instance:{id}` must produce a single
+        //    consistent winner with zero duplicate ledger events.
+        if let Some(ref peer_desktop) = desktop_2_url {
+            let mut race_issue = issue();
+            race_issue["labels"] = json!(["plan-approval", "wait-timeout:6"]);
+            let start_race = c
+                .post(
+                    "/v1/workflows/start",
+                    json!({
+                        "workflow_id": "desktop-issue-cycle",
+                        "issue": race_issue,
+                        "protocol_version": "v2"
+                    }),
+                )
+                .await;
+            assert_eq!(start_race.status, StatusCode::OK, "{}", start_race.body);
+            let mut race_cur = Cursor::from_start(&start_race);
+            let (race_kind, race_wait) = race_cur.step(&c, receipt(&["plan"])).await;
+            assert_eq!(race_kind, "await_human", "{}", race_wait.body);
+            let race_wait_id = race_wait.body["decision"]["body"]["wait_id"]
+                .as_str()
+                .expect("race wait_id")
+                .to_string();
+            let paused_at = std::time::Instant::now();
+
+            // Restart desktop-cell-2 so it reloads the pending DelayFor bookmark from Postgres
+            // and races desktop-cell-1's already-scheduled timer + /respond!
+            let status2 = std::process::Command::new("docker")
+                .current_dir(repo_root)
+                .args([
+                    "compose",
+                    "-p",
+                    &compose_project,
+                    "-f",
+                    "deploy/docker-compose.cells.yml",
+                    "-f",
+                    "tests/cell-contract/compose.yml",
+                    "restart",
+                    "desktop-cell-2",
+                ])
+                .status()
+                .expect("docker compose restart desktop-cell-2");
+            assert!(
+                status2.success(),
+                "docker compose restart desktop-cell-2 failed"
+            );
+
+            // Wait until ~5.9s after pause (right at the 6s deadline) and send /respond.
+            let target = Duration::from_millis(5900);
+            if let Some(rem) = target.checked_sub(paused_at.elapsed()) {
+                tokio::time::sleep(rem).await;
+            }
+            let race_resp = c
+                .post(
+                    "/v1/workflows/respond",
+                    json!({
+                        "run_token": race_cur.run_token,
+                        "wait_id": race_wait_id,
+                        "choice": "approve",
+                        "answered_by": "user"
+                    }),
+                )
+                .await;
+            assert_eq!(race_resp.status, StatusCode::OK, "{}", race_resp.body);
+            let race_decision = race_resp.body["decision"]["kind"]
+                .as_str()
+                .expect("race decision kind");
+            assert!(
+                race_decision == "execute" || race_decision == "halt",
+                "unexpected two-cell race outcome: {}",
+                race_resp.body
+            );
+
+            // Allow any losing timer on either cell to finish attempting its post-lock check.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = peer_desktop; // peer cell participated via shared Postgres DB
+
+            let race_events = c
+                .post(
+                    "/v1/workflows/events",
+                    json!({"run_token": race_resp.body["run_token"]}),
+                )
+                .await;
+            assert_eq!(race_events.status, StatusCode::OK, "{}", race_events.body);
+            let race_kinds: Vec<&str> = race_events.body["events"]
+                .as_array()
+                .expect("race events")
+                .iter()
+                .filter_map(|e| e["kind"].as_str())
+                .collect();
+            let resumed_n = race_kinds.iter().filter(|k| **k == "run.resumed").count();
+            let expired_n = race_kinds
+                .iter()
+                .filter(|k| **k == "run.human_wait_expired")
+                .count();
+            let finished_n = race_kinds.iter().filter(|k| **k == "run.finished").count();
+            assert_eq!(
+                resumed_n + expired_n,
+                1,
+                "N3: two-cell race must produce exactly one winner: {race_kinds:?}"
+            );
+            if race_decision == "execute" {
+                assert_eq!(resumed_n, 1, "{race_kinds:?}");
+                assert_eq!(finished_n, 0, "{race_kinds:?}");
+            } else {
+                assert_eq!(race_resp.body["decision"]["body"]["code"], "wait_expired");
+                assert_eq!(expired_n, 1, "{race_kinds:?}");
+                assert_eq!(finished_n, 1, "{race_kinds:?}");
+            }
+        }
+    }
 }

@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RunEventsResponse",
+  "type": "object",
+  "required": [
+    "events",
+    "protocol_version",
+    "run_id",
+    "workflow_version"
+  ],
+  "properties": {
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/RunEvent"
+      }
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "run_id": {
+      "type": "string"
+    },
+    "workflow_version": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "AnsweredBy": {
+      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "type": "string",
+      "enum": [
+        "auto",
+        "user"
+      ]
+    },
+    "RunEvent": {
+      "description": "One lifecycle or stage event recorded by the cell for a run.",
+      "type": "object",
+      "required": [
+        "at_ms",
+        "kind",
+        "seq"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answered_by": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AnsweredBy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "choice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from_stage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "stage_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to_stage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wait_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

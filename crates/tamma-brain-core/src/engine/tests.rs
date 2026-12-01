@@ -55,6 +55,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         review_approved: Some(true),
         notes: None,
         child_summaries: vec![],
+        action_outcome: None,
+        action_key: None,
     }
 }
 
@@ -70,6 +72,8 @@ fn failed() -> StepReceipt {
         review_approved: None,
         notes: None,
         child_summaries: vec![],
+        action_outcome: None,
+        action_key: None,
     }
 }
 
@@ -87,6 +91,7 @@ fn start(e: &Engine, workflow: &str) -> (Run, StartRunResponse) {
                 workflow_id: workflow.into(),
                 issue: issue(),
                 client_request_id: None,
+                protocol_version: None,
             },
             NOW,
         )
@@ -133,6 +138,7 @@ fn kind(d: &Decision) -> &'static str {
         Decision::Escalate(_) => "escalate",
         Decision::Halt(_) => "halt",
         Decision::SpawnSubWorkflows(_) => "spawn_sub_workflows",
+        Decision::AwaitHuman(_) => "await_human",
     }
 }
 
@@ -599,6 +605,7 @@ fn child_only_workflows_cannot_be_started() {
             workflow_id: "subtask".into(),
             issue: issue(),
             client_request_id: None,
+            protocol_version: None,
         },
         NOW,
     );
@@ -609,6 +616,7 @@ fn child_only_workflows_cannot_be_started() {
             workflow_id: "custom-user-flow".into(),
             issue: issue(),
             client_request_id: None,
+            protocol_version: None,
         },
         NOW,
     );

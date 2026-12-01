@@ -19,6 +19,9 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         ("start_run_response", schema_for!(v1::StartRunResponse)),
         ("next_step_request", schema_for!(v1::NextStepRequest)),
         ("next_step_response", schema_for!(v1::NextStepResponse)),
+        ("respond_request", schema_for!(v1::RespondRequest)),
+        ("run_events_request", schema_for!(v1::RunEventsRequest)),
+        ("run_events_response", schema_for!(v1::RunEventsResponse)),
         ("evaluate_request", schema_for!(v1::EvaluateRequest)),
         ("evaluate_response", schema_for!(v1::EvaluateResponse)),
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
@@ -67,6 +70,14 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         (
             "internal_cell_next_step_request",
             schema_for!(v1::internal::InternalCellNextStepRequest),
+        ),
+        (
+            "internal_cell_respond_request",
+            schema_for!(v1::internal::InternalCellRespondRequest),
+        ),
+        (
+            "internal_cell_events_request",
+            schema_for!(v1::internal::InternalCellEventsRequest),
         ),
         (
             "internal_cell_evaluate_request",
