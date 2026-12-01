@@ -12,8 +12,8 @@ use std::{
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::{
     channel::{
-        bundle_key, channel_key, load_bundle, verify_channel, LitePacks, MAX_BUNDLE_BYTES,
-        MAX_CHANNEL_BYTES,
+        bundle_key, channel_key, check_seq, load_bundle, verify_channel, LitePacks,
+        MAX_BUNDLE_BYTES, MAX_CHANNEL_BYTES,
     },
     storage::SeatStorage,
     LiteSettings,
@@ -100,12 +100,7 @@ impl PackCache {
             .meta_get("channel_seq")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        if ch.seq < seen {
-            return Err(format!(
-                "channel seq {} is older than {seen}; refusing rollback",
-                ch.seq
-            ));
-        }
+        check_seq(&ch, settings.min_channel_seq, seen).map_err(|e| e.to_string())?;
         if let Some(c) = current {
             if c.seq == ch.seq {
                 return Ok(c.clone());

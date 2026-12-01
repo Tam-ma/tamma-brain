@@ -73,7 +73,10 @@ channels/lite.json                       signed channel file
 The channel file names the `active`, `draining` and `retired` versions and a `seq`
 that only goes up. It is signed with a pack key under its own domain string, so
 bucket write access alone cannot change what Lite serves. Each seat object re-reads
-it at most once a minute and refuses a `seq` lower than the highest it has seen.
+it at most once a minute and refuses a `seq` lower than the highest it has seen or
+than the Worker's `MIN_CHANNEL_SEQ` var. Raise `MIN_CHANNEL_SEQ` to the new `seq`
+with every publish, so a seat that has never seen a channel cannot be handed an
+older signed one.
 New runs pin the active version; runs on a retired version get
 `410 WORKFLOW.VERSION_RETIRED`.
 
@@ -86,6 +89,7 @@ wrangler r2 object put <bucket>/packs/<id>/<version>/bundle.json --file bundle.j
 # write channel.json with a higher seq, then:
 tamma-brain-lite-tool channel <pack-key> channel.json > lite.json
 wrangler r2 object put <bucket>/channels/lite.json --file lite.json --remote
+# then set MIN_CHANNEL_SEQ to the new seq in wrangler.toml and deploy
 ```
 
 `tamma-brain-lite-tool check` verifies a channel and its bundles exactly as the

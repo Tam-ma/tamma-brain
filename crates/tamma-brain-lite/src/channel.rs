@@ -151,6 +151,19 @@ impl Channel {
     }
 }
 
+/// Refuse a channel older than the deploy-time floor or than the newest one
+/// this seat has seen (rollback through bucket write access).
+pub fn check_seq(ch: &Channel, min_seq: u64, seen: u64) -> CoreResult<()> {
+    let floor = min_seq.max(seen);
+    if ch.seq < floor {
+        return Err(CoreError::Pack(format!(
+            "channel seq {} is older than {floor}; refusing rollback",
+            ch.seq
+        )));
+    }
+    Ok(())
+}
+
 /// Verify one bundle and check it is the version it was loaded as.
 pub fn load_bundle(
     version_tag: &str,
@@ -216,6 +229,7 @@ impl LitePacks {
         now_ms: u64,
     ) -> CoreResult<Self> {
         let ch = verify_channel(channel_file, &settings.pack_keys, channel_name)?;
+        check_seq(&ch, settings.min_channel_seq, 0)?;
         let mut packs = Vec::new();
         for v in ch.loaded_versions() {
             let bytes = bundle(&bundle_key(&v)?)
@@ -268,6 +282,15 @@ mod tests {
         };
         let forged = serde_json::to_vec(&forged).expect("json");
         assert!(verify_channel(&forged, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn old_channels_are_refused_even_by_a_new_seat() {
+        let c = ch(); // seq 3
+        assert!(check_seq(&c, 1, 0).is_ok());
+        assert!(check_seq(&c, 3, 3).is_ok());
+        assert!(check_seq(&c, 4, 0).is_err(), "deploy floor");
+        assert!(check_seq(&c, 1, 5).is_err(), "seen by this seat");
     }
 
     #[test]

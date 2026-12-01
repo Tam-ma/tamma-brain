@@ -75,6 +75,7 @@ impl Fixture {
         let tk: [u8; 32] = rand::random();
         vars.insert("TOKEN_KEYS".into(), format!("200:{}", b64e(&tk)));
         vars.insert("TOKEN_ACTIVE_KID".into(), "200".into());
+        vars.insert("MIN_CHANNEL_SEQ".into(), "1".into());
         let wm: [u8; 32] = rand::random();
         vars.insert("WATERMARK_KEY".into(), b64e(&wm));
         vars.insert(

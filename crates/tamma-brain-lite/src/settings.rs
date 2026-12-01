@@ -41,6 +41,9 @@ pub struct LiteSettings {
     pub anomaly: AnomalyConfig,
     pub max_devices: u32,
     pub daily_run_starts: u32,
+    /// Lowest channel `seq` any seat accepts. Bumped with each publish so a
+    /// seat that has never seen a channel cannot be served an older one.
+    pub min_channel_seq: u64,
 }
 
 impl std::fmt::Debug for LiteSettings {
@@ -97,6 +100,7 @@ impl LiteSettings {
     /// | `ADMIN_TOKEN_SHA256` | hex SHA-256 of the admin bearer (optional) |
     /// | `PACK_PUBKEYS` | base64url Ed25519 keys trusted for packs and the channel |
     /// | `RATE_PER_SECOND`, `RATE_BURST`, `MAX_DEVICES`, `DAILY_RUN_STARTS` | limits |
+    /// | `MIN_CHANNEL_SEQ` | lowest channel `seq` accepted (required; ≥ 1) |
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let req = |n: &str| {
             get(n)
@@ -169,6 +173,12 @@ impl LiteSettings {
             anomaly: AnomalyConfig::default(),
             max_devices: parse_num(get, "MAX_DEVICES", DEFAULT_MAX_DEVICES)?,
             daily_run_starts: parse_num(get, "DAILY_RUN_STARTS", DEFAULT_DAILY_RUN_STARTS)?,
+            min_channel_seq: req("MIN_CHANNEL_SEQ")?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n: &u64| *n >= 1)
+                .ok_or("MIN_CHANNEL_SEQ must be a positive integer")?,
         };
         // Fail at startup, not on the first request.
         s.token_codec()?;
