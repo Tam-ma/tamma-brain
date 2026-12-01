@@ -296,13 +296,19 @@ impl ServerConfig {
         let pack_dir = var("TAMMA_BRAIN_PACK_DIR").map(PathBuf::from);
         // The embedded reference pack runs `reference@1.1.0` (v2-only Lite
         // flows) with `reference@1.0.0` draining, so v1 clients and in-flight
-        // 1.0.0 runs keep working.
+        // 1.0.0 runs keep working. A signed pack with v2-only workflows gets the
+        // same v1 companion; otherwise every v1 client would get "update required".
         let (initial_pack, draining_packs) = match &pack_dir {
-            Some(dir) => (
-                load_signed_pack_dir(dir, &pack_keys)
-                    .map_err(|e| format!("failed to load signed pack: {e:?}"))?,
-                Vec::new(),
-            ),
+            Some(dir) => {
+                let pack = load_signed_pack_dir(dir, &pack_keys)
+                    .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
+                let draining = if pack.needs_v1_companion() {
+                    vec![CompiledPack::reference_1_0().map_err(|e| e.to_string())?]
+                } else {
+                    Vec::new()
+                };
+                (pack, draining)
+            }
             None if dev || is_elsa_cells => (
                 CompiledPack::reference().map_err(|e| e.to_string())?,
                 vec![CompiledPack::reference_1_0().map_err(|e| e.to_string())?],

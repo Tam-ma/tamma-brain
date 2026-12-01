@@ -27,6 +27,11 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// v2 appends `pool`, `cell_id` and the Elsa cell cursor; v3 appends the pack
 /// engine's pending human wait and decision ledger. v1 and v2 tokens still
 /// decode so a rolling deploy does not strand in-flight runs.
+///
+/// Tokens are sealed as v3 **only** when the v3 section is non-empty (a pack v2
+/// run with a pending wait or recorded decisions). Everything else — every v1
+/// run and every Elsa-cell token — is still sealed as v2, so gateways from
+/// before this format remain able to read them during a rolling deploy.
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
 const PLAINTEXT_VERSION_V1: u8 = 1;
@@ -429,7 +434,11 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
-    // v3 extension.
+    // v3 extension, only when there is something to carry.
+    if c.pending_wait.is_none() && c.user_decisions.is_empty() {
+        w.0[0] = PLAINTEXT_VERSION_V2;
+        return w.0;
+    }
     match &c.pending_wait {
         Some(pw) => {
             w.u8(1);
@@ -697,19 +706,40 @@ mod tests {
         c.cell = None;
         c.pending_wait = None;
         c.user_decisions.clear();
-        let full = encode_claims(&c);
-        // Strip the two v3 extension bytes (no pending wait, 0 decisions).
-        let mut v2 = full[..full.len() - 2].to_vec();
-        v2[0] = PLAINTEXT_VERSION_V2;
+        // Nothing in the v3 section: sealed as v2, readable by older gateways.
+        let v2 = encode_claims(&c);
+        assert_eq!(v2[0], PLAINTEXT_VERSION_V2);
         assert!(decode_claims(&v2) == Some(c.clone()));
         // Strip the three v2 extension bytes (pool, no cell_id, no cursor).
         let mut v1 = v2[..v2.len() - 3].to_vec();
         v1[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&v1) == Some(c.clone()));
-        // A v3 body labelled v1 (trailing bytes) is rejected.
-        let mut bad = full;
+        // A v2 body labelled v1 (trailing bytes) is rejected.
+        let mut bad = v2;
         bad[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&bad).is_none());
+    }
+
+    #[test]
+    fn v3_is_used_only_when_the_v3_section_is_needed() {
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions = vec!["push:approve".into()];
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION);
+        assert!(decode_claims(&b) == Some(c.clone()));
+        c.user_decisions.clear();
+        c.pending_wait = Some(PendingWait {
+            wait_id: "wait_1".into(),
+            kind: HumanWaitKind::ActionApproval,
+            reason_code: "action_needs_approval".into(),
+            action_key: Some("push".into()),
+            wait_expires_at_ms: 9_000,
+            options: vec!["approve".into(), "deny".into(), "abort".into()],
+        });
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION);
+        assert!(decode_claims(&b) == Some(c));
     }
 
     #[test]

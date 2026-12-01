@@ -334,6 +334,12 @@ fn valid_band(b: &Band) -> bool {
 }
 
 impl CompiledPack {
+    /// True when some workflow cannot serve a v1 client, so a v1-compatible
+    /// pack should stay loaded (draining) alongside this one.
+    pub fn needs_v1_companion(&self) -> bool {
+        self.workflows.values().any(|w| !w.supports_protocol(1))
+    }
+
     /// Parse and compile a pack. `files` resolves `template_file` references
     /// (only manifest-verified files are ever passed in).
     pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
@@ -994,18 +1000,19 @@ impl PlaybookRegistry {
         }
 
         if protocol_version < 2 {
+            // Newest pack *version* (not load order) whose copy supports v1.
             if let Some(fallback) = st
                 .entries
                 .iter()
-                .rev()
                 .filter(|e| matches!(e.state, PackState::Active | PackState::Draining))
-                .find_map(|e| {
+                .filter_map(|e| {
                     e.pack
                         .workflows
                         .get(workflow_id)
                         .filter(|w| w.supports_protocol(protocol_version))
                         .map(|w| (e.pack.clone(), w.clone()))
                 })
+                .max_by(|a, b| version_order(&a.0.version, &b.0.version))
             {
                 return Ok(fallback);
             }
@@ -1516,6 +1523,14 @@ mod tests {
     }
 
     #[test]
+    fn lite_needs_a_v1_companion_but_1_0_does_not() {
+        assert!(CompiledPack::reference().expect("1.1").needs_v1_companion());
+        assert!(!CompiledPack::reference_1_0()
+            .expect("1.0")
+            .needs_v1_companion());
+    }
+
+    #[test]
     fn deliver_stage_validation() {
         assert!(mutate_lite(|_| {}).is_ok());
         // Deliver stages need protocol v2.
@@ -1758,5 +1773,30 @@ mod tests {
         let err =
             load_signed_pack_dir(dir.path(), &[signer.verifying_key()]).expect_err("must fail");
         assert!(matches!(err, CoreError::Pack(m) if m.contains("unsafe path")));
+    }
+}
+
+/// Order pack versions `MAJOR.MINOR.PATCH[-pre]` numerically; a pre-release
+/// ranks below its release. Unparseable parts compare as 0.
+fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn key(v: &str) -> (Vec<u64>, bool, &str) {
+        let (core, pre) = v.split_once('-').unwrap_or((v, ""));
+        let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        (nums, pre.is_empty(), pre)
+    }
+    key(a).cmp(&key(b))
+}
+
+#[cfg(test)]
+mod version_order_tests {
+    use super::version_order;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn orders_numerically_with_prereleases_first() {
+        assert_eq!(version_order("1.10.0", "1.9.0"), Greater);
+        assert_eq!(version_order("2.0.0-rc1", "2.0.0"), Less);
+        assert_eq!(version_order("1.0.0", "1.0.0"), Equal);
+        assert_eq!(version_order("1.0.0", "0.9.9"), Greater);
     }
 }

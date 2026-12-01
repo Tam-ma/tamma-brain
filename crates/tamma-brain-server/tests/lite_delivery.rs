@@ -152,14 +152,29 @@ async fn denied_actions_fall_back_and_end_not_delivered() {
 }
 
 #[tokio::test]
-async fn v1_clients_cannot_respond_on_lite() {
+async fn v1_clients_resume_like_elsa_and_never_wait() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let s = c.start("issue-to-pr").await;
     assert_eq!(s.body["protocol_version"], "v1");
-    let run = Cursor::from_start(&s);
+    let mut run = Cursor::from_start(&s);
+    // No wait to answer on v1.
+    let r = c
+        .respond(json!({"run_token": run.run_token, "wait_id": "wait_x", "choice": "retry"}))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // resume_state is accepted (as on Elsa cells) and re-issues the step.
     let r = c
         .respond(json!({"run_token": run.run_token, "resume_state": "interrupted"}))
         .await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v1");
+    // After the resume window it halts with run_expired, not 409.
+    h.advance(31 * 60_000);
+    let r = c
+        .respond(json!({"run_token": run.run_token, "resume_state": "suspended"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["decision"]["kind"], "halt");
+    assert_eq!(r.body["decision"]["body"]["code"], "run_expired");
 }

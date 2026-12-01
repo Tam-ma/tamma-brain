@@ -222,7 +222,12 @@ fn set_flags(c: &mut RunClaims, flags: u8) {
 }
 
 /// Classify a receipt against a (non fan-out) stage's requirements.
-pub fn classify(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
+///
+/// `v2` selects the v2 review rule: a missing `review_approved` pauses for an
+/// explicit human decision. v1 runs keep the original rule (missing = failed
+/// attempt, retried within the stage budget), since Desktop v0.1.x sends `None`
+/// when no reviewer reported a verdict.
+pub fn classify(stage: &CompiledStage, r: &StepReceipt, v2: bool) -> Outcome {
     if stage.kind == StageKind::Deliver {
         return classify_delivery(stage, r);
     }
@@ -256,7 +261,8 @@ pub fn classify(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
                 return match r.review_approval() {
                     ReviewApproval::Approved => Outcome::Pass,
                     ReviewApproval::ChangesRequested => revise_or_fail,
-                    ReviewApproval::Unknown => Outcome::ReviewApprovalUnknown,
+                    ReviewApproval::Unknown if v2 => Outcome::ReviewApprovalUnknown,
+                    ReviewApproval::Unknown => Outcome::Fail,
                 };
             }
             Outcome::Pass
@@ -496,7 +502,7 @@ impl Engine {
                     "action_outcome is only valid at a deliver stage".into(),
                 ));
             }
-            classify(stage, &req.receipt)
+            classify(stage, &req.receipt, claims.is_v2())
         };
         let (target, reason) = match outcome {
             Outcome::Pass => (stage.on_pass, "stage_passed"),
@@ -526,11 +532,8 @@ impl Engine {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
         }
-        if !claims.is_v2() {
-            return Err(CoreError::Conflict(
-                "respond requires a run started with protocol_version v2",
-            ));
-        }
+        // v1 runs never hold a human wait, so only `resume_state` applies to
+        // them (as on Elsa cells): an expired resume halts with `run_expired`.
         let bad = |m: &str| CoreError::BadRequest(m.to_string());
         if req
             .answer
@@ -624,7 +627,7 @@ impl Engine {
                     next.retry_count = 0;
                     self.execute(&pack, &wf, next, None, now_ms)
                 }
-                ("action_needs_approval", "deny") => self.route(
+                ("action_needs_approval", "deny") | (_, USE_FALLBACK) => self.route(
                     &pack,
                     &wf,
                     next,
@@ -669,6 +672,17 @@ impl Engine {
                 "run is not awaiting a human answer; send resume_state to resume a suspended or interrupted run",
             ));
         }
+        // `resume_state` is a client claim the stateless pack engine cannot
+        // verify, so it is limited to what a suspended or interrupted run can
+        // be: a single in-progress step. A run parked at fan-in waits for child
+        // completion receipts instead. Each resume re-issues the step, renews
+        // only its step expiry, counts toward `max_total_steps`, and must land
+        // within `suspension_ttl_ms` of the last token and within the run TTL.
+        if !claims.pending_children.is_empty() {
+            return Err(CoreError::Conflict(
+                "run is waiting for child runs; send their completion receipts",
+            ));
+        }
         let suspend_deadline = bounded_expiry(
             wf.limits.effective_suspension_ttl_ms(),
             wf.limits.run_ttl_ms,
@@ -692,7 +706,14 @@ impl Engine {
                 now_ms,
             );
         }
-        if let Some(ans) = req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
+        // v1 briefs never carried human guidance; keeping v1 tokens free of the
+        // v3 section also keeps them readable by older gateways.
+        if let Some(ans) = req
+            .answer
+            .as_deref()
+            .filter(|_| claims.is_v2())
+            .map(|a| sanitize_line(a, 200))
+        {
             if !ans.is_empty() {
                 push_bounded(
                     &mut next.user_decisions,
@@ -850,7 +871,18 @@ impl Engine {
         } else {
             None
         };
-        let (kind, question, options) = human_wait_prompt(&stage_id, reason, action_key.as_deref());
+        let (kind, question, mut options) =
+            human_wait_prompt(&stage_id, reason, action_key.as_deref());
+        // A deliver action that cannot succeed (e.g. a push with no remote) must
+        // not dead-end in `escalated`: offer the stage's denied route, which ends
+        // in a local merge or a clear `not_delivered`.
+        if stage.kind == StageKind::Deliver && reason != "action_needs_approval" {
+            let at = options.len().saturating_sub(1); // keep "abort" last
+            options.insert(
+                at,
+                option(USE_FALLBACK, "Skip this action (use the fallback)"),
+            );
+        }
         set_flags(&mut next, FLAG_AWAITING_HUMAN);
         // Keep the token decryptable until the run TTL so a late respond after
         // `wait_expires_at_ms` resolves cleanly to a `wait_expired` halt.
@@ -1191,7 +1223,7 @@ impl Engine {
             EvaluateKind::Gate => {
                 let r = need_receipt()?;
                 validate_receipt(r)?;
-                let (s, f) = score_gate(r);
+                let (s, f) = score_gate(r, claims.is_v2());
                 (s, f, &g.gate)
             }
         };
@@ -1200,7 +1232,8 @@ impl Engine {
             .stages
             .get(claims.stage_idx as usize)
             .is_some_and(|s| s.kind == StageKind::Review);
-        let missing_review_on_review_stage = req.kind == EvaluateKind::Gate
+        let missing_review_on_review_stage = claims.is_v2()
+            && req.kind == EvaluateKind::Gate
             && current_is_review
             && req
                 .receipt
@@ -1691,8 +1724,9 @@ pub fn score_plan(r: &StepReceipt) -> (f32, Vec<Finding>) {
     (s.clamp(0.0, 1.0), f)
 }
 
-/// Quality gate over a step receipt.
-pub fn score_gate(r: &StepReceipt) -> (f32, Vec<Finding>) {
+/// Quality gate over a step receipt. `v2` applies the explicit-approval rule
+/// (see [`classify`]); v1 scores a missing verdict as not-rejected, as before.
+pub fn score_gate(r: &StepReceipt, v2: bool) -> (f32, Vec<Finding>) {
     let mut f = Vec::new();
     if r.status == ReceiptStatus::Blocked {
         return (0.0, vec![finding("step_blocked", "The step is blocked.")]);
@@ -1731,6 +1765,7 @@ pub fn score_gate(r: &StepReceipt) -> (f32, Vec<Finding>) {
             "review_changes_requested",
             "Review requested changes.",
         )),
+        ReviewApproval::Unknown if !v2 => s += 0.1,
         ReviewApproval::Unknown => f.push(finding(
             "review_approval_unknown",
             "Review approval was not reported (unknown); explicit approval is required.",
@@ -1745,6 +1780,9 @@ fn push_bounded(ledger: &mut Vec<String>, item: String) {
     }
     ledger.push(item);
 }
+
+/// Wait option on deliver-stage escalations: take the stage's `on_denied` route.
+const USE_FALLBACK: &str = "use_fallback";
 
 fn option(id: &str, label: &str) -> WaitOption {
     WaitOption {

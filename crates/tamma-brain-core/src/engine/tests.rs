@@ -1183,7 +1183,7 @@ fn v2_blocked_respond_resume_carries_guidance() {
 }
 
 #[test]
-fn v1_runs_never_wait_and_cannot_respond() {
+fn v1_runs_never_wait_and_resume_like_elsa() {
     let e = engine();
     // A v1 client is pinned to reference@1.0.0 and gets a terminal escalate.
     let (mut run, resp) = start(&e, "issue-to-pr");
@@ -1193,7 +1193,51 @@ fn v1_runs_never_wait_and_cannot_respond() {
     blocked.status = ReceiptStatus::Blocked;
     assert_eq!(kind(&step(&e, &mut run, blocked)), "escalate");
 
-    let (run, _) = start(&e, "bugfix-fast");
+    // There is never a wait to answer on v1.
+    let (mut run, _) = start(&e, "bugfix-fast");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert!(matches!(
+        e.respond(
+            claims,
+            &respond_req(&run, Some("wait_x"), Some("retry")),
+            NOW + 1
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+
+    // resume_state within the window re-issues the step (answer not kept on v1).
+    let mut req = respond_req(&run, None, None);
+    req.resume_state = Some(ResumeState::Interrupted);
+    req.answer = Some("restarted the app".into());
+    match respond(&e, req, &mut run, NOW + 60_000) {
+        Decision::Execute(d) => {
+            assert_eq!(d.stage_id, "reproduce");
+            assert!(!d.compiled_brief.contains("restarted the app"));
+        }
+        other => panic!("expected execute, got {}", kind(&other)),
+    }
+    // After the window: run_expired, as Elsa cells answer v1 (not 409).
+    let mut req = respond_req(&run, None, None);
+    req.resume_state = Some(ResumeState::Suspended);
+    let d = respond(&e, req, &mut run, NOW + 60_000 + 1_800_000);
+    assert!(matches!(
+        d,
+        Decision::Halt(HaltReason {
+            code: HaltCode::RunExpired,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn resume_state_is_refused_while_waiting_for_children() {
+    let e = engine();
+    let (mut run, _) = start(&e, "parallel-feature");
+    let spawn = match step(&e, &mut run, ok(&[DocumentKind::Plan])) {
+        Decision::SpawnSubWorkflows(s) => s,
+        other => panic!("expected spawn, got {}", kind(&other)),
+    };
+    assert!(!spawn.children.is_empty());
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let mut req = respond_req(&run, None, None);
     req.resume_state = Some(ResumeState::Interrupted);
@@ -1358,4 +1402,96 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
         step(&e, &mut run_1_0, ok(&[Review])),
         Decision::Complete(_)
     ));
+}
+
+#[test]
+fn v1_missing_review_approved_keeps_retry_then_escalate() {
+    // Desktop v0.1.x sends review_approved: None when no reviewer gave a
+    // verdict. On v1 that stays a failed attempt (retried), not a human wait.
+    let e = engine();
+    let (mut run, resp) = start(&e, "issue-to-pr");
+    assert_eq!(resp.pack_version, "reference@1.0.0");
+    use DocumentKind::*;
+    step(&e, &mut run, ok(&[Plan]));
+    step(&e, &mut run, ok(&[Plan]));
+    step(&e, &mut run, ok(&[Patch]));
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "review");
+
+    let mut missing = ok(&[Review]);
+    missing.review_approved = None;
+
+    // The gate scores it as before: no unknown-approval finding, no forced escalate.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let eval = e
+        .evaluate(
+            &claims,
+            &EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind: EvaluateKind::Gate,
+                autonomy: AutonomyLevel::Autonomous,
+                issue: None,
+                receipt: Some(missing.clone()),
+            },
+        )
+        .expect("eval");
+    assert!(!eval
+        .findings
+        .iter()
+        .any(|f| f.code == "review_approval_unknown"));
+    let mut approved = missing.clone();
+    approved.review_approved = Some(true);
+    assert_eq!(
+        score_gate(&missing, false).0,
+        score_gate(&approved, false).0
+    );
+    assert!(score_gate(&missing, true).0 < score_gate(&approved, true).0);
+
+    // First missing verdict: the review stage is retried.
+    assert_eq!(stage_of(&step(&e, &mut run, missing.clone())), "review");
+    // Retry budget spent: a terminal escalate (v1 never waits).
+    match step(&e, &mut run, missing) {
+        Decision::Escalate(x) => assert_eq!(x.reason_code, "retries_exhausted"),
+        other => panic!("expected escalate, got {}", kind(&other)),
+    }
+}
+
+#[test]
+fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
+    // A push that keeps failing (e.g. no remote) must be able to reach the
+    // local-merge fallback, and then a clear `not_delivered`, not only `escalated`.
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
+    let wait = await_of(step(&e, &mut run, failed()));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["retry", "use_fallback", "abort"]);
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("use_fallback")),
+            &mut run,
+            NOW + 10
+        )),
+        "merge_local"
+    );
+
+    // The merge fails too; using its fallback completes as not_delivered.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "merge_local");
+    let wait = await_of(step(&e, &mut run, failed()));
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    let s = summary_of(respond(
+        &e,
+        respond_req(&run, Some(&wait.wait_id), Some("use_fallback")),
+        &mut run,
+        NOW + 20,
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
+
+    // Non-deliver stages never offer it.
+    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    let wait = await_of(step(&e, &mut run2, blocked));
+    assert!(!wait.options.iter().any(|o| o.id == "use_fallback"));
 }
