@@ -62,6 +62,53 @@ fn contract_over_http() {
     }
 }
 
+/// Wait until Lite, reached through the router (`LITE_ROUTER_WARMUP_URL`),
+/// accepts the contract seat key. A redeploy replaces a live Lite version, and
+/// the edge can keep serving the previous one (without the per-run key) for a
+/// short while, so Lite (or Hetzner, if Lite errors and the router falls back)
+/// refuses the seat. Requires `WARM_STREAK` registrations in a row to succeed,
+/// polling for up to `LITE_ROUTER_WARMUP_SECS` (default 180).
+#[test]
+fn router_warmup() {
+    let Ok(url) = std::env::var("LITE_ROUTER_WARMUP_URL") else {
+        eprintln!("LITE_ROUTER_WARMUP_URL not set; skipping");
+        return;
+    };
+    let secs: u64 = std::env::var("LITE_ROUTER_WARMUP_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let keys = http_keys();
+    let t = Http::new(&url);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    const WARM_STREAK: u32 = 3;
+    let mut tries = 0u32;
+    let mut streak = 0u32;
+    loop {
+        tries += 1;
+        let tenant = unique("warm");
+        let r = Seat::new(&t, &keys, &tenant, "seat-warm").register();
+        if r.status == 201 {
+            streak += 1;
+            if streak >= WARM_STREAK {
+                println!(
+                    "Lite accepts the contract key ({WARM_STREAK} in a row, {tries} attempts)"
+                );
+                return;
+            }
+        } else {
+            streak = 0;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Lite still refuses the contract key after {secs}s ({tries} attempts); last: {} {}",
+            r.status,
+            r.body
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 /// The router (`LITE_ROUTER_URL`) in front of Lite and Hetzner: the Lite
 /// contract passes through it, and anything not positively Lite reaches
 /// Hetzner, which does not trust the staging test seat key.

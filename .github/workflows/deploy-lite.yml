@@ -257,6 +257,16 @@ jobs:
           echo "::error::router not answering on $HOST after 5 minutes (last status $code)"
           exit 1
 
+      - name: Wait for Lite to accept the contract key
+        if: env.ROUTE == 'on'
+        env:
+          LITE_ROUTER_WARMUP_URL: ${{ env.HOST }}
+        run: |
+          # A redeploy replaces a live Lite version; the edge may serve the old
+          # one (without this run's key) for a short while.
+          export LITE_CONTRACT_SEAT_KEY="$CONTRACT_SEAT_KEY" LITE_CONTRACT_SEAT_KID="$CONTRACT_SEAT_KID"
+          cargo test -q -p tamma-brain-lite --test contract router_warmup -- --nocapture
+
       - name: Router contract against the live host
         if: env.ROUTE == 'on'
         env:
