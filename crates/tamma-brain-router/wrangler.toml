@@ -28,7 +28,7 @@ service = "tamma-brain-lite"
 # without the binding answers every erase with 503 (fail closed).
 [[kv_namespaces]]
 binding = "ERASURE_LOG"
-id = "REPLACE_WITH_ERASURE_LOG_NAMESPACE_ID"
+id = "b02bf1ac9bb14053b2e4fb0236e8c8fd"
 
 # Keep Workers Logs for our own console output, but no per-request invocation
 # logs: those would record callers' IP addresses (privacy policy: "not logged").
@@ -49,7 +49,7 @@ service = "tamma-brain-lite-staging"
 # Separate namespace: staging erases must never land in the production log.
 [[env.staging.kv_namespaces]]
 binding = "ERASURE_LOG"
-id = "REPLACE_WITH_STAGING_ERASURE_LOG_NAMESPACE_ID"
+id = "e8c21db7af6d4ab5ad74a3d26b483bfb"
 
 [env.staging.vars]
 UPSTREAM_ORIGIN = "https://brain.tamma.dev"
