@@ -274,7 +274,7 @@ jobs:
             grep '^PASS via router' contract.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$passed" -lt 15 ]; then echo "::error::expected 15 checks, got $passed"; exit 1; fi
+          if [ "$passed" -lt 16 ]; then echo "::error::expected 16 checks, got $passed"; exit 1; fi
 
       # Runs on success, failure and cancellation. Its own failure fails the
       # job, which then turns the route off below.
