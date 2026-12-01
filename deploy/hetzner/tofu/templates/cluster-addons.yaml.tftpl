@@ -17,8 +17,9 @@ metadata:
   name: cluster-autoscaler-hcloud
   namespace: kube-system
 type: Opaque
-data:
-  cluster-config: ${cluster_config_b64}
+# HCLOUD_CLUSTER_CONFIG is base64 JSON already; stringData avoids encoding it twice.
+stringData:
+  cluster-config: "${cluster_config}"
 ---
 # Hetzner Cloud Controller Manager: node addresses/zones and LB integration.
 # Pod networking stays on flannel over the private interface, so the CCM's

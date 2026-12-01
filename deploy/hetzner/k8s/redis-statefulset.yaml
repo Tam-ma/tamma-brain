@@ -13,6 +13,8 @@
 #   rewrites on size growth, so the `aof-compactor` sidecar runs
 #   BGREWRITEAOF daily; the old AOF files are then removed. RDB snapshots
 #   hold only live keys. Redis logs go to stdout (node log retention).
+#   Adding the sidecar changes the pod template, so `kubectl apply -k`
+#   restarts the Redis pod once.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -158,9 +160,14 @@ spec:
             - |
               sleep 300
               while :; do
-                REDISCLI_AUTH="$(sed -n 's/^requirepass //p' /run/redis/auth.conf)" \
-                  redis-cli BGREWRITEAOF || echo "BGREWRITEAOF failed; retrying tomorrow"
-                sleep 86400
+                # redis-cli exits 0 on error replies: check the reply text.
+                out=$(REDISCLI_AUTH="$(sed -n 's/^requirepass //p' /run/redis/auth.conf)" \
+                  redis-cli BGREWRITEAOF 2>&1)
+                case "$out" in
+                  *"rewriting started"* | *"rewriting scheduled"* | *"already in progress"*)
+                    echo "BGREWRITEAOF: $out"; sleep 86400 ;;
+                  *) echo "BGREWRITEAOF failed: $out; retrying in 1 hour"; sleep 3600 ;;
+                esac
               done
           resources:
             requests:

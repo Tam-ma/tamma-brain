@@ -173,6 +173,8 @@ services:
 
   # Daily AOF rewrite: the AOF keeps deleted/expired keys until rewritten,
   # and Redis only rewrites on size growth. Keeps them off disk after a day.
+  # redis-cli exits 0 on error replies, so the reply text is checked; a
+  # failure is retried after an hour.
   redis-aof-compactor:
     logging: *logging
     image: redis:7.4-alpine
@@ -187,11 +189,15 @@ services:
     command:
       - sh
       - -c
-      - >-
-        sleep 300;
+      - |
+        sleep 300
         while :; do
-        redis-cli -h redis BGREWRITEAOF || echo "BGREWRITEAOF failed; retrying tomorrow";
-        sleep 86400;
+          out=$$(redis-cli -h redis BGREWRITEAOF 2>&1)
+          case "$$out" in
+            *"rewriting started"* | *"rewriting scheduled"* | *"already in progress"*)
+              echo "BGREWRITEAOF: $$out"; sleep 86400 ;;
+            *) echo "BGREWRITEAOF failed: $$out; retrying in 1 hour"; sleep 3600 ;;
+          esac
         done
     depends_on: [redis]
 
