@@ -317,9 +317,12 @@ pub fn erasure_log_entry(hetzner_status: u16, body: &[u8], now_ms: u64) -> Erase
 /// What the router answers to a seat erase sent to both engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EraseOutcome {
-    /// Pass Hetzner's answer on: both engines erased and the erasure is
-    /// logged, or Hetzner refused the request (nothing was erased).
-    Answer,
+    /// Both engines erased and the erasure is logged: answer `200` with
+    /// [`logged_erase_body`] (`{"erased":true,"logged":true}`).
+    Logged,
+    /// Hetzner refused the request (a 4xx; nothing was erased): pass its
+    /// answer on, as without the router.
+    Refused,
     /// Answer `503` with [`ERASE_INCOMPLETE_BODY`]: an engine did not confirm
     /// the erase, or the erasure log was not written. The caller retries the
     /// idempotent erase, which writes the log entry again.
@@ -347,13 +350,24 @@ where
         _ => return EraseOutcome::Retry,
     };
     match erasure_log_entry(status, body, now_ms) {
-        EraseLog::NotNeeded => EraseOutcome::Answer,
+        EraseLog::NotNeeded => EraseOutcome::Refused,
         EraseLog::Unloggable => EraseOutcome::Retry,
         EraseLog::Write(key) => match write(key, erasure_log::RETENTION_S).await {
-            Ok(()) => EraseOutcome::Answer,
+            Ok(()) => EraseOutcome::Logged,
             Err(()) => EraseOutcome::Retry,
         },
     }
+}
+
+/// The router's `200` body for [`EraseOutcome::Logged`]:
+/// `{"erased":true,"logged":true}`. Only the router sets `logged`; callers
+/// treat an erase as complete only when it is `true`.
+pub fn logged_erase_body() -> String {
+    serde_json::to_string(&tamma_brain_protocol::EraseSeatResponse {
+        erased: true,
+        logged: Some(true),
+    })
+    .unwrap_or_else(|_| r#"{"erased":true,"logged":true}"#.to_string())
 }
 
 /// What the router does when its own logic fails (an `Err` while routing,
@@ -700,8 +714,17 @@ mod tests {
         hetzner: Option<(u16, &[u8])>,
         log_ok: bool,
     ) -> (EraseOutcome, Vec<(String, u64)>) {
+        settle_body(lite, hetzner, ERASE_BODY, log_ok)
+    }
+
+    fn settle_body(
+        lite: Option<(u16, &[u8])>,
+        hetzner: Option<(u16, &[u8])>,
+        body: &[u8],
+        log_ok: bool,
+    ) -> (EraseOutcome, Vec<(String, u64)>) {
         let writes = std::cell::RefCell::new(Vec::new());
-        let out = block_on(settle_erase(lite, hetzner, ERASE_BODY, 42, |k, ttl| {
+        let out = block_on(settle_erase(lite, hetzner, body, 42, |k, ttl| {
             writes.borrow_mut().push((k, ttl));
             async move {
                 if log_ok {
@@ -718,11 +741,50 @@ mod tests {
     fn a_completed_erase_is_answered_only_after_it_is_logged() {
         let yes = br#"{"erased":true}"#.as_slice();
         let (out, writes) = settle(Some((200, yes)), Some((200, yes)), true);
-        assert_eq!(out, EraseOutcome::Answer);
+        assert_eq!(out, EraseOutcome::Logged);
         assert_eq!(
             writes,
             vec![("erase/0000000000042/t-1/s-1".to_string(), 30 * 24 * 3600)]
         );
+    }
+
+    #[test]
+    fn a_logged_erase_says_so_and_the_engines_never_do() {
+        let v: serde_json::Value = serde_json::from_str(&logged_erase_body()).expect("json body");
+        assert_eq!(v, serde_json::json!({"erased": true, "logged": true}));
+        // The engines' answer (no `logged`) serializes without the field.
+        let engine = tamma_brain_protocol::EraseSeatResponse {
+            erased: true,
+            logged: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&engine).expect("json"),
+            serde_json::json!({"erased": true})
+        );
+        // And an engine answer still parses (the field is optional).
+        let parsed: tamma_brain_protocol::EraseSeatResponse =
+            serde_json::from_str(r#"{"erased":true}"#).expect("parse");
+        assert_eq!(parsed.logged, None);
+    }
+
+    #[test]
+    fn an_erase_that_cannot_be_logged_is_retried_without_a_write() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        // Both engines said 2xx, but the router cannot name the entry.
+        for body in [
+            &b"not json"[..],
+            b"{}",
+            br#"{"tenant_id":"t/x","seat_id":"s"}"#,
+            br#"{"tenant_id":"t","seat_id":""}"#,
+        ] {
+            let (out, writes) = settle_body(Some((200, yes)), Some((200, yes)), body, true);
+            assert_eq!(
+                (out, writes.len()),
+                (EraseOutcome::Retry, 0),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     #[test]
@@ -733,7 +795,7 @@ mod tests {
         assert_eq!(writes.len(), 1, "the write was attempted");
         // The retry erases again (idempotent) and writes the same entry.
         let (again, writes) = settle(Some((200, yes)), Some((200, yes)), true);
-        assert_eq!(again, EraseOutcome::Answer);
+        assert_eq!(again, EraseOutcome::Logged);
         assert_eq!(writes.len(), 1);
     }
 
@@ -744,7 +806,7 @@ mod tests {
         let boom = br#"internal error"#.as_slice();
         // Hetzner refused: its answer stands, nothing was erased or logged.
         let (out, writes) = settle(Some((200, yes)), Some((401, err)), false);
-        assert_eq!((out, writes.len()), (EraseOutcome::Answer, 0));
+        assert_eq!((out, writes.len()), (EraseOutcome::Refused, 0));
         // An engine did not confirm: retry, and no entry for a partial erase.
         for (l, h) in [
             (None, Some((200, yes))),

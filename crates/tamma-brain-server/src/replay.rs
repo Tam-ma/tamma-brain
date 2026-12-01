@@ -26,8 +26,13 @@ pub const REPLAY_MARGIN_MS: u64 = 60 * 60 * 1000;
 const _: () = assert!(REPLAY_MARGIN_MS < SEAT_ERASE_GRACE_MS);
 
 /// A backup must be younger than the log's retention less this, or erasures
-/// made just after it may already have expired from the log.
-pub const COVERAGE_MARGIN_MS: u64 = 60 * 60 * 1000;
+/// made just after it may already have expired from the log. It is larger
+/// than [`REPLAY_MARGIN_MS`]: the oldest entry the replay reads (written
+/// `REPLAY_MARGIN_MS` before the backup) must still be in the log, with an
+/// hour to spare for listing and running the replay.
+pub const COVERAGE_MARGIN_MS: u64 = 2 * 60 * 60 * 1000;
+
+const _: () = assert!(COVERAGE_MARGIN_MS >= REPLAY_MARGIN_MS + 60 * 60 * 1000);
 
 /// Refuse a backup the log no longer covers, or one from the future.
 pub fn check_coverage(backup_taken_at_ms: u64, now_ms: u64) -> Result<(), String> {
@@ -186,6 +191,22 @@ mod tests {
         assert!(check_coverage(T0, T0 + retention - COVERAGE_MARGIN_MS + 1).is_err());
         assert!(check_coverage(T0, T0 + 31 * DAY_MS).is_err());
         assert!(check_coverage(T0 + 1, T0).is_err());
+    }
+
+    #[test]
+    fn at_the_coverage_boundary_every_replayed_entry_is_still_in_the_log() {
+        let retention = erasure_log::RETENTION_S * 1000;
+        // The latest moment a replay of a backup taken at T0 is allowed.
+        let last = T0 + retention - COVERAGE_MARGIN_MS;
+        assert!(check_coverage(T0, last).is_ok());
+        // The oldest entry it reads was written at T0 - REPLAY_MARGIN_MS and
+        // expires `retention` later: still there, with time to spare.
+        let oldest_expires = T0 - REPLAY_MARGIN_MS + retention;
+        assert!(
+            oldest_expires > last,
+            "an entry the replay needs has expired"
+        );
+        assert!(oldest_expires - last >= 60 * 60 * 1000);
     }
 
     #[test]

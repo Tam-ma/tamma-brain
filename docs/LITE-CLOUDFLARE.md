@@ -117,12 +117,14 @@ a restore").
   gateway's `tamma-brain-server erase-seats` (reader).
 - **How long:** each entry is written with a 30-day TTL, the lifetime of the
   backups (R2 lifecycle rule on `tamma-backups`). The replay refuses a backup the
-  log no longer fully covers (older than 30 days less an hour).
+  log no longer fully covers (older than 30 days less two hours).
 - **When:** only after both engines answered 2xx, and before the router answers.
   A failed write, or a missing binding, answers `503 CELL.UNAVAILABLE`. The
   sign-in service retries erasure jobs until it gets a 2xx, and the retried erase
   (idempotent on both engines) writes the entry again. So a 2xx from the router
-  always means the erase is logged. A Hetzner 4xx refusal is not logged: nothing
+  always means the erase is logged, and the router says so: its answer is
+  `{"erased":true,"logged":true}`. The engines never set `logged`, and callers
+  treat an erase as complete only when it is `true`. A Hetzner 4xx refusal is not logged: nothing
   was erased.
 - **Logs and metrics** stay counts-only: the router logs that a write failed,
   never the ids.
@@ -135,11 +137,12 @@ a restore").
 **What bypasses the log.** Only erases that go through the router are logged.
 While the `brain.tamma.dev/*` route is off (`route=off`, or before the first
 `route=on`), the sign-in service's erase reaches Hetzner directly: Hetzner erases,
-Lite and the log do not see it. The rule for switching the route off already
-requires re-running every erase made while it was off (`docs/CELL-ARCHITECTURE.md`,
-"Seat erasure"). Re-running them through the router also writes them to the log.
-The sign-in service must call `https://brain.tamma.dev` (its `TAMMA_BRAIN_URL`),
-not a tunnel or origin hostname, or its erases are never logged.
+Lite and the log do not see it. Hetzner's answer has no `"logged":true`, so the
+sign-in service keeps the job pending (D1 `erasure_jobs`, outside the Hetzner
+backups) and retries it until the route is back. The retry goes through the router
+and writes the log. The same holds if the sign-in service's `TAMMA_BRAIN_URL` ever
+points at a tunnel or origin hostname instead of `https://brain.tamma.dev`: its
+erases would never complete. That shows up as stuck jobs, not as a silent gap.
 
 **Creating the namespace (owner, once).** The router's `wrangler.toml` ships with
 placeholder ids. Until they are replaced, **Deploy Tamma AI Lite** (`route=on`)

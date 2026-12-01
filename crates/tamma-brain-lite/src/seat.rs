@@ -382,7 +382,13 @@ impl<S: SeatStorage> SeatService<S> {
             .erase_seat(&body.tenant_id, &body.seat_id, now)?;
         self.limiter.forget(&key);
         self.anomaly.forget(&key);
-        Ok(LiteResponse::json(200, &EraseSeatResponse { erased: true }))
+        Ok(LiteResponse::json(
+            200,
+            &EraseSeatResponse {
+                erased: true,
+                logged: None,
+            },
+        ))
     }
 
     // -- runs --------------------------------------------------------------

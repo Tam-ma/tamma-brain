@@ -11,10 +11,10 @@ use worker::{
 };
 
 use crate::{
-    after_lite, need, on_router_error, pick_revoke, route_by_tier, route_by_token, settle_erase,
-    AfterLite, EraseOutcome, LiteReason, Need, OnRouterError, RevokeAnswer, Target, DPOP_HEADER,
-    ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
-    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
+    after_lite, logged_erase_body, need, on_router_error, pick_revoke, route_by_tier,
+    route_by_token, settle_erase, AfterLite, EraseOutcome, LiteReason, Need, OnRouterError,
+    RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING,
+    LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -224,7 +224,16 @@ async fn route(
                 .await;
                 let h_status = h.as_ref().map(|(s, _)| *s);
                 return Ok(match (outcome, h) {
-                    (EraseOutcome::Answer, Some((status, b))) => match answer(status, b) {
+                    (EraseOutcome::Logged, Some(_)) => {
+                        match answer(200, logged_erase_body().into_bytes()) {
+                            Ok(r) => Routed::Done(r),
+                            Err(e) => {
+                                console_error!("erase answer could not be built: {e}");
+                                Routed::RetryErase
+                            }
+                        }
+                    }
+                    (EraseOutcome::Refused, Some((status, b))) => match answer(status, b) {
                         Ok(r) => Routed::Done(r),
                         Err(e) => {
                             console_error!("erase answer could not be built: {e}");

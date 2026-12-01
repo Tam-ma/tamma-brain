@@ -325,7 +325,11 @@ async fn erase_seat(
         now,
         "seat_erased",
     ));
-    Ok(Json(EraseSeatResponse { erased: true }).into_response())
+    Ok(Json(EraseSeatResponse {
+        erased: true,
+        logged: None,
+    })
+    .into_response())
 }
 
 async fn start_run(

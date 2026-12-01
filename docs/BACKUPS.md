@@ -126,10 +126,12 @@ again.
    gateway is still stopped. Lite is not restored (it lives on Cloudflare), so
    only Redis needs it.
 
-   On the trusted machine, with the backup time from step 1:
+   On the trusted machine, with the backup time from step 1, **at least a minute
+   after the gateway stopped** (step 2). A KV listing can lag new writes by up to
+   a minute, and an erase answered just before the stop must be in it:
    ```sh
    ns=$(scripts/erasure-log-namespace.sh)        # from a tamma-brain checkout
-   wrangler kv key list --namespace-id "$ns" --prefix erase/ --remote > erasure-log.json
+   npx --yes wrangler@4.169.1 kv key list --namespace-id "$ns" --prefix erase/ --remote > erasure-log.json
    jq length erasure-log.json                    # count only; it holds seat ids
    scp erasure-log.json <host>:/opt/tamma-brain/deploy/
    ```
@@ -143,17 +145,21 @@ again.
    clock skew), using the same registry call as `POST /v1/seats/erase`. It prints
    counts only. It exits non-zero, and you must run it again, if any seat failed,
    if Redis is unreachable, if the input is not the log, or if the backup is older
-   than the log keeps (30 days less an hour: restore a newer backup). It is
+   than the log keeps (30 days less two hours: restore a newer backup). It is
    idempotent, so running it twice is safe.
 
-   If the `brain.tamma.dev/*` route was off at any time since the backup, the
-   erasures made while it was off are in the log only if they were already re-run
-   through the router, as the route-off rule requires (`docs/LITE-CLOUDFLARE.md`,
-   "What bypasses the log"). If they were not, the replay cannot repeat them. In
-   that case start the gateway with `cloudflared` still stopped, send each of those
-   erasures to `POST http://127.0.0.1:8080/v1/seats/erase` on the host with the
-   admin bearer, and re-run them through the router once traffic is back. That
-   also reaches Lite and writes the log.
+   **Erasures not yet in the log.** The log holds every erase the router
+   answered with `"logged":true`. Callers treat only that answer as complete
+   (`docs/CELL-ARCHITECTURE.md`, "Seat erasure"). Any other erase, for example
+   one made while the `brain.tamma.dev/*` route was off, is still pending in the
+   sign-in service: tamma-desktop-web's D1 table `erasure_jobs WHERE brain_done = 0`.
+   That table is outside the Hetzner backups. Its jobs keep retrying, and they
+   reach both engines and the log once the gateway is back behind the router. If
+   any are pending, the restored gateway must not serve those seats before the
+   retries land. So start the gateway with `cloudflared` still stopped, send each
+   pending job's `{tenant_id, seat_id}` to
+   `POST http://127.0.0.1:8080/v1/seats/erase` on the host with the admin bearer,
+   then open traffic. The jobs' own retries then also reach Lite and the log.
 6. **Start the cells, then the gateway.** Start Redis, the databases and the
    cells. Before the gateway (or `cloudflared`) takes traffic, wait for
    the Desktop cell's run-data sweep (see "After a restore"). Then start the

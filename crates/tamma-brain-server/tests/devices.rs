@@ -259,7 +259,9 @@ async fn admin_erase_removes_every_device_and_none_can_come_back() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Exactly this: the gateway never claims `logged` (only the router can).
     assert_eq!(r.body, json!({"erased": true}));
+    assert!(r.body.get("logged").is_none());
 
     // Both devices are gone at once, and their runs cannot be resumed.
     for c in [&desktop, &laptop] {
