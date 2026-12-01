@@ -9,9 +9,10 @@ use worker::{
 };
 
 use crate::{
-    after_lite, need, pick_revoke, route_by_tier, route_by_token, AfterLite, LiteReason, Need,
-    RevokeAnswer, Target, DPOP_HEADER, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
-    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
+    after_lite, need, pick_erase, pick_revoke, route_by_tier, route_by_token, AfterLite,
+    EraseAnswer, LiteReason, Need, RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY,
+    ERASE_PATH, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY,
+    REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -94,6 +95,16 @@ fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response
     Ok(Response::ok(body)?.with_status(status).with_headers(h))
 }
 
+/// A buffered backend JSON answer. The body was already decoded; send only
+/// what describes it.
+fn answer(status: u16, body: Vec<u8>) -> Result<Response> {
+    let out = Headers::new();
+    out.set("content-type", "application/json")?;
+    Ok(Response::from_bytes(body)?
+        .with_status(status)
+        .with_headers(out))
+}
+
 fn too_large() -> Result<Response> {
     json(413, PAYLOAD_TOO_LARGE_BODY, None)
 }
@@ -105,6 +116,8 @@ enum Routed {
     Hetzner,
     /// A revoke both backends already saw: answer "retry", never resend.
     RetryRevoke,
+    /// An erase not confirmed by both backends: answer "retry", never resend.
+    RetryErase,
 }
 
 /// Route a buffered request. Any `Err` here also ends at Hetzner.
@@ -152,13 +165,36 @@ async fn route(
         }
         Target::Both => {
             // Both at once; the same DPoP proof is valid once per backend
-            // (separate replay stores). No proof means the admin bearer.
+            // (separate replay stores). No proof means the admin bearer. A
+            // seat erase is admin only and is settled by `pick_erase`.
             let admin = headers.get(DPOP_HEADER)?.is_none();
             let lite_method = method.clone();
             let (l, h) = futures_util::join!(
                 async { settle(to_lite(env, &lite_url, lite_method, headers, body).await).await },
                 async { settle(to_hetzner(upstream, method, headers, Some(body)).await).await },
             );
+            if path == ERASE_PATH {
+                let pick = pick_erase(
+                    l.as_ref().map(|(s, b)| (*s, b.as_slice())),
+                    h.as_ref().map(|(s, b)| (*s, b.as_slice())),
+                );
+                return Ok(match (pick, h) {
+                    (EraseAnswer::Hetzner, Some((status, b))) => match answer(status, b) {
+                        Ok(r) => Routed::Done(r),
+                        Err(e) => {
+                            console_error!("erase answer could not be built: {e}");
+                            Routed::RetryErase
+                        }
+                    },
+                    _ => {
+                        console_error!(
+                            "erase not confirmed by both engines (lite {:?})",
+                            l.as_ref().map(|(s, _)| *s)
+                        );
+                        Routed::RetryErase
+                    }
+                });
+            }
             match &l {
                 Some((s, _)) if *s < 300 => {}
                 Some((s, _)) if !admin && *s < 500 => {} // device not on Lite
@@ -179,17 +215,7 @@ async fn route(
             };
             // Both backends have seen it: from here an error must not send it
             // to Hetzner again.
-            let built = (|| {
-                // The body was already decoded; send only what describes it.
-                let out = Headers::new();
-                out.set("content-type", "application/json")?;
-                Ok::<_, worker::Error>(
-                    Response::from_bytes(b)?
-                        .with_status(status)
-                        .with_headers(out),
-                )
-            })();
-            Ok(match built {
+            Ok(match answer(status, b) {
                 Ok(r) => Routed::Done(r),
                 Err(e) => {
                     console_error!("revoke answer could not be built: {e}");
@@ -248,6 +274,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Ok(Routed::Done(r)) => Ok(r),
         Ok(Routed::Hetzner) => to_hetzner(&upstream, method, &headers, Some(&body)).await,
         Ok(Routed::RetryRevoke) => json(503, REVOKE_INCOMPLETE_BODY, Some("5")),
+        Ok(Routed::RetryErase) => json(503, ERASE_INCOMPLETE_BODY, Some("5")),
         Err(e) => {
             console_error!("router error for {path}; sending to Hetzner: {e}");
             to_hetzner(&upstream, method, &headers, Some(&body)).await

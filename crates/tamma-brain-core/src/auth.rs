@@ -254,7 +254,31 @@ pub trait DeviceRegistry: Send + Sync {
     /// counts as "the seat has had devices" for bootstrap purposes (so losing
     /// the last device does not reopen first-device enrolment to a thief).
     fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool;
+    /// Erase a seat (account deletion). Every active device is removed and
+    /// its key dropped. For [`SEAT_ERASE_GRACE_MS`] the seat keeps its
+    /// tombstones and refuses every registration, so a still-valid seat
+    /// bearer cannot enrol a device; then the tombstones and every per-seat
+    /// record are deleted. Returns the
+    /// number of active devices removed. Idempotent. An `Err` means nothing
+    /// is known to have been erased: the caller must retry.
+    fn erase_seat(&self, tenant: &str, seat: &str, now_ms: u64) -> CoreResult<usize>;
+    /// Delete the tombstones of seats erased more than
+    /// [`SEAT_ERASE_GRACE_MS`] ago. Stores that expire them natively return 0.
+    fn purge_erased(&self, _now_ms: u64) -> usize {
+        0
+    }
 }
+
+/// How long an erased seat keeps its device tombstones before they are
+/// deleted too. Longer than any seat bearer's lifetime (≤ 15 minutes), so no
+/// bearer issued before the erasure can enrol a device afterwards.
+pub const SEAT_ERASE_GRACE_MS: u64 = 60 * 60_000;
+
+/// Tombstone id that marks a seat as erased. It is not a valid device id
+/// (`!` is outside [`is_valid_id`]), so it cannot collide with one. While it
+/// exists, no device can be registered for the seat — not even one with a
+/// key-bound (`cnf`) bearer issued before the erasure.
+pub const ERASED_SEAT_MARKER: &str = "!erased";
 
 #[derive(Debug, Default, Clone, Copy)]
 struct SeatDevices {
@@ -266,6 +290,8 @@ pub struct InMemoryDeviceRegistry {
     devices: DashMap<String, VerifyingKey>,
     revoked: DashMap<String, ()>,
     per_seat: DashMap<String, SeatDevices>,
+    /// Erased seats → when their tombstones may be deleted.
+    erased: DashMap<String, u64>,
     max_per_seat: u32,
 }
 
@@ -275,12 +301,18 @@ impl InMemoryDeviceRegistry {
             devices: DashMap::new(),
             revoked: DashMap::new(),
             per_seat: DashMap::new(),
+            erased: DashMap::new(),
             max_per_seat,
         }
     }
 
     fn key(tenant: &str, seat: &str, device: &str) -> String {
         format!("{tenant}\u{0}{seat}\u{0}{device}")
+    }
+
+    /// Prefix shared by every device key of a seat.
+    fn seat_prefix(tenant: &str, seat: &str) -> String {
+        format!("{tenant}\u{0}{seat}\u{0}")
     }
 }
 
@@ -302,7 +334,11 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
         use dashmap::mapref::entry::Entry;
         // Lock order: per-seat counter, then device map. Holding the counter
         // entry makes the "seat has no devices" check atomic with the insert.
-        let mut count = self.per_seat.entry(seat_key(tenant, seat)).or_default();
+        let skey = seat_key(tenant, seat);
+        let mut count = self.per_seat.entry(skey.clone()).or_default();
+        if self.erased.contains_key(&skey) {
+            return Err(CoreError::Forbidden("seat has been erased"));
+        }
         let dkey = Self::key(tenant, seat, device_id);
         if self.revoked.contains_key(&dkey) {
             return Err(CoreError::Forbidden("device has been revoked"));
@@ -346,6 +382,58 @@ impl DeviceRegistry for InMemoryDeviceRegistry {
         count.active = count.active.saturating_sub(1);
         count.revoked = count.revoked.saturating_add(1);
         true
+    }
+
+    fn erase_seat(&self, tenant: &str, seat: &str, now_ms: u64) -> CoreResult<usize> {
+        // Same lock order as `register`: seat counter, then device maps.
+        let skey = seat_key(tenant, seat);
+        let mut count = self.per_seat.entry(skey.clone()).or_default();
+        let prefix = Self::seat_prefix(tenant, seat);
+        let ids: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|e| e.key().starts_with(&prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in &ids {
+            if self.devices.remove(k).is_some() {
+                self.revoked.insert(k.clone(), ());
+            }
+        }
+        self.revoked
+            .insert(Self::key(tenant, seat, ERASED_SEAT_MARKER), ());
+        count.active = 0;
+        count.revoked = count.revoked.saturating_add(ids.len() as u32).max(1);
+        drop(count);
+        self.erased
+            .insert(skey, now_ms.saturating_add(SEAT_ERASE_GRACE_MS));
+        Ok(ids.len())
+    }
+
+    fn purge_erased(&self, now_ms: u64) -> usize {
+        let due: Vec<String> = self
+            .erased
+            .iter()
+            .filter(|e| *e.value() <= now_ms)
+            .map(|e| e.key().clone())
+            .collect();
+        for skey in &due {
+            let Some((tenant, seat)) = skey.split_once('/') else {
+                continue;
+            };
+            // Hold the counter entry while deleting, as `register` does.
+            let count = self.per_seat.entry(skey.clone()).or_default();
+            if self.erased.get(skey).is_some_and(|d| *d > now_ms) {
+                continue; // erased again meanwhile
+            }
+            let prefix = Self::seat_prefix(tenant, seat);
+            self.revoked.retain(|k, _| !k.starts_with(&prefix));
+            self.devices.retain(|k, _| !k.starts_with(&prefix));
+            drop(count);
+            self.per_seat.remove_if(skey, |_, c| c.active == 0);
+            self.erased.remove(skey);
+        }
+        due.len()
     }
 }
 
@@ -963,6 +1051,48 @@ mod tests {
         assert!(reg.register("t", "s", "d2", b, true).is_err());
         // An authorized replacement still fits under the active limit.
         reg.register("t", "s", "d2", b, false).expect("replacement");
+    }
+
+    #[test]
+    fn erased_seat_keeps_tombstones_for_the_grace_period_then_forgets() {
+        let reg = InMemoryDeviceRegistry::new(4);
+        let a = SigningKey::generate(&mut OsRng).verifying_key();
+        let b = SigningKey::generate(&mut OsRng).verifying_key();
+        reg.register("t", "s", "d1", a, true).expect("bootstrap");
+        reg.register("t", "s", "d2", b, false).expect("second");
+        reg.register("t", "other", "d1", a, true)
+            .expect("other seat");
+        assert_eq!(reg.erase_seat("t", "s", 1_000).expect("erase"), 2);
+        assert!(reg.get("t", "s", "d1").is_none());
+        assert!(reg.get("t", "s", "d2").is_none());
+        assert!(
+            reg.get("t", "other", "d1").is_some(),
+            "other seat untouched"
+        );
+        // Nothing can be registered during the grace period.
+        for (id, bootstrap) in [("d1", false), ("d3", true), ("d3", false)] {
+            assert!(matches!(
+                reg.register("t", "s", id, b, bootstrap),
+                Err(CoreError::Forbidden(_))
+            ));
+        }
+        assert_eq!(reg.erase_seat("t", "s", 2_000).expect("again"), 0);
+        // Not yet due.
+        assert_eq!(reg.purge_erased(2_000 + SEAT_ERASE_GRACE_MS - 1), 0);
+        assert!(reg.register("t", "s", "d3", b, false).is_err());
+        // Due: everything about the seat is gone.
+        assert_eq!(reg.purge_erased(2_000 + SEAT_ERASE_GRACE_MS), 1);
+        assert!(reg
+            .revoked
+            .iter()
+            .all(|e| !e.key().starts_with("t\u{0}s\u{0}")));
+        assert!(reg.per_seat.get("t/s").is_none());
+        assert!(reg.get("t", "other", "d1").is_some());
+        // A fresh account on the same ids may enrol again.
+        reg.register("t", "s", "d1", a, true).expect("after purge");
+        // An erased seat with no devices also refuses enrolment in the window.
+        reg.erase_seat("t", "empty", 0).expect("erase empty");
+        assert!(reg.register("t", "empty", "d1", a, false).is_err());
     }
 
     #[test]

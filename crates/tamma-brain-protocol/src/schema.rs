@@ -47,6 +47,8 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
             "revoke_device_response",
             schema_for!(v1::RevokeDeviceResponse),
         ),
+        ("erase_seat_request", schema_for!(v1::EraseSeatRequest)),
+        ("erase_seat_response", schema_for!(v1::EraseSeatResponse)),
         (
             "admin_cell_list_response",
             schema_for!(v1::admin::AdminCellListResponse),

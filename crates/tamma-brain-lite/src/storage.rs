@@ -62,6 +62,16 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// `false` if the value could not be written.
     fn meta_put(&self, key: &str, value: &str) -> bool;
 
+    /// Erase the seat (account deletion): delete every idempotent response,
+    /// high-water mark, run, run event, used proof id and named value except
+    /// the seat binding, and turn every device into a revoked tombstone with
+    /// its key cleared. Also add the erased-seat marker tombstone
+    /// ([`ERASED_SEAT_MARKER`](tamma_brain_core::auth::ERASED_SEAT_MARKER)),
+    /// so first-device enrolment stays closed. The tombstones and the binding
+    /// remain until the whole storage is deleted (the Durable Object's alarm).
+    /// Returns the number of active devices removed.
+    fn erase(&self, now_ms: u64) -> Result<usize, StorageError>;
+
     /// Drop expired rows: idempotent responses older than `idem_ttl_ms`,
     /// replay ids past expiry, high-water marks and run events untouched for
     /// `retention_ms`.
@@ -188,6 +198,22 @@ impl SeatStorage for MemSeatStorage {
             m.meta.insert(key.to_string(), value.to_string());
         });
         true
+    }
+    fn erase(&self, now_ms: u64) -> Result<usize, StorageError> {
+        Ok(self.with(|m| {
+            let n = m.devices.len();
+            for (id, _) in m.devices.drain() {
+                m.revoked.insert(id, now_ms);
+            }
+            m.revoked
+                .insert(tamma_brain_core::auth::ERASED_SEAT_MARKER.into(), now_ms);
+            m.replay.clear();
+            m.idem.clear();
+            m.hwm.clear();
+            m.events.clear();
+            m.meta.clear();
+            n
+        }))
     }
     fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {
         self.with(|m| {

@@ -32,11 +32,16 @@ return {0}
 ///
 /// * `KEYS[1]` active hash, `KEYS[2]` revoked set
 /// * `ARGV[1]` device id, `ARGV[2]` public key (32 bytes),
-///   `ARGV[3]` `1` iff bootstrap-only, `ARGV[4]` max devices per seat
+///   `ARGV[3]` `1` iff bootstrap-only, `ARGV[4]` max devices per seat,
+///   `ARGV[5]` erased-seat marker
 ///
 /// Returns `{0}` inserted, `{1, stored_key}` already registered (client
-/// compares keys), `{2}` revoked, `{3}` bootstrap refused, `{4}` seat full.
+/// compares keys), `{2}` revoked, `{3}` bootstrap refused, `{4}` seat full,
+/// `{5}` seat erased.
 pub const DEVICE_REGISTER: &str = r#"
+if redis.call('SISMEMBER', KEYS[2], ARGV[5]) == 1 then
+  return {5}
+end
 if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then
   return {2}
 end
@@ -66,6 +71,24 @@ if redis.call('HDEL', KEYS[1], ARGV[1]) == 1 then
   return 1
 end
 return 0
+"#;
+
+/// Seat erasure: tombstone every active device, drop the active hash, add
+/// the erased-seat marker and expire the tombstones after the grace period.
+///
+/// * `KEYS[1]` active hash, `KEYS[2]` revoked set
+/// * `ARGV[1]` erased-seat marker, `ARGV[2]` grace period (ms)
+///
+/// Returns the number of active devices removed.
+pub const DEVICE_ERASE: &str = r#"
+local ids = redis.call('HKEYS', KEYS[1])
+for _, id in ipairs(ids) do
+  redis.call('SADD', KEYS[2], id)
+end
+redis.call('DEL', KEYS[1])
+redis.call('SADD', KEYS[2], ARGV[1])
+redis.call('PEXPIRE', KEYS[2], ARGV[2])
+return #ids
 "#;
 
 /// Tenant → cell pin compare-and-set with per-cell tenant counts.

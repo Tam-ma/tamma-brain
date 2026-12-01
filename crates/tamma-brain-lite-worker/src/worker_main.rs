@@ -13,6 +13,10 @@ use worker::{
 use crate::{packs::PackCache, sql::SqlSeatStorage};
 
 const SEATS: &str = "SEATS";
+/// After an admin seat erase, the Durable Object deletes all its storage
+/// (tombstones and seat binding included) this long afterwards. It must be
+/// longer than any seat bearer's lifetime (≤ 15 minutes).
+const ERASE_ALARM_MS: i64 = tamma_brain_core::auth::SEAT_ERASE_GRACE_MS as i64;
 
 fn now() -> u64 {
     Date::now().as_millis()
@@ -187,6 +191,27 @@ impl DurableObject for SeatObject {
             Err(e) => return to_response(LiteResponse::from(e)),
         };
         // No await from here on: the request runs to completion atomically.
-        to_response(svc.handle(&packs, &lreq, now()))
+        let resp = svc.handle(&packs, &lreq, now());
+        if lreq.path == "/v1/seats/erase" && resp.status == 200 {
+            // The erase is committed; schedule the final wipe. If scheduling
+            // fails, answer 503 so the caller retries (erase is idempotent).
+            if let Err(e) = self.state.storage().set_alarm(ERASE_ALARM_MS).await {
+                console_error!("seat erase alarm could not be set: {e}");
+                return to_response(LiteResponse::from(CoreError::CellUnavailable {
+                    retry_after_ms: 5_000,
+                }));
+            }
+        }
+        to_response(resp)
+    }
+
+    /// The erase grace period is over: delete everything this seat's object
+    /// stores, including the tombstones and the seat binding.
+    async fn alarm(&self) -> Result<Response> {
+        self.state.storage().delete_all().await?;
+        // The cached service points at tables that no longer exist; the next
+        // request rebuilds the schema on an empty, unbound storage.
+        *self.service.borrow_mut() = None;
+        Response::ok("erased")
     }
 }

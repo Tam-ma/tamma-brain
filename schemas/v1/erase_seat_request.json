@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EraseSeatRequest",
+  "description": "Erase everything the engines hold for a seat (account deletion). Admin bearer only; both ids are required.",
+  "type": "object",
+  "required": [
+    "seat_id",
+    "tenant_id"
+  ],
+  "properties": {
+    "seat_id": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

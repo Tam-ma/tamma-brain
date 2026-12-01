@@ -272,3 +272,33 @@ revoke another seat's device. The admin bearer can revoke for any seat by naming
 A revoked device id is tombstoned. Its next request fails DPoP verification
 (`401 unknown device`), it cannot be re-registered, and it does not reopen first-device
 bootstrap for the seat.
+
+## Seat erasure (account deletion)
+
+`POST /v1/seats/erase {tenant_id, seat_id}` erases a seat when its account is
+deleted. Only the admin bearer may call it; a seat bearer gets `401`, malformed ids
+`400`. It is idempotent: an erased or never-seen seat answers `200 {"erased":true}`.
+Any storage failure is a `5xx`, so the caller retries. Behind the router the call
+goes to the gateway and to Lite, and it succeeds only when both erased the seat
+(see `docs/LITE-CLOUDFLARE.md`).
+
+On the gateway it:
+
+* deletes every device of the seat (its public key included);
+* keeps the device ids, plus an erased-seat marker, as tombstones for one hour
+  (`SEAT_ERASE_GRACE_MS`). In that window no device can be registered for the seat,
+  so a seat bearer issued before the erasure (lifetime ≤ 15 minutes) cannot enrol
+  one. After the hour the tombstones are deleted too: with Redis by a `PX` TTL on
+  the tombstone set, in memory by the maintenance task;
+* drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
+  entries on the replica that served the call (these are per-replica memory and
+  expire on their own elsewhere: buckets and counters within minutes, ledger
+  entries after 7 days);
+* writes a `seat_erased` audit event (opaque ids only) and counts
+  `tamma_brain_seats_erased_total`.
+
+It does not reach: idempotent answers and per-run high-water marks (keyed by run,
+not seat; they expire after 15 minutes and 48 hours by default), the pack engine's
+in-memory run events (keyed by run; 48 hours), audit events already written, and anything an
+Elsa cell stores (workflow instances and the Desktop event ledger, which carry
+tenant and seat ids). Cell data needs its own erasure path.

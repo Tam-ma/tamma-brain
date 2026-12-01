@@ -33,10 +33,11 @@ use tamma_brain_core::{
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, EvaluateRequest, NextStepRequest, OrcDecideRequest,
-    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
-    RunEventsRequest, RunEventsResponse, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    limits::MAX_BODY_BYTES, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
+    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+    PROTOCOL_VERSION_V2,
 };
 
 use crate::{
@@ -148,6 +149,7 @@ impl<S: SeatStorage> SeatService<S> {
         let res = match req.path.as_str() {
             "/v1/devices/register" => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
+            "/v1/seats/erase" => self.erase_seat(req, now),
             "/v1/workflows/start" => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
@@ -337,6 +339,38 @@ impl<S: SeatStorage> SeatService<S> {
         self.bind(&tenant, &seat)?;
         let revoked = self.auth.devices.revoke(&tenant, &seat, &body.device_id);
         Ok(LiteResponse::json(200, &RevokeDeviceResponse { revoked }))
+    }
+
+    /// Admin seat erasure (account deletion). Only the admin bearer; a seat
+    /// bearer is refused like a wrong admin token.
+    fn erase_seat(&self, req: &LiteRequest, now: u64) -> Res {
+        let Some(expected) = self.admin_token_sha256 else {
+            return Err(CoreError::NotFound("route".into()));
+        };
+        let presented = bearer_from_header(req.header("authorization"))?;
+        if !ct_eq(&sha256(&[presented.as_bytes()]), &expected) {
+            return Err(CoreError::Unauthorized("invalid admin credential"));
+        }
+        let body: EraseSeatRequest = parse(&req.body)?;
+        if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
+            return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()));
+        }
+        let key = seat_key(&body.tenant_id, &body.seat_id);
+        match self.store.bound_seat() {
+            Err(_) => return Err(STORAGE_UNAVAILABLE),
+            // Never used: nothing to erase, and nothing is bound or written.
+            Ok(None) => return Ok(LiteResponse::json(200, &EraseSeatResponse { erased: true })),
+            Ok(Some(b)) if b != key => {
+                return Err(CoreError::Forbidden("request routed to another seat"))
+            }
+            Ok(Some(_)) => {}
+        }
+        self.auth
+            .devices
+            .erase_seat(&body.tenant_id, &body.seat_id, now)?;
+        self.limiter.forget(&key);
+        self.anomaly.forget(&key);
+        Ok(LiteResponse::json(200, &EraseSeatResponse { erased: true }))
     }
 
     // -- runs --------------------------------------------------------------

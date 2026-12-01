@@ -38,6 +38,17 @@ daily start cap is in storage, so it survives restarts.
 Device rows and revocation tombstones are kept for the life of the seat object; only
 proofs, cached answers, high-water marks and run events expire.
 
+**Seat erasure** (`POST /v1/seats/erase`, admin bearer only, for account deletion).
+The front sends it to the seat's object. If the object never served that seat it
+answers `{"erased":true}` without binding or writing anything; if it is bound to
+another seat it answers `403`. Otherwise it deletes every cached answer, high-water
+mark, run, run event, used proof id and named value except the seat binding, turns
+every device into a tombstone with its key cleared, and adds an erased-seat marker
+that refuses any further device registration. It then sets a Durable Object alarm
+for one hour later (longer than any seat bearer lives); the alarm deletes all of the
+object's storage, tombstones and binding included. If the alarm cannot be set the
+call answers `503` and is retried.
+
 A request runs to completion inside the object without awaiting, so its storage
 reads and writes are atomic for the seat. Storage errors fail closed on the security
 paths: a proof id that cannot be recorded counts as replayed, an unreadable
@@ -63,6 +74,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
+| `seats/erase` | both at once (admin only). Done only when both answer 2xx; Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the

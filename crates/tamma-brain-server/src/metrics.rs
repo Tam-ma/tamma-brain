@@ -17,12 +17,13 @@ use tamma_brain_protocol::admin::{AnalyticsTotals, RouteMetricsSnapshot};
 
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 20] = [
+pub const ROUTES: [&str; 21] = [
     "/healthz",
     "/readyz",
     "/v1/metrics",
     "/v1/devices/register",
     "/v1/devices/revoke",
+    "/v1/seats/erase",
     "/v1/workflows/start",
     "/v1/workflows/next-step",
     "/v1/workflows/respond",
@@ -64,6 +65,7 @@ pub struct Metrics {
     runs_started: AtomicU64,
     children_spawned: AtomicU64,
     devices_revoked: AtomicU64,
+    seats_erased: AtomicU64,
     cell_failures: AtomicU64,
 }
 
@@ -86,6 +88,7 @@ impl Metrics {
             runs_started: AtomicU64::new(0),
             children_spawned: AtomicU64::new(0),
             devices_revoked: AtomicU64::new(0),
+            seats_erased: AtomicU64::new(0),
             cell_failures: AtomicU64::new(0),
         }
     }
@@ -114,6 +117,9 @@ impl Metrics {
 
     pub fn device_revoked(&self) {
         self.devices_revoked.fetch_add(1, Relaxed);
+    }
+    pub fn seat_erased(&self) {
+        self.seats_erased.fetch_add(1, Relaxed);
     }
     pub fn cell_failure(&self) {
         self.cell_failures.fetch_add(1, Relaxed);
@@ -224,6 +230,11 @@ impl Metrics {
                 "tamma_brain_devices_revoked_total",
                 &self.devices_revoked,
                 "Devices revoked.",
+            ),
+            (
+                "tamma_brain_seats_erased_total",
+                &self.seats_erased,
+                "Seats erased by the admin (account deletion).",
             ),
             (
                 "tamma_brain_cell_failures_total",

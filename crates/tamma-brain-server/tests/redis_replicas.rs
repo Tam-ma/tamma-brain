@@ -152,6 +152,40 @@ async fn redis_outage_fails_closed_and_flips_readiness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seat_erase_on_one_replica_takes_effect_on_all_and_retries_on_outage() {
+    let m = MockRedis::start().expect("mock");
+    let (ha, hb) = replicas(&m);
+    let ca = ha.client("tenant-z", "seat-1").await;
+    let body = json!({"tenant_id": "tenant-z", "seat_id": "seat-1"});
+
+    // Redis down: the erase is not confirmed, so the caller retries.
+    m.set_failing(true);
+    let r = hb
+        .admin(Method::POST, "/v1/seats/erase", Some(body.clone()))
+        .await;
+    assert!(r.status.is_server_error(), "{}: {}", r.status, r.body);
+    m.set_failing(false);
+    assert_eq!(ca.start("issue-to-pr").await.status, StatusCode::OK);
+
+    let r = hb.admin(Method::POST, "/v1/seats/erase", Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["erased"], true);
+    let r = ca.start("issue-to-pr").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    assert!(ca.register().await.status.is_client_error());
+    // No active-device hash is left for the seat; its tombstones expire.
+    let names = m.key_names();
+    assert!(!names
+        .iter()
+        .any(|k| k.ends_with("{tenant-z/seat-1}:active")));
+    let tomb = names
+        .iter()
+        .find(|k| k.ends_with("{tenant-z/seat-1}:revoked"))
+        .expect("tombstones");
+    assert!(m.pttl(tomb).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_cell_lifecycle_propagates_across_replicas() {
     let m = MockRedis::start().expect("mock");
     let (ha, hb) = cell_replicas(&m);

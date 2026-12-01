@@ -238,3 +238,135 @@ async fn pack_backend_pins_pool_on_start() {
     // Owner surface continues normally.
     assert_eq!(cur.step(&desktop, receipt(&["plan"])).await.0, "execute");
 }
+
+const ERASE: &str = "/v1/seats/erase";
+
+#[tokio::test]
+async fn admin_erase_removes_every_device_and_none_can_come_back() {
+    let h = Harness::new();
+    let desktop = h.client("tenant-e", "seat-1").await;
+    let laptop = second_device(&desktop, "dev-laptop").await;
+    let neighbour = h.client("tenant-e", "seat-2").await;
+    let run = laptop.start("issue-to-pr").await;
+    assert_eq!(run.status, StatusCode::OK);
+    let cur = Cursor::from_start(&run);
+
+    let r = h
+        .admin(
+            Method::POST,
+            ERASE,
+            Some(json!({"tenant_id": "tenant-e", "seat_id": "seat-1"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body, json!({"erased": true}));
+
+    // Both devices are gone at once, and their runs cannot be resumed.
+    for c in [&desktop, &laptop] {
+        assert_eq!(
+            c.start("issue-to-pr").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let r = laptop
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // A still-valid bearer cannot re-enrol an erased device or enrol a new
+    // one.
+    assert_eq!(desktop.register().await.status, StatusCode::FORBIDDEN);
+    let mut fresh = h.unregistered("tenant-e", "seat-1", SeatTier::Pro, true);
+    fresh.device_id = "dev-new".into();
+    let r = fresh.register().await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    // Another seat of the same tenant is untouched.
+    assert_eq!(neighbour.start("issue-to-pr").await.status, StatusCode::OK);
+
+    // Repeating, or erasing a seat never seen, is a success.
+    for seat in ["seat-1", "seat-never"] {
+        let r = h
+            .admin(
+                Method::POST,
+                ERASE,
+                Some(json!({"tenant_id": "tenant-e", "seat_id": seat})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{seat}: {}", r.body);
+        assert_eq!(r.body["erased"], true);
+    }
+
+    let text = String::from_utf8(h.get("/v1/metrics").await.raw).expect("utf8");
+    assert!(text.contains("tamma_brain_seats_erased_total 3"), "{text}");
+    let mut erased = Vec::new();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        erased = h
+            .audit
+            .events()
+            .into_iter()
+            .filter(|e| e.kind == AuditKind::SeatErased)
+            .collect();
+        if erased.len() >= 3 {
+            break;
+        }
+    }
+    assert_eq!(erased.len(), 3);
+    assert_eq!(
+        (erased[0].tenant_id.as_str(), erased[0].seat_id.as_str()),
+        ("tenant-e", "seat-1")
+    );
+    assert_eq!(erased[0].detail, "seat_erased");
+}
+
+#[tokio::test]
+async fn erased_seat_state_is_purged_after_the_grace_period() {
+    let h = Harness::new();
+    let c = h.client("tenant-g", "seat-1").await;
+    let r = h
+        .admin(
+            Method::POST,
+            ERASE,
+            Some(json!({"tenant_id": "tenant-g", "seat_id": "seat-1"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    h.advance(tamma_brain_core::auth::SEAT_ERASE_GRACE_MS);
+    assert_eq!(h.state.auth.devices.purge_erased(h.now()), 1);
+    // The seat is unknown now: a new account with a fresh bearer may enrol.
+    let mut again = h.unregistered("tenant-g", "seat-1", SeatTier::Pro, true);
+    again.device_id = c.device_id.clone();
+    assert_eq!(again.register().await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn seat_erase_is_admin_only_and_validates_ids() {
+    let h = Harness::new();
+    let victim = h.client("tenant-x", "seat-1").await;
+    let body = json!({"tenant_id": "tenant-x", "seat_id": "seat-1"});
+
+    // A seat bearer, even with its device's DPoP proof, is refused.
+    let r = victim.post(ERASE, body.clone()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    let r = victim.raw_post(ERASE, body.clone(), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(victim.start("issue-to-pr").await.status, StatusCode::OK);
+
+    // Malformed ids are a 400; missing ids and unknown fields are refused
+    // by the JSON extractor.
+    for bad in [
+        json!({"tenant_id": "tenant-x", "seat_id": "../seat-1"}),
+        json!({"tenant_id": "a b", "seat_id": "seat-1"}),
+        json!({"tenant_id": "", "seat_id": "seat-1"}),
+    ] {
+        let r = h.admin(Method::POST, ERASE, Some(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    for bad in [
+        json!({"tenant_id": "tenant-x"}),
+        json!({"tenant_id": "tenant-x", "seat_id": "seat-1", "device_id": "d"}),
+    ] {
+        let r = h.admin(Method::POST, ERASE, Some(bad.clone())).await;
+        assert!(r.status.is_client_error(), "{bad}: {}", r.status);
+    }
+    assert_eq!(victim.start("issue-to-pr").await.status, StatusCode::OK);
+}

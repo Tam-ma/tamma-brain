@@ -207,6 +207,18 @@ impl Watermarker {
             .cloned()
     }
 
+    /// Drop every ledger entry of a seat (seat erasure). Returns how many.
+    pub fn forget_seat(&self, tenant: &str, seat: &str) -> usize {
+        let mut n = 0;
+        self.ledger.retain(|_, v| {
+            let before = v.len();
+            v.retain(|a| !(a.tenant_id == tenant && a.seat_id == seat));
+            n += before - v.len();
+            !v.is_empty()
+        });
+        n
+    }
+
     /// Drop ledger entries older than `cutoff_ms` (persist via the audit sink first).
     pub fn purge_before(&self, cutoff_ms: u64) {
         self.ledger.retain(|_, v| {
@@ -316,6 +328,18 @@ mod tests {
         assert_ne!(a, b);
         let other = Watermarker::generate();
         assert!(other.attribute(&a).is_none());
+    }
+
+    #[test]
+    fn forget_seat_drops_only_that_seats_attributions() {
+        let wm = Watermarker::generate();
+        let (a, _) = wm.embed("t", "seat-1", "stp_1", 1);
+        wm.embed("t", "seat-1", "stp_2", 1);
+        let (b, _) = wm.embed("t", "seat-2", "stp_1", 1);
+        assert_eq!(wm.forget_seat("t", "seat-1"), 2);
+        assert!(wm.attribute(&a).is_none());
+        assert!(wm.attribute(&b).is_some());
+        assert_eq!(wm.forget_seat("t", "seat-1"), 0);
     }
 
     #[test]

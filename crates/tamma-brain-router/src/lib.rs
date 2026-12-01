@@ -11,6 +11,7 @@
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
+//! | `seats/erase` (admin) | both at once; done only if both erased; see [`pick_erase`] |
 //! | anything else | Hetzner |
 //!
 //! **Fail open.** The router must never be the reason a request fails. If its
@@ -31,6 +32,8 @@ mod worker_main;
 
 /// Lite seals run tokens with key ids 128–255; Hetzner uses 0–127.
 pub const LITE_MIN_TOKEN_KID: u8 = 128;
+/// Admin seat erasure (account deletion). Sent to both backends.
+pub const ERASE_PATH: &str = "/v1/seats/erase";
 /// The DPoP proof header (`tamma_brain_protocol::DPOP_HEADER`). A revoke
 /// without it is the admin bearer.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -69,7 +72,7 @@ pub fn need(method: &str, path: &str) -> Need {
         | "/v1/workflows/evaluate"
         | "/v1/orc/decide" => Need::RunToken,
         "/v1/workflows/start" | "/v1/devices/register" => Need::SeatTier,
-        "/v1/devices/revoke" => Need::Both,
+        "/v1/devices/revoke" | ERASE_PATH => Need::Both,
         _ => Need::Nothing,
     }
 }
@@ -239,6 +242,35 @@ pub fn pick_revoke(
     }
 }
 
+/// Which answer to a seat erase sent to both backends the caller gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseAnswer {
+    Hetzner,
+    /// At least one engine did not confirm the erase: answer 503 so the
+    /// caller retries (an erase is idempotent).
+    Incomplete,
+}
+
+/// The body sent with [`EraseAnswer::Incomplete`].
+pub const ERASE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":"the erasure did not reach every engine; retry","retry_after_ms":5000}"#;
+
+/// Combine the two answers to a seat erase. `None` means the backend could
+/// not be reached.
+///
+/// An erase is reported done only when **both** engines answered 2xx; the
+/// caller then gets Hetzner's answer. Hetzner's own 4xx refusal (a bad id or
+/// admin credential) stands, as it would without the router. Anything else —
+/// an engine unreachable, a 5xx, or Lite refusing while Hetzner erased — is
+/// `503`, so the caller retries.
+pub fn pick_erase(lite: Option<(u16, &[u8])>, hetzner: Option<(u16, &[u8])>) -> EraseAnswer {
+    let ok = |s: u16| (200..300).contains(&s);
+    match (lite.map(|l| l.0), hetzner.map(|h| h.0)) {
+        (_, Some(h)) if (400..500).contains(&h) => EraseAnswer::Hetzner,
+        (Some(l), Some(h)) if ok(l) && ok(h) => EraseAnswer::Hetzner,
+        _ => EraseAnswer::Incomplete,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +355,8 @@ mod tests {
         assert_eq!(need("POST", "/v1/workflows/start"), Need::SeatTier);
         assert_eq!(need("POST", "/v1/devices/register"), Need::SeatTier);
         assert_eq!(need("POST", "/v1/devices/revoke"), Need::Both);
+        assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);
+        assert_eq!(need("GET", "/v1/seats/erase"), Need::Nothing);
         assert_eq!(need("GET", "/healthz"), Need::Nothing);
         assert_eq!(need("POST", "/v1/admin/packs/publish"), Need::Nothing);
         assert_eq!(need("GET", "/v1/workflows/start"), Need::Nothing);
@@ -357,6 +391,45 @@ mod tests {
         );
         assert_eq!(seat(Some((200, yes)), Some((502, err))), RevokeAnswer::Lite);
         assert_eq!(seat(None, None), RevokeAnswer::Incomplete);
+    }
+
+    #[test]
+    fn erase_is_done_only_when_both_backends_erased() {
+        let yes = br#"{"erased":true}"#.as_slice();
+        let err = br#"{"code":"unauthorized"}"#.as_slice();
+        let boom = br#"internal error"#.as_slice();
+        assert_eq!(
+            pick_erase(Some((200, yes)), Some((200, yes))),
+            EraseAnswer::Hetzner
+        );
+        // Hetzner's refusal stands whatever Lite said.
+        for lite in [None, Some((200, yes)), Some((401, err)), Some((500, boom))] {
+            for h in [400, 401, 403, 404] {
+                assert_eq!(
+                    pick_erase(lite, Some((h, err))),
+                    EraseAnswer::Hetzner,
+                    "lite={lite:?} hetzner={h}"
+                );
+            }
+        }
+        // Anything short of both 2xx must be retried.
+        for (lite, het) in [
+            (None, Some((200, yes))),
+            (Some((500, boom)), Some((200, yes))),
+            (Some((503, boom)), Some((200, yes))),
+            (Some((401, err)), Some((200, yes))),
+            (Some((403, err)), Some((200, yes))),
+            (Some((200, yes)), None),
+            (Some((200, yes)), Some((500, boom))),
+            (Some((200, yes)), Some((503, boom))),
+            (None, None),
+        ] {
+            assert_eq!(
+                pick_erase(lite, het),
+                EraseAnswer::Incomplete,
+                "lite={lite:?} hetzner={het:?}"
+            );
+        }
     }
 
     #[test]

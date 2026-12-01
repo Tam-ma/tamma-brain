@@ -40,6 +40,7 @@ manifests in `deploy/hetzner/`).
 | `GET` | `/healthz`, `/readyz`, `/v1/metrics` | none |
 | `POST` | `/v1/devices/register` | seat bearer + self-signed DPoP |
 | `POST` | `/v1/devices/revoke` | seat bearer + active-device DPoP (own seat), or admin bearer |
+| `POST` | `/v1/seats/erase` | admin bearer only (account deletion; see `docs/CELL-ARCHITECTURE.md`) |
 | `POST` | `/v1/workflows/start` · `/next-step` · `/evaluate` | seat bearer + device DPoP |
 | `POST` | `/v1/orc/decide` | seat bearer + device DPoP |
 | `GET` | `/v1/admin/packs` | admin bearer |

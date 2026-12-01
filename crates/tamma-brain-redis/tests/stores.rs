@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use tamma_brain_core::{
-    auth::{DeviceRegistry, ReplayStore},
+    auth::{DeviceRegistry, ReplayStore, SEAT_ERASE_GRACE_MS},
     cells::{CellDirectory, CellRegistryStore, TenantCellStore},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
     CoreError,
@@ -222,6 +222,51 @@ mod suite {
         assert!(a.devices.get(&tenant, "bad/seat", "d0").is_none());
         assert!(matches!(
             a.devices.register(&tenant, seat2, "bad id", extra, false),
+            Err(CoreError::BadRequest(_))
+        ));
+    }
+
+    /// Seat erasure on one replica is seen by the other; the seat's
+    /// tombstones remain (with a TTL) so nothing can be re-enrolled.
+    pub fn erase_seat(a: &RedisStores, b: &RedisStores) {
+        let tenant = format!("t-{}", hex::encode(rand::random::<[u8; 4]>()));
+        let (seat, other) = ("seat-e", "seat-keep");
+        let d1 = SigningKey::generate(&mut OsRng).verifying_key();
+        let d2 = SigningKey::generate(&mut OsRng).verifying_key();
+        a.devices
+            .register(&tenant, seat, "dev-1", d1, true)
+            .expect("bootstrap");
+        a.devices
+            .register(&tenant, seat, "dev-2", d2, false)
+            .expect("second");
+        b.devices
+            .register(&tenant, other, "dev-1", d1, true)
+            .expect("other seat");
+        assert_eq!(b.devices.erase_seat(&tenant, seat, 0).expect("erase"), 2);
+        assert!(a.devices.get(&tenant, seat, "dev-1").is_none());
+        assert!(a.devices.get(&tenant, seat, "dev-2").is_none());
+        assert!(a.devices.get(&tenant, other, "dev-1").is_some());
+        assert!(matches!(
+            a.devices.register(&tenant, seat, "dev-1", d1, false),
+            Err(CoreError::Forbidden(_))
+        ));
+        // No registration at all while erased, bootstrap or not.
+        for bootstrap in [true, false] {
+            assert!(matches!(
+                a.devices.register(&tenant, seat, "dev-3", d2, bootstrap),
+                Err(CoreError::Forbidden(_))
+            ));
+        }
+        assert!(!a.devices.revoke(&tenant, seat, "dev-1"));
+        // Idempotent, and a seat that never had devices is closed too.
+        assert_eq!(a.devices.erase_seat(&tenant, seat, 0).expect("again"), 0);
+        assert_eq!(a.devices.erase_seat(&tenant, "never", 0).expect("empty"), 0);
+        assert!(matches!(
+            b.devices.register(&tenant, "never", "dev-1", d1, false),
+            Err(CoreError::Forbidden(_))
+        ));
+        assert!(matches!(
+            a.devices.erase_seat(&tenant, "bad/seat", 0),
             Err(CoreError::BadRequest(_))
         ));
     }
@@ -456,6 +501,41 @@ fn idempotency_is_shared_across_replicas() {
 fn devices_are_shared_and_revocation_is_immediate() {
     let (_m, a, b) = mock_pair();
     suite::devices(&a, &b);
+}
+
+#[test]
+fn seat_erasure_is_shared_and_its_tombstones_expire() {
+    let (m, a, b) = mock_pair();
+    suite::erase_seat(&a, &b);
+    let names = m.key_names();
+    // No active hash survives for an erased seat; tombstones carry the grace TTL.
+    assert!(!names.iter().any(|k| k.contains("/seat-e}:active")));
+    let tomb = names
+        .iter()
+        .find(|k| k.ends_with("/seat-e}:revoked"))
+        .expect("tombstones");
+    assert!(m
+        .pttl(tomb)
+        .is_some_and(|t| t > SEAT_ERASE_GRACE_MS - 60_000 && t <= SEAT_ERASE_GRACE_MS));
+    // The untouched seat keeps a persistent active hash.
+    let kept = names
+        .iter()
+        .find(|k| k.ends_with("/seat-keep}:active"))
+        .expect("kept");
+    assert_eq!(m.pttl(kept), None);
+    // After the grace period nothing of the erased seat remains.
+    m.expire_now(tomb);
+    assert!(!m.key_names().iter().any(|k| k.contains("/seat-e}")));
+}
+
+#[test]
+fn seat_erasure_fails_loudly_when_redis_is_down() {
+    let (m, a, _b) = mock_pair();
+    m.set_failing(true);
+    assert!(matches!(
+        a.devices.erase_seat("t", "s", 0),
+        Err(CoreError::Internal(_))
+    ));
 }
 
 #[test]
@@ -822,6 +902,13 @@ fn live_idempotency() {
 fn live_devices() {
     let (a, b) = live().expect("TEST_REDIS_URL");
     suite::devices(&a, &b);
+}
+
+#[test]
+#[ignore = "requires TEST_REDIS_URL"]
+fn live_erase_seat() {
+    let (a, b) = live().expect("TEST_REDIS_URL");
+    suite::erase_seat(&a, &b);
 }
 
 #[test]

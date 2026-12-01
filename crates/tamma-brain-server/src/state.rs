@@ -176,6 +176,7 @@ impl AppState {
                 let now = st.now();
                 st.idem.purge_expired(now);
                 st.auth.dpop.replay_store().purge(now);
+                st.auth.devices.purge_erased(now);
                 st.limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);
                 st.engine

@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EraseSeatResponse",
+  "type": "object",
+  "required": [
+    "erased"
+  ],
+  "properties": {
+    "erased": {
+      "description": "Always `true` on success: the seat's state is erased (or there was none). Repeating the call is safe.",
+      "type": "boolean"
+    }
+  }
+}
