@@ -170,18 +170,24 @@ Elsa Studio is an **internal Tamma platform-team tool** (never customer-facing, 
 per-tenant copies). Connect separate Studio instances to the Desktop pool and SaaS pool so
 workflow changes stay strictly scoped to the intended pool:
 
-1. **Distinct per-pool Elsa Identity keys:** Set different `ELSA_DESKTOP_SIGNING_KEY` and
-   `ELSA_SAAS_SIGNING_KEY` values in `.env`. A Studio admin JWT minted by the Desktop pool
-   cannot authenticate against the SaaS pool, and vice versa.
-2. **Start Studio and the dedicated admin tunnel:**
+1. **Distinct per-pool Elsa Identity secrets (required — no defaults):** Set distinct
+   `ELSA_DESKTOP_SIGNING_KEY` / `ELSA_SAAS_SIGNING_KEY` (>= 32 bytes) and
+   `ELSA_DESKTOP_ADMIN_PASSWORD` / `ELSA_SAAS_ADMIN_PASSWORD` (>= 12 chars) in `.env`
+   (and optionally `ELSA_*_ADMIN_API_KEY`). Cells refuse to start in Production or cell
+   mode with any committed/default signing key, `admin`/`password`, or Elsa's default
+   all-zeros API key. A Studio admin JWT minted by the Desktop pool cannot authenticate
+   against the SaaS pool, and vice versa.
+2. **Start Studio and separate per-pool admin tunnels:**
    ```sh
    docker compose -f deploy/docker-compose.cells.yml \
      --profile shared-stores --profile tunnel \
      --profile studio --profile studio-tunnel up -d
    ```
-   The public client tunnel (`cloudflared`) remains on the `edge` network only and cannot
-   reach cells. The admin tunnel (`cloudflared-studio`) is bound to a separate Cloudflare
-   Zero Trust tunnel gated by **Cloudflare Access** (Tamma platform-team SSO only).
+   The public client tunnel (`cloudflared`) remains on `edge` only and cannot reach cells.
+   Each pool gets its own admin tunnel (`cloudflared-studio-desktop` on `edge` +
+   `cells-desktop`; `cloudflared-studio-saas` on `edge` + `cells-saas`) gated by
+   **Cloudflare Access** (Tamma platform-team SSO only), so neither admin tunnel ever
+   bridges the two pool networks.
 3. **Cloudflare Tunnel routes (with `originRequest.http2Origin: true` for h2c cells):**
    * **Desktop pool (`https://elsa-desktop.tamma.dev`):**
      * `/elsa/*` → `http://desktop-cell-1:8080` (`http2Origin: true`)

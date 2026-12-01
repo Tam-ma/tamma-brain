@@ -41,6 +41,10 @@
     "elsa_instance_id": {
       "type": "string"
     },
+    "expired": {
+      "description": "True when the gateway determined the client's bounded suspension window expired; instructs the cell to terminate the parked instance cleanly (`wait_expired` / `run_expired`) and record `run.finished`.",
+      "type": "boolean"
+    },
     "resume_state": {
       "anyOf": [
         {

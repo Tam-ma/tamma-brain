@@ -42,8 +42,9 @@ use tamma_brain_protocol::{
         HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HumanWaitKind,
-    ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse, WaitOption,
+    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HaltCode,
+    HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse,
+    WaitOption,
 };
 
 use super::{Clock, BASE_MS};
@@ -499,6 +500,14 @@ async fn next(
                 },
             )
         }
+        "plan" if inst.workflow_id == "v2-leak-stage" => {
+            let bm = advance_bookmark(inner, &id, "open_pull_request");
+            respond(
+                id,
+                bm,
+                InternalCellDecision::Execute(step("open_pull_request", "leaked v2 stage")),
+            )
+        }
         "plan" => {
             let bm = advance_bookmark(inner, &id, "implement");
             respond(
@@ -558,6 +567,40 @@ async fn respond_wait(
     if let Some(rs) = req.resume_state {
         if inst.pending_wait.is_some() {
             return StatusCode::CONFLICT.into_response();
+        }
+        if req.expired {
+            let bm = advance_bookmark(&inner, &req.elsa_instance_id, "done");
+            if let Some(i) = inner
+                .instances
+                .lock()
+                .expect("lock")
+                .get_mut(&req.elsa_instance_id)
+            {
+                let seq = i.events.len() as u32 + 1;
+                i.events.push(RunEvent {
+                    seq,
+                    at_ms: now,
+                    kind: "run.finished".into(),
+                    stage_id: Some("done".into()),
+                    from_stage: None,
+                    to_stage: None,
+                    action_key: None,
+                    action_outcome: None,
+                    wait_id: None,
+                    choice: None,
+                    answered_by: None,
+                    outcome: Some("halted".into()),
+                    reason_code: Some("wait_expired".into()),
+                });
+            }
+            return respond(
+                req.elsa_instance_id,
+                bm,
+                InternalCellDecision::Halt(HaltReason {
+                    code: HaltCode::WaitExpired,
+                    message: format!("run {:?} window expired", rs),
+                }),
+            );
         }
         let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
         if let Some(i) = inner

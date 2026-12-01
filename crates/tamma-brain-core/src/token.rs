@@ -229,6 +229,17 @@ impl TokenCodec {
     /// Decrypt, authenticate and check expiry. Any tampering yields
     /// [`CoreError::InvalidRunToken`] without detail.
     pub fn open(&self, sealed: &str, now_ms: u64) -> CoreResult<RunClaims> {
+        let claims = self.open_unchecked_expiry(sealed)?;
+        if now_ms >= claims.expires_at_ms {
+            return Err(CoreError::RunTokenExpired);
+        }
+        Ok(claims)
+    }
+
+    /// Decrypt and authenticate without checking `expires_at_ms`. Callers MUST
+    /// enforce their own deadline (e.g. `run_ttl_ms` for late `resume_state`
+    /// expiry so the parked workflow instance can be terminated cleanly).
+    pub fn open_unchecked_expiry(&self, sealed: &str) -> CoreResult<RunClaims> {
         if sealed.len() > MAX_TOKEN_CHARS {
             return Err(CoreError::InvalidRunToken);
         }
@@ -257,11 +268,7 @@ impl TokenCodec {
                 },
             )
             .map_err(|_| CoreError::InvalidRunToken)?;
-        let claims = decode_claims(&pt).ok_or(CoreError::InvalidRunToken)?;
-        if now_ms >= claims.expires_at_ms {
-            return Err(CoreError::RunTokenExpired);
-        }
-        Ok(claims)
+        decode_claims(&pt).ok_or(CoreError::InvalidRunToken)
     }
 }
 

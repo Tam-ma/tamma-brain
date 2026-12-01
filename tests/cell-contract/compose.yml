@@ -1,11 +1,22 @@
 services:
   desktop-cell-1:
+    ports: ["127.0.0.1:${DESKTOP_CELL_1_PORT:-}:8080"]
+    networks: [smoke]
+    environment:
+      Tamma__ApiUrl: http://dispatch-observer
+      OpenSearch__Enabled: "false"
+  desktop-cell-2:
     ports: ["127.0.0.1::8080"]
     networks: [smoke]
     environment:
       Tamma__ApiUrl: http://dispatch-observer
       OpenSearch__Enabled: "false"
   saas-cell-1:
+    ports: ["127.0.0.1::8080"]
+    networks: [smoke]
+    environment:
+      OpenSearch__Enabled: "false"
+  saas-cell-2:
     ports: ["127.0.0.1::8080"]
     networks: [smoke]
     environment:

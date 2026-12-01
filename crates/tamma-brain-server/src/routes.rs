@@ -521,7 +521,13 @@ async fn respond(
         }
         None => None,
     };
-    let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
+    let claims_res = if req.resume_state.is_some() {
+        st.engine
+            .open_bound_for_resume(&ctx, &req.run_token, now, 24 * 60 * 60_000)
+    } else {
+        st.engine.open_bound(&ctx, &req.run_token, now)
+    };
+    let claims = match claims_res {
         Ok(c) => c,
         Err(e) => {
             if matches!(

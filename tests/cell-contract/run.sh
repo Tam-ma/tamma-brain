@@ -3,25 +3,85 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${TAMMA_CHECKOUT:=../Tamma}"
 export TAMMA_ELSA_SERVER_IMAGE="tamma-elsa:contract-$$"
-docker build -t "$TAMMA_ELSA_SERVER_IMAGE" -f "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" "$TAMMA_CHECKOUT/apps/tamma-elsa"
+PRE_UPGRADE_IMAGE=""
+PRE_UPGRADE_DIR=""
+
 # Compose validates all substitutions, including unused gateway and tunnel services.
 export TAMMA_BRAIN_SEAT_PUBKEYS=unused TAMMA_BRAIN_TOKEN_KEYS=unused TAMMA_BRAIN_WATERMARK_KEY=unused
 export TAMMA_BRAIN_ADMIN_TOKEN_SHA256=unused CLOUDFLARE_TUNNEL_TOKEN=unused
+export CLOUDFLARE_STUDIO_DESKTOP_TUNNEL_TOKEN=unused CLOUDFLARE_STUDIO_SAAS_TUNNEL_TOKEN=unused
 export ELSA_DESKTOP_DB_PASSWORD=desktop_test ELSA_SAAS_DB_PASSWORD=saas_test
-export CELL_KEY_DESKTOP="$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)" CELL_KEY_SAAS="$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)"
-dc=(docker compose -p "cell-contract-$$" -f deploy/docker-compose.cells.yml -f tests/cell-contract/compose.yml)
+export CELL_KEY_DESKTOP="$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)"
+export CELL_KEY_SAAS="$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)"
+export ELSA_DESKTOP_SIGNING_KEY="$(openssl rand -hex 32)"
+export ELSA_SAAS_SIGNING_KEY="$(openssl rand -hex 32)"
+export ELSA_DESKTOP_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+export ELSA_SAAS_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+# Pin desktop-cell-1 to a free localhost port so `docker compose restart desktop-cell-1`
+# preserves the port mapping during the S7 post-restart timer durability test.
+export DESKTOP_CELL_1_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+export CELL_CONTRACT_COMPOSE_PROJECT="cell-contract-$$"
+dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT" -f deploy/docker-compose.cells.yml -f tests/cell-contract/compose.yml)
+
 cleanup() {
-  "${dc[@]}" down -v
-  docker image rm "$TAMMA_ELSA_SERVER_IMAGE" >/dev/null
+  "${dc[@]}" down -v || true
+  docker image rm "$TAMMA_ELSA_SERVER_IMAGE" >/dev/null 2>&1 || true
+  if [[ -n "$PRE_UPGRADE_IMAGE" ]]; then
+    docker image rm "$PRE_UPGRADE_IMAGE" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$PRE_UPGRADE_DIR" && -d "$PRE_UPGRADE_DIR" ]]; then
+    rm -rf "$PRE_UPGRADE_DIR"
+  fi
 }
 trap cleanup EXIT
-"${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 saas-cell-1 || {
-  "${dc[@]}" logs --tail=80 desktop-cell-1 saas-cell-1
+
+docker build -t "$TAMMA_ELSA_SERVER_IMAGE" \
+  -f "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+  "$TAMMA_CHECKOUT/apps/tamma-elsa"
+
+# S1 upgrade check: if the baseline ref (default: main / origin/main) is present in
+# TAMMA_CHECKOUT, seed elsa-desktop-db with the pre-upgrade (#587) image first so the
+# new cells upgrade an existing Postgres DB containing read-only CLR workflow rows.
+BASE_REF="${UPGRADE_BASE_REF:-}"
+if [[ -z "$BASE_REF" ]]; then
+  if git -C "$TAMMA_CHECKOUT" rev-parse --verify main >/dev/null 2>&1; then
+    BASE_REF="main"
+  elif git -C "$TAMMA_CHECKOUT" rev-parse --verify origin/main >/dev/null 2>&1; then
+    BASE_REF="origin/main"
+  fi
+fi
+
+if [[ -n "$BASE_REF" && "${SKIP_UPGRADE_CHECK:-0}" != "1" ]]; then
+  echo ">>> S1 upgrade check: seeding elsa-desktop-db from baseline ref '$BASE_REF'..."
+  PRE_UPGRADE_DIR="$(mktemp -d)"
+  PRE_UPGRADE_IMAGE="tamma-elsa:pre-upgrade-$$"
+  git -C "$TAMMA_CHECKOUT" archive "$BASE_REF" apps/tamma-elsa | tar -x -C "$PRE_UPGRADE_DIR"
+  docker build -t "$PRE_UPGRADE_IMAGE" \
+    -f "$PRE_UPGRADE_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+    "$PRE_UPGRADE_DIR/apps/tamma-elsa"
+  TAMMA_ELSA_SERVER_IMAGE="$PRE_UPGRADE_IMAGE" "${dc[@]}" up -d --wait --wait-timeout 180 desktop-cell-1 || {
+    "${dc[@]}" logs --tail=80 desktop-cell-1
+    exit 1
+  }
+  sleep 2
+  "${dc[@]}" rm -sf desktop-cell-1
+  echo ">>> Baseline '$BASE_REF' seeded; upgrading DB with two #588 Desktop cells + two SaaS cells..."
+fi
+
+# S2 multi-cell check: start BOTH cells per pool concurrently against the shared pool DBs.
+"${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2 || {
+  "${dc[@]}" logs --tail=80 desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
   exit 1
 }
+
 export DESKTOP_CELL_URL="http://$("${dc[@]}" port desktop-cell-1 8080)"
+export DESKTOP_CELL_2_URL="http://$("${dc[@]}" port desktop-cell-2 8080)"
 export SAAS_CELL_URL="http://$("${dc[@]}" port saas-cell-1 8080)"
-cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored
+export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
+
+cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
+
 # nginx writes every access to stdout. Any request to the dispatch mediator is a failure.
 access_log=$("${dc[@]}" logs dispatch-observer)
 if grep -E '"[A-Z]+ /' <<<"$access_log"; then

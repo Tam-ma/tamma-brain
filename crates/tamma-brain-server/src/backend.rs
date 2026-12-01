@@ -221,6 +221,9 @@ const MAX_STEP_RETRIES: u8 = 10;
 const MAX_FINDINGS: usize = 32;
 const MAX_MESSAGE_CHARS: usize = 1_000;
 
+/// Stages introduced in protocol v2 that v1 clients must NEVER receive.
+const V2_ONLY_STAGES: &[&str] = &["push", "open_pull_request", "open_pr", "merge"];
+
 /// Configuration for [`ElsaCellBackend`].
 pub struct ElsaCellSettings {
     /// Pooled client from [`build_cell_http_client`].
@@ -247,7 +250,8 @@ impl ElsaCellSettings {
             desktop_key: None,
             saas_key: None,
             step_ttl_ms: 60 * 60_000,
-            suspension_ttl_ms: 30 * 60_000,
+            // Aligned with `step_ttl_ms` so a client-suspended resume window matches the step lifetime.
+            suspension_ttl_ms: 60 * 60_000,
             run_ttl_ms: 24 * 60 * 60_000,
             max_response_bytes: 1024 * 1024,
         }
@@ -540,6 +544,10 @@ impl ElsaCellBackend {
         let bookmark = resp.bookmark_token;
         match resp.decision {
             InternalCellDecision::Execute(step) => {
+                // Full v1 gating (defense-in-depth): v1 clients must NEVER receive v2 delivery stages.
+                if !is_v2 && V2_ONLY_STAGES.contains(&step.stage_id.as_str()) {
+                    return Err(upstream("cell returned a v2-only stage for a v1 run"));
+                }
                 next.flags &= !FLAG_AWAITING_HUMAN;
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
@@ -594,9 +602,12 @@ impl ElsaCellBackend {
                     bookmark_token: bookmark,
                     stage_id: wait.stage_id.clone(),
                 });
-                // Keep the token open through the run TTL so late respond calls
-                // reach the cell and receive the explicit terminal expiry outcome.
-                next.expires_at_ms = next.run_started_ms.saturating_add(self.s.run_ttl_ms);
+                // Clamp wait expiry to the run TTL so a late wait never outlives its token,
+                // and keep the token open through the run TTL so late respond calls receive
+                // the explicit terminal expiry outcome.
+                let run_deadline = next.run_started_ms.saturating_add(self.s.run_ttl_ms);
+                next.expires_at_ms = run_deadline;
+                let clamped_expires_at_ms = wait.expires_at_ms.min(run_deadline);
                 let stage = wait.stage_id.clone();
                 let options = wait
                     .options
@@ -618,7 +629,7 @@ impl ElsaCellBackend {
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
                     options,
                     action_key: wait.action_key,
-                    expires_at_ms: wait.expires_at_ms,
+                    expires_at_ms: clamped_expires_at_ms,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -645,6 +656,10 @@ impl ElsaCellBackend {
                 self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
             }
             InternalCellDecision::NotDelivered => {
+                // Full v1 gating: v1 clients must NEVER receive v2-only `not_delivered`.
+                if !is_v2 {
+                    return Err(upstream("cell returned not_delivered for a v1 run"));
+                }
                 let summary = RunSummary {
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
@@ -988,7 +1003,7 @@ impl ElsaCellBackend {
         {
             return Err(CoreError::BadRequest("answer too long".into()));
         }
-        let (wait_id, choice) = if let Some(rs) = req.resume_state {
+        let (wait_id, choice, expired) = if req.resume_state.is_some() {
             if req.wait_id.is_some() || req.choice.is_some() {
                 return Err(CoreError::BadRequest(
                     "resume_state must not be combined with wait_id or choice".into(),
@@ -999,29 +1014,12 @@ impl ElsaCellBackend {
                     "run is awaiting human response; supply wait_id and choice",
                 ));
             }
-            if now_ms >= claims.issued_at_ms.saturating_add(self.s.suspension_ttl_ms)
-                || now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms)
-            {
-                let mut next = claims;
-                next.step_seq = next.step_seq.saturating_add(1);
-                let code = if next.is_v2() {
-                    HaltCode::WaitExpired
-                } else {
-                    HaltCode::RunExpired
-                };
-                let d = Decision::Halt(HaltReason {
-                    code,
-                    message: format!(
-                        "run {} window expired",
-                        match rs {
-                            tamma_brain_protocol::ResumeState::Suspended => "suspension",
-                            tamma_brain_protocol::ResumeState::Interrupted => "interruption",
-                        }
-                    ),
-                });
-                return self.terminal(next, FLAG_HALTED, d, now_ms);
-            }
-            (None, None)
+            // Forward suspension expiry to the cell so the parked Elsa instance terminates cleanly
+            // and records `run.finished` rather than remaining parked forever.
+            let expired = now_ms >= claims.issued_at_ms.saturating_add(self.s.suspension_ttl_ms)
+                || now_ms >= claims.expires_at_ms
+                || now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms);
+            (None, None, expired)
         } else {
             if !claims.is_awaiting_human() {
                 return Err(CoreError::Conflict("run is not awaiting human response"));
@@ -1034,7 +1032,7 @@ impl ElsaCellBackend {
             if !is_valid_id(w) || !is_valid_id(c) {
                 return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
             }
-            (Some(w.to_string()), Some(c.to_string()))
+            (Some(w.to_string()), Some(c.to_string()), false)
         };
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let body = InternalCellRespondRequest {
@@ -1050,6 +1048,7 @@ impl ElsaCellBackend {
                 .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
             answered_by: req.answered_by,
             resume_state: req.resume_state,
+            expired,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(

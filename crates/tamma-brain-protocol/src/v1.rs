@@ -1162,6 +1162,10 @@ pub mod internal {
         pub step: InternalStep,
     }
 
+    fn is_false(b: &bool) -> bool {
+        !*b
+    }
+
     /// Resume a human-wait bookmark or a client-suspended/interrupted run.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellRespondRequest {
@@ -1179,6 +1183,11 @@ pub mod internal {
         pub answered_by: Option<AnsweredBy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resume_state: Option<ResumeState>,
+        /// True when the gateway determined the client's bounded suspension
+        /// window expired; instructs the cell to terminate the parked instance
+        /// cleanly (`wait_expired` / `run_expired`) and record `run.finished`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub expired: bool,
     }
 
     /// Query run/stage events recorded on the cell for an owned instance.
