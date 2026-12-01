@@ -148,6 +148,11 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad("invalid child summary"));
     }
+    if let Some(key) = &r.action_key {
+        if !is_valid_id(key) || key.len() > 64 {
+            return Err(bad("invalid action_key"));
+        }
+    }
     Ok(())
 }
 

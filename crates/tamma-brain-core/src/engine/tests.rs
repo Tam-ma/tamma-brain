@@ -55,6 +55,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         review_approved: Some(true),
         notes: None,
         child_summaries: vec![],
+        action_outcome: None,
+        action_key: None,
     }
 }
 
@@ -70,6 +72,8 @@ fn failed() -> StepReceipt {
         review_approved: None,
         notes: None,
         child_summaries: vec![],
+        action_outcome: None,
+        action_key: None,
     }
 }
 
@@ -133,6 +137,7 @@ fn kind(d: &Decision) -> &'static str {
         Decision::Escalate(_) => "escalate",
         Decision::Halt(_) => "halt",
         Decision::SpawnSubWorkflows(_) => "spawn_sub_workflows",
+        Decision::AwaitHuman(_) => "await_human",
     }
 }
 

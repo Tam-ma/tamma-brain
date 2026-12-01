@@ -38,6 +38,7 @@ fn op_name(op: Op) -> &'static str {
     match op {
         Op::Start => "start",
         Op::NextStep => "next",
+        Op::Respond => "respond",
     }
 }
 

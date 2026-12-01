@@ -35,13 +35,15 @@ use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
     internal::{
-        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEvaluateRequest,
-        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellStartRequest,
+        InternalAwaitHuman, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
+        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
         InternalChildSpawn, InternalStep, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG,
-        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_START,
+        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
+        PATH_RESPOND, PATH_START,
     },
-    CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, ModelTier, OrcDecideResponse,
-    Role,
+    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HaltCode,
+    HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse,
 };
 
 use super::{Clock, BASE_MS};
@@ -68,6 +70,8 @@ struct Instance {
     bookmark: String,
     stage: String,
     children: Vec<String>,
+    pending_wait: Option<String>,
+    events: Vec<RunEvent>,
 }
 
 struct Inner {
@@ -108,6 +112,8 @@ impl MockCell {
         let app = Router::new()
             .route(PATH_START, post(start))
             .route(PATH_NEXT_STEP, post(next))
+            .route(PATH_RESPOND, post(respond_wait))
+            .route(PATH_EVENTS, post(get_events))
             .route(PATH_EVALUATE, post(evaluate))
             .route(PATH_ORC_DECIDE, post(orc_decide))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
@@ -313,6 +319,7 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
     let n = inner.seq.fetch_add(1, Ordering::Relaxed);
     let id = format!("elsa-{}-{}-{n}", inner.pool.as_str(), inner.cell_id);
     let bookmark = format!("bookmark-{id}-{stage}");
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
     inner.instances.lock().expect("lock").insert(
         id.clone(),
         Instance {
@@ -320,6 +327,22 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             bookmark: bookmark.clone(),
             stage: stage.into(),
             children: vec![],
+            pending_wait: None,
+            events: vec![RunEvent {
+                seq: 1,
+                at_ms: now,
+                kind: "run.started".into(),
+                stage_id: Some(stage.into()),
+                from_stage: None,
+                to_stage: None,
+                action_key: None,
+                action_outcome: None,
+                wait_id: None,
+                choice: None,
+                answered_by: None,
+                outcome: None,
+                reason_code: None,
+            }],
         },
     );
     (id, bookmark)
@@ -396,6 +419,54 @@ async fn next(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let id = req.elsa_instance_id.clone();
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+    if req.receipt.action_outcome == Some(ActionOutcome::NeedsApproval) {
+        let bm = advance_bookmark(inner, &id, &inst.stage);
+        let wait_id = format!("wait-{}-1", inst.stage);
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+            i.pending_wait = Some(wait_id.clone());
+            let seq = i.events.len() as u32 + 1;
+            i.events.push(RunEvent {
+                seq,
+                at_ms: now,
+                kind: "run.awaiting_human".into(),
+                stage_id: Some(inst.stage.clone()),
+                from_stage: None,
+                to_stage: None,
+                action_key: req.receipt.action_key.clone(),
+                action_outcome: None,
+                wait_id: Some(wait_id.clone()),
+                choice: None,
+                answered_by: None,
+                outcome: None,
+                reason_code: None,
+            });
+        }
+        return respond(
+            id,
+            bm,
+            InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+                wait_id,
+                stage_id: inst.stage,
+                kind: HumanWaitKind::ActionApproval,
+                question: "Approve action?".into(),
+                options: vec!["approve".into(), "deny".into()],
+                action_key: req.receipt.action_key,
+                expires_at_ms: now + 60_000,
+            }),
+        );
+    }
+    if req.receipt.action_outcome == Some(ActionOutcome::Denied) {
+        let bm = advance_bookmark(inner, &id, "done");
+        return respond(
+            id,
+            bm,
+            InternalCellDecision::Halt(HaltReason {
+                code: HaltCode::PolicyViolation,
+                message: "action denied".into(),
+            }),
+        );
+    }
     match inst.stage.as_str() {
         "plan" if inst.workflow_id == "fanout-review" => {
             let mut children = Vec::new();
@@ -455,4 +526,104 @@ async fn next(
         }
         _ => StatusCode::CONFLICT.into_response(),
     }
+}
+
+async fn respond_wait(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellRespondRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_RESPOND, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(inst) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if inst.bookmark != req.bookmark_token || inst.pending_wait.as_deref() != Some(&req.wait_id) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+    let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
+    if let Some(i) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get_mut(&req.elsa_instance_id)
+    {
+        i.pending_wait = None;
+        let seq = i.events.len() as u32 + 1;
+        i.events.push(RunEvent {
+            seq,
+            at_ms: now,
+            kind: "run.resumed".into(),
+            stage_id: Some(inst.stage.clone()),
+            from_stage: None,
+            to_stage: None,
+            action_key: None,
+            action_outcome: None,
+            wait_id: Some(req.wait_id.clone()),
+            choice: Some(req.choice.clone()),
+            answered_by: req.answered_by,
+            outcome: None,
+            reason_code: None,
+        });
+    }
+    if req.choice == "deny" {
+        return respond(
+            req.elsa_instance_id,
+            bm,
+            InternalCellDecision::Halt(HaltReason {
+                code: HaltCode::PolicyViolation,
+                message: "denied".into(),
+            }),
+        );
+    }
+    respond(
+        req.elsa_instance_id,
+        bm,
+        InternalCellDecision::Execute(step(&inst.stage, "approved")),
+    )
+}
+
+async fn get_events(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellEventsRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_EVENTS, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(inst) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let events = inst
+        .events
+        .into_iter()
+        .filter(|e| e.seq > req.after_seq)
+        .collect();
+    Json(RunEventsResponse {
+        protocol_version: "v1".into(),
+        run_id: req.run_id,
+        workflow_version: "2.3.0".into(),
+        events,
+    })
+    .into_response()
 }

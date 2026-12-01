@@ -191,6 +191,59 @@
         }
       }
     },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "InternalAwaitHuman": {
+      "description": "Non-terminal human wait payload produced by an Elsa activity.",
+      "type": "object",
+      "required": [
+        "expires_at_ms",
+        "kind",
+        "question",
+        "stage_id",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
     "InternalCellDecision": {
       "oneOf": [
         {
@@ -295,6 +348,24 @@
               "type": "string",
               "enum": [
                 "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalAwaitHuman"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
               ]
             }
           }

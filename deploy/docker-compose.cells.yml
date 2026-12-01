@@ -28,6 +28,16 @@
 #
 #   CLOUDFLARE_TUNNEL_TOKEN=<token from Cloudflare Zero Trust → Tunnels>
 #
+# Optional internal admin-only Elsa Studio (platform team only — separate
+# Studio instance per pool, never exposed to customers): start with
+# `--profile studio` (and `--profile studio-tunnel` with Cloudflare Access):
+#
+#   ELSA_DESKTOP_SIGNING_KEY=<random >= 32 chars, distinct from saas>
+#   ELSA_SAAS_SIGNING_KEY=<random >= 32 chars, distinct from desktop>
+#   STUDIO_DESKTOP_SERVER_URL=https://elsa-desktop.tamma.dev/elsa/api
+#   STUDIO_SAAS_SERVER_URL=https://elsa-saas.tamma.dev/elsa/api
+#   CLOUDFLARE_STUDIO_TUNNEL_TOKEN=<admin tunnel token behind Cloudflare Access>
+#
 # `tamma-elsa` is the .NET Tamma.ElsaServer image published from Tam-ma/tamma.
 
 name: tamma-cells
@@ -153,6 +163,8 @@ services:
       CELL_ID: desktop-cell-1
       CELL_POOL: desktop
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:-desktop-pool-dev-signing-key-replace-in-prod}
+      Cors__StudioUrl: ${STUDIO_DESKTOP_ORIGIN:-https://elsa-desktop.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-desktop-db:
@@ -166,6 +178,8 @@ services:
       CELL_ID: desktop-cell-2
       CELL_POOL: desktop
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:-desktop-pool-dev-signing-key-replace-in-prod}
+      Cors__StudioUrl: ${STUDIO_DESKTOP_ORIGIN:-https://elsa-desktop.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-desktop-db;Database=elsa;Username=elsa;Password=${ELSA_DESKTOP_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-desktop-db:
@@ -195,6 +209,8 @@ services:
       CELL_ID: saas-cell-1
       CELL_POOL: saas
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:-saas-pool-dev-signing-key-replace-in-prod}
+      Cors__StudioUrl: ${STUDIO_SAAS_ORIGIN:-https://elsa-saas.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-saas-db:
@@ -208,6 +224,8 @@ services:
       CELL_ID: saas-cell-2
       CELL_POOL: saas
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
+      Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:-saas-pool-dev-signing-key-replace-in-prod}
+      Cors__StudioUrl: ${STUDIO_SAAS_ORIGIN:-https://elsa-saas.tamma.dev}
       ConnectionStrings__DefaultConnection: Host=elsa-saas-db;Database=elsa;Username=elsa;Password=${ELSA_SAAS_DB_PASSWORD:?set in .env}
     depends_on:
       elsa-saas-db:
@@ -227,3 +245,41 @@ services:
       POSTGRES_USER: elsa
       POSTGRES_PASSWORD: ${ELSA_SAAS_DB_PASSWORD:?set in .env}
     volumes: [elsa-saas-pg:/var/lib/postgresql/data]
+
+  # ------------------------------------------ Internal admin-only Elsa Studio
+  # Platform team only (never customer-facing). Separate Studio instances target
+  # the Desktop pool and SaaS pool independently; expose only through Cloudflare
+  # Access (`--profile studio --profile studio-tunnel`) or an SSH tunnel.
+  studio-desktop:
+    image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
+    profiles: [studio]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    environment:
+      ELSASERVER__URL: ${STUDIO_DESKTOP_SERVER_URL:-https://elsa-desktop.tamma.dev/elsa/api}
+
+  studio-saas:
+    image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
+    profiles: [studio]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    environment:
+      ELSASERVER__URL: ${STUDIO_SAAS_SERVER_URL:-https://elsa-saas.tamma.dev/elsa/api}
+
+  # Dedicated admin tunnel so the public client tunnel (`cloudflared`) stays on
+  # `edge` only and can never reach cell networks directly. Configure Cloudflare
+  # Access on both hostnames (`elsa-desktop.tamma.dev`, `elsa-saas.tamma.dev`)
+  # with `originRequest.http2Origin: true` for `/elsa/*` -> cell:8080.
+  cloudflared-studio:
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [studio-tunnel]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge, cells-desktop, cells-saas]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_STUDIO_TUNNEL_TOKEN:-}
+    depends_on: [studio-desktop, studio-saas, desktop-cell-1, saas-cell-1]

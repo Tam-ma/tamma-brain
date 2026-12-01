@@ -1,0 +1,52 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RespondRequest",
+  "description": "Client request resuming a run paused on `Decision::AwaitHuman`.",
+  "type": "object",
+  "required": [
+    "choice",
+    "run_token",
+    "wait_id"
+  ],
+  "properties": {
+    "answer": {
+      "description": "Optional short user guidance or answer.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "answered_by": {
+      "description": "Audit-only attribution: `\"auto\"` (Desktop orchestrator within user's automation level) or `\"user\"` (human answered). Accepted identically.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AnsweredBy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "choice": {
+      "description": "Selected option from `AwaitHumanDirective.options`.",
+      "type": "string"
+    },
+    "run_token": {
+      "type": "string"
+    },
+    "wait_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AnsweredBy": {
+      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "type": "string",
+      "enum": [
+        "auto",
+        "user"
+      ]
+    }
+  }
+}

@@ -25,8 +25,8 @@ use tamma_brain_core::{
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
     token::{
-        CellCursor, RunClaims, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED, FLAG_TERMINAL,
-        MAX_PENDING_CHILDREN,
+        CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
+        FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -35,15 +35,17 @@ use tamma_brain_protocol::{
     admin::CellInfo,
     internal::{
         InternalCaller, InternalCellDecision, InternalCellDirectiveResponse,
-        InternalCellEvaluateRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
-        InternalCellStartRequest, InternalChildResult, InternalStep, HEADER_CELL_ID, HEADER_POOL,
-        HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_START,
+        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
+        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
+        InternalChildResult, InternalStep, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG,
+        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
+        PATH_RESPOND, PATH_START,
     },
-    limits as L, CellPool, Decision, EscalationDirective, EvaluateRequest, EvaluateResponse,
-    Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
-    OrcDecideRequest, OrcDecideResponse, RunSummary, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, PROTOCOL_VERSION,
+    limits as L, AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
+    EvaluateResponse, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
+    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunEventsRequest,
+    RunEventsResponse, RunSummary, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
+    StepDirective, SubWorkflowSpawn, PROTOCOL_VERSION,
 };
 use uuid::Uuid;
 
@@ -78,6 +80,22 @@ pub trait WorkflowBackend: Send + Sync {
         req: &'a NextStepRequest,
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<Advanced>>;
+
+    fn respond<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: RunClaims,
+        req: &'a RespondRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>>;
+
+    fn events<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a RunEventsRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<RunEventsResponse>>;
 
     fn evaluate<'a>(
         &'a self,
@@ -137,6 +155,33 @@ impl WorkflowBackend for PackEngineBackend {
             return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
         }
         Box::pin(std::future::ready(self.engine.advance(claims, req, now_ms)))
+    }
+
+    fn respond<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        _claims: RunClaims,
+        _req: &'a RespondRequest,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        Box::pin(std::future::ready(Err(CoreError::Conflict(
+            "human wait responses require the elsa_cells backend",
+        ))))
+    }
+
+    fn events<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        _req: &'a RunEventsRequest,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<RunEventsResponse>> {
+        Box::pin(std::future::ready(Ok(RunEventsResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            run_id: claims.run_id.to_string(),
+            workflow_version: claims.workflow_version.clone(),
+            events: Vec::new(),
+        })))
     }
 
     fn evaluate<'a>(
@@ -487,6 +532,7 @@ impl ElsaCellBackend {
         let bookmark = resp.bookmark_token;
         match resp.decision {
             InternalCellDecision::Execute(step) => {
+                next.flags &= !FLAG_AWAITING_HUMAN;
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -504,6 +550,46 @@ impl ElsaCellBackend {
                     },
                     next_stage_id: Some(stage),
                     watermark_ids: vec![wm],
+                })
+            }
+            InternalCellDecision::AwaitHuman(wait) => {
+                if !is_valid_id(&wait.wait_id)
+                    || !is_valid_id(&wait.stage_id)
+                    || wait.question.chars().count() > L::MAX_QUESTION_CHARS
+                    || wait.options.len() > L::MAX_WAIT_OPTIONS
+                    || wait.options.iter().any(|o| !is_valid_id(o))
+                    || wait.action_key.as_deref().is_some_and(|k| !is_valid_id(k))
+                {
+                    return Err(upstream("cell returned an invalid await_human directive"));
+                }
+                next.flags = FLAG_AWAITING_HUMAN;
+                next.cell = Some(CellCursor {
+                    elsa_instance_id: instance,
+                    bookmark_token: bookmark,
+                    stage_id: wait.stage_id.clone(),
+                });
+                // Keep the token open through the run TTL so late respond calls
+                // reach the cell and receive the explicit terminal expiry outcome.
+                next.expires_at_ms = next.run_started_ms.saturating_add(self.s.run_ttl_ms);
+                let stage = wait.stage_id.clone();
+                let directive = AwaitHumanDirective {
+                    wait_id: wait.wait_id,
+                    step_seq: next.step_seq,
+                    stage_id: wait.stage_id,
+                    kind: wait.kind,
+                    question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
+                    options: wait.options,
+                    action_key: wait.action_key,
+                    expires_at_ms: wait.expires_at_ms,
+                };
+                Ok(Advanced {
+                    response: NextStepResponse {
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        run_token: self.engine.tokens().seal(&next)?,
+                        decision: Decision::AwaitHuman(directive),
+                    },
+                    next_stage_id: Some(stage),
+                    watermark_ids: Vec::new(),
                 })
             }
             InternalCellDecision::Complete => {
@@ -618,6 +704,7 @@ impl ElsaCellBackend {
             ids.push(child_id);
         }
         parent.pending_children = ids;
+        parent.flags &= !FLAG_AWAITING_HUMAN;
         parent.cell = Some(CellCursor {
             elsa_instance_id: instance,
             bookmark_token: bookmark,
@@ -723,6 +810,11 @@ impl ElsaCellBackend {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
         }
+        if claims.is_awaiting_human() {
+            return Err(CoreError::Conflict(
+                "run is awaiting human response; call /v1/workflows/respond",
+            ));
+        }
         let (cell, cursor) = self.pinned_cell(&claims)?;
         if req.step_seq != claims.step_seq
             || !ct_eq(req.stage_id.as_bytes(), cursor.stage_id.as_bytes())
@@ -803,6 +895,93 @@ impl ElsaCellBackend {
         next.pending_children.clear();
         next.issued_at_ms = now_ms;
         self.apply(next, resp, now_ms)
+    }
+
+    async fn respond_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: RunClaims,
+        req: &RespondRequest,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if claims.is_terminal() {
+            return Err(CoreError::Conflict("run already finished"));
+        }
+        if !claims.is_awaiting_human() {
+            return Err(CoreError::Conflict("run is not awaiting human response"));
+        }
+        if !is_valid_id(&req.wait_id) || !is_valid_id(&req.choice) {
+            return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
+        }
+        if req
+            .answer
+            .as_deref()
+            .is_some_and(|a| a.chars().count() > L::MAX_ANSWER_CHARS)
+        {
+            return Err(CoreError::BadRequest("answer too long".into()));
+        }
+        let (cell, cursor) = self.pinned_cell(&claims)?;
+        let body = InternalCellRespondRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            wait_id: req.wait_id.clone(),
+            choice: req.choice.clone(),
+            answer: req
+                .answer
+                .as_deref()
+                .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
+            answered_by: req.answered_by,
+        };
+        let resp: InternalCellDirectiveResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_RESPOND,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await?;
+        let mut next = claims;
+        next.step_seq = next.step_seq.saturating_add(1);
+        next.issued_at_ms = now_ms;
+        next.flags &= !FLAG_AWAITING_HUMAN;
+        self.apply(next, resp, now_ms)
+    }
+
+    async fn events_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        req: &RunEventsRequest,
+        now_ms: u64,
+    ) -> CoreResult<RunEventsResponse> {
+        let (cell, cursor) = self.pinned_cell(claims)?;
+        let body = InternalCellEventsRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            after_seq: req.after_seq,
+        };
+        let mut resp: RunEventsResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_EVENTS,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await?;
+        if resp.events.len() > L::MAX_RUN_EVENTS {
+            return Err(upstream("cell returned too many run events"));
+        }
+        resp.protocol_version = PROTOCOL_VERSION.into();
+        resp.run_id = claims.run_id.to_string();
+        resp.workflow_version = claims.workflow_version.clone();
+        Ok(resp)
     }
 
     async fn evaluate_impl(
@@ -929,6 +1108,26 @@ impl WorkflowBackend for ElsaCellBackend {
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<Advanced>> {
         Box::pin(self.advance_impl(ctx, claims, req, now_ms))
+    }
+
+    fn respond<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: RunClaims,
+        req: &'a RespondRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        Box::pin(self.respond_impl(ctx, claims, req, now_ms))
+    }
+
+    fn events<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: &'a RunClaims,
+        req: &'a RunEventsRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<RunEventsResponse>> {
+        Box::pin(self.events_impl(ctx, claims, req, now_ms))
     }
 
     fn evaluate<'a>(

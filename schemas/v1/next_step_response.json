@@ -19,6 +19,55 @@
     }
   },
   "definitions": {
+    "AwaitHumanDirective": {
+      "description": "Non-terminal human wait directive with question, options and expiry.",
+      "type": "object",
+      "required": [
+        "expires_at_ms",
+        "kind",
+        "question",
+        "stage_id",
+        "step_seq",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
     "Decision": {
       "description": "What the client must do next.",
       "oneOf": [
@@ -109,6 +158,25 @@
               "type": "string",
               "enum": [
                 "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Non-terminal pause: the workflow is suspended on a durable bookmark waiting for the user's answer via `POST /v1/workflows/respond`.",
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/AwaitHumanDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
               ]
             }
           }
@@ -273,6 +341,16 @@
           "type": "string"
         }
       }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
     },
     "ModelTier": {
       "description": "Capability/cost tier for model selection.",

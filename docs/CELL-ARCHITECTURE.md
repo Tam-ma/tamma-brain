@@ -103,13 +103,88 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 |---|---|---|
 | `/internal/brain/v1/workflows/start` | `InternalCellStartRequest` | `InternalCellDirectiveResponse` (decision must be `execute`) |
 | `/internal/brain/v1/workflows/next-step` | `InternalCellNextStepRequest` | `InternalCellDirectiveResponse` |
+| `/internal/brain/v1/workflows/respond` | `InternalCellRespondRequest` | `InternalCellDirectiveResponse` |
+| `/internal/brain/v1/workflows/events` | `InternalCellEventsRequest` | `RunEventsResponse` |
 | `/internal/brain/v1/workflows/evaluate` | `InternalCellEvaluateRequest` | `EvaluateResponse` |
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 
-`InternalCellDecision` is one of `execute(InternalStep)`, `complete`,
-`escalate(EscalationDirective)`, `halt(HaltReason)`, or
+`InternalCellDecision` is one of `execute(InternalStep)`, `await_human(InternalAwaitHuman)`,
+`complete`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or
 `spawn_sub_workflows{stage_id, await_all, children[]}`. Each child carries its own
 `elsa_instance_id`, `bookmark_token` and first `InternalStep`.
+
+### Pause/resume, per-action outcomes, and run events
+
+* **Pause/resume (`POST /v1/workflows/respond`):** When an Elsa workflow needs an approval
+  or decision (question, plan decision, per-action approval, escalation), it suspends on a
+  durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable expiry timer and
+  returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional `action_key`,
+  `question`, stable choice ids in `options`, `expires_at_ms`). The gateway seals
+  `FLAG_AWAITING_HUMAN` into the `run_token`, rejects `next-step` with `409` while paused,
+  and forwards signed `POST /v1/workflows/respond` (same seat/DPoP auth, idempotent) to
+  `/internal/brain/v1/workflows/respond`. Desktop's orchestrator answers either
+  automatically (within the user's automation level, `answered_by: "auto"`) or after asking
+  the user (`answered_by: "user"`). Workflows treat both identically and record
+  `answered_by` for audit only. Expired waits resolve to `halt(run_expired)`.
+* **Per-action outcomes (autonomy dial):** Desktop workflows request the actions they need
+  (`push`, `open_pr`, `merge`). Desktop applies the user's autonomy dial and reports
+  `receipt.action_outcome` (`done`, `needs_approval`, or `denied`) with `receipt.action_key`.
+  `done` advances, `needs_approval` suspends on `await_human`, and `denied` halts cleanly
+  with `halt(policy_violation)`.
+* **Run/stage events (`POST /v1/workflows/events`):** Cells append structured events
+  (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`,
+  `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
+  enforces owning-seat and pool checks (`open_for_read`) before forwarding to the pinned cell.
+
+## Desktop vs. SaaS capability gating & seeding
+
+Both pools run the full `Tamma.ElsaServer` stack (management API, runtime, Postgres
+persistence, Elsa Identity, scheduling, and `WorkflowSeeder`). Pool safety is enforced by
+**capability gating** (`ICellCapabilityPolicy`), not by stripping Elsa:
+
+* In **Desktop cells**, SaaS-only execution capabilities (`GitHubActionsExecutor` /
+  `workflow_dispatch`, `IAgentDispatchService`, `AdlLoopWatchdogService`, orphan recovery,
+  and remote SaaS event drain) are gated off and return typed `CELL.UNSUPPORTED_IN_POOL`
+  results without making outbound network calls.
+* Desktop workflows (`desktop-issue-cycle`, `desktop-subtask`) are defined with
+  JSON-serializable Elsa `[Activity]` nodes and seeded in-process by `WorkflowSeeder` into
+  the pool's Postgres as editable, versioned definitions (`IsReadonly = false`). Studio
+  edits are preserved across restarts (`Tamma:SeedHash`), and in-flight runs remain pinned
+  to the definition version they started on.
+
+## Admin-only Elsa Studio (internal platform tool)
+
+Elsa Studio is an **internal Tamma platform-team tool** (never customer-facing, no
+per-tenant copies). Connect separate Studio instances to the Desktop pool and SaaS pool so
+workflow changes stay strictly scoped to the intended pool:
+
+1. **Distinct per-pool Elsa Identity keys:** Set different `ELSA_DESKTOP_SIGNING_KEY` and
+   `ELSA_SAAS_SIGNING_KEY` values in `.env`. A Studio admin JWT minted by the Desktop pool
+   cannot authenticate against the SaaS pool, and vice versa.
+2. **Start Studio and the dedicated admin tunnel:**
+   ```sh
+   docker compose -f deploy/docker-compose.cells.yml \
+     --profile shared-stores --profile tunnel \
+     --profile studio --profile studio-tunnel up -d
+   ```
+   The public client tunnel (`cloudflared`) remains on the `edge` network only and cannot
+   reach cells. The admin tunnel (`cloudflared-studio`) is bound to a separate Cloudflare
+   Zero Trust tunnel gated by **Cloudflare Access** (Tamma platform-team SSO only).
+3. **Cloudflare Tunnel routes (with `originRequest.http2Origin: true` for h2c cells):**
+   * **Desktop pool (`https://elsa-desktop.tamma.dev`):**
+     * `/elsa/*` → `http://desktop-cell-1:8080` (`http2Origin: true`)
+     * `/*` → `http://studio-desktop:80` (`ELSASERVER__URL=https://elsa-desktop.tamma.dev/elsa/api`)
+   * **SaaS pool (`https://elsa-saas.tamma.dev`):**
+     * `/elsa/*` → `http://saas-cell-1:8080` (`http2Origin: true`)
+     * `/*` → `http://studio-saas:80` (`ELSASERVER__URL=https://elsa-saas.tamma.dev/elsa/api`)
+4. **Authentication:** Unauthenticated requests to `/elsa/api/*` return `401 Unauthorized`.
+   After passing Cloudflare Access, platform admins authenticate to Elsa Identity
+   (`/elsa/api/identity/login`) or present the pool's Elsa admin API key.
+5. **Local / SSH fallback (without Cloudflare):** Configure an additional HTTP/1.1 Kestrel
+   endpoint on loopback (`Kestrel__Endpoints__Admin__Protocols=Http1`,
+   `Kestrel__Endpoints__Admin__Url=http://127.0.0.1:8081`) alongside the internal h2c
+   endpoint (`:8080`), forward port `8081` over SSH, and point a local `Tamma.Studio`
+   instance at `http://localhost:8081/elsa/api`.
 
 ### Service authentication headers
 

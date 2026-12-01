@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RunEventsRequest",
+  "description": "Query run/stage events for a run owned by the authenticated seat.",
+  "type": "object",
+  "required": [
+    "run_token"
+  ],
+  "properties": {
+    "after_seq": {
+      "description": "Return only events with `seq > after_seq`.",
+      "default": 0,
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "run_token": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

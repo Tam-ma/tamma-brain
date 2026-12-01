@@ -39,6 +39,8 @@ pub const FLAG_TERMINAL: u8 = 0b0000_0001;
 pub const FLAG_COMPLETED: u8 = 0b0000_0010;
 pub const FLAG_ESCALATED: u8 = 0b0000_0100;
 pub const FLAG_HALTED: u8 = 0b0000_1000;
+/// Non-terminal pause waiting for human input via `POST /v1/workflows/respond`.
+pub const FLAG_AWAITING_HUMAN: u8 = 0b0001_0000;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
 
@@ -102,6 +104,10 @@ pub struct RunClaims {
 impl RunClaims {
     pub fn is_terminal(&self) -> bool {
         self.flags & FLAG_TERMINAL != 0
+    }
+
+    pub fn is_awaiting_human(&self) -> bool {
+        self.flags & FLAG_AWAITING_HUMAN != 0
     }
 
     pub fn run_id_string(&self) -> String {
