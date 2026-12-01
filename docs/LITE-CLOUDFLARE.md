@@ -178,10 +178,11 @@ and writes the log. The same holds if the sign-in service's `TAMMA_BRAIN_URL` ev
 points at a tunnel or origin hostname instead of `https://brain.tamma.dev`: its
 erases would never complete. That shows up as stuck jobs, not as a silent gap.
 
-**Creating the namespace (owner, once).** The router's `wrangler.toml` ships with
-placeholder ids. Until they are replaced, **Deploy Tamma AI Lite** (`route=on`)
-stops before deploying anything, the weekly restore test fails, and the restore
-runbook's replay step stops. A router deployed by hand without the binding
+**Creating the namespace (owner, once; done).** The namespaces exist and their
+ids are in the router's `wrangler.toml`. If an id is ever reset to a placeholder
+or names a namespace missing from the account, **Deploy Tamma AI Lite**
+(`route=on`) stops before deploying anything, the weekly restore test fails, and
+the restore runbook's replay step stops. A router deployed by hand without the binding
 answers every erase with `503`.
 
 ```sh
