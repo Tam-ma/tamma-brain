@@ -53,9 +53,11 @@ is_old() {
 # trim_rsyslog FILE: drop the lines older than the limit from an rsyslog file
 # that is no longer written (gzip or plain). Ubuntu 24.04's rsyslog starts each
 # line with an RFC 3339 timestamp. Lines are in time order, so everything from
-# the first recent line on is kept. A file left empty is deleted. A file whose
-# first line has no such timestamp (traditional format) is left to the mtime
-# rule. Owner, mode and mtime are preserved.
+# the first recent line on is kept. The file is left whole (to the mtime rule)
+# when its first line has no such timestamp (traditional format), when a line
+# carries a different UTC offset than the first (a DST change would shift the
+# cutoff), or when no line would be kept (the timestamps cannot be trusted for
+# a file the mtime rule kept). Owner, mode and mtime are preserved.
 trim_rsyslog() {
   local f="$1" first ts secs off offs cut tmp
   first=$(zcat -f -- "$f" 2>/dev/null | head -c 65536 | head -n 1)
@@ -64,8 +66,9 @@ trim_rsyslog() {
   secs=$(date -d "$ts" +%s 2>/dev/null) || return 0
   [ "$secs" -lt "$CUTOFF" ] || return 0
   # The cutoff as text in the file's UTC offset, comparable with the first 19
-  # characters of each line. (A DST change inside the file shifts it by 1 h.)
+  # characters of each line. Every timestamped line must carry that offset.
   offs=0
+  off=Z
   case "$ts" in
     *[+-][0-9][0-9]:[0-9][0-9])
       off=${ts: -6}
@@ -75,17 +78,28 @@ trim_rsyslog() {
   esac
   cut=$(date -u -d "@$((CUTOFF + offs))" +%Y-%m-%dT%H:%M:%S)
   tmp=$(mktemp "$f.tamma.XXXXXX") || return 0
-  if ! zcat -f -- "$f" | awk -v c="$cut" \
-    '!keep && /^[0-9][0-9][0-9][0-9]-/ && substr($0, 1, 19) >= c { keep = 1 } keep' >"$tmp"; then
+  # awk exits 3 on a line with another offset; the file is then left whole.
+  if ! zcat -f -- "$f" | awk -v c="$cut" -v o="$off" '
+    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ {
+      t = $1
+      lo = (substr(t, length(t)) == "Z") ? "Z" : substr(t, length(t) - 5)
+      if (lo != o) { bad = 1; exit }
+      if (!keep && substr($0, 1, 19) >= c) keep = 1
+    }
+    keep
+    END { if (bad) exit 3 }' >"$tmp"; then
     rm -f -- "$tmp"
     return 0
   fi
   if [ ! -s "$tmp" ]; then
-    rm -f -- "$tmp" "$f" && echo "deleted $f"
+    rm -f -- "$tmp"
     return 0
   fi
   if [[ "$f" == *.gz ]]; then
-    gzip -9n <"$tmp" >"$tmp.gz" && mv -f -- "$tmp.gz" "$tmp"
+    if ! { gzip -9n <"$tmp" >"$tmp.gz" && mv -f -- "$tmp.gz" "$tmp"; }; then
+      rm -f -- "$tmp" "$tmp.gz"
+      return 0
+    fi
   fi
   chown --reference="$f" -- "$tmp" && chmod --reference="$f" -- "$tmp" \
     && touch -r "$f" -- "$tmp" && mv -f -- "$tmp" "$f" && echo "trimmed $f"
