@@ -55,29 +55,38 @@ so see "After a restore" below.
 2. **Stop the writers.** In `/opt/tamma-brain/deploy`, stop the gateway and the
    cells, and leave the databases and Redis running:
    ```sh
-   docker compose -f docker-compose.cells.yml stop gateway desktop-cell-1 saas-cell-1
+   cd /opt/tamma-brain/deploy
+   dc="docker compose -f docker-compose.cells.yml --profile shared-stores"
+   $dc stop gateway $($dc config --services | grep -E '^(desktop|saas)-cell-')
+   $dc ps   # no gateway or *-cell-* may be running
    ```
-   Use `docker compose ps` for the exact cell service names.
 3. **Restore each Postgres.** Copy the dump to the host, then:
    ```sh
    c=$(docker compose -f docker-compose.cells.yml ps -q elsa-desktop-db)
    docker exec -i "$c" pg_restore -U elsa -d elsa --clean --if-exists --no-owner --exit-on-error < elsa-desktop.pgdump
    ```
    Repeat for `elsa-saas-db` with `elsa-saas.pgdump`.
-4. **Restore Redis.** Remove the AOF so Redis starts from the snapshot. Redis 7
-   with `appendonly yes` and no AOF loads `dump.rdb` and then writes a new AOF
-   from it.
+4. **Restore Redis.** With AOF on, Redis ignores `dump.rdb` and starts empty.
+   So load the snapshot with AOF **off**, turn AOF on live so Redis writes a
+   fresh AOF from that data, then restart normally. The weekly restore test
+   runs exactly these steps.
    ```sh
-   docker compose -f docker-compose.cells.yml stop redis
-   v=$(docker volume ls -q | grep redis-data)
+   $dc stop redis
+   v=tamma-cells_redis-data
    docker run --rm -v "$v:/data" -v "$PWD:/in:ro" alpine sh -c \
      'rm -rf /data/appendonlydir && cp /in/redis.rdb /data/dump.rdb && chown 999:999 /data/dump.rdb'
-   docker compose -f docker-compose.cells.yml --profile shared-stores up -d redis
-   docker compose -f docker-compose.cells.yml logs redis | grep -E 'DB loaded|AOF'
+   docker run -d --name redis-restore --user 999:999 -v "$v:/data" redis:7.4-alpine \
+     redis-server --dir /data --appendonly no
+   docker exec redis-restore redis-cli DBSIZE              # expect the restore test's key count
+   docker exec redis-restore redis-cli CONFIG SET appendonly yes
+   docker exec redis-restore redis-cli INFO persistence | grep -E 'aof_rewrite_in_progress|aof_last_bgrewrite_status'
+   # repeat until aof_rewrite_in_progress:0 and aof_last_bgrewrite_status:ok
+   docker rm -f redis-restore
+   $dc up -d redis
    ```
-   Check the key count against the restore test's figure for that date:
-   `REDISCLI_AUTH=... redis-cli DBSIZE` inside the container. Read the password
-   from `/run/redis/auth.conf`, and never paste it into a shell history.
+   The one-off container has no password and no network ports. Its only
+   network is Docker's default bridge, so remove it as soon as the rewrite is
+   done.
 5. **Start everything** with the normal deploy (**Deploy Hetzner Docker
    Compose**), or with `docker compose ... up -d`. Check `/healthz` and run a
    Desktop probe.
@@ -93,6 +102,9 @@ the host normally enforces. So re-run the sweeps right after a restore:
 
 Until they run, the host holds data past policy. Run them before reopening
 traffic if you can.
+
+Each backup is one R2 upload, so it is limited to about 300 MB. If a dump grows
+near that, switch to multipart uploads (`rclone` or the S3 API).
 
 Seats and devices revoked after the backup was taken come back as active in
 Redis. Re-apply recent revocations from the sign-in service after a Redis
