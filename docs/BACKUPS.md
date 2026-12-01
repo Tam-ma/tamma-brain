@@ -126,9 +126,11 @@ again.
    gateway is still stopped. Lite is not restored (it lives on Cloudflare), so
    only Redis needs it.
 
-   On the trusted machine, with the backup time from step 1, **at least a minute
-   after the gateway stopped** (step 2). A KV listing can lag new writes by up to
-   a minute, and an erase answered just before the stop must be in it:
+   On the trusted machine, with the backup time from step 1, **at least two
+   minutes after the gateway stopped** (step 2). A KV listing can lag new writes
+   by a minute or more, and an erase answered just before the stop must be in it.
+   List it twice, a minute apart; if the counts differ, wait and list again until
+   they match:
    ```sh
    ns=$(scripts/erasure-log-namespace.sh)        # from a tamma-brain checkout
    npx --yes wrangler@4.169.1 kv key list --namespace-id "$ns" --prefix erase/ --remote > erasure-log.json
