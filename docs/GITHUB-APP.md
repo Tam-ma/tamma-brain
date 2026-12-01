@@ -236,7 +236,7 @@ does the other gateway secrets. Names avoid GitHub's reserved `GITHUB_` prefix.
 |---|---|
 | `GH_APP_WEBHOOK_SECRET` | webhook signature check |
 | `GH_APP_WEBHOOK_SECRET_PREVIOUS` (optional) | the old secret, accepted during a rotation |
-| `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | callback (code exchange, token revocation) |
+| `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | install and callback (code exchange, token revocation) |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | app JWTs: bindings, and the slug lookup |
 | `GH_APP_SLUG` (environment variable or secret) | install URL (`github.com/apps/<slug>`); if unset, read once from `GET /app`, which needs the private key |
 
@@ -284,8 +284,12 @@ Then:
    name (the part after `github.com/apps/`).
 4. Run **Actions → Deploy Hetzner Docker Compose** (production). Merges to
    `main` also deploy automatically.
-5. Check the deploy log line `github app configuration` shows
-   `webhook=true oauth=true app_key=true`, or run the checklist below.
+5. Run **Actions → GitHub App smoke test**. It checks the app credentials and
+   slug, sends a signed webhook with a marker through brain.tamma.dev, and
+   checks that the marker is in no log on the host. On the host, the gateway's
+   startup line shows what is configured:
+   `docker compose -f /opt/tamma-brain/deploy/docker-compose.cells.yml logs gateway | grep 'github app configuration'`
+   should show `webhook=true oauth=true app_key=true`.
 6. Make the app public only after the checklist passes.
 
 ## Test checklist (one Tam-ma repo, end to end)
@@ -306,9 +310,8 @@ seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>
 4. **Token revoked.** github.com → Settings → Applications → Authorized GitHub
    Apps: Tamma Desktop shows no active token use after the callback (the
    gateway revoked it).
-5. **Bind.** Get the ids: `gh api repos/Tam-ma/<test-repo> --jq .id` and
-   `gh api orgs/Tam-ma/installation --jq .id` (or the `installation_id` in the
-   callback URL). `POST /v2/github/bindings {"installation_id": …, "repo_id": …}`
+5. **Bind.** `GET /v2/github/installations` → the Tam-ma installation id
+   (also in the callback URL). Repo id: `gh api repos/Tam-ma/<test-repo> --jq .id`. `POST /v2/github/bindings {"installation_id": …, "repo_id": …}`
    → `201`. A repo outside the installation → `404`. A seat of another tenant →
    `403`.
 6. **Events.** Start `GET /v2/events?wait=55`. Open an issue in the test repo,
@@ -331,22 +334,29 @@ seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>
    shows **Connect from Tamma Desktop**.
 10. **Uninstall.** Uninstall the app. The seat gets an `installation`
     `deleted` event; `POST /v2/github/bindings` for it now answers `403`.
-11. **Account deletion.** `POST /v1/seats/erase` (admin) for the test seat
-    removes its queue and bindings: `GET /v2/events` with a new bearer returns
-    no events.
+11. **Account deletion.** `POST /v1/seats/erase` (admin) for the test seat.
+    Its devices are revoked, so its `GET /v2/events` now answers `401`. Its
+    GitHub state is gone: if it made the installation link, another seat of the
+    same tenant gets `{"installation_ids": []}` and `403` on bindings; on the
+    host, `redis-cli --scan --pattern '*:gh:seat:{<tenant>/<seat>}*'` finds
+    nothing.
 
 ## Notes for Tamma Desktop (client side, not in this repo)
 
 * Use `tamma_brain_protocol::github` (`GitHubEvent`, `EventsResponse`,
-  `BindingRequest`, `BindingResponse`, `InstallResponse`, the `PATH_*`
-  constants). JSON Schemas are in `schemas/v1/github_*.json`.
+  `BindingRequest`, `BindingResponse`, `InstallResponse`,
+  `InstallationsResponse`, the `PATH_*` constants). JSON Schemas are in `schemas/v1/github_*.json`.
 * Install: call `GET /v2/github/install` with `Accept: application/json` and
   open `install_url` in the browser. Without that header the gateway answers
   `302`, which an HTTP client may follow on its own. The `state` lasts 10
   minutes.
-* Afterwards Desktop does not learn the `installation_id` from the browser.
-  It can list the user's installations of the app with its own GitHub sign-in
-  (`GET /user/installations`, matching `app_slug`) and then bind repos.
+* Desktop never sees the callback. After the browser flow, call
+  `GET /v2/github/installations` (poll it while the browser is open) to get the
+  linked `installation_id`s, then bind repos. A repo's owner may have several
+  installations: try each until `POST /v2/github/bindings` answers `201`
+  (`404` = not in that installation). Desktop cannot use
+  `GET /user/installations` for this: only the app's own user token can, and
+  the gateway revokes it.
 * Bind every repo open as a project at start-up and once a day; bindings
   lapse after 30 days. `403` means the installation is not connected to this
   account (run the install flow); `404` means the repo is not in the

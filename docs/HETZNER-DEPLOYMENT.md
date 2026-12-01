@@ -62,7 +62,7 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_ID` / `GH_APP_CLIENT_ID` / `GH_APP_CLIENT_SECRET` / `GH_APP_PRIVATE_KEY` | for the GitHub App | App id, OAuth client id and secret, and the app's PEM private key (paste the whole PEM) |
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
 
-   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional repository variable `GH_APP_SLUG` skips the `GET /app` slug lookup.
+   The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
 
 2. Run **Actions → Deploy Hetzner Docker Compose → Run workflow** with `environment: production` and **`bootstrap_host: true`** on the first run.
 3. Subsequent merges to `main` automatically trigger a rollout after `Release image` publishes the new `:sha-<short>` image.
