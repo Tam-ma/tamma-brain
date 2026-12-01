@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 tamma-brain-protocol.workspace = true
-tamma-brain-core.workspace = true
+tamma-brain-core = { workspace = true, features = ["runtime"] }
 tamma-brain-redis.workspace = true
 serde.workspace = true
 serde_json.workspace = true

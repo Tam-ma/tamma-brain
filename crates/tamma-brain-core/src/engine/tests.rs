@@ -1495,3 +1495,33 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
     let wait = await_of(step(&e, &mut run2, blocked));
     assert!(!wait.options.iter().any(|o| o.id == "use_fallback"));
 }
+
+#[test]
+fn use_fallback_is_not_offered_when_the_denied_route_escalates() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    let wf = v["workflows"]
+        .as_array_mut()
+        .expect("wfs")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .expect("wf");
+    let push = wf["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "push")
+        .expect("push");
+    push["on_denied"] = "escalate".into();
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let mut run = issue_to_pr_at_push(&e);
+    step(&e, &mut run, failed());
+    let wait = await_of(step(&e, &mut run, failed()));
+    let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["retry", "abort"]);
+}

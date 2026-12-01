@@ -111,8 +111,9 @@ and carries only `issue-to-pr` and `bugfix-fast`, both `min_protocol: 2`.
   `resume_state` (`suspended` / `interrupted`) for a run the client stopped. An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
-* **Run events** (`POST /v1/workflows/events`) are kept in memory per run by the pack
-  backend, using the same event kinds as Elsa cells.
+* **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.
+  The gateway's pack backend keeps them in memory per process; Lite on Cloudflare keeps
+  them in the seat's Durable Object (see [`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)).
 
 ## Stores
 

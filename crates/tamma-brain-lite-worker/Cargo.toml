@@ -1,0 +1,26 @@
+[package]
+name = "tamma-brain-lite-worker"
+description = "Tamma AI Lite on Cloudflare: front Worker, one Durable Object per seat, packs in R2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Everything Cloudflare-specific only builds for wasm32; a native build of the
+# workspace compiles this crate as an empty library.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tamma-brain-lite.workspace = true
+tamma-brain-core.workspace = true
+tamma-brain-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+worker = "0.9"
+wasm-bindgen = "0.2"

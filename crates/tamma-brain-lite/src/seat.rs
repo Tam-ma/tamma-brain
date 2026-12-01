@@ -1,0 +1,596 @@
+//! One seat's request handler.
+//!
+//! [`SeatService`] is what runs inside the seat's Durable Object. It performs
+//! the same steps, in the same order, as the gateway's axum handlers
+//! (`tamma-brain-server/src/routes.rs` and `extract.rs`): seat bearer,
+//! entitlement, anomaly block, rate limit, device proof, idempotency, the
+//! high-water check, the engine call, then the idempotent store.
+//!
+//! Every piece of state that must survive between requests (devices, used
+//! proof ids, idempotent responses, high-water marks, run events, counters)
+//! lives in the seat's [`SeatStorage`]. A fresh `SeatService` over the same
+//! storage carries on exactly where the last one stopped, which is what lets
+//! any number of Worker isolates and Durable Object restarts serve one seat.
+//! Only the rate limiter and anomaly counters are in memory; losing them on a
+//! restart resets a seat's short-term budget and nothing else.
+
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+use serde::de::DeserializeOwned;
+use tamma_brain_core::{
+    auth::{
+        bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
+        SeatClaims, SeatVerifier,
+    },
+    limits::{AnomalyDetector, RateLimiter, Signal},
+    run_events::{self, RunScopedEvent},
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
+    token::RunClaims,
+    util::{ct_eq, is_valid_id, sha256},
+    CoreError, CoreResult,
+};
+use tamma_brain_protocol::{
+    limits::MAX_BODY_BYTES, EvaluateRequest, NextStepRequest, OrcDecideRequest,
+    RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+};
+
+use crate::{
+    adapters::{SeatDevices, SeatIdempotency, SeatReplay},
+    channel::LitePacks,
+    http::{LiteRequest, LiteResponse},
+    settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS, RUN_TTL_MS},
+    storage::SeatStorage,
+};
+
+const DAY_MS: u64 = 86_400_000;
+const PURGE_EVERY: u64 = 256;
+
+type Res = Result<LiteResponse, CoreError>;
+
+pub struct SeatService<S: SeatStorage> {
+    store: Arc<S>,
+    auth: Authenticator,
+    idem: SeatIdempotency<S>,
+    limiter: RateLimiter,
+    anomaly: AnomalyDetector,
+    admin_token_sha256: Option<[u8; 32]>,
+    daily_run_starts: u32,
+    requests: AtomicU64,
+}
+
+enum RevokeCaller {
+    Admin,
+    Seat(AuthContext),
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
+    serde_json::from_slice(body)
+        .map_err(|e| CoreError::BadRequest(format!("invalid JSON body: {e}")))
+}
+
+fn encode<T: serde::Serialize>(v: &T) -> CoreResult<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|e| CoreError::Internal(e.to_string()))
+}
+
+fn cid_scope(ctx: &AuthContext, sep: &[u8], cid: &str) -> CoreResult<[u8; 16]> {
+    if cid.is_empty() || cid.len() > 128 {
+        return Err(CoreError::BadRequest("invalid client_request_id".into()));
+    }
+    let full = sha256(&[
+        ctx.tenant_id.as_bytes(),
+        b"\0",
+        ctx.seat_id.as_bytes(),
+        sep,
+        cid.as_bytes(),
+    ]);
+    let mut scope = [0u8; 16];
+    scope.copy_from_slice(&full[..16]);
+    Ok(scope)
+}
+
+fn token_error(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+    )
+}
+
+impl<S: SeatStorage> SeatService<S> {
+    pub fn new(store: Arc<S>, settings: &LiteSettings) -> Self {
+        let devices = Arc::new(SeatDevices::new(store.clone(), settings.max_devices));
+        let replay = Arc::new(SeatReplay::new(store.clone()));
+        Self {
+            auth: Authenticator {
+                seats: SeatVerifier::new(
+                    settings.seat_issuer.clone(),
+                    settings.seat_audience.clone(),
+                    settings.seat_keys.clone(),
+                ),
+                devices,
+                dpop: DpopVerifier::with_store(DPOP_MAX_SKEW_MS, replay),
+                // Seat tokens are key-bound (`cnf.jkt`): a stolen bearer can
+                // never enrol a device of its own.
+                bootstrap: BootstrapPolicy::RequireCnf,
+            },
+            idem: SeatIdempotency::new(store.clone(), IDEMPOTENCY_TTL_MS),
+            limiter: RateLimiter::new(settings.rate),
+            anomaly: AnomalyDetector::new(settings.anomaly),
+            admin_token_sha256: settings.admin_token_sha256,
+            daily_run_starts: settings.daily_run_starts,
+            requests: AtomicU64::new(0),
+            store,
+        }
+    }
+
+    pub fn storage(&self) -> &Arc<S> {
+        &self.store
+    }
+
+    /// Serve one request. `packs` is the engine for the current channel.
+    pub fn handle(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> LiteResponse {
+        if self.requests.fetch_add(1, Ordering::Relaxed) % PURGE_EVERY == PURGE_EVERY - 1 {
+            self.store.purge(now, IDEMPOTENCY_TTL_MS, RETENTION_MS);
+        }
+        if req.body.len() > MAX_BODY_BYTES {
+            return LiteResponse::payload_too_large();
+        }
+        if req.method != "POST" {
+            return CoreError::NotFound("route".into()).into();
+        }
+        let res = match req.path.as_str() {
+            "/v1/devices/register" => self.register_device(req, now),
+            "/v1/devices/revoke" => self.revoke_device(req, now),
+            "/v1/workflows/start" => self.start_run(packs, req, now),
+            "/v1/workflows/next-step" => self.next_step(packs, req, now),
+            "/v1/workflows/respond" => self.respond(packs, req, now),
+            "/v1/workflows/events" => self.run_events(packs, req, now),
+            "/v1/workflows/evaluate" => self.evaluate(packs, req, now),
+            "/v1/orc/decide" => self.orc_decide(packs, req, now),
+            _ => Err(CoreError::NotFound("route".into())),
+        };
+        res.unwrap_or_else(LiteResponse::from)
+    }
+
+    // -- authentication ----------------------------------------------------
+
+    fn signal(&self, seat: &str, s: Signal, now: u64) -> CoreResult<()> {
+        self.anomaly
+            .record(seat, s, now)
+            .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })
+    }
+
+    /// The storage serves exactly one seat: the first one it sees.
+    fn bind(&self, tenant: &str, seat: &str) -> CoreResult<()> {
+        let key = seat_key(tenant, seat);
+        match self.store.bound_seat() {
+            None => {
+                self.store.bind_seat(&key);
+                Ok(())
+            }
+            Some(b) if b == key => Ok(()),
+            Some(_) => Err(CoreError::Forbidden("request routed to another seat")),
+        }
+    }
+
+    /// Seat bearer + Lite entitlement + anomaly block + rate limit.
+    fn gate(&self, req: &LiteRequest, now: u64) -> CoreResult<(SeatClaims, String)> {
+        let bearer = bearer_from_header(req.header("authorization"))?;
+        let claims = self.auth.verify_seat(bearer, now)?;
+        // Lite entitlement: the AI flag, any tier. A run started while free
+        // can finish after an upgrade.
+        if !claims.tamma_ai_enabled {
+            return Err(CoreError::EntitlementRequired);
+        }
+        self.bind(&claims.tid, &claims.sub)?;
+        let key = seat_key(&claims.tid, &claims.sub);
+        self.anomaly
+            .check(&key, now)
+            .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })?;
+        self.limiter
+            .check(&key, now)
+            .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })?;
+        Ok((claims, bearer.to_string()))
+    }
+
+    /// Full authentication: seat gate plus the device's DPoP proof.
+    fn authed(&self, req: &LiteRequest, now: u64) -> CoreResult<AuthContext> {
+        let (claims, bearer) = self.gate(req, now)?;
+        match self.auth.verify_device(
+            &claims,
+            &bearer,
+            req.header(DPOP_HEADER),
+            &req.method,
+            &req.path,
+            now,
+        ) {
+            Ok(ctx) => Ok(ctx),
+            Err(e) => {
+                self.signal(
+                    &seat_key(&claims.tid, &claims.sub),
+                    Signal::AuthFailure,
+                    now,
+                )?;
+                Err(e)
+            }
+        }
+    }
+
+    fn revoke_caller(&self, req: &LiteRequest, now: u64) -> CoreResult<RevokeCaller> {
+        if let (Some(expected), Ok(presented)) = (
+            self.admin_token_sha256,
+            bearer_from_header(req.header("authorization")),
+        ) {
+            if ct_eq(&sha256(&[presented.as_bytes()]), &expected) {
+                return Ok(RevokeCaller::Admin);
+            }
+        }
+        self.authed(req, now).map(RevokeCaller::Seat)
+    }
+
+    /// Open a run token for this seat and refuse retired or foreign tokens.
+    fn open(
+        &self,
+        packs: &LitePacks,
+        ctx: &AuthContext,
+        sealed: &str,
+        now: u64,
+        resume: bool,
+    ) -> CoreResult<RunClaims> {
+        let opened = if resume {
+            packs
+                .engine
+                .open_bound_for_resume(ctx, sealed, now, RUN_TTL_MS)
+        } else {
+            packs.engine.open_bound(ctx, sealed, now)
+        };
+        let claims = match opened {
+            Ok(c) => c,
+            Err(e) => {
+                if token_error(&e) {
+                    self.signal(&ctx.seat_key(), Signal::InvalidToken, now)?;
+                }
+                return Err(e);
+            }
+        };
+        if claims.cell.is_some() {
+            // A token from the Elsa backend cannot drive Lite.
+            return Err(CoreError::InvalidRunToken);
+        }
+        if packs.retired.contains(&claims.pack_version) {
+            return Err(CoreError::VersionRetired);
+        }
+        Ok(claims)
+    }
+
+    fn record(&self, events: Vec<RunScopedEvent>, now: u64) {
+        for (run_id, ev) in events {
+            let _ = self.store.event_append(&run_id, &ev, now);
+        }
+    }
+
+    // -- devices -----------------------------------------------------------
+
+    fn register_device(&self, req: &LiteRequest, now: u64) -> Res {
+        let (claims, bearer) = self.gate(req, now)?;
+        let body: RegisterDeviceRequest = parse(&req.body)?;
+        let resp = self.auth.register_device(
+            &claims,
+            &bearer,
+            req.header(DPOP_HEADER),
+            req.header(DPOP_AUTHORIZER_HEADER),
+            &req.method,
+            &req.path,
+            &body,
+            now,
+        )?;
+        Ok(LiteResponse::json(201, &resp))
+    }
+
+    fn revoke_device(&self, req: &LiteRequest, now: u64) -> Res {
+        let caller = self.revoke_caller(req, now)?;
+        let body: RevokeDeviceRequest = parse(&req.body)?;
+        if !is_valid_id(&body.device_id) {
+            return Err(CoreError::BadRequest("invalid device_id".into()));
+        }
+        let (tenant, seat) = match caller {
+            RevokeCaller::Admin => match (body.tenant_id, body.seat_id) {
+                (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => (t, s),
+                _ => {
+                    return Err(CoreError::BadRequest(
+                        "admin revocation requires tenant_id and seat_id".into(),
+                    ))
+                }
+            },
+            RevokeCaller::Seat(ctx) => {
+                let foreign = body
+                    .tenant_id
+                    .as_deref()
+                    .is_some_and(|t| t != ctx.tenant_id)
+                    || body.seat_id.as_deref().is_some_and(|s| s != ctx.seat_id);
+                if foreign {
+                    return Err(CoreError::Forbidden(
+                        "cannot revoke a device of another seat",
+                    ));
+                }
+                (ctx.tenant_id, ctx.seat_id)
+            }
+        };
+        // An admin call may be the first this seat's storage sees.
+        self.bind(&tenant, &seat)?;
+        let revoked = self.auth.devices.revoke(&tenant, &seat, &body.device_id);
+        Ok(LiteResponse::json(200, &RevokeDeviceResponse { revoked }))
+    }
+
+    // -- runs --------------------------------------------------------------
+
+    fn daily_starts(&self, now: u64) -> u32 {
+        let day = now / DAY_MS;
+        self.store
+            .meta_get("day_starts")
+            .and_then(|v| {
+                let (d, n) = v.split_once(':')?;
+                (d.parse::<u64>().ok()? == day).then(|| n.parse().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    fn start_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let seat = ctx.seat_key();
+        let mut body: StartRunRequest = parse(&req.body)?;
+        if let Some(hdr) = req.header(PROTOCOL_VERSION_HEADER) {
+            if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+                return Err(CoreError::BadRequest(
+                    "unsupported x-tamma-protocol-version".into(),
+                ));
+            }
+            match body.protocol_version.as_deref() {
+                None => body.protocol_version = Some(hdr.to_string()),
+                Some(v) if v == hdr => {}
+                Some(_) => {
+                    return Err(CoreError::BadRequest(
+                        "protocol_version in body disagrees with x-tamma-protocol-version header"
+                            .into(),
+                    ))
+                }
+            }
+        }
+        if let Some(v) = body.protocol_version.as_deref() {
+            if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1' or 'v2'".into(),
+                ));
+            }
+        }
+        let fp = sha256(&[&encode(&body)?]);
+        let idem = match &body.client_request_id {
+            Some(cid) => {
+                let key = IdemKey {
+                    scope: cid_scope(&ctx, b"\0", cid)?,
+                    step_seq: 0,
+                    op: Op::Start,
+                };
+                match self.idem.lookup(&key, &fp, now) {
+                    IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+                    IdemOutcome::Conflict => {
+                        return Err(CoreError::Conflict(
+                            "client_request_id reused with a different request",
+                        ))
+                    }
+                    IdemOutcome::Miss => Some(key),
+                }
+            }
+            None => None,
+        };
+        // Free-tier daily cap (UTC day). Replays above do not count.
+        let started_today = self.daily_starts(now);
+        if self.daily_run_starts > 0 && started_today >= self.daily_run_starts {
+            let next_day = (now / DAY_MS + 1) * DAY_MS;
+            return Err(CoreError::RateLimited {
+                retry_after_ms: next_day - now,
+            });
+        }
+        self.signal(&seat, Signal::RunStarted, now)?;
+        let resp = packs.engine.start_run(&ctx, &body, now)?;
+        let out = encode(&resp)?;
+        if let Some(key) = idem {
+            if let IdemOutcome::Hit(existing) =
+                self.idem.store(key, fp, Arc::from(out.clone()), now)
+            {
+                return Ok(LiteResponse::replay(existing.to_vec()));
+            }
+        }
+        self.store.meta_put(
+            "day_starts",
+            &format!("{}:{}", now / DAY_MS, started_today + 1),
+        );
+        self.record(run_events::on_start(&resp, now), now);
+        Ok(LiteResponse::json_bytes(200, out))
+    }
+
+    fn next_step(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let seat = ctx.seat_key();
+        let body: NextStepRequest = parse(&req.body)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let key = IdemKey {
+            scope: *claims.run_id.as_bytes(),
+            step_seq: body.step_seq,
+            op: Op::NextStep,
+        };
+        let fp = sha256(&[&encode(&body)?]);
+        match self.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Conflict => {
+                self.signal(&seat, Signal::OutOfOrder, now)?;
+                return Err(CoreError::Conflict(
+                    "a different receipt was already submitted for this step",
+                ));
+            }
+            IdemOutcome::Miss => {}
+        }
+        if self
+            .idem
+            .high_water(&key.scope)
+            .is_some_and(|h| h >= body.step_seq)
+        {
+            self.signal(&seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep);
+        }
+        let run_id = claims.run_id.to_string();
+        let from = packs.engine.stage_id_of(&claims);
+        let advanced = match packs.engine.advance(claims, &body, now) {
+            Ok(a) => a,
+            Err(e) => {
+                if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+                    self.signal(&seat, Signal::OutOfOrder, now)?;
+                }
+                return Err(e);
+            }
+        };
+        let out = encode(&advanced.response)?;
+        match self.idem.store(key, fp, Arc::from(out.clone()), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "a different receipt was already submitted for this step",
+                ))
+            }
+        }
+        self.record(
+            run_events::on_advance(&run_id, &from, &body, &advanced, now),
+            now,
+        );
+        Ok(LiteResponse::json_bytes(200, out))
+    }
+
+    fn respond(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let seat = ctx.seat_key();
+        let body: RespondRequest = parse(&req.body)?;
+        let fp = sha256(&[&encode(&body)?]);
+        let cid_key = match &body.client_request_id {
+            Some(cid) => {
+                let key = IdemKey {
+                    scope: cid_scope(&ctx, b"\0respond\0", cid)?,
+                    step_seq: 0,
+                    op: Op::Respond,
+                };
+                match self.idem.lookup(&key, &fp, now) {
+                    IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+                    IdemOutcome::Conflict => {
+                        return Err(CoreError::Conflict(
+                            "client_request_id reused with a different request",
+                        ))
+                    }
+                    IdemOutcome::Miss => Some(key),
+                }
+            }
+            None => None,
+        };
+        let claims = self.open(
+            packs,
+            &ctx,
+            &body.run_token,
+            now,
+            body.resume_state.is_some(),
+        )?;
+        let step_seq = claims.step_seq;
+        let key = IdemKey {
+            scope: *claims.run_id.as_bytes(),
+            step_seq,
+            op: Op::Respond,
+        };
+        match self.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Conflict => {
+                self.signal(&seat, Signal::OutOfOrder, now)?;
+                return Err(CoreError::Conflict(
+                    "a different response was already submitted for this wait",
+                ));
+            }
+            IdemOutcome::Miss => {}
+        }
+        if self
+            .idem
+            .high_water(&key.scope)
+            .is_some_and(|h| h >= step_seq)
+        {
+            self.signal(&seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep);
+        }
+        let run_id = claims.run_id.to_string();
+        let from = packs.engine.stage_id_of(&claims);
+        let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
+        let advanced = match packs.engine.respond(claims, &body, now) {
+            Ok(a) => a,
+            Err(e) => {
+                if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+                    self.signal(&seat, Signal::OutOfOrder, now)?;
+                }
+                return Err(e);
+            }
+        };
+        let out = encode(&advanced.response)?;
+        let shared: Arc<[u8]> = Arc::from(out.clone());
+        match self.idem.store(key, fp, shared.clone(), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "a different response was already submitted for this wait",
+                ))
+            }
+        }
+        if let Some(k) = cid_key {
+            let _ = self.idem.store(k, fp, shared, now);
+        }
+        self.record(
+            run_events::on_respond(&run_id, &from, wait_id, &body, &advanced, now),
+            now,
+        );
+        Ok(LiteResponse::json_bytes(200, out))
+    }
+
+    fn run_events(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let body: RunEventsRequest = parse(&req.body)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let run_id = claims.run_id.to_string();
+        Ok(LiteResponse::json(
+            200,
+            &RunEventsResponse {
+                protocol_version: claims.protocol_version().into(),
+                events: self.store.events_after(&run_id, body.after_seq),
+                run_id,
+                workflow_version: claims.workflow_version.clone(),
+            },
+        ))
+    }
+
+    fn evaluate(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let body: EvaluateRequest = parse(&req.body)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        Ok(LiteResponse::json(
+            200,
+            &packs.engine.evaluate(&claims, &body)?,
+        ))
+    }
+
+    fn orc_decide(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let body: OrcDecideRequest = parse(&req.body)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        Ok(LiteResponse::json(
+            200,
+            &packs.engine.orc_decide(&claims, &body)?,
+        ))
+    }
+}

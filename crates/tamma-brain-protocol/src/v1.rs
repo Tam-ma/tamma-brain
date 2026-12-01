@@ -859,6 +859,10 @@ pub enum ErrorCode {
     /// The run is pinned to a workflow version that has been retired.
     #[serde(rename = "WORKFLOW.VERSION_RETIRED")]
     WorkflowVersionRetired,
+    /// The workflow needs a newer protocol than the client speaks (a v1
+    /// client asking for a v2-only workflow). HTTP 426.
+    #[serde(rename = "PROTOCOL.UPDATE_REQUIRED")]
+    ProtocolUpdateRequired,
     /// The run token is pinned to a cell pool other than the caller's surface.
     #[serde(rename = "CELL.POOL_MISMATCH")]
     CellPoolMismatch,

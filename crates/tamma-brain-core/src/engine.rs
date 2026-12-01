@@ -289,6 +289,24 @@ impl Engine {
         }
     }
 
+    /// Stage id the run's token currently points at (empty if its pinned
+    /// pack or stage is no longer known).
+    pub fn stage_id_of(&self, claims: &RunClaims) -> String {
+        self.registry
+            .resolve_pinned(
+                &claims.pack_version,
+                &claims.workflow_id,
+                &claims.workflow_version,
+            )
+            .ok()
+            .and_then(|(_, wf)| {
+                wf.stages
+                    .get(claims.stage_idx as usize)
+                    .map(|s| s.stage_id.clone())
+            })
+            .unwrap_or_default()
+    }
+
     pub fn registry(&self) -> &Arc<PlaybookRegistry> {
         &self.registry
     }
@@ -876,7 +894,12 @@ impl Engine {
         // A deliver action that cannot succeed (e.g. a push with no remote) must
         // not dead-end in `escalated`: offer the stage's denied route, which ends
         // in a local merge or a clear `not_delivered`.
-        if stage.kind == StageKind::Deliver && reason != "action_needs_approval" {
+        // Not offered when the denied route itself escalates: it would only
+        // re-open the same wait.
+        if stage.kind == StageKind::Deliver
+            && reason != "action_needs_approval"
+            && stage.on_denied != Target::Escalate
+        {
             let at = options.len().saturating_sub(1); // keep "abort" last
             options.insert(
                 at,

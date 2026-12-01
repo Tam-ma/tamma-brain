@@ -1,0 +1,67 @@
+//! The stateless front: pick the seat whose storage serves a request.
+//!
+//! The front verifies the seat bearer (so junk never creates storage) and
+//! returns the seat key `tenant/seat`, which names the seat's Durable Object.
+//! The seat service verifies everything again; the front only routes.
+
+use tamma_brain_core::{
+    auth::{bearer_from_header, seat_key, SeatVerifier},
+    util::{ct_eq, is_valid_id, sha256},
+    CoreError,
+};
+use tamma_brain_protocol::{limits::MAX_BODY_BYTES, RevokeDeviceRequest};
+
+use crate::{
+    http::{LiteRequest, LiteResponse},
+    settings::LiteSettings,
+};
+
+pub struct Front {
+    seats: SeatVerifier,
+    admin_token_sha256: Option<[u8; 32]>,
+}
+
+impl Front {
+    pub fn new(settings: &LiteSettings) -> Self {
+        Self {
+            seats: SeatVerifier::new(
+                settings.seat_issuer.clone(),
+                settings.seat_audience.clone(),
+                settings.seat_keys.clone(),
+            ),
+            admin_token_sha256: settings.admin_token_sha256,
+        }
+    }
+
+    /// The seat key for `req`, or the response to send instead.
+    pub fn seat_for(&self, req: &LiteRequest, now_ms: u64) -> Result<String, LiteResponse> {
+        if req.body.len() > MAX_BODY_BYTES {
+            return Err(LiteResponse::payload_too_large());
+        }
+        let bearer = bearer_from_header(req.header("authorization"))?;
+        if req.path == "/v1/devices/revoke" {
+            if let Some(expected) = self.admin_token_sha256 {
+                if ct_eq(&sha256(&[bearer.as_bytes()]), &expected) {
+                    let body: RevokeDeviceRequest = serde_json::from_slice(&req.body)
+                        .map_err(|_| LiteResponse::bad_request("invalid JSON body"))?;
+                    return match (body.tenant_id, body.seat_id) {
+                        (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => {
+                            Ok(seat_key(&t, &s))
+                        }
+                        _ => Err(LiteResponse::bad_request(
+                            "admin revocation requires tenant_id and seat_id",
+                        )),
+                    };
+                }
+            }
+        }
+        let claims = self.seats.verify(bearer, now_ms)?;
+        if !claims.tamma_ai_enabled {
+            return Err(CoreError::EntitlementRequired.into());
+        }
+        if !is_valid_id(&claims.tid) || !is_valid_id(&claims.sub) {
+            return Err(CoreError::Unauthorized("invalid bearer").into());
+        }
+        Ok(seat_key(&claims.tid, &claims.sub))
+    }
+}

@@ -19,6 +19,8 @@ pub enum CoreError {
     EntitlementRequired,
     #[error("workflow version retired")]
     VersionRetired,
+    #[error("this workflow requires protocol_version v2; update the client")]
+    UpdateRequired,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("invalid run token")]
@@ -55,6 +57,7 @@ impl CoreError {
             CoreError::Forbidden(_) => ErrorCode::Forbidden,
             CoreError::EntitlementRequired => ErrorCode::EntitlementTammaAiRequired,
             CoreError::VersionRetired => ErrorCode::WorkflowVersionRetired,
+            CoreError::UpdateRequired => ErrorCode::ProtocolUpdateRequired,
             CoreError::NotFound(_) => ErrorCode::NotFound,
             CoreError::InvalidRunToken => ErrorCode::InvalidRunToken,
             CoreError::RunTokenExpired => ErrorCode::RunTokenExpired,
@@ -83,6 +86,7 @@ impl CoreError {
             | CoreError::PoolMismatch => 403,
             CoreError::NotFound(_) => 404,
             CoreError::VersionRetired => 410,
+            CoreError::UpdateRequired => 426,
             CoreError::StaleStep | CoreError::Conflict(_) => 409,
             CoreError::UnsupportedInPool => 422,
             CoreError::RateLimited { .. } => 429,
