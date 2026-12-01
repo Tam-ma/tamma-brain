@@ -178,3 +178,19 @@ async fn v1_clients_resume_like_elsa_and_never_wait() {
     assert_eq!(r.body["decision"]["kind"], "halt");
     assert_eq!(r.body["decision"]["body"]["code"], "run_expired");
 }
+
+#[tokio::test]
+async fn idle_maintenance_purges_run_events_after_48_hours() {
+    let h = Harness::new();
+    let c = h.client("tenant-p", "seat-1").await;
+    let s = c.start_v2("issue-to-pr").await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    // What the maintenance task calls each tick, with no run started since.
+    assert_eq!(h.state.backend.purge_expired(h.now()), 0);
+    assert_eq!(
+        h.state
+            .backend
+            .purge_expired(h.now() + tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS),
+        1
+    );
+}

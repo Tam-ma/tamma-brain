@@ -285,11 +285,15 @@ goes to the gateway and to Lite, and it succeeds only when both erased the seat
 On the gateway it:
 
 * deletes every device of the seat (its public key included);
-* keeps the device ids, plus an erased-seat marker, as tombstones for one hour
-  (`SEAT_ERASE_GRACE_MS`). In that window no device can be registered for the seat,
-  so a seat bearer issued before the erasure (lifetime ≤ 15 minutes) cannot enrol
-  one. After the hour the tombstones are deleted too: with Redis by a `PX` TTL on
-  the tombstone set, in memory by the maintenance task;
+* keeps the device ids, plus an erased-seat marker, as tombstones for
+  `SEAT_ERASE_GRACE_MS` (1 hour 5 minutes). In that window no device can be
+  registered for the seat, so a seat bearer issued before the erasure cannot enrol
+  one: the verifier refuses any bearer whose `exp - iat` exceeds
+  `MAX_SEAT_BEARER_TTL_S` (3600 s, the issuer's cap in tamma-desktop-web
+  `src/lib/seat.ts`), and the grace period is that plus 5 minutes of clock skew.
+  Raising the issuer's cap requires raising both. After the grace period the
+  tombstones are deleted too: with Redis by a `PX` TTL on the tombstone set, in
+  memory by the maintenance task;
 * drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
   entries on the replica that served the call (these are per-replica memory and
   expire on their own elsewhere: buckets and counters within minutes, ledger
@@ -299,6 +303,13 @@ On the gateway it:
 
 It does not reach: idempotent answers and per-run high-water marks (keyed by run,
 not seat; they expire after 15 minutes and 48 hours by default), the pack engine's
-in-memory run events (keyed by run; 48 hours), audit events already written, and anything an
+in-memory run events (keyed by run; purged by the maintenance task after 48 hours),
+audit events already written, and anything an
 Elsa cell stores (workflow instances and the Desktop event ledger, which carry
 tenant and seat ids). Cell data needs its own erasure path.
+
+The router (`tamma-brain-router`) never sends an erase to one backend alone: any
+router error answers `503`, so a `2xx` always means both engines erased. If its
+Cloudflare route is switched off, the call reaches Hetzner directly, which answers
+`200` with Lite untouched; the runbook for switching the route off must include
+re-running every erase made while it was off.

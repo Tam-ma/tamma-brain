@@ -56,6 +56,9 @@ const PURGE_EVERY: u64 = 256;
 
 type Res = Result<LiteResponse, CoreError>;
 
+/// Admin seat erasure (account deletion).
+pub const ERASE_PATH: &str = "/v1/seats/erase";
+
 pub struct SeatService<S: SeatStorage> {
     store: Arc<S>,
     auth: Authenticator,
@@ -149,7 +152,7 @@ impl<S: SeatStorage> SeatService<S> {
         let res = match req.path.as_str() {
             "/v1/devices/register" => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
-            "/v1/seats/erase" => self.erase_seat(req, now),
+            ERASE_PATH => self.erase_seat(req, now),
             "/v1/workflows/start" => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
@@ -159,6 +162,19 @@ impl<S: SeatStorage> SeatService<S> {
             _ => Err(CoreError::NotFound("route".into())),
         };
         res.unwrap_or_else(LiteResponse::from)
+    }
+
+    /// Serve an admin seat erase ([`ERASE_PATH`]). It needs no packs, so the
+    /// worker calls it before loading the channel: an erase must not depend on
+    /// R2, nor write the channel high-water mark into the seat's storage.
+    pub fn handle_erase(&self, req: &LiteRequest, now: u64) -> LiteResponse {
+        if req.body.len() > MAX_BODY_BYTES {
+            return LiteResponse::payload_too_large();
+        }
+        if req.method != "POST" || req.path != ERASE_PATH {
+            return CoreError::NotFound("route".into()).into();
+        }
+        self.erase_seat(req, now).unwrap_or_else(LiteResponse::from)
     }
 
     // -- authentication ----------------------------------------------------
@@ -355,16 +371,12 @@ impl<S: SeatStorage> SeatService<S> {
         if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
             return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()));
         }
+        // A never-used storage is bound to the seat first, so the erased-seat
+        // marker is written there too (as on Hetzner): a bearer issued before
+        // the erase cannot enrol a first device during the grace period. The
+        // Durable Object's alarm deletes the binding and marker afterwards.
+        self.bind(&body.tenant_id, &body.seat_id)?;
         let key = seat_key(&body.tenant_id, &body.seat_id);
-        match self.store.bound_seat() {
-            Err(_) => return Err(STORAGE_UNAVAILABLE),
-            // Never used: nothing to erase, and nothing is bound or written.
-            Ok(None) => return Ok(LiteResponse::json(200, &EraseSeatResponse { erased: true })),
-            Ok(Some(b)) if b != key => {
-                return Err(CoreError::Forbidden("request routed to another seat"))
-            }
-            Ok(Some(_)) => {}
-        }
         self.auth
             .devices
             .erase_seat(&body.tenant_id, &body.seat_id, now)?;

@@ -128,17 +128,29 @@ fn erase_refuses_a_storage_bound_to_another_seat() {
 }
 
 #[test]
-fn erase_of_an_unused_seat_succeeds_without_binding_it() {
+fn erase_of_an_unused_seat_writes_only_the_marker_and_blocks_enrolment() {
     let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
     let r = to_resp(t.send(erase_request(
         &admin(&t),
         &json!({"tenant_id": "tenant-u", "seat_id": "seat-never"}),
     )));
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["erased"], true);
+    // Only the binding and the opaque erased-seat marker; no channel
+    // high-water mark or other value (the erase never loads packs).
     let st = t.storage("tenant-u/seat-never");
-    assert_eq!(st.bound_seat().expect("read"), None);
-    assert_eq!(st.device_counts(), (0, 0));
+    assert_eq!(
+        st.bound_seat().expect("read").as_deref(),
+        Some("tenant-u/seat-never")
+    );
+    assert_eq!(st.device_counts(), (0, 1));
+    assert!(st.device_is_revoked(tamma_brain_core::auth::ERASED_SEAT_MARKER));
+    assert_eq!(st.meta_get("channel_seq").expect("read"), None);
+    // A bearer issued before the erase cannot enrol a first device.
+    let s = Seat::new(&t, k, "tenant-u", "seat-never");
+    let r = s.register();
+    assert_eq!(r.status, 403, "{}", r.body);
 }
 
 #[test]

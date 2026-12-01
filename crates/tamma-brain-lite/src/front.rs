@@ -39,7 +39,7 @@ impl Front {
             return Err(LiteResponse::payload_too_large());
         }
         let bearer = bearer_from_header(req.header("authorization"))?;
-        if req.path == "/v1/seats/erase" {
+        if req.path == crate::seat::ERASE_PATH {
             // Admin only: a seat bearer never reaches a seat's storage here.
             let Some(expected) = self.admin_token_sha256 else {
                 return Err(CoreError::NotFound("route".into()).into());

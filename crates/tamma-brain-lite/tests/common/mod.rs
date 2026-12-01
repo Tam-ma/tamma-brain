@@ -235,6 +235,10 @@ impl Transport for InProcess {
                 ))
             })
             .clone();
+        // As the worker does: an erase is served before the packs load.
+        if req.path == tamma_brain_lite::seat::ERASE_PATH {
+            return svc.handle_erase(&req, now);
+        }
         svc.handle(&inst.packs, &req, now)
     }
 

@@ -2,6 +2,7 @@
 //!
 //! Fail open: any error in the routing logic, and a broken Lite for a request
 //! Hetzner can also answer, sends the request to Hetzner (see the crate docs).
+//! A seat erase is the exception: any router error answers `503`.
 
 use worker::{
     console_error, event, js_sys, Context, Env, Fetch, Headers, Method, Request, RequestInit,
@@ -9,10 +10,10 @@ use worker::{
 };
 
 use crate::{
-    after_lite, need, pick_erase, pick_revoke, route_by_tier, route_by_token, AfterLite,
-    EraseAnswer, LiteReason, Need, RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY,
-    ERASE_PATH, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY,
-    REVOKE_INCOMPLETE_BODY,
+    after_lite, need, on_router_error, pick_erase, pick_revoke, route_by_tier, route_by_token,
+    AfterLite, EraseAnswer, LiteReason, Need, OnRouterError, RevokeAnswer, Target, DPOP_HEADER,
+    ERASE_INCOMPLETE_BODY, ERASE_PATH, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
+    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -59,17 +60,18 @@ async fn to_lite(
 }
 
 /// Status and body of a backend answer, or `None` if it could not be reached.
-async fn settle(r: Result<Response>) -> Option<(u16, Vec<u8>)> {
+/// `what` names the call in the log ("revoke" or "erase").
+async fn settle(what: &str, r: Result<Response>) -> Option<(u16, Vec<u8>)> {
     match r {
         Ok(mut r) => match r.bytes().await {
             Ok(b) => Some((r.status_code(), b)),
             Err(e) => {
-                console_error!("revoke answer unreadable: {e}");
+                console_error!("{what} answer unreadable: {e}");
                 None
             }
         },
         Err(e) => {
-            console_error!("revoke backend unreachable: {e}");
+            console_error!("{what} backend unreachable: {e}");
             None
         }
     }
@@ -120,7 +122,8 @@ enum Routed {
     RetryErase,
 }
 
-/// Route a buffered request. Any `Err` here also ends at Hetzner.
+/// Route a buffered request. Any `Err` here also ends at Hetzner, except
+/// for a seat erase (see [`on_router_error`]).
 async fn route(
     env: &Env,
     n: Need,
@@ -168,10 +171,27 @@ async fn route(
             // (separate replay stores). No proof means the admin bearer. A
             // seat erase is admin only and is settled by `pick_erase`.
             let admin = headers.get(DPOP_HEADER)?.is_none();
+            let what = if path == ERASE_PATH {
+                "erase"
+            } else {
+                "revoke"
+            };
             let lite_method = method.clone();
             let (l, h) = futures_util::join!(
-                async { settle(to_lite(env, &lite_url, lite_method, headers, body).await).await },
-                async { settle(to_hetzner(upstream, method, headers, Some(body)).await).await },
+                async {
+                    settle(
+                        what,
+                        to_lite(env, &lite_url, lite_method, headers, body).await,
+                    )
+                    .await
+                },
+                async {
+                    settle(
+                        what,
+                        to_hetzner(upstream, method, headers, Some(body)).await,
+                    )
+                    .await
+                },
             );
             if path == ERASE_PATH {
                 let pick = pick_erase(
@@ -233,6 +253,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let upstream = match hetzner_url(&req, &env) {
         Ok(u) => u,
         Err(e) => {
+            if on_router_error(&path) == OnRouterError::RetryErase {
+                console_error!("router error for {path}; 503: {e}");
+                return json(503, ERASE_INCOMPLETE_BODY, Some("5"));
+            }
             console_error!("router error for {path}; passing through: {e}");
             return Fetch::Request(req).send().await;
         }
@@ -265,7 +289,14 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return too_large();
     }
     let headers = req.headers().clone();
-    let body = req.bytes().await?;
+    let body = match req.bytes().await {
+        Ok(b) => b,
+        Err(e) if on_router_error(&path) == OnRouterError::RetryErase => {
+            console_error!("erase body unreadable; 503: {e}");
+            return json(503, ERASE_INCOMPLETE_BODY, Some("5"));
+        }
+        Err(e) => return Err(e),
+    };
     if body.len() > MAX_ROUTED_BODY {
         // No (or a wrong) content-length.
         return too_large();
@@ -275,9 +306,15 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Ok(Routed::Hetzner) => to_hetzner(&upstream, method, &headers, Some(&body)).await,
         Ok(Routed::RetryRevoke) => json(503, REVOKE_INCOMPLETE_BODY, Some("5")),
         Ok(Routed::RetryErase) => json(503, ERASE_INCOMPLETE_BODY, Some("5")),
-        Err(e) => {
-            console_error!("router error for {path}; sending to Hetzner: {e}");
-            to_hetzner(&upstream, method, &headers, Some(&body)).await
-        }
+        Err(e) => match on_router_error(&path) {
+            OnRouterError::RetryErase => {
+                console_error!("router error for {path}; 503: {e}");
+                json(503, ERASE_INCOMPLETE_BODY, Some("5"))
+            }
+            OnRouterError::Hetzner => {
+                console_error!("router error for {path}; sending to Hetzner: {e}");
+                to_hetzner(&upstream, method, &headers, Some(&body)).await
+            }
+        },
     }
 }

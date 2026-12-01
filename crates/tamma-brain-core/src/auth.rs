@@ -218,6 +218,11 @@ impl SeatVerifier {
         if claims.exp.saturating_mul(1000) <= now_ms {
             return Err(CoreError::Unauthorized("bearer expired"));
         }
+        // A bearer may live at most MAX_SEAT_BEARER_TTL_S. A missing `iat`
+        // (0) fails this too. The erased-seat grace period relies on it.
+        if claims.exp.saturating_sub(claims.iat) > MAX_SEAT_BEARER_TTL_S {
+            return Err(BAD);
+        }
         if let Some(nbf) = claims.nbf {
             if nbf.saturating_mul(1000) > now_ms + NBF_LEEWAY_MS {
                 return Err(BAD);
@@ -269,10 +274,24 @@ pub trait DeviceRegistry: Send + Sync {
     }
 }
 
-/// How long an erased seat keeps its device tombstones before they are
-/// deleted too. Longer than any seat bearer's lifetime (≤ 15 minutes), so no
-/// bearer issued before the erasure can enrol a device afterwards.
-pub const SEAT_ERASE_GRACE_MS: u64 = 60 * 60_000;
+/// The longest a seat bearer may live (`exp - iat`), in seconds. The verifier
+/// refuses any bearer above it. It matches the issuer's cap (tamma-desktop-web
+/// `src/lib/seat.ts`, `ttlFromEnv`: 60–3600 s); raising either requires
+/// raising [`SEAT_ERASE_GRACE_MS`] with it.
+pub const MAX_SEAT_BEARER_TTL_S: u64 = 3600;
+
+/// Clock skew allowed between the issuer and the gateway when bounding how
+/// long a pre-erasure bearer can stay valid.
+pub const SEAT_ERASE_CLOCK_SKEW_MS: u64 = 5 * 60_000;
+
+/// How long an erased seat keeps its device tombstones and erased-seat marker
+/// before they are deleted too, on every backend (in-memory, Redis, Lite).
+/// Strictly longer than any seat bearer's lifetime
+/// ([`MAX_SEAT_BEARER_TTL_S`]) plus clock skew, so no bearer issued before the
+/// erasure can enrol a device afterwards.
+pub const SEAT_ERASE_GRACE_MS: u64 = MAX_SEAT_BEARER_TTL_S * 1000 + SEAT_ERASE_CLOCK_SKEW_MS;
+
+const _: () = assert!(SEAT_ERASE_GRACE_MS > MAX_SEAT_BEARER_TTL_S * 1000);
 
 /// Tombstone id that marks a seat as erased. It is not a valid device id
 /// (`!` is outside [`is_valid_id`]), so it cannot collide with one. While it
@@ -892,7 +911,7 @@ mod tests {
             sub: "seat-1".into(),
             tid: "tenant-1".into(),
             exp: exp_s,
-            iat: 0,
+            iat: exp_s.saturating_sub(900),
             nbf: None,
             seat_tier: SeatTier::Pro,
             tamma_ai_enabled: true,
@@ -939,6 +958,28 @@ mod tests {
         assert!(f
             .auth
             .verify_seat(&mint_seat_jwt(&f.issuer, "k1", &wrong_aud), NOW)
+            .is_err());
+    }
+
+    #[test]
+    fn jwt_lifetime_is_capped_for_the_erase_grace_period() {
+        let f = fixture();
+        let mut c = seat(NOW / 1000 + 600);
+        c.iat = c.exp - MAX_SEAT_BEARER_TTL_S;
+        assert!(f
+            .auth
+            .verify_seat(&mint_seat_jwt(&f.issuer, "k1", &c), NOW)
+            .is_ok());
+        c.iat -= 1;
+        assert_eq!(
+            f.auth.verify_seat(&mint_seat_jwt(&f.issuer, "k1", &c), NOW),
+            Err(CoreError::Unauthorized("invalid bearer"))
+        );
+        // A missing `iat` is an unbounded lifetime.
+        c.iat = 0;
+        assert!(f
+            .auth
+            .verify_seat(&mint_seat_jwt(&f.issuer, "k1", &c), NOW)
             .is_err());
     }
 

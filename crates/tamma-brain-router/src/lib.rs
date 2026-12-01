@@ -19,7 +19,8 @@
 //! there by seat tier, the request goes to Hetzner as it would without the
 //! router, and the failure is logged. The one exception is a request carrying
 //! a Lite run token: only Lite can open it, so if Lite is down the caller gets
-//! a clear `503 CELL.UNAVAILABLE` (see [`after_lite`]).
+//! a clear `503 CELL.UNAVAILABLE` (see [`after_lite`]). A seat erase never
+//! fails open either: any router error answers `503` (see [`on_router_error`]).
 //!
 //! Beta accounts are issued `pro`, so they stay on Hetzner (full Elsa) until
 //! the beta ends and they are issued their real tier.
@@ -268,6 +269,29 @@ pub fn pick_erase(lite: Option<(u16, &[u8])>, hetzner: Option<(u16, &[u8])>) -> 
         (_, Some(h)) if (400..500).contains(&h) => EraseAnswer::Hetzner,
         (Some(l), Some(h)) if ok(l) && ok(h) => EraseAnswer::Hetzner,
         _ => EraseAnswer::Incomplete,
+    }
+}
+
+/// What the router does when its own logic fails (an `Err` while routing,
+/// a bad request URL, an unreadable body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnRouterError {
+    /// Fail open: send the request to Hetzner, as without the router.
+    Hetzner,
+    /// Answer `503` with [`ERASE_INCOMPLETE_BODY`]. A seat erase must reach
+    /// both engines; sending it to Hetzner alone could report it done while
+    /// Lite still holds the seat.
+    RetryErase,
+}
+
+/// The fail-open rule, with its one exception: a seat erase never falls back
+/// to a single backend, so a `2xx` from the router always means both engines
+/// erased.
+pub fn on_router_error(path: &str) -> OnRouterError {
+    if path == ERASE_PATH {
+        OnRouterError::RetryErase
+    } else {
+        OnRouterError::Hetzner
     }
 }
 
@@ -520,6 +544,20 @@ mod tests {
         assert_eq!(after_lite(LiteToken, Some(503)), Serve);
         for s in [None, Some(500), Some(502), Some(504)] {
             assert_eq!(after_lite(LiteToken, s), Unavailable, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn router_errors_never_send_an_erase_to_one_backend() {
+        assert_eq!(on_router_error(ERASE_PATH), OnRouterError::RetryErase);
+        for p in [
+            "/v1/devices/revoke",
+            "/v1/workflows/start",
+            "/v1/workflows/next-step",
+            "/v1/seats/erase/",
+            "/health",
+        ] {
+            assert_eq!(on_router_error(p), OnRouterError::Hetzner, "{p}");
         }
     }
 }

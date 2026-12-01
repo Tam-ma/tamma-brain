@@ -39,15 +39,28 @@ Device rows and revocation tombstones are kept for the life of the seat object; 
 proofs, cached answers, high-water marks and run events expire.
 
 **Seat erasure** (`POST /v1/seats/erase`, admin bearer only, for account deletion).
-The front sends it to the seat's object. If the object never served that seat it
-answers `{"erased":true}` without binding or writing anything; if it is bound to
-another seat it answers `403`. Otherwise it deletes every cached answer, high-water
-mark, run, run event, used proof id and named value except the seat binding, turns
-every device into a tombstone with its key cleared, and adds an erased-seat marker
-that refuses any further device registration. It then sets a Durable Object alarm
-for one hour later (longer than any seat bearer lives); the alarm deletes all of the
-object's storage, tombstones and binding included. If the alarm cannot be set the
-call answers `503` and is retried.
+The front sends it to the seat's object, which serves it before loading packs: an
+erase does not depend on R2 and never writes the channel high-water mark. If the
+object is bound to another seat it answers `403`. Otherwise it deletes every cached
+answer, high-water mark, run, run event, used proof id and named value except the
+seat binding, turns every device into a tombstone with its key cleared, and adds an
+erased-seat marker that refuses any further device registration. An object that
+never served the seat stores only the seat binding and that opaque marker, as the
+gateway does, so a bearer issued before the erase cannot enrol a first device. It
+then sets a Durable Object alarm for `SEAT_ERASE_GRACE_MS` (1 hour 5 minutes)
+later; the alarm deletes all of the object's storage, marker, tombstones and
+binding included. If the alarm cannot be set the call answers `503` and is retried.
+
+The grace period must outlive every seat bearer issued before the erase. The
+verifier refuses a bearer whose `exp - iat` exceeds `MAX_SEAT_BEARER_TTL_S`
+(3600 s, the issuer's cap in tamma-desktop-web `src/lib/seat.ts`), and the grace
+period is that plus 5 minutes of clock skew. Raising the issuer's cap requires
+raising both constants in `tamma-brain-core::auth`.
+
+Known gap: the erase does not clear the object's in-memory state outside its
+storage — the pack engine's watermark attribution ledger and the verified-bearer
+cache. They hold no device keys and go when the runtime evicts the object (the
+alarm also drops the cached service).
 
 A request runs to completion inside the object without awaiting, so its storage
 reads and writes are atomic for the seat. Storage errors fail closed on the security

@@ -229,7 +229,7 @@ impl Harness {
                 aud: "tamma-brain".into(),
                 sub: seat.into(),
                 tid: tenant.into(),
-                exp: self.now() / 1000 + 365 * 24 * 3600,
+                exp: self.now() / 1000 + tamma_brain_core::auth::MAX_SEAT_BEARER_TTL_S,
                 iat: self.now() / 1000,
                 nbf: None,
                 seat_tier: tier,
@@ -329,6 +329,27 @@ impl<'a> Client<'a> {
             bearer: self
                 .h
                 .bearer_on(&sc.tid, &sc.sub, sc.seat_tier, sc.tamma_ai_enabled, surface),
+            device: self.device.clone(),
+            device_id: self.device_id.clone(),
+        }
+    }
+
+    /// Same seat, device and surface, with a bearer issued now (as a real
+    /// client refreshes it; a bearer lives at most an hour).
+    pub fn refreshed(&self) -> Client<'a> {
+        let payload = self.bearer.split('.').nth(1).expect("jwt payload");
+        let sc: tamma_brain_core::auth::SeatClaims =
+            serde_json::from_slice(&tamma_brain_core::util::b64d(payload).expect("base64url"))
+                .expect("claims");
+        Client {
+            h: self.h,
+            bearer: self.h.bearer_on(
+                &sc.tid,
+                &sc.sub,
+                sc.seat_tier,
+                sc.tamma_ai_enabled,
+                sc.surface,
+            ),
             device: self.device.clone(),
             device_id: self.device_id.clone(),
         }

@@ -970,6 +970,8 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
 
     // Advance past the 60-min window (still within 24h run_ttl_ms): gateway forwards expired=true to cell.
     t.h.advance(61 * 60_000);
+    // The client refreshes its bearer (it lives at most an hour).
+    let owner = owner.refreshed();
     let hits_before_exp = t.desktop[0].hit_count();
     let v2_expired = owner
         .post(
