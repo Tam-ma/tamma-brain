@@ -4,8 +4,9 @@
 #   production: wrangler deploy                 (no public route; reached through
 #                                                the brain.tamma.dev router)
 #
-# Secrets (never in this file): TOKEN_KEYS, WATERMARK_KEY, and optionally
-# ADMIN_TOKEN_SHA256 — set with `wrangler secret put <NAME> [--env staging]`.
+# Secrets (never in this file): TOKEN_KEYS, WATERMARK_KEY and ADMIN_TOKEN_SHA256
+# (the gateway's admin hash). Production sets them from
+# .github/workflows/deploy-lite.yml; staging uses `wrangler secret put <NAME> --env staging`.
 # Public keys and limits are plain vars below.
 
 name = "tamma-brain-lite"

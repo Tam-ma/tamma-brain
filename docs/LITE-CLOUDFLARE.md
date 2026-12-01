@@ -111,7 +111,9 @@ wrangler r2 object put <bucket>/channels/lite.json --file lite.json --remote
 ```
 
 `tamma-brain-lite-tool check` verifies a channel and its bundles exactly as the
-Worker will. Production packs and keys never live in this repository.
+Worker will. The signed production bundles and channel are public data and live
+in `deploy/lite/r2/` (laid out as in R2), so the deploy workflow can publish them.
+The signing keys never live in this repository.
 
 ## Deploying
 
@@ -123,7 +125,48 @@ Both Workers build with `worker-build` (`cargo install worker-build`) and deploy
 revocations reach both engines).
 
 The staging Lite Worker also trusts a test seat key (`lite-staging-test` in
-`SEAT_PUBKEYS`) so the contract suite can mint seats. Production does not.
+`SEAT_PUBKEYS`) so the contract suite can mint seats. Production does not: the
+deploy workflow generates a fresh key pair per run and trusts it only while the
+contract runs.
+
+### Production (`.github/workflows/deploy-lite.yml`)
+
+Production deploys run only from GitHub Actions, with the org's
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (the account that owns the
+live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
+
+- `route=on`: checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
+  before the channel), deploys Lite with its secrets and the router, records the
+  existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
+  waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
+  then runs the 15-check router contract against `https://brain.tamma.dev`. Any
+  failure or cancellation deletes the route. Lite is redeployed without the
+  contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
+  route that points at another Worker, and refuses to publish an older channel
+  over a newer one in R2.
+- `route=off`: the rollback. Only deletes the route, so traffic goes straight to
+  Hetzner again within a minute.
+
+The workflow runs only from `main`. Runs share one queue, so a `route=off` waits behind a
+running `route=on`: to roll back fast, cancel that run first (cancelling also
+turns the route off), then run `route=off` if the route is still there.
+
+The `production` environment holds `LITE_TOKEN_KEYS`, `LITE_WATERMARK_KEY`,
+`LITE_CONTRACT_ADMIN_TOKEN` and the gateway's
+`TAMMA_BRAIN_ADMIN_TOKEN_SHA256`, which Lite reuses.
+
+**Rotating the admin token** takes two steps, because `GITHUB_TOKEN` cannot write
+secrets in this repo or in tamma-desktop-web:
+
+1. Generate a token locally and, without printing it, set
+   `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` (its SHA-256) and `LITE_CONTRACT_ADMIN_TOKEN`
+   in this repo's `production` environment, and `TAMMA_BRAIN_ADMIN_TOKEN` in
+   tamma-desktop-web's `production` environment.
+2. Redeploy the gateway (**Deploy Hetzner Docker Compose**), the sign-in service
+   (tamma-desktop-web **deploy**, `production`) and Lite (this workflow).
+
+Doing it in one job needs a GitHub App or fine-grained token with
+Secrets and Environments write on both repositories.
 
 ## Contract tests
 
