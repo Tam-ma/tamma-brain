@@ -37,7 +37,11 @@ every night.
   - the Elsa tables exist;
   - Redis loaded the RDB.
 
-  It never contacts production.
+  It never contacts production. It also checks that `pg_restore --clean` works
+  over a populated database, and that Redis keeps the same keys after an
+  AOF-on restart.
+- **Size limit:** each backup is one R2 upload, so it is limited to about 300 MB.
+  If a dump grows near that, switch to multipart uploads (`rclone` or the S3 API).
 
 ## Restoring production
 
@@ -62,7 +66,7 @@ so see "After a restore" below.
    ```
 3. **Restore each Postgres.** Copy the dump to the host, then:
    ```sh
-   c=$(docker compose -f docker-compose.cells.yml ps -q elsa-desktop-db)
+   c=$($dc ps -q elsa-desktop-db)
    docker exec -i "$c" pg_restore -U elsa -d elsa --clean --if-exists --no-owner --exit-on-error < elsa-desktop.pgdump
    ```
    Repeat for `elsa-saas-db` with `elsa-saas.pgdump`.
@@ -102,9 +106,6 @@ the host normally enforces. So re-run the sweeps right after a restore:
 
 Until they run, the host holds data past policy. Run them before reopening
 traffic if you can.
-
-Each backup is one R2 upload, so it is limited to about 300 MB. If a dump grows
-near that, switch to multipart uploads (`rclone` or the S3 API).
 
 Seats and devices revoked after the backup was taken come back as active in
 Redis. Re-apply recent revocations from the sign-in service after a Redis
