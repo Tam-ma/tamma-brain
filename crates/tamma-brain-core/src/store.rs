@@ -80,6 +80,19 @@ pub struct InMemoryIdempotencyStore {
 /// (`run_ttl_ms` is validated per pack; reference packs use ≤ 24 h).
 pub const DEFAULT_HIGH_WATER_TTL_MS: u64 = 48 * 3_600_000;
 
+/// Run data (run events, and on Lite the run rows) is deleted this long after
+/// the run's last activity. The privacy policy promises deletion within 48
+/// hours of a run's last activity; the hour of margin covers the gateway's
+/// maintenance interval and a late or retried Durable Object alarm.
+pub const RUN_DATA_RETENTION_MS: u64 = 47 * 3_600_000;
+
+/// Run data is deleted this long after the run started, however recently it
+/// was active. The policy promises never more than 7 days after the run
+/// starts; the hour of margin is as for [`RUN_DATA_RETENTION_MS`]. A run's
+/// activity already ends within `run_ttl_ms` (≤ 48 h, enforced by pack
+/// validation), so this cap is a backstop that does not depend on the engine.
+pub const RUN_DATA_MAX_AGE_MS: u64 = 7 * 24 * 3_600_000 - 3_600_000;
+
 impl InMemoryIdempotencyStore {
     /// `ttl_ms` bounds cached responses; high-water marks are kept for
     /// [`DEFAULT_HIGH_WATER_TTL_MS`].
@@ -388,24 +401,42 @@ async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &Au
 /// seat first), so lookups are by run id only.
 ///
 /// In-memory and per-replica: events recorded on one replica are not visible
-/// on another.
+/// on another. A run's events are dropped [`RUN_DATA_RETENTION_MS`] after its
+/// last event, or [`RUN_DATA_MAX_AGE_MS`] after its first, whichever is
+/// sooner: hidden from [`list`](Self::list) at once, removed from memory by
+/// the next [`purge_expired`](Self::purge_expired).
 pub struct InMemoryRunEventLog {
-    runs: DashMap<String, (u64, Vec<RunEvent>)>,
+    runs: DashMap<String, LoggedRun>,
     ttl_ms: u64,
+    max_age_ms: u64,
+}
+
+struct LoggedRun {
+    started_ms: u64,
+    updated_ms: u64,
+    events: Vec<RunEvent>,
 }
 
 impl Default for InMemoryRunEventLog {
     fn default() -> Self {
-        Self::new(DEFAULT_HIGH_WATER_TTL_MS)
+        Self::new(RUN_DATA_RETENTION_MS, RUN_DATA_MAX_AGE_MS)
     }
 }
 
 impl InMemoryRunEventLog {
-    pub fn new(ttl_ms: u64) -> Self {
+    /// Drop a run `ttl_ms` after its last event or `max_age_ms` after its
+    /// first.
+    pub fn new(ttl_ms: u64, max_age_ms: u64) -> Self {
         Self {
             runs: DashMap::new(),
             ttl_ms,
+            max_age_ms,
         }
+    }
+
+    fn live(&self, r: &LoggedRun, now_ms: u64) -> bool {
+        now_ms.saturating_sub(r.updated_ms) < self.ttl_ms
+            && now_ms.saturating_sub(r.started_ms) < self.max_age_ms
     }
 
     /// Append `event` (its `seq` is assigned here, 1-based). Events past
@@ -414,33 +445,35 @@ impl InMemoryRunEventLog {
         let mut entry = self
             .runs
             .entry(run_id.to_string())
-            .or_insert_with(|| (now_ms, Vec::new()));
-        let (updated, events) = entry.value_mut();
-        *updated = now_ms;
-        if events.len() < MAX_RUN_EVENTS {
-            event.seq = events.len() as u32 + 1;
-            events.push(event);
+            .or_insert_with(|| LoggedRun {
+                started_ms: now_ms,
+                updated_ms: now_ms,
+                events: Vec::new(),
+            });
+        let run = entry.value_mut();
+        run.updated_ms = now_ms;
+        if run.events.len() < MAX_RUN_EVENTS {
+            event.seq = run.events.len() as u32 + 1;
+            run.events.push(event);
         }
     }
 
     /// Events with `seq > after_seq`.
     pub fn list(&self, run_id: &str, after_seq: u32, now_ms: u64) -> Vec<RunEvent> {
         match self.runs.get(run_id) {
-            Some(e) if now_ms.saturating_sub(e.0) < self.ttl_ms => {
-                e.1.iter()
-                    .filter(|ev| ev.seq > after_seq)
-                    .cloned()
-                    .collect()
-            }
+            Some(r) if self.live(&r, now_ms) => r
+                .events
+                .iter()
+                .filter(|ev| ev.seq > after_seq)
+                .cloned()
+                .collect(),
             _ => Vec::new(),
         }
     }
 
     pub fn purge_expired(&self, now_ms: u64) -> usize {
         let before = self.runs.len();
-        let ttl = self.ttl_ms;
-        self.runs
-            .retain(|_, (updated, _)| now_ms.saturating_sub(*updated) < ttl);
+        self.runs.retain(|_, r| self.live(r, now_ms));
         before - self.runs.len()
     }
 }
@@ -483,6 +516,38 @@ mod tests {
         // ...and evicted only after the high-water retention.
         s.purge_expired(DEFAULT_HIGH_WATER_TTL_MS + 1);
         assert_eq!(s.high_water(&[7; 16]), None);
+    }
+
+    fn run_ev() -> RunEvent {
+        serde_json::from_value(serde_json::json!({
+            "seq": 0, "at_ms": 0, "kind": "run.started"
+        }))
+        .expect("run event")
+    }
+
+    #[test]
+    fn run_events_expire_after_idle_ttl_or_max_age() {
+        // Idle: gone RUN_DATA_RETENTION_MS after the last event.
+        let log = InMemoryRunEventLog::default();
+        log.append("r1", run_ev(), 0);
+        log.append("r1", run_ev(), 1_000);
+        let idle_end = 1_000 + RUN_DATA_RETENTION_MS;
+        assert_eq!(log.list("r1", 0, idle_end - 1).len(), 2);
+        assert_eq!(log.purge_expired(idle_end - 1), 0);
+        assert!(log.list("r1", 0, idle_end).is_empty(), "hidden at once");
+        assert_eq!(log.purge_expired(idle_end), 1);
+
+        // Active: still gone RUN_DATA_MAX_AGE_MS after the first event.
+        let log = InMemoryRunEventLog::default();
+        let mut t = 0;
+        while t < RUN_DATA_MAX_AGE_MS {
+            log.append("r2", run_ev(), t);
+            t += 3_600_000;
+        }
+        assert!(log.list("r2", 0, RUN_DATA_MAX_AGE_MS).is_empty());
+        assert_eq!(log.purge_expired(RUN_DATA_MAX_AGE_MS), 1);
+        const { assert!(RUN_DATA_RETENTION_MS < 48 * 3_600_000) };
+        const { assert!(RUN_DATA_MAX_AGE_MS < 7 * 24 * 3_600_000) };
     }
 
     struct Slow;

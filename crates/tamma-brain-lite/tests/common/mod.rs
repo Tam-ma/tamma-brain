@@ -20,6 +20,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_lite::{
     channel::{bundle_digest, bundle_key, channel_key, sign_channel, Channel},
+    retention::{self, AlarmAction},
     Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
@@ -157,10 +158,14 @@ struct Instance {
 /// Durable Object's storage is), while services, engines, verifiers, caches
 /// and limiters are per instance (as they are per isolate). Requests rotate
 /// across instances, and [`InProcess::restart`] throws every instance away.
+///
+/// Each seat also has the Durable Object's one alarm, kept and fired exactly
+/// as the worker does (see [`InProcess::fire_alarms`]).
 pub struct InProcess {
     pub fixture: Fixture,
     front: Front,
     storages: Mutex<HashMap<String, Arc<MemSeatStorage>>>,
+    alarms: Mutex<HashMap<String, u64>>,
     instances: Mutex<Vec<Arc<Instance>>>,
     n_instances: usize,
     next: AtomicUsize,
@@ -176,6 +181,7 @@ impl InProcess {
             front: Front::new(&fixture.settings),
             fixture,
             storages: Mutex::default(),
+            alarms: Mutex::default(),
             instances: Mutex::default(),
             n_instances: n_instances.max(1),
             next: AtomicUsize::new(0),
@@ -212,6 +218,55 @@ impl InProcess {
     pub fn advance(&self, ms: u64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
+
+    /// The seat's alarm, if set.
+    pub fn alarm(&self, seat: &str) -> Option<u64> {
+        self.alarms.lock().expect("lock").get(seat).copied()
+    }
+
+    fn set_alarm(&self, seat: &str, at: Option<u64>) {
+        let mut a = self.alarms.lock().expect("lock");
+        match at {
+            Some(t) => a.insert(seat.to_string(), t),
+            None => a.remove(seat),
+        };
+    }
+
+    /// Fire every alarm that is due (repeatedly, as the runtime would),
+    /// doing what the worker's `alarm()` does. Returns how many fired.
+    pub fn fire_alarms(&self) -> usize {
+        let mut fired = 0;
+        loop {
+            let now = self.now();
+            let due: Vec<String> = self
+                .alarms
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(_, t)| **t <= now)
+                .map(|(s, _)| s.clone())
+                .collect();
+            if due.is_empty() {
+                return fired;
+            }
+            for seat in due {
+                fired += 1;
+                match retention::on_alarm(self.storage(&seat).as_ref(), now) {
+                    AlarmAction::DeleteAll => {
+                        // `delete_all`: a fresh, unbound storage, and no
+                        // service holding the old one.
+                        self.storages.lock().expect("lock").remove(&seat);
+                        for inst in self.instances.lock().expect("lock").iter() {
+                            inst.services.lock().expect("lock").remove(&seat);
+                        }
+                        self.set_alarm(&seat, None);
+                    }
+                    AlarmAction::SetAt(t) => self.set_alarm(&seat, Some(t)),
+                    AlarmAction::Clear => self.set_alarm(&seat, None),
+                }
+            }
+        }
+    }
 }
 
 impl Transport for InProcess {
@@ -235,11 +290,23 @@ impl Transport for InProcess {
                 ))
             })
             .clone();
-        // As the worker does: an erase is served before the packs load.
+        // As the worker does: an erase is served before the packs load, and
+        // then sets the alarm for the final wipe.
         if req.path == tamma_brain_lite::seat::ERASE_PATH {
-            return svc.handle_erase(&req, now);
+            let resp = svc.handle_erase(&req, now);
+            if resp.status == 200 {
+                let at = retention::erase_due_at(svc.storage().as_ref(), now)
+                    .expect("read")
+                    .expect("erase time recorded");
+                self.set_alarm(&seat, Some(at));
+            }
+            return resp;
         }
-        svc.handle(&inst.packs, &req, now)
+        let resp = svc.handle(&inst.packs, &req, now);
+        if let Some(t) = retention::after_request(svc.storage().as_ref(), self.alarm(&seat), now) {
+            self.set_alarm(&seat, Some(t));
+        }
+        resp
     }
 
     fn now(&self) -> u64 {
