@@ -302,11 +302,16 @@ seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>
 2. **Bad signature.**
    `curl -si -X POST https://brain.tamma.dev/v2/github/webhook -H 'x-github-event: issues' -H 'x-github-delivery: 00000000-0000-0000-0000-000000000000' -d '{}'`
    → `401`.
-3. **Install.** `GET /v2/github/install` with `Accept: application/json` →
-   `200` with `install_url`. Open it, install the app on the Tam-ma account
-   for the test repo, approve the authorization. The browser shows **GitHub
-   connected**. Opening the same callback URL again shows **Couldn't confirm
-   this installation** ("expired or was already used").
+3. **Install.** `GET /v2/github/install` (no `port`, so the code page is
+   used) with `Accept: application/json` → `200` with `install_url`. Open it,
+   install the app on the Tam-ma account for the test repo, approve the
+   authorization. The browser shows **Almost done** with a code
+   `XXXXX-XXXXX`. `GET /v2/github/installations` still shows `[]`.
+   `POST /v2/github/installations {"ticket": "<code>"}` → `200` with the
+   installation id and the repo ids. Opening the same callback URL again shows
+   **Couldn't confirm this installation** ("expired or was already used"); the
+   same code again → `404`. With `?port=<p>` the browser is instead redirected
+   to `http://127.0.0.1:<p>/github/linked?ticket=…`.
 4. **Token revoked.** github.com → Settings → Applications → Authorized GitHub
    Apps: Tamma Desktop shows no active token use after the callback (the
    gateway revoked it).
@@ -345,22 +350,37 @@ seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>
 
 * Use `tamma_brain_protocol::github` (`GitHubEvent`, `EventsResponse`,
   `BindingRequest`, `BindingResponse`, `InstallResponse`,
-  `InstallationsResponse`, the `PATH_*` constants). JSON Schemas are in `schemas/v1/github_*.json`.
-* Install: call `GET /v2/github/install` with `Accept: application/json` and
-  open `install_url` in the browser. Without that header the gateway answers
-  `302`, which an HTTP client may follow on its own. The `state` lasts 10
-  minutes.
-* Desktop never sees the callback. After the browser flow, call
-  `GET /v2/github/installations` (poll it while the browser is open) to get the
-  linked `installation_id`s, then bind repos. A repo's owner may have several
-  installations: try each until `POST /v2/github/bindings` answers `201`
-  (`404` = not in that installation). Desktop cannot use
+  `ConfirmInstallationRequest`, `ConfirmInstallationResponse`,
+  `InstallationsResponse`, the `PATH_*` and `LOOPBACK_PATH` constants). JSON Schemas are in `schemas/v1/github_*.json`.
+* Install:
+  1. Start a loopback listener on `127.0.0.1` (any free port ≥ 1024).
+  2. Call `GET /v2/github/install?port=<port>` with
+     `Accept: application/json`, and open `install_url` in the browser.
+     Without that header the gateway answers `302`, which an HTTP client may
+     follow on its own. The `state` lasts 10 minutes.
+  3. After the install, the browser lands on
+     `http://127.0.0.1:<port>/github/linked?ticket=XXXXX-XXXXX`
+     (`LOOPBACK_PATH`). Answer it with a short "You can close this tab" page.
+  4. Call `POST /v2/github/installations {"ticket": "…"}`. The answer
+     `{"installation_id", "repo_ids"}` names the installation and the repos
+     that may be bound.
+  * If no listener can be started, call `/install` without `port`. The page
+    then shows the code; let the user type it into Desktop, then call the same
+    endpoint. Tell the user never to give the code to anyone.
+  * The ticket works once, for 10 minutes, and only for the seat that
+    started the flow.
+* `GET /v2/github/installations` lists the installations linked to the
+  tenant (any seat's link), for seats that did not run the install themselves.
+  A repo's owner may have several installations: try each until
+  `POST /v2/github/bindings` answers `201`. Desktop cannot use
   `GET /user/installations` for this: only the app's own user token can, and
   the gateway revokes it.
 * Bind every repo open as a project at start-up and once a day; bindings
   lapse after 30 days. `403` means the installation is not connected to this
-  account (run the install flow); `404` means the repo is not in the
-  installation.
+  account (run the install flow). `404` means the repo is not in the
+  installation, or the GitHub user who connected it cannot access it; after
+  that user is given access, they change the installation on GitHub
+  ("Redirect on update" refreshes the list) or connect again.
 * Poll `GET /v2/events` in a loop with the last `cursor`. A DPoP proof is per
   request; the proof's URL is the path without the query.
 * On `gap: true`, and at start-up, reconcile from GitHub with the user's
