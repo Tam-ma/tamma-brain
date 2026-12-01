@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
-//! | `devices/revoke` | both; revoked if either revoked |
+//! | `devices/revoke` | both at once; an admin revoke must succeed on both, a seat revoke on either |
 //! | anything else | Hetzner |
 //!
 //! Beta accounts are issued `pro`, so they stay on Hetzner (full Elsa) until
@@ -24,6 +24,9 @@ mod worker_main;
 
 /// Lite seals run tokens with key ids 128–255; Hetzner uses 0–127.
 pub const LITE_MIN_TOKEN_KID: u8 = 128;
+/// The DPoP proof header (`tamma_brain_protocol::DPOP_HEADER`). A revoke
+/// without it is the admin bearer.
+pub const DPOP_HEADER: &str = "x-tamma-dpop";
 /// Bodies above this are never buffered for routing (both backends cap at 256 KiB).
 pub const MAX_ROUTED_BODY: usize = 256 * 1024;
 
@@ -115,21 +118,55 @@ pub fn route_by_tier(authorization: Option<&str>) -> Target {
     }
 }
 
-/// Combine the two answers to a revoke sent to both backends: a `200` that
-/// revoked something wins, then any `200`, then Hetzner's answer.
-pub fn pick_revoke(lite: (u16, &[u8]), hetzner: (u16, &[u8])) -> Target {
+/// Which answer to a revoke sent to both backends the caller gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeAnswer {
+    Lite,
+    Hetzner,
+    /// The revoke may not have reached every backend: answer 503 so the
+    /// caller retries (a revoke is idempotent).
+    Incomplete,
+}
+
+/// The body sent with [`RevokeAnswer::Incomplete`].
+pub const REVOKE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":"the revocation did not reach every engine; retry","retry_after_ms":5000}"#;
+
+/// Combine the two answers to a revoke sent to both backends. `None` means
+/// the backend could not be reached.
+///
+/// * An **admin** revoke (no DPoP proof) names a seat that may live on
+///   either engine, and the sign-in service relies on it, so both must
+///   answer 2xx; otherwise the caller is told to retry.
+/// * A **seat** revoke is authenticated by a device that exists on one
+///   engine only, so the other legitimately refuses it. A `200` that revoked
+///   something wins, then any `200`, then Hetzner's answer.
+pub fn pick_revoke(
+    admin: bool,
+    lite: Option<(u16, &[u8])>,
+    hetzner: Option<(u16, &[u8])>,
+) -> RevokeAnswer {
+    let ok = |s: u16| (200..300).contains(&s);
     let revoked = |(status, body): (u16, &[u8])| {
-        status == 200
+        ok(status)
             && serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
                 .is_some_and(|v| v["revoked"] == true)
     };
-    if revoked(hetzner) {
-        Target::Hetzner
-    } else if revoked(lite) || (lite.0 == 200 && hetzner.0 != 200) {
-        Target::Lite
+    let (l, h) = match (lite, hetzner) {
+        (Some(l), Some(h)) => (l, h),
+        (Some(_), None) if !admin => return RevokeAnswer::Lite,
+        (None, Some(_)) if !admin => return RevokeAnswer::Hetzner,
+        _ => return RevokeAnswer::Incomplete,
+    };
+    if admin && !(ok(l.0) && ok(h.0)) {
+        return RevokeAnswer::Incomplete;
+    }
+    if revoked(h) {
+        RevokeAnswer::Hetzner
+    } else if revoked(l) || (ok(l.0) && !ok(h.0)) {
+        RevokeAnswer::Lite
     } else {
-        Target::Hetzner
+        RevokeAnswer::Hetzner
     }
 }
 
@@ -227,10 +264,53 @@ mod tests {
         let yes = br#"{"revoked":true}"#.as_slice();
         let no = br#"{"revoked":false}"#.as_slice();
         let err = br#"{"code":"unauthorized"}"#.as_slice();
-        assert_eq!(pick_revoke((200, yes), (200, no)), Target::Lite);
-        assert_eq!(pick_revoke((200, no), (200, yes)), Target::Hetzner);
-        assert_eq!(pick_revoke((401, err), (200, no)), Target::Hetzner);
-        assert_eq!(pick_revoke((200, no), (401, err)), Target::Lite);
-        assert_eq!(pick_revoke((401, err), (403, err)), Target::Hetzner);
+        let seat = |l, h| pick_revoke(false, l, h);
+        assert_eq!(seat(Some((200, yes)), Some((200, no))), RevokeAnswer::Lite);
+        assert_eq!(
+            seat(Some((200, no)), Some((200, yes))),
+            RevokeAnswer::Hetzner
+        );
+        assert_eq!(
+            seat(Some((401, err)), Some((200, no))),
+            RevokeAnswer::Hetzner
+        );
+        assert_eq!(seat(Some((200, no)), Some((401, err))), RevokeAnswer::Lite);
+        assert_eq!(
+            seat(Some((401, err)), Some((403, err))),
+            RevokeAnswer::Hetzner
+        );
+        // One engine unreachable: the other one's answer stands.
+        assert_eq!(seat(None, Some((200, yes))), RevokeAnswer::Hetzner);
+        assert_eq!(seat(Some((200, yes)), None), RevokeAnswer::Lite);
+        assert_eq!(seat(None, None), RevokeAnswer::Incomplete);
+    }
+
+    #[test]
+    fn dpop_header_matches_the_protocol() {
+        assert_eq!(DPOP_HEADER, tamma_brain_protocol::DPOP_HEADER);
+    }
+
+    #[test]
+    fn admin_revoke_must_reach_both_engines() {
+        let yes = br#"{"revoked":true}"#.as_slice();
+        let no = br#"{"revoked":false}"#.as_slice();
+        let err = br#"{"code":"unauthorized"}"#.as_slice();
+        let admin = |l, h| pick_revoke(true, l, h);
+        assert_eq!(
+            admin(Some((200, no)), Some((200, yes))),
+            RevokeAnswer::Hetzner
+        );
+        assert_eq!(admin(Some((200, yes)), Some((200, no))), RevokeAnswer::Lite);
+        // Lite refused the admin (e.g. a missing hash): never a silent success.
+        assert_eq!(
+            admin(Some((401, err)), Some((200, yes))),
+            RevokeAnswer::Incomplete
+        );
+        assert_eq!(
+            admin(Some((200, yes)), Some((500, err))),
+            RevokeAnswer::Incomplete
+        );
+        assert_eq!(admin(None, Some((200, yes))), RevokeAnswer::Incomplete);
+        assert_eq!(admin(Some((200, yes)), None), RevokeAnswer::Incomplete);
     }
 }

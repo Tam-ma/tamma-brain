@@ -48,6 +48,9 @@ use crate::{
 };
 
 const DAY_MS: u64 = 86_400_000;
+const STORAGE_UNAVAILABLE: CoreError = CoreError::CellUnavailable {
+    retry_after_ms: 5_000,
+};
 const PURGE_EVERY: u64 = 256;
 
 type Res = Result<LiteResponse, CoreError>;
@@ -168,12 +171,11 @@ impl<S: SeatStorage> SeatService<S> {
     fn bind(&self, tenant: &str, seat: &str) -> CoreResult<()> {
         let key = seat_key(tenant, seat);
         match self.store.bound_seat() {
-            None => {
-                self.store.bind_seat(&key);
-                Ok(())
-            }
-            Some(b) if b == key => Ok(()),
-            Some(_) => Err(CoreError::Forbidden("request routed to another seat")),
+            Ok(None) if self.store.bind_seat(&key) => Ok(()),
+            Ok(Some(b)) if b == key => Ok(()),
+            Ok(Some(_)) => Err(CoreError::Forbidden("request routed to another seat")),
+            // Unreadable or unwritable binding: refuse rather than guess.
+            Ok(None) | Err(_) => Err(STORAGE_UNAVAILABLE),
         }
     }
 
@@ -240,6 +242,7 @@ impl<S: SeatStorage> SeatService<S> {
         sealed: &str,
         now: u64,
         resume: bool,
+        refuse_retired: bool,
     ) -> CoreResult<RunClaims> {
         let opened = if resume {
             packs
@@ -261,10 +264,20 @@ impl<S: SeatStorage> SeatService<S> {
             // A token from the Elsa backend cannot drive Lite.
             return Err(CoreError::InvalidRunToken);
         }
+        if refuse_retired {
+            Self::not_retired(packs, &claims)?;
+        }
+        Ok(claims)
+    }
+
+    /// Runs on a retired version are refused. `next-step` and `respond`
+    /// check this after idempotent replay, as the gateway does, so a retried
+    /// step that was already answered still replays.
+    fn not_retired(packs: &LitePacks, claims: &RunClaims) -> CoreResult<()> {
         if packs.retired.contains(&claims.pack_version) {
             return Err(CoreError::VersionRetired);
         }
-        Ok(claims)
+        Ok(())
     }
 
     fn record(&self, events: Vec<RunScopedEvent>, now: u64) {
@@ -328,15 +341,18 @@ impl<S: SeatStorage> SeatService<S> {
 
     // -- runs --------------------------------------------------------------
 
-    fn daily_starts(&self, now: u64) -> u32 {
+    fn daily_starts(&self, now: u64) -> CoreResult<u32> {
         let day = now / DAY_MS;
-        self.store
+        let stored = self
+            .store
             .meta_get("day_starts")
+            .map_err(|_| STORAGE_UNAVAILABLE)?;
+        Ok(stored
             .and_then(|v| {
                 let (d, n) = v.split_once(':')?;
                 (d.parse::<u64>().ok()? == day).then(|| n.parse().ok())?
             })
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 
     fn start_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
@@ -388,7 +404,7 @@ impl<S: SeatStorage> SeatService<S> {
             None => None,
         };
         // Free-tier daily cap (UTC day). Replays above do not count.
-        let started_today = self.daily_starts(now);
+        let started_today = self.daily_starts(now)?;
         if self.daily_run_starts > 0 && started_today >= self.daily_run_starts {
             let next_day = (now / DAY_MS + 1) * DAY_MS;
             return Err(CoreError::RateLimited {
@@ -398,6 +414,13 @@ impl<S: SeatStorage> SeatService<S> {
         self.signal(&seat, Signal::RunStarted, now)?;
         let resp = packs.engine.start_run(&ctx, &body, now)?;
         let out = encode(&resp)?;
+        // Count the start before answering; an uncounted start is not sent.
+        if !self.store.meta_put(
+            "day_starts",
+            &format!("{}:{}", now / DAY_MS, started_today + 1),
+        ) {
+            return Err(STORAGE_UNAVAILABLE);
+        }
         if let Some(key) = idem {
             if let IdemOutcome::Hit(existing) =
                 self.idem.store(key, fp, Arc::from(out.clone()), now)
@@ -405,10 +428,6 @@ impl<S: SeatStorage> SeatService<S> {
                 return Ok(LiteResponse::replay(existing.to_vec()));
             }
         }
-        self.store.meta_put(
-            "day_starts",
-            &format!("{}:{}", now / DAY_MS, started_today + 1),
-        );
         self.record(run_events::on_start(&resp, now), now);
         Ok(LiteResponse::json_bytes(200, out))
     }
@@ -417,7 +436,7 @@ impl<S: SeatStorage> SeatService<S> {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
         let body: NextStepRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false, false)?;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
             step_seq: body.step_seq,
@@ -442,6 +461,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let advanced = match packs.engine.advance(claims, &body, now) {
@@ -500,6 +520,7 @@ impl<S: SeatStorage> SeatService<S> {
             &body.run_token,
             now,
             body.resume_state.is_some(),
+            false,
         )?;
         let step_seq = claims.step_seq;
         let key = IdemKey {
@@ -525,6 +546,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
@@ -561,7 +583,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn run_events(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: RunEventsRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
         let run_id = claims.run_id.to_string();
         Ok(LiteResponse::json(
             200,
@@ -577,7 +599,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn evaluate(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: EvaluateRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
         Ok(LiteResponse::json(
             200,
             &packs.engine.evaluate(&claims, &body)?,
@@ -587,7 +609,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn orc_decide(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: OrcDecideRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
         Ok(LiteResponse::json(
             200,
             &packs.engine.orc_decide(&claims, &body)?,

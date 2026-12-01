@@ -2,12 +2,14 @@
 //!
 //! A Durable Object runs one request's synchronous code at a time and the
 //! seat service never awaits while it uses storage, so each request's reads
-//! and writes are atomic for the seat. Storage errors fail closed where it
-//! matters: a proof id that cannot be recorded is treated as replayed and a
-//! high-water mark that cannot be read as "already answered".
+//! and writes are atomic for the seat. Storage errors fail closed on the
+//! security paths: a proof id that cannot be recorded is treated as replayed,
+//! a high-water mark that cannot be read as "already answered", an answer that
+//! cannot be cached as a conflict, and an unreadable seat binding, start count
+//! or channel seq as unavailable. Device counts read as "full" on error.
 
 use serde::Deserialize;
-use tamma_brain_lite::storage::{IdemRow, SeatStorage};
+use tamma_brain_lite::storage::{IdemRow, SeatStorage, StorageError};
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
 
@@ -86,11 +88,15 @@ impl SqlSeatStorage {
 }
 
 impl SeatStorage for SqlSeatStorage {
-    fn bound_seat(&self) -> Option<String> {
+    fn bound_seat(&self) -> Result<Option<String>, StorageError> {
         self.meta_get("seat")
     }
-    fn bind_seat(&self, seat_key: &str) {
-        self.meta_put("seat", seat_key);
+    fn bind_seat(&self, seat_key: &str) -> bool {
+        // First writer wins; anyone else finds a different seat and fails.
+        self.exec(
+            "INSERT OR IGNORE INTO meta (k, v) VALUES ('seat', ?)",
+            vec![s(seat_key)],
+        ) && matches!(self.meta_get("seat"), Ok(Some(ref v)) if v == seat_key)
     }
 
     fn device_key(&self, device_id: &str) -> Option<[u8; 32]> {
@@ -205,12 +211,14 @@ impl SeatStorage for SqlSeatStorage {
         let mut ev = event.clone();
         ev.seq = seq;
         let json = serde_json::to_string(&ev).ok()?;
+        // Count first: if the event write then fails, the next append skips a
+        // seq instead of overwriting one a reader may already have seen.
         let ok = self.exec(
-            "INSERT INTO run_events (run_id, seq, ev) VALUES (?, ?, ?)",
-            vec![s(run_id), num(seq.into()), V::String(json)],
-        ) && self.exec(
             "INSERT OR REPLACE INTO runs (run_id, n, at) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), num(now_ms)],
+        ) && self.exec(
+            "INSERT INTO run_events (run_id, seq, ev) VALUES (?, ?, ?)",
+            vec![s(run_id), num(seq.into()), V::String(json)],
         );
         ok.then_some(seq)
     }
@@ -234,17 +242,16 @@ impl SeatStorage for SqlSeatStorage {
         }
     }
 
-    fn meta_get(&self, key: &str) -> Option<String> {
+    fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         self.first::<One<String>>("SELECT v FROM meta WHERE k = ?", vec![s(key)])
-            .ok()
-            .flatten()
-            .map(|r| r.v)
+            .map(|r| r.map(|r| r.v))
+            .map_err(|()| StorageError)
     }
-    fn meta_put(&self, key: &str, value: &str) {
+    fn meta_put(&self, key: &str, value: &str) -> bool {
         self.exec(
             "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
             vec![s(key), s(value)],
-        );
+        )
     }
 
     fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {

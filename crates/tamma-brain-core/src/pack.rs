@@ -1000,34 +1000,28 @@ impl PlaybookRegistry {
         }
 
         if protocol_version < 2 {
-            // Prefer the active pack's own line (same pack id), newest *version*
-            // first; versions of different pack ids are not comparable, so other
-            // ids only serve as a last resort, newest loaded first.
+            // Only the active pack's own line (same pack id), newest *version*
+            // first. Versions of different pack ids are not comparable, and a
+            // v1 client is never moved onto another pack.
             let active_id = st
                 .entries
                 .iter()
                 .find(|e| e.state == PackState::Active)
                 .map(|e| e.pack.pack_id.clone());
-            let candidates: Vec<_> = st
+            let same_line = st
                 .entries
                 .iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e.state, PackState::Active | PackState::Draining))
-                .filter_map(|(i, e)| {
+                .filter(|e| matches!(e.state, PackState::Active | PackState::Draining))
+                .filter(|e| Some(&e.pack.pack_id) == active_id.as_ref())
+                .filter_map(|e| {
                     e.pack
                         .workflows
                         .get(workflow_id)
                         .filter(|w| w.supports_protocol(protocol_version))
-                        .map(|w| (i, e.pack.clone(), w.clone()))
+                        .map(|w| (e.pack.clone(), w.clone()))
                 })
-                .collect();
-            let same_line = candidates
-                .iter()
-                .filter(|(_, p, _)| Some(&p.pack_id) == active_id.as_ref())
-                .max_by(|a, b| version_order(&a.1.version, &b.1.version));
-            let other = candidates.iter().max_by_key(|(i, _, _)| *i);
-            if let Some((_, pack, wf)) = same_line.or(other) {
-                let fallback = (pack.clone(), wf.clone());
+                .max_by(|a, b| version_order(&a.0.version, &b.0.version));
+            if let Some(fallback) = same_line {
                 return Ok(fallback);
             }
             if active.is_some() {
@@ -1551,6 +1545,19 @@ mod tests {
             .resolve_new_for_protocol("t", "issue-to-pr", 1)
             .expect("v1");
         assert_eq!(p.version_tag, "reference@1.0.0");
+    }
+
+    #[test]
+    fn v1_is_never_moved_onto_another_pack_id() {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        v["pack_id"] = "acme".into();
+        let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
+        let reg =
+            PlaybookRegistry::with_draining(CompiledPack::reference().expect("1.1"), vec![acme], 0);
+        assert!(matches!(
+            reg.resolve_new_for_protocol("t", "issue-to-pr", 1),
+            Err(CoreError::UpdateRequired)
+        ));
     }
 
     #[test]

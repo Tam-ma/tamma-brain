@@ -19,7 +19,7 @@ use tamma_brain_core::{
     util::{b64e, sha256},
 };
 use tamma_brain_lite::{
-    channel::{bundle_key, channel_key, sign_channel, Channel},
+    channel::{bundle_digest, bundle_key, channel_key, sign_channel, Channel},
     Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
@@ -55,6 +55,7 @@ pub struct Fixture {
     pub settings: LiteSettings,
     pub keys: ClientKeys,
     pub r2: HashMap<String, Vec<u8>>,
+    pub pack_signer: SigningKey,
 }
 
 impl Fixture {
@@ -98,6 +99,7 @@ impl Fixture {
             )],
         )
         .expect("bundle");
+        let bundle_bytes = serde_json::to_vec(&bundle).expect("json");
         let channel = sign_channel(
             &pack_signer,
             &Channel {
@@ -107,14 +109,12 @@ impl Fixture {
                 active: "reference@1.1.0".into(),
                 draining: vec![],
                 retired: vec![],
+                bundles: [("reference@1.1.0".to_string(), bundle_digest(&bundle_bytes))].into(),
             },
         )
         .expect("channel");
         let mut r2 = HashMap::new();
-        r2.insert(
-            bundle_key("reference@1.1.0").expect("key"),
-            serde_json::to_vec(&bundle).expect("json"),
-        );
+        r2.insert(bundle_key("reference@1.1.0").expect("key"), bundle_bytes);
         r2.insert(
             channel_key("lite").expect("key"),
             serde_json::to_vec(&channel).expect("json"),
@@ -130,6 +130,7 @@ impl Fixture {
                 expected_pack: "reference@1.1.0".into(),
             },
             r2,
+            pack_signer,
         }
     }
 
@@ -676,7 +677,8 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
 
     // -- seat isolation ------------------------------------------------------
     let b = Seat::new(t, k, &tenant, "seat-b");
-    assert_eq!(b.register().status, 201);
+    let r = b.register();
+    assert_eq!(r.status, 201, "register seat-b: {}", r.body);
     let r = b.events(&run.run_token, 0);
     assert_ne!(r.status, 200, "another seat read events: {}", r.body);
     let r = b.next(&run, action_receipt("push", "done"));

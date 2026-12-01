@@ -96,10 +96,11 @@ impl PackCache {
             .await?
             .ok_or_else(|| format!("{key} not found"))?;
         let ch = verify_channel(&bytes, &settings.pack_keys, channel).map_err(|e| e.to_string())?;
-        let seen: u64 = store
-            .meta_get("channel_seq")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        // An unreadable high-water mark must not let an older channel back in.
+        let seen: u64 = match store.meta_get("channel_seq") {
+            Ok(v) => v.and_then(|v| v.parse().ok()).unwrap_or(0),
+            Err(_) => return Err("channel seq unreadable".into()),
+        };
         check_seq(&ch, settings.min_channel_seq, seen).map_err(|e| e.to_string())?;
         if let Some(c) = current {
             if c.seq == ch.seq {
@@ -112,7 +113,7 @@ impl PackCache {
             let b = r2_get(env, &k, MAX_BUNDLE_BYTES)
                 .await?
                 .ok_or_else(|| format!("{k} not found"))?;
-            packs.push(load_bundle(&v, &b, &settings.pack_keys).map_err(|e| e.to_string())?);
+            packs.push(load_bundle(&ch, &v, &b, &settings.pack_keys).map_err(|e| e.to_string())?);
         }
         let built = LitePacks::build(&ch, packs, settings, now).map_err(|e| e.to_string())?;
         if ch.seq > seen {

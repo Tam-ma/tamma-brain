@@ -119,7 +119,10 @@ fn storage_serves_one_seat_only() {
     let a = Seat::new(&t, k, "tenant-x", "seat-a");
     assert_eq!(a.register().status, 201);
     let st = t.storage("tenant-x/seat-a");
-    assert_eq!(st.bound_seat().as_deref(), Some("tenant-x/seat-a"));
+    assert_eq!(
+        st.bound_seat().expect("read").as_deref(),
+        Some("tenant-x/seat-a")
+    );
     // A service built over seat-a's storage refuses seat-b outright.
     let b = Seat::new(&t, k, "tenant-x", "seat-b");
     let svc = tamma_brain_lite::SeatService::new(st, &t.fixture.settings);

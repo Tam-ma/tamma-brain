@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! tamma-brain-lite-tool bundle  <signed-pack-dir> <pack-pubkeys>   > bundle.json
-//! tamma-brain-lite-tool channel <key-file> <channel.json>          > lite.json
+//! tamma-brain-lite-tool channel <key-file> <channel.json> <bundle-dir> > lite.json
 //! tamma-brain-lite-tool check   <channel-file> <bundle-dir> <pack-pubkeys> [channel]
 //! ```
 //!
@@ -10,7 +10,9 @@
 //!   the wire bundle stored at `packs/<pack_id>/<version>/bundle.json`, and
 //!   verifies it first.
 //! * `channel` signs a plain channel document (`{format, channel, seq, active,
-//!   draining, retired}`) with a pack key, for `channels/<channel>.json`.
+//!   draining, retired}`) with a pack key, for `channels/<channel>.json`. It
+//!   pins the SHA-256 of every loaded bundle, read from `<bundle-dir>` laid out
+//!   as in R2, and checks each one first.
 //! * `check` verifies a signed channel and every bundle it names, laid out as
 //!   in R2 under `<bundle-dir>`, exactly as the Worker will.
 //!
@@ -24,14 +26,20 @@ use tamma_brain_core::{
     pack::{parse_pubkeys, verify_wire_bundle, PackManifest, MANIFEST_FILE, SIGNATURE_FILE},
     util::{b64d, b64e},
 };
-use tamma_brain_lite::channel::{bundle_key, load_bundle, sign_channel, verify_channel, Channel};
+use tamma_brain_lite::channel::{
+    bundle_digest, bundle_key, load_bundle, sign_channel, verify_channel, Channel,
+};
 use tamma_brain_protocol::admin::PackBundle;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
         Some("bundle") if args.len() == 3 => bundle(Path::new(&args[1]), &args[2]),
-        Some("channel") if args.len() == 3 => channel(Path::new(&args[1]), Path::new(&args[2])),
+        Some("channel") if args.len() == 4 => channel(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+        ),
         Some("check") if (4..=5).contains(&args.len()) => check(
             Path::new(&args[1]),
             Path::new(&args[2]),
@@ -82,13 +90,20 @@ fn bundle(dir: &Path, pubkeys: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn channel(key_file: &Path, doc: &Path) -> Result<(), String> {
+fn channel(key_file: &Path, doc: &Path, root: &Path) -> Result<(), String> {
     let raw = String::from_utf8(read(key_file)?).map_err(|_| "invalid key file")?;
     let seed: [u8; 32] = b64d(raw.trim())
         .and_then(|b| b.try_into().ok())
         .ok_or("invalid private key file")?;
     let signer = SigningKey::from_bytes(&seed);
-    let ch: Channel = serde_json::from_slice(&read(doc)?).map_err(|e| format!("channel: {e}"))?;
+    let mut ch: Channel =
+        serde_json::from_slice(&read(doc)?).map_err(|e| format!("channel: {e}"))?;
+    ch.bundles.clear();
+    for v in ch.loaded_versions() {
+        let b = read(&root.join(bundle_key(&v).map_err(|e| e.to_string())?))?;
+        ch.bundles.insert(v.clone(), bundle_digest(&b));
+        load_bundle(&ch, &v, &b, &[signer.verifying_key()]).map_err(|e| format!("{v}: {e}"))?;
+    }
     let file = sign_channel(&signer, &ch).map_err(|e| e.to_string())?;
     // Round-trip through the verifier so a bad document never gets uploaded.
     let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
@@ -106,7 +121,7 @@ fn check(channel_file: &Path, root: &Path, pubkeys: &str, name: &str) -> Result<
     let ch = verify_channel(&read(channel_file)?, &keys, name).map_err(|e| e.to_string())?;
     for v in ch.loaded_versions() {
         let key = bundle_key(&v).map_err(|e| e.to_string())?;
-        load_bundle(&v, &read(&root.join(&key))?, &keys).map_err(|e| format!("{v}: {e}"))?;
+        load_bundle(&ch, &v, &read(&root.join(&key))?, &keys).map_err(|e| format!("{v}: {e}"))?;
         println!("ok: {v} ({key})");
     }
     println!("ok: channel {name} seq {} active {}", ch.seq, ch.active);

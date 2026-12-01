@@ -4,7 +4,10 @@ use worker::{
     event, js_sys, Context, Env, Fetch, Headers, Method, Request, RequestInit, Response, Result,
 };
 
-use crate::{need, pick_revoke, route_by_tier, route_by_token, Need, Target, MAX_ROUTED_BODY};
+use crate::{
+    need, pick_revoke, route_by_tier, route_by_token, Need, RevokeAnswer, Target, DPOP_HEADER,
+    MAX_ROUTED_BODY, REVOKE_INCOMPLETE_BODY,
+};
 
 const LITE: &str = "LITE";
 
@@ -49,6 +52,23 @@ async fn to_lite(
         .await
 }
 
+/// Status and body of a backend answer, or `None` if it could not be reached.
+async fn settle(r: Result<Response>) -> Option<(u16, Vec<u8>)> {
+    match r {
+        Ok(mut r) => match r.bytes().await {
+            Ok(b) => Some((r.status_code(), b)),
+            Err(e) => {
+                worker::console_error!("revoke answer unreadable: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            worker::console_error!("revoke backend unreachable: {e}");
+            None
+        }
+    }
+}
+
 async fn to_hetzner(
     url: &str,
     method: Method,
@@ -86,14 +106,22 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get("content-length")?
         .and_then(|l| l.parse::<usize>().ok())
         .is_some_and(|l| l > MAX_ROUTED_BODY);
+    if too_big {
+        // Not buffered: pass the original request on and let the gateway
+        // answer 413 for it.
+        return match env.var("UPSTREAM_ORIGIN") {
+            Ok(_) => {
+                let headers = req.headers().clone();
+                let body = req.bytes().await?;
+                to_hetzner(&upstream, method, &headers, Some(&body)).await
+            }
+            Err(_) => Fetch::Request(req).send().await,
+        };
+    }
     let headers = req.headers().clone();
-    let body = if too_big {
-        Vec::new()
-    } else {
-        req.bytes().await?
-    };
-    if too_big || body.len() > MAX_ROUTED_BODY {
-        // Let the gateway answer 413.
+    let body = req.bytes().await?;
+    if body.len() > MAX_ROUTED_BODY {
+        // No (or a wrong) content-length: the gateway answers 413.
         return to_hetzner(&upstream, method, &headers, Some(&body)).await;
     }
     let lite_url = format!("https://lite.internal{path}");
@@ -107,18 +135,32 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Target::Lite => to_lite(&env, &lite_url, method, &headers, &body).await,
         Target::Hetzner => to_hetzner(&upstream, method, &headers, Some(&body)).await,
         Target::Both => {
-            // The same DPoP proof is valid once per backend (separate replay stores).
-            let mut l = to_lite(&env, &lite_url, method.clone(), &headers, &body).await?;
-            let mut h = to_hetzner(&upstream, method, &headers, Some(&body)).await?;
-            let (ls, lb) = (l.status_code(), l.bytes().await?);
-            let (hs, hb) = (h.status_code(), h.bytes().await?);
-            let (status, b) = match pick_revoke((ls, &lb), (hs, &hb)) {
-                Target::Lite => (ls, lb),
-                _ => (hs, hb),
+            // Both at once; the same DPoP proof is valid once per backend
+            // (separate replay stores). No proof means the admin bearer.
+            let admin = headers.get(DPOP_HEADER)?.is_none();
+            let lite_method = method.clone();
+            let (l, h) = futures_util::join!(
+                async {
+                    settle(to_lite(&env, &lite_url, lite_method, &headers, &body).await).await
+                },
+                async { settle(to_hetzner(&upstream, method, &headers, Some(&body)).await).await },
+            );
+            let pick = pick_revoke(
+                admin,
+                l.as_ref().map(|(s, b)| (*s, b.as_slice())),
+                h.as_ref().map(|(s, b)| (*s, b.as_slice())),
+            );
+            let (status, b) = match (pick, l, h) {
+                (RevokeAnswer::Lite, Some(l), _) => l,
+                (RevokeAnswer::Hetzner, _, Some(h)) => h,
+                _ => (503, REVOKE_INCOMPLETE_BODY.as_bytes().to_vec()),
             };
             // The body was already decoded; send only what describes it.
             let out = Headers::new();
             out.set("content-type", "application/json")?;
+            if status == 503 {
+                out.set("retry-after", "5")?;
+            }
             Ok(Response::from_bytes(b)?
                 .with_status(status)
                 .with_headers(out))

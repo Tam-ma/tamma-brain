@@ -13,6 +13,10 @@ use std::{collections::HashMap, sync::Mutex};
 
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 
+/// A storage read failed. Callers fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageError;
+
 /// A cached idempotent response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdemRow {
@@ -23,8 +27,9 @@ pub struct IdemRow {
 
 pub trait SeatStorage: Send + Sync + 'static {
     // Seat binding: the first verified seat this storage serves.
-    fn bound_seat(&self) -> Option<String>;
-    fn bind_seat(&self, seat_key: &str);
+    fn bound_seat(&self) -> Result<Option<String>, StorageError>;
+    /// `false` if the binding could not be written.
+    fn bind_seat(&self, seat_key: &str) -> bool;
 
     // Devices.
     fn device_key(&self, device_id: &str) -> Option<[u8; 32]>;
@@ -53,8 +58,9 @@ pub trait SeatStorage: Send + Sync + 'static {
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent>;
 
     /// Small named values (channel sequence, daily counters).
-    fn meta_get(&self, key: &str) -> Option<String>;
-    fn meta_put(&self, key: &str, value: &str);
+    fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError>;
+    /// `false` if the value could not be written.
+    fn meta_put(&self, key: &str, value: &str) -> bool;
 
     /// Drop expired rows: idempotent responses older than `idem_ttl_ms`,
     /// replay ids past expiry, high-water marks and run events untouched for
@@ -91,11 +97,11 @@ impl MemSeatStorage {
 }
 
 impl SeatStorage for MemSeatStorage {
-    fn bound_seat(&self) -> Option<String> {
-        self.with(|m| m.seat.clone())
+    fn bound_seat(&self) -> Result<Option<String>, StorageError> {
+        Ok(self.with(|m| m.seat.clone()))
     }
-    fn bind_seat(&self, seat_key: &str) {
-        self.with(|m| m.seat = Some(seat_key.to_string()));
+    fn bind_seat(&self, seat_key: &str) -> bool {
+        self.with(|m| m.seat.get_or_insert_with(|| seat_key.to_string()) == seat_key)
     }
     fn device_key(&self, device_id: &str) -> Option<[u8; 32]> {
         self.with(|m| m.devices.get(device_id).copied())
@@ -174,13 +180,14 @@ impl SeatStorage for MemSeatStorage {
                 .unwrap_or_default()
         })
     }
-    fn meta_get(&self, key: &str) -> Option<String> {
-        self.with(|m| m.meta.get(key).cloned())
+    fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
+        Ok(self.with(|m| m.meta.get(key).cloned()))
     }
-    fn meta_put(&self, key: &str, value: &str) {
+    fn meta_put(&self, key: &str, value: &str) -> bool {
         self.with(|m| {
             m.meta.insert(key.to_string(), value.to_string());
         });
+        true
     }
     fn purge(&self, now_ms: u64, idem_ttl_ms: u64, retention_ms: u64) {
         self.with(|m| {

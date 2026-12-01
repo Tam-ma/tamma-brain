@@ -1891,8 +1891,10 @@ name = "tamma-brain-router"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "serde",
  "serde_json",
+ "tamma-brain-protocol",
  "wasm-bindgen",
  "worker",
 ]

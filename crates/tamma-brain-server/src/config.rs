@@ -265,15 +265,21 @@ impl ServerConfig {
         } else {
             let mut material = Vec::new();
             for (kid, bytes) in token_material {
+                // Key ids 128-255 belong to Lite: the brain.tamma.dev router
+                // sends any token with such a key id to the Lite Worker.
                 let kid: u8 = kid
                     .parse()
-                    .map_err(|_| "TAMMA_BRAIN_TOKEN_KEYS: kid must be 0-255".to_string())?;
+                    .ok()
+                    .filter(|k| *k < 128)
+                    .ok_or_else(|| "TAMMA_BRAIN_TOKEN_KEYS: kid must be 0-127".to_string())?;
                 material.push((kid, bytes));
             }
             let active: u8 = var("TAMMA_BRAIN_TOKEN_ACTIVE_KID")
                 .ok_or("TAMMA_BRAIN_TOKEN_ACTIVE_KID is required with TAMMA_BRAIN_TOKEN_KEYS")?
                 .parse()
-                .map_err(|_| "TAMMA_BRAIN_TOKEN_ACTIVE_KID must be 0-255".to_string())?;
+                .ok()
+                .filter(|k| *k < 128)
+                .ok_or_else(|| "TAMMA_BRAIN_TOKEN_ACTIVE_KID must be 0-127".to_string())?;
             TokenCodec::new(material, active).map_err(|e| e.to_string())?
         };
 

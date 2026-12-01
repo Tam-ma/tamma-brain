@@ -97,7 +97,7 @@ impl LiteSettings {
     /// | `TOKEN_KEYS` (secret) | `kid:base64url,...` 32-byte run-token keys, kid 128–255 |
     /// | `TOKEN_ACTIVE_KID` | kid used to seal new tokens |
     /// | `WATERMARK_KEY` (secret) | base64url, ≥ 32 bytes |
-    /// | `ADMIN_TOKEN_SHA256` | hex SHA-256 of the admin bearer (optional) |
+    /// | `ADMIN_TOKEN_SHA256` (secret) | hex SHA-256 of the admin bearer (same as the gateway's) |
     /// | `PACK_PUBKEYS` | base64url Ed25519 keys trusted for packs and the channel |
     /// | `RATE_PER_SECOND`, `RATE_BURST`, `MAX_DEVICES`, `DAILY_RUN_STARTS` | limits |
     /// | `MIN_CHANNEL_SEQ` | lowest channel `seq` accepted (required; ≥ 1) |
@@ -140,16 +140,17 @@ impl LiteSettings {
             .filter(|b| b.len() >= 32)
             .ok_or("WATERMARK_KEY must be base64url of at least 32 bytes")?;
 
-        let admin_token_sha256 = match get("ADMIN_TOKEN_SHA256").filter(|v| !v.trim().is_empty()) {
-            Some(h) => {
-                let b = hex::decode(h.trim())
-                    .map_err(|_| "ADMIN_TOKEN_SHA256 must be hex".to_string())?;
-                Some(
-                    b.try_into()
-                        .map_err(|_| "ADMIN_TOKEN_SHA256 must be 32 bytes".to_string())?,
-                )
-            }
-            None => None,
+        // Required: the sign-in service revokes devices on both engines with
+        // the same admin credential, and a revoke Lite cannot authorize would
+        // leave a stolen device working here.
+        let admin_token_sha256 = {
+            let h = req("ADMIN_TOKEN_SHA256")?;
+            let b =
+                hex::decode(h.trim()).map_err(|_| "ADMIN_TOKEN_SHA256 must be hex".to_string())?;
+            Some(
+                b.try_into()
+                    .map_err(|_| "ADMIN_TOKEN_SHA256 must be 32 bytes".to_string())?,
+            )
         };
 
         let pack_keys = parse_pubkeys(&req("PACK_PUBKEYS")?).map_err(|e| e.to_string())?;

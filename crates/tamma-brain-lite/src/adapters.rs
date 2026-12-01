@@ -33,6 +33,8 @@ impl<S: SeatStorage> SeatDevices<S> {
     fn owns(&self, tenant: &str, seat: &str) -> bool {
         self.store
             .bound_seat()
+            .ok()
+            .flatten()
             .is_some_and(|b| b == seat_key(tenant, seat))
     }
 }
@@ -169,11 +171,14 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 stored_at_ms: now_ms,
             },
         );
-        let marked = !matches!(key.op, Op::NextStep | Op::Respond)
-            || self
-                .store
-                .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms);
-        if stored && marked {
+        // The answer first, then the mark: if only the answer is written, a
+        // retry replays it instead of failing as stale.
+        let marked = stored
+            && (!matches!(key.op, Op::NextStep | Op::Respond)
+                || self
+                    .store
+                    .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms));
+        if marked {
             IdemOutcome::Miss
         } else {
             // Fail closed: a step whose answer or high-water mark was not

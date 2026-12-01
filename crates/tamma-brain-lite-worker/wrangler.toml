@@ -34,7 +34,7 @@ enabled = true
 [vars]
 CHANNEL = "lite"
 # Raise to the new seq with every channel publish (see docs/LITE-CLOUDFLARE.md).
-MIN_CHANNEL_SEQ = "1"
+MIN_CHANNEL_SEQ = "2"
 SEAT_ISSUER = "tamma-desktop-id"
 SEAT_AUDIENCE = "tamma-brain"
 SEAT_PUBKEYS = "seat-2026-11:0o95szIFZbu2P0Q-RxQA1TiGILgGtMVpQ8JmaICXxts"
@@ -63,7 +63,7 @@ enabled = true
 [env.staging.vars]
 CHANNEL = "lite"
 # Raise to the new seq with every channel publish (see docs/LITE-CLOUDFLARE.md).
-MIN_CHANNEL_SEQ = "1"
+MIN_CHANNEL_SEQ = "2"
 SEAT_ISSUER = "tamma-desktop-id"
 SEAT_AUDIENCE = "tamma-brain"
 # Production seat key plus a staging-only test key (its private half is kept

@@ -12,14 +12,17 @@
 //! it back. `seq` only goes up; a host refuses a channel older than the newest
 //! one it has seen.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tamma_brain_core::{
     engine::Engine,
     pack::{verify_wire_bundle, CompiledPack, PlaybookRegistry},
-    util::{b64d, b64e},
+    util::{b64d, b64e, ct_eq, sha256},
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::admin::PackBundle;
@@ -55,6 +58,11 @@ pub struct Channel {
     /// Versions whose runs are refused with `WORKFLOW.VERSION_RETIRED`.
     #[serde(default)]
     pub retired: Vec<String>,
+    /// Hex SHA-256 of `bundle.json` for every loaded (active and draining)
+    /// version, so a bundle cannot be swapped in R2 for another signed build
+    /// with the same tag. `tamma-brain-lite-tool channel` fills it in.
+    #[serde(default)]
+    pub bundles: BTreeMap<String, String>,
 }
 
 fn safe_part(s: &str) -> bool {
@@ -135,6 +143,12 @@ pub fn verify_channel(
     if c.retired.contains(&c.active) || c.draining.contains(&c.active) {
         return Err(err("active version listed twice"));
     }
+    for v in c.loaded_versions() {
+        let pinned = c.bundles.get(&v).map(String::as_str).unwrap_or("");
+        if pinned.len() != 64 || hex::decode(pinned).is_err() {
+            return Err(err(&format!("missing bundle sha256 for {v}")));
+        }
+    }
     Ok(c)
 }
 
@@ -164,14 +178,33 @@ pub fn check_seq(ch: &Channel, min_seq: u64, seen: u64) -> CoreResult<()> {
     Ok(())
 }
 
-/// Verify one bundle and check it is the version it was loaded as.
+/// Hex SHA-256 of a bundle file, as pinned in [`Channel::bundles`].
+pub fn bundle_digest(bytes: &[u8]) -> String {
+    hex::encode(sha256(&[bytes]))
+}
+
+/// Verify one bundle: the digest the channel pins, the signature, and that
+/// it is the version it was loaded as.
 pub fn load_bundle(
+    channel: &Channel,
     version_tag: &str,
     bytes: &[u8],
     trusted: &[VerifyingKey],
 ) -> CoreResult<CompiledPack> {
     if bytes.len() > MAX_BUNDLE_BYTES {
         return Err(CoreError::Pack("bundle too large".into()));
+    }
+    let pinned = channel
+        .bundles
+        .get(version_tag)
+        .ok_or_else(|| CoreError::Pack(format!("{version_tag} is not pinned")))?;
+    if !ct_eq(
+        bundle_digest(bytes).as_bytes(),
+        pinned.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(CoreError::Pack(format!(
+            "bundle at {version_tag} does not match the channel's digest"
+        )));
     }
     let bundle: PackBundle =
         serde_json::from_slice(bytes).map_err(|e| CoreError::Pack(format!("bundle: {e}")))?;
@@ -205,6 +238,16 @@ impl LitePacks {
         if packs.is_empty() || packs[0].version_tag != channel.active {
             return Err(CoreError::Pack("active pack missing".into()));
         }
+        // Lite is protocol v2 only: a v1 client must get "update required",
+        // never a run on an older pack.
+        for p in &packs {
+            if let Some(w) = p.workflows.values().find(|w| w.supports_protocol(1)) {
+                return Err(CoreError::Pack(format!(
+                    "{} serves {} to protocol v1; Lite packs must be v2 only",
+                    p.version_tag, w.workflow_id
+                )));
+            }
+        }
         let active = packs.remove(0);
         let registry = PlaybookRegistry::with_draining(active, packs, now_ms);
         let engine = Engine::new(
@@ -234,7 +277,7 @@ impl LitePacks {
         for v in ch.loaded_versions() {
             let bytes = bundle(&bundle_key(&v)?)
                 .ok_or_else(|| CoreError::Pack(format!("bundle for {v} not found")))?;
-            packs.push(load_bundle(&v, &bytes, &settings.pack_keys)?);
+            packs.push(load_bundle(&ch, &v, &bytes, &settings.pack_keys)?);
         }
         Self::build(&ch, packs, settings, now_ms)
     }
@@ -256,6 +299,7 @@ mod tests {
             active: "reference@1.1.0".into(),
             draining: vec![],
             retired: vec!["reference@1.0.0".into()],
+            bundles: [("reference@1.1.0".to_string(), "ab".repeat(32))].into(),
         }
     }
 
@@ -282,6 +326,15 @@ mod tests {
         };
         let forged = serde_json::to_vec(&forged).expect("json");
         assert!(verify_channel(&forged, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn every_loaded_version_must_be_pinned() {
+        let k = key();
+        let mut c = ch();
+        c.bundles.clear();
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        assert!(verify_channel(&f, &[k.verifying_key()], "lite").is_err());
     }
 
     #[test]
