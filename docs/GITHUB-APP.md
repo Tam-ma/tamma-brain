@@ -34,9 +34,12 @@ Each endpoint answers `503` while the secrets it needs are missing (see
 
 ### Webhook
 
-1. Check `X-Hub-Signature-256` (HMAC-SHA256 of the raw body) in constant time,
-   before any parsing. Wrong or missing: `401`.
-2. Check `X-GitHub-Delivery`. `ping` answers `200`; events the app does not
+1. Check that the secret is set (`503`), that `X-Hub-Signature-256` has the
+   form `sha256=<64 hex>` (`401`) and that `X-GitHub-Delivery` is valid
+   (`400`), before reading the body.
+2. Read the body (25 MB at most; 256 KB for `ping` and events the app does
+   not handle) and check its HMAC-SHA256 in constant time, before any
+   parsing. Wrong: `401`. Then `ping` answers `200`; events the app does not
    handle answer `202` and are dropped.
 3. Reduce the payload in memory to the fields of `GitHubEvent` (below), then
    drop it. Unreadable: `400`, with a fixed message.
@@ -111,8 +114,10 @@ link's repo list and shows **Updated**. It never creates a link. The
 leaving the installation. A callback with no `state` and any other
 `setup_action` shows **Connect from Tamma Desktop**.
 
-Unauthenticated callbacks can make the gateway call GitHub (a code exchange)
-at most 2 times a second gateway-wide (burst 30); beyond that, `429`.
+The `state`-less update redirect is unauthenticated, so it is limited to 2 a
+second per gateway replica (burst 30) before it touches Redis or GitHub;
+beyond that, `429`. A callback with a `state` is not limited there: the
+`state` needs a signed-in seat, whose requests are rate-limited.
 
 ### Bindings
 

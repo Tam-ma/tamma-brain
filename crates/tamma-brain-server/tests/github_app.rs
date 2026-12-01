@@ -748,4 +748,19 @@ async fn malformed_callback_queries_get_the_private_page() {
     // The webhook refuses a missing signature before reading any body.
     let r = hook_raw(&h, "issues", &delivery(), b"{}", None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // ping and unsubscribed events are signature-checked too.
+    let fake = Some(format!("sha256={}", "0".repeat(64)));
+    for event in ["ping", "push"] {
+        let r = hook_raw(&h, event, &delivery(), b"{}", fake.clone()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{event}");
+    }
+    let r = hook_raw(
+        &h,
+        "ping",
+        &delivery(),
+        b"{}",
+        Some(sign(b"{}", WEBHOOK_SECRET)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
 }

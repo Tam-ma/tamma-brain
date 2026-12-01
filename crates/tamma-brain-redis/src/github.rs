@@ -44,16 +44,14 @@ use crate::{log_err, RedisShared};
 
 /// Append one event, trim by age and cap, keep the gap marker.
 ///
-/// * `KEYS[1]` list, `KEYS[2]` seq, `KEYS[3]` gap
+/// * `KEYS[1]` list, `KEYS[2]` seq, `KEYS[3]` gap, `KEYS[4]` this payload's
+///   push marker (a retry of a push that landed returns its `seq`)
 /// * `ARGV[1]` payload, `ARGV[2]` now ms, `ARGV[3]` cap, `ARGV[4]` ttl ms
 ///
 /// Returns the new `seq` (decimal string).
 pub const QUEUE_PUSH: &str = r#"
-local tail = redis.call('LRANGE', KEYS[1], -5, -1)
-for i = #tail, 1, -1 do
-  local s, rest = string.match(tail[i], '^(%d+) %d+ (.*)$')
-  if rest == ARGV[1] then return s end
-end
+local done = redis.call('GET', KEYS[4])
+if done then return done end
 local now = tonumber(ARGV[2])
 local cap = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
@@ -87,6 +85,7 @@ elseif redis.call('EXISTS', KEYS[3]) == 1 then
   redis.call('PEXPIRE', KEYS[3], ttl)
 end
 redis.call('PEXPIRE', KEYS[1], ttl)
+redis.call('SET', KEYS[4], seqs, 'PX', 60000)
 return seqs
 "#;
 
@@ -377,28 +376,71 @@ impl GitHubStore for RedisGitHubStore {
         self.take("github.take_pending", &key)
     }
 
+    fn has_links(&self, installation_id: u64) -> CoreResult<bool> {
+        let links = self.inst_links(installation_id);
+        self.run("github.has_links", |c| c.hlen::<_, u64>(&links))
+            .map(|n| n > 0)
+    }
+
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()> {
+        let tenant = &link.seat.tenant_id;
+        let mut repo_ids = link.repo_ids.clone();
+        repo_ids.sort_unstable();
+        repo_ids.dedup();
         let value = format!(
             "{}|{}|{}",
             link.seat.seat_id, link.github_user_id, link.linked_at_ms
         );
         let links = self.inst_links(installation_id);
         let seat_links = self.seat(&link.seat).links;
-        let allow = self.inst_allow(installation_id, &link.seat.tenant_id);
+        let allow = self.inst_allow(installation_id, tenant);
+        // Read the previous link and repo list once, outside the retried
+        // writes, so a retry cannot mistake our own write for the old one.
+        let (prev, old_allow): (Option<String>, Vec<u64>) = self
+            .run("github.link_installation", |c| {
+                Ok((c.hget(&links, tenant)?, c.smembers(&allow)?))
+            })?;
+        let tmp = format!("{allow}:tmp:{}", hex::encode(rand_nonce()));
         self.run("github.link_installation", |c| {
-            // Replace the allowed repo list (DEL + SADD are idempotent).
-            let _: i64 = c.del(&allow)?;
-            for chunk in link.repo_ids.chunks(500) {
-                let _: i64 = c.sadd(&allow, chunk)?;
-            }
-            let prev: Option<String> = c.hget(&links, &link.seat.tenant_id)?;
-            let _: i64 = c.hset(&links, &link.seat.tenant_id, &value)?;
+            // Reverse indexes first.
             let _: i64 = c.sadd(&seat_links, installation_id)?;
-            let _: i64 = c.sadd(self.tenant_insts(&link.seat.tenant_id), installation_id)?;
+            let _: i64 = c.sadd(self.tenant_insts(tenant), installation_id)?;
+            // Swap the repo list in atomically (RENAME), so a concurrent
+            // check never sees it half-built.
+            let _: i64 = c.del(&tmp)?;
+            for chunk in repo_ids.chunks(500) {
+                let _: i64 = c.sadd(&tmp, chunk)?;
+            }
+            if repo_ids.is_empty() {
+                let _: i64 = c.del(&allow)?;
+            } else {
+                let _: () = c.rename(&tmp, &allow)?;
+            }
+            let _: i64 = c.hset(&links, tenant, &value)?;
+            Ok(())
+        })?;
+        let dropped: Vec<u64> = old_allow
+            .into_iter()
+            .filter(|r| repo_ids.binary_search(r).is_err())
+            .collect();
+        let prefix = format!("{tenant}/");
+        self.run("github.link_installation", |c| {
             // The tenant's earlier link by another seat no longer exists.
-            if let Some(prev) = prev.and_then(|p| parse_link(&p, &link.seat.tenant_id)) {
+            if let Some(prev) = prev.as_deref().and_then(|p| parse_link(p, tenant)) {
                 if prev != link.seat {
                     let _: i64 = c.srem(self.seat(&prev).links, installation_id)?;
+                }
+            }
+            // Repos that left the list: unbind the tenant's seats.
+            for repo in &dropped {
+                let key = self.inst_repo(installation_id, *repo);
+                let members: Vec<String> = c.zrange(&key, 0, -1)?;
+                for m in members.iter().filter(|m| m.starts_with(&prefix)) {
+                    let _: i64 = c.zrem(&key, m)?;
+                    if let Some(seat) = SeatRef::parse(m) {
+                        let _: i64 =
+                            c.zrem(self.seat(&seat).binds, format!("{installation_id}:{repo}"))?;
+                    }
                 }
             }
             Ok(())
@@ -483,13 +525,15 @@ impl GitHubStore for RedisGitHubStore {
         let repos = self.inst_repos(installation_id);
         let binds = self.seat(seat).binds;
         self.run("github.bind_repo", |c| {
-            let _: i64 = c.zadd(&repo_key, seat.key(), exp)?;
-            let _: i64 = c.pexpire(&repo_key, BINDING_TTL_MS as i64)?;
-            let _: i64 = c.sadd(&repos, repo_id)?;
-            let _: i64 = c.pexpire(&repos, BINDING_TTL_MS as i64)?;
+            // Reverse index first, so a failure part-way never leaves a
+            // binding that erase_seat cannot find.
             let _: i64 = c.zadd(&binds, format!("{installation_id}:{repo_id}"), exp)?;
             let _: i64 = c.pexpire(&binds, BINDING_TTL_MS as i64)?;
             let _: i64 = c.zrembyscore(&binds, "-inf", now_ms)?;
+            let _: i64 = c.sadd(&repos, repo_id)?;
+            let _: i64 = c.pexpire(&repos, BINDING_TTL_MS as i64)?;
+            let _: i64 = c.zadd(&repo_key, seat.key(), exp)?;
+            let _: i64 = c.pexpire(&repo_key, BINDING_TTL_MS as i64)?;
             Ok(())
         })
     }
@@ -571,11 +615,18 @@ impl GitHubStore for RedisGitHubStore {
 
     fn push(&self, seat: &SeatRef, payload: &str, now_ms: u64) -> CoreResult<u64> {
         let k = self.seat(seat);
+        let marker = format!(
+            "{}:gh:seat:{{{}}}:pushed:{}",
+            self.p(),
+            seat.key(),
+            hex::encode(sha256(&[payload.as_bytes()]))
+        );
         let seq = self.run("github.push", |c| {
             self.push
                 .key(&k.q)
                 .key(&k.seq)
                 .key(&k.gap)
+                .key(&marker)
                 .arg(payload)
                 .arg(now_ms)
                 .arg(self.limits.cap)

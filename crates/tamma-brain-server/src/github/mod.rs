@@ -196,8 +196,8 @@ pub struct GitHubApp {
     pub waiters: Waiters,
     /// Slug read from `GET /app` (when `GH_APP_SLUG` is unset).
     pub slug_cache: tokio::sync::OnceCell<String>,
-    /// Gateway-wide cap on GitHub calls made for unauthenticated callback
-    /// requests (code exchanges).
+    /// Per-replica cap on unauthenticated `state`-less update callbacks
+    /// (each may cost a Redis read and a GitHub code exchange).
     pub callback_limiter: tamma_brain_core::limits::RateLimiter,
 }
 

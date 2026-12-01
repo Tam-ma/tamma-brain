@@ -175,8 +175,11 @@ pub trait GitHubStore: Send + Sync {
         now_ms: u64,
     ) -> CoreResult<Option<PendingLink>>;
 
+    /// Whether any tenant linked the installation (a cheap check).
+    fn has_links(&self, installation_id: u64) -> CoreResult<bool>;
     /// Link an installation to a tenant (replaces that tenant's earlier link,
-    /// including its repo list).
+    /// including its repo list). Repos that leave the tenant's list are
+    /// unbound from the tenant's seats.
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()>;
     /// Whether `tenant_id` linked `installation_id`.
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool>;
@@ -357,15 +360,44 @@ impl GitHubStore for InMemoryGitHubStore {
             .map(|(p, _)| p))
     }
 
+    fn has_links(&self, installation_id: u64) -> CoreResult<bool> {
+        Ok(self
+            .mem()
+            .links
+            .get(&installation_id)
+            .is_some_and(|l| !l.is_empty()))
+    }
+
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()> {
         let mut link = link.clone();
         link.repo_ids.sort_unstable();
         link.repo_ids.dedup();
-        self.mem()
+        let tenant = link.seat.tenant_id.clone();
+        let mut m = self.mem();
+        let dropped: Vec<u64> = m
             .links
+            .get(&installation_id)
+            .and_then(|l| l.get(&tenant))
+            .map(|old| {
+                old.repo_ids
+                    .iter()
+                    .filter(|r| link.repo_ids.binary_search(r).is_err())
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        m.links
             .entry(installation_id)
             .or_default()
-            .insert(link.seat.tenant_id.clone(), link);
+            .insert(tenant.clone(), link);
+        if let Some(repos) = m.repos.get_mut(&installation_id) {
+            for r in &dropped {
+                if let Some(seats) = repos.get_mut(r) {
+                    seats.retain(|s, _| s.tenant_id != tenant);
+                }
+            }
+            repos.retain(|_, s| !s.is_empty());
+        }
         Ok(())
     }
 
@@ -708,6 +740,33 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
     store.remove_repos(inst, &[2]).expect("remove");
     assert!(!store.link_allows(inst, "t-conf", 2).expect("allows"));
     assert!(store.link_allows(inst, "t-conf", 1).expect("allows"));
+    assert!(store.has_links(inst).expect("has"));
+    assert!(!store.has_links(inst + 1).expect("has"));
+    // A shorter repo list on re-link unbinds the tenant's seats from the
+    // dropped repos (the other tenant's binding stays).
+    store.bind_repo(inst, 9, &s2, now).expect("bind");
+    store.bind_repo(inst, 9, &other, now).expect("bind");
+    store
+        .link_installation(
+            inst,
+            &InstallationLink {
+                seat: s1.clone(),
+                github_user_id: 99,
+                linked_at_ms: now,
+                repo_ids: vec![1],
+            },
+        )
+        .expect("relink");
+    assert!(!store.link_allows(inst, "t-conf", 9).expect("allows"));
+    assert_eq!(
+        store.repo_seats(inst, 9, now).expect("seats"),
+        vec![other.clone()]
+    );
+    assert_eq!(
+        store.repo_seats(inst, 1, now).expect("seats"),
+        vec![s2.clone()]
+    );
+    assert!(store.unbind_repo(inst, 9, &other).expect("unbind"));
     assert!(store.repo_seats(inst, 2, now).expect("seats").is_empty());
     assert_eq!(
         store.repo_seats(inst, 1, now).expect("seats"),

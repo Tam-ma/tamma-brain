@@ -52,6 +52,8 @@ use super::{
 
 /// GitHub caps webhook payloads at 25 MB.
 pub const MAX_WEBHOOK_BYTES: usize = 25 * 1024 * 1024;
+/// `ping` and events the app does not subscribe to are read only this far.
+const MAX_UNHANDLED_BYTES: usize = 256 * 1024;
 /// How often a long-poll re-reads the shared queue, for events queued on
 /// another replica.
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -146,13 +148,14 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body)
         .into_response();
     };
     let event = header(&headers, "x-github-event").unwrap_or("");
-    if event == "ping" {
-        return ack(StatusCode::OK, "pong");
-    }
-    if !is_handled(event) {
-        return ack(StatusCode::ACCEPTED, "ignored");
-    }
-    let Ok(body) = axum::body::to_bytes(body, MAX_WEBHOOK_BYTES).await else {
+    // `ping` and events the app does not subscribe to are read only a little
+    // way, but still only after their signature is checked.
+    let limit = if is_handled(event) {
+        MAX_WEBHOOK_BYTES
+    } else {
+        MAX_UNHANDLED_BYTES
+    };
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
         return ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::PayloadTooLarge,
@@ -164,6 +167,12 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body)
         st.metrics.auth_failure();
         return ApiError::from(CoreError::Unauthorized("invalid webhook signature"))
             .into_response();
+    }
+    if event == "ping" {
+        return ack(StatusCode::OK, "pong");
+    }
+    if !is_handled(event) {
+        return ack(StatusCode::ACCEPTED, "ignored");
     }
     let now = st.now();
     let reduced = reduce(event, delivery, &body, now);
@@ -509,12 +518,14 @@ fn verify_failure(e: VerifyError) -> Response {
     }
 }
 
-/// Unauthenticated callers can make the gateway call GitHub (a code
-/// exchange) only this often, gateway-wide.
-fn callback_allowed(st: &AppState) -> bool {
+/// The `state`-less update redirect is unauthenticated, so it may make the
+/// gateway look anything up (Redis, then a GitHub code exchange) only this
+/// often per replica. Callbacks with a `state` are not counted: a `state`
+/// needs a signed-in seat, whose `/install` calls are rate-limited.
+fn update_allowed(st: &AppState) -> bool {
     st.github
         .callback_limiter
-        .check("github-callback", st.now())
+        .check("github-update", st.now())
         .is_ok()
 }
 
@@ -600,9 +611,6 @@ pub async fn callback(
             "GitHub did not send an authorization code.",
         );
     };
-    if !callback_allowed(&st) {
-        return too_many();
-    }
     let verified = match verify_user(&st, code, installation_id).await {
         Ok(v) => v,
         Err(e) => return verify_failure(e),
@@ -648,15 +656,15 @@ pub async fn callback(
 
 /// The `setup_action=update` redirect (no `state`).
 async fn updated(st: &AppState, code: &str, installation_id: u64, now: u64) -> Response {
+    if !update_allowed(st) {
+        return too_many();
+    }
     let store = st.github.store();
     // Nothing to update: answer without calling GitHub.
-    match store.installation_links(installation_id) {
-        Ok(l) if l.is_empty() => return start_from_desktop(StatusCode::OK),
-        Ok(_) => {}
+    match store.has_links(installation_id) {
+        Ok(false) => return start_from_desktop(StatusCode::OK),
+        Ok(true) => {}
         Err(_) => return store_down(),
-    }
-    if !callback_allowed(st) {
-        return too_many();
     }
     let verified = match verify_user(st, code, installation_id).await {
         Ok(v) => v,
