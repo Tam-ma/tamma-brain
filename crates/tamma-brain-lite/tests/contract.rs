@@ -72,9 +72,8 @@ fn router_over_http() {
         return;
     };
     let mut keys = http_keys();
-    // An admin revoke through the router answers as Hetzner does, so it is
-    // checked separately below (`LITE_ROUTER_ADMIN_SHARED` when the token is
-    // the gateway's too).
+    // Admin revoke through the router is checked separately below: the
+    // shared contract revokes a seat Hetzner does not know.
     let admin = keys.admin_token.take();
     let t = Http::new(&url);
     for check in run_contract(&t, &keys) {
@@ -96,15 +95,11 @@ fn router_over_http() {
             )
             .expect("json"),
         }));
-        // With the gateway's admin key shared, the revoke succeeds. Without
-        // it, the caller gets Hetzner's refusal, as without the router.
-        if std::env::var("LITE_ROUTER_ADMIN_SHARED").is_ok() {
-            assert_eq!(r.status, 200, "admin revoke via router: {}", r.body);
-            assert_eq!(r.body["revoked"], true, "{}", r.body);
-            assert_eq!(c.start_v2("issue-to-pr").status, 401);
-        } else {
-            assert_eq!(r.status, 401, "admin revoke via router: {}", r.body);
-        }
+        // The device is on Lite, so Lite's revoke is the answer, whether or
+        // not Hetzner accepts this admin token.
+        assert_eq!(r.status, 200, "admin revoke via router: {}", r.body);
+        assert_eq!(r.body["revoked"], true, "{}", r.body);
+        assert_eq!(c.start_v2("issue-to-pr").status, 401);
         println!("PASS via router: admin revoke");
     }
 

@@ -185,15 +185,21 @@ pub const REVOKE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message"
 /// Combine the two answers to a revoke sent to both backends. `None` means
 /// the backend could not be reached.
 ///
-/// Lite broken (unreachable or 5xx) never fails a revoke: the caller gets
-/// Hetzner's answer, as without the router, and the worker logs it.
+/// A revoke is a security action, so it is the one place the router does not
+/// simply fail open: it never reports a revoke as settled while the engine
+/// that may hold the device could not answer. It does not fail one either
+/// when Hetzner revoked the device, whatever state Lite is in.
 ///
-/// * An **admin** revoke (no DPoP proof) gets Hetzner's answer, unless Lite
-///   revoked the device and Hetzner did not. Hetzner unreachable: retry.
-/// * A **seat** revoke is authenticated by a device that exists on one
-///   engine only, so the other legitimately refuses it. A revoke wins, then
-///   any 2xx, then Hetzner's answer. If Hetzner is unreachable, only a revoke
-///   by Lite settles it.
+/// 1. Hetzner revoked → Hetzner's answer.
+/// 2. Hetzner unreachable → Lite's answer if Lite revoked (seat revoke), else
+///    `503` (retry; revokes are idempotent).
+/// 3. Lite unreachable or 5xx → `503`: the device may be on Lite.
+/// 4. **Admin** revoke (no DPoP proof): Lite must accept it (2xx), else `503`
+///    (an admin key mismatch is logged by the worker). Then a Lite revoke wins,
+///    else Hetzner's answer.
+/// 5. **Seat** revoke: authenticated by a device that exists on one engine
+///    only, so the other legitimately refuses it. A Lite revoke wins, then a
+///    Lite 2xx over a Hetzner refusal, then Hetzner's answer.
 pub fn pick_revoke(
     admin: bool,
     lite: Option<(u16, &[u8])>,
@@ -207,22 +213,23 @@ pub fn pick_revoke(
                 .is_some_and(|v| v["revoked"] == true)
     };
     let lite = lite.filter(|l| l.0 < 500);
-    let (l, h) = match (lite, hetzner) {
-        (Some(l), Some(h)) => (l, h),
-        (None, Some(_)) => return RevokeAnswer::Hetzner,
-        (Some(l), None) if !admin && revoked(l) => return RevokeAnswer::Lite,
-        _ => return RevokeAnswer::Incomplete,
+    let h = match hetzner {
+        Some(h) if revoked(h) => return RevokeAnswer::Hetzner,
+        Some(h) => h,
+        None => {
+            return match lite {
+                Some(l) if !admin && revoked(l) => RevokeAnswer::Lite,
+                _ => RevokeAnswer::Incomplete,
+            }
+        }
     };
-    if admin {
-        return if revoked(l) && !revoked(h) && ok(h.0) {
-            RevokeAnswer::Lite
-        } else {
-            RevokeAnswer::Hetzner
-        };
+    let Some(l) = lite else {
+        return RevokeAnswer::Incomplete;
+    };
+    if admin && !ok(l.0) {
+        return RevokeAnswer::Incomplete;
     }
-    if revoked(h) {
-        RevokeAnswer::Hetzner
-    } else if revoked(l) || (ok(l.0) && !ok(h.0)) {
+    if revoked(l) || (!admin && ok(l.0) && !ok(h.0)) {
         RevokeAnswer::Lite
     } else {
         RevokeAnswer::Hetzner
@@ -354,31 +361,39 @@ mod tests {
         let no = br#"{"revoked":false}"#.as_slice();
         let err = br#"{"code":"unauthorized"}"#.as_slice();
         let admin = |l, h| pick_revoke(true, l, h);
+        let inc = RevokeAnswer::Incomplete;
         assert_eq!(
             admin(Some((200, no)), Some((200, yes))),
             RevokeAnswer::Hetzner
         );
         assert_eq!(admin(Some((200, yes)), Some((200, no))), RevokeAnswer::Lite);
-        // Lite refused (a key mismatch): Hetzner's answer, logged by the worker.
+        assert_eq!(
+            admin(Some((200, no)), Some((200, no))),
+            RevokeAnswer::Hetzner
+        );
+        // Lite refused the admin (a key mismatch): not settled.
+        assert_eq!(admin(Some((401, err)), Some((200, no))), inc);
+        // ...unless Hetzner revoked it.
         assert_eq!(
             admin(Some((401, err)), Some((200, yes))),
             RevokeAnswer::Hetzner
         );
-        // Hetzner's own answer stands, as without the router.
+        // Hetzner's own refusal stands, as without the router.
+        assert_eq!(
+            admin(Some((200, no)), Some((401, err))),
+            RevokeAnswer::Hetzner
+        );
         assert_eq!(
             admin(Some((200, yes)), Some((500, err))),
-            RevokeAnswer::Hetzner
+            RevokeAnswer::Lite
         );
-        assert_eq!(
-            admin(Some((200, yes)), Some((401, err))),
-            RevokeAnswer::Hetzner
-        );
-        assert_eq!(admin(Some((200, yes)), None), RevokeAnswer::Incomplete);
+        assert_eq!(admin(Some((200, yes)), None), inc);
     }
 
     #[test]
-    fn broken_lite_never_fails_a_revoke() {
+    fn broken_lite_never_fails_a_revoke_hetzner_did() {
         let yes = br#"{"revoked":true}"#.as_slice();
+        let no = br#"{"revoked":false}"#.as_slice();
         let err = br#"{"code":"unauthorized"}"#.as_slice();
         let boom = br#"internal error"#.as_slice();
         for admin in [false, true] {
@@ -388,10 +403,17 @@ mod tests {
                 Some((502, boom)),
                 Some((503, boom)),
             ] {
-                for h in [(200, yes), (401, err)] {
+                assert_eq!(
+                    pick_revoke(admin, lite, Some((200, yes))),
+                    RevokeAnswer::Hetzner,
+                    "admin={admin} lite={lite:?}"
+                );
+                // Hetzner did not revoke: the device may be on the broken
+                // Lite, so the caller must retry rather than be told "done".
+                for h in [(200, no), (401, err)] {
                     assert_eq!(
                         pick_revoke(admin, lite, Some(h)),
-                        RevokeAnswer::Hetzner,
+                        RevokeAnswer::Incomplete,
                         "admin={admin} lite={lite:?} hetzner={}",
                         h.0
                     );

@@ -103,6 +103,8 @@ enum Routed {
     Done(Response),
     /// Send it to Hetzner, as without the router.
     Hetzner,
+    /// A revoke both backends already saw: answer "retry", never resend.
+    RetryRevoke,
 }
 
 /// Route a buffered request. Any `Err` here also ends at Hetzner.
@@ -161,7 +163,7 @@ async fn route(
                 Some((s, _)) if *s < 300 => {}
                 Some((s, _)) if !admin && *s < 500 => {} // device not on Lite
                 other => console_error!(
-                    "revoke did not complete on lite ({:?}); answering from Hetzner",
+                    "revoke not accepted by lite ({:?}, admin={admin})",
                     other.as_ref().map(|(s, _)| *s)
                 ),
             }
@@ -173,16 +175,27 @@ async fn route(
             let (status, b) = match (pick, l, h) {
                 (RevokeAnswer::Lite, Some(l), _) => l,
                 (RevokeAnswer::Hetzner, _, Some(h)) => h,
-                _ => return Ok(Routed::Done(json(503, REVOKE_INCOMPLETE_BODY, Some("5"))?)),
+                _ => return Ok(Routed::RetryRevoke),
             };
-            // The body was already decoded; send only what describes it.
-            let out = Headers::new();
-            out.set("content-type", "application/json")?;
-            Ok(Routed::Done(
-                Response::from_bytes(b)?
-                    .with_status(status)
-                    .with_headers(out),
-            ))
+            // Both backends have seen it: from here an error must not send it
+            // to Hetzner again.
+            let built = (|| {
+                // The body was already decoded; send only what describes it.
+                let out = Headers::new();
+                out.set("content-type", "application/json")?;
+                Ok::<_, worker::Error>(
+                    Response::from_bytes(b)?
+                        .with_status(status)
+                        .with_headers(out),
+                )
+            })();
+            Ok(match built {
+                Ok(r) => Routed::Done(r),
+                Err(e) => {
+                    console_error!("revoke answer could not be built: {e}");
+                    Routed::RetryRevoke
+                }
+            })
         }
     }
 }
@@ -234,6 +247,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     match route(&env, n, &path, method.clone(), &headers, &body, &upstream).await {
         Ok(Routed::Done(r)) => Ok(r),
         Ok(Routed::Hetzner) => to_hetzner(&upstream, method, &headers, Some(&body)).await,
+        Ok(Routed::RetryRevoke) => json(503, REVOKE_INCOMPLETE_BODY, Some("5")),
         Err(e) => {
             console_error!("router error for {path}; sending to Hetzner: {e}");
             to_hetzner(&upstream, method, &headers, Some(&body)).await

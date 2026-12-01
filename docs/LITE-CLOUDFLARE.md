@@ -62,7 +62,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 |---|---|
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
-| `devices/revoke` | both at once. A broken Lite (unreachable or 5xx) never fails it: the caller gets Hetzner's answer. An admin revoke (no DPoP proof) gets Hetzner's answer unless only Lite revoked. A seat revoke is answered by whichever engine knows the device: a revoke wins, then any 2xx. Hetzner unreachable: only a Lite revoke counts, otherwise `503` |
+| `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the
@@ -73,7 +73,9 @@ The router fails open. If its own logic errors, or Lite is unreachable or answer
 5xx for a request routed by seat tier, it sends the request to Hetzner as if the
 router were not there, and logs the failure. Only a request carrying a Lite run
 token cannot fall back (Hetzner cannot open it): it gets Lite's own `503`, or the
-router's `503 CELL.UNAVAILABLE` with `Retry-After`.
+router's `503 CELL.UNAVAILABLE` with `Retry-After`. Revocation is the other
+exception (see the table): it is never reported as done while the engine that may
+hold the device could not answer.
 
 ## Packs in R2
 
