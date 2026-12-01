@@ -1,0 +1,150 @@
+name: GitHub App smoke test
+
+# Checks the deployed Tamma Desktop GitHub App endpoints end to end, without a
+# seat (docs/GITHUB-APP.md, "Test checklist"):
+#
+# * the app's credentials work (app JWT → GET /app, slug matches GH_APP_SLUG);
+# * the install URL's app exists, and the callback refuses a link with no state;
+# * a signed webhook carrying a unique marker in its issue title, body, label,
+#   branch and login is accepted (202), its replay refused (409), a bad
+#   signature refused (401);
+# * the marker appears in NO gateway or cloudflared log on the host, while the
+#   gateway did log the delivery;
+# * GitHub's own recent deliveries to the webhook.
+#
+# Steps that need a seat (install from Desktop, bindings, /v2/events) are in
+# the checklist. Secrets are never printed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      installation_id:
+        description: "Installation id to put in the synthetic webhook (default: the app's first installation)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: github-app-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: GitHub App smoke test (production)
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE: https://brain.tamma.dev
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
+      GH_APP_SLUG: ${{ vars.GH_APP_SLUG || secrets.GH_APP_SLUG || '' }}
+      INPUT_INSTALLATION: ${{ inputs.installation_id }}
+    steps:
+      - name: App credentials and webhook path
+        id: app
+        run: |
+          set -euo pipefail
+          for req in GH_APP_ID GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET; do
+            if [ -z "${!req}" ]; then echo "::error::$req is not set"; exit 1; fi
+          done
+          work="$(mktemp -d)"; chmod 700 "$work"; trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$GH_APP_PRIVATE_KEY" > "$work/key.pem"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          claims=$(printf '{"iat":%d,"exp":%d,"iss":%d}' $((now-60)) $((now+540)) "$GH_APP_ID" | b64url)
+          sig=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$work/key.pem" | b64url)
+          jwt="$header.$claims.$sig"
+          echo "::add-mask::$jwt"
+          api() { curl -fsS -H "authorization: Bearer $jwt" -H 'accept: application/vnd.github+json' -H 'x-github-api-version: 2022-11-28' "https://api.github.com$1"; }
+
+          slug=$(api /app | jq -r .slug)
+          echo "app slug: $slug"
+          if [ -n "$GH_APP_SLUG" ] && [ "$GH_APP_SLUG" != "$slug" ]; then
+            echo "::error::GH_APP_SLUG does not match the app's slug"; exit 1
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://github.com/apps/$slug")
+          echo "install page github.com/apps/$slug: $code"
+
+          api '/app/installations?per_page=100' > "$work/inst.json"
+          echo "installations: $(jq -r '[.[] | "\(.id) (\(.account.type))"] | join(", ")' "$work/inst.json")"
+          inst="${INPUT_INSTALLATION:-$(jq -r '.[0].id // 1' "$work/inst.json")}"
+          if [[ ! "$inst" =~ ^[0-9]+$ ]]; then echo "::error::installation_id must be numeric"; exit 1; fi
+          echo "inst=$inst" >> "$GITHUB_OUTPUT"
+
+          echo "recent webhook deliveries (event, action, status):"
+          api '/app/hook/deliveries?per_page=15' \
+            | jq -r '.[] | "  \(.delivered_at)  \(.event)/\(.action // "-")  \(.status_code) \(.status)"' || true
+
+      - name: Webhook through brain.tamma.dev
+        id: hook
+        env:
+          INST: ${{ steps.app.outputs.inst }}
+        run: |
+          set -euo pipefail
+          marker="SMOKE-$(openssl rand -hex 12)"
+          echo "marker=$marker" >> "$GITHUB_OUTPUT"
+          body=$(jq -cn --arg m "$marker" --argjson inst "$INST" '{
+            action: "opened",
+            installation: {id: $inst, account: {login: $m}},
+            repository: {id: 1, name: $m, full_name: ("acme/" + $m)},
+            sender: {id: 2, login: $m},
+            issue: {number: 3, title: $m, body: ($m + " body"), labels: [{name: $m}],
+                    user: {login: $m}, pull_request: null},
+            pull_request_branch: ("feature/" + $m)
+          }')
+          sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac "$2" | sed 's/^.*= //'; }
+          good="sha256=$(sign "$body" "$GH_APP_WEBHOOK_SECRET")"
+          id=$(cat /proc/sys/kernel/random/uuid)
+          post() { curl -s -o /tmp/resp -w '%{http_code}' -X POST "$BASE/v2/github/webhook" \
+            -H 'content-type: application/json' -H 'x-github-event: issues' \
+            -H "x-github-delivery: $1" -H "x-hub-signature-256: $2" --data-binary "$body"; }
+          check() {
+            if [ "$2" != "$3" ]; then echo "::error::$1: expected $3, got $2"; exit 1; fi
+            if grep -q "$marker" /tmp/resp; then echo "::error::$1: response echoed the payload"; exit 1; fi
+            echo "$1: $2"
+          }
+          check "signed delivery" "$(post "$id" "$good")" 202
+          check "replay" "$(post "$id" "$good")" 409
+          check "bad signature" "$(post "$(cat /proc/sys/kernel/random/uuid)" "sha256=$(sign "$body" wrong-secret)")" 401
+          code=$(curl -s -o /tmp/resp -w '%{http_code}' "$BASE/v2/github/callback?installation_id=$INST&setup_action=install")
+          check "callback without state" "$code" 400
+          grep -q "Connect from Tamma Desktop" /tmp/resp || { echo "::error::callback page unexpected"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v2/events?wait=0")
+          check "events without a seat" "$code" 401
+
+      - name: No payload text in any log on the host
+        env:
+          MARKER: ${{ steps.hook.outputs.marker }}
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          SSH_DIR="$(mktemp -d)"; chmod 700 "$SSH_DIR"; trap 'rm -rf "$SSH_DIR"' EXIT
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"; chmod 600 "$SSH_DIR/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+          sleep 5
+          ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
+            "MARKER='$MARKER' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          logs="$(docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel logs --no-color --since 30m gateway cloudflared 2>&1)"
+          queued=$(printf '%s\n' "$logs" | grep -c 'github webhook queued' || true)
+          leaked=$(printf '%s\n' "$logs" | grep -c "$MARKER" || true)
+          journal=$(journalctl --since '-30 min' 2>/dev/null | grep -c "$MARKER" || true)
+          echo "gateway 'github webhook queued' lines in the last 30 min: $queued"
+          echo "lines containing the marker: containers=$leaked journal=$journal"
+          if [ "$queued" -lt 1 ]; then echo "::error::the gateway did not log the delivery (wrong log source?)"; exit 1; fi
+          if [ "$leaked" -ne 0 ] || [ "$journal" -ne 0 ]; then echo "::error::payload text reached a log"; exit 1; fi
+          grep -q '^GH_APP_PRIVATE_KEY=base64:' .env && echo ".env holds the GitHub App key (base64)"
+          REMOTE
