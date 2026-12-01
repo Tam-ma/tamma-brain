@@ -1,0 +1,54 @@
+name: Tamma AI Lite status
+
+# Read-only: shows the brain.tamma.dev routes and checks the Lite and router
+# Workers' observability settings (invocation logs must stay off: they would
+# record callers' IP addresses). Changes nothing.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    name: Routes and Worker settings
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Routes
+        run: |
+          set -euo pipefail
+          api=https://api.cloudflare.com/client/v4
+          zone=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "$api/zones?name=tamma.dev&account.id=$CLOUDFLARE_ACCOUNT_ID" \
+            | jq -r '[.result[] | select(.status=="active")][0].id // empty')
+          [ -n "$zone" ] || { echo "::error::no active tamma.dev zone"; exit 1; }
+          {
+            echo "### Routes on tamma.dev"
+            echo '```'
+            curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/zones/$zone/workers/routes" \
+              | jq -r '.result[] | "\(.pattern)\t\(.script // "-")"'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Invocation logs are off
+        run: |
+          set -euo pipefail
+          api=https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts
+          bad=0
+          echo "### Worker observability" >> "$GITHUB_STEP_SUMMARY"
+          for w in tamma-brain-lite tamma-brain-router; do
+            o=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/$w/script-settings" \
+              | jq -c '.result.observability')
+            echo "$w: $o" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$(jq -r '.logs.invocation_logs' <<<"$o")" != "false" ]; then
+              echo "::error::$w has invocation logs on (or unset)"; bad=1
+            fi
+          done
+          exit $bad
