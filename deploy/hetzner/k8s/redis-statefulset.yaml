@@ -8,6 +8,11 @@
 #   At the memory cap Redis rejects writes and the gateway fails closed.
 # * The password comes from Secret `tamma-edge/redis-auth` (key `password`)
 #   and is written to a tmpfs include file, so it never appears in argv.
+# * Log retention (30 days): the AOF keeps every write, including keys that
+#   have since expired or been deleted, until it is rewritten. Redis only
+#   rewrites on size growth, so the `aof-compactor` sidecar runs
+#   BGREWRITEAOF daily; the old AOF files are then removed. RDB snapshots
+#   hold only live keys. Redis logs go to stdout (node log retention).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -141,6 +146,34 @@ spec:
             - name: config
               mountPath: /etc/redis
               readOnly: true
+            - name: run
+              mountPath: /run/redis
+              readOnly: true
+        # Daily AOF rewrite so expired/deleted keys leave the disk within a day.
+        - name: aof-compactor
+          image: redis:7.4-alpine
+          command:
+            - sh
+            - -c
+            - |
+              sleep 300
+              while :; do
+                REDISCLI_AUTH="$(sed -n 's/^requirepass //p' /run/redis/auth.conf)" \
+                  redis-cli BGREWRITEAOF || echo "BGREWRITEAOF failed; retrying tomorrow"
+                sleep 86400
+              done
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
             - name: run
               mountPath: /run/redis
               readOnly: true

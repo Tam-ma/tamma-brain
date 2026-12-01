@@ -1,0 +1,8 @@
+# Tamma: failed-login records hold source IPs; keep at most 30 days.
+/var/log/btmp {
+    missingok
+    daily
+    rotate 29
+    create 0660 root utmp
+    minsize 0
+}

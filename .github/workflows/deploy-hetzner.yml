@@ -220,6 +220,17 @@ jobs:
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
 
+          # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
+          # daily cleanup timer). Idempotent; re-applied on every deploy.
+          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/log-retention && chmod 700 /opt/tamma-brain/log-retention"
+          scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/log-retention/* "${TARGET}:/opt/tamma-brain/log-retention/"
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'if [ "$(id -u)" -eq 0 ]; then bash /opt/tamma-brain/log-retention/install.sh; else sudo -n bash /opt/tamma-brain/log-retention/install.sh; fi'
+
           # Write 0600 .env atomically over SSH stdin (never printed or passed on CLI).
           {
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
@@ -276,7 +287,7 @@ jobs:
           fi
 
           if [ "$BACKEND" = "pack" ]; then
-            SERVICES=(gateway redis)
+            SERVICES=(gateway redis redis-aof-compactor)
             if [ "$USE_TUNNEL" = "true" ]; then
               SERVICES+=(cloudflared)
             fi

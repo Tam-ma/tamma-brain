@@ -195,7 +195,89 @@ curl -fsS -X POST https://brain.tamma.dev/v1/admin/cells/offline \
 
 ---
 
-## 5. Optional Reference: Multi-Node OpenTofu + K3s (`deploy/hetzner/`)
+## 5. Log retention (30 days)
+
+Privacy commitment: *service logs (which may contain your IP address) are kept for 30 days.* Every log or log-like record on the Hetzner side is deleted within 30 days (journald within about 31, see below). The same rules apply to the Compose host and to the K3s nodes.
+
+**Client IP addresses.** The gateway does not log them. Its HTTP trace span holds only the method, path and request id (no query, headers or body). It does not read `X-Forwarded-For`, `CF-Connecting-IP` or the peer address. Behind Cloudflare and the Tunnel or LB, the peer address is a proxy anyway. Cells only see the gateway. So the IP address in the policy refers to what node services (for example `sshd` login records) and Cloudflare record.
+
+**User-linked ids.** The gateway's audit events (`target: audit`) carry tenant, seat and run ids. They go to stdout with the other container logs, so they follow the container log rules below.
+
+| What | Where | Bound | How it is enforced |
+|---|---|---|---|
+| Container stdout/stderr: gateway (incl. audit events), cells, Postgres, Redis, cloudflared | Compose: `/var/lib/docker/containers/*/*-json.log*`; K3s: `/var/log/pods/**` | ≤ 30 days | Size: Docker `json-file` 10 MB × 3 (`x-logging` in the compose file); kubelet `container-log-max-size=10Mi`, `container-log-max-files=3` (k3s config). Time: the daily `tamma-log-retention` timer deletes rotated files older than 30 days and empties an active file whose **first** line is older than 30 days. |
+| Node system journal (sshd, k3s, kernel, …) | `/var/log/journal` | ≤ 30 days (+ up to 1 day) | `/etc/systemd/journald.conf.d/50-tamma-retention.conf`: `MaxRetentionSec=30day`, `MaxFileSec=1day`, `SystemMaxUse=1G`. The timer also runs `journalctl --vacuum-time=30d`. |
+| Classic syslog files (`/var/log/syslog`, `auth.log`, …) | `/var/log` | none kept | rsyslog is disabled; the journal is the only node log store. Any other rotated `*.N`/`*.gz`/`*.old` in `/var/log` is deleted after 30 days. |
+| Login records with source IPs | `/var/log/wtmp`, `btmp`, `lastlog` | ≤ 30 days | logrotate `daily` + `rotate 29` for `wtmp`/`btmp`; `lastlog` is emptied daily. |
+| k3s embedded containerd log | `/var/lib/rancher/k3s/agent/containerd/containerd.log` | ≤ 30 days | Emptied by the timer once its first line is older than 30 days (k3s never rotates it). It holds no IPs or user ids. |
+| Redis on-disk history | AOF on the Redis volume | ≤ ~1 day after a key expires or is deleted | The AOF keeps every write until it is rewritten, and Redis only rewrites on size growth. A daily `BGREWRITEAOF` (K3s: `aof-compactor` sidecar; Compose: `redis-aof-compactor` service) drops expired/deleted keys from disk. RDB snapshots hold only live keys. |
+
+All host pieces live in [`deploy/hetzner/log-retention/`](../deploy/hetzner/log-retention): `tamma-log-retention.sh` (the daily job), its systemd service and timer, the journald drop-in, the `wtmp`/`btmp` logrotate files and `install.sh`. They are installed:
+
+* **Compose host:** by the *Deploy Hetzner Docker Compose* workflow on **every** deploy (idempotent). An existing host is fixed by the next deploy. Its first run also cleans up existing old logs.
+* **New K3s nodes:** by cloud-init. OpenTofu bundles the directory into one gzipped installer (`tofu output -raw log_retention_install_script`). Cloud-init also sets the kubelet log-size flags.
+
+**Why the active file is emptied, not trimmed.** Kubelet and Docker rotate by size only. On a quiet container, the active file can hold lines older than 30 days. containerd (CRI), Docker `json-file` and k3s open their log files with `O_APPEND`, so `truncate -s 0` is safe: the next write lands at offset 0. Rewriting the file to keep only recent lines would race with those writes. The cost is that a quiet container can lose up to 30 days of recent lines at once. That errs toward deleting logs, never toward keeping them. `kubectl logs` / `docker logs` keep working.
+
+**Why the journal bound is 30 days plus up to 1 day.** journald deletes whole files, once a file's newest entry passes `MaxRetentionSec`. The default `MaxFileSec=1month` would let a single file span a month, which allows about 60 days. `MaxFileSec=1day` starts a new file daily, so the oldest entry is at most about 31 days old.
+
+### Applying it to existing K3s nodes
+
+Cloud-init runs only when a node is created. Tofu ignores `user_data` changes on existing servers, so the control plane and data nodes must be updated by hand. You also need to update the Cluster Autoscaler's node template (it lives in the control plane's add-ons manifest). With a kubeconfig, and without SSH:
+
+```sh
+cd deploy/hetzner/tofu
+tofu output -raw log_retention_install_script > /tmp/tamma-log-retention-install
+tofu output -raw cluster_addons_manifest > /tmp/tamma-cluster-addons.yaml   # contains the hcloud token
+
+# 1. Install the journald drop-in, logrotate files and the daily timer on every node.
+for n in $(kubectl get nodes -o name); do
+  kubectl debug "$n" --profile=sysadmin --image=busybox:1.36 -i -- \
+    chroot /host bash -s < /tmp/tamma-log-retention-install
+done
+
+# 2. Kubelet log-size flags on every node: add them to the k3s config, then restart k3s.
+#    Running containers keep running (k3s uses KillMode=process).
+for n in $(kubectl get nodes -o name); do
+  kubectl debug "$n" --profile=sysadmin --image=busybox:1.36 -i -- chroot /host bash -s <<'EOF2'
+set -euo pipefail
+f=/etc/rancher/k3s/config.yaml
+grep -q container-log-max-size "$f" || sed -i '/^  - cloud-provider=external$/a\  - container-log-max-size=10Mi\n  - container-log-max-files=3' "$f"
+grep -q container-log-max-size "$f"
+if systemctl is-active -q k3s; then systemctl restart --no-block k3s; else systemctl restart --no-block k3s-agent; fi
+EOF2
+done
+
+# 3. New autoscaled nodes: refresh the add-ons manifest on the control plane
+#    (k3s re-applies it), then restart the autoscaler so it reads the new node cloud-init.
+CP=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o name | head -n1)
+kubectl debug "$CP" --profile=sysadmin --image=busybox:1.36 -i -- \
+  sh -c 'umask 077; cat > /host/var/lib/rancher/k3s/server/manifests/tamma-cluster-addons.yaml' \
+  < /tmp/tamma-cluster-addons.yaml
+kubectl -n kube-system rollout restart deploy -l app.kubernetes.io/instance=cluster-autoscaler
+rm -f /tmp/tamma-cluster-addons.yaml
+
+# 4. Clean up the debug pods and roll out the Redis aof-compactor sidecar.
+kubectl get pods -o name | grep '^pod/node-debugger-' | xargs -r kubectl delete
+kubectl apply -k deploy/hetzner/k8s
+
+# Check one node:
+kubectl debug "$CP" --profile=sysadmin --image=busybox:1.36 -i -- \
+  chroot /host sh -c 'systemctl list-timers tamma-log-retention.timer; journalctl --disk-usage'
+```
+
+On a Compose host you can also apply it without a deploy: copy `deploy/hetzner/log-retention/` to the host and run `sudo bash install.sh`. Then `docker compose … up -d` so containers pick up the new `logging` options. Docker applies log options only when a container is created.
+
+### Outside this repository (not bounded here)
+
+* **Elsa workflow data in the cell Postgres databases.** Workflow instances and execution or activity log records can carry tenant, seat and run ids. Their retention is set by the Elsa server configuration in `Tam-ma/tamma` (Elsa retention / cleanup), not by this deployment.
+* **Device registrations, revocation tombstones and tenant→cell pins in Redis.** These are live service state, not logs, and have no TTL. A revocation tombstone must outlive the device key. Delete them with the account, not on a timer.
+* **Backups.** Hetzner automated backups keep 7 rolling copies, which is within the bound. Any `pg_dump` or Redis `BGSAVE` copies sent to R2 or other off-box storage need a 30-day lifecycle rule on the bucket.
+* **Cloudflare** (proxy, WAF, Tunnel) logs and the Hetzner Load Balancer (no customer-visible access logs) are covered by those providers' retention, not by this deployment.
+
+---
+
+## 6. Optional Reference: Multi-Node OpenTofu + K3s (`deploy/hetzner/`)
 
 > **Not recommended unless you have dedicated ops ownership for Kubernetes.** Self-managed K3s adds control-plane upgrades, CSI volume lifecycle, Cluster Autoscaler maintenance, and multi-node server costs. Prefer Section 1 (single-server Docker Compose + Cloudflare Tunnel) until you genuinely need multi-node autoscaling.
 
@@ -221,7 +303,7 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Check |
 |---|---|

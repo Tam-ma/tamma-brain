@@ -1,0 +1,9 @@
+[Unit]
+Description=Delete Tamma node logs older than 30 days
+
+[Service]
+Type=oneshot
+Environment=TAMMA_LOG_MAX_DAYS=30
+ExecStart=/usr/local/sbin/tamma-log-retention
+Nice=10
+IOSchedulingClass=idle

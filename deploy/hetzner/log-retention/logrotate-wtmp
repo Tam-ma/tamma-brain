@@ -1,0 +1,8 @@
+# Tamma: login records hold source IPs; keep at most 30 days.
+/var/log/wtmp {
+    missingok
+    daily
+    rotate 29
+    create 0664 root utmp
+    minsize 0
+}

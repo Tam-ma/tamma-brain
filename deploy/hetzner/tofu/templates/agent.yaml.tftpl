@@ -10,6 +10,10 @@ write_files:
       token: ${k3s_token}
       kubelet-arg:
         - cloud-provider=external
+        # Size bound for container logs; the 30-day time bound is
+        # tamma-log-retention (below).
+        - container-log-max-size=10Mi
+        - container-log-max-files=3
       node-label:
 %{ for l in labels ~}
         - ${l}
@@ -37,5 +41,11 @@ write_files:
       printf 'node-ip: %s\nflannel-iface: %s\n' "$NODE_IP" "$IFACE" >> /etc/rancher/k3s/config.yaml
       curl -sfL https://get.k3s.io \
         | INSTALL_K3S_VERSION='${k3s_version}' INSTALL_K3S_EXEC='agent' sh -
+  # 30-day log retention (deploy/hetzner/log-retention), run by runcmd.
+  - path: /usr/local/sbin/tamma-log-retention-install
+    permissions: "0700"
+    encoding: gz+b64
+    content: ${log_retention_install_gzb64}
 runcmd:
+  - [/usr/local/sbin/tamma-log-retention-install]
   - [/usr/local/sbin/tamma-k3s-join]
