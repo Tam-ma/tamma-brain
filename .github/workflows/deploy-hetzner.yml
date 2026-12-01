@@ -223,7 +223,7 @@ jobs:
           # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
           # daily cleanup timer). Idempotent; re-applied on every deploy. Needs
           # root or passwordless sudo: without either, warn and continue
-          # (exit 3 below); a failure of the installer itself fails the deploy.
+          # (exit 87 below, a code the installer never uses); a failure of the installer itself fails the deploy.
           ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/log-retention && chmod 700 /opt/tamma-brain/log-retention"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
@@ -232,8 +232,8 @@ jobs:
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             deploy/hetzner/log-retention/* "${TARGET}:/opt/tamma-brain/log-retention/"
           LR_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" 'if [ "$(id -u)" -eq 0 ]; then bash /opt/tamma-brain/log-retention/install.sh; elif sudo -n true 2>/dev/null; then sudo -n bash /opt/tamma-brain/log-retention/install.sh; else exit 3; fi' || LR_STATUS=$?
-          if [ "$LR_STATUS" -eq 3 ]; then
+          ssh "${SSH_OPTS[@]}" "$TARGET" 'if [ "$(id -u)" -eq 0 ]; then bash /opt/tamma-brain/log-retention/install.sh; elif sudo -n true 2>/dev/null; then sudo -n bash /opt/tamma-brain/log-retention/install.sh; else exit 87; fi' || LR_STATUS=$?
+          if [ "$LR_STATUS" -eq 87 ]; then
             echo "::warning title=Log retention not applied::The deploy user is not root and has no passwordless sudo, so the 30-day log retention was not installed. See docs/HETZNER-DEPLOYMENT.md, Log retention."
           elif [ "$LR_STATUS" -ne 0 ]; then
             echo "::error title=Log retention failed::install.sh exited with $LR_STATUS."

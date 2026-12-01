@@ -13,12 +13,14 @@ MAX_DAYS="${TAMMA_LOG_MAX_DAYS:-30}"
 
 # put SRC DEST MODE: install SRC at DEST unless DEST already has that content.
 # Returns 0 when it wrote the file, 1 when nothing changed.
+# put is called in && / || lists, where set -e is off, so a failure exits
+# explicitly instead of being reported as "installed".
 put() {
   if [ -f "$2" ] && cmp -s -- "$1" "$2"; then
-    chmod "$3" -- "$2"
+    chmod "$3" -- "$2" || exit 1
     return 1
   fi
-  install -D -m "$3" -- "$1" "$2"
+  install -D -m "$3" -- "$1" "$2" || exit 1
   echo "installed $2"
 }
 
