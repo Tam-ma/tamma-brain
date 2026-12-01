@@ -1,0 +1,39 @@
+# Edge router for brain.tamma.dev (see src/lib.rs for the rules).
+#
+#   staging:    wrangler deploy --env staging   (workers.dev; forwards to
+#                                                UPSTREAM_ORIGIN and the
+#                                                staging Lite Worker)
+#   production: wrangler deploy                 (no route yet)
+#
+# Switching production traffic is a separate, approved step: add
+#   routes = [{ pattern = "brain.tamma.dev/*", zone_name = "tamma.dev" }]
+# and deploy. Deleting that route restores the direct path to Hetzner.
+
+name = "tamma-brain-router"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[build]
+command = "worker-build --release"
+
+[[services]]
+binding = "LITE"
+service = "tamma-brain-lite"
+
+[observability]
+enabled = true
+
+[env.staging]
+name = "tamma-brain-router-staging"
+workers_dev = true
+
+[[env.staging.services]]
+binding = "LITE"
+service = "tamma-brain-lite-staging"
+
+[env.staging.vars]
+UPSTREAM_ORIGIN = "https://brain.tamma.dev"
+
+[env.staging.observability]
+enabled = true

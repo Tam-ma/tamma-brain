@@ -26,8 +26,19 @@ dashmap.workspace = true
 arc-swap.workspace = true
 uuid.workspace = true
 hex.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
+
+[features]
+default = ["runtime"]
+# Tokio-backed pieces (the write-behind audit pipeline). Off for the
+# Cloudflare Worker build (wasm32), which has no tokio runtime.
+runtime = ["dep:tokio"]
+
+# wasm32 (Cloudflare Workers): randomness comes from the JS crypto API.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 tempfile.workspace = true

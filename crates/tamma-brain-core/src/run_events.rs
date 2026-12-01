@@ -1,0 +1,222 @@
+//! Per-run lifecycle events for pack-engine runs (`POST /v1/workflows/events`).
+//!
+//! These functions only *derive* events from a request and the engine's
+//! decision. Where events are kept is the host's choice: the Hetzner gateway
+//! appends them to [`crate::store::InMemoryRunEventLog`]; the Lite Worker
+//! writes them to the seat's Durable Object, so any number of Worker
+//! instances see one ordered log. Each event is paired with the run it belongs
+//! to (a fan-out also starts child runs). `seq` is assigned by the store.
+
+use tamma_brain_protocol::{
+    ActionOutcome, AnsweredBy, Decision, HaltCode, NextStepRequest, RespondRequest, ResumeState,
+    RunEvent, RunOutcome, StartRunResponse,
+};
+
+use crate::engine::Advanced;
+
+/// An event and the run id it is recorded under.
+pub type RunScopedEvent = (String, RunEvent);
+
+fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
+    let mut ev = RunEvent {
+        seq: 0,
+        at_ms: now_ms,
+        kind: kind.into(),
+        stage_id: None,
+        from_stage: None,
+        to_stage: None,
+        action_key: None,
+        action_outcome: None,
+        wait_id: None,
+        choice: None,
+        answered_by: None,
+        outcome: None,
+        reason_code: None,
+    };
+    f(&mut ev);
+    ev
+}
+
+pub fn outcome_str(o: RunOutcome) -> &'static str {
+    match o {
+        RunOutcome::Succeeded => "succeeded",
+        RunOutcome::NotDelivered => "not_delivered",
+        RunOutcome::Escalated => "escalated",
+        RunOutcome::Halted => "halted",
+        RunOutcome::WaitExpired => "wait_expired",
+    }
+}
+
+pub fn halt_code_str(c: HaltCode) -> &'static str {
+    match c {
+        HaltCode::StepBudgetExhausted => "step_budget_exhausted",
+        HaltCode::RunExpired => "run_expired",
+        HaltCode::PolicyViolation => "policy_violation",
+        HaltCode::WaitExpired => "wait_expired",
+    }
+}
+
+pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
+    match o {
+        ActionOutcome::Done => "done",
+        ActionOutcome::NeedsApproval => "needs_approval",
+        ActionOutcome::Denied => "denied",
+    }
+}
+
+/// `run.started` and the first `stage.changed` of a new run.
+pub fn on_start(resp: &StartRunResponse, now_ms: u64) -> Vec<RunScopedEvent> {
+    let stage = resp.directive.stage_id.clone();
+    vec![
+        (
+            resp.run_id.clone(),
+            event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
+        ),
+        (
+            resp.run_id.clone(),
+            event("stage.changed", now_ms, |e| {
+                e.stage_id = Some(stage.clone());
+                e.to_stage = Some(stage);
+            }),
+        ),
+    ]
+}
+
+/// Events for a successful `next-step`: the reported action outcome (deliver
+/// stages) and what the decision implies.
+pub fn on_advance(
+    run_id: &str,
+    from_stage: &str,
+    req: &NextStepRequest,
+    adv: &Advanced,
+    now_ms: u64,
+) -> Vec<RunScopedEvent> {
+    let mut out = Vec::new();
+    if let (Some(o), Some(k)) = (req.receipt.action_outcome, &req.receipt.action_key) {
+        out.push((
+            run_id.to_string(),
+            event("action.outcome", now_ms, |e| {
+                e.stage_id = Some(req.stage_id.clone());
+                e.action_key = Some(k.clone());
+                e.action_outcome = Some(action_outcome_str(o).into());
+            }),
+        ));
+    }
+    decision_events(&mut out, run_id, from_stage, adv, now_ms);
+    out
+}
+
+/// Events for a successful `respond`. `wait_id` is the wait that was pending
+/// before the call (if any).
+pub fn on_respond(
+    run_id: &str,
+    from_stage: &str,
+    wait_id: Option<String>,
+    req: &RespondRequest,
+    adv: &Advanced,
+    now_ms: u64,
+) -> Vec<RunScopedEvent> {
+    let mut out = Vec::new();
+    if !matches!(adv.response.decision, Decision::Halt(_)) {
+        out.push((
+            run_id.to_string(),
+            event("run.resumed", now_ms, |e| {
+                e.stage_id = Some(from_stage.to_string());
+                e.wait_id = wait_id;
+                e.choice = req.choice.clone();
+                e.answered_by = Some(req.answered_by.unwrap_or(AnsweredBy::User));
+                e.reason_code = req.resume_state.map(|r| {
+                    match r {
+                        ResumeState::Suspended => "resume_suspended",
+                        ResumeState::Interrupted => "resume_interrupted",
+                    }
+                    .into()
+                });
+            }),
+        ));
+    }
+    decision_events(&mut out, run_id, from_stage, adv, now_ms);
+    out
+}
+
+fn stage_changed(out: &mut Vec<RunScopedEvent>, run_id: &str, from: &str, to: &str, now_ms: u64) {
+    if from != to {
+        out.push((
+            run_id.to_string(),
+            event("stage.changed", now_ms, |e| {
+                e.stage_id = Some(to.to_string());
+                e.from_stage = Some(from.to_string());
+                e.to_stage = Some(to.to_string());
+            }),
+        ));
+    }
+}
+
+fn decision_events(
+    out: &mut Vec<RunScopedEvent>,
+    run_id: &str,
+    from_stage: &str,
+    adv: &Advanced,
+    now_ms: u64,
+) {
+    let finished = |outcome: RunOutcome, stage: Option<String>, reason: Option<String>| {
+        (
+            run_id.to_string(),
+            event("run.finished", now_ms, |e| {
+                e.stage_id = stage;
+                e.outcome = Some(outcome_str(outcome).into());
+                e.reason_code = reason;
+            }),
+        )
+    };
+    match &adv.response.decision {
+        Decision::Execute(d) => stage_changed(out, run_id, from_stage, &d.stage_id, now_ms),
+        Decision::SpawnSubWorkflows(sp) => {
+            stage_changed(out, run_id, from_stage, &sp.stage_id, now_ms);
+            for ch in &sp.children {
+                out.push((
+                    ch.child_run_id.clone(),
+                    event("run.started", now_ms, |e| {
+                        e.stage_id = Some(ch.directive.stage_id.clone());
+                    }),
+                ));
+            }
+        }
+        Decision::AwaitHuman(w) => out.push((
+            run_id.to_string(),
+            event("run.awaiting_human", now_ms, |e| {
+                e.stage_id = Some(w.stage_id.clone());
+                e.wait_id = Some(w.wait_id.clone());
+                e.action_key = w.action_key.clone();
+                e.reason_code = w.reason_code.clone();
+            }),
+        )),
+        Decision::Complete(sum) => out.push(finished(
+            sum.outcome.unwrap_or(RunOutcome::Succeeded),
+            Some(from_stage.to_string()),
+            None,
+        )),
+        Decision::Escalate(esc) => out.push(finished(
+            RunOutcome::Escalated,
+            Some(esc.stage_id.clone()),
+            Some(esc.reason_code.clone()),
+        )),
+        Decision::Halt(h) => {
+            if h.code == HaltCode::WaitExpired {
+                out.push((
+                    run_id.to_string(),
+                    event("run.human_wait_expired", now_ms, |e| {
+                        e.stage_id = Some(from_stage.to_string());
+                        e.reason_code = Some("human_wait_expired".into());
+                    }),
+                ));
+            }
+            let outcome = if h.code == HaltCode::WaitExpired {
+                RunOutcome::WaitExpired
+            } else {
+                RunOutcome::Halted
+            };
+            out.push(finished(outcome, None, Some(halt_code_str(h.code).into())));
+        }
+    }
+}

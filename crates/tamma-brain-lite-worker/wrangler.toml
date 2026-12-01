@@ -1,0 +1,77 @@
+# Tamma AI Lite Worker.
+#
+#   staging:    wrangler deploy --env staging   (workers.dev)
+#   production: wrangler deploy                 (no public route; reached through
+#                                                the brain.tamma.dev router)
+#
+# Secrets (never in this file): TOKEN_KEYS, WATERMARK_KEY, and optionally
+# ADMIN_TOKEN_SHA256 — set with `wrangler secret put <NAME> [--env staging]`.
+# Public keys and limits are plain vars below.
+
+name = "tamma-brain-lite"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "SEATS"
+class_name = "SeatObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SeatObject"]
+
+[[r2_buckets]]
+binding = "PACKS"
+bucket_name = "tamma-brain-lite-packs"
+
+[observability]
+enabled = true
+
+[vars]
+CHANNEL = "lite"
+# Raise to the new seq with every channel publish (see docs/LITE-CLOUDFLARE.md).
+MIN_CHANNEL_SEQ = "2"
+SEAT_ISSUER = "tamma-desktop-id"
+SEAT_AUDIENCE = "tamma-brain"
+SEAT_PUBKEYS = "seat-2026-11:0o95szIFZbu2P0Q-RxQA1TiGILgGtMVpQ8JmaICXxts"
+TOKEN_ACTIVE_KID = "128"
+PACK_PUBKEYS = "NIuLvhTrQBRKy73XmZA500BPGqsLVtwM7-8RqV-w5Fo" # public key; gitleaks:allow
+RATE_PER_SECOND = "2"
+RATE_BURST = "20"
+MAX_DEVICES = "2"
+DAILY_RUN_STARTS = "10"
+
+[env.staging]
+name = "tamma-brain-lite-staging"
+workers_dev = true
+
+[[env.staging.durable_objects.bindings]]
+name = "SEATS"
+class_name = "SeatObject"
+
+[[env.staging.r2_buckets]]
+binding = "PACKS"
+bucket_name = "tamma-brain-lite-packs-staging"
+
+[env.staging.observability]
+enabled = true
+
+[env.staging.vars]
+CHANNEL = "lite"
+# Raise to the new seq with every channel publish (see docs/LITE-CLOUDFLARE.md).
+MIN_CHANNEL_SEQ = "2"
+SEAT_ISSUER = "tamma-desktop-id"
+SEAT_AUDIENCE = "tamma-brain"
+# Production seat key plus a staging-only test key (its private half is kept
+# by the operator, never in this repo) for the contract suite.
+SEAT_PUBKEYS = "seat-2026-11:0o95szIFZbu2P0Q-RxQA1TiGILgGtMVpQ8JmaICXxts,lite-staging-test:kGLWcZZLYeP8pfVTNEuqSoq_Lq2UfJFgW74g5apqhVk"
+TOKEN_ACTIVE_KID = "128"
+PACK_PUBKEYS = "NIuLvhTrQBRKy73XmZA500BPGqsLVtwM7-8RqV-w5Fo" # public key; gitleaks:allow
+RATE_PER_SECOND = "2"
+RATE_BURST = "20"
+MAX_DEVICES = "2"
+DAILY_RUN_STARTS = "50"

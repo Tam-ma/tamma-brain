@@ -37,6 +37,23 @@ jobs:
           cargo run -q -p tamma-brain-protocol --bin export-schemas
           git diff --exit-code -- schemas/
 
+  wasm:
+    name: wasm32 build (Lite Worker, router)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Core is built without its tokio `runtime` feature, as the Worker uses it.
+      - name: cargo clippy (wasm32)
+        run: >-
+          cargo clippy --target wasm32-unknown-unknown
+          -p tamma-brain-lite -p tamma-brain-lite-worker -p tamma-brain-router
+          -- -D warnings
+
   guard:
     name: no-secret / no-instance guard
     runs-on: ubuntu-latest

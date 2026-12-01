@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod limits;
 pub mod pack;
+pub mod run_events;
 pub mod store;
 pub mod token;
 pub mod util;
@@ -20,6 +21,10 @@ pub mod watermark;
 pub use error::{CoreError, CoreResult};
 
 /// Wall-clock milliseconds since the Unix epoch.
+///
+/// Not available on wasm32 (no system clock): every engine and auth call
+/// takes the time as an argument, so the Worker passes `Date.now()` instead.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

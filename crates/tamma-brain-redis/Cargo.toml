@@ -18,7 +18,7 @@ mock = []
 
 [dependencies]
 tamma-brain-protocol.workspace = true
-tamma-brain-core.workspace = true
+tamma-brain-core = { workspace = true, features = ["runtime"] }
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde_json.workspace = true

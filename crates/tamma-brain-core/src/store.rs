@@ -13,16 +13,15 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
+    sync::{atomic::AtomicU64, Arc, Mutex},
 };
+#[cfg(feature = "runtime")]
+use std::{sync::atomic::Ordering, time::Duration};
 
 use dashmap::DashMap;
 use serde::Serialize;
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
+#[cfg(feature = "runtime")]
 use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,12 +280,14 @@ pub struct AuditStats {
     pub failed_batches: AtomicU64,
 }
 
+#[cfg(feature = "runtime")]
 pub struct WriteBehindAuditor {
     tx: mpsc::Sender<AuditEvent>,
     stats: Arc<AuditStats>,
     shutdown: Arc<Notify>,
 }
 
+#[cfg(feature = "runtime")]
 impl WriteBehindAuditor {
     /// Spawn the background flusher on the current Tokio runtime.
     pub fn spawn(
@@ -358,6 +359,7 @@ impl WriteBehindAuditor {
     }
 }
 
+#[cfg(feature = "runtime")]
 async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &AuditStats) {
     if buf.is_empty() {
         return;
@@ -506,6 +508,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime")]
     #[tokio::test]
     async fn write_behind_never_blocks_and_drains() {
         let mem = Arc::new(InMemoryAuditBackend::default());

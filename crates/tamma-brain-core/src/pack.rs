@@ -1000,11 +1000,19 @@ impl PlaybookRegistry {
         }
 
         if protocol_version < 2 {
-            // Newest pack *version* (not load order) whose copy supports v1.
-            if let Some(fallback) = st
+            // Only the active pack's own line (same pack id), newest *version*
+            // first. Versions of different pack ids are not comparable, and a
+            // v1 client is never moved onto another pack.
+            let active_id = st
+                .entries
+                .iter()
+                .find(|e| e.state == PackState::Active)
+                .map(|e| e.pack.pack_id.clone());
+            let same_line = st
                 .entries
                 .iter()
                 .filter(|e| matches!(e.state, PackState::Active | PackState::Draining))
+                .filter(|e| Some(&e.pack.pack_id) == active_id.as_ref())
                 .filter_map(|e| {
                     e.pack
                         .workflows
@@ -1012,14 +1020,12 @@ impl PlaybookRegistry {
                         .filter(|w| w.supports_protocol(protocol_version))
                         .map(|w| (e.pack.clone(), w.clone()))
                 })
-                .max_by(|a, b| version_order(&a.0.version, &b.0.version))
-            {
+                .max_by(|a, b| version_order(&a.0.version, &b.0.version));
+            if let Some(fallback) = same_line {
                 return Ok(fallback);
             }
             if active.is_some() {
-                return Err(CoreError::BadRequest(
-                    "workflow requires protocol_version v2 (update required)".into(),
-                ));
+                return Err(CoreError::UpdateRequired);
             }
         }
 
@@ -1520,6 +1526,48 @@ mod tests {
             .iter_mut()
             .find(|s| s["stage_id"] == id)
             .expect("stage")
+    }
+
+    #[test]
+    fn v1_fallback_prefers_the_active_pack_line_over_other_pack_ids() {
+        // A foreign pack with a "higher" version must not win: versions of
+        // different pack ids are not comparable.
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        v["pack_id"] = "acme".into();
+        v["version"] = "9.0.0".into();
+        let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
+        let reg = PlaybookRegistry::with_draining(
+            CompiledPack::reference().expect("1.1"),
+            vec![CompiledPack::reference_1_0().expect("1.0"), acme],
+            0,
+        );
+        let (p, _) = reg
+            .resolve_new_for_protocol("t", "issue-to-pr", 1)
+            .expect("v1");
+        assert_eq!(p.version_tag, "reference@1.0.0");
+    }
+
+    #[test]
+    fn v1_is_never_moved_onto_another_pack_id() {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        v["pack_id"] = "acme".into();
+        let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
+        let reg =
+            PlaybookRegistry::with_draining(CompiledPack::reference().expect("1.1"), vec![acme], 0);
+        assert!(matches!(
+            reg.resolve_new_for_protocol("t", "issue-to-pr", 1),
+            Err(CoreError::UpdateRequired)
+        ));
+    }
+
+    #[test]
+    fn v1_on_a_v2_only_registry_gets_update_required() {
+        let reg = PlaybookRegistry::new(CompiledPack::reference().expect("1.1"), 0);
+        assert!(matches!(
+            reg.resolve_new_for_protocol("t", "issue-to-pr", 1),
+            Err(CoreError::UpdateRequired)
+        ));
+        assert!(reg.resolve_new_for_protocol("t", "issue-to-pr", 2).is_ok());
     }
 
     #[test]

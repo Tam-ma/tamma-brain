@@ -265,15 +265,21 @@ impl ServerConfig {
         } else {
             let mut material = Vec::new();
             for (kid, bytes) in token_material {
+                // Key ids 128-255 belong to Lite: the brain.tamma.dev router
+                // sends any token with such a key id to the Lite Worker.
                 let kid: u8 = kid
                     .parse()
-                    .map_err(|_| "TAMMA_BRAIN_TOKEN_KEYS: kid must be 0-255".to_string())?;
+                    .ok()
+                    .filter(|k| *k < 128)
+                    .ok_or_else(|| "TAMMA_BRAIN_TOKEN_KEYS: kid must be 0-127".to_string())?;
                 material.push((kid, bytes));
             }
             let active: u8 = var("TAMMA_BRAIN_TOKEN_ACTIVE_KID")
                 .ok_or("TAMMA_BRAIN_TOKEN_ACTIVE_KID is required with TAMMA_BRAIN_TOKEN_KEYS")?
                 .parse()
-                .map_err(|_| "TAMMA_BRAIN_TOKEN_ACTIVE_KID must be 0-255".to_string())?;
+                .ok()
+                .filter(|k| *k < 128)
+                .ok_or_else(|| "TAMMA_BRAIN_TOKEN_ACTIVE_KID must be 0-127".to_string())?;
             TokenCodec::new(material, active).map_err(|e| e.to_string())?
         };
 
@@ -296,15 +302,23 @@ impl ServerConfig {
         let pack_dir = var("TAMMA_BRAIN_PACK_DIR").map(PathBuf::from);
         // The embedded reference pack runs `reference@1.1.0` (v2-only Lite
         // flows) with `reference@1.0.0` draining, so v1 clients and in-flight
-        // 1.0.0 runs keep working. A signed pack with v2-only workflows gets the
-        // same v1 companion; otherwise every v1 client would get "update required".
+        // 1.0.0 runs keep working. A signed `reference` pack with v2-only
+        // workflows gets the same v1 companion. Any other pack id has no public
+        // v1 counterpart: its v2-only workflows answer v1 clients with
+        // "update required", which is logged here.
         let (initial_pack, draining_packs) = match &pack_dir {
             Some(dir) => {
                 let pack = load_signed_pack_dir(dir, &pack_keys)
                     .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
-                let draining = if pack.needs_v1_companion() {
+                let draining = if !pack.needs_v1_companion() {
+                    Vec::new()
+                } else if pack.pack_id == "reference" {
                     vec![CompiledPack::reference_1_0().map_err(|e| e.to_string())?]
                 } else {
+                    tracing::warn!(
+                        pack = %pack.version_tag,
+                        "pack has v2-only workflows and no v1 companion; v1 clients get 'update required' for them"
+                    );
                     Vec::new()
                 };
                 (pack, draining)

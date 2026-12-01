@@ -5,6 +5,9 @@ members = [
     "crates/tamma-brain-core",
     "crates/tamma-brain-server",
     "crates/tamma-brain-redis",
+    "crates/tamma-brain-lite",
+    "crates/tamma-brain-lite-worker",
+    "crates/tamma-brain-router",
 ]
 
 [workspace.package]
@@ -25,8 +28,9 @@ unwrap_used = "warn"
 
 [workspace.dependencies]
 tamma-brain-protocol = { path = "crates/tamma-brain-protocol" }
-tamma-brain-core = { path = "crates/tamma-brain-core" }
+tamma-brain-core = { path = "crates/tamma-brain-core", default-features = false }
 tamma-brain-redis = { path = "crates/tamma-brain-redis" }
+tamma-brain-lite = { path = "crates/tamma-brain-lite" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

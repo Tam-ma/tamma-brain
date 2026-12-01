@@ -1,0 +1,359 @@
+//! The signed channel file and the packs it names.
+//!
+//! R2 layout:
+//!
+//! ```text
+//! packs/<pack_id>/<version>/bundle.json   signed wire bundle, immutable
+//! channels/<channel>.json                 signed channel file, replaced on publish
+//! ```
+//!
+//! The channel file is signed with a pack key under its own domain string, so
+//! write access to the bucket alone cannot point Lite at another pack or roll
+//! it back. `seq` only goes up; a host refuses a channel older than the newest
+//! one it has seen.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use tamma_brain_core::{
+    engine::Engine,
+    pack::{verify_wire_bundle, CompiledPack, PlaybookRegistry},
+    util::{b64d, b64e, ct_eq, sha256},
+    CoreError, CoreResult,
+};
+use tamma_brain_protocol::admin::PackBundle;
+
+use crate::settings::LiteSettings;
+
+pub const CHANNEL_SIGNING_DOMAIN: &[u8] = b"tamma-brain-pack-channel:v1\n";
+/// Upper bound on a channel file and on a bundle read from R2.
+pub const MAX_CHANNEL_BYTES: usize = 64 * 1024;
+pub const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LISTED: usize = 16;
+
+/// Signed envelope stored at `channels/<channel>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelFile {
+    /// base64url of the exact signed JSON bytes of a [`Channel`].
+    pub payload: String,
+    /// base64url Ed25519 signature over `CHANNEL_SIGNING_DOMAIN || payload bytes`.
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    pub format: u8,
+    pub channel: String,
+    pub seq: u64,
+    /// `pack_id@version` serving new runs.
+    pub active: String,
+    /// Versions kept for runs already pinned to them.
+    #[serde(default)]
+    pub draining: Vec<String>,
+    /// Versions whose runs are refused with `WORKFLOW.VERSION_RETIRED`.
+    #[serde(default)]
+    pub retired: Vec<String>,
+    /// Hex SHA-256 of `bundle.json` for every loaded (active and draining)
+    /// version, so a bundle cannot be swapped in R2 for another signed build
+    /// with the same tag. `tamma-brain-lite-tool channel` fills it in.
+    #[serde(default)]
+    pub bundles: BTreeMap<String, String>,
+}
+
+fn safe_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// R2 key of the bundle for `pack_id@version`.
+pub fn bundle_key(version_tag: &str) -> CoreResult<String> {
+    let (id, ver) = version_tag
+        .split_once('@')
+        .filter(|(i, v)| safe_part(i) && safe_part(v))
+        .ok_or_else(|| CoreError::Pack(format!("invalid pack version {version_tag:?}")))?;
+    Ok(format!("packs/{id}/{ver}/bundle.json"))
+}
+
+pub fn channel_key(channel: &str) -> CoreResult<String> {
+    if !safe_part(channel) {
+        return Err(CoreError::Pack("invalid channel name".into()));
+    }
+    Ok(format!("channels/{channel}.json"))
+}
+
+fn signed_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(CHANNEL_SIGNING_DOMAIN.len() + payload.len());
+    v.extend_from_slice(CHANNEL_SIGNING_DOMAIN);
+    v.extend_from_slice(payload);
+    v
+}
+
+pub fn sign_channel(signer: &SigningKey, channel: &Channel) -> CoreResult<ChannelFile> {
+    let payload = serde_json::to_vec(channel).map_err(|e| CoreError::Internal(e.to_string()))?;
+    Ok(ChannelFile {
+        signature: b64e(&signer.sign(&signed_bytes(&payload)).to_bytes()),
+        payload: b64e(&payload),
+    })
+}
+
+/// Verify a channel file against the trusted pack keys and check its shape.
+pub fn verify_channel(
+    file: &[u8],
+    trusted: &[VerifyingKey],
+    expected_channel: &str,
+) -> CoreResult<Channel> {
+    let err = |m: &str| CoreError::Pack(format!("channel: {m}"));
+    if file.len() > MAX_CHANNEL_BYTES {
+        return Err(err("too large"));
+    }
+    let f: ChannelFile = serde_json::from_slice(file).map_err(|_| err("invalid envelope"))?;
+    let payload = b64d(&f.payload).ok_or_else(|| err("invalid payload encoding"))?;
+    let sig: [u8; 64] = b64d(&f.signature)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| err("invalid signature encoding"))?;
+    let sig = Signature::from_bytes(&sig);
+    let msg = signed_bytes(&payload);
+    if !trusted.iter().any(|k| k.verify(&msg, &sig).is_ok()) {
+        return Err(err("signature does not verify"));
+    }
+    let c: Channel = serde_json::from_slice(&payload).map_err(|e| err(&e.to_string()))?;
+    if c.format != 1 {
+        return Err(err("unsupported format"));
+    }
+    if c.channel != expected_channel {
+        return Err(err("signed for another channel"));
+    }
+    if c.draining.len() > MAX_LISTED || c.retired.len() > MAX_LISTED {
+        return Err(err("too many versions"));
+    }
+    for v in std::iter::once(&c.active)
+        .chain(&c.draining)
+        .chain(&c.retired)
+    {
+        bundle_key(v)?;
+    }
+    if c.retired.contains(&c.active) || c.draining.contains(&c.active) {
+        return Err(err("active version listed twice"));
+    }
+    for v in c.loaded_versions() {
+        let pinned = c.bundles.get(&v).map(String::as_str).unwrap_or("");
+        if pinned.len() != 64 || hex::decode(pinned).is_err() {
+            return Err(err(&format!("missing bundle sha256 for {v}")));
+        }
+    }
+    Ok(c)
+}
+
+impl Channel {
+    /// Versions whose bundles must be loaded (active first).
+    pub fn loaded_versions(&self) -> Vec<String> {
+        let mut v = vec![self.active.clone()];
+        for d in &self.draining {
+            if !v.contains(d) && !self.retired.contains(d) {
+                v.push(d.clone());
+            }
+        }
+        v
+    }
+}
+
+/// Refuse a channel older than the deploy-time floor or than the newest one
+/// this seat has seen (rollback through bucket write access).
+pub fn check_seq(ch: &Channel, min_seq: u64, seen: u64) -> CoreResult<()> {
+    let floor = min_seq.max(seen);
+    if ch.seq < floor {
+        return Err(CoreError::Pack(format!(
+            "channel seq {} is older than {floor}; refusing rollback",
+            ch.seq
+        )));
+    }
+    Ok(())
+}
+
+/// Hex SHA-256 of a bundle file, as pinned in [`Channel::bundles`].
+pub fn bundle_digest(bytes: &[u8]) -> String {
+    hex::encode(sha256(&[bytes]))
+}
+
+/// Verify one bundle: the digest the channel pins, the signature, and that
+/// it is the version it was loaded as.
+pub fn load_bundle(
+    channel: &Channel,
+    version_tag: &str,
+    bytes: &[u8],
+    trusted: &[VerifyingKey],
+) -> CoreResult<CompiledPack> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(CoreError::Pack("bundle too large".into()));
+    }
+    let pinned = channel
+        .bundles
+        .get(version_tag)
+        .ok_or_else(|| CoreError::Pack(format!("{version_tag} is not pinned")))?;
+    if !ct_eq(
+        bundle_digest(bytes).as_bytes(),
+        pinned.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(CoreError::Pack(format!(
+            "bundle at {version_tag} does not match the channel's digest"
+        )));
+    }
+    let bundle: PackBundle =
+        serde_json::from_slice(bytes).map_err(|e| CoreError::Pack(format!("bundle: {e}")))?;
+    let pack = verify_wire_bundle(&bundle, trusted)?;
+    if pack.version_tag != version_tag {
+        return Err(CoreError::Pack(format!(
+            "bundle at {version_tag} contains {}",
+            pack.version_tag
+        )));
+    }
+    Ok(pack)
+}
+
+/// The engine for one channel state.
+pub struct LitePacks {
+    pub seq: u64,
+    pub active: String,
+    pub retired: HashSet<String>,
+    pub engine: Engine,
+}
+
+impl LitePacks {
+    /// Build from a verified channel and its compiled packs (`packs[0]` is
+    /// the active one, as returned in [`Channel::loaded_versions`] order).
+    pub fn build(
+        channel: &Channel,
+        mut packs: Vec<CompiledPack>,
+        settings: &LiteSettings,
+        now_ms: u64,
+    ) -> CoreResult<Self> {
+        if packs.is_empty() || packs[0].version_tag != channel.active {
+            return Err(CoreError::Pack("active pack missing".into()));
+        }
+        // Lite is protocol v2 only: a v1 client must get "update required",
+        // never a run on an older pack.
+        for p in &packs {
+            if let Some(w) = p.workflows.values().find(|w| w.supports_protocol(1)) {
+                return Err(CoreError::Pack(format!(
+                    "{} serves {} to protocol v1; Lite packs must be v2 only",
+                    p.version_tag, w.workflow_id
+                )));
+            }
+        }
+        let active = packs.remove(0);
+        let registry = PlaybookRegistry::with_draining(active, packs, now_ms);
+        let engine = Engine::new(
+            Arc::new(registry),
+            settings.token_codec().map_err(CoreError::Internal)?,
+            settings.watermarker().map_err(CoreError::Internal)?,
+        );
+        Ok(Self {
+            seq: channel.seq,
+            active: channel.active.clone(),
+            retired: channel.retired.iter().cloned().collect(),
+            engine,
+        })
+    }
+
+    /// Convenience for tests and tools: everything from in-memory bytes.
+    pub fn from_bytes(
+        channel_file: &[u8],
+        channel_name: &str,
+        bundle: &dyn Fn(&str) -> Option<Vec<u8>>,
+        settings: &LiteSettings,
+        now_ms: u64,
+    ) -> CoreResult<Self> {
+        let ch = verify_channel(channel_file, &settings.pack_keys, channel_name)?;
+        check_seq(&ch, settings.min_channel_seq, 0)?;
+        let mut packs = Vec::new();
+        for v in ch.loaded_versions() {
+            let bytes = bundle(&bundle_key(&v)?)
+                .ok_or_else(|| CoreError::Pack(format!("bundle for {v} not found")))?;
+            packs.push(load_bundle(&ch, &v, &bytes, &settings.pack_keys)?);
+        }
+        Self::build(&ch, packs, settings, now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    fn ch() -> Channel {
+        Channel {
+            format: 1,
+            channel: "lite".into(),
+            seq: 3,
+            active: "reference@1.1.0".into(),
+            draining: vec![],
+            retired: vec!["reference@1.0.0".into()],
+            bundles: [("reference@1.1.0".to_string(), "ab".repeat(32))].into(),
+        }
+    }
+
+    #[test]
+    fn channel_round_trips_and_rejects_tampering() {
+        let k = key();
+        let f = sign_channel(&k, &ch()).expect("sign");
+        let bytes = serde_json::to_vec(&f).expect("json");
+        let got = verify_channel(&bytes, &[k.verifying_key()], "lite").expect("verify");
+        assert_eq!(got, ch());
+
+        // Another channel name.
+        assert!(verify_channel(&bytes, &[k.verifying_key()], "beta").is_err());
+        // Untrusted key.
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        assert!(verify_channel(&bytes, &[other.verifying_key()], "lite").is_err());
+        // Payload swapped under the old signature.
+        let mut c2 = ch();
+        c2.active = "reference@1.0.0".into();
+        c2.retired.clear();
+        let forged = ChannelFile {
+            payload: b64e(&serde_json::to_vec(&c2).expect("json")),
+            signature: f.signature.clone(),
+        };
+        let forged = serde_json::to_vec(&forged).expect("json");
+        assert!(verify_channel(&forged, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn every_loaded_version_must_be_pinned() {
+        let k = key();
+        let mut c = ch();
+        c.bundles.clear();
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        assert!(verify_channel(&f, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn old_channels_are_refused_even_by_a_new_seat() {
+        let c = ch(); // seq 3
+        assert!(check_seq(&c, 1, 0).is_ok());
+        assert!(check_seq(&c, 3, 3).is_ok());
+        assert!(check_seq(&c, 4, 0).is_err(), "deploy floor");
+        assert!(check_seq(&c, 1, 5).is_err(), "seen by this seat");
+    }
+
+    #[test]
+    fn bundle_keys_reject_path_tricks() {
+        assert_eq!(
+            bundle_key("reference@1.1.0").expect("key"),
+            "packs/reference/1.1.0/bundle.json"
+        );
+        for bad in ["../x@1", "x@../1", "x", "x@", "@1", "a/b@1", "x@1/2"] {
+            assert!(bundle_key(bad).is_err(), "{bad}");
+        }
+    }
+}

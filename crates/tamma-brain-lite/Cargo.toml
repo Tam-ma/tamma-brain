@@ -1,0 +1,24 @@
+[package]
+name = "tamma-brain-lite"
+description = "Tamma AI Lite: the pack engine served per seat, independent of the host (Cloudflare Durable Object or in-process)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tamma-brain-protocol.workspace = true
+tamma-brain-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+uuid.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }

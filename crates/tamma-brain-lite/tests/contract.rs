@@ -1,0 +1,139 @@
+//! The Lite contract, in-process (always) and against a deployment (when
+//! `LITE_CONTRACT_URL` is set).
+
+mod common;
+
+use common::*;
+use ed25519_dalek::SigningKey;
+use tamma_brain_core::util::b64d;
+use tamma_brain_protocol::SeatTier;
+
+#[test]
+fn contract_in_process_single_instance() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let checks = run_contract(&t, &t.fixture.keys);
+    assert!(checks.len() >= 12, "{checks:?}");
+}
+
+#[test]
+fn contract_in_process_across_many_instances() {
+    // Every request lands on a different instance: nothing may depend on
+    // per-instance memory.
+    let t = InProcess::new(Fixture::new(), 5);
+    run_contract(&t, &t.fixture.keys);
+}
+
+/// Run the contract against a deployed Lite Worker.
+///
+/// ```text
+/// LITE_CONTRACT_URL=https://...           base URL
+/// LITE_CONTRACT_SEAT_KEY=<b64url seed>    test seat issuer key (32 bytes)
+/// LITE_CONTRACT_SEAT_KID=<kid>            its key id
+/// LITE_CONTRACT_ADMIN_TOKEN=<token>       optional
+/// LITE_CONTRACT_PACK=reference@1.1.0      expected active pack
+/// ```
+fn http_keys() -> ClientKeys {
+    let seed: [u8; 32] = std::env::var("LITE_CONTRACT_SEAT_KEY")
+        .ok()
+        .and_then(|s| b64d(s.trim()))
+        .and_then(|b| b.try_into().ok())
+        .expect("LITE_CONTRACT_SEAT_KEY: base64url 32-byte seed");
+    ClientKeys {
+        seat_signer: SigningKey::from_bytes(&seed),
+        seat_kid: std::env::var("LITE_CONTRACT_SEAT_KID").expect("LITE_CONTRACT_SEAT_KID"),
+        issuer: std::env::var("LITE_CONTRACT_ISSUER").unwrap_or_else(|_| ISSUER.into()),
+        audience: std::env::var("LITE_CONTRACT_AUDIENCE").unwrap_or_else(|_| AUDIENCE.into()),
+        admin_token: std::env::var("LITE_CONTRACT_ADMIN_TOKEN").ok(),
+        expected_pack: std::env::var("LITE_CONTRACT_PACK")
+            .unwrap_or_else(|_| "reference@1.1.0".into()),
+    }
+}
+
+#[test]
+fn contract_over_http() {
+    let Ok(url) = std::env::var("LITE_CONTRACT_URL") else {
+        eprintln!("LITE_CONTRACT_URL not set; skipping");
+        return;
+    };
+    let keys = http_keys();
+    let t = Http::new(&url);
+    for check in run_contract(&t, &keys) {
+        println!("PASS {check}");
+    }
+}
+
+/// The router (`LITE_ROUTER_URL`) in front of Lite and Hetzner: the Lite
+/// contract passes through it, and anything not positively Lite reaches
+/// Hetzner, which does not trust the staging test seat key.
+#[test]
+fn router_over_http() {
+    let Ok(url) = std::env::var("LITE_ROUTER_URL") else {
+        eprintln!("LITE_ROUTER_URL not set; skipping");
+        return;
+    };
+    let mut keys = http_keys();
+    // The Lite admin token is not the gateway's (outside production), so an
+    // admin revoke through the router cannot succeed on both engines: it is
+    // checked separately below.
+    let admin = keys.admin_token.take();
+    let t = Http::new(&url);
+    for check in run_contract(&t, &keys) {
+        println!("PASS via router: {check}");
+    }
+    if let Some(admin) = admin {
+        let tenant = unique("ra");
+        let c = Seat::new(&t, &keys, &tenant, "seat-c");
+        assert_eq!(c.register().status, 201);
+        let r = common::to_resp(t.send(tamma_brain_lite::LiteRequest {
+            method: "POST".into(),
+            path: "/v1/devices/revoke".into(),
+            headers: vec![
+                ("authorization".into(), format!("Bearer {admin}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: serde_json::to_vec(
+                &serde_json::json!({"device_id": c.device_id, "tenant_id": tenant, "seat_id": "seat-c"}),
+            )
+            .expect("json"),
+        }));
+        let expect = if std::env::var("LITE_ROUTER_ADMIN_SHARED").is_ok() {
+            200
+        } else {
+            503
+        };
+        assert_eq!(r.status, expect, "admin revoke via router: {}", r.body);
+        println!("PASS via router: admin revoke needs both engines ({expect})");
+    }
+
+    // A paid seat goes to Hetzner (which rejects the test key) — Lite would
+    // have registered it.
+    let tenant = unique("rt");
+    let paid = Seat::with_tier(&t, &keys, &tenant, "seat-pro", SeatTier::Pro, true);
+    let r = paid.register();
+    assert_eq!(r.status, 401, "paid seat should reach Hetzner: {}", r.body);
+    println!("PASS via router: paid seat → Hetzner");
+
+    // A Hetzner run token (key id 1) goes to Hetzner.
+    let free = Seat::new(&t, &keys, &tenant, "seat-free");
+    assert_eq!(free.register().status, 201);
+    let mut raw = vec![1u8];
+    raw.extend_from_slice(&[0u8; 64]);
+    let hetzner_token = format!("v1.{}", tamma_brain_core::util::b64e(&raw));
+    let r = free.events(&serde_json::Value::String(hetzner_token), 0);
+    assert_eq!(
+        r.status, 401,
+        "kid 1 token should reach Hetzner: {}",
+        r.body
+    );
+    println!("PASS via router: Hetzner token → Hetzner");
+
+    // Plain pass-through.
+    let r = t.send(tamma_brain_lite::LiteRequest {
+        method: "GET".into(),
+        path: "/healthz".into(),
+        ..Default::default()
+    });
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"ok");
+    println!("PASS via router: GET /healthz → Hetzner");
+}
