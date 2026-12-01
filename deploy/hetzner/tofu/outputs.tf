@@ -36,3 +36,14 @@ output "kubeconfig_hint" {
   description = "How to fetch the admin kubeconfig (requires break-glass SSH or API CIDRs)."
   value       = "ssh root@${hcloud_server.control_plane.ipv4_address} cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/${hcloud_server.control_plane.ipv4_address}/' > kubeconfig"
 }
+
+output "cluster_addons_manifest" {
+  description = "Rendered k3s add-ons manifest (incl. the Cluster Autoscaler node cloud-init). The control plane ignores user_data changes, so copy this to /var/lib/rancher/k3s/server/manifests/tamma-cluster-addons.yaml after changing node cloud-init (see docs/HETZNER-DEPLOYMENT.md, Log retention)."
+  value       = local.cluster_addons
+  sensitive   = true
+}
+
+output "log_retention_install_script" {
+  description = "Self-contained installer for the 30-day log retention (same as node cloud-init). Run it on existing nodes; see docs/HETZNER-DEPLOYMENT.md, Log retention."
+  value       = local.log_retention_install
+}

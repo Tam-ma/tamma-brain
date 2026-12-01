@@ -66,7 +66,18 @@ volumes:
   elsa-saas-pg: {}
   redis-data: {}
 
+# Log retention (30 days, docs/HETZNER-DEPLOYMENT.md): Docker rotates each
+# container's json-file log at 10 MB x 3 files; the host's
+# tamma-log-retention timer (installed by the deploy workflow) deletes or
+# empties anything older than 30 days.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-cell: &cell
+  logging: *logging
   image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:main}
   restart: unless-stopped
   read_only: true
@@ -83,6 +94,7 @@ x-cell: &cell
 
 services:
   gateway:
+    logging: *logging
     image: ${TAMMA_BRAIN_IMAGE:-ghcr.io/tam-ma/tamma-brain:latest}
     restart: unless-stopped
     read_only: true
@@ -119,6 +131,7 @@ services:
   # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound
   # ports on the Hetzner firewall. Enable with `--profile tunnel`.
   cloudflared:
+    logging: *logging
     image: cloudflare/cloudflared:2026.11.2
     profiles: [tunnel]
     restart: unless-stopped
@@ -135,6 +148,7 @@ services:
   # gateway replica. `noeviction` is mandatory (evicting a replay id or a
   # revocation tombstone would weaken security); AOF keeps devices durable.
   redis:
+    logging: *logging
     image: redis:7.4-alpine
     profiles: [shared-stores]
     restart: unless-stopped
@@ -156,6 +170,36 @@ services:
         exec redis-server --include /run/redis/auth.conf --dir /data
         --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
     volumes: [redis-data:/data]
+
+  # Daily AOF rewrite: the AOF keeps deleted/expired keys until rewritten,
+  # and Redis only rewrites on size growth. Keeps them off disk after a day.
+  # redis-cli exits 0 on error replies, so the reply text is checked; a
+  # failure is retried after an hour.
+  redis-aof-compactor:
+    logging: *logging
+    image: redis:7.4-alpine
+    profiles: [shared-stores]
+    restart: unless-stopped
+    read_only: true
+    user: "999:999"
+    security_opt: ["no-new-privileges:true"]
+    networks: [state]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - |
+        sleep 300
+        while :; do
+          out=$$(redis-cli -h redis BGREWRITEAOF 2>&1)
+          case "$$out" in
+            *"rewriting started"* | *"rewriting scheduled"* | *"already in progress"*)
+              echo "BGREWRITEAOF: $$out"; sleep 86400 ;;
+            *) echo "BGREWRITEAOF failed: $$out; retrying in 1 hour"; sleep 3600 ;;
+          esac
+        done
+    depends_on: [redis]
 
   # ------------------------------------------------------------------ Desktop pool
   desktop-cell-1:
@@ -193,6 +237,7 @@ services:
         condition: service_healthy
 
   elsa-desktop-db:
+    logging: *logging
     image: postgres:16-alpine
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
@@ -243,6 +288,7 @@ services:
         condition: service_healthy
 
   elsa-saas-db:
+    logging: *logging
     image: postgres:16-alpine
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "elsa", "-d", "elsa"]
@@ -262,6 +308,7 @@ services:
   # the Desktop pool and SaaS pool independently; expose only through Cloudflare
   # Access (`--profile studio --profile studio-tunnel`) or an SSH tunnel.
   studio-desktop:
+    logging: *logging
     image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
     profiles: [studio]
     restart: unless-stopped
@@ -272,6 +319,7 @@ services:
       ELSA_ADMIN_PASSWORD: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
 
   studio-saas:
+    logging: *logging
     image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
     profiles: [studio]
     restart: unless-stopped
@@ -286,6 +334,7 @@ services:
   # only. Gate each hostname with Cloudflare Access (platform team SSO) and
   # configure `originRequest.http2Origin: true` for `/elsa/*` -> cell:8080.
   cloudflared-studio-desktop:
+    logging: *logging
     image: cloudflare/cloudflared:2026.11.2
     profiles: [studio-tunnel]
     restart: unless-stopped
@@ -298,6 +347,7 @@ services:
     depends_on: [studio-desktop, desktop-cell-1]
 
   cloudflared-studio-saas:
+    logging: *logging
     image: cloudflare/cloudflared:2026.11.2
     profiles: [studio-tunnel]
     restart: unless-stopped

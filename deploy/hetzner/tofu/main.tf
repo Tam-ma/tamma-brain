@@ -28,6 +28,24 @@ locals {
   network_name  = "${var.cluster_name}-net"
   firewall_name = "${var.cluster_name}-nodes"
 
+  # 30-day log retention (deploy/hetzner/log-retention): one gzipped
+  # self-extracting script that writes the files and runs install.sh. Kept
+  # compact because the agent cloud-init is nested (twice base64-encoded) in
+  # the control plane's user_data, which Hetzner caps at 32 KiB: comment lines
+  # (not the #! line) are stripped from the bundled files, and the Docker-only
+  # docker-log-defaults.sh is left out (K3s nodes have no Docker). See
+  # docs/HETZNER-DEPLOYMENT.md for the rendered size. A precondition on
+  # hcloud_server.control_plane fails the plan if the limit is exceeded.
+  log_retention_install = join("", concat(
+    ["#!/bin/bash\nset -euo pipefail\nd=/usr/local/lib/tamma-log-retention\nmkdir -p \"$d\"\n"],
+    [
+      for f in sort(tolist(setsubtract(fileset("${path.module}/../log-retention", "*"), ["docker-log-defaults.sh"]))) :
+      "cat > \"$d/${f}\" <<'TAMMA_EOF'\n${replace(file("${path.module}/../log-retention/${f}"), "/(?m)^[ \\t]*#([^!\\n].*)?\\n/", "")}TAMMA_EOF\n"
+    ],
+    ["exec bash \"$d/install.sh\"\n"],
+  ))
+  log_retention_install_gzb64 = base64gzip(local.log_retention_install)
+
   # Cloud-init for a k3s agent in a given pool (shared by tofu-managed data
   # nodes and autoscaler-managed pool nodes).
   agent_cloud_init = {
@@ -38,6 +56,8 @@ locals {
       private_prefix = local.private_prefix
       labels         = ["tamma.dev/pool=${name}"]
       taints         = p.taint ? ["tamma.dev/pool=${name}:NoSchedule"] : []
+
+      log_retention_install_gzb64 = local.log_retention_install_gzb64
     })
   }
 
@@ -56,6 +76,36 @@ locals {
       }
     }
   }))
+
+  # hcloud secret, CCM, CSI and Cluster Autoscaler (incl. the agent
+  # cloud-init above). Applied by k3s from the control plane's manifests dir.
+  # The autoscaler config goes in as stringData: it is already base64, and a
+  # second encoding would make the user_data about a quarter larger.
+  cluster_addons = templatefile("${path.module}/templates/cluster-addons.yaml.tftpl", {
+    hcloud_token_b64 = base64encode(var.hcloud_token)
+    network_b64      = base64encode(local.network_name)
+    cluster_config   = local.autoscaler_cluster_config
+    cluster_cidr     = var.cluster_cidr
+    image            = var.image
+    network_name     = local.network_name
+    firewall_name    = local.firewall_name
+    ssh_key          = length(var.ssh_key_names) > 0 ? var.ssh_key_names[0] : ""
+    location         = var.location
+    pools            = var.autoscaled_pools
+  })
+
+  # Control-plane cloud-init. Size-checked in hcloud_server.control_plane.
+  control_plane_user_data = templatefile("${path.module}/templates/control-plane.yaml.tftpl", {
+    k3s_version     = var.k3s_version
+    k3s_token       = random_password.k3s_token.result
+    node_ip         = local.cp_private_ip
+    private_prefix  = local.private_prefix
+    cluster_cidr    = var.cluster_cidr
+    service_cidr    = var.service_cidr
+    manifests_gzb64 = base64gzip(local.cluster_addons)
+
+    log_retention_install_gzb64 = local.log_retention_install_gzb64
+  })
 }
 
 # ---------------------------------------------------------------------------
@@ -138,26 +188,7 @@ resource "hcloud_server" "control_plane" {
   firewall_ids       = [hcloud_firewall.nodes.id]
   labels             = merge(local.cluster_label, { "tamma.dev/role" = "control-plane" })
 
-  user_data = templatefile("${path.module}/templates/control-plane.yaml.tftpl", {
-    k3s_version    = var.k3s_version
-    k3s_token      = random_password.k3s_token.result
-    node_ip        = local.cp_private_ip
-    private_prefix = local.private_prefix
-    cluster_cidr   = var.cluster_cidr
-    service_cidr   = var.service_cidr
-    manifests_b64 = base64encode(templatefile("${path.module}/templates/cluster-addons.yaml.tftpl", {
-      hcloud_token_b64   = base64encode(var.hcloud_token)
-      network_b64        = base64encode(local.network_name)
-      cluster_config_b64 = base64encode(local.autoscaler_cluster_config)
-      cluster_cidr       = var.cluster_cidr
-      image              = var.image
-      network_name       = local.network_name
-      firewall_name      = local.firewall_name
-      ssh_key            = length(var.ssh_key_names) > 0 ? var.ssh_key_names[0] : ""
-      location           = var.location
-      pools              = var.autoscaled_pools
-    }))
-  })
+  user_data = local.control_plane_user_data
 
   network {
     network_id = hcloud_network.private.id
@@ -174,6 +205,17 @@ resource "hcloud_server" "control_plane" {
   lifecycle {
     # Rotating the token or addons must not silently rebuild the control plane.
     ignore_changes = [user_data, ssh_keys, image]
+
+    # Hetzner rejects user_data over 32 KiB. The control plane's carries the
+    # add-ons manifest, which nests every pool's agent cloud-init.
+    precondition {
+      condition     = length(local.control_plane_user_data) <= 32768
+      error_message = "Control-plane user_data is over Hetzner's 32 KiB limit (too many autoscaled pools?). Shrink the node cloud-init or install node pieces another way."
+    }
+    precondition {
+      condition     = alltrue([for c in values(local.agent_cloud_init) : length(c) <= 32768])
+      error_message = "An autoscaled pool's node cloud-init is over Hetzner's 32 KiB user_data limit."
+    }
   }
 }
 
@@ -203,6 +245,8 @@ resource "hcloud_server" "data" {
     private_prefix = local.private_prefix
     labels         = ["tamma.dev/pool=data", "tamma.dev/data=${each.value.data}"]
     taints         = ["tamma.dev/data=${each.value.data}:NoSchedule"]
+
+    log_retention_install_gzb64 = local.log_retention_install_gzb64
   })
 
   network {

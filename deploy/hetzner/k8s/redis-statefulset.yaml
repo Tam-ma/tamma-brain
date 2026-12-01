@@ -8,6 +8,13 @@
 #   At the memory cap Redis rejects writes and the gateway fails closed.
 # * The password comes from Secret `tamma-edge/redis-auth` (key `password`)
 #   and is written to a tmpfs include file, so it never appears in argv.
+# * Log retention (30 days): the AOF keeps every write, including keys that
+#   have since expired or been deleted, until it is rewritten. Redis only
+#   rewrites on size growth, so the `aof-compactor` sidecar runs
+#   BGREWRITEAOF daily; the old AOF files are then removed. RDB snapshots
+#   hold only live keys. Redis logs go to stdout (node log retention).
+#   Adding the sidecar changes the pod template, so `kubectl apply -k`
+#   restarts the Redis pod once.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -141,6 +148,39 @@ spec:
             - name: config
               mountPath: /etc/redis
               readOnly: true
+            - name: run
+              mountPath: /run/redis
+              readOnly: true
+        # Daily AOF rewrite so expired/deleted keys leave the disk within a day.
+        - name: aof-compactor
+          image: redis:7.4-alpine
+          command:
+            - sh
+            - -c
+            - |
+              sleep 300
+              while :; do
+                # redis-cli exits 0 on error replies: check the reply text.
+                out=$(REDISCLI_AUTH="$(sed -n 's/^requirepass //p' /run/redis/auth.conf)" \
+                  redis-cli BGREWRITEAOF 2>&1)
+                case "$out" in
+                  *"rewriting started"* | *"rewriting scheduled"* | *"already in progress"*)
+                    echo "BGREWRITEAOF: $out"; sleep 86400 ;;
+                  *) echo "BGREWRITEAOF failed: $out; retrying in 1 hour"; sleep 3600 ;;
+                esac
+              done
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
             - name: run
               mountPath: /run/redis
               readOnly: true

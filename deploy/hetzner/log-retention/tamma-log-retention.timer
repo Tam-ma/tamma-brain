@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Tamma log retention (30 days)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+OnBootSec=15min
+
+[Install]
+WantedBy=timers.target
