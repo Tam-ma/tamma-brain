@@ -131,6 +131,8 @@ pub trait GitHubStore: Send + Sync {
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()>;
     /// Whether `tenant_id` linked `installation_id`.
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool>;
+    /// Every tenant's link to the installation.
+    fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>>;
 
     /// Bind a repo of an installation to a seat, or renew the binding, for
     /// [`BINDING_TTL_MS`].
@@ -277,6 +279,17 @@ impl GitHubStore for InMemoryGitHubStore {
             .or_default()
             .insert(link.seat.tenant_id.clone(), link.clone());
         Ok(())
+    }
+
+    fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>> {
+        let mut v: Vec<InstallationLink> = self
+            .mem()
+            .links
+            .get(&installation_id)
+            .map(|l| l.values().cloned().collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| a.seat.cmp(&b.seat));
+        Ok(v)
     }
 
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool> {
@@ -504,6 +517,18 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .expect("link");
     assert!(store.is_linked(inst, "t-conf").expect("linked"));
     assert!(!store.is_linked(inst, "t-other").expect("linked"));
+    assert_eq!(
+        store.installation_links(inst).expect("links"),
+        vec![InstallationLink {
+            seat: s1.clone(),
+            github_user_id: 99,
+            linked_at_ms: now,
+        }]
+    );
+    assert!(store
+        .installation_links(inst + 1)
+        .expect("links")
+        .is_empty());
 
     // Repo bindings.
     store.bind_repo(inst, 1, &s1, now).expect("bind");

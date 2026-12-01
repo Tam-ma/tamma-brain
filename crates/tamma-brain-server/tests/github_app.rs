@@ -521,3 +521,69 @@ async fn seat_erasure_removes_github_state() {
         .is_empty());
     assert!(!store.is_linked(INSTALLATION, "t1").expect("linked"));
 }
+
+#[tokio::test]
+async fn redirect_on_update_never_links_without_a_state() {
+    let (h, fake) = harness().await;
+    let a = h.client("t1", "s1").await;
+    let update = |inst: u64, code: &str| {
+        format!("/v2/github/callback?code={code}&installation_id={inst}&setup_action=update")
+    };
+    let revoked = || fake.calls.lock().expect("lock").revoked_user_tokens.len();
+
+    // Not linked yet: the user can access installation 7, but an update
+    // redirect links nothing and points to Tamma Desktop.
+    let r = h.get(&update(7, "good")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    assert!(text(&r).contains("Connect from Tamma Desktop"));
+    assert_eq!(revoked(), 1, "the user token is revoked");
+    let store = h.state.github.store();
+    assert!(!store.is_linked(7, "t1").expect("linked"));
+    assert!(store.installation_links(7).expect("links").is_empty());
+
+    // Linked through the normal flow, then updated: refreshed, "Updated".
+    assert_eq!(
+        connect(&a, "good", INSTALLATION).await.status,
+        StatusCode::OK
+    );
+    let before = store.installation_links(INSTALLATION).expect("links");
+    h.advance(5_000);
+    let r = h.get(&update(INSTALLATION, "good")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    assert!(text(&r).contains("Updated"));
+    let after = store.installation_links(INSTALLATION).expect("links");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].seat, before[0].seat);
+    assert_eq!(after[0].linked_at_ms, before[0].linked_at_ms + 5_000);
+    assert_eq!(revoked(), 3);
+
+    // A user who cannot access the installation, a bad code, no code:
+    // nothing changes.
+    fake.user_installations.lock().expect("lock").clear();
+    let r = h.get(&update(INSTALLATION, "good")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(text(&r).contains("Connect from Tamma Desktop"));
+    assert_eq!(
+        h.get(&update(INSTALLATION, "bad")).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+    let r = h
+        .get(&format!(
+            "/v2/github/callback?installation_id={INSTALLATION}&setup_action=update"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        store.installation_links(INSTALLATION).expect("links"),
+        after
+    );
+
+    // Without a state, an install redirect is refused outright.
+    let r = h
+        .get(&format!(
+            "/v2/github/callback?code=good&installation_id={INSTALLATION}&setup_action=install"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(text(&r).contains("Connect from Tamma Desktop"));
+}

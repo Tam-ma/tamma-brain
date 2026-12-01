@@ -290,6 +290,26 @@ impl GitHubStore for RedisGitHubStore {
         })
     }
 
+    fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>> {
+        let links = self.inst_links(installation_id);
+        let raw: Vec<(String, String)> =
+            self.run("github.installation_links", |c| c.hgetall(&links))?;
+        let mut v: Vec<InstallationLink> = raw
+            .iter()
+            .filter_map(|(tenant, value)| {
+                let mut parts = value.split('|');
+                let seat = SeatRef::new(tenant, parts.next()?).ok()?;
+                Some(InstallationLink {
+                    seat,
+                    github_user_id: parts.next()?.parse().ok()?,
+                    linked_at_ms: parts.next()?.parse().ok()?,
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a.seat.cmp(&b.seat));
+        Ok(v)
+    }
+
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool> {
         let links = self.inst_links(installation_id);
         self.run("github.is_linked", |c| c.hexists(&links, tenant_id))

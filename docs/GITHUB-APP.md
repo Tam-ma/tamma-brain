@@ -75,7 +75,18 @@ Body limit: 25 MB (GitHub's maximum). Timeout: 30 s.
 
 `setup_action=request` (an org member asked an owner to approve) shows
 "Installation requested" and links nothing; the user connects again after the
-owner approves. `setup_action=update` runs the same check and re-links.
+owner approves.
+
+`setup_action=update` ("Redirect on update": the user changed the
+installation's repos on GitHub) arrives **without a `state`**. The gateway
+re-verifies the user the same way (code exchange, `/user/installations`, token
+revoked). If that GitHub user already linked the installation to a tenant, it
+refreshes that link and shows **Updated**. Otherwise it shows **Connect from
+Tamma Desktop** and links nothing. Linking always needs a `state` from
+`/install`. The repo changes themselves arrive through the
+`installation_repositories` webhook, which stays the source of truth. A
+callback with no `state` and any other `setup_action` also shows **Connect from
+Tamma Desktop**.
 
 ### Bindings
 

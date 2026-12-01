@@ -318,9 +318,80 @@ fn failed(status: StatusCode, why: &str) -> Response {
     )
 }
 
+/// Exchange `code`, check the user can access `installation_id`, read the
+/// user's numeric id, and revoke the token whatever the outcome. `Ok(None)`:
+/// the user cannot access the installation. `Err`: a page to show.
+async fn verify_user(
+    st: &AppState,
+    client_id: &str,
+    client_secret: &super::client::Secret,
+    code: Option<&str>,
+    installation_id: u64,
+) -> Result<Option<u64>, Box<Response>> {
+    let s = &st.github.settings;
+    let Some(code) = code.filter(|c| (1..=256).contains(&c.len())) else {
+        return Err(Box::new(failed(
+            StatusCode::BAD_REQUEST,
+            "GitHub did not send an authorization code.",
+        )));
+    };
+    let token = match s.client.exchange_code(client_id, client_secret, code).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "github callback: code exchange failed");
+            return Err(Box::new(failed(
+                StatusCode::BAD_GATEWAY,
+                "GitHub did not accept the authorization.",
+            )));
+        }
+    };
+    let checked = async {
+        if !s
+            .client
+            .user_has_installation(&token, installation_id)
+            .await?
+        {
+            return Ok(None);
+        }
+        s.client.user_id(&token).await.map(Some)
+    }
+    .await;
+    // The token has done its job: revoke it whatever the outcome.
+    if let Err(e) = s
+        .client
+        .revoke_user_token(client_id, client_secret, &token)
+        .await
+    {
+        tracing::warn!(error = %e, "github callback: user token not revoked (it expires in 8 hours)");
+    }
+    drop(token);
+    checked.map_err(|e| {
+        tracing::warn!(error = %e, "github callback: installation check failed");
+        Box::new(failed(
+            StatusCode::BAD_GATEWAY,
+            "GitHub could not be reached.",
+        ))
+    })
+}
+
+fn start_from_desktop(status: StatusCode) -> Response {
+    page(
+        status,
+        "Connect from Tamma Desktop",
+        "To connect GitHub, start from Tamma Desktop: open Settings, then Connect GitHub.",
+    )
+}
+
 /// `GET /v2/github/callback`: verify `state`, prove through GitHub that the
 /// user can access the installation, link it to the seat's tenant, then
 /// revoke the user token.
+///
+/// `setup_action=update` without a `state` ("Redirect on update", after the
+/// user changed the installation's repos on GitHub): re-verify the user the
+/// same way and, if the installation is already linked to a tenant **by that
+/// same GitHub user**, refresh that link and show "Updated". It never links
+/// anything new: that needs a `state` from `/install`. Repo changes
+/// themselves arrive through the `installation_repositories` webhook.
 pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>) -> Response {
     let s = &st.github.settings;
     let (Some(client_id), Some(client_secret)) = (s.client_id.as_deref(), s.client_secret.as_ref())
@@ -331,8 +402,27 @@ pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>
         );
     };
     let now = st.now();
-    let Some(state) = q.state.as_deref().filter(|s| (1..=128).contains(&s.len())) else {
-        return failed(StatusCode::BAD_REQUEST, "The link is missing its state.");
+    let installation_id = q
+        .installation_id
+        .as_deref()
+        .and_then(|i| i.parse::<u64>().ok());
+    let state = q.state.as_deref().filter(|s| !s.is_empty());
+    if state.is_none() && q.setup_action.as_deref() == Some("update") {
+        let Some(installation_id) = installation_id else {
+            return start_from_desktop(StatusCode::BAD_REQUEST);
+        };
+        return updated(
+            &st,
+            client_id,
+            client_secret,
+            q.code.as_deref(),
+            installation_id,
+            now,
+        )
+        .await;
+    }
+    let Some(state) = state.filter(|s| s.len() <= 128) else {
+        return start_from_desktop(StatusCode::BAD_REQUEST);
     };
     let seat = match st
         .github
@@ -361,53 +451,21 @@ pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>
              connect GitHub again from Tamma Desktop.",
         );
     }
-    let Some(installation_id) = q
-        .installation_id
-        .as_deref()
-        .and_then(|i| i.parse::<u64>().ok())
-    else {
+    let Some(installation_id) = installation_id else {
         return failed(
             StatusCode::BAD_REQUEST,
             "GitHub did not name the installation.",
         );
     };
-    let Some(code) = q.code.as_deref().filter(|c| (1..=256).contains(&c.len())) else {
-        return failed(
-            StatusCode::BAD_REQUEST,
-            "GitHub did not send an authorization code.",
-        );
-    };
-    let token = match s.client.exchange_code(client_id, client_secret, code).await {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = %e, "github install: code exchange failed");
-            return failed(
-                StatusCode::BAD_GATEWAY,
-                "GitHub did not accept the authorization.",
-            );
-        }
-    };
-    let checked = async {
-        let has = s
-            .client
-            .user_has_installation(&token, installation_id)
-            .await?;
-        if !has {
-            return Ok(None);
-        }
-        s.client.user_id(&token).await.map(Some)
-    }
-    .await;
-    // The token has done its job: revoke it whatever the outcome.
-    if let Err(e) = s
-        .client
-        .revoke_user_token(client_id, client_secret, &token)
-        .await
+    let github_user_id = match verify_user(
+        &st,
+        client_id,
+        client_secret,
+        q.code.as_deref(),
+        installation_id,
+    )
+    .await
     {
-        tracing::warn!(error = %e, "github install: user token not revoked (it expires in 8 hours)");
-    }
-    drop(token);
-    let github_user_id = match checked {
         Ok(Some(id)) => id,
         Ok(None) => {
             tracing::warn!("github install: user cannot access the installation; not linked");
@@ -416,10 +474,7 @@ pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>
                 "Your GitHub account does not have access to that installation.",
             );
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "github install: installation check failed");
-            return failed(StatusCode::BAD_GATEWAY, "GitHub could not be reached.");
-        }
+        Err(page) => return *page,
     };
     let link = InstallationLink {
         seat,
@@ -443,6 +498,65 @@ pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>
         "GitHub connected",
         "Tamma Desktop can now receive notifications for the repositories you open. \
          You can close this page.",
+    )
+}
+
+/// The `setup_action=update` redirect (no `state`).
+async fn updated(
+    st: &AppState,
+    client_id: &str,
+    client_secret: &super::client::Secret,
+    code: Option<&str>,
+    installation_id: u64,
+    now: u64,
+) -> Response {
+    if code.is_none() {
+        return start_from_desktop(StatusCode::BAD_REQUEST);
+    }
+    let github_user_id =
+        match verify_user(st, client_id, client_secret, code, installation_id).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return start_from_desktop(StatusCode::FORBIDDEN),
+            Err(page) => return *page,
+        };
+    let store = st.github.store();
+    let links = match store.installation_links(installation_id) {
+        Ok(l) => l,
+        Err(_) => {
+            return failed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tamma AI is unavailable right now.",
+            )
+        }
+    };
+    // Only a link this same GitHub user made; never a new one.
+    let mine: Vec<_> = links
+        .into_iter()
+        .filter(|l| l.github_user_id == github_user_id)
+        .collect();
+    if mine.is_empty() {
+        return start_from_desktop(StatusCode::OK);
+    }
+    for l in mine {
+        let refreshed = InstallationLink {
+            linked_at_ms: now,
+            ..l
+        };
+        if store
+            .link_installation(installation_id, &refreshed)
+            .is_err()
+        {
+            return failed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tamma AI is unavailable right now.",
+            );
+        }
+    }
+    tracing::info!("github installation update confirmed");
+    page(
+        StatusCode::OK,
+        "Updated",
+        "Tamma Desktop will pick up the repository changes. You can close this page.",
     )
 }
 
