@@ -1,0 +1,285 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EventsResponse",
+  "description": "`GET /v2/events` answer.",
+  "type": "object",
+  "required": [
+    "cursor",
+    "events",
+    "gap"
+  ],
+  "properties": {
+    "cursor": {
+      "description": "Pass this back as `?cursor=` to acknowledge everything up to it. Acknowledged events are deleted.",
+      "type": "string"
+    },
+    "events": {
+      "description": "Oldest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/GitHubEvent"
+      }
+    },
+    "gap": {
+      "description": "`true` if events this seat had not acknowledged were dropped (queue full or older than 7 days). Reconcile from GitHub, then continue with `cursor`.",
+      "type": "boolean"
+    }
+  },
+  "definitions": {
+    "GitHubEvent": {
+      "description": "One GitHub webhook delivery, reduced to identifiers.\n\nEvery field except `delivery_id`, `installation_id`, `event` and `received_at_ms` is optional: each is set only for the events that carry it. Unknown future fields must be ignored by clients.",
+      "type": "object",
+      "required": [
+        "delivery_id",
+        "event",
+        "installation_id",
+        "received_at_ms"
+      ],
+      "properties": {
+        "action": {
+          "description": "The payload's `action`, e.g. `opened`, `completed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignee_id": {
+          "description": "`issues` / `pull_request` `assigned` and `unassigned`: the assignee's numeric GitHub user id.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "blocked_number": {
+          "description": "`issue_dependencies`: the blocked issue and its repository.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "blocked_repo_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "blocking_number": {
+          "description": "`issue_dependencies`: the blocking issue and its repository.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "blocking_repo_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "check_run_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "check_suite_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "comment_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "conclusion": {
+          "description": "`success`, `failure`, `cancelled`, … (checks and workflow runs).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delivery_id": {
+          "description": "`X-GitHub-Delivery` (a GUID).",
+          "type": "string"
+        },
+        "event": {
+          "description": "`X-GitHub-Event`, e.g. `issues`, `pull_request`, `check_run`.",
+          "type": "string"
+        },
+        "head_sha": {
+          "description": "Commit SHA (hex), so Desktop can match checks to its own branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installation_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "merged": {
+          "description": "`pull_request` `closed`: whether it was merged.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "number": {
+          "description": "Issue or pull request number (not set for `sub_issues` and `issue_dependencies`, which name two issues below).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "on_pull_request": {
+          "description": "`issue_comment` on a pull request (GitHub sends PR comments as issue comments).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "parent_number": {
+          "description": "`sub_issues`: the parent issue and its repository.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "parent_repo_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "pull_numbers": {
+          "description": "Pull request numbers GitHub links to a check or workflow run (at most 10).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "received_at_ms": {
+          "description": "When the gateway received the delivery (Unix ms).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "repo_id": {
+          "description": "Repository id (numeric, stable across renames).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "repos_removed": {
+          "description": "`installation_repositories` `removed`: repository ids no longer in the installation (at most 100; bindings for all of them are removed).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "review_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sender_id": {
+          "description": "Numeric GitHub user id of whoever caused the event.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "seq": {
+          "description": "Gateway sequence number (the cursor value of this event).",
+          "default": "",
+          "type": "string"
+        },
+        "status": {
+          "description": "`queued`, `in_progress`, `completed`, … (checks and workflow runs).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sub_number": {
+          "description": "`sub_issues`: the sub-issue and its repository.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sub_repo_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "thread_node_id": {
+          "description": "`pull_request_review_thread`: the thread's GraphQL node id (GitHub sends no numeric thread id).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "workflow_run_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}

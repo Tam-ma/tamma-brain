@@ -18,6 +18,7 @@ use tamma_brain_core::{
 
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings, PackEngineBackend, WorkflowBackend},
+    github::{GitHubApp, GitHubSettings},
     metrics::Metrics,
 };
 
@@ -83,6 +84,8 @@ pub struct BrainSettings {
     /// External dependency probes added to `/readyz` (empty in single-replica
     /// in-memory mode).
     pub readiness: Vec<ReadinessCheck>,
+    /// The Tamma Desktop GitHub App (secrets + shared store).
+    pub github: GitHubSettings,
 }
 
 pub struct Inner {
@@ -99,6 +102,7 @@ pub struct Inner {
     pub pack_keys: Vec<VerifyingKey>,
     pub pack_dir: Option<PathBuf>,
     pub readiness: Vec<ReadinessCheck>,
+    pub github: GitHubApp,
     clock: Clock,
 }
 
@@ -161,6 +165,7 @@ impl AppState {
             pack_keys: s.pack_keys,
             pack_dir: s.pack_dir,
             readiness: s.readiness,
+            github: GitHubApp::new(s.github),
             clock: s.clock,
         };
         (Self(Arc::new(inner)), handle)
@@ -180,6 +185,8 @@ impl AppState {
                 st.backend.purge_expired(now);
                 st.limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);
+                st.github.store().purge_expired(now);
+                st.github.waiters.purge();
                 st.engine
                     .watermarker()
                     .purge_before(now.saturating_sub(7 * 24 * 3_600_000));

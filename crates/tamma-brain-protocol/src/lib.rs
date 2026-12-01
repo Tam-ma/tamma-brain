@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod erasure_log;
+pub mod github;
 pub mod schema;
 pub mod v1;
 

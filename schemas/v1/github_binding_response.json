@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BindingResponse",
+  "description": "`POST` / `DELETE /v2/github/bindings` answer.",
+  "type": "object",
+  "required": [
+    "bound",
+    "installation_id",
+    "repo_id"
+  ],
+  "properties": {
+    "bound": {
+      "type": "boolean"
+    },
+    "installation_id": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "repo_id": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  }
+}

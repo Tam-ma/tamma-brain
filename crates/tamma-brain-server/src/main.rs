@@ -122,7 +122,12 @@ fn erase_seats() -> ExitCode {
         Ok(None) => return fail("TAMMA_BRAIN_REDIS_URL is not set"),
         Err(e) => return fail(&format!("redis: {e}")),
     };
-    let report = replay::replay(stores.devices.as_ref(), &sel, now);
+    let report = replay::replay(
+        stores.devices.as_ref(),
+        Some(stores.github.as_ref()),
+        &sel,
+        now,
+    );
     println!(
         "{}",
         serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())

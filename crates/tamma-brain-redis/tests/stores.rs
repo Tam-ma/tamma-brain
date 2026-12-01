@@ -939,3 +939,81 @@ fn rediss_uses_rustls_and_fails_closed_on_non_tls_peer() {
     assert!(cfg.is_tls());
     assert!(RedisStores::connect(&cfg, settings()).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// GitHub App store (real Redis only: its Lua scripts are not emulated by the
+// mock). CI runs these against a Redis service container.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs TEST_REDIS_URL"]
+fn live_github_store_conforms() {
+    use tamma_brain_core::github::{conformance, QueueLimits};
+    use tamma_brain_redis::RedisGitHubStore;
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = format!("test:gh:{}", rand::random::<u64>());
+    let stores = replica(&url, &prefix);
+    let limits = QueueLimits {
+        cap: 5,
+        ttl_ms: 60_000,
+    };
+    let store = RedisGitHubStore::new(stores.shared.clone(), limits);
+    conformance(&store, limits, 1_800_000_000_000, &|_| {});
+}
+
+/// The pool retries once after a transport error, so a write that landed
+/// may run again. The GitHub store's writes must give the same answer then.
+#[test]
+#[ignore = "needs TEST_REDIS_URL"]
+fn live_github_store_writes_are_retry_safe() {
+    use tamma_brain_core::github::{GitHubStore, QueueLimits, SeatRef};
+    use tamma_brain_redis::{github::TAKE_ONCE, RedisGitHubStore};
+    let Ok(url) = std::env::var("TEST_REDIS_URL") else {
+        return;
+    };
+    let prefix = format!("test:gh:{}", rand::random::<u64>());
+    let stores = replica(&url, &prefix);
+    let store = RedisGitHubStore::new(stores.shared.clone(), QueueLimits::default());
+    let seat = SeatRef::new("t", "s").expect("seat");
+    let now = 1_800_000_000_000;
+
+    // A replayed push of the same payload (it names its delivery) is not
+    // queued twice.
+    let a = store
+        .push(&seat, r#"{"delivery_id":"d1"}"#, now)
+        .expect("push");
+    let b = store
+        .push(&seat, r#"{"delivery_id":"d1"}"#, now)
+        .expect("push");
+    assert_eq!(a, b);
+    assert_eq!(store.read(&seat, 0, 10, now).expect("read").events.len(), 1);
+
+    // Take-once: the same nonce gets the value again, another nonce nothing.
+    let key = format!("{prefix}:take-test");
+    stores
+        .shared
+        .pool()
+        .with_conn(|c| redis::cmd("SET").arg(&key).arg(r#"{"v":1}"#).query::<()>(c))
+        .expect("set");
+    let take = |nonce: &str| {
+        stores
+            .shared
+            .pool()
+            .with_conn(|c| {
+                redis::Script::new(TAKE_ONCE)
+                    .key(&key)
+                    .arg(nonce)
+                    .invoke::<Option<String>>(c)
+            })
+            .expect("take")
+    };
+    assert_eq!(take("n1").as_deref(), Some(r#"{"v":1}"#));
+    assert_eq!(
+        take("n1").as_deref(),
+        Some(r#"{"v":1}"#),
+        "the same caller's retry"
+    );
+    assert_eq!(take("n2"), None, "anyone else");
+}

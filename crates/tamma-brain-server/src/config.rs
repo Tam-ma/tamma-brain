@@ -24,6 +24,7 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
+//! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
 //!
 //! With `TAMMA_BRAIN_REDIS_URL` set, the DPoP replay store, idempotency store,
 //! device registry, tenant → cell pins and the cell registry (cell list +
@@ -407,6 +408,12 @@ impl ServerConfig {
             None => Arc::new(InMemoryIdempotencyStore::new(IDEMPOTENCY_TTL_MS)),
         };
 
+        let github_store: Arc<dyn tamma_brain_core::github::GitHubStore> = match &redis {
+            Some(r) => r.github.clone(),
+            None => Arc::new(tamma_brain_core::github::InMemoryGitHubStore::default()),
+        };
+        let github = crate::github::GitHubSettings::from_env(github_store)?;
+
         Ok(Self {
             addr,
             settings: BrainSettings {
@@ -430,6 +437,7 @@ impl ServerConfig {
                 pack_dir,
                 clock: system_clock(),
                 readiness,
+                github,
             },
             shared_stores,
             cell_sync_every,

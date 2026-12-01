@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ConfirmInstallationRequest",
+  "description": "`POST /v2/github/installations` body: confirm a verified install.\n\nAfter the callback the gateway holds the install as *pending* and hands a one-time ticket to the browser: by redirect to Desktop's loopback port (when `/install` was called with `?port=`), or as a code shown on the page for the user to type into Desktop. Only the seat that started the flow can confirm it, and only with that ticket, so a link started by someone else cannot attach a victim's installation to their account.",
+  "type": "object",
+  "required": [
+    "ticket"
+  ],
+  "properties": {
+    "ticket": {
+      "description": "The ticket (`XXXXX-XXXXX`; case, spaces and dashes are ignored).",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

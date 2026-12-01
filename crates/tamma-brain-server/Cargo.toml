@@ -25,12 +25,17 @@ tracing-subscriber.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true
 sha2.workspace = true
+hmac.workspace = true
+# RS256 GitHub App JWTs (already in the tree via rustls).
+ring = "0.17"
 hex.workspace = true
 base64.workspace = true
 reqwest.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Test-only RSA key generation and JWT verification for the fake GitHub.
+rsa = { version = "0.9", features = ["sha2"] }
 tamma-brain-redis = { workspace = true, features = ["mock"] }
 http-body-util.workspace = true
 tempfile.workspace = true

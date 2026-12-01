@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InstallResponse",
+  "description": "`GET /v2/github/install` answer when the client asks for JSON (`Accept: application/json`); otherwise the gateway answers `302` to the same URL.",
+  "type": "object",
+  "required": [
+    "expires_at_ms",
+    "install_url"
+  ],
+  "properties": {
+    "expires_at_ms": {
+      "description": "The `state` in it stops working at this time (Unix ms).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "install_url": {
+      "description": "`https://github.com/apps/<slug>/installations/new?state=…`. Open it in the user's browser.",
+      "type": "string"
+    }
+  }
+}
