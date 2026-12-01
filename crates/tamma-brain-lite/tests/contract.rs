@@ -65,6 +65,43 @@ fn contract_over_http() {
 /// The router (`LITE_ROUTER_URL`) in front of Lite and Hetzner: the Lite
 /// contract passes through it, and anything not positively Lite reaches
 /// Hetzner, which does not trust the staging test seat key.
+/// Wait until Lite, reached through the router (`LITE_ROUTER_WARMUP_URL`),
+/// accepts the contract seat key. A redeploy replaces a live Lite version, and
+/// the edge can keep serving the previous one (without the per-run key) for a
+/// short while; the router then sends the free seat on to Hetzner, which
+/// rejects it. Polls for up to `LITE_ROUTER_WARMUP_SECS` (default 180).
+#[test]
+fn router_warmup() {
+    let Ok(url) = std::env::var("LITE_ROUTER_WARMUP_URL") else {
+        eprintln!("LITE_ROUTER_WARMUP_URL not set; skipping");
+        return;
+    };
+    let secs: u64 = std::env::var("LITE_ROUTER_WARMUP_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let keys = http_keys();
+    let t = Http::new(&url);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        let tenant = unique("warm");
+        let r = Seat::new(&t, &keys, &tenant, "seat-warm").register();
+        if r.status == 201 {
+            println!("Lite accepts the contract key after {tries} attempt(s)");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Lite still refuses the contract key after {secs}s ({tries} attempts); last: {} {}",
+            r.status,
+            r.body
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 #[test]
 fn router_over_http() {
     let Ok(url) = std::env::var("LITE_ROUTER_URL") else {
