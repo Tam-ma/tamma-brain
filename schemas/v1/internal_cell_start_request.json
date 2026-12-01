@@ -16,6 +16,13 @@
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },
+    "protocol_version": {
+      "description": "Negotiated wire protocol version (`\"v1\"` or `\"v2\"`, omitted = `\"v1\"`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "run_id": {
       "description": "Gateway run id (opaque to the cell; for correlation only).",
       "type": "string"

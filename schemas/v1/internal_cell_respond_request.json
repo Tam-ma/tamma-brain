@@ -1,15 +1,13 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "InternalCellRespondRequest",
-  "description": "Resume a human-wait bookmark with the user's answer.",
+  "description": "Resume a human-wait bookmark or a client-suspended/interrupted run.",
   "type": "object",
   "required": [
     "bookmark_token",
     "caller",
-    "choice",
     "elsa_instance_id",
-    "run_id",
-    "wait_id"
+    "run_id"
   ],
   "properties": {
     "answer": {
@@ -35,16 +33,32 @@
       "$ref": "#/definitions/InternalCaller"
     },
     "choice": {
-      "type": "string"
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "elsa_instance_id": {
       "type": "string"
+    },
+    "resume_state": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ResumeState"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "run_id": {
       "type": "string"
     },
     "wait_id": {
-      "type": "string"
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "definitions": {
@@ -98,6 +112,14 @@
           "type": "string"
         }
       }
+    },
+    "ResumeState": {
+      "description": "Client-side pause state when resuming a suspended or interrupted run with no active `wait_id` (within a bounded suspension window).",
+      "type": "string",
+      "enum": [
+        "suspended",
+        "interrupted"
+      ]
     },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",

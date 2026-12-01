@@ -49,11 +49,17 @@
           "default": [],
           "type": "array",
           "items": {
-            "type": "string"
+            "$ref": "#/definitions/WaitOption"
           }
         },
         "question": {
           "type": "string"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "stage_id": {
           "type": "string"
@@ -320,11 +326,22 @@
       ]
     },
     "HaltCode": {
-      "type": "string",
-      "enum": [
-        "step_budget_exhausted",
-        "run_expired",
-        "policy_violation"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        }
       ]
     },
     "HaltReason": {
@@ -373,6 +390,27 @@
         "orchestrator"
       ]
     },
+    "RunOutcome": {
+      "description": "Explicit terminal outcome of a completed workflow run.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "succeeded",
+            "escalated",
+            "halted",
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The change was verified, but all delivery actions (`push`, `open_pull_request`, `merge`) were denied so it remains on the local branch. Normal terminal finish, not a failure.",
+          "type": "string",
+          "enum": [
+            "not_delivered"
+          ]
+        }
+      ]
+    },
     "RunSummary": {
       "type": "object",
       "required": [
@@ -381,6 +419,17 @@
         "steps_executed"
       ],
       "properties": {
+        "outcome": {
+          "description": "Terminal outcome (`succeeded` or `not_delivered`, populated on v2 runs).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "parent_run_id": {
           "description": "Set for child runs; pass the final `run_token` as `completion_proof`.",
           "type": [
@@ -545,6 +594,22 @@
           "$ref": "#/definitions/Role"
         },
         "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
           "type": "string"
         }
       }

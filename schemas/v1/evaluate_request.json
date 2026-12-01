@@ -52,14 +52,14 @@
           ]
         },
         {
-          "description": "Action requires explicit human approval; workflow suspends on a bookmark.",
+          "description": "Action requires explicit approval; workflow suspends on a durable bookmark.",
           "type": "string",
           "enum": [
             "needs_approval"
           ]
         },
         {
-          "description": "Action was denied by policy/dial; workflow ends with a clear outcome.",
+          "description": "Action was denied by policy/dial; workflow routes to its stage fallback (not a run failure), ending as `not_delivered` if all delivery options are denied.",
           "type": "string",
           "enum": [
             "denied"

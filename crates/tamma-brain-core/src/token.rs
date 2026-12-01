@@ -41,6 +41,9 @@ pub const FLAG_ESCALATED: u8 = 0b0000_0100;
 pub const FLAG_HALTED: u8 = 0b0000_1000;
 /// Non-terminal pause waiting for human input via `POST /v1/workflows/respond`.
 pub const FLAG_AWAITING_HUMAN: u8 = 0b0001_0000;
+/// Protocol v2 negotiated at run start (enables `await_human`, v2 delivery
+/// stages, `not_delivered`, and `wait_expired`).
+pub const FLAG_PROTOCOL_V2: u8 = 0b0010_0000;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
 
@@ -108,6 +111,18 @@ impl RunClaims {
 
     pub fn is_awaiting_human(&self) -> bool {
         self.flags & FLAG_AWAITING_HUMAN != 0
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.flags & FLAG_PROTOCOL_V2 != 0
+    }
+
+    pub fn protocol_version(&self) -> &'static str {
+        if self.is_v2() {
+            tamma_brain_protocol::PROTOCOL_VERSION_V2
+        } else {
+            tamma_brain_protocol::PROTOCOL_VERSION
+        }
     }
 
     pub fn run_id_string(&self) -> String {

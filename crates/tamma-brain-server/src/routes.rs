@@ -22,7 +22,7 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, Decision, EvaluateRequest, NextStepRequest, OrcDecideRequest,
     RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
     RunEventsRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    IDEMPOTENT_REPLAY_HEADER,
+    IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -289,10 +289,39 @@ async fn revoke_device(
 async fn start_run(
     State(st): State<AppState>,
     Authed(ctx): Authed,
-    WireJson(req): WireJson<StartRunRequest>,
+    headers: HeaderMap,
+    WireJson(mut req): WireJson<StartRunRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let seat = ctx.seat_key();
+    if let Some(hdr) = headers
+        .get(PROTOCOL_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+            return Err(
+                CoreError::BadRequest("unsupported x-tamma-protocol-version".into()).into(),
+            );
+        }
+        match req.protocol_version.as_deref() {
+            None => req.protocol_version = Some(hdr.to_string()),
+            Some(body_v) if body_v == hdr => {}
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version in body disagrees with x-tamma-protocol-version header"
+                        .into(),
+                )
+                .into());
+            }
+        }
+    }
+    if let Some(v) = req.protocol_version.as_deref() {
+        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
+            return Err(
+                CoreError::BadRequest("protocol_version must be 'v1' or 'v2'".into()).into(),
+            );
+        }
+    }
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {
@@ -456,6 +485,42 @@ async fn respond(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
+    let fp = sha256(&[&encode(&req)?]);
+    let cid_idem = match &req.client_request_id {
+        Some(cid) => {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+            }
+            let scope_full = sha256(&[
+                ctx.tenant_id.as_bytes(),
+                b"\0",
+                ctx.seat_id.as_bytes(),
+                b"\0respond\0",
+                cid.as_bytes(),
+            ]);
+            let mut scope = [0u8; 16];
+            scope.copy_from_slice(&scope_full[..16]);
+            let key = IdemKey {
+                scope,
+                step_seq: 0,
+                op: Op::Respond,
+            };
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into());
+                }
+                IdemOutcome::Miss => Some(key),
+            }
+        }
+        None => None,
+    };
     let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
         Ok(c) => c,
         Err(e) => {
@@ -474,7 +539,6 @@ async fn respond(
         step_seq,
         op: Op::Respond,
     };
-    let fp = sha256(&[&encode(&req)?]);
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
@@ -518,6 +582,9 @@ async fn respond(
             )
             .into())
         }
+    }
+    if let Some(cid_key) = cid_idem {
+        let _ = st.idem.store(cid_key, fp, body.clone(), now);
     }
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::RunResumed, "respond_execute"),

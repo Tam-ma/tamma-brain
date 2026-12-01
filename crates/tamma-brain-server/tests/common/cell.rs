@@ -42,8 +42,8 @@ use tamma_brain_protocol::{
         HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HaltCode,
-    HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse,
+    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HumanWaitKind,
+    ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse, WaitOption,
 };
 
 use super::{Clock, BASE_MS};
@@ -449,8 +449,18 @@ async fn next(
                 wait_id,
                 stage_id: inst.stage,
                 kind: HumanWaitKind::ActionApproval,
+                reason_code: Some("action_approval_required".into()),
                 question: "Approve action?".into(),
-                options: vec!["approve".into(), "deny".into()],
+                options: vec![
+                    WaitOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                    },
+                    WaitOption {
+                        id: "deny".into(),
+                        label: "Deny".into(),
+                    },
+                ],
                 action_key: req.receipt.action_key,
                 expires_at_ms: now + 60_000,
             }),
@@ -458,14 +468,7 @@ async fn next(
     }
     if req.receipt.action_outcome == Some(ActionOutcome::Denied) {
         let bm = advance_bookmark(inner, &id, "done");
-        return respond(
-            id,
-            bm,
-            InternalCellDecision::Halt(HaltReason {
-                code: HaltCode::PolicyViolation,
-                message: "action denied".into(),
-            }),
-        );
+        return respond(id, bm, InternalCellDecision::NotDelivered);
     }
     match inst.stage.as_str() {
         "plan" if inst.workflow_id == "fanout-review" => {
@@ -548,10 +551,50 @@ async fn respond_wait(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if inst.bookmark != req.bookmark_token || inst.pending_wait.as_deref() != Some(&req.wait_id) {
+    if inst.bookmark != req.bookmark_token {
         return StatusCode::CONFLICT.into_response();
     }
     let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
+    if let Some(rs) = req.resume_state {
+        if inst.pending_wait.is_some() {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
+        if let Some(i) = inner
+            .instances
+            .lock()
+            .expect("lock")
+            .get_mut(&req.elsa_instance_id)
+        {
+            let seq = i.events.len() as u32 + 1;
+            i.events.push(RunEvent {
+                seq,
+                at_ms: now,
+                kind: "run.resumed".into(),
+                stage_id: Some(inst.stage.clone()),
+                from_stage: None,
+                to_stage: None,
+                action_key: None,
+                action_outcome: None,
+                wait_id: None,
+                choice: None,
+                answered_by: req.answered_by,
+                outcome: None,
+                reason_code: Some(format!("{rs:?}").to_lowercase()),
+            });
+        }
+        return respond(
+            req.elsa_instance_id,
+            bm,
+            InternalCellDecision::Execute(step(&inst.stage, "resumed")),
+        );
+    }
+    let (Some(wait_id), Some(choice)) = (req.wait_id.as_deref(), req.choice.as_deref()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if inst.pending_wait.as_deref() != Some(wait_id) {
+        return StatusCode::CONFLICT.into_response();
+    }
     let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
     if let Some(i) = inner
         .instances
@@ -570,22 +613,15 @@ async fn respond_wait(
             to_stage: None,
             action_key: None,
             action_outcome: None,
-            wait_id: Some(req.wait_id.clone()),
-            choice: Some(req.choice.clone()),
+            wait_id: Some(wait_id.to_string()),
+            choice: Some(choice.to_string()),
             answered_by: req.answered_by,
             outcome: None,
             reason_code: None,
         });
     }
-    if req.choice == "deny" {
-        return respond(
-            req.elsa_instance_id,
-            bm,
-            InternalCellDecision::Halt(HaltReason {
-                code: HaltCode::PolicyViolation,
-                message: "denied".into(),
-            }),
-        );
+    if choice == "deny" {
+        return respond(req.elsa_instance_id, bm, InternalCellDecision::NotDelivered);
     }
     respond(
         req.elsa_instance_id,

@@ -169,11 +169,22 @@
       ]
     },
     "HaltCode": {
-      "type": "string",
-      "enum": [
-        "step_budget_exhausted",
-        "run_expired",
-        "policy_violation"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        }
       ]
     },
     "HaltReason": {
@@ -230,11 +241,17 @@
           "default": [],
           "type": "array",
           "items": {
-            "type": "string"
+            "$ref": "#/definitions/WaitOption"
           }
         },
         "question": {
           "type": "string"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "stage_id": {
           "type": "string"
@@ -274,6 +291,21 @@
               "type": "string",
               "enum": [
                 "complete"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Verified change finished without delivery (all delivery actions denied).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "not_delivered"
               ]
             }
           }
@@ -465,6 +497,22 @@
         "reviewer",
         "orchestrator"
       ]
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
     }
   }
 }

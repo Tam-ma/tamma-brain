@@ -91,6 +91,7 @@ fn start(e: &Engine, workflow: &str) -> (Run, StartRunResponse) {
                 workflow_id: workflow.into(),
                 issue: issue(),
                 client_request_id: None,
+                protocol_version: None,
             },
             NOW,
         )
@@ -604,6 +605,7 @@ fn child_only_workflows_cannot_be_started() {
             workflow_id: "subtask".into(),
             issue: issue(),
             client_request_id: None,
+            protocol_version: None,
         },
         NOW,
     );
@@ -614,6 +616,7 @@ fn child_only_workflows_cannot_be_started() {
             workflow_id: "custom-user-flow".into(),
             issue: issue(),
             client_request_id: None,
+            protocol_version: None,
         },
         NOW,
     );

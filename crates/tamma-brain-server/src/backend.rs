@@ -26,7 +26,7 @@ use tamma_brain_core::{
     },
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
-        FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -44,8 +44,9 @@ use tamma_brain_protocol::{
     limits as L, AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
     EvaluateResponse, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
     NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunEventsRequest,
-    RunEventsResponse, RunSummary, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
-    StepDirective, SubWorkflowSpawn, PROTOCOL_VERSION,
+    RunEventsResponse, RunOutcome, RunSummary, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -230,6 +231,9 @@ pub struct ElsaCellSettings {
     pub saas_key: Option<CellServiceKey>,
     /// Lifetime of a non-terminal step token.
     pub step_ttl_ms: u64,
+    /// Bounded window within which a client-suspended or interrupted run may
+    /// resume via `POST /v1/workflows/respond { resume_state }`.
+    pub suspension_ttl_ms: u64,
     /// Total run budget (also the lifetime of terminal completion proofs).
     pub run_ttl_ms: u64,
     /// Upper bound on a cell response body.
@@ -243,6 +247,7 @@ impl ElsaCellSettings {
             desktop_key: None,
             saas_key: None,
             step_ttl_ms: 60 * 60_000,
+            suspension_ttl_ms: 30 * 60_000,
             run_ttl_ms: 24 * 60 * 60_000,
             max_response_bytes: 1024 * 1024,
         }
@@ -499,11 +504,12 @@ impl ElsaCellBackend {
         decision: Decision,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        next.flags = FLAG_TERMINAL | outcome_flag;
+        next.flags = (next.flags & FLAG_PROTOCOL_V2) | FLAG_TERMINAL | outcome_flag;
         next.expires_at_ms = now_ms.saturating_add(self.s.run_ttl_ms);
+        let protocol_version = next.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
-                protocol_version: PROTOCOL_VERSION.into(),
+                protocol_version,
                 run_token: self.engine.tokens().seal(&next)?,
                 decision,
             },
@@ -528,6 +534,8 @@ impl ElsaCellBackend {
         {
             return Err(upstream("cell changed the pinned workflow version"));
         }
+        let is_v2 = next.is_v2();
+        let protocol_version = next.protocol_version().to_string();
         let instance = resp.elsa_instance_id;
         let bookmark = resp.bookmark_token;
         match resp.decision {
@@ -544,7 +552,7 @@ impl ElsaCellBackend {
                 let stage = directive.stage_id.clone();
                 Ok(Advanced {
                     response: NextStepResponse {
-                        protocol_version: PROTOCOL_VERSION.into(),
+                        protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
                         decision: Decision::Execute(directive),
                     },
@@ -557,12 +565,30 @@ impl ElsaCellBackend {
                     || !is_valid_id(&wait.stage_id)
                     || wait.question.chars().count() > L::MAX_QUESTION_CHARS
                     || wait.options.len() > L::MAX_WAIT_OPTIONS
-                    || wait.options.iter().any(|o| !is_valid_id(o))
+                    || wait.options.iter().any(|o| {
+                        !is_valid_id(&o.id)
+                            || o.label.trim().is_empty()
+                            || o.label.chars().count() > L::MAX_WAIT_OPTION_LABEL_CHARS
+                    })
                     || wait.action_key.as_deref().is_some_and(|k| !is_valid_id(k))
+                    || wait.reason_code.as_deref().is_some_and(|r| !is_valid_id(r))
                 {
                     return Err(upstream("cell returned an invalid await_human directive"));
                 }
-                next.flags = FLAG_AWAITING_HUMAN;
+                // Defense-in-depth: v1 clients must NEVER receive `await_human`.
+                if !is_v2 {
+                    let d = Decision::Escalate(EscalationDirective {
+                        stage_id: sanitize_line(&wait.stage_id, L::MAX_ID_CHARS),
+                        reason_code: wait
+                            .reason_code
+                            .as_deref()
+                            .map(|r| sanitize_line(r, L::MAX_ID_CHARS))
+                            .unwrap_or_else(|| "await_human_requires_v2".into()),
+                        message: sanitize_text(&wait.question, MAX_MESSAGE_CHARS),
+                    });
+                    return self.terminal(next, FLAG_ESCALATED, d, now_ms);
+                }
+                next.flags = FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -572,19 +598,31 @@ impl ElsaCellBackend {
                 // reach the cell and receive the explicit terminal expiry outcome.
                 next.expires_at_ms = next.run_started_ms.saturating_add(self.s.run_ttl_ms);
                 let stage = wait.stage_id.clone();
+                let options = wait
+                    .options
+                    .into_iter()
+                    .map(|o| WaitOption {
+                        id: o.id,
+                        label: sanitize_line(&o.label, L::MAX_WAIT_OPTION_LABEL_CHARS),
+                    })
+                    .collect();
                 let directive = AwaitHumanDirective {
                     wait_id: wait.wait_id,
                     step_seq: next.step_seq,
                     stage_id: wait.stage_id,
                     kind: wait.kind,
+                    reason_code: wait
+                        .reason_code
+                        .as_deref()
+                        .map(|r| sanitize_line(r, L::MAX_ID_CHARS)),
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
-                    options: wait.options,
+                    options,
                     action_key: wait.action_key,
                     expires_at_ms: wait.expires_at_ms,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
-                        protocol_version: PROTOCOL_VERSION.into(),
+                        protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
                         decision: Decision::AwaitHuman(directive),
                     },
@@ -598,6 +636,21 @@ impl ElsaCellBackend {
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                     steps_executed: u32::from(next.total_steps),
                     receipt_chain_hash: hex::encode(next.prev_receipt_hash),
+                    outcome: if is_v2 {
+                        Some(RunOutcome::Succeeded)
+                    } else {
+                        None
+                    },
+                };
+                self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
+            }
+            InternalCellDecision::NotDelivered => {
+                let summary = RunSummary {
+                    run_id: next.run_id.to_string(),
+                    parent_run_id: next.parent_run_id.map(|p| p.to_string()),
+                    steps_executed: u32::from(next.total_steps),
+                    receipt_chain_hash: hex::encode(next.prev_receipt_hash),
+                    outcome: Some(RunOutcome::NotDelivered),
                 };
                 self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
             }
@@ -610,8 +663,13 @@ impl ElsaCellBackend {
                 self.terminal(next, FLAG_ESCALATED, d, now_ms)
             }
             InternalCellDecision::Halt(h) => {
+                let code = if !is_v2 && h.code == HaltCode::WaitExpired {
+                    HaltCode::RunExpired
+                } else {
+                    h.code
+                };
                 let d = Decision::Halt(HaltReason {
-                    code: h.code,
+                    code,
                     message: sanitize_text(&h.message, MAX_MESSAGE_CHARS),
                 });
                 self.terminal(next, FLAG_HALTED, d, now_ms)
@@ -673,7 +731,7 @@ impl ElsaCellBackend {
                 retry_count: 0,
                 loop_count: 0,
                 total_steps: 0,
-                flags: 0,
+                flags: parent.flags & FLAG_PROTOCOL_V2,
                 prev_receipt_hash: genesis_hash(&child_id),
                 parent_run_id: Some(parent.run_id),
                 depth,
@@ -711,9 +769,10 @@ impl ElsaCellBackend {
             stage_id: stage_id.clone(),
         });
         parent.expires_at_ms = parent.run_started_ms.saturating_add(self.s.run_ttl_ms);
+        let protocol_version = parent.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
-                protocol_version: PROTOCOL_VERSION.into(),
+                protocol_version,
                 run_token: self.engine.tokens().seal(&parent)?,
                 decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
                     step_seq: parent.step_seq,
@@ -736,6 +795,20 @@ impl ElsaCellBackend {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
+        let is_v2 = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => false,
+            Some(PROTOCOL_VERSION_V2) => true,
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1' or 'v2'".into(),
+                ))
+            }
+        };
+        let negotiated = if is_v2 {
+            PROTOCOL_VERSION_V2
+        } else {
+            PROTOCOL_VERSION
+        };
         let issue = compact_issue(&req.issue)?;
         // Strict pool isolation: placement only ever looks at ctx.pool.
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
@@ -750,6 +823,7 @@ impl ElsaCellBackend {
                 labels: issue.labels.clone(),
                 language: issue.language.clone(),
             },
+            protocol_version: Some(negotiated.into()),
         };
         let resp: InternalCellDirectiveResponse = self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
@@ -771,7 +845,7 @@ impl ElsaCellBackend {
             retry_count: 0,
             loop_count: 0,
             total_steps: 0,
-            flags: 0,
+            flags: if is_v2 { FLAG_PROTOCOL_V2 } else { 0 },
             prev_receipt_hash: genesis_hash(&run_id),
             parent_run_id: None,
             depth: 0,
@@ -791,7 +865,7 @@ impl ElsaCellBackend {
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
         Ok(StartRunResponse {
-            protocol_version: PROTOCOL_VERSION.into(),
+            protocol_version: negotiated.into(),
             run_id: run_id.to_string(),
             pack_version: claims.pack_version.clone(),
             workflow_version: claims.workflow_version.clone(),
@@ -907,12 +981,6 @@ impl ElsaCellBackend {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
         }
-        if !claims.is_awaiting_human() {
-            return Err(CoreError::Conflict("run is not awaiting human response"));
-        }
-        if !is_valid_id(&req.wait_id) || !is_valid_id(&req.choice) {
-            return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
-        }
         if req
             .answer
             .as_deref()
@@ -920,19 +988,68 @@ impl ElsaCellBackend {
         {
             return Err(CoreError::BadRequest("answer too long".into()));
         }
+        let (wait_id, choice) = if let Some(rs) = req.resume_state {
+            if req.wait_id.is_some() || req.choice.is_some() {
+                return Err(CoreError::BadRequest(
+                    "resume_state must not be combined with wait_id or choice".into(),
+                ));
+            }
+            if claims.is_awaiting_human() {
+                return Err(CoreError::Conflict(
+                    "run is awaiting human response; supply wait_id and choice",
+                ));
+            }
+            if now_ms >= claims.issued_at_ms.saturating_add(self.s.suspension_ttl_ms)
+                || now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms)
+            {
+                let mut next = claims;
+                next.step_seq = next.step_seq.saturating_add(1);
+                let code = if next.is_v2() {
+                    HaltCode::WaitExpired
+                } else {
+                    HaltCode::RunExpired
+                };
+                let d = Decision::Halt(HaltReason {
+                    code,
+                    message: format!(
+                        "run {} window expired",
+                        match rs {
+                            tamma_brain_protocol::ResumeState::Suspended => "suspension",
+                            tamma_brain_protocol::ResumeState::Interrupted => "interruption",
+                        }
+                    ),
+                });
+                return self.terminal(next, FLAG_HALTED, d, now_ms);
+            }
+            (None, None)
+        } else {
+            if !claims.is_awaiting_human() {
+                return Err(CoreError::Conflict("run is not awaiting human response"));
+            }
+            let (Some(w), Some(c)) = (req.wait_id.as_deref(), req.choice.as_deref()) else {
+                return Err(CoreError::BadRequest(
+                    "wait_id and choice are required when answering an active wait".into(),
+                ));
+            };
+            if !is_valid_id(w) || !is_valid_id(c) {
+                return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
+            }
+            (Some(w.to_string()), Some(c.to_string()))
+        };
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
             elsa_instance_id: cursor.elsa_instance_id,
             bookmark_token: cursor.bookmark_token,
-            wait_id: req.wait_id.clone(),
-            choice: req.choice.clone(),
+            wait_id,
+            choice,
             answer: req
                 .answer
                 .as_deref()
                 .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
             answered_by: req.answered_by,
+            resume_state: req.resume_state,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(
@@ -978,7 +1095,7 @@ impl ElsaCellBackend {
         if resp.events.len() > L::MAX_RUN_EVENTS {
             return Err(upstream("cell returned too many run events"));
         }
-        resp.protocol_version = PROTOCOL_VERSION.into();
+        resp.protocol_version = claims.protocol_version().into();
         resp.run_id = claims.run_id.to_string();
         resp.workflow_version = claims.workflow_version.clone();
         Ok(resp)

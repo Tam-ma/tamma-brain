@@ -516,6 +516,7 @@ impl Engine {
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                 steps_executed: next.total_steps as u32,
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
+                outcome: None,
             }),
             FLAG_ESCALATED => Decision::Escalate(EscalationDirective {
                 stage_id,

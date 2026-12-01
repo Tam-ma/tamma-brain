@@ -682,11 +682,18 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
             .await;
     let wrong_pool = owner.on_surface(CellPool::Saas);
 
-    let started = owner.start("single-issue-cycle").await;
+    // Opt into protocol v2 to receive await_human, wait_expired, and not_delivered.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(started.body["protocol_version"], "v2");
     let mut cur = Cursor::from_start(&started);
 
-    // Calling respond while not awaiting human is rejected (409) before hitting the cell.
+    // Calling respond without resume_state while not awaiting human is rejected (409) before hitting the cell.
     let hits_before = t.desktop[0].hit_count();
     let premature = owner
         .post(
@@ -702,19 +709,68 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
     assert_eq!(premature.status, StatusCode::CONFLICT, "{}", premature.body);
     assert_eq!(t.desktop[0].hit_count(), hits_before);
 
+    // Unknown fields on RespondRequest are rejected (deny_unknown_fields).
+    let unknown_field = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "resume_state": "suspended",
+                "unexpected": true
+            }),
+        )
+        .await;
+    assert_eq!(unknown_field.status, StatusCode::BAD_REQUEST);
+
+    // Client-suspended resume (no wait_id) succeeds within the bounded suspension window.
+    let resumed_susp = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "resume_state": "suspended",
+                "client_request_id": "resume-susp-1"
+            }),
+        )
+        .await;
+    assert_eq!(resumed_susp.status, StatusCode::OK, "{}", resumed_susp.body);
+    assert_eq!(cur.apply(&resumed_susp), "execute");
+
     // Step reports action_outcome = needs_approval -> workflow suspends on AwaitHuman.
     let mut needs_approval = receipt(&["plan"]);
     needs_approval["action_key"] = json!("push");
     needs_approval["action_outcome"] = json!("needs_approval");
     let (kind, paused) = cur.step(&owner, needs_approval).await;
     assert_eq!(kind, "await_human", "{}", paused.body);
+    assert_eq!(paused.body["protocol_version"], "v2");
     let wait_body = &paused.body["decision"]["body"];
     let wait_id = wait_body["wait_id"].as_str().expect("wait_id").to_string();
     assert_eq!(wait_body["kind"], "action_approval");
+    assert_eq!(wait_body["reason_code"], "action_approval_required");
     assert_eq!(wait_body["action_key"], "push");
-    assert_eq!(wait_body["options"], json!(["approve", "deny"]));
+    assert_eq!(
+        wait_body["options"],
+        json!([
+            {"id": "approve", "label": "Approve"},
+            {"id": "deny", "label": "Deny"}
+        ])
+    );
     let paused_text = String::from_utf8_lossy(&paused.raw);
     assert!(!paused_text.contains("elsa-") && !paused_text.contains("bookmark"));
+
+    // Answers longer than 4000 chars are rejected; 4000 chars are accepted.
+    let too_long = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answer": "x".repeat(4001)
+            }),
+        )
+        .await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
 
     // While paused, next-step is rejected with 409.
     let blocked_next = owner
@@ -786,14 +842,15 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
     assert_eq!(pool_events.body["code"], "CELL.POOL_MISMATCH");
     assert_eq!(t.desktop[0].hit_count(), hits_before);
 
-    // Owning seat responds with answered_by = "auto" (replayed identically via idempotency).
+    // Owning seat responds with answered_by = "auto", a 4000-char answer, and client_request_id.
     let paused_token = cur.run_token.clone();
     let respond_req = json!({
         "run_token": paused_token,
         "wait_id": wait_id,
         "choice": "approve",
         "answered_by": "auto",
-        "answer": "within autonomy level"
+        "answer": "a".repeat(4000),
+        "client_request_id": "cid-approve-1"
     });
     let resumed = owner
         .post("/v1/workflows/respond", respond_req.clone())
@@ -807,6 +864,7 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
     assert_eq!(resumed_kind, "execute");
 
     // Advance plan -> implement -> pause again -> respond with answered_by = "user" & choice = "deny".
+    // Denied is NOT a run failure: ends cleanly as Complete(outcome = not_delivered).
     let (k2, _) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(k2, "execute");
     let mut needs_merge = receipt(&["patch"]);
@@ -830,8 +888,8 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
         )
         .await;
     assert_eq!(denied.status, StatusCode::OK, "{}", denied.body);
-    assert_eq!(denied.body["decision"]["kind"], "halt");
-    assert_eq!(denied.body["decision"]["body"]["code"], "policy_violation");
+    assert_eq!(denied.body["decision"]["kind"], "complete");
+    assert_eq!(denied.body["decision"]["body"]["outcome"], "not_delivered");
 
     // Owning seat reads the run event ledger, including answered_by audit values and pagination.
     let ev = owner
@@ -841,42 +899,100 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
         )
         .await;
     assert_eq!(ev.status, StatusCode::OK, "{}", ev.body);
+    assert_eq!(ev.body["protocol_version"], "v2");
     let events = ev.body["events"].as_array().expect("events");
     let kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
     assert_eq!(
         kinds,
         vec![
             "run.started",
+            "run.resumed",
             "run.awaiting_human",
             "run.resumed",
             "run.awaiting_human",
             "run.resumed",
         ]
     );
-    assert_eq!(events[2]["answered_by"], "auto");
-    assert_eq!(events[4]["answered_by"], "user");
+    assert_eq!(events[1]["reason_code"], "suspended");
+    assert_eq!(events[3]["answered_by"], "auto");
+    assert_eq!(events[5]["answered_by"], "user");
     let tail = owner
         .post(
             "/v1/workflows/events",
-            json!({"run_token": denied.body["run_token"], "after_seq": 3}),
+            json!({"run_token": denied.body["run_token"], "after_seq": 4}),
         )
         .await;
     assert_eq!(tail.status, StatusCode::OK, "{}", tail.body);
     assert_eq!(tail.body["events"].as_array().expect("tail").len(), 2);
 
-    // Direct action_outcome = denied on next-step halts with policy_violation.
-    let started2 = owner.start("single-issue-cycle").await;
+    // Direct action_outcome = denied on next-step finishes cleanly as not_delivered (not halt).
+    let started2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
     assert_eq!(started2.status, StatusCode::OK);
     let mut cur2 = Cursor::from_start(&started2);
     let mut denied_receipt = receipt(&["plan"]);
     denied_receipt["action_key"] = json!("push");
     denied_receipt["action_outcome"] = json!("denied");
-    let (halt_kind, halt_resp) = cur2.step(&owner, denied_receipt).await;
-    assert_eq!(halt_kind, "halt");
+    let (done_kind, done_resp) = cur2.step(&owner, denied_receipt).await;
+    assert_eq!(done_kind, "complete");
     assert_eq!(
-        halt_resp.body["decision"]["body"]["code"],
-        "policy_violation"
+        done_resp.body["decision"]["body"]["outcome"],
+        "not_delivered"
     );
+
+    // Suspension window expiry: v2 gets halt(wait_expired); v1 gets halt(run_expired).
+    let v2_susp = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(v2_susp.status, StatusCode::OK);
+    let v1_susp = owner.start("single-issue-cycle").await;
+    assert_eq!(v1_susp.status, StatusCode::OK);
+    assert_eq!(v1_susp.body["protocol_version"], "v1");
+
+    // Advance past suspension_ttl_ms (30 min) but within step_ttl_ms (60 min).
+    t.h.advance(31 * 60_000);
+    let v2_expired = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": v2_susp.body["run_token"], "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(v2_expired.status, StatusCode::OK, "{}", v2_expired.body);
+    assert_eq!(v2_expired.body["decision"]["kind"], "halt");
+    assert_eq!(v2_expired.body["decision"]["body"]["code"], "wait_expired");
+
+    let v1_expired = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": v1_susp.body["run_token"], "resume_state": "interrupted"}),
+        )
+        .await;
+    assert_eq!(v1_expired.status, StatusCode::OK, "{}", v1_expired.body);
+    assert_eq!(v1_expired.body["decision"]["kind"], "halt");
+    assert_eq!(v1_expired.body["decision"]["body"]["code"], "run_expired");
+
+    // Defense-in-depth v1 gating: a v1 client NEVER receives await_human even if a cell emits one.
+    let v1_run = owner.start("single-issue-cycle").await;
+    assert_eq!(v1_run.status, StatusCode::OK);
+    assert_eq!(v1_run.body["protocol_version"], "v1");
+    let mut v1_cur = Cursor::from_start(&v1_run);
+    let mut v1_needs = receipt(&["plan"]);
+    v1_needs["action_key"] = json!("push");
+    v1_needs["action_outcome"] = json!("needs_approval");
+    let (v1_kind, v1_resp) = v1_cur.step(&owner, v1_needs).await;
+    assert_eq!(
+        v1_kind, "escalate",
+        "v1 must never receive await_human: {}",
+        v1_resp.body
+    );
+    assert_eq!(v1_resp.body["protocol_version"], "v1");
 }
 
 /// Real Postgres-backed Elsa hosts from tests/cell-contract/run.sh.
@@ -996,17 +1112,44 @@ async fn real_cell_contract() {
         unsupported.body
     );
 
-    // 3. Full Desktop cycle with fan-out, per-action outcomes (needs_approval -> respond
-    //    with auto & user -> done / skip -> complete), and owning-seat run/stage events.
+    // 2.5. Strict v1 backward compatibility: a v1 client (omitting protocol_version)
+    //      runs the Desktop cycle unchanged (plan -> implement -> verify -> review -> complete)
+    //      and NEVER receives push / open_pull_request / merge or await_human.
+    let v1_start = c.start("desktop-issue-cycle").await;
+    assert_eq!(v1_start.status, StatusCode::OK, "{}", v1_start.body);
+    assert_eq!(v1_start.body["protocol_version"], "v1");
+    let mut v1_cur = Cursor::from_start(&v1_start);
+    assert_eq!(v1_cur.stage, "plan");
+    assert_eq!(v1_cur.step(&c, receipt(&["plan"])).await.0, "execute");
+    assert_eq!(v1_cur.stage, "implement");
+    assert_eq!(v1_cur.step(&c, receipt(&["patch"])).await.0, "execute");
+    assert_eq!(v1_cur.stage, "verify");
+    assert_eq!(
+        v1_cur.step(&c, receipt(&["test_report"])).await.0,
+        "execute"
+    );
+    assert_eq!(v1_cur.stage, "review");
+    let (v1_end_kind, v1_end) = v1_cur.step(&c, receipt(&["review"])).await;
+    assert_eq!(v1_end_kind, "complete", "{}", v1_end.body);
+    assert_eq!(v1_end.body["protocol_version"], "v1");
+
+    // 3. Full v2 Desktop cycle with fan-out, per-action outcomes (needs_approval -> respond
+    //    with auto & user, {id, label} options, reason_code, client_request_id, 4000-char
+    //    answer -> done / skip -> complete), and owning-seat run/stage events.
     let mut epic = issue();
     epic["labels"] = json!(["fanout:2"]);
     let start = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id":"desktop-issue-cycle","issue":epic}),
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": epic,
+                "protocol_version": "v2"
+            }),
         )
         .await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.body["protocol_version"], "v2");
     let mut root = Cursor::from_start(&start);
     assert_eq!(root.stage, "plan");
     let evaluate = json!({"run_token":root.run_token,"kind":"ambiguity","autonomy":"guided"});
@@ -1015,6 +1158,26 @@ async fn real_cell_contract() {
     assert_eq!(wrong_pool.body["code"], "CELL.POOL_MISMATCH");
     let evaluated = c.post("/v1/workflows/evaluate", evaluate).await;
     assert_eq!(evaluated.status, StatusCode::OK, "{}", evaluated.body);
+
+    // Client-interrupted resume (no wait_id) re-issues the active step cleanly.
+    let interrupted_resume = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": root.run_token,
+                "resume_state": "interrupted",
+                "client_request_id": "real-interrupt-1"
+            }),
+        )
+        .await;
+    assert_eq!(
+        interrupted_resume.status,
+        StatusCode::OK,
+        "{}",
+        interrupted_resume.body
+    );
+    assert_eq!(root.apply(&interrupted_resume), "execute");
+    assert_eq!(root.stage, "plan");
 
     let (kind, spawn) = root.step(&c, receipt(&["plan"])).await;
     assert_eq!(kind, "spawn_sub_workflows");
@@ -1053,15 +1216,17 @@ async fn real_cell_contract() {
     push_needs_approval["action_outcome"] = json!("needs_approval");
     let (push_wait_kind, push_wait) = root.step(&c, push_needs_approval).await;
     assert_eq!(push_wait_kind, "await_human", "{}", push_wait.body);
-    let push_wait_id = push_wait.body["decision"]["body"]["wait_id"]
+    let push_wait_body = &push_wait.body["decision"]["body"];
+    let push_wait_id = push_wait_body["wait_id"]
         .as_str()
         .expect("push wait_id")
         .to_string();
-    assert_eq!(
-        push_wait.body["decision"]["body"]["kind"],
-        "action_approval"
-    );
-    assert_eq!(push_wait.body["decision"]["body"]["action_key"], "push");
+    assert_eq!(push_wait_body["kind"], "action_approval");
+    assert_eq!(push_wait_body["reason_code"], "action_approval_required");
+    assert_eq!(push_wait_body["action_key"], "push");
+    let opts = push_wait_body["options"].as_array().expect("options");
+    assert_eq!(opts[0]["id"], "approve");
+    assert!(opts[0]["label"].as_str().is_some_and(|l| !l.is_empty()));
 
     // Another seat cannot answer or inspect events for this run.
     let foreign_respond = other_seat
@@ -1081,7 +1246,7 @@ async fn real_cell_contract() {
         .await;
     assert_eq!(foreign_events.status, StatusCode::FORBIDDEN);
 
-    // Owning seat responds with answered_by = "auto".
+    // Owning seat responds with answered_by = "auto", client_request_id, and 4000-char answer.
     let push_resumed = c
         .post(
             "/v1/workflows/respond",
@@ -1090,7 +1255,8 @@ async fn real_cell_contract() {
                 "wait_id": push_wait_id,
                 "choice": "approve",
                 "answered_by": "auto",
-                "answer": "auto-approved by autonomy dial"
+                "answer": "a".repeat(4000),
+                "client_request_id": "real-push-approve-1"
             }),
         )
         .await;
@@ -1133,7 +1299,9 @@ async fn real_cell_contract() {
     let mut merge_done = receipt(&[]);
     merge_done["action_key"] = json!("merge");
     merge_done["action_outcome"] = json!("done");
-    assert_eq!(root.step(&c, merge_done).await.0, "complete");
+    let (final_kind, final_resp) = root.step(&c, merge_done).await;
+    assert_eq!(final_kind, "complete");
+    assert_eq!(final_resp.body["decision"]["body"]["outcome"], "succeeded");
 
     // Owning seat reads persisted run/stage/action/wait events from Postgres.
     let events_resp = c
@@ -1158,8 +1326,18 @@ async fn real_cell_contract() {
         .collect();
     assert_eq!(resumed_by, vec!["auto", "user"]);
 
-    // 4. Per-action denied outcome produces a clear terminal Halt(PolicyViolation).
-    let start_denied = c.start("desktop-issue-cycle").await;
+    // 4. Per-action denied fallback chain: denied push falls back to local merge;
+    //    if merge is denied too, the run ends normally with outcome = "not_delivered".
+    let start_denied = c
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": issue(),
+                "protocol_version": "v2"
+            }),
+        )
+        .await;
     assert_eq!(start_denied.status, StatusCode::OK, "{}", start_denied.body);
     let mut denied_cur = Cursor::from_start(&start_denied);
     assert_eq!(denied_cur.step(&c, receipt(&["plan"])).await.0, "execute");
@@ -1173,20 +1351,29 @@ async fn real_cell_contract() {
     let mut denied_push = receipt(&[]);
     denied_push["action_key"] = json!("push");
     denied_push["action_outcome"] = json!("denied");
-    let (denied_kind, denied_resp) = denied_cur.step(&c, denied_push).await;
-    assert_eq!(denied_kind, "halt", "{}", denied_resp.body);
+    assert_eq!(denied_cur.step(&c, denied_push).await.0, "execute");
+    assert_eq!(denied_cur.stage, "merge");
+    let mut denied_merge = receipt(&[]);
+    denied_merge["action_key"] = json!("merge");
+    denied_merge["action_outcome"] = json!("denied");
+    let (denied_kind, denied_resp) = denied_cur.step(&c, denied_merge).await;
+    assert_eq!(denied_kind, "complete", "{}", denied_resp.body);
     assert_eq!(
-        denied_resp.body["decision"]["body"]["code"],
-        "policy_violation"
+        denied_resp.body["decision"]["body"]["outcome"],
+        "not_delivered"
     );
 
-    // 5. Wait expiry: wait-timeout:2 expires cleanly into Halt(RunExpired).
+    // 5. Wait expiry (v2): wait-timeout:2 expires cleanly into Halt(WaitExpired).
     let mut timed = issue();
     timed["labels"] = json!(["plan-approval", "wait-timeout:2"]);
     let start_timed = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id": "desktop-issue-cycle", "issue": timed}),
+            json!({
+                "workflow_id": "desktop-issue-cycle",
+                "issue": timed,
+                "protocol_version": "v2"
+            }),
         )
         .await;
     assert_eq!(start_timed.status, StatusCode::OK, "{}", start_timed.body);
@@ -1212,7 +1399,7 @@ async fn real_cell_contract() {
     assert_eq!(late_respond.status, StatusCode::OK, "{}", late_respond.body);
     assert_eq!(late_respond.body["decision"]["kind"], "halt");
     assert_eq!(
-        late_respond.body["decision"]["body"]["code"], "run_expired",
+        late_respond.body["decision"]["body"]["code"], "wait_expired",
         "{}",
         late_respond.body
     );

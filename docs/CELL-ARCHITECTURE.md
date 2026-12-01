@@ -109,28 +109,40 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 
 `InternalCellDecision` is one of `execute(InternalStep)`, `await_human(InternalAwaitHuman)`,
-`complete`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or
+`complete`, `not_delivered`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or
 `spawn_sub_workflows{stage_id, await_all, children[]}`. Each child carries its own
 `elsa_instance_id`, `bookmark_token` and first `InternalStep`.
 
-### Pause/resume, per-action outcomes, and run events
+### Pause/resume, per-action outcomes, version gating, and run events
 
-* **Pause/resume (`POST /v1/workflows/respond`):** When an Elsa workflow needs an approval
-  or decision (question, plan decision, per-action approval, escalation), it suspends on a
-  durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable expiry timer and
-  returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional `action_key`,
-  `question`, stable choice ids in `options`, `expires_at_ms`). The gateway seals
-  `FLAG_AWAITING_HUMAN` into the `run_token`, rejects `next-step` with `409` while paused,
-  and forwards signed `POST /v1/workflows/respond` (same seat/DPoP auth, idempotent) to
-  `/internal/brain/v1/workflows/respond`. Desktop's orchestrator answers either
-  automatically (within the user's automation level, `answered_by: "auto"`) or after asking
-  the user (`answered_by: "user"`). Workflows treat both identically and record
-  `answered_by` for audit only. Expired waits resolve to `halt(run_expired)`.
-* **Per-action outcomes (autonomy dial):** Desktop workflows request the actions they need
-  (`push`, `open_pr`, `merge`). Desktop applies the user's autonomy dial and reports
-  `receipt.action_outcome` (`done`, `needs_approval`, or `denied`) with `receipt.action_key`.
-  `done` advances, `needs_approval` suspends on `await_human`, and `denied` halts cleanly
-  with `halt(policy_violation)`.
+* **Protocol version gating (`v1` vs. `v2`):** Clients that omit `protocol_version` (or
+  send `"v1"`, e.g. Desktop v0.1.10/0.1.11) never receive `await_human` or the delivery
+  stages (`push`, `open_pull_request`, `merge`) — the Desktop cycle runs unchanged as
+  `plan → implement → verify ⇄ repair → review → complete`, with expiry mapped to
+  `halt(run_expired)`. Clients opt into the new behavior by sending
+  `protocol_version: "v2"` on `POST /v1/workflows/start` (or the
+  `x-tamma-protocol-version: v2` header).
+* **Pause/resume (`POST /v1/workflows/respond`):** When a v2 Elsa workflow needs an
+  approval or decision (question, plan decision, per-action approval, escalation), it
+  suspends on a durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable
+  expiry timer and returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional
+  `reason_code`, optional `action_key`, `question`, `options: [{id, label}]`,
+  `expires_at_ms`). The gateway seals `FLAG_AWAITING_HUMAN` into the `run_token`, rejects
+  `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
+  (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
+  to `/internal/brain/v1/workflows/respond`. Desktop answers either automatically
+  (`answered_by: "auto"`) or after asking the user (`answered_by: "user"`). Workflows treat
+  both identically and record `answered_by` for audit only. A client-suspended or
+  interrupted run (with no active `wait_id`) can also resume within its bounded suspension
+  window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
+  to `halt(wait_expired)` on v2 (`halt(run_expired)` on v1).
+* **Per-action outcomes (autonomy dial):** v2 Desktop workflows request one delivery action
+  per stage (`push`, `open_pull_request`, `merge`). Desktop applies the user's autonomy
+  dial and reports `receipt.action_outcome` (`done`, `needs_approval`, or `denied`) with
+  `receipt.action_key`. `done` advances, `needs_approval` suspends on `await_human`, and
+  `denied` is **not** a run failure — it routes to the stage's fallback (denied `push` or
+  `open_pull_request` falls back to local `merge`; if `merge` is also denied without an
+  opened PR, the run finishes normally with `outcome: "not_delivered"`).
 * **Run/stage events (`POST /v1/workflows/events`):** Cells append structured events
   (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`,
   `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
