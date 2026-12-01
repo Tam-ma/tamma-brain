@@ -58,6 +58,9 @@ pub struct BrainSettings {
     /// How a seat's first device may enrol (`RequireCnf` in production).
     pub device_bootstrap: BootstrapPolicy,
     pub initial_pack: CompiledPack,
+    /// Older packs kept in `draining` state for in-flight runs and v1 clients
+    /// (e.g. `reference@1.0.0` while `reference@1.1.0` is active).
+    pub draining_packs: Vec<CompiledPack>,
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub dpop_max_skew_ms: u64,
@@ -123,7 +126,11 @@ impl AppState {
     /// Build the state and spawn the audit flusher (requires a Tokio runtime).
     pub fn new(s: BrainSettings) -> (Self, tokio::task::JoinHandle<()>) {
         let now = (s.clock)();
-        let registry = Arc::new(PlaybookRegistry::new(s.initial_pack, now));
+        let registry = Arc::new(PlaybookRegistry::with_draining(
+            s.initial_pack,
+            s.draining_packs,
+            now,
+        ));
         let (audit, handle) =
             WriteBehindAuditor::spawn(s.audit_backend, 65_536, 512, Duration::from_millis(250));
         let engine = Arc::new(Engine::new(registry, s.tokens, s.watermark));

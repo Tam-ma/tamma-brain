@@ -86,6 +86,33 @@ tag survives reordering and whitespace changes and contains no invisible charact
 * Registry states: `active` (new runs), `canary` (opted-in tenants), `draining`
   (pinned runs only), `retired` (`410 WORKFLOW.VERSION_RETIRED`). Reads are lock-free
   (`ArcSwap`); writes build a new state and swap atomically. Versions are immutable.
+* Each workflow declares `min_protocol` (1 or 2, default 1). A client is only started
+  on a workflow it supports. When the active pack's copy needs v2, a v1 client falls back
+  to the newest draining pack whose copy supports v1; otherwise start fails with
+  "update required".
+
+## Tamma AI Lite (pack backend)
+
+Lite is the free tier. It serves the public reference pack: `reference@1.1.0` is active
+and carries only `issue-to-pr` and `bugfix-fast`, both `min_protocol: 2`.
+`reference@1.0.0` stays loaded as draining so v1 clients keep working on it.
+
+* **Delivery is a set of requested actions, not a mode.** A `deliver` stage requests
+  exactly one git action (`push`, `open_pull_request` or `merge`). The Desktop allows,
+  asks or denies it, and the receipt reports `action_key` plus `action_outcome`:
+  * `done` → `on_pass`.
+  * `needs_approval` → an `await_human` wait (kind `action_approval`, options
+    approve / deny / abort). Approve re-issues the stage; deny takes the denied route.
+  * `denied` → `on_denied`. Denial is not a failure. `issue-to-pr` pushes and opens a
+    PR, and falls back to a local merge. If that is denied too, the run completes with
+    outcome `not_delivered`. An allowed local merge counts as delivery.
+* **Waits and resume** use the same `POST /v1/workflows/respond` contract as Elsa
+  cells: `wait_id` + `choice` (+ `answer`, `answered_by`) for a pending wait, or
+  `resume_state` (`suspended` / `interrupted`) for a run the client stopped. An
+  expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
+  receive `await_human`.
+* **Run events** (`POST /v1/workflows/events`) are kept in memory per run by the pack
+  backend, using the same event kinds as Elsa cells.
 
 ## Stores
 

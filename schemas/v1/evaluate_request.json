@@ -105,6 +105,7 @@
       }
     },
     "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
       "type": "string",
       "enum": [
         "plan",

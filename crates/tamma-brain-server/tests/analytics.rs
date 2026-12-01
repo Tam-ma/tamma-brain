@@ -134,12 +134,13 @@ async fn analytics_reports_live_counters_routes_packs_and_cells() {
     assert!(snap.totals.status_4xx >= 1);
     assert_eq!(snap.totals.status_5xx, 0);
 
-    // Pack summary.
-    assert_eq!(snap.packs.total, 1);
+    // Pack summary (`reference@1.1.0` active, `reference@1.0.0` draining).
+    assert_eq!(snap.packs.total, 2);
     assert_eq!(snap.packs.active, 1);
+    assert_eq!(snap.packs.draining, 1);
     assert_eq!(
         snap.packs.active_version.as_deref(),
-        Some("reference@1.0.0")
+        Some("reference@1.1.0")
     );
 
     // Cell pool isolation summary.

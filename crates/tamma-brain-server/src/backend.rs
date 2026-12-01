@@ -24,6 +24,7 @@ use tamma_brain_core::{
         bounded_expiry, compact_issue, derive_step_id, finalize_directive, genesis_hash,
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
+    store::InMemoryRunEventLog,
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
@@ -41,12 +42,12 @@ use tamma_brain_protocol::{
         HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    limits as L, AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
-    EvaluateResponse, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunEventsRequest,
-    RunEventsResponse, RunOutcome, RunSummary, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2,
+    limits as L, ActionOutcome, AnsweredBy, AwaitHumanDirective, CellPool, Decision,
+    EscalationDirective, EvaluateRequest, EvaluateResponse, Finding, HaltCode, HaltReason,
+    IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest, OrcDecideResponse,
+    RespondRequest, RunEvent, RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn,
+    WaitOption, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -125,13 +126,148 @@ pub trait WorkflowBackend: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// In-process deterministic pack engine (zero-network, sub-millisecond).
+/// Serves Tamma AI Lite: human waits, resumes, per-action delivery outcomes and
+/// run events are implemented here on the same protocol as the Elsa cells.
 pub struct PackEngineBackend {
     engine: Arc<Engine>,
+    events: InMemoryRunEventLog,
+    starts: std::sync::atomic::AtomicU64,
 }
 
 impl PackEngineBackend {
     pub fn new(engine: Arc<Engine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            events: InMemoryRunEventLog::default(),
+            starts: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn event(&self, run_id: &str, kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) {
+        let mut ev = RunEvent {
+            seq: 0,
+            at_ms: now_ms,
+            kind: kind.into(),
+            stage_id: None,
+            from_stage: None,
+            to_stage: None,
+            action_key: None,
+            action_outcome: None,
+            wait_id: None,
+            choice: None,
+            answered_by: None,
+            outcome: None,
+            reason_code: None,
+        };
+        f(&mut ev);
+        self.events.append(run_id, ev, now_ms);
+    }
+
+    /// Record the events implied by the decision a step or respond produced.
+    fn record_decision(&self, run_id: &str, from_stage: &str, adv: &Advanced, now_ms: u64) {
+        let finished = |outcome: RunOutcome, stage: Option<String>, reason: Option<String>| {
+            self.event(run_id, "run.finished", now_ms, |e| {
+                e.stage_id = stage;
+                e.outcome = Some(outcome_str(outcome).into());
+                e.reason_code = reason;
+            });
+        };
+        match &adv.response.decision {
+            Decision::Execute(d) => self.stage_changed(run_id, from_stage, &d.stage_id, now_ms),
+            Decision::SpawnSubWorkflows(sp) => {
+                self.stage_changed(run_id, from_stage, &sp.stage_id, now_ms);
+                for ch in &sp.children {
+                    self.event(&ch.child_run_id, "run.started", now_ms, |e| {
+                        e.stage_id = Some(ch.directive.stage_id.clone());
+                    });
+                }
+            }
+            Decision::AwaitHuman(w) => self.event(run_id, "run.awaiting_human", now_ms, |e| {
+                e.stage_id = Some(w.stage_id.clone());
+                e.wait_id = Some(w.wait_id.clone());
+                e.action_key = w.action_key.clone();
+                e.reason_code = w.reason_code.clone();
+            }),
+            Decision::Complete(sum) => finished(
+                sum.outcome.unwrap_or(RunOutcome::Succeeded),
+                Some(from_stage.to_string()),
+                None,
+            ),
+            Decision::Escalate(esc) => finished(
+                RunOutcome::Escalated,
+                Some(esc.stage_id.clone()),
+                Some(esc.reason_code.clone()),
+            ),
+            Decision::Halt(h) => {
+                // Respond is v2-only, so every expired wait halts with `wait_expired`.
+                if h.code == HaltCode::WaitExpired {
+                    self.event(run_id, "run.human_wait_expired", now_ms, |e| {
+                        e.stage_id = Some(from_stage.to_string());
+                        e.reason_code = Some("human_wait_expired".into());
+                    });
+                }
+                let outcome = if h.code == HaltCode::WaitExpired {
+                    RunOutcome::WaitExpired
+                } else {
+                    RunOutcome::Halted
+                };
+                finished(outcome, None, Some(halt_code_str(h.code).into()));
+            }
+        }
+    }
+
+    fn stage_changed(&self, run_id: &str, from: &str, to: &str, now_ms: u64) {
+        if from != to {
+            self.event(run_id, "stage.changed", now_ms, |e| {
+                e.stage_id = Some(to.to_string());
+                e.from_stage = Some(from.to_string());
+                e.to_stage = Some(to.to_string());
+            });
+        }
+    }
+
+    fn stage_id_of(&self, claims: &RunClaims) -> String {
+        self.engine
+            .registry()
+            .resolve_pinned(
+                &claims.pack_version,
+                &claims.workflow_id,
+                &claims.workflow_version,
+            )
+            .ok()
+            .and_then(|(_, wf)| {
+                wf.stages
+                    .get(claims.stage_idx as usize)
+                    .map(|s| s.stage_id.clone())
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn outcome_str(o: RunOutcome) -> &'static str {
+    match o {
+        RunOutcome::Succeeded => "succeeded",
+        RunOutcome::NotDelivered => "not_delivered",
+        RunOutcome::Escalated => "escalated",
+        RunOutcome::Halted => "halted",
+        RunOutcome::WaitExpired => "wait_expired",
+    }
+}
+
+fn halt_code_str(c: HaltCode) -> &'static str {
+    match c {
+        HaltCode::StepBudgetExhausted => "step_budget_exhausted",
+        HaltCode::RunExpired => "run_expired",
+        HaltCode::PolicyViolation => "policy_violation",
+        HaltCode::WaitExpired => "wait_expired",
+    }
+}
+
+fn action_outcome_str(o: ActionOutcome) -> &'static str {
+    match o {
+        ActionOutcome::Done => "done",
+        ActionOutcome::NeedsApproval => "needs_approval",
+        ActionOutcome::Denied => "denied",
     }
 }
 
@@ -146,7 +282,24 @@ impl WorkflowBackend for PackEngineBackend {
         req: &'a StartRunRequest,
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
-        Box::pin(std::future::ready(self.engine.start_run(ctx, req, now_ms)))
+        let res = self.engine.start_run(ctx, req, now_ms);
+        if let Ok(r) = &res {
+            let n = self
+                .starts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 1024 == 1023 {
+                self.events.purge_expired(now_ms);
+            }
+            let stage = r.directive.stage_id.clone();
+            self.event(&r.run_id, "run.started", now_ms, |e| {
+                e.stage_id = Some(stage.clone());
+            });
+            self.event(&r.run_id, "stage.changed", now_ms, |e| {
+                e.stage_id = Some(stage.clone());
+                e.to_stage = Some(stage);
+            });
+        }
+        Box::pin(std::future::ready(res))
     }
 
     fn advance<'a>(
@@ -160,33 +313,73 @@ impl WorkflowBackend for PackEngineBackend {
             // A token minted by the Elsa backend cannot drive the pack engine.
             return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
         }
-        Box::pin(std::future::ready(self.engine.advance(claims, req, now_ms)))
+        let run_id = claims.run_id.to_string();
+        let from = self.stage_id_of(&claims);
+        let res = self.engine.advance(claims, req, now_ms);
+        if let Ok(adv) = &res {
+            if let (Some(o), Some(k)) = (req.receipt.action_outcome, &req.receipt.action_key) {
+                self.event(&run_id, "action.outcome", now_ms, |e| {
+                    e.stage_id = Some(req.stage_id.clone());
+                    e.action_key = Some(k.clone());
+                    e.action_outcome = Some(action_outcome_str(o).into());
+                });
+            }
+            self.record_decision(&run_id, &from, adv, now_ms);
+        }
+        Box::pin(std::future::ready(res))
     }
 
     fn respond<'a>(
         &'a self,
         _ctx: &'a AuthContext,
-        _claims: RunClaims,
-        _req: &'a RespondRequest,
-        _now_ms: u64,
+        claims: RunClaims,
+        req: &'a RespondRequest,
+        now_ms: u64,
     ) -> BoxFut<'a, CoreResult<Advanced>> {
-        Box::pin(std::future::ready(Err(CoreError::Conflict(
-            "human wait responses require the elsa_cells backend",
-        ))))
+        if claims.cell.is_some() {
+            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
+        }
+        let run_id = claims.run_id.to_string();
+        let from = self.stage_id_of(&claims);
+        let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
+        let res = self.engine.respond(claims, req, now_ms);
+        if let Ok(adv) = &res {
+            if !matches!(adv.response.decision, Decision::Halt(_)) {
+                self.event(&run_id, "run.resumed", now_ms, |e| {
+                    e.stage_id = Some(from.clone());
+                    e.wait_id = wait_id;
+                    e.choice = req.choice.clone();
+                    e.answered_by = Some(req.answered_by.unwrap_or(AnsweredBy::User));
+                    e.reason_code = req.resume_state.map(|r| {
+                        match r {
+                            tamma_brain_protocol::ResumeState::Suspended => "resume_suspended",
+                            tamma_brain_protocol::ResumeState::Interrupted => "resume_interrupted",
+                        }
+                        .into()
+                    });
+                });
+            }
+            self.record_decision(&run_id, &from, adv, now_ms);
+        }
+        Box::pin(std::future::ready(res))
     }
 
     fn events<'a>(
         &'a self,
         _ctx: &'a AuthContext,
         claims: &'a RunClaims,
-        _req: &'a RunEventsRequest,
-        _now_ms: u64,
+        req: &'a RunEventsRequest,
+        now_ms: u64,
     ) -> BoxFut<'a, CoreResult<RunEventsResponse>> {
+        if claims.cell.is_some() {
+            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
+        }
+        let run_id = claims.run_id.to_string();
         Box::pin(std::future::ready(Ok(RunEventsResponse {
-            protocol_version: PROTOCOL_VERSION.into(),
-            run_id: claims.run_id.to_string(),
+            protocol_version: claims.protocol_version().into(),
+            events: self.events.list(&run_id, req.after_seq, now_ms),
+            run_id,
             workflow_version: claims.workflow_version.clone(),
-            events: Vec::new(),
         })))
     }
 
@@ -767,6 +960,8 @@ impl ElsaCellBackend {
                     bookmark_token: ch.bookmark_token,
                     stage_id: ch.step.stage_id.clone(),
                 }),
+                pending_wait: None,
+                user_decisions: Vec::new(),
             };
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
@@ -881,6 +1076,8 @@ impl ElsaCellBackend {
                 bookmark_token: resp.bookmark_token.clone(),
                 stage_id: step.stage_id.clone(),
             }),
+            pending_wait: None,
+            user_decisions: Vec::new(),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

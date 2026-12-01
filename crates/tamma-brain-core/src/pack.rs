@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tamma_brain_protocol::{
     admin::{PackBundle, PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
     limits::{MAX_EXACT_CALLS, MAX_WORKFLOW_DEPTH},
-    DocumentKind, ExactCall, ModelTier, Role,
+    DeliveryAction, DocumentKind, ExactCall, ModelTier, Role,
 };
 
 use crate::{
@@ -32,8 +32,16 @@ use crate::{
     CoreError, CoreResult,
 };
 
-/// Embedded reference pack (example content, safe for a public repository).
-pub const REFERENCE_PACK_JSON: &str = include_str!("../packs/reference/pack.json");
+/// Embedded legacy reference pack (`reference@1.0.0`), retained in `draining`
+/// state for in-flight runs.
+pub const REFERENCE_PACK_1_0_JSON: &str = include_str!("../packs/reference/pack.json");
+/// Embedded active reference pack (`reference@1.1.0`).
+pub const REFERENCE_PACK_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.0.json");
+/// Current embedded reference pack (`reference@1.1.0`).
+pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_JSON;
+
+/// Default bounded resume window for human waits and suspended/interrupted runs (30 min).
+pub const DEFAULT_WAIT_TTL_MS: u64 = 30 * 60_000;
 
 /// Domain separator prepended to the manifest bytes before signing.
 pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"tamma-brain-pack-manifest:v1\n";
@@ -66,6 +74,11 @@ pub struct WorkflowDef {
     /// Child-only workflows can be spawned by a parent but never started directly.
     #[serde(default)]
     pub child_only: bool,
+    /// Lowest wire protocol a client must negotiate to start this workflow
+    /// (`1` or `2`, default `1`). Workflows that use human waits or delivery
+    /// stages set `2`; v1 clients are then pinned to an older compatible pack.
+    #[serde(default = "default_min_protocol")]
+    pub min_protocol: u8,
     pub entry: String,
     pub limits: LimitsDef,
     pub gates: GatesDef,
@@ -79,6 +92,28 @@ pub struct LimitsDef {
     pub max_loops: u8,
     pub run_ttl_ms: u64,
     pub step_ttl_ms: u64,
+    /// Bounded resume window for `Decision::AwaitHuman` waits. Defaults to 30 min
+    /// (capped at `run_ttl_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ttl_ms: Option<u64>,
+    /// Bounded resume window for `suspended` / `interrupted` runs. Defaults to 30 min
+    /// (capped at `run_ttl_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension_ttl_ms: Option<u64>,
+}
+
+impl LimitsDef {
+    pub fn effective_wait_ttl_ms(&self) -> u64 {
+        self.wait_ttl_ms
+            .unwrap_or(DEFAULT_WAIT_TTL_MS)
+            .min(self.run_ttl_ms)
+    }
+
+    pub fn effective_suspension_ttl_ms(&self) -> u64 {
+        self.suspension_ttl_ms
+            .unwrap_or(DEFAULT_WAIT_TTL_MS)
+            .min(self.run_ttl_ms)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -112,6 +147,12 @@ pub enum StageKind {
     Review,
     /// Spawns child sub-workflows and waits for their fan-in.
     Fanout,
+    /// Requests delivery actions (push / open PR / merge) via `git_action`
+    /// exact calls. The Desktop gates each action against the user's
+    /// automation level and reports a per-action outcome; the engine routes
+    /// on `done` (delivered), `needs_approval` (human wait) or `denied`
+    /// (`on_denied`). Protocol v2 only.
+    Deliver,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -121,6 +162,10 @@ pub struct SpawnDef {
     pub role: Role,
     /// Short label appended to the child's issue title.
     pub label: String,
+}
+
+fn default_min_protocol() -> u8 {
+    1
 }
 
 fn default_true() -> bool {
@@ -136,6 +181,9 @@ pub struct Requirements {
     pub lint_pass: bool,
     #[serde(default)]
     pub documents: Vec<DocumentKind>,
+    /// Stage-specific alias document kinds accepted for each required document kind.
+    #[serde(default)]
+    pub document_aliases: HashMap<DocumentKind, Vec<DocumentKind>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -185,6 +233,11 @@ pub struct StageDef {
     /// Exact governed calls; synthesised from role/tier/kind when omitted.
     #[serde(default)]
     pub exact_calls: Option<Vec<ExactCall>>,
+    /// Deliver only: where to go when no requested action delivered and none
+    /// awaits approval (every action denied). Default: complete the run as
+    /// `not_delivered`, leaving the verified change on its local branch.
+    #[serde(default)]
+    pub on_denied: Option<TargetDef>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -222,6 +275,8 @@ pub struct CompiledStage {
     pub template: Option<Template>,
     pub acceptance_checks: Vec<String>,
     pub exact_calls: Vec<ExactCall>,
+    /// Deliver only: the single delivery action requested by `exact_calls`.
+    pub delivery_action: Option<DeliveryAction>,
     pub max_retries: u8,
     pub requires: Requirements,
     pub on_pass: Target,
@@ -233,6 +288,8 @@ pub struct CompiledStage {
     pub on_depth_limit: Target,
     /// Whether `on_depth_limit` was authored (required on recursive spawns).
     pub depth_limit_explicit: bool,
+    /// Deliver only: target when every requested action was denied.
+    pub on_denied: Target,
 }
 
 #[derive(Debug, Clone)]
@@ -241,10 +298,19 @@ pub struct CompiledWorkflow {
     pub version: String,
     pub title: String,
     pub child_only: bool,
+    /// Lowest negotiated wire protocol (`1` | `2`) allowed to start this workflow.
+    pub min_protocol: u8,
     pub entry: u16,
     pub limits: LimitsDef,
     pub gates: GatesDef,
     pub stages: Vec<CompiledStage>,
+}
+
+impl CompiledWorkflow {
+    /// Whether a client that negotiated `protocol_version` may start this workflow.
+    pub fn supports_protocol(&self, protocol_version: u8) -> bool {
+        protocol_version >= self.min_protocol
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +334,12 @@ fn valid_band(b: &Band) -> bool {
 }
 
 impl CompiledPack {
+    /// True when some workflow cannot serve a v1 client, so a v1-compatible
+    /// pack should stay loaded (draining) alongside this one.
+    pub fn needs_v1_companion(&self) -> bool {
+        self.workflows.values().any(|w| !w.supports_protocol(1))
+    }
+
     /// Parse and compile a pack. `files` resolves `template_file` references
     /// (only manifest-verified files are ever passed in).
     pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
@@ -305,9 +377,14 @@ impl CompiledPack {
         })
     }
 
-    /// The embedded reference pack.
+    /// The active embedded reference pack (`reference@1.1.0`).
     pub fn reference() -> CoreResult<Self> {
-        Self::compile(REFERENCE_PACK_JSON, &|_| None)
+        Self::compile(REFERENCE_PACK_1_1_JSON, &|_| None)
+    }
+
+    /// The legacy embedded reference pack (`reference@1.0.0`), retained for in-flight runs.
+    pub fn reference_1_0() -> CoreResult<Self> {
+        Self::compile(REFERENCE_PACK_1_0_JSON, &|_| None)
     }
 }
 
@@ -321,6 +398,13 @@ fn compile_workflow(
     if wf.stages.is_empty() || wf.stages.len() > 64 {
         return Err("workflow must have 1..=64 stages".into());
     }
+    if !(1..=2).contains(&wf.min_protocol) {
+        return Err("min_protocol must be 1 or 2".into());
+    }
+    // Deliver stages emit v2-only decisions (`await_human`, `not_delivered`).
+    if wf.min_protocol < 2 && wf.stages.iter().any(|s| s.kind == StageKind::Deliver) {
+        return Err("workflows with deliver stages require min_protocol 2".into());
+    }
     let l = &wf.limits;
     // run_ttl is capped at the idempotency high-water retention so a stale
     // run token can never outlive the mark that rejects it.
@@ -329,6 +413,9 @@ fn compile_workflow(
         || l.run_ttl_ms > crate::store::DEFAULT_HIGH_WATER_TTL_MS
         || l.step_ttl_ms < 10_000
         || l.step_ttl_ms > l.run_ttl_ms
+        || l.wait_ttl_ms.is_some_and(|w| w < 1_000 || w > l.run_ttl_ms)
+        || l.suspension_ttl_ms
+            .is_some_and(|s| s < 1_000 || s > l.run_ttl_ms)
     {
         return Err("invalid limits".into());
     }
@@ -419,6 +506,46 @@ fn compile_workflow(
             }
             None => default_exact_calls(s),
         };
+        let delivery_actions: Vec<DeliveryAction> = exact_calls
+            .iter()
+            .filter_map(|c| match c {
+                ExactCall::GitAction { action_key } => DeliveryAction::from_action_key(action_key),
+                _ => None,
+            })
+            .collect();
+        let on_denied = match (&s.on_denied, s.kind) {
+            (Some(_), k) if k != StageKind::Deliver => {
+                return Err(format!(
+                    "stage '{}': on_denied requires kind deliver",
+                    s.stage_id
+                ))
+            }
+            (Some(t), _) => resolve(t)?,
+            (None, _) => Target::Complete,
+        };
+        // Legacy (1.0.0) work stages may still carry plain git actions such as
+        // `open_pull_request`; only deliver stages gate them by outcome.
+        let delivery_action = if s.kind == StageKind::Deliver {
+            let [action] = delivery_actions[..] else {
+                return Err(format!(
+                    "stage '{}': deliver stage must request exactly one delivery action (push, open_pull_request or merge)",
+                    s.stage_id
+                ));
+            };
+            if on_denied == Target::Retry {
+                return Err(format!("stage '{}': on_denied cannot be retry", s.stage_id));
+            }
+            // A push alone is not delivery: it must lead somewhere that delivers.
+            if !action.counts_as_delivery() && resolve(&s.on_pass)? == Target::Complete {
+                return Err(format!(
+                    "stage '{}': a push stage cannot complete the run on its own",
+                    s.stage_id
+                ));
+            }
+            Some(action)
+        } else {
+            None
+        };
         let on_depth_limit = match &s.on_depth_limit {
             Some(t) => resolve(t)?,
             None => Target::Halt,
@@ -455,6 +582,7 @@ fn compile_workflow(
             template,
             acceptance_checks: s.acceptance_checks.clone(),
             exact_calls,
+            delivery_action,
             max_retries: s.max_retries,
             requires: s.requires.clone(),
             on_pass,
@@ -465,6 +593,7 @@ fn compile_workflow(
             await_all: s.await_all,
             on_depth_limit,
             depth_limit_explicit: s.on_depth_limit.is_some(),
+            on_denied,
         });
     }
 
@@ -478,12 +607,14 @@ fn compile_workflow(
         }
         let st = &stages[i as usize];
         let depth_limit = (st.kind == StageKind::Fanout).then_some(st.on_depth_limit);
+        let on_denied = (st.kind == StageKind::Deliver).then_some(st.on_denied);
         for t in [
             Some(st.on_pass),
             Some(st.on_fail),
             st.on_revise,
             Some(st.on_exhausted),
             depth_limit,
+            on_denied,
         ]
         .into_iter()
         .flatten()
@@ -507,6 +638,7 @@ fn compile_workflow(
         version: wf.version,
         title: wf.title,
         child_only: wf.child_only,
+        min_protocol: wf.min_protocol,
         entry,
         limits: wf.limits,
         gates: wf.gates,
@@ -757,6 +889,43 @@ impl PlaybookRegistry {
         }
     }
 
+    /// Build a registry with `active` as the active pack and `draining`
+    /// packs retained in `Draining` state for in-flight runs.
+    pub fn with_draining(active: CompiledPack, draining: Vec<CompiledPack>, now_ms: u64) -> Self {
+        let mut entries = Vec::with_capacity(draining.len() + 1);
+        for p in draining {
+            if p.version_tag != active.version_tag {
+                entries.push(PackEntry {
+                    pack: Arc::new(p),
+                    state: PackState::Draining,
+                    canary_tenants: HashSet::new(),
+                    published_at_ms: now_ms,
+                });
+            }
+        }
+        entries.push(PackEntry {
+            pack: Arc::new(active),
+            state: PackState::Active,
+            canary_tenants: HashSet::new(),
+            published_at_ms: now_ms,
+        });
+        Self {
+            state: ArcSwap::from_pointee(RegistryState { entries }),
+            writer: Mutex::new(()),
+            max_entries: 16,
+        }
+    }
+
+    /// Embedded default registry: `reference@1.1.0` active, `reference@1.0.0`
+    /// draining so in-flight 1.0.0 runs complete cleanly.
+    pub fn reference_default(now_ms: u64) -> CoreResult<Self> {
+        Ok(Self::with_draining(
+            CompiledPack::reference()?,
+            vec![CompiledPack::reference_1_0()?],
+            now_ms,
+        ))
+    }
+
     fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
         let _guard = self
             .writer
@@ -777,9 +946,27 @@ impl PlaybookRegistry {
             .map(|e| e.pack.clone())
     }
 
-    /// Workflow for a *new* run by `tenant`.
+    /// Workflow for a *new* run by `tenant` (defaults to protocol v2 resolution).
     pub fn resolve_new(&self, tenant: &str, workflow_id: &str) -> CoreResult<Resolved> {
+        self.resolve_new_for_protocol(tenant, workflow_id, 2)
+    }
+
+    /// Workflow for a *new* run by `tenant` negotiated at `protocol_version`.
+    ///
+    /// Protocol v1 clients (`protocol_version < 2`) cannot submit v2-only
+    /// receipts such as per-action delivery outcomes. When the active pack's
+    /// workflow requires v2 (e.g. `reference@1.1.0`), new v1 runs are pinned to
+    /// the newest non-retired v1-compatible pack in the registry (e.g.
+    /// `reference@1.0.0`).
+    pub fn resolve_new_for_protocol(
+        &self,
+        tenant: &str,
+        workflow_id: &str,
+        protocol_version: u8,
+    ) -> CoreResult<Resolved> {
         let st = self.state.load();
+        let compatible = |w: &CompiledWorkflow| w.supports_protocol(protocol_version);
+
         let canary = st
             .entries
             .iter()
@@ -789,12 +976,15 @@ impl PlaybookRegistry {
                 e.pack
                     .workflows
                     .get(workflow_id)
+                    .filter(|w| compatible(w))
                     .map(|w| (e.pack.clone(), w.clone()))
             });
         if let Some(r) = canary {
             return Ok(r);
         }
-        st.entries
+
+        let active = st
+            .entries
             .iter()
             .find(|e| e.state == PackState::Active)
             .and_then(|e| {
@@ -802,8 +992,38 @@ impl PlaybookRegistry {
                     .workflows
                     .get(workflow_id)
                     .map(|w| (e.pack.clone(), w.clone()))
-            })
-            .ok_or_else(|| CoreError::NotFound("workflow".into()))
+            });
+        if let Some((pack, wf)) = &active {
+            if compatible(wf) {
+                return Ok((pack.clone(), wf.clone()));
+            }
+        }
+
+        if protocol_version < 2 {
+            // Newest pack *version* (not load order) whose copy supports v1.
+            if let Some(fallback) = st
+                .entries
+                .iter()
+                .filter(|e| matches!(e.state, PackState::Active | PackState::Draining))
+                .filter_map(|e| {
+                    e.pack
+                        .workflows
+                        .get(workflow_id)
+                        .filter(|w| w.supports_protocol(protocol_version))
+                        .map(|w| (e.pack.clone(), w.clone()))
+                })
+                .max_by(|a, b| version_order(&a.0.version, &b.0.version))
+            {
+                return Ok(fallback);
+            }
+            if active.is_some() {
+                return Err(CoreError::BadRequest(
+                    "workflow requires protocol_version v2 (update required)".into(),
+                ));
+            }
+        }
+
+        Err(CoreError::NotFound("workflow".into()))
     }
 
     /// Workflow for an in-flight run pinned to `(version_tag, workflow_version)`.
@@ -1189,10 +1409,66 @@ mod tests {
 
     #[test]
     fn reference_pack_compiles() {
-        let p = CompiledPack::reference().expect("reference pack");
-        assert!(p.workflows.contains_key("issue-to-pr"));
-        assert!(p.workflows.contains_key("bugfix-fast"));
-        assert!(p.workflows["subtask"].child_only);
+        let p = CompiledPack::reference().expect("reference 1.1.0 pack");
+        assert_eq!(p.version_tag, "reference@1.1.0");
+        // Tamma AI Lite carries the core coding flows only; fan-out playbooks
+        // (parallel-feature, recursive-decompose) are paid-only on Elsa.
+        let mut ids: Vec<&str> = p.workflows.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["bugfix-fast", "issue-to-pr"]);
+        for wf in p.workflows.values() {
+            assert_eq!(wf.min_protocol, 2, "{} must be v2-only", wf.workflow_id);
+            assert!(
+                !wf.stages.iter().any(|s| s.kind == StageKind::Fanout),
+                "{} must not fan out",
+                wf.workflow_id
+            );
+            let delivers: Vec<_> = wf
+                .stages
+                .iter()
+                .filter(|s| s.kind == StageKind::Deliver)
+                .collect();
+            assert!(
+                !delivers.is_empty(),
+                "{} has no deliver stage",
+                wf.workflow_id
+            );
+            // No dead ends: every deliver stage requests one action and routes
+            // a denial somewhere other than retry.
+            for d in delivers {
+                assert!(d.delivery_action.is_some());
+                assert_ne!(d.on_denied, Target::Retry);
+            }
+        }
+        // issue-to-pr: push → open PR; a denial of either falls back to a
+        // local merge; a denied merge ends the run as `not_delivered`.
+        let itp = &p.workflows["issue-to-pr"];
+        let idx = |id: &str| {
+            itp.stages
+                .iter()
+                .position(|s| s.stage_id == id)
+                .expect("stage") as u16
+        };
+        let stage = |id: &str| &itp.stages[idx(id) as usize];
+        assert_eq!(stage("review").on_pass, Target::Goto(idx("push")));
+        assert_eq!(stage("push").delivery_action, Some(DeliveryAction::Push));
+        assert_eq!(stage("push").on_pass, Target::Goto(idx("open_pr")));
+        assert_eq!(stage("push").on_denied, Target::Goto(idx("merge_local")));
+        assert_eq!(
+            stage("open_pr").delivery_action,
+            Some(DeliveryAction::OpenPullRequest)
+        );
+        assert_eq!(stage("open_pr").on_pass, Target::Complete);
+        assert_eq!(stage("open_pr").on_denied, Target::Goto(idx("merge_local")));
+        assert_eq!(
+            stage("merge_local").delivery_action,
+            Some(DeliveryAction::Merge)
+        );
+        assert_eq!(stage("merge_local").on_denied, Target::Complete);
+
+        // Legacy 1.0.0 still compiles for in-flight runs.
+        let p1 = CompiledPack::reference_1_0().expect("reference 1.0.0 pack");
+        assert_eq!(p1.version_tag, "reference@1.0.0");
     }
 
     #[test]
@@ -1217,10 +1493,78 @@ mod tests {
         .is_err());
     }
 
+    /// Mutate the 1.0.0 pack (it still carries the fan-out and recursion flows).
     fn mutate(f: impl FnOnce(&mut serde_json::Value)) -> CoreResult<CompiledPack> {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
         f(&mut v);
         CompiledPack::compile(&v.to_string(), &|_| None)
+    }
+
+    /// Mutate the deliver stages of the Lite (1.1.0) `issue-to-pr` workflow.
+    fn mutate_lite(f: impl FnOnce(&mut serde_json::Value)) -> CoreResult<CompiledPack> {
+        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+        let wf = v["workflows"]
+            .as_array_mut()
+            .expect("workflows")
+            .iter_mut()
+            .find(|w| w["workflow_id"] == "issue-to-pr")
+            .expect("issue-to-pr");
+        f(wf);
+        CompiledPack::compile(&v.to_string(), &|_| None)
+    }
+
+    fn lite_stage<'a>(wf: &'a mut serde_json::Value, id: &str) -> &'a mut serde_json::Value {
+        wf["stages"]
+            .as_array_mut()
+            .expect("stages")
+            .iter_mut()
+            .find(|s| s["stage_id"] == id)
+            .expect("stage")
+    }
+
+    #[test]
+    fn lite_needs_a_v1_companion_but_1_0_does_not() {
+        assert!(CompiledPack::reference().expect("1.1").needs_v1_companion());
+        assert!(!CompiledPack::reference_1_0()
+            .expect("1.0")
+            .needs_v1_companion());
+    }
+
+    #[test]
+    fn deliver_stage_validation() {
+        assert!(mutate_lite(|_| {}).is_ok());
+        // Deliver stages need protocol v2.
+        assert!(mutate_lite(|wf| wf["min_protocol"] = 1.into()).is_err());
+        assert!(mutate_lite(|wf| wf["min_protocol"] = 3.into()).is_err());
+        // on_denied only belongs on deliver stages.
+        assert!(mutate_lite(|wf| {
+            lite_stage(wf, "review")["on_denied"] = "complete".into();
+        })
+        .is_err());
+        // A denied action never retries the same request.
+        assert!(mutate_lite(|wf| {
+            lite_stage(wf, "push")["on_denied"] = "retry".into();
+        })
+        .is_err());
+        // Exactly one requested action per deliver stage.
+        assert!(mutate_lite(|wf| {
+            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+                {"type": "git_action", "action_key": "push"},
+                {"type": "git_action", "action_key": "merge"}
+            ]);
+        })
+        .is_err());
+        assert!(mutate_lite(|wf| {
+            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+                {"type": "git_action", "action_key": "force_push"}
+            ]);
+        })
+        .is_err());
+        // A push alone is not a delivery.
+        assert!(mutate_lite(|wf| {
+            lite_stage(wf, "push")["on_pass"] = "complete".into();
+        })
+        .is_err());
     }
 
     #[test]
@@ -1311,7 +1655,7 @@ mod tests {
         // Retire v2 → pinned v2 runs rejected.
         reg.retire("reference@2.0.0").expect("retire");
         assert!(matches!(
-            reg.resolve_pinned("reference@2.0.0", "issue-to-pr", "1.0.0"),
+            reg.resolve_pinned("reference@2.0.0", "issue-to-pr", &w1.version),
             Err(CoreError::VersionRetired)
         ));
         assert!(
@@ -1429,5 +1773,30 @@ mod tests {
         let err =
             load_signed_pack_dir(dir.path(), &[signer.verifying_key()]).expect_err("must fail");
         assert!(matches!(err, CoreError::Pack(m) if m.contains("unsafe path")));
+    }
+}
+
+/// Order pack versions `MAJOR.MINOR.PATCH[-pre]` numerically; a pre-release
+/// ranks below its release. Unparseable parts compare as 0.
+fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn key(v: &str) -> (Vec<u64>, bool, &str) {
+        let (core, pre) = v.split_once('-').unwrap_or((v, ""));
+        let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        (nums, pre.is_empty(), pre)
+    }
+    key(a).cmp(&key(b))
+}
+
+#[cfg(test)]
+mod version_order_tests {
+    use super::version_order;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn orders_numerically_with_prereleases_first() {
+        assert_eq!(version_order("1.10.0", "1.9.0"), Greater);
+        assert_eq!(version_order("2.0.0-rc1", "2.0.0"), Less);
+        assert_eq!(version_order("1.0.0", "1.0.0"), Equal);
+        assert_eq!(version_order("1.0.0", "0.9.9"), Greater);
     }
 }

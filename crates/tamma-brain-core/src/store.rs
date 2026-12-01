@@ -22,6 +22,7 @@ use std::{
 
 use dashmap::DashMap;
 use serde::Serialize;
+use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -371,6 +372,73 @@ async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &Au
             stats.failed_batches.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(events = n, "audit batch write failed");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-run lifecycle events (pack engine)
+// ---------------------------------------------------------------------------
+
+/// Per-run lifecycle events for pack-engine runs, served by
+/// `POST /v1/workflows/events`. Elsa cells keep their own ledger. Ownership is
+/// enforced by the caller (the request's run token is opened and bound to the
+/// seat first), so lookups are by run id only.
+///
+/// In-memory and per-replica: events recorded on one replica are not visible
+/// on another.
+pub struct InMemoryRunEventLog {
+    runs: DashMap<String, (u64, Vec<RunEvent>)>,
+    ttl_ms: u64,
+}
+
+impl Default for InMemoryRunEventLog {
+    fn default() -> Self {
+        Self::new(DEFAULT_HIGH_WATER_TTL_MS)
+    }
+}
+
+impl InMemoryRunEventLog {
+    pub fn new(ttl_ms: u64) -> Self {
+        Self {
+            runs: DashMap::new(),
+            ttl_ms,
+        }
+    }
+
+    /// Append `event` (its `seq` is assigned here, 1-based). Events past
+    /// `MAX_RUN_EVENTS` per run are dropped.
+    pub fn append(&self, run_id: &str, mut event: RunEvent, now_ms: u64) {
+        let mut entry = self
+            .runs
+            .entry(run_id.to_string())
+            .or_insert_with(|| (now_ms, Vec::new()));
+        let (updated, events) = entry.value_mut();
+        *updated = now_ms;
+        if events.len() < MAX_RUN_EVENTS {
+            event.seq = events.len() as u32 + 1;
+            events.push(event);
+        }
+    }
+
+    /// Events with `seq > after_seq`.
+    pub fn list(&self, run_id: &str, after_seq: u32, now_ms: u64) -> Vec<RunEvent> {
+        match self.runs.get(run_id) {
+            Some(e) if now_ms.saturating_sub(e.0) < self.ttl_ms => {
+                e.1.iter()
+                    .filter(|ev| ev.seq > after_seq)
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn purge_expired(&self, now_ms: u64) -> usize {
+        let before = self.runs.len();
+        let ttl = self.ttl_ms;
+        self.runs
+            .retain(|_, (updated, _)| now_ms.saturating_sub(*updated) < ttl);
+        before - self.runs.len()
     }
 }
 

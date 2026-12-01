@@ -9,7 +9,7 @@
 //! The AAD binds the format version and key id so ciphertexts cannot be
 //! transplanted between key generations.
 
-use tamma_brain_protocol::CellPool;
+use tamma_brain_protocol::{CellPool, HumanWaitKind};
 
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
@@ -24,14 +24,20 @@ use crate::{
 
 const PREFIX: &str = "v1.";
 const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
-/// v2 appends `pool`, `cell_id` and the Elsa cell cursor; v1 tokens still
-/// decode (as Desktop-pool, pack-engine runs) so a rolling deploy does not
-/// strand in-flight runs.
-const PLAINTEXT_VERSION: u8 = 2;
+/// v2 appends `pool`, `cell_id` and the Elsa cell cursor; v3 appends the pack
+/// engine's pending human wait and decision ledger. v1 and v2 tokens still
+/// decode so a rolling deploy does not strand in-flight runs.
+///
+/// Tokens are sealed as v3 **only** when the v3 section is non-empty (a pack v2
+/// run with a pending wait or recorded decisions). Everything else — every v1
+/// run and every Elsa-cell token — is still sealed as v2, so gateways from
+/// before this format remain able to read them during a rolling deploy.
+const PLAINTEXT_VERSION: u8 = 3;
+const PLAINTEXT_VERSION_V2: u8 = 2;
 const PLAINTEXT_VERSION_V1: u8 = 1;
 const NONCE_LEN: usize = 24;
 /// Upper bound on accepted token length (pre-decode) to bound work per request.
-pub const MAX_TOKEN_CHARS: usize = 8 * 1024;
+pub const MAX_TOKEN_CHARS: usize = 16 * 1024;
 
 /// Terminal runs accept no further `next-step` calls.
 pub const FLAG_TERMINAL: u8 = 0b0000_0001;
@@ -44,8 +50,31 @@ pub const FLAG_AWAITING_HUMAN: u8 = 0b0001_0000;
 /// Protocol v2 negotiated at run start (enables `await_human`, v2 delivery
 /// stages, `not_delivered`, and `wait_expired`).
 pub const FLAG_PROTOCOL_V2: u8 = 0b0010_0000;
+/// Set with `FLAG_COMPLETED` when the run finished with every delivery option
+/// denied (`RunOutcome::NotDelivered`).
+pub const FLAG_NOT_DELIVERED: u8 = 0b0100_0000;
+/// Set with `FLAG_HALTED` when a human wait or suspension expired.
+pub const FLAG_WAIT_EXPIRED: u8 = 0b1000_0000;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
+/// Maximum human decisions retained in the compact run token.
+pub const MAX_TOKEN_USER_ENTRIES: usize = 8;
+/// Maximum options a sealed pending wait may carry.
+pub const MAX_PENDING_WAIT_OPTIONS: usize = 8;
+
+/// Pack engine: sealed metadata of the active human wait (`Some` iff
+/// `FLAG_AWAITING_HUMAN` is set on a pack run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWait {
+    pub wait_id: String,
+    pub kind: HumanWaitKind,
+    pub reason_code: String,
+    /// Delivery action awaiting approval (`kind == ActionApproval`).
+    pub action_key: Option<String>,
+    pub wait_expires_at_ms: u64,
+    /// Allowed option ids.
+    pub options: Vec<String>,
+}
 
 /// Issue context carried (encrypted) in the token so any replica can compile
 /// follow-up briefs without storage.
@@ -102,6 +131,11 @@ pub struct RunClaims {
     pub cell_id: Option<String>,
     /// Elsa instance cursor (`None` for the pack engine).
     pub cell: Option<CellCursor>,
+    /// Pack engine: active human wait (never set for Elsa cell runs, whose
+    /// waits live on the cell's bookmark).
+    pub pending_wait: Option<PendingWait>,
+    /// Pack engine: bounded ledger of human decisions, echoed into later briefs.
+    pub user_decisions: Vec<String>,
 }
 
 impl RunClaims {
@@ -400,13 +434,53 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
+    // v3 extension, only when there is something to carry.
+    if c.pending_wait.is_none() && c.user_decisions.is_empty() {
+        w.0[0] = PLAINTEXT_VERSION_V2;
+        return w.0;
+    }
+    match &c.pending_wait {
+        Some(pw) => {
+            w.u8(1);
+            w.str(&pw.wait_id);
+            w.u8(match pw.kind {
+                HumanWaitKind::Question => 0,
+                HumanWaitKind::PlanDecision => 1,
+                HumanWaitKind::ActionApproval => 2,
+                HumanWaitKind::Escalation => 3,
+            });
+            w.str(&pw.reason_code);
+            match &pw.action_key {
+                Some(k) => {
+                    w.u8(1);
+                    w.str(k);
+                }
+                None => w.u8(0),
+            }
+            w.u64(pw.wait_expires_at_ms);
+            let n = pw.options.len().min(MAX_PENDING_WAIT_OPTIONS);
+            w.u8(n as u8);
+            for o in pw.options.iter().take(n) {
+                w.str(o);
+            }
+        }
+        None => w.u8(0),
+    }
+    let n = c.user_decisions.len().min(MAX_TOKEN_USER_ENTRIES);
+    w.u8(n as u8);
+    for d in c.user_decisions.iter().take(n) {
+        w.str(d);
+    }
     w.0
 }
 
 fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let mut r = R(b);
     let version = r.u8()?;
-    if version != PLAINTEXT_VERSION && version != PLAINTEXT_VERSION_V1 {
+    if !matches!(
+        version,
+        PLAINTEXT_VERSION | PLAINTEXT_VERSION_V2 | PLAINTEXT_VERSION_V1
+    ) {
         return None;
     }
     let run_id = Uuid::from_slice(r.take(16)?).ok()?;
@@ -476,6 +550,56 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         };
         (pool, cell_id, cell)
     };
+    let (pending_wait, user_decisions) = if version < PLAINTEXT_VERSION {
+        (None, Vec::new())
+    } else {
+        let pw = match r.u8()? {
+            0 => None,
+            1 => {
+                let wait_id = r.string()?;
+                let kind = match r.u8()? {
+                    0 => HumanWaitKind::Question,
+                    1 => HumanWaitKind::PlanDecision,
+                    2 => HumanWaitKind::ActionApproval,
+                    3 => HumanWaitKind::Escalation,
+                    _ => return None,
+                };
+                let reason_code = r.string()?;
+                let action_key = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.string()?),
+                    _ => return None,
+                };
+                let wait_expires_at_ms = r.u64()?;
+                let n = r.u8()? as usize;
+                if n > MAX_PENDING_WAIT_OPTIONS {
+                    return None;
+                }
+                let mut options = Vec::with_capacity(n);
+                for _ in 0..n {
+                    options.push(r.string()?);
+                }
+                Some(PendingWait {
+                    wait_id,
+                    kind,
+                    reason_code,
+                    action_key,
+                    wait_expires_at_ms,
+                    options,
+                })
+            }
+            _ => return None,
+        };
+        let n = r.u8()? as usize;
+        if n > MAX_TOKEN_USER_ENTRIES {
+            return None;
+        }
+        let mut decisions = Vec::with_capacity(n);
+        for _ in 0..n {
+            decisions.push(r.string()?);
+        }
+        (pw, decisions)
+    };
     if !r.0.is_empty() {
         return None;
     }
@@ -509,6 +633,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         pool,
         cell_id,
         cell,
+        pending_wait,
+        user_decisions,
     })
 }
 
@@ -551,6 +677,15 @@ mod tests {
                 bookmark_token: "bookmark-xyz".into(),
                 stage_id: "plan".into(),
             }),
+            pending_wait: Some(PendingWait {
+                wait_id: "wait_abc".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: "action_needs_approval".into(),
+                action_key: Some("push".into()),
+                wait_expires_at_ms: now + 30_000,
+                options: vec!["approve".into(), "deny".into(), "abort".into()],
+            }),
+            user_decisions: vec!["push:approve".into()],
         }
     }
 
@@ -564,20 +699,47 @@ mod tests {
     }
 
     #[test]
-    fn v1_plaintext_decodes_as_desktop_pack_run() {
+    fn v1_and_v2_plaintext_decode_with_defaults() {
         let mut c = claims(1_000);
         c.pool = CellPool::Desktop;
         c.cell_id = None;
         c.cell = None;
-        let mut v1 = encode_claims(&c);
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        // Nothing in the v3 section: sealed as v2, readable by older gateways.
+        let v2 = encode_claims(&c);
+        assert_eq!(v2[0], PLAINTEXT_VERSION_V2);
+        assert!(decode_claims(&v2) == Some(c.clone()));
         // Strip the three v2 extension bytes (pool, no cell_id, no cursor).
-        v1.truncate(v1.len() - 3);
+        let mut v1 = v2[..v2.len() - 3].to_vec();
         v1[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&v1) == Some(c.clone()));
         // A v2 body labelled v1 (trailing bytes) is rejected.
-        let mut bad = encode_claims(&c);
+        let mut bad = v2;
         bad[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&bad).is_none());
+    }
+
+    #[test]
+    fn v3_is_used_only_when_the_v3_section_is_needed() {
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions = vec!["push:approve".into()];
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION);
+        assert!(decode_claims(&b) == Some(c.clone()));
+        c.user_decisions.clear();
+        c.pending_wait = Some(PendingWait {
+            wait_id: "wait_1".into(),
+            kind: HumanWaitKind::ActionApproval,
+            reason_code: "action_needs_approval".into(),
+            action_key: Some("push".into()),
+            wait_expires_at_ms: 9_000,
+            options: vec!["approve".into(), "deny".into(), "abort".into()],
+        });
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION);
+        assert!(decode_claims(&b) == Some(c));
     }
 
     #[test]

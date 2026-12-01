@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use common::*;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
-use tamma_brain_core::pack::{sign_bundle, REFERENCE_PACK_JSON};
+use tamma_brain_core::pack::{sign_bundle, REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_JSON};
 
 /// Reference pack re-versioned; `issue-to-pr` gets workflow version `wf_version`
 /// and a recognisable change to its first stage title.
@@ -44,11 +44,11 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
 
-    // (a) Start on v1 and take a step.
-    let s1 = c.start("issue-to-pr").await;
-    assert_eq!(s1.body["pack_version"], "reference@1.0.0");
+    // (a) Start v2 run on active 1.1.0 and take a step.
+    let s1 = c.start_v2("issue-to-pr").await;
+    assert_eq!(s1.body["pack_version"], "reference@1.1.0");
     let mut v1 = Cursor::from_start(&s1);
-    v1.step(&c, receipt(&["summary"])).await;
+    v1.step(&c, receipt(&["plan"])).await;
 
     // Publish v2 as active.
     let r = publish(
@@ -58,10 +58,11 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(state_of(&r.body, "reference@2.0.0"), "active");
+    assert_eq!(state_of(&r.body, "reference@1.1.0"), "draining");
     assert_eq!(state_of(&r.body, "reference@1.0.0"), "draining");
 
-    // (b) New runs get v2.
-    let s2 = c.start("issue-to-pr").await;
+    // (b) New v2 runs get v2.
+    let s2 = c.start_v2("issue-to-pr").await;
     assert_eq!(s2.body["pack_version"], "reference@2.0.0");
     assert_eq!(s2.body["workflow_version"], "2.0.0");
     assert!(s2.body["directive"]["compiled_brief"]
@@ -69,30 +70,35 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
         .expect("brief")
         .contains("(2.0.0)"));
 
-    // The v1 run keeps going on its pinned (draining) version to completion.
+    // The 1.1.0 run keeps going on its pinned (draining) version to completion.
     for (rec, stage) in [
         (receipt(&["plan"]), "implement"),
         (receipt(&["patch"]), "verify"),
         (receipt(&["test_report"]), "review"),
+        (receipt(&["review"]), "push"),
+        (action_receipt("push", "done"), "open_pr"),
     ] {
         let (k, r) = v1.step(&c, rec).await;
         assert_eq!(k, "execute");
         assert_eq!(r.body["decision"]["body"]["stage_id"], stage);
         assert_eq!(
             r.body["decision"]["body"]["pack_version"],
-            "reference@1.0.0"
+            "reference@1.1.0"
         );
-        assert_eq!(r.body["decision"]["body"]["workflow_version"], "1.0.0");
+        assert_eq!(r.body["decision"]["body"]["workflow_version"], "1.1.0");
     }
-    let (k, _) = v1.step(&c, receipt(&["review"])).await;
+    let (k, r) = v1
+        .step(&c, action_receipt("open_pull_request", "done"))
+        .await;
     assert_eq!(k, "complete");
+    assert_eq!(r.body["decision"]["body"]["outcome"], "succeeded");
 }
 
 #[tokio::test]
 async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s1 = c.start("issue-to-pr").await;
+    let s1 = c.start_v2("issue-to-pr").await;
     let v1 = Cursor::from_start(&s1);
 
     let r = publish(
@@ -101,25 +107,25 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED);
-    let s2 = c.start("issue-to-pr").await;
+    let s2 = c.start_v2("issue-to-pr").await;
     let mut v2 = Cursor::from_start(&s2);
 
-    // (c) Roll back: v1 active again, v2 draining; v2 in-flight still works.
+    // (c) Roll back: 1.1.0 active again, v2 draining; v2 in-flight still works.
     let r = h
         .admin(
             Method::POST,
             "/v1/admin/packs/activate",
-            Some(json!({"pack_version": "reference@1.0.0"})),
+            Some(json!({"pack_version": "reference@1.1.0"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(state_of(&r.body, "reference@1.0.0"), "active");
+    assert_eq!(state_of(&r.body, "reference@1.1.0"), "active");
     assert_eq!(state_of(&r.body, "reference@2.0.0"), "draining");
     assert_eq!(
-        c.start("issue-to-pr").await.body["pack_version"],
-        "reference@1.0.0"
+        c.start_v2("issue-to-pr").await.body["pack_version"],
+        "reference@1.1.0"
     );
-    let (k, r) = v2.step(&c, receipt(&["summary"])).await;
+    let (k, r) = v2.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "execute");
     assert_eq!(
         r.body["decision"]["body"]["pack_version"],
@@ -131,12 +137,12 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
         .admin(
             Method::POST,
             "/v1/admin/packs/retire",
-            Some(json!({"pack_version": "reference@1.0.0"})),
+            Some(json!({"pack_version": "reference@1.1.0"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 
-    // (d) Promote v2, retire v1 → the stale v1 token is rejected.
+    // (d) Promote v2, retire 1.1.0 → the stale 1.1.0 token is rejected.
     h.admin(
         Method::POST,
         "/v1/admin/packs/activate",
@@ -147,13 +153,13 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
         .admin(
             Method::POST,
             "/v1/admin/packs/retire",
-            Some(json!({"pack_version": "reference@1.0.0"})),
+            Some(json!({"pack_version": "reference@1.1.0"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(state_of(&r.body, "reference@1.0.0"), "retired");
+    assert_eq!(state_of(&r.body, "reference@1.1.0"), "retired");
     let r = c
-        .next(&v1.run_token, v1.step_seq, &v1.stage, receipt(&["summary"]))
+        .next(&v1.run_token, v1.step_seq, &v1.stage, receipt(&["plan"]))
         .await;
     assert_eq!(r.status, StatusCode::GONE);
     assert_eq!(r.body["code"], "WORKFLOW.VERSION_RETIRED");
@@ -162,7 +168,7 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
         .admin(
             Method::POST,
             "/v1/admin/packs/activate",
-            Some(json!({"pack_version": "reference@1.0.0"})),
+            Some(json!({"pack_version": "reference@1.1.0"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
@@ -182,16 +188,16 @@ async fn canary_is_tenant_scoped() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(state_of(&r.body, "reference@3.0.0-rc1"), "canary");
-    assert_eq!(state_of(&r.body, "reference@1.0.0"), "active");
+    assert_eq!(state_of(&r.body, "reference@1.1.0"), "active");
     let canary = h.client("tenant-canary", "seat-1").await;
     let normal = h.client("tenant-a", "seat-1").await;
     assert_eq!(
-        canary.start("issue-to-pr").await.body["pack_version"],
+        canary.start_v2("issue-to-pr").await.body["pack_version"],
         "reference@3.0.0-rc1"
     );
     assert_eq!(
-        normal.start("issue-to-pr").await.body["pack_version"],
-        "reference@1.0.0"
+        normal.start_v2("issue-to-pr").await.body["pack_version"],
+        "reference@1.1.0"
     );
 }
 
@@ -199,7 +205,7 @@ async fn canary_is_tenant_scoped() {
 async fn invalid_or_tampered_packs_never_affect_live_traffic() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start_v2("issue-to-pr").await;
     let mut live = Cursor::from_start(&s);
     let before = h.admin(Method::GET, "/v1/admin/packs", None).await.body;
 
@@ -246,8 +252,8 @@ async fn invalid_or_tampered_packs_never_affect_live_traffic() {
         .expect("msg")
         .contains("unknown stage"));
 
-    // Properly signed but invalid child workflow reference.
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    // Properly signed but invalid child workflow reference (fan-out lives in 1.0.0).
+    let mut v: Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
     v["version"] = "2.0.0".into();
     let wfs = v["workflows"].as_array_mut().expect("arr");
     let pf = wfs
@@ -273,15 +279,15 @@ async fn invalid_or_tampered_packs_never_affect_live_traffic() {
     // Registry unchanged; the live run continues normally.
     let after = h.admin(Method::GET, "/v1/admin/packs", None).await.body;
     assert_eq!(before, after);
-    let (k, r) = live.step(&c, receipt(&["summary"])).await;
+    let (k, r) = live.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "execute");
     assert_eq!(
         r.body["decision"]["body"]["pack_version"],
-        "reference@1.0.0"
+        "reference@1.1.0"
     );
     assert_eq!(
-        c.start("issue-to-pr").await.body["pack_version"],
-        "reference@1.0.0"
+        c.start_v2("issue-to-pr").await.body["pack_version"],
+        "reference@1.1.0"
     );
 }
 
@@ -289,13 +295,15 @@ async fn invalid_or_tampered_packs_never_affect_live_traffic() {
 async fn children_are_pinned_to_the_parent_pack() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
+    // Fan-out flows are not in Lite (1.1.0); a v1 client runs them on 1.0.0.
     let s = c.start("parallel-feature").await;
+    assert_eq!(s.body["pack_version"], "reference@1.0.0");
     let mut parent = Cursor::from_start(&s);
     let (k, r) = parent.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "spawn_sub_workflows");
     let child = r.body["decision"]["body"]["children"][0].clone();
 
-    // v2 published mid-run: the already-spawned child stays on v1.
+    // v2 published mid-run: the already-spawned child stays on 1.0.0.
     publish(
         &h,
         json!({"bundle": bundle(&h.pack_signer, pack_json("2.0.0", "2.0.0"))}),
@@ -314,4 +322,27 @@ async fn children_are_pinned_to_the_parent_pack() {
         r.body["decision"]["body"]["pack_version"],
         "reference@1.0.0"
     );
+}
+
+#[tokio::test]
+async fn v1_client_is_pinned_to_1_0_0_and_completes() {
+    let h = Harness::new();
+    let c = h.client("tenant-a", "seat-1").await;
+    let s = c.start("issue-to-pr").await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    assert_eq!(s.body["protocol_version"], "v1");
+    assert_eq!(s.body["pack_version"], "reference@1.0.0");
+    let mut run = Cursor::from_start(&s);
+    for kinds in [["plan"], ["plan"], ["patch"], ["test_report"]] {
+        let (k, _) = run.step(&c, receipt(&kinds)).await;
+        assert_eq!(k, "execute");
+    }
+    let (k, r) = run.step(&c, receipt(&["review"])).await;
+    assert_eq!(k, "complete", "{}", r.body);
+    // v1 summaries carry no v2-only outcome.
+    assert!(r.body["decision"]["body"].get("outcome").is_none());
+
+    // bugfix-fast is in both packs; a v1 client gets the 1.0.0 copy.
+    let r = c.start("bugfix-fast").await;
+    assert_eq!(r.body["pack_version"], "reference@1.0.0", "{}", r.body);
 }
