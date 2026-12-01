@@ -125,6 +125,15 @@ jobs:
           ELSA_SAAS_ADMIN_API_KEY: ${{ secrets.ELSA_SAAS_ADMIN_API_KEY }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          # Tamma Desktop GitHub App (docs/GITHUB-APP.md). Optional: each
+          # GitHub endpoint answers 503 until the secrets it needs are set.
+          GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
+          GH_APP_WEBHOOK_SECRET_PREVIOUS: ${{ secrets.GH_APP_WEBHOOK_SECRET_PREVIOUS }}
+          GH_APP_ID: ${{ secrets.GH_APP_ID }}
+          GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+          GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          GH_APP_SLUG: ${{ vars.GH_APP_SLUG || secrets.GH_APP_SLUG || '' }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
           GHCR_PULL_USER: ${{ github.actor }}
         run: |
@@ -169,6 +178,21 @@ jobs:
             echo "::error::Missing required environment secrets: ${missing[*]}"
             exit 1
           fi
+
+          # GitHub App ids are plain identifiers; anything else is refused so
+          # it cannot break the .env file. Secret values are written as
+          # `base64:` (the gateway decodes them), which keeps a PEM's newlines
+          # and any `$` or quote out of Compose's .env parsing.
+          if [[ -n "$GH_APP_ID" && ! "$GH_APP_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::GH_APP_ID must be the numeric app id."; exit 1
+          fi
+          if [[ -n "$GH_APP_CLIENT_ID" && ! "$GH_APP_CLIENT_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::GH_APP_CLIENT_ID has unexpected characters."; exit 1
+          fi
+          if [[ -n "$GH_APP_SLUG" && ! "$GH_APP_SLUG" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::GH_APP_SLUG has unexpected characters."; exit 1
+          fi
+          b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
           # Ephemeral SSH key + pinned known_hosts (StrictHostKeyChecking=yes).
           SSH_DIR="$(mktemp -d)"
@@ -268,6 +292,13 @@ jobs:
             printf 'REDIS_PASSWORD=%s\n' "$REDIS_PASSWORD"
             printf 'TAMMA_BRAIN_REDIS_URL=redis://:%s@redis:6379/\n' "$REDIS_PASSWORD"
             printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$CLOUDFLARE_TUNNEL_TOKEN"
+            printf 'GH_APP_WEBHOOK_SECRET=%s\n' "$(b64_or_empty "$GH_APP_WEBHOOK_SECRET")"
+            printf 'GH_APP_WEBHOOK_SECRET_PREVIOUS=%s\n' "$(b64_or_empty "$GH_APP_WEBHOOK_SECRET_PREVIOUS")"
+            printf 'GH_APP_ID=%s\n' "$GH_APP_ID"
+            printf 'GH_APP_CLIENT_ID=%s\n' "$GH_APP_CLIENT_ID"
+            printf 'GH_APP_CLIENT_SECRET=%s\n' "$(b64_or_empty "$GH_APP_CLIENT_SECRET")"
+            printf 'GH_APP_PRIVATE_KEY=%s\n' "$(b64_or_empty "$GH_APP_PRIVATE_KEY")"
+            printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
           } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.

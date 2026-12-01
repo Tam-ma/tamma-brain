@@ -122,6 +122,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
+| `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the

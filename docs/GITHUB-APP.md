@@ -225,3 +225,170 @@ Add this line to the "What is sent" list:
 When you install the app, Tamma AI also keeps your numeric GitHub user id with
 the installation, so the link can be audited and removed. It is deleted when
 you uninstall the app or delete your account.
+
+## Secrets
+
+Kept in the **production** environment of `Tam-ma/tamma-brain` on GitHub.
+`deploy-hetzner.yml` copies them to the gateway's `.env` on every deploy, as it
+does the other gateway secrets. Names avoid GitHub's reserved `GITHUB_` prefix.
+
+| Secret | Used by |
+|---|---|
+| `GH_APP_WEBHOOK_SECRET` | webhook signature check |
+| `GH_APP_WEBHOOK_SECRET_PREVIOUS` (optional) | the old secret, accepted during a rotation |
+| `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | install and callback (code exchange, token revocation) |
+| `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | app JWTs: bindings, and the slug lookup |
+| `GH_APP_SLUG` (environment variable or secret) | install URL (`github.com/apps/<slug>`); if unset, read once from `GET /app`, which needs the private key |
+
+* Until a secret is set, the endpoints that need it answer `503`; the rest of
+  the gateway is unaffected. A malformed private key is logged and treated as
+  missing.
+* The workflow writes secret values as `base64:<base64>`, which the gateway
+  decodes, so the PEM's newlines and any `$` or quotes survive `.env`.
+* **Rotating the webhook secret:** set the new secret in GitHub's environment
+  and move the old one to `GH_APP_WEBHOOK_SECRET_PREVIOUS`, deploy, change it
+  in the app settings, then clear `GH_APP_WEBHOOK_SECRET_PREVIOUS` and deploy
+  again.
+* **Rotating the private key or client secret:** generate a new one in the app
+  settings, update the environment secret, deploy, then delete the old one in
+  the app settings.
+
+## Owner steps
+
+The app settings the owner enters:
+
+* Webhook URL `https://brain.tamma.dev/v2/github/webhook`, with the webhook
+  secret stored as `GH_APP_WEBHOOK_SECRET`.
+* Callback URL `https://brain.tamma.dev/v2/github/callback`, wildcard matching
+  off. No other callback URLs.
+* "Request user authorization (OAuth) during installation" **on**, so the
+  setup URL is unused. "Redirect on update" on. "Expire user authorization
+  tokens" on. Device flow off.
+* Permissions, all read-only: Metadata, Issues, Pull requests, Checks, Actions.
+  Contents: none.
+* Events: `issues`, `issue_comment`, `sub_issues`, `issue_dependencies`,
+  `pull_request`, `pull_request_review`, `pull_request_review_comment`,
+  `pull_request_review_thread`, `check_run`, `check_suite`, `workflow_run`.
+  Installation events come automatically.
+
+Then:
+
+1. In the app settings, note the **App ID** and **Client ID**. Generate a
+   **client secret** and a **private key** (a `.pem` download).
+2. In `Tam-ma/tamma-brain` → Settings → Environments → **production**, add the
+   secrets `GH_APP_ID`, `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` and
+   `GH_APP_PRIVATE_KEY` (paste the whole PEM, including the `BEGIN`/`END`
+   lines). `GH_APP_WEBHOOK_SECRET` is already set. Delete the downloaded PEM
+   afterwards.
+3. Optional: add the environment variable `GH_APP_SLUG` with the app's URL
+   name (the part after `github.com/apps/`).
+4. Run **Actions → Deploy Hetzner Docker Compose** (production). Merges to
+   `main` also deploy automatically.
+5. Run **Actions → GitHub App smoke test**. It checks the app credentials and
+   slug, sends a signed webhook with a marker through brain.tamma.dev, and
+   checks that the marker is in no log on the host. On the host, the gateway's
+   startup line shows what is configured:
+   `docker compose -f /opt/tamma-brain/deploy/docker-compose.cells.yml logs gateway | grep 'github app configuration'`
+   should show `webhook=true oauth=true app_key=true`.
+6. Make the app public only after the checklist passes.
+
+## Test checklist (one Tam-ma repo, end to end)
+
+Use a paid, Tamma AI seat on Tamma Desktop (or the `curl` equivalents with a
+seat bearer and DPoP proof), and a test repo in Tam-ma, e.g. `Tam-ma/<test-repo>`.
+
+1. **Ping.** In the app settings → Advanced → Recent Deliveries, redeliver the
+   `ping`. Expect `200` `{"status":"pong"}`.
+2. **Bad signature.**
+   `curl -si -X POST https://brain.tamma.dev/v2/github/webhook -H 'x-github-event: issues' -H 'x-github-delivery: 00000000-0000-0000-0000-000000000000' -d '{}'`
+   → `401`.
+3. **Install.** `GET /v2/github/install` (no `port`, so the code page is
+   used) with `Accept: application/json` → `200` with `install_url`. Open it,
+   install the app on the Tam-ma account for the test repo, approve the
+   authorization. The browser shows **Almost done** with a code
+   `XXXXX-XXXXX`. `GET /v2/github/installations` still shows `[]`.
+   `POST /v2/github/installations {"ticket": "<code>"}` → `200` with the
+   installation id and the repo ids. Opening the same callback URL again shows
+   **Couldn't confirm this installation** ("expired or was already used"); the
+   same code again → `404`. With `?port=<p>` the browser is instead redirected
+   to `http://127.0.0.1:<p>/github/linked?ticket=…`.
+4. **Token revoked.** github.com → Settings → Applications → Authorized GitHub
+   Apps: Tamma Desktop shows no active token use after the callback (the
+   gateway revoked it).
+5. **Bind.** `GET /v2/github/installations` → the Tam-ma installation id
+   (also in the callback URL). Repo id: `gh api repos/Tam-ma/<test-repo> --jq .id`. `POST /v2/github/bindings {"installation_id": …, "repo_id": …}`
+   → `201`. A repo outside the installation → `404`. A seat of another tenant →
+   `403`.
+6. **Events.** Start `GET /v2/events?wait=55`. Open an issue in the test repo,
+   comment on it, assign it, open a PR, review it, resolve a review thread, and
+   let a workflow run finish. Each answers within seconds with an event
+   carrying only ids (`number`, `comment_id`, `review_id`, `thread_node_id`,
+   `workflow_run_id`, `conclusion`, `head_sha`, …): no titles, bodies, labels,
+   branch names or logins. Pass the returned `cursor` back: the acknowledged
+   events are gone.
+7. **Replay.** Redeliver one of those deliveries from Recent Deliveries →
+   `409` "already processed"; no new event is queued.
+8. **No content in logs.** On the host:
+   `docker compose -f /opt/tamma-brain/deploy/docker-compose.cells.yml logs gateway | grep -c '<a word from the issue title>'`
+   → `0`.
+9. **Remove a repo.** In the installation settings, remove the test repo from
+   the selection. GitHub redirects to the callback with
+   `setup_action=update`, and the browser shows **Updated**. The seat gets an
+   `installation_repositories` event with `repos_removed`; new activity in that
+   repo no longer queues events. Opening that update URL again with no code
+   shows **Connect from Tamma Desktop**.
+10. **Uninstall.** Uninstall the app. The seat gets an `installation`
+    `deleted` event; `POST /v2/github/bindings` for it now answers `403`.
+11. **Account deletion.** `POST /v1/seats/erase` (admin) for the test seat.
+    Its devices are revoked, so its `GET /v2/events` now answers `401`. Its
+    GitHub state is gone: if it made the installation link, another seat of the
+    same tenant gets `{"installation_ids": []}` and `403` on bindings; on the
+    host, `redis-cli --scan --pattern '*:gh:seat:{<tenant>/<seat>}*'` finds
+    nothing.
+
+## Notes for Tamma Desktop (client side, not in this repo)
+
+* Use `tamma_brain_protocol::github` (`GitHubEvent`, `EventsResponse`,
+  `BindingRequest`, `BindingResponse`, `InstallResponse`,
+  `ConfirmInstallationRequest`, `ConfirmInstallationResponse`,
+  `InstallationsResponse`, the `PATH_*` and `LOOPBACK_PATH` constants). JSON Schemas are in `schemas/v1/github_*.json`.
+* Install:
+  1. Start a loopback listener on `127.0.0.1` (any free port ≥ 1024).
+  2. Call `GET /v2/github/install?port=<port>` with
+     `Accept: application/json`, and open `install_url` in the browser.
+     Without that header the gateway answers `302`, which an HTTP client may
+     follow on its own. The `state` lasts 10 minutes.
+  3. After the install, the browser lands on
+     `http://127.0.0.1:<port>/github/linked?ticket=XXXXX-XXXXX`
+     (`LOOPBACK_PATH`). Answer it with a short "You can close this tab" page.
+  4. Call `POST /v2/github/installations {"ticket": "…"}`. The answer
+     `{"installation_id", "repo_ids"}` names the installation and the repos
+     that may be bound.
+  * If no listener can be started, call `/install` without `port`. The page
+    then shows the code; let the user type it into Desktop, then call the same
+    endpoint. Tell the user never to give the code to anyone.
+  * The ticket works once, for 10 minutes, and only for the seat that
+    started the flow.
+* `GET /v2/github/installations` lists the installations linked to the
+  tenant (any seat's link), for seats that did not run the install themselves.
+  A repo's owner may have several installations: try each until
+  `POST /v2/github/bindings` answers `201`. Desktop cannot use
+  `GET /user/installations` for this: only the app's own user token can, and
+  the gateway revokes it.
+* Bind every repo open as a project at start-up and once a day; bindings
+  lapse after 30 days. `403` means the installation is not connected to this
+  account (run the install flow). `404` means the repo is not in the
+  installation, or the GitHub user who connected it cannot access it; after
+  that user is given access, they change the installation on GitHub
+  ("Redirect on update" refreshes the list) or connect again.
+* Poll `GET /v2/events` in a loop with the last `cursor`. A DPoP proof is per
+  request; the proof's URL is the path without the query.
+* On `gap: true`, and at start-up, reconcile from GitHub with the user's
+  sign-in. Keep the cursor across restarts.
+* `installation` `deleted`/`suspend` and `installation_repositories` `removed`
+  events tell Desktop to stop expecting events for those repos.
+* `seq` and `cursor` are decimal strings; compare them as integers.
+* `pull_request_review_thread` carries `thread_node_id` (GraphQL), not a
+  numeric id.
+* Free seats are refused (`403 ENTITLEMENT.TAMMA_AI_REQUIRED`), as on every
+  seat endpoint.
