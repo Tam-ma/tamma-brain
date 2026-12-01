@@ -139,6 +139,9 @@ jobs:
               && grep -q '^aof_last_bgrewrite_status:ok' <<<"$info" && break
             sleep 1
           done
+          if ! grep -q '^aof_last_bgrewrite_status:ok' <<<"$info" || ! grep -q '^aof_rewrite_in_progress:0' <<<"$info"; then
+            echo "::error::the AOF rewrite did not finish in 60s"; exit 1
+          fi
           docker rm -f restore-redis >/dev/null
           # 3. Restart as production does (AOF on) and expect the same keys.
           docker run -d --name restore-redis --network none -v "$d:/data" redis:7.4-alpine \
@@ -155,4 +158,5 @@ jobs:
         if: always()
         run: |
           docker rm -f restore-pg-desktop restore-pg-saas restore-redis >/dev/null 2>&1 || true
-          rm -rf enc plain "$RUNNER_TEMP/redis" "$RUNNER_TEMP/age.key"
+          # Redis writes its AOF as the container's user, so the runner needs sudo.
+          sudo rm -rf enc plain "$RUNNER_TEMP/redis" "$RUNNER_TEMP/age.key"
