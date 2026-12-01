@@ -191,8 +191,8 @@ pub const REVOKE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message"
 /// when Hetzner revoked the device, whatever state Lite is in.
 ///
 /// 1. Hetzner revoked → Hetzner's answer.
-/// 2. Hetzner unreachable → Lite's answer if Lite revoked (seat revoke), else
-///    `503` (retry; revokes are idempotent).
+/// 2. Hetzner unreachable or 5xx → Lite's answer if Lite revoked, else `503`
+///    (retry; revokes are idempotent).
 /// 3. Lite unreachable or 5xx → `503`: the device may be on Lite.
 /// 4. **Admin** revoke (no DPoP proof): Lite must accept it (2xx), else `503`
 ///    (an admin key mismatch is logged by the worker). Then a Lite revoke wins,
@@ -212,15 +212,18 @@ pub fn pick_revoke(
                 .ok()
                 .is_some_and(|v| v["revoked"] == true)
     };
+    // A 5xx is no answer: the engine may hold the device and did not act.
     let lite = lite.filter(|l| l.0 < 500);
+    let hetzner = hetzner.filter(|h| h.0 < 500);
     let h = match hetzner {
         Some(h) if revoked(h) => return RevokeAnswer::Hetzner,
         Some(h) => h,
         None => {
             return match lite {
-                Some(l) if !admin && revoked(l) => RevokeAnswer::Lite,
+                // Lite revoked it, so the device was on Lite.
+                Some(l) if revoked(l) => RevokeAnswer::Lite,
                 _ => RevokeAnswer::Incomplete,
-            }
+            };
         }
     };
     let Some(l) = lite else {
@@ -347,6 +350,12 @@ mod tests {
         );
         assert_eq!(seat(Some((200, yes)), None), RevokeAnswer::Lite);
         assert_eq!(seat(Some((200, no)), None), RevokeAnswer::Incomplete);
+        // Hetzner 5xx is no answer either.
+        assert_eq!(
+            seat(Some((200, no)), Some((500, err))),
+            RevokeAnswer::Incomplete
+        );
+        assert_eq!(seat(Some((200, yes)), Some((502, err))), RevokeAnswer::Lite);
         assert_eq!(seat(None, None), RevokeAnswer::Incomplete);
     }
 
@@ -387,7 +396,9 @@ mod tests {
             admin(Some((200, yes)), Some((500, err))),
             RevokeAnswer::Lite
         );
-        assert_eq!(admin(Some((200, yes)), None), inc);
+        assert_eq!(admin(Some((200, yes)), None), RevokeAnswer::Lite);
+        assert_eq!(admin(Some((200, no)), None), inc);
+        assert_eq!(admin(Some((200, no)), Some((500, err))), inc);
     }
 
     #[test]
