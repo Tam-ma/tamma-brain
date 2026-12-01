@@ -62,12 +62,18 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 |---|---|
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
-| `devices/revoke` | both at once. An admin revoke (no DPoP proof) must get 2xx from both, else `503` and the caller retries. A seat revoke is answered by whichever engine knows the device: a revoke wins, then any 2xx. If one engine is unreachable, only a revoke by the other counts; otherwise `503` |
+| `devices/revoke` | both at once. A broken Lite (unreachable or 5xx) never fails it: the caller gets Hetzner's answer. An admin revoke (no DPoP proof) gets Hetzner's answer unless only Lite revoked. A seat revoke is answered by whichever engine knows the device: a revoke wins, then any 2xx. Hetzner unreachable: only a Lite revoke counts, otherwise `503` |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the
 request. Beta accounts are issued `pro`, so they stay on full Elsa until the beta
 ends. Deleting the router's route restores the direct path to Hetzner.
+
+The router fails open. If its own logic errors, or Lite is unreachable or answers
+5xx for a request routed by seat tier, it sends the request to Hetzner as if the
+router were not there, and logs the failure. Only a request carrying a Lite run
+token cannot fall back (Hetzner cannot open it): it gets Lite's own `503`, or the
+router's `503 CELL.UNAVAILABLE` with `Retry-After`.
 
 ## Packs in R2
 

@@ -10,8 +10,15 @@
 //! |---|---|
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
-//! | `devices/revoke` | both at once; an admin revoke must succeed on both, a seat revoke on either |
+//! | `devices/revoke` | both at once; see [`pick_revoke`] |
 //! | anything else | Hetzner |
+//!
+//! **Fail open.** The router must never be the reason a request fails. If its
+//! own logic errors, or Lite is unreachable or answers 5xx for a request sent
+//! there by seat tier, the request goes to Hetzner as it would without the
+//! router, and the failure is logged. The one exception is a request carrying
+//! a Lite run token: only Lite can open it, so if Lite is down the caller gets
+//! a clear `503 CELL.UNAVAILABLE` (see [`after_lite`]).
 //!
 //! Beta accounts are issued `pro`, so they stay on Hetzner (full Elsa) until
 //! the beta ends and they are issued their real tier.
@@ -119,6 +126,45 @@ pub fn route_by_tier(authorization: Option<&str>) -> Target {
     }
 }
 
+/// Why a request was sent to Lite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteReason {
+    /// It carries a Lite run token (key id 128–255): only Lite can open it.
+    LiteToken,
+    /// The bearer says `seat_tier: free`; Hetzner can still answer it.
+    FreeTier,
+}
+
+/// What to do with Lite's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLite {
+    /// Return Lite's answer.
+    Serve,
+    /// Lite is broken: send the request to Hetzner instead (and log it).
+    Hetzner,
+    /// Lite is broken and nothing else can serve this request: answer
+    /// [`LITE_UNAVAILABLE_BODY`] with 503.
+    Unavailable,
+}
+
+/// The body sent when a Lite-only request finds Lite down.
+pub const LITE_UNAVAILABLE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":"Tamma AI Lite is unavailable; retry","retry_after_ms":5000}"#;
+
+/// Decide on Lite's answer: its status, or `None` if it could not be reached.
+///
+/// Any answer below 500 is Lite's to give. A 5xx or no answer means Lite is
+/// broken: a free-tier request falls back to Hetzner, as without the router.
+/// A request with a Lite token cannot, so it gets Lite's own `503` (which
+/// carries a retry hint) or the router's.
+pub fn after_lite(reason: LiteReason, lite_status: Option<u16>) -> AfterLite {
+    match (lite_status, reason) {
+        (Some(s), _) if s < 500 => AfterLite::Serve,
+        (_, LiteReason::FreeTier) => AfterLite::Hetzner,
+        (Some(503), LiteReason::LiteToken) => AfterLite::Serve,
+        (_, LiteReason::LiteToken) => AfterLite::Unavailable,
+    }
+}
+
 /// Which answer to a revoke sent to both backends the caller gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeAnswer {
@@ -139,12 +185,15 @@ pub const REVOKE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message"
 /// Combine the two answers to a revoke sent to both backends. `None` means
 /// the backend could not be reached.
 ///
-/// * An **admin** revoke (no DPoP proof) names a seat that may live on
-///   either engine, and the sign-in service relies on it, so both must
-///   answer 2xx; otherwise the caller is told to retry.
+/// Lite broken (unreachable or 5xx) never fails a revoke: the caller gets
+/// Hetzner's answer, as without the router, and the worker logs it.
+///
+/// * An **admin** revoke (no DPoP proof) gets Hetzner's answer, unless Lite
+///   revoked the device and Hetzner did not. Hetzner unreachable: retry.
 /// * A **seat** revoke is authenticated by a device that exists on one
-///   engine only, so the other legitimately refuses it. A `200` that revoked
-///   something wins, then any `200`, then Hetzner's answer.
+///   engine only, so the other legitimately refuses it. A revoke wins, then
+///   any 2xx, then Hetzner's answer. If Hetzner is unreachable, only a revoke
+///   by Lite settles it.
 pub fn pick_revoke(
     admin: bool,
     lite: Option<(u16, &[u8])>,
@@ -157,16 +206,19 @@ pub fn pick_revoke(
                 .ok()
                 .is_some_and(|v| v["revoked"] == true)
     };
+    let lite = lite.filter(|l| l.0 < 500);
     let (l, h) = match (lite, hetzner) {
         (Some(l), Some(h)) => (l, h),
-        // One engine unreachable: only a revoke the other one did settles
-        // it; anything else may be the engine that holds the device failing.
+        (None, Some(_)) => return RevokeAnswer::Hetzner,
         (Some(l), None) if !admin && revoked(l) => return RevokeAnswer::Lite,
-        (None, Some(h)) if !admin && revoked(h) => return RevokeAnswer::Hetzner,
         _ => return RevokeAnswer::Incomplete,
     };
-    if admin && !(ok(l.0) && ok(h.0)) {
-        return RevokeAnswer::Incomplete;
+    if admin {
+        return if revoked(l) && !revoked(h) && ok(h.0) {
+            RevokeAnswer::Lite
+        } else {
+            RevokeAnswer::Hetzner
+        };
     }
     if revoked(h) {
         RevokeAnswer::Hetzner
@@ -286,10 +338,7 @@ mod tests {
             seat(Some((401, err)), Some((403, err))),
             RevokeAnswer::Hetzner
         );
-        // One engine unreachable: the other one's answer stands.
-        assert_eq!(seat(None, Some((200, yes))), RevokeAnswer::Hetzner);
         assert_eq!(seat(Some((200, yes)), None), RevokeAnswer::Lite);
-        assert_eq!(seat(None, Some((401, err))), RevokeAnswer::Incomplete);
         assert_eq!(seat(Some((200, no)), None), RevokeAnswer::Incomplete);
         assert_eq!(seat(None, None), RevokeAnswer::Incomplete);
     }
@@ -300,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_revoke_must_reach_both_engines() {
+    fn admin_revoke_answers_as_hetzner_would() {
         let yes = br#"{"revoked":true}"#.as_slice();
         let no = br#"{"revoked":false}"#.as_slice();
         let err = br#"{"code":"unauthorized"}"#.as_slice();
@@ -310,16 +359,61 @@ mod tests {
             RevokeAnswer::Hetzner
         );
         assert_eq!(admin(Some((200, yes)), Some((200, no))), RevokeAnswer::Lite);
-        // Lite refused the admin (e.g. a missing hash): never a silent success.
+        // Lite refused (a key mismatch): Hetzner's answer, logged by the worker.
         assert_eq!(
             admin(Some((401, err)), Some((200, yes))),
-            RevokeAnswer::Incomplete
+            RevokeAnswer::Hetzner
         );
+        // Hetzner's own answer stands, as without the router.
         assert_eq!(
             admin(Some((200, yes)), Some((500, err))),
-            RevokeAnswer::Incomplete
+            RevokeAnswer::Hetzner
         );
-        assert_eq!(admin(None, Some((200, yes))), RevokeAnswer::Incomplete);
+        assert_eq!(
+            admin(Some((200, yes)), Some((401, err))),
+            RevokeAnswer::Hetzner
+        );
         assert_eq!(admin(Some((200, yes)), None), RevokeAnswer::Incomplete);
+    }
+
+    #[test]
+    fn broken_lite_never_fails_a_revoke() {
+        let yes = br#"{"revoked":true}"#.as_slice();
+        let err = br#"{"code":"unauthorized"}"#.as_slice();
+        let boom = br#"internal error"#.as_slice();
+        for admin in [false, true] {
+            for lite in [
+                None,
+                Some((500, boom)),
+                Some((502, boom)),
+                Some((503, boom)),
+            ] {
+                for h in [(200, yes), (401, err)] {
+                    assert_eq!(
+                        pick_revoke(admin, lite, Some(h)),
+                        RevokeAnswer::Hetzner,
+                        "admin={admin} lite={lite:?} hetzner={}",
+                        h.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broken_lite_falls_back_to_hetzner_unless_lite_only() {
+        use AfterLite::*;
+        use LiteReason::*;
+        for s in [200, 201, 400, 401, 403, 409, 410, 426, 429] {
+            assert_eq!(after_lite(FreeTier, Some(s)), Serve);
+            assert_eq!(after_lite(LiteToken, Some(s)), Serve);
+        }
+        for s in [None, Some(500), Some(502), Some(503), Some(504)] {
+            assert_eq!(after_lite(FreeTier, s), Hetzner, "{s:?}");
+        }
+        assert_eq!(after_lite(LiteToken, Some(503)), Serve);
+        for s in [None, Some(500), Some(502), Some(504)] {
+            assert_eq!(after_lite(LiteToken, s), Unavailable, "{s:?}");
+        }
     }
 }
