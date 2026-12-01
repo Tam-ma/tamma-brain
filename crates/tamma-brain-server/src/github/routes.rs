@@ -5,12 +5,19 @@
 //! and dropped; no log line, error value or response names anything from
 //! it. The HTTP trace span records method and path only (see
 //! `routes::build_router`).
+//!
+//! Linking rules: the browser callback never links anything by itself. It
+//! verifies the user through GitHub, then holds the install as *pending*
+//! behind a one-time ticket that goes back to the Desktop that started the
+//! flow (loopback redirect, or a code the user types in). Only that seat can
+//! confirm it. The link records the repos the user can access; only those
+//! can be bound.
 
 use std::time::Duration;
 
 use axum::{
-    body::Bytes,
-    extract::{Query, State},
+    body::Body,
+    extract::{rejection::QueryRejection, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -19,14 +26,15 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 use tamma_brain_core::{
-    github::{InstallationLink, SeatRef, STATE_TTL_MS},
+    github::{InstallState, InstallationLink, PendingLink, SeatRef, STATE_TTL_MS},
     util::{b64e, sha256},
     CoreError,
 };
 use tamma_brain_protocol::{
     github::{
-        BindingRequest, BindingResponse, EventsResponse, GitHubEvent, InstallResponse,
-        InstallationsResponse, DEFAULT_WAIT_S, MAX_EVENTS_PER_READ, MAX_WAIT_S,
+        BindingRequest, BindingResponse, ConfirmInstallationRequest, ConfirmInstallationResponse,
+        EventsResponse, GitHubEvent, InstallResponse, InstallationsResponse, DEFAULT_WAIT_S,
+        LOOPBACK_PATH, MAX_EVENTS_PER_READ, MAX_WAIT_S,
     },
     ErrorCode,
 };
@@ -37,7 +45,10 @@ use crate::{
     state::AppState,
 };
 
-use super::reduce::{is_handled, reduce};
+use super::{
+    client::Secret,
+    reduce::{is_handled, reduce},
+};
 
 /// GitHub caps webhook payloads at 25 MB.
 pub const MAX_WEBHOOK_BYTES: usize = 25 * 1024 * 1024;
@@ -46,6 +57,12 @@ pub const MAX_WEBHOOK_BYTES: usize = 25 * 1024 * 1024;
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Largest cursor accepted (sequence numbers stay below 2^53).
 const MAX_CURSOR: u64 = 1 << 53;
+/// The GitHub checks after a code exchange must finish within this, so the
+/// token is revoked well inside the route's 30 s timeout.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Confirmation tickets: 10 Crockford base32 characters (50 bits).
+const TICKET_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const TICKET_LEN: usize = 10;
 
 fn unavailable(what: &str) -> ApiError {
     ApiError::new(
@@ -73,14 +90,18 @@ fn seat_of(ctx: &tamma_brain_core::auth::AuthContext) -> Result<SeatRef, ApiErro
 // Webhook
 // ---------------------------------------------------------------------------
 
-/// Constant-time check of `X-Hub-Signature-256: sha256=<hex>` against every
-/// configured secret.
-pub fn signature_ok(secrets: &[super::client::Secret], header: Option<&str>, body: &[u8]) -> bool {
-    let Some(sig) = header
+/// Parse `X-Hub-Signature-256: sha256=<64 hex>`.
+fn parse_signature(header: Option<&str>) -> Option<Vec<u8>> {
+    header
         .and_then(|h| h.strip_prefix("sha256="))
         .and_then(|h| hex::decode(h).ok())
         .filter(|s| s.len() == 32)
-    else {
+}
+
+/// Constant-time check of `X-Hub-Signature-256: sha256=<hex>` against every
+/// configured secret.
+pub fn signature_ok(secrets: &[Secret], header: Option<&str>, body: &[u8]) -> bool {
+    let Some(sig) = parse_signature(header) else {
         return false;
     };
     // Every secret is tried, so the time taken does not say which matched.
@@ -103,17 +124,15 @@ fn ack(status: StatusCode, msg: &'static str) -> Response {
     (status, Json(serde_json::json!({ "status": msg }))).into_response()
 }
 
-/// `POST /v2/github/webhook`.
-pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+/// `POST /v2/github/webhook`. Everything that can be refused from the
+/// headers is refused before the body is read.
+pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     let gh = &st.github;
     if gh.settings.webhook_secrets.is_empty() {
         return unavailable("the GitHub webhook").into_response();
     }
-    if !signature_ok(
-        &gh.settings.webhook_secrets,
-        header(&headers, "x-hub-signature-256"),
-        &body,
-    ) {
+    let sig_header = header(&headers, "x-hub-signature-256");
+    if parse_signature(sig_header).is_none() {
         st.metrics.auth_failure();
         return ApiError::from(CoreError::Unauthorized("invalid webhook signature"))
             .into_response();
@@ -132,6 +151,19 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Bytes
     }
     if !is_handled(event) {
         return ack(StatusCode::ACCEPTED, "ignored");
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_WEBHOOK_BYTES).await else {
+        return ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::PayloadTooLarge,
+            "webhook body too large",
+        )
+        .into_response();
+    };
+    if !signature_ok(&gh.settings.webhook_secrets, sig_header, &body) {
+        st.metrics.auth_failure();
+        return ApiError::from(CoreError::Unauthorized("invalid webhook signature"))
+            .into_response();
     }
     let now = st.now();
     let reduced = reduce(event, delivery, &body, now);
@@ -201,7 +233,7 @@ fn fan_out(st: &AppState, r: &super::reduce::Reduced, now: u64) -> Result<usize,
 }
 
 // ---------------------------------------------------------------------------
-// Install + callback
+// Install, callback and confirmation
 // ---------------------------------------------------------------------------
 
 async fn slug(st: &AppState) -> Result<String, ApiError> {
@@ -227,24 +259,40 @@ async fn slug(st: &AppState) -> Result<String, ApiError> {
         .cloned()
 }
 
-/// `GET /v2/github/install`: mint a single-use `state` bound to the seat
-/// and send the user to GitHub's install page.
+#[derive(Deserialize)]
+pub struct InstallQuery {
+    /// Desktop's loopback port for the confirmation ticket.
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// `GET /v2/github/install[?port=]`: mint a single-use `state` bound to the
+/// seat (and the loopback port) and send the user to GitHub's install page.
 pub async fn install(
     State(st): State<AppState>,
     Authed(ctx): Authed,
     headers: HeaderMap,
+    Query(q): Query<InstallQuery>,
 ) -> Result<Response, ApiError> {
     let s = &st.github.settings;
     if s.client_id.is_none() || s.client_secret.is_none() {
         return Err(unavailable("the GitHub app"));
     }
+    if q.port.is_some_and(|p| p < 1024) {
+        return Err(CoreError::BadRequest("port must be 1024-65535".into()).into());
+    }
     let slug = slug(&st).await?;
     let seat = seat_of(&ctx)?;
     let now = st.now();
     let state = b64e(&rand::random::<[u8; 32]>());
-    st.github
-        .store()
-        .put_state(&sha256(&[state.as_bytes()]), &seat, now)?;
+    st.github.store().put_state(
+        &sha256(&[state.as_bytes()]),
+        &InstallState {
+            seat,
+            return_port: q.port,
+        },
+        now,
+    )?;
     let url = format!(
         "{}/apps/{slug}/installations/new?state={state}",
         s.client.web_base
@@ -281,6 +329,15 @@ pub struct CallbackQuery {
     state: Option<String>,
 }
 
+fn private_headers(r: &mut Response) {
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
 /// A plain page with no scripts, no external resources and no referrer
 /// (the callback URL carries the `code` and `state`).
 fn page(status: StatusCode, title: &str, text: &str) -> Response {
@@ -289,24 +346,20 @@ fn page(status: StatusCode, title: &str, text: &str) -> Response {
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>{title}</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:32rem;\
 margin:15vh auto;padding:0 1rem;color:#1f2328;background:#fff}}\
+code{{font-size:1.6rem;letter-spacing:.1em}}\
 @media (prefers-color-scheme:dark){{body{{color:#e6edf3;background:#0d1117}}}}</style>\
 </head><body><h1>{title}</h1><p>{text}</p></body></html>"
     );
     let mut r = (status, html).into_response();
-    let h = r.headers_mut();
-    h.insert(
+    r.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    h.insert(
+    r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
     );
+    private_headers(&mut r);
     r
 }
 
@@ -318,62 +371,6 @@ fn failed(status: StatusCode, why: &str) -> Response {
     )
 }
 
-/// Exchange `code`, check the user can access `installation_id`, read the
-/// user's numeric id, and revoke the token whatever the outcome. `Ok(None)`:
-/// the user cannot access the installation. `Err`: a page to show.
-async fn verify_user(
-    st: &AppState,
-    client_id: &str,
-    client_secret: &super::client::Secret,
-    code: Option<&str>,
-    installation_id: u64,
-) -> Result<Option<u64>, Box<Response>> {
-    let s = &st.github.settings;
-    let Some(code) = code.filter(|c| (1..=256).contains(&c.len())) else {
-        return Err(Box::new(failed(
-            StatusCode::BAD_REQUEST,
-            "GitHub did not send an authorization code.",
-        )));
-    };
-    let token = match s.client.exchange_code(client_id, client_secret, code).await {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(error = %e, "github callback: code exchange failed");
-            return Err(Box::new(failed(
-                StatusCode::BAD_GATEWAY,
-                "GitHub did not accept the authorization.",
-            )));
-        }
-    };
-    let checked = async {
-        if !s
-            .client
-            .user_has_installation(&token, installation_id)
-            .await?
-        {
-            return Ok(None);
-        }
-        s.client.user_id(&token).await.map(Some)
-    }
-    .await;
-    // The token has done its job: revoke it whatever the outcome.
-    if let Err(e) = s
-        .client
-        .revoke_user_token(client_id, client_secret, &token)
-        .await
-    {
-        tracing::warn!(error = %e, "github callback: user token not revoked (it expires in 8 hours)");
-    }
-    drop(token);
-    checked.map_err(|e| {
-        tracing::warn!(error = %e, "github callback: installation check failed");
-        Box::new(failed(
-            StatusCode::BAD_GATEWAY,
-            "GitHub could not be reached.",
-        ))
-    })
-}
-
 fn start_from_desktop(status: StatusCode) -> Response {
     page(
         status,
@@ -382,66 +379,206 @@ fn start_from_desktop(status: StatusCode) -> Response {
     )
 }
 
-/// `GET /v2/github/callback`: verify `state`, prove through GitHub that the
-/// user can access the installation, link it to the seat's tenant, then
-/// revoke the user token.
+fn store_down() -> Response {
+    failed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Tamma AI is unavailable right now.",
+    )
+}
+
+/// A fresh confirmation ticket, `XXXXX-XXXXX`.
+fn new_ticket() -> String {
+    let bytes = rand::random::<[u8; TICKET_LEN]>();
+    let chars: String = bytes
+        .iter()
+        .map(|b| TICKET_ALPHABET[usize::from(b & 31)] as char)
+        .collect();
+    format!("{}-{}", &chars[..5], &chars[5..])
+}
+
+/// Canonical form of a typed ticket (case, dashes and spaces ignored; `O`,
+/// `I`, `L` read as `0`, `1`, `1`), or `None` if it cannot be one.
+fn normalize_ticket(t: &str) -> Option<String> {
+    let out: String = t
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' '))
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
+    (out.len() == TICKET_LEN && out.bytes().all(|b| TICKET_ALPHABET.contains(&b))).then_some(out)
+}
+
+fn ticket_hash(canonical: &str) -> [u8; 32] {
+    sha256(&[b"gh-ticket\0", canonical.as_bytes()])
+}
+
+/// What GitHub said about the user behind a `code`.
+struct Verified {
+    github_user_id: u64,
+    repo_ids: Vec<u64>,
+}
+
+enum VerifyError {
+    Exchange,
+    NoAccess,
+    GitHub,
+}
+
+/// Exchange `code`, check the user can access `installation_id`, read the
+/// repos they can access there and their numeric id, then revoke the token
+/// whatever the outcome. Runs as its own task, so the revocation happens
+/// even if the request is cancelled or times out.
+async fn verify_user(
+    st: &AppState,
+    code: &str,
+    installation_id: u64,
+) -> Result<Verified, VerifyError> {
+    let s = &st.github.settings;
+    let (Some(client_id), Some(client_secret)) = (s.client_id.clone(), s.client_secret.clone())
+    else {
+        return Err(VerifyError::GitHub);
+    };
+    let client = s.client.clone();
+    let code = code.to_string();
+    let task = tokio::spawn(async move {
+        let token = match client
+            .exchange_code(&client_id, &client_secret, &code)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "github callback: code exchange failed");
+                return Err(VerifyError::Exchange);
+            }
+        };
+        let checked = tokio::time::timeout(VERIFY_TIMEOUT, async {
+            if !client
+                .user_has_installation(&token, installation_id)
+                .await?
+            {
+                return Ok(None);
+            }
+            let repo_ids = client
+                .user_installation_repos(&token, installation_id)
+                .await?;
+            let github_user_id = client.user_id(&token).await?;
+            Ok(Some(Verified {
+                github_user_id,
+                repo_ids,
+            }))
+        })
+        .await;
+        if let Err(e) = client
+            .revoke_user_token(&client_id, &client_secret, &token)
+            .await
+        {
+            tracing::warn!(error = %e, "github callback: user token not revoked (it expires in 8 hours)");
+        }
+        drop(token);
+        match checked {
+            Ok(Ok(Some(v))) => Ok(v),
+            Ok(Ok(None)) => Err(VerifyError::NoAccess),
+            Ok(Err(e)) => {
+                let e: super::client::GitHubCallError = e;
+                tracing::warn!(error = %e, "github callback: installation check failed");
+                Err(VerifyError::GitHub)
+            }
+            Err(_) => {
+                tracing::warn!("github callback: installation check timed out");
+                Err(VerifyError::GitHub)
+            }
+        }
+    });
+    task.await.unwrap_or(Err(VerifyError::GitHub))
+}
+
+fn verify_failure(e: VerifyError) -> Response {
+    match e {
+        VerifyError::Exchange => failed(
+            StatusCode::BAD_GATEWAY,
+            "GitHub did not accept the authorization.",
+        ),
+        VerifyError::NoAccess => failed(
+            StatusCode::FORBIDDEN,
+            "Your GitHub account does not have access to that installation.",
+        ),
+        VerifyError::GitHub => failed(StatusCode::BAD_GATEWAY, "GitHub could not be reached."),
+    }
+}
+
+/// Unauthenticated callers can make the gateway call GitHub (a code
+/// exchange) only this often, gateway-wide.
+fn callback_allowed(st: &AppState) -> bool {
+    st.github
+        .callback_limiter
+        .check("github-callback", st.now())
+        .is_ok()
+}
+
+fn too_many() -> Response {
+    failed(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many attempts right now; wait a minute.",
+    )
+}
+
+/// `GET /v2/github/callback`.
+///
+/// With a `state` from `/install`: verify the user through GitHub, then hold
+/// the install as pending and hand its ticket back to Desktop (redirect to
+/// its loopback port, or a code on the page). Nothing is linked until that
+/// seat confirms with `POST /v2/github/installations`.
 ///
 /// `setup_action=update` without a `state` ("Redirect on update", after the
-/// user changed the installation's repos on GitHub): re-verify the user the
-/// same way and, if the installation is already linked to a tenant **by that
-/// same GitHub user**, refresh that link and show "Updated". It never links
-/// anything new: that needs a `state` from `/install`. Repo changes
-/// themselves arrive through the `installation_repositories` webhook.
-pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>) -> Response {
+/// user changed the installation's repos on GitHub): if a tenant already
+/// linked the installation, re-verify the user and refresh the repo list of
+/// that same GitHub user's link; show "Updated". It never creates a link.
+pub async fn callback(
+    State(st): State<AppState>,
+    q: Result<Query<CallbackQuery>, QueryRejection>,
+) -> Response {
     let s = &st.github.settings;
-    let (Some(client_id), Some(client_secret)) = (s.client_id.as_deref(), s.client_secret.as_ref())
-    else {
+    if s.client_id.is_none() || s.client_secret.is_none() {
         return failed(
             StatusCode::SERVICE_UNAVAILABLE,
             "The Tamma Desktop app is not ready yet.",
         );
+    }
+    let Ok(Query(q)) = q else {
+        return failed(StatusCode::BAD_REQUEST, "The link is malformed.");
     };
     let now = st.now();
     let installation_id = q
         .installation_id
         .as_deref()
         .and_then(|i| i.parse::<u64>().ok());
+    let code = q.code.as_deref().filter(|c| (1..=256).contains(&c.len()));
     let state = q.state.as_deref().filter(|s| !s.is_empty());
     if state.is_none() && q.setup_action.as_deref() == Some("update") {
-        let Some(installation_id) = installation_id else {
+        let (Some(installation_id), Some(code)) = (installation_id, code) else {
             return start_from_desktop(StatusCode::BAD_REQUEST);
         };
-        return updated(
-            &st,
-            client_id,
-            client_secret,
-            q.code.as_deref(),
-            installation_id,
-            now,
-        )
-        .await;
+        return updated(&st, code, installation_id, now).await;
     }
     let Some(state) = state.filter(|s| s.len() <= 128) else {
         return start_from_desktop(StatusCode::BAD_REQUEST);
     };
-    let seat = match st
+    let started = match st
         .github
         .store()
         .take_state(&sha256(&[state.as_bytes()]), now)
     {
-        Ok(Some(seat)) => seat,
+        Ok(Some(started)) => started,
         Ok(None) => {
             return failed(
                 StatusCode::BAD_REQUEST,
                 "This link has expired or was already used.",
             )
         }
-        Err(_) => {
-            return failed(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Tamma AI is unavailable right now.",
-            )
-        }
+        Err(_) => return store_down(),
     };
     if q.setup_action.as_deref() == Some("request") {
         return page(
@@ -457,82 +594,83 @@ pub async fn callback(State(st): State<AppState>, Query(q): Query<CallbackQuery>
             "GitHub did not name the installation.",
         );
     };
-    let github_user_id = match verify_user(
-        &st,
-        client_id,
-        client_secret,
-        q.code.as_deref(),
-        installation_id,
-    )
-    .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            tracing::warn!("github install: user cannot access the installation; not linked");
-            return failed(
-                StatusCode::FORBIDDEN,
-                "Your GitHub account does not have access to that installation.",
-            );
-        }
-        Err(page) => return *page,
+    let Some(code) = code else {
+        return failed(
+            StatusCode::BAD_REQUEST,
+            "GitHub did not send an authorization code.",
+        );
     };
-    let link = InstallationLink {
-        seat,
-        github_user_id,
-        linked_at_ms: now,
+    if !callback_allowed(&st) {
+        return too_many();
+    }
+    let verified = match verify_user(&st, code, installation_id).await {
+        Ok(v) => v,
+        Err(e) => return verify_failure(e),
+    };
+    let ticket = new_ticket();
+    let canonical = normalize_ticket(&ticket).unwrap_or_default();
+    let pending = PendingLink {
+        seat: started.seat,
+        installation_id,
+        github_user_id: verified.github_user_id,
+        repo_ids: verified.repo_ids,
     };
     if st
         .github
         .store()
-        .link_installation(installation_id, &link)
+        .put_pending(&ticket_hash(&canonical), &pending, now)
         .is_err()
     {
-        return failed(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Tamma AI is unavailable right now.",
-        );
+        return store_down();
     }
-    tracing::info!("github installation linked");
-    page(
-        StatusCode::OK,
-        "GitHub connected",
-        "Tamma Desktop can now receive notifications for the repositories you open. \
-         You can close this page.",
-    )
+    tracing::info!("github install verified; waiting for Desktop to confirm");
+    match started.return_port {
+        Some(port) => {
+            let mut r = StatusCode::FOUND.into_response();
+            let url = format!("http://127.0.0.1:{port}{LOOPBACK_PATH}?ticket={ticket}");
+            if let Ok(v) = HeaderValue::from_str(&url) {
+                r.headers_mut().insert(header::LOCATION, v);
+            }
+            private_headers(&mut r);
+            r
+        }
+        None => page(
+            StatusCode::OK,
+            "Almost done",
+            &format!(
+                "Enter this code in Tamma Desktop to finish connecting GitHub: \
+                 <code>{ticket}</code><br>It works once, for 10 minutes. \
+                 Never give it to anyone else."
+            ),
+        ),
+    }
 }
 
 /// The `setup_action=update` redirect (no `state`).
-async fn updated(
-    st: &AppState,
-    client_id: &str,
-    client_secret: &super::client::Secret,
-    code: Option<&str>,
-    installation_id: u64,
-    now: u64,
-) -> Response {
-    if code.is_none() {
-        return start_from_desktop(StatusCode::BAD_REQUEST);
-    }
-    let github_user_id =
-        match verify_user(st, client_id, client_secret, code, installation_id).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return start_from_desktop(StatusCode::FORBIDDEN),
-            Err(page) => return *page,
-        };
+async fn updated(st: &AppState, code: &str, installation_id: u64, now: u64) -> Response {
     let store = st.github.store();
+    // Nothing to update: answer without calling GitHub.
+    match store.installation_links(installation_id) {
+        Ok(l) if l.is_empty() => return start_from_desktop(StatusCode::OK),
+        Ok(_) => {}
+        Err(_) => return store_down(),
+    }
+    if !callback_allowed(st) {
+        return too_many();
+    }
+    let verified = match verify_user(st, code, installation_id).await {
+        Ok(v) => v,
+        Err(VerifyError::NoAccess) => return start_from_desktop(StatusCode::FORBIDDEN),
+        Err(e) => return verify_failure(e),
+    };
     let links = match store.installation_links(installation_id) {
         Ok(l) => l,
-        Err(_) => {
-            return failed(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Tamma AI is unavailable right now.",
-            )
-        }
+        Err(_) => return store_down(),
     };
     // Only a link this same GitHub user made; never a new one.
     let mine: Vec<_> = links
         .into_iter()
-        .filter(|l| l.github_user_id == github_user_id)
+        .filter(|l| l.github_user_id == verified.github_user_id)
         .collect();
     if mine.is_empty() {
         return start_from_desktop(StatusCode::OK);
@@ -540,16 +678,14 @@ async fn updated(
     for l in mine {
         let refreshed = InstallationLink {
             linked_at_ms: now,
+            repo_ids: verified.repo_ids.clone(),
             ..l
         };
         if store
             .link_installation(installation_id, &refreshed)
             .is_err()
         {
-            return failed(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Tamma AI is unavailable right now.",
-            );
+            return store_down();
         }
     }
     tracing::info!("github installation update confirmed");
@@ -560,13 +696,61 @@ async fn updated(
     )
 }
 
+/// `POST /v2/github/installations {ticket}`: the seat that started the
+/// install flow confirms it; only then is the installation linked to its
+/// tenant.
+pub async fn confirm(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<ConfirmInstallationRequest>,
+) -> Result<Response, ApiError> {
+    let seat = seat_of(&ctx)?;
+    let canonical = normalize_ticket(&req.ticket)
+        .ok_or_else(|| CoreError::BadRequest("invalid ticket".into()))?;
+    let now = st.now();
+    let store = st.github.store();
+    let Some(p) = store.take_pending(&ticket_hash(&canonical), now)? else {
+        return Err(CoreError::NotFound("ticket (expired or already used)".into()).into());
+    };
+    if p.seat != seat {
+        st.metrics.auth_failure();
+        return Err(CoreError::Forbidden("this ticket belongs to another sign-in").into());
+    }
+    store.link_installation(
+        p.installation_id,
+        &InstallationLink {
+            seat,
+            github_user_id: p.github_user_id,
+            linked_at_ms: now,
+            repo_ids: p.repo_ids.clone(),
+        },
+    )?;
+    tracing::info!("github installation linked");
+    Ok(Json(ConfirmInstallationResponse {
+        installation_id: p.installation_id,
+        repo_ids: p.repo_ids,
+    })
+    .into_response())
+}
+
+/// `GET /v2/github/installations`: installations linked to the caller's
+/// tenant.
+pub async fn installations(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+) -> Result<Response, ApiError> {
+    let seat = seat_of(&ctx)?;
+    let installation_ids = st.github.store().tenant_installations(&seat.tenant_id)?;
+    Ok(Json(InstallationsResponse { installation_ids }).into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Bindings
 // ---------------------------------------------------------------------------
 
-/// `POST /v2/github/bindings`: bind (or renew) a repo of a linked
-/// installation to the calling seat, after GitHub confirms the repo is in
-/// the installation.
+/// `POST /v2/github/bindings`: bind (or renew) a repo to the calling seat.
+/// The repo must be one the linking GitHub user could access, and GitHub
+/// must confirm it is still in the installation.
 pub async fn bind(
     State(st): State<AppState>,
     Authed(ctx): Authed,
@@ -583,6 +767,11 @@ pub async fn bind(
             "this GitHub installation is not connected to your account; connect GitHub first",
         )
         .into());
+    }
+    if !store.link_allows(req.installation_id, &seat.tenant_id, req.repo_id)? {
+        return Err(
+            CoreError::NotFound("repository available to you in this installation".into()).into(),
+        );
     }
     let now = st.now();
     let jwt = key
@@ -609,18 +798,6 @@ pub async fn bind(
         }),
     )
         .into_response())
-}
-
-/// `GET /v2/github/installations`: installations linked to the caller's
-/// tenant, so Desktop can bind repos after the browser flow (it never sees
-/// the callback).
-pub async fn installations(
-    State(st): State<AppState>,
-    Authed(ctx): Authed,
-) -> Result<Response, ApiError> {
-    let seat = seat_of(&ctx)?;
-    let installation_ids = st.github.store().tenant_installations(&seat.tenant_id)?;
-    Ok(Json(InstallationsResponse { installation_ids }).into_response())
 }
 
 #[derive(Deserialize)]
@@ -719,5 +896,31 @@ pub async fn events(
             _ = &mut notified => {}
             _ = tokio::time::sleep(sleep) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tickets_round_trip_and_tolerate_typing() {
+        for _ in 0..200 {
+            let t = new_ticket();
+            assert_eq!(t.len(), 11);
+            let c = normalize_ticket(&t).expect("valid");
+            assert_eq!(normalize_ticket(&t.to_lowercase()), Some(c.clone()));
+            assert_eq!(normalize_ticket(&t.replace('-', " ")), Some(c));
+        }
+        assert_eq!(
+            normalize_ticket("ABCDE-FGHJO"),
+            normalize_ticket("abcde fghj0")
+        );
+        assert_eq!(
+            normalize_ticket("ABCDE-FGHJU"),
+            None,
+            "U is not in the alphabet"
+        );
+        assert_eq!(normalize_ticket("ABCDE"), None);
     }
 }

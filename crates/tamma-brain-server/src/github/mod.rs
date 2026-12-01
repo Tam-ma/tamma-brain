@@ -110,18 +110,20 @@ impl GitHubSettings {
             ),
             None => None,
         };
-        let private_key = match secret("GH_APP_PRIVATE_KEY")? {
-            Some(pem) => match AppKey::from_pem(&pem) {
+        let unreadable = |why: &str| {
+            tracing::error!(
+                reason = why,
+                "GH_APP_PRIVATE_KEY is unreadable; GitHub bindings answer 503"
+            );
+            None
+        };
+        let private_key = match secret("GH_APP_PRIVATE_KEY") {
+            Ok(Some(pem)) => match AppKey::from_pem(&pem) {
                 Ok(k) => Some(k),
-                Err(why) => {
-                    tracing::error!(
-                        reason = why,
-                        "GH_APP_PRIVATE_KEY is unreadable; GitHub bindings answer 503"
-                    );
-                    None
-                }
+                Err(why) => unreadable(why),
             },
-            None => None,
+            Ok(None) => None,
+            Err(_) => unreadable("invalid base64: value"),
         };
         let slug = var("GH_APP_SLUG").filter(|s| {
             s.len() <= 64
@@ -194,6 +196,9 @@ pub struct GitHubApp {
     pub waiters: Waiters,
     /// Slug read from `GET /app` (when `GH_APP_SLUG` is unset).
     pub slug_cache: tokio::sync::OnceCell<String>,
+    /// Gateway-wide cap on GitHub calls made for unauthenticated callback
+    /// requests (code exchanges).
+    pub callback_limiter: tamma_brain_core::limits::RateLimiter,
 }
 
 impl GitHubApp {
@@ -202,6 +207,12 @@ impl GitHubApp {
             settings,
             waiters: Waiters::default(),
             slug_cache: tokio::sync::OnceCell::new(),
+            callback_limiter: tamma_brain_core::limits::RateLimiter::new(
+                tamma_brain_core::limits::RateConfig {
+                    burst: 30,
+                    per_second: 2.0,
+                },
+            ),
         }
     }
 

@@ -1973,12 +1973,14 @@ dependencies = [
  "rand 0.8.8",
  "redis",
  "rustls",
+ "serde",
  "serde_json",
  "tamma-brain-core",
  "tamma-brain-protocol",
  "tamma-brain-redis",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

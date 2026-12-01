@@ -45,6 +45,14 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
             schema_for!(crate::github::InstallationsResponse),
         ),
         (
+            "github_confirm_installation_request",
+            schema_for!(crate::github::ConfirmInstallationRequest),
+        ),
+        (
+            "github_confirm_installation_response",
+            schema_for!(crate::github::ConfirmInstallationResponse),
+        ),
+        (
             "github_install_response",
             schema_for!(crate::github::InstallResponse),
         ),

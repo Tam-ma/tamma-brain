@@ -18,8 +18,9 @@ calls), `crates/tamma-brain-core/src/github.rs` (store trait, in-memory store),
 | Method | Path | Auth | What it does |
 |---|---|---|---|
 | `POST` | `/v2/github/webhook` | GitHub HMAC | Verify, reduce to ids, queue for bound seats |
-| `GET` | `/v2/github/install` | seat + DPoP | Mint a `state`, send the user to GitHub's install page |
-| `GET` | `/v2/github/callback` | `state` | Prove the user can access the installation, link it to the tenant |
+| `GET` | `/v2/github/install?port=` | seat + DPoP | Mint a `state`, send the user to GitHub's install page |
+| `GET` | `/v2/github/callback` | `state` | Prove the user can access the installation; hand Desktop a one-time ticket |
+| `POST` | `/v2/github/installations` | seat + DPoP | `{"ticket"}`: confirm the install; link it to the tenant |
 | `GET` | `/v2/github/installations` | seat + DPoP | `{"installation_ids": [...]}` linked to the seat's tenant |
 | `POST` | `/v2/github/bindings` | seat + DPoP | `{installation_id, repo_id}`: deliver this repo's events to this seat |
 | `DELETE` | `/v2/github/bindings?installation_id=&repo_id=` | seat + DPoP | Stop them |
@@ -50,51 +51,78 @@ Each endpoint answers `503` while the secrets it needs are missing (see
 
 Body limit: 25 MB (GitHub's maximum). Timeout: 30 s.
 
-### Install and callback
+### Install, callback and confirmation
 
-1. Desktop calls `GET /v2/github/install` with its seat bearer and DPoP proof,
-   with `Accept: application/json`. The answer is
+1. Desktop calls `GET /v2/github/install?port=<loopback port>` with its seat
+   bearer, DPoP proof and `Accept: application/json`. The answer is
    `{"install_url": "https://github.com/apps/<slug>/installations/new?state=…", "expires_at_ms": …}`.
    Without that header the gateway answers `302` to the same URL. Desktop opens
    `install_url` in the user's browser.
    The `state` is 32 random bytes, single-use, valid 10 minutes, stored only as
-   its SHA-256 and bound to the seat.
+   its SHA-256 and bound to the seat and the port.
 2. The user installs the app. Because "Request user authorization (OAuth)
    during installation" is on, GitHub redirects to
    `/v2/github/callback?code=…&installation_id=…&setup_action=install&state=…`.
-3. The gateway consumes the `state`, exchanges `code` for a user token,
-   checks that `installation_id` is in the user's `GET /user/installations`,
-   reads the user's numeric id, and **revokes the token**
+3. The gateway consumes the `state`, exchanges `code` for a user token, and
+   checks with that token that `installation_id` is in the user's
+   `GET /user/installations`. It reads the ids of the installation's repos
+   the user can access (`GET /user/installations/{id}/repositories`) and the
+   user's numeric id. Then it **revokes the token**
    (`DELETE /applications/{client_id}/token`) whatever the outcome. The token
-   is never stored.
-4. Only if the check passed it links `installation_id → tenant`, recording the
-   seat and the GitHub user id. Any seat of that tenant can then bind repos of
-   that installation. Other tenants cannot. Desktop never sees the callback,
-   so it reads the linked ids from `GET /v2/github/installations`.
-5. The browser shows a plain page: "GitHub connected" or "Couldn't confirm
-   this installation". The page has no scripts, no external resources,
-   `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+   is never stored. These steps run as their own task with a 15 s limit, so
+   the revocation happens even if the browser goes away.
+4. **The callback links nothing.** It stores the verified install as
+   *pending* for 10 minutes behind a one-time ticket (10 characters,
+   `XXXXX-XXXXX`) and hands the ticket back:
+   * with a port: `302` to
+     `http://127.0.0.1:<port>/github/linked?ticket=XXXXX-XXXXX`, Desktop's
+     loopback listener;
+   * without one: a page saying "Enter this code in Tamma Desktop".
+5. Desktop confirms with `POST /v2/github/installations {"ticket": "…"}`
+   (seat + DPoP). Only the seat that started the flow can confirm; anyone
+   else gets `403` and spends the ticket. Then the gateway links
+   `installation_id → tenant`, recording the seat, the GitHub user id and the
+   repo ids, and answers `{"installation_id", "repo_ids"}`. Any seat of that
+   tenant can then bind those repos.
+
+Why the extra step: the browser callback is unauthenticated. If it linked
+directly, someone could start a link from their own seat and get a victim to
+finish it, attaching the victim's installation to their account. With the
+ticket, the victim's browser sends it to the victim's own machine (or shows it
+to the victim), never to the person who started the link. Desktop should
+always pass `port`; the code page is a fallback, and its code must never be
+given to anyone.
+
+Pages have no scripts, no external resources, `Referrer-Policy: no-referrer`
+and `Cache-Control: no-store` (also on the loopback redirect and on errors,
+including a malformed query).
 
 `setup_action=request` (an org member asked an owner to approve) shows
 "Installation requested" and links nothing; the user connects again after the
 owner approves.
 
 `setup_action=update` ("Redirect on update": the user changed the
-installation's repos on GitHub) arrives **without a `state`**. The gateway
-re-verifies the user the same way (code exchange, `/user/installations`, token
-revoked). If that GitHub user already linked the installation to a tenant, it
-refreshes that link and shows **Updated**. Otherwise it shows **Connect from
-Tamma Desktop** and links nothing. Linking always needs a `state` from
-`/install`. The repo changes themselves arrive through the
-`installation_repositories` webhook, which stays the source of truth. A
-callback with no `state` and any other `setup_action` also shows **Connect from
-Tamma Desktop**.
+installation's repos on GitHub) arrives **without a `state`**. If no tenant
+linked that installation, the gateway shows **Connect from Tamma Desktop**
+without calling GitHub. Otherwise it re-verifies the user the same way
+(token revoked) and, for a link that same GitHub user made, refreshes the
+link's repo list and shows **Updated**. It never creates a link. The
+`installation_repositories` webhook stays the source of truth for repos
+leaving the installation. A callback with no `state` and any other
+`setup_action` shows **Connect from Tamma Desktop**.
+
+Unauthenticated callbacks can make the gateway call GitHub (a code exchange)
+at most 2 times a second gateway-wide (burst 30); beyond that, `429`.
 
 ### Bindings
 
 `POST /v2/github/bindings {installation_id, repo_id}`:
 
 * `403` if the seat's tenant has not linked that installation.
+* `404` if the repo is not among the repos the linking GitHub user could
+  access (recorded at link time, refreshed by "Redirect on update"). An
+  outside collaborator on one repo of an org installation can link it, but
+  can bind only the repos their account can see.
 * The gateway signs an app JWT and asks GitHub for an installation token
   limited to that one repo with metadata read only. GitHub refuses (`422`) if
   the repo is not in the installation: the gateway answers `404`. Otherwise it
@@ -147,8 +175,9 @@ Identifiers only.
 | Data | Kept |
 |---|---|
 | Webhook delivery ids (as SHA-256) | 7 days |
-| Install `state` (as SHA-256) → seat | 10 minutes, or until used |
-| Installation → tenant link: seat id, installer's numeric GitHub user id, time | until the app is uninstalled or the seat is erased |
+| Install `state` (as SHA-256) → seat, loopback port | 10 minutes, or until used |
+| Pending install (ticket as SHA-256) → seat, installation id, GitHub user id, repo ids | 10 minutes, or until confirmed |
+| Installation → tenant link: seat id, installer's numeric GitHub user id, time, ids of the repos they can access | until the app is uninstalled or the seat is erased |
 | Repo → seat bindings | 30 days from the last renewal, or until unbound, removed from the installation, uninstalled or the seat is erased |
 | Queued events (ids only, as above) | until acknowledged; at most 7 days and 1,000 per seat |
 
@@ -157,8 +186,10 @@ text, label names, branch names, file paths, logins, user tokens and
 installation tokens.
 
 Account deletion (`POST /v1/seats/erase`) also deletes the seat's queue, its
-bindings and any installation link it made. A pending install `state` expires
-on its own within 10 minutes.
+bindings and any installation link it made, and so does the erasure-log
+replay after a backup restore (`tamma-brain-server erase-seats`). A pending
+`state` or install expires on its own within 10 minutes and can no longer be
+confirmed, because the seat's devices are revoked.
 
 ### Logging
 

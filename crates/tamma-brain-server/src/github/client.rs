@@ -85,13 +85,13 @@ impl AppKey {
             .map_err(|_| "private key is not an RSA key")
     }
 
-    /// An app JWT (RS256), valid 9 minutes from 60 s ago (GitHub allows 10
-    /// minutes and recommends back-dating for clock drift).
+    /// An app JWT (RS256), issued 60 s ago (GitHub recommends back-dating
+    /// for clock drift) and valid 8 minutes from now (GitHub allows 10 in all).
     pub fn jwt(&self, app_id: u64, now_ms: u64) -> Result<String, &'static str> {
         let now = now_ms / 1000;
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let claims = URL_SAFE_NO_PAD.encode(
-            json!({"iat": now.saturating_sub(60), "exp": now + 540, "iss": app_id}).to_string(),
+            json!({"iat": now.saturating_sub(60), "exp": now + 480, "iss": app_id}).to_string(),
         );
         let msg = format!("{header}.{claims}");
         let mut sig = vec![0u8; self.0.public().modulus_len()];
@@ -118,6 +118,7 @@ pub struct GitHubClient {
 }
 
 const MAX_INSTALLATION_PAGES: u32 = 20;
+const MAX_REPO_PAGES: u32 = 50;
 
 impl GitHubClient {
     pub fn new(api_base: &str, web_base: &str) -> Result<Self, String> {
@@ -248,6 +249,51 @@ impl GitHubClient {
             }
         }
         Ok(false)
+    }
+
+    /// Ids of the installation's repos the token's user can access
+    /// (`GET /user/installations/{id}/repositories`, every page, at most
+    /// 5,000).
+    pub async fn user_installation_repos(
+        &self,
+        token: &Secret,
+        installation_id: u64,
+    ) -> CallResult<Vec<u64>> {
+        const CALL: &str = "user_installation_repos";
+        #[derive(Deserialize)]
+        struct Page {
+            repositories: Vec<Repo>,
+        }
+        #[derive(Deserialize)]
+        struct Repo {
+            id: u64,
+        }
+        let mut ids = Vec::new();
+        for page in 1..=MAX_REPO_PAGES {
+            let (status, body) = Self::send(
+                CALL,
+                self.api(
+                    reqwest::Method::GET,
+                    &format!(
+                        "/user/installations/{installation_id}/repositories?per_page=100&page={page}"
+                    ),
+                )
+                .bearer_auth(token.expose()),
+            )
+            .await?;
+            if status != 200 {
+                return Err(fail(CALL, Some(status)));
+            }
+            let p: Page = Self::parse(CALL, status, &body)?;
+            let n = p.repositories.len();
+            ids.extend(p.repositories.into_iter().map(|r| r.id));
+            if n < 100 {
+                break;
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// Revoke a user-to-server token (`DELETE /applications/{client_id}/token`).

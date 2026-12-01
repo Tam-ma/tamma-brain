@@ -101,15 +101,33 @@ pub struct Report {
     pub devices_removed: usize,
 }
 
-/// Erase every selected seat again. A failure does not stop the others; the
-/// report counts it, and the caller must run the replay again.
-pub fn replay(devices: &dyn DeviceRegistry, sel: &Selection, now_ms: u64) -> Report {
+/// Erase every selected seat again: its devices and, when given, its GitHub
+/// App state (queue, bindings, installation link). A failure does not stop
+/// the others; the report counts it, and the caller must run the replay
+/// again.
+pub fn replay(
+    devices: &dyn DeviceRegistry,
+    github: Option<&dyn tamma_brain_core::github::GitHubStore>,
+    sel: &Selection,
+    now_ms: u64,
+) -> Report {
     let mut r = Report {
         logged: sel.logged,
         selected: sel.selected.len(),
         ..Report::default()
     };
     for e in &sel.selected {
+        let gh_ok = match (
+            github,
+            tamma_brain_core::github::SeatRef::new(&e.tenant_id, &e.seat_id),
+        ) {
+            (Some(g), Ok(seat)) => g.erase_seat(&seat).is_ok(),
+            _ => true,
+        };
+        if !gh_ok {
+            r.failed += 1;
+            continue;
+        }
         match devices.erase_seat(&e.tenant_id, &e.seat_id, now_ms) {
             Ok(n) => {
                 r.erased += 1;
@@ -223,7 +241,7 @@ mod tests {
             T0,
         )
         .expect("select");
-        let r = replay(&reg, &sel, T0 + DAY_MS);
+        let r = replay(&reg, None, &sel, T0 + DAY_MS);
         assert_eq!(
             r,
             Report {
@@ -237,9 +255,24 @@ mod tests {
         assert!(reg.get("t", "erased", "d1").is_none());
         assert!(reg.get("t", "old", "d1").is_some());
         // Idempotent: a second run removes nothing more and still succeeds.
-        let again = replay(&reg, &sel, T0 + DAY_MS);
+        let again = replay(&reg, None, &sel, T0 + DAY_MS);
         assert_eq!((again.erased, again.devices_removed), (1, 0));
         // And the erased seat cannot enrol during the grace period.
         assert!(reg.register("t", "erased", "d3", key, false).is_err());
+
+        // With the GitHub store, the seat's GitHub state goes too.
+        let gh = tamma_brain_core::github::InMemoryGitHubStore::default();
+        let seat = tamma_brain_core::github::SeatRef::new(
+            &sel.selected[0].tenant_id,
+            &sel.selected[0].seat_id,
+        )
+        .expect("seat");
+        use tamma_brain_core::github::GitHubStore;
+        gh.bind_repo(1, 2, &seat, T0).expect("bind");
+        gh.push(&seat, "x", T0).expect("push");
+        let r = replay(&reg, Some(&gh), &sel, T0 + DAY_MS);
+        assert_eq!(r.failed, 0);
+        assert!(gh.repo_seats(1, 2, T0).expect("seats").is_empty());
+        assert!(gh.read(&seat, 0, 10, T0).expect("read").events.is_empty());
     }
 }

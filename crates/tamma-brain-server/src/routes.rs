@@ -85,7 +85,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(gh::PATH_INSTALL, get(github::routes::install))
         .route(gh::PATH_CALLBACK, get(github::routes::callback))
-        .route(gh::PATH_INSTALLATIONS, get(github::routes::installations))
+        .route(
+            gh::PATH_INSTALLATIONS,
+            get(github::routes::installations)
+                .post(github::routes::confirm)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .route(
             gh::PATH_BINDINGS,
             post(github::routes::bind)

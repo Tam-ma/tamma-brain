@@ -126,7 +126,8 @@ fn no_webhook_body_reaches_any_log() {
                     "issues",
                     &delivery(),
                     &big_body,
-                    Some("sha256=00".into()),
+                    // Well-formed (but wrong): the size limit is what refuses it.
+                    Some(format!("sha256={}", "0".repeat(64))),
                 )
                 .await,
             );

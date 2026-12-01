@@ -3,8 +3,10 @@
 //! | Key | Type | Purpose |
 //! |---|---|---|
 //! | `<p>:gh:dlv:<sha256 hex>` | string | webhook delivery id seen (`PX` 7 days) |
-//! | `<p>:gh:state:<sha256 hex>` | string | install `state` → `tenant/seat` (`PX` 10 min, taken with `GETDEL`) |
+//! | `<p>:gh:state:<sha256 hex>` | string | install `state` → JSON `InstallState` (`PX` 10 min) |
+//! | `<p>:gh:pending:<sha256 hex>` | string | confirmation ticket → JSON `PendingLink` (`PX` 10 min) |
 //! | `<p>:gh:inst:{<id>}:links` | hash | tenant → `seat|github_user_id|linked_at_ms` |
+//! | `<p>:gh:inst:{<id>}:allow:<tenant>` | set | repo ids the tenant's link allows |
 //! | `<p>:gh:inst:{<id>}:repos` | set | repo ids with bindings |
 //! | `<p>:gh:inst:{<id>}:repo:<repo>` | zset | `tenant/seat` scored by binding expiry |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:binds` | zset | `<installation>:<repo>` scored by expiry (reverse index) |
@@ -13,6 +15,12 @@
 //! | `<p>:gh:seat:{<tenant>/<seat>}:q` | list | `<seq> <at_ms> <event json>`, oldest first |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:seq` | string | last `seq` |
 //! | `<p>:gh:seat:{<tenant>/<seat>}:gap` | string | highest dropped, unacknowledged `seq` |
+//!
+//! Every operation is safe to retry after an ambiguous failure (the pool
+//! retries once on a transport error): a delivery id is claimed with a
+//! per-call nonce, a state or ticket is taken by marking it with the
+//! caller's nonce, and a push that already landed is recognised by its
+//! payload (which names the delivery).
 //!
 //! Queue updates are single Lua scripts over one seat's keys (one hash tag).
 //! Binding updates touch an installation's keys and a seat's keys, which
@@ -25,8 +33,8 @@ use std::sync::Arc;
 use redis::{Commands, Script, Value};
 use tamma_brain_core::{
     github::{
-        GitHubStore, InstallationLink, QueueLimits, QueueRead, Queued, SeatRef, BINDING_TTL_MS,
-        DELIVERY_TTL_MS, STATE_TTL_MS,
+        GitHubStore, InstallState, InstallationLink, PendingLink, QueueLimits, QueueRead, Queued,
+        SeatRef, BINDING_TTL_MS, DELIVERY_TTL_MS, PENDING_TTL_MS, STATE_TTL_MS,
     },
     util::sha256,
     CoreError, CoreResult,
@@ -41,6 +49,11 @@ use crate::{log_err, RedisShared};
 ///
 /// Returns the new `seq` (decimal string).
 pub const QUEUE_PUSH: &str = r#"
+local tail = redis.call('LRANGE', KEYS[1], -5, -1)
+for i = #tail, 1, -1 do
+  local s, rest = string.match(tail[i], '^(%d+) %d+ (.*)$')
+  if rest == ARGV[1] then return s end
+end
 local now = tonumber(ARGV[2])
 local cap = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
@@ -75,6 +88,26 @@ elseif redis.call('EXISTS', KEYS[3]) == 1 then
 end
 redis.call('PEXPIRE', KEYS[1], ttl)
 return seqs
+"#;
+
+/// Take a single-use value, retry-safe.
+///
+/// * `KEYS[1]` the value's key
+/// * `ARGV[1]` the caller's nonce
+///
+/// The first call marks the value as taken by its nonce (kept a minute) and
+/// returns it; a retry with the same nonce gets it again; anyone else gets
+/// nil.
+pub const TAKE_ONCE: &str = r#"
+local v = redis.call('GET', KEYS[1])
+if not v then return false end
+local n, rest = string.match(v, '^taken|([^|]*)|(.*)$')
+if n then
+  if n == ARGV[1] then return rest end
+  return false
+end
+redis.call('SET', KEYS[1], 'taken|' .. ARGV[1] .. '|' .. v, 'PX', 60000)
+return v
 "#;
 
 /// Acknowledge up to a cursor, drop expired events, read the oldest.
@@ -130,6 +163,7 @@ pub struct RedisGitHubStore {
     limits: QueueLimits,
     push: Script,
     read: Script,
+    take_once: Script,
 }
 
 impl std::fmt::Debug for RedisGitHubStore {
@@ -150,6 +184,7 @@ impl RedisGitHubStore {
             limits,
             push: Script::new(QUEUE_PUSH),
             read: Script::new(QUEUE_READ),
+            take_once: Script::new(TAKE_ONCE),
         }
     }
 
@@ -159,6 +194,25 @@ impl RedisGitHubStore {
 
     fn inst_links(&self, inst: u64) -> String {
         format!("{}:gh:inst:{{{inst}}}:links", self.p())
+    }
+
+    fn inst_allow(&self, inst: u64, tenant: &str) -> String {
+        format!("{}:gh:inst:{{{inst}}}:allow:{tenant}", self.p())
+    }
+
+    fn take<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &'static str,
+        key: &str,
+    ) -> CoreResult<Option<T>> {
+        let nonce = hex::encode(rand_nonce());
+        let raw = self.run(op, |c| {
+            self.take_once
+                .key(key)
+                .arg(&nonce)
+                .invoke::<Option<String>>(c)
+        })?;
+        Ok(raw.and_then(|v| serde_json::from_str(&v).ok()))
     }
 
     fn inst_repos(&self, inst: u64) -> String {
@@ -221,6 +275,14 @@ impl RedisGitHubStore {
     }
 }
 
+/// 16 random bytes from the OS (no `rand` dependency in this crate).
+fn rand_nonce() -> [u8; 16] {
+    let mut b = [0u8; 16];
+    let id = uuid::Uuid::new_v4();
+    b.copy_from_slice(id.as_bytes());
+    b
+}
+
 fn parse_link(raw: &str, tenant: &str) -> Option<SeatRef> {
     SeatRef::new(tenant, raw.split('|').next()?).ok()
 }
@@ -232,16 +294,22 @@ impl GitHubStore for RedisGitHubStore {
             self.p(),
             hex::encode(sha256(&[delivery_id.as_bytes()]))
         );
+        let nonce = hex::encode(rand_nonce());
         self.run("github.first_delivery", |c| {
-            redis::cmd("SET")
+            let set: Option<String> = redis::cmd("SET")
                 .arg(&key)
-                .arg(1)
+                .arg(&nonce)
                 .arg("NX")
                 .arg("PX")
                 .arg(DELIVERY_TTL_MS)
-                .query::<Option<String>>(c)
+                .query(c)?;
+            if set.is_some() {
+                return Ok(true);
+            }
+            // A retry after our own SET landed still counts as first.
+            let cur: Option<String> = c.get(&key)?;
+            Ok(cur.as_deref() == Some(nonce.as_str()))
         })
-        .map(|r| r.is_some())
     }
 
     fn forget_delivery(&self, delivery_id: &str) -> CoreResult<()> {
@@ -254,24 +322,59 @@ impl GitHubStore for RedisGitHubStore {
             .map(|_| ())
     }
 
-    fn put_state(&self, state_sha256: &[u8; 32], seat: &SeatRef, _now_ms: u64) -> CoreResult<()> {
+    fn put_state(
+        &self,
+        state_sha256: &[u8; 32],
+        state: &InstallState,
+        _now_ms: u64,
+    ) -> CoreResult<()> {
         let key = format!("{}:gh:state:{}", self.p(), hex::encode(state_sha256));
+        let value = serde_json::to_string(state).map_err(|e| CoreError::Internal(e.to_string()))?;
         self.run("github.put_state", |c| {
             redis::cmd("SET")
                 .arg(&key)
-                .arg(seat.key())
+                .arg(&value)
                 .arg("PX")
                 .arg(STATE_TTL_MS)
                 .query::<()>(c)
         })
     }
 
-    fn take_state(&self, state_sha256: &[u8; 32], _now_ms: u64) -> CoreResult<Option<SeatRef>> {
+    fn take_state(
+        &self,
+        state_sha256: &[u8; 32],
+        _now_ms: u64,
+    ) -> CoreResult<Option<InstallState>> {
         let key = format!("{}:gh:state:{}", self.p(), hex::encode(state_sha256));
-        let raw = self.run("github.take_state", |c| {
-            redis::cmd("GETDEL").arg(&key).query::<Option<String>>(c)
-        })?;
-        Ok(raw.as_deref().and_then(SeatRef::parse))
+        self.take("github.take_state", &key)
+    }
+
+    fn put_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        pending: &PendingLink,
+        _now_ms: u64,
+    ) -> CoreResult<()> {
+        let key = format!("{}:gh:pending:{}", self.p(), hex::encode(ticket_sha256));
+        let value =
+            serde_json::to_string(pending).map_err(|e| CoreError::Internal(e.to_string()))?;
+        self.run("github.put_pending", |c| {
+            redis::cmd("SET")
+                .arg(&key)
+                .arg(&value)
+                .arg("PX")
+                .arg(PENDING_TTL_MS)
+                .query::<()>(c)
+        })
+    }
+
+    fn take_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        _now_ms: u64,
+    ) -> CoreResult<Option<PendingLink>> {
+        let key = format!("{}:gh:pending:{}", self.p(), hex::encode(ticket_sha256));
+        self.take("github.take_pending", &key)
     }
 
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()> {
@@ -281,7 +384,13 @@ impl GitHubStore for RedisGitHubStore {
         );
         let links = self.inst_links(installation_id);
         let seat_links = self.seat(&link.seat).links;
+        let allow = self.inst_allow(installation_id, &link.seat.tenant_id);
         self.run("github.link_installation", |c| {
+            // Replace the allowed repo list (DEL + SADD are idempotent).
+            let _: i64 = c.del(&allow)?;
+            for chunk in link.repo_ids.chunks(500) {
+                let _: i64 = c.sadd(&allow, chunk)?;
+            }
             let prev: Option<String> = c.hget(&links, &link.seat.tenant_id)?;
             let _: i64 = c.hset(&links, &link.seat.tenant_id, &value)?;
             let _: i64 = c.sadd(&seat_links, installation_id)?;
@@ -317,22 +426,44 @@ impl GitHubStore for RedisGitHubStore {
 
     fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>> {
         let links = self.inst_links(installation_id);
-        let raw: Vec<(String, String)> =
-            self.run("github.installation_links", |c| c.hgetall(&links))?;
-        let mut v: Vec<InstallationLink> = raw
-            .iter()
-            .filter_map(|(tenant, value)| {
+        let mut v: Vec<InstallationLink> = self.run("github.installation_links", |c| {
+            let raw: Vec<(String, String)> = c.hgetall(&links)?;
+            let mut out = Vec::new();
+            for (tenant, value) in raw {
                 let mut parts = value.split('|');
-                let seat = SeatRef::new(tenant, parts.next()?).ok()?;
-                Some(InstallationLink {
+                let parsed = (|| {
+                    let seat = SeatRef::new(&tenant, parts.next()?).ok()?;
+                    Some((
+                        seat,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                    ))
+                })();
+                let Some((seat, github_user_id, linked_at_ms)) = parsed else {
+                    continue;
+                };
+                let mut repo_ids: Vec<u64> =
+                    c.smembers(self.inst_allow(installation_id, &tenant))?;
+                repo_ids.sort_unstable();
+                out.push(InstallationLink {
                     seat,
-                    github_user_id: parts.next()?.parse().ok()?,
-                    linked_at_ms: parts.next()?.parse().ok()?,
-                })
-            })
-            .collect();
+                    github_user_id,
+                    linked_at_ms,
+                    repo_ids,
+                });
+            }
+            Ok(out)
+        })?;
         v.sort_by(|a, b| a.seat.cmp(&b.seat));
         Ok(v)
+    }
+
+    fn link_allows(&self, installation_id: u64, tenant_id: &str, repo_id: u64) -> CoreResult<bool> {
+        let links = self.inst_links(installation_id);
+        let allow = self.inst_allow(installation_id, tenant_id);
+        self.run("github.link_allows", |c| {
+            Ok(c.hexists(&links, tenant_id)? && c.sismember(&allow, repo_id)?)
+        })
     }
 
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool> {
@@ -402,9 +533,16 @@ impl GitHubStore for RedisGitHubStore {
     }
 
     fn remove_repos(&self, installation_id: u64, repo_ids: &[u64]) -> CoreResult<()> {
+        let links = self.inst_links(installation_id);
         self.run("github.remove_repos", |c| {
             for r in repo_ids {
                 self.drop_repo(c, installation_id, *r)?;
+            }
+            let tenants: Vec<String> = c.hkeys(&links)?;
+            for t in tenants {
+                for chunk in repo_ids.chunks(500) {
+                    let _: i64 = c.srem(self.inst_allow(installation_id, &t), chunk)?;
+                }
             }
             Ok(())
         })
@@ -419,6 +557,9 @@ impl GitHubStore for RedisGitHubStore {
                 self.drop_repo(c, installation_id, r)?;
             }
             let l: Vec<(String, String)> = c.hgetall(&links)?;
+            for (t, _) in &l {
+                let _: i64 = c.del(self.inst_allow(installation_id, t))?;
+            }
             for seat in l.iter().filter_map(|(t, v)| parse_link(v, t)) {
                 let _: i64 = c.srem(self.seat(&seat).links, installation_id)?;
                 let _: i64 = c.srem(self.tenant_insts(&seat.tenant_id), installation_id)?;
@@ -516,6 +657,7 @@ impl GitHubStore for RedisGitHubStore {
                     .is_some_and(|s| &s == seat)
                 {
                     let _: i64 = c.hdel(&links, &seat.tenant_id)?;
+                    let _: i64 = c.del(self.inst_allow(inst, &seat.tenant_id))?;
                     let _: i64 = c.srem(self.tenant_insts(&seat.tenant_id), inst)?;
                 }
             }

@@ -66,6 +66,8 @@ pub struct Fake {
     pub calls: Arc<Mutex<Calls>>,
     /// Installations the user can access.
     pub user_installations: Arc<Mutex<Vec<u64>>>,
+    /// Repos of `INSTALLATION` the user can access.
+    pub user_repos: Arc<Mutex<Vec<u64>>>,
     pub public: RsaPublicKey,
 }
 
@@ -124,6 +126,23 @@ pub async fn user(h: HeaderMap) -> Response {
     Json(json!({"id": GITHUB_USER, "login": "octo"})).into_response()
 }
 
+pub async fn user_installation_repos(
+    State(f): State<Fake>,
+    Path(inst): Path<u64>,
+    h: HeaderMap,
+) -> Response {
+    if bearer(&h) != USER_TOKEN {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ids = if inst == INSTALLATION {
+        f.user_repos.lock().expect("lock").clone()
+    } else {
+        vec![900]
+    };
+    Json(json!({"total_count": ids.len(), "repositories": ids.iter().map(|i| json!({"id": i, "name": CANARY})).collect::<Vec<_>>()}))
+        .into_response()
+}
+
 pub async fn user_installations(State(f): State<Fake>, h: HeaderMap) -> Response {
     if bearer(&h) != USER_TOKEN {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -180,12 +199,17 @@ pub async fn spawn_fake() -> (Fake, String) {
     let fake = Fake {
         calls: Arc::default(),
         user_installations: Arc::new(Mutex::new(vec![7, INSTALLATION])),
+        user_repos: Arc::new(Mutex::new(vec![REPO, REPO_2])),
         public: RsaPublicKey::from(rsa_key()),
     };
     let app = Router::new()
         .route("/login/oauth/access_token", post(oauth))
         .route("/user", get(user))
         .route("/user/installations", get(user_installations))
+        .route(
+            "/user/installations/{id}/repositories",
+            get(user_installation_repos),
+        )
         .route("/applications/{cid}/token", delete(revoke_user))
         .route("/app", get(app))
         .route("/app/installations/{id}/access_tokens", post(access_tokens))
@@ -313,19 +337,61 @@ pub async fn seat_delete(c: &Client<'_>, path_and_query: &str) -> Resp {
 }
 
 /// Run the install flow for `c`; returns the callback answer.
-pub async fn connect(c: &Client<'_>, code: &str, installation: u64) -> Resp {
-    let r = seat_get(c, "/v2/github/install", true).await;
+/// Loopback port the tests pretend Desktop listens on.
+pub const PORT: u16 = 45_678;
+
+/// `GET /v2/github/install` (with the loopback port, or without); returns
+/// the `state`.
+pub async fn start(c: &Client<'_>, port: Option<u16>) -> String {
+    let path = match port {
+        Some(p) => format!("/v2/github/install?port={p}"),
+        None => "/v2/github/install".to_string(),
+    };
+    let r = seat_get(c, &path, true).await;
     assert_eq!(r.status, StatusCode::OK, "install: {}", r.body);
     let url = r.body["install_url"].as_str().expect("url").to_string();
     assert!(
         url.contains("/apps/tamma-desktop-test/installations/new?state="),
         "{url}"
     );
-    let state = url.split("state=").nth(1).expect("state").to_string();
-    c.h.get(&format!(
+    url.split("state=").nth(1).expect("state").to_string()
+}
+
+/// GitHub's redirect to the callback.
+pub async fn callback(h: &Harness, code: &str, installation: u64, state: &str) -> Resp {
+    h.get(&format!(
         "/v2/github/callback?code={code}&installation_id={installation}&setup_action=install&state={state}"
     ))
     .await
+}
+
+/// The ticket from a callback answer: the loopback redirect's query, or the
+/// code on the page.
+pub fn ticket_of(r: &Resp) -> Option<String> {
+    if let Some(loc) = r.headers.get("location").and_then(|v| v.to_str().ok()) {
+        let prefix = format!("http://127.0.0.1:{PORT}/github/linked?ticket=");
+        return loc.strip_prefix(&prefix).map(str::to_string);
+    }
+    let page = String::from_utf8_lossy(&r.raw);
+    let start = page.find("<code>")? + 6;
+    let end = page[start..].find("</code>")? + start;
+    Some(page[start..end].to_string())
+}
+
+pub async fn confirm(c: &Client<'_>, ticket: &str) -> Resp {
+    c.post("/v2/github/installations", json!({"ticket": ticket}))
+        .await
+}
+
+/// The whole install flow for `c` through the loopback redirect. Returns
+/// the confirmation answer, or the callback answer if it gave no ticket.
+pub async fn connect(c: &Client<'_>, code: &str, installation: u64) -> Resp {
+    let state = start(c, Some(PORT)).await;
+    let r = callback(c.h, code, installation, &state).await;
+    match ticket_of(&r) {
+        Some(t) => confirm(c, &t).await,
+        None => r,
+    }
 }
 
 pub async fn bind(c: &Client<'_>, inst: u64, repo: u64) -> Resp {

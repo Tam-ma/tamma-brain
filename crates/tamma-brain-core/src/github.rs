@@ -27,10 +27,14 @@ use std::{
     sync::Mutex,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{util::is_valid_id, CoreError, CoreResult};
 
 /// Install `state` nonces live this long.
 pub const STATE_TTL_MS: u64 = 10 * 60_000;
+/// A verified install waits this long for Desktop to confirm it.
+pub const PENDING_TTL_MS: u64 = 10 * 60_000;
 /// Webhook delivery ids are remembered this long (GitHub can redeliver a
 /// delivery by hand for 3 days).
 pub const DELIVERY_TTL_MS: u64 = 7 * 24 * 3_600_000;
@@ -40,7 +44,7 @@ pub const DELIVERY_TTL_MS: u64 = 7 * 24 * 3_600_000;
 pub const BINDING_TTL_MS: u64 = 30 * 24 * 3_600_000;
 
 /// A seat: tenant id + seat id (both pass [`is_valid_id`]).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SeatRef {
     pub tenant_id: String,
     pub seat_id: String,
@@ -76,6 +80,29 @@ pub struct InstallationLink {
     /// Numeric GitHub user id of the installer.
     pub github_user_id: u64,
     pub linked_at_ms: u64,
+    /// Repos of the installation that GitHub user could access when linking
+    /// (or at the last "Redirect on update"). Seats of the tenant can bind
+    /// only these: an outside collaborator on one repo of an org installation
+    /// does not get the org's other repos.
+    pub repo_ids: Vec<u64>,
+}
+
+/// What an install `state` was minted for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallState {
+    pub seat: SeatRef,
+    /// Desktop's loopback port, to hand the confirmation ticket back to it.
+    pub return_port: Option<u16>,
+}
+
+/// A verified install waiting for the seat that started it to confirm it
+/// (with the ticket only that Desktop received).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLink {
+    pub seat: SeatRef,
+    pub installation_id: u64,
+    pub github_user_id: u64,
+    pub repo_ids: Vec<u64>,
 }
 
 /// One queued event: its sequence number and the reduced event (JSON).
@@ -123,14 +150,38 @@ pub trait GitHubStore: Send + Sync {
     fn forget_delivery(&self, delivery_id: &str) -> CoreResult<()>;
 
     /// Store an install `state` (by its SHA-256) for [`STATE_TTL_MS`].
-    fn put_state(&self, state_sha256: &[u8; 32], seat: &SeatRef, now_ms: u64) -> CoreResult<()>;
-    /// Consume an install `state`: the seat it was minted for, once.
-    fn take_state(&self, state_sha256: &[u8; 32], now_ms: u64) -> CoreResult<Option<SeatRef>>;
+    fn put_state(
+        &self,
+        state_sha256: &[u8; 32],
+        state: &InstallState,
+        now_ms: u64,
+    ) -> CoreResult<()>;
+    /// Consume an install `state`, once. Safe to retry after an ambiguous
+    /// failure (the same call still gets it).
+    fn take_state(&self, state_sha256: &[u8; 32], now_ms: u64) -> CoreResult<Option<InstallState>>;
 
-    /// Link an installation to a tenant (replaces that tenant's earlier link).
+    /// Store a verified install (by its ticket's SHA-256) for
+    /// [`PENDING_TTL_MS`].
+    fn put_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        pending: &PendingLink,
+        now_ms: u64,
+    ) -> CoreResult<()>;
+    /// Consume a pending install, once (retry-safe like [`Self::take_state`]).
+    fn take_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        now_ms: u64,
+    ) -> CoreResult<Option<PendingLink>>;
+
+    /// Link an installation to a tenant (replaces that tenant's earlier link,
+    /// including its repo list).
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()>;
     /// Whether `tenant_id` linked `installation_id`.
     fn is_linked(&self, installation_id: u64, tenant_id: &str) -> CoreResult<bool>;
+    /// Whether the tenant's link to the installation allows `repo_id`.
+    fn link_allows(&self, installation_id: u64, tenant_id: &str, repo_id: u64) -> CoreResult<bool>;
     /// Every tenant's link to the installation.
     fn installation_links(&self, installation_id: u64) -> CoreResult<Vec<InstallationLink>>;
     /// Installations linked to a tenant, ascending.
@@ -157,7 +208,8 @@ pub trait GitHubStore: Send + Sync {
     /// Every seat with a live binding to any repo of the installation, plus
     /// every seat that linked it.
     fn installation_seats(&self, installation_id: u64, now_ms: u64) -> CoreResult<Vec<SeatRef>>;
-    /// Remove every binding of these repos (they left the installation).
+    /// Remove every binding of these repos, and drop them from every link's
+    /// repo list (they left the installation).
     fn remove_repos(&self, installation_id: u64, repo_ids: &[u64]) -> CoreResult<()>;
     /// Remove the installation: its tenant links and every repo binding.
     fn remove_installation(&self, installation_id: u64) -> CoreResult<()>;
@@ -206,7 +258,8 @@ impl SeatQueue {
 #[derive(Default)]
 struct Mem {
     deliveries: HashMap<String, u64>,
-    states: HashMap<[u8; 32], (SeatRef, u64)>,
+    states: HashMap<[u8; 32], (InstallState, u64)>,
+    pendings: HashMap<[u8; 32], (PendingLink, u64)>,
     /// installation → tenant → link
     links: HashMap<u64, HashMap<String, InstallationLink>>,
     /// installation → repo → seat → binding expiry
@@ -258,14 +311,19 @@ impl GitHubStore for InMemoryGitHubStore {
         Ok(())
     }
 
-    fn put_state(&self, state_sha256: &[u8; 32], seat: &SeatRef, now_ms: u64) -> CoreResult<()> {
+    fn put_state(
+        &self,
+        state_sha256: &[u8; 32],
+        state: &InstallState,
+        now_ms: u64,
+    ) -> CoreResult<()> {
         self.mem()
             .states
-            .insert(*state_sha256, (seat.clone(), now_ms + STATE_TTL_MS));
+            .insert(*state_sha256, (state.clone(), now_ms + STATE_TTL_MS));
         Ok(())
     }
 
-    fn take_state(&self, state_sha256: &[u8; 32], now_ms: u64) -> CoreResult<Option<SeatRef>> {
+    fn take_state(&self, state_sha256: &[u8; 32], now_ms: u64) -> CoreResult<Option<InstallState>> {
         Ok(self
             .mem()
             .states
@@ -274,13 +332,50 @@ impl GitHubStore for InMemoryGitHubStore {
             .map(|(s, _)| s))
     }
 
+    fn put_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        pending: &PendingLink,
+        now_ms: u64,
+    ) -> CoreResult<()> {
+        self.mem()
+            .pendings
+            .insert(*ticket_sha256, (pending.clone(), now_ms + PENDING_TTL_MS));
+        Ok(())
+    }
+
+    fn take_pending(
+        &self,
+        ticket_sha256: &[u8; 32],
+        now_ms: u64,
+    ) -> CoreResult<Option<PendingLink>> {
+        Ok(self
+            .mem()
+            .pendings
+            .remove(ticket_sha256)
+            .filter(|(_, exp)| *exp > now_ms)
+            .map(|(p, _)| p))
+    }
+
     fn link_installation(&self, installation_id: u64, link: &InstallationLink) -> CoreResult<()> {
+        let mut link = link.clone();
+        link.repo_ids.sort_unstable();
+        link.repo_ids.dedup();
         self.mem()
             .links
             .entry(installation_id)
             .or_default()
-            .insert(link.seat.tenant_id.clone(), link.clone());
+            .insert(link.seat.tenant_id.clone(), link);
         Ok(())
+    }
+
+    fn link_allows(&self, installation_id: u64, tenant_id: &str, repo_id: u64) -> CoreResult<bool> {
+        Ok(self
+            .mem()
+            .links
+            .get(&installation_id)
+            .and_then(|l| l.get(tenant_id))
+            .is_some_and(|l| l.repo_ids.binary_search(&repo_id).is_ok()))
     }
 
     fn tenant_installations(&self, tenant_id: &str) -> CoreResult<Vec<u64>> {
@@ -393,6 +488,11 @@ impl GitHubStore for InMemoryGitHubStore {
                 m.repos.remove(&installation_id);
             }
         }
+        if let Some(links) = m.links.get_mut(&installation_id) {
+            for l in links.values_mut() {
+                l.repo_ids.retain(|r| !repo_ids.contains(r));
+            }
+        }
         Ok(())
     }
 
@@ -467,16 +567,18 @@ impl GitHubStore for InMemoryGitHubStore {
             links.retain(|_, l| &l.seat != seat);
         }
         m.links.retain(|_, l| !l.is_empty());
-        m.states.retain(|_, (s, _)| s != seat);
+        m.states.retain(|_, (s, _)| &s.seat != seat);
+        m.pendings.retain(|_, (p, _)| &p.seat != seat);
         Ok(())
     }
 
     fn purge_expired(&self, now_ms: u64) -> usize {
         let ttl = self.limits.ttl_ms;
         let mut m = self.mem();
-        let before = m.deliveries.len() + m.states.len() + m.queues.len();
+        let before = m.deliveries.len() + m.states.len() + m.pendings.len() + m.queues.len();
         m.deliveries.retain(|_, exp| *exp > now_ms);
         m.states.retain(|_, (_, exp)| *exp > now_ms);
+        m.pendings.retain(|_, (_, exp)| *exp > now_ms);
         // An idle queue expires whole, as its Redis keys do.
         m.queues
             .retain(|_, q| q.touched_ms.saturating_add(ttl) > now_ms);
@@ -487,7 +589,7 @@ impl GitHubStore for InMemoryGitHubStore {
             repos.retain(|_, s| !s.is_empty());
         }
         m.repos.retain(|_, r| !r.is_empty());
-        before - (m.deliveries.len() + m.states.len() + m.queues.len())
+        before - (m.deliveries.len() + m.states.len() + m.pendings.len() + m.queues.len())
     }
 }
 
@@ -509,12 +611,25 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
     store.forget_delivery(&d).expect("forget");
     assert!(store.first_delivery(&d, now + 2).expect("delivery"));
 
-    // States are single-use.
+    // States and pending links are single-use.
     let st = [7u8; 32];
-    store.put_state(&st, &s1, now).expect("state");
-    assert_eq!(store.take_state(&st, now).expect("take"), Some(s1.clone()));
+    let state = InstallState {
+        seat: s1.clone(),
+        return_port: Some(43_210),
+    };
+    store.put_state(&st, &state, now).expect("state");
+    assert_eq!(store.take_state(&st, now).expect("take"), Some(state));
     assert_eq!(store.take_state(&st, now).expect("take"), None);
     assert_eq!(store.take_state(&[8u8; 32], now).expect("take"), None);
+    let pending = PendingLink {
+        seat: s1.clone(),
+        installation_id: 1,
+        github_user_id: 2,
+        repo_ids: vec![3, 4],
+    };
+    store.put_pending(&st, &pending, now).expect("pending");
+    assert_eq!(store.take_pending(&st, now).expect("take"), Some(pending));
+    assert_eq!(store.take_pending(&st, now).expect("take"), None);
 
     // Links are per tenant.
     let inst = 4_242;
@@ -526,6 +641,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
                 seat: s1.clone(),
                 github_user_id: 99,
                 linked_at_ms: now,
+                repo_ids: vec![2, 1, 9, 1],
             },
         )
         .expect("link");
@@ -537,6 +653,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
             seat: s1.clone(),
             github_user_id: 99,
             linked_at_ms: now,
+            repo_ids: vec![1, 2, 9],
         }]
     );
     assert!(store
@@ -551,6 +668,10 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .tenant_installations("t-other")
         .expect("insts")
         .is_empty());
+    // The link's repo list (sorted, deduplicated) decides what may be bound.
+    assert!(store.link_allows(inst, "t-conf", 9).expect("allows"));
+    assert!(!store.link_allows(inst, "t-conf", 3).expect("allows"));
+    assert!(!store.link_allows(inst, "t-other", 9).expect("allows"));
 
     // Repo bindings.
     store.bind_repo(inst, 1, &s1, now).expect("bind");
@@ -585,6 +706,8 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
     all.sort();
     assert_eq!(all, vec![s1.clone(), s2.clone()]);
     store.remove_repos(inst, &[2]).expect("remove");
+    assert!(!store.link_allows(inst, "t-conf", 2).expect("allows"));
+    assert!(store.link_allows(inst, "t-conf", 1).expect("allows"));
     assert!(store.repo_seats(inst, 2, now).expect("seats").is_empty());
     assert_eq!(
         store.repo_seats(inst, 1, now).expect("seats"),
@@ -681,6 +804,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
                 seat: s1.clone(),
                 github_user_id: 99,
                 linked_at_ms: later,
+                repo_ids: vec![5],
             },
         )
         .expect("link");
@@ -727,7 +851,15 @@ mod tests {
     fn states_and_deliveries_expire() {
         let s = InMemoryGitHubStore::default();
         let seat = SeatRef::new("t", "s").expect("seat");
-        s.put_state(&[1; 32], &seat, NOW).expect("put");
+        s.put_state(
+            &[1; 32],
+            &InstallState {
+                seat,
+                return_port: None,
+            },
+            NOW,
+        )
+        .expect("put");
         assert_eq!(
             s.take_state(&[1; 32], NOW + STATE_TTL_MS).expect("take"),
             None

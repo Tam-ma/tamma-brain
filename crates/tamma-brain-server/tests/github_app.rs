@@ -150,14 +150,48 @@ async fn install_link_bind_and_receive_ids_only() {
         StatusCode::FORBIDDEN
     );
 
-    let r = connect(&a, "good", INSTALLATION).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
-    assert!(text(&r).contains("GitHub connected"));
-    assert_eq!(r.headers["referrer-policy"], "no-referrer");
-    assert_eq!(r.headers["cache-control"], "no-store");
+    // The callback links nothing: it redirects the ticket to Desktop's
+    // loopback port, privately.
+    let state = start(&a, Some(PORT)).await;
+    let cb = callback(&h, "good", INSTALLATION, &state).await;
+    assert_eq!(cb.status, StatusCode::FOUND, "{}", text(&cb));
+    assert_eq!(cb.headers["referrer-policy"], "no-referrer");
+    assert_eq!(cb.headers["cache-control"], "no-store");
+    let ticket = ticket_of(&cb).expect("ticket");
+    assert_eq!(
+        bind(&a, INSTALLATION, REPO).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        seat_get(&a, "/v2/github/installations", false).await.body["installation_ids"],
+        json!([])
+    );
+    // Only the seat that started the flow can confirm, once.
+    assert_eq!(
+        confirm(&outsider, &ticket).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        confirm(&a, &ticket).await.status,
+        StatusCode::NOT_FOUND,
+        "the ticket was spent"
+    );
+    let state = start(&a, Some(PORT)).await;
+    let ticket = ticket_of(&callback(&h, "good", INSTALLATION, &state).await).expect("ticket");
+    assert_eq!(
+        confirm(&b, &ticket).await.status,
+        StatusCode::FORBIDDEN,
+        "another seat of the tenant"
+    );
+    let state = start(&a, Some(PORT)).await;
+    let ticket = ticket_of(&callback(&h, "good", INSTALLATION, &state).await).expect("ticket");
+    let r = confirm(&a, &ticket.to_lowercase().replace('-', " ")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["installation_id"], json!(INSTALLATION));
+    assert_eq!(r.body["repo_ids"], json!([REPO, REPO_2]));
     assert_eq!(
         fake.calls.lock().expect("lock").revoked_user_tokens,
-        vec![USER_TOKEN.to_string()],
+        vec![USER_TOKEN.to_string(); 3],
         "the user token is revoked right after the check"
     );
 
@@ -197,7 +231,8 @@ async fn install_link_bind_and_receive_ids_only() {
     {
         let calls = fake.calls.lock().expect("lock");
         assert_eq!(calls.bad_jwts, 0);
-        assert_eq!(calls.installation_tokens, 3);
+        // 9_999 is not among the user's repos: refused before calling GitHub.
+        assert_eq!(calls.installation_tokens, 2);
         assert_eq!(calls.revoked_installation_tokens, 2);
     }
 
@@ -549,7 +584,11 @@ async fn redirect_on_update_never_links_without_a_state() {
     let r = h.get(&update(7, "good")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
     assert!(text(&r).contains("Connect from Tamma Desktop"));
-    assert_eq!(revoked(), 1, "the user token is revoked");
+    assert_eq!(
+        revoked(),
+        0,
+        "no link to update: GitHub is not called at all"
+    );
     let store = h.state.github.store();
     assert!(!store.is_linked(7, "t1").expect("linked"));
     assert!(store.installation_links(7).expect("links").is_empty());
@@ -568,7 +607,7 @@ async fn redirect_on_update_never_links_without_a_state() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].seat, before[0].seat);
     assert_eq!(after[0].linked_at_ms, before[0].linked_at_ms + 5_000);
-    assert_eq!(revoked(), 3);
+    assert_eq!(revoked(), 2, "connect + update, each revoked");
 
     // A user who cannot access the installation, a bad code, no code:
     // nothing changes.
@@ -599,4 +638,114 @@ async fn redirect_on_update_never_links_without_a_state() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(text(&r).contains("Connect from Tamma Desktop"));
+}
+
+/// An attacker who gets a victim to finish the attacker's install link
+/// cannot attach the victim's installation: the ticket reaches only the
+/// victim's browser (code page) or the victim's own loopback port.
+#[tokio::test]
+async fn a_victim_finishing_an_attackers_link_attaches_nothing() {
+    let (h, _) = harness().await;
+    let attacker = h.client("t-evil", "s-evil").await;
+    let victim = h.client("t-victim", "s-victim").await;
+
+    // No port: the ticket is a code shown on the (victim's) page.
+    let state = start(&attacker, None).await;
+    let r = callback(&h, "good", INSTALLATION, &state).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    assert!(text(&r).contains("Enter this code in Tamma Desktop"));
+    assert_eq!(r.headers["referrer-policy"], "no-referrer");
+    let ticket = ticket_of(&r).expect("code");
+    // The attacker does not have the code; guessing finds nothing.
+    for guess in ["00000-00000", "ZZZZZ-ZZZZZ"] {
+        assert_eq!(
+            confirm(&attacker, guess).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // The victim's own Desktop cannot use it either (it was started by the
+    // attacker's seat), and the attempt spends it.
+    assert_eq!(
+        confirm(&victim, &ticket).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        confirm(&attacker, &ticket).await.status,
+        StatusCode::NOT_FOUND
+    );
+    for c in [&attacker, &victim] {
+        let r = seat_get(c, "/v2/github/installations", false).await;
+        assert_eq!(r.body["installation_ids"], json!([]));
+    }
+    assert_eq!(
+        bind(&attacker, INSTALLATION, REPO).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // The legitimate flow through the code page works.
+    let state = start(&victim, None).await;
+    let ticket = ticket_of(&callback(&h, "good", INSTALLATION, &state).await).expect("code");
+    assert_eq!(confirm(&victim, &ticket).await.status, StatusCode::OK);
+    assert_eq!(
+        bind(&victim, INSTALLATION, REPO).await.status,
+        StatusCode::CREATED
+    );
+}
+
+/// An outside collaborator on one repo of an org installation can link it,
+/// but can bind only the repos their GitHub account can access.
+#[tokio::test]
+async fn only_repos_the_linking_user_can_access_can_be_bound() {
+    let (h, fake) = harness().await;
+    *fake.user_repos.lock().expect("lock") = vec![REPO];
+    let a = h.client("t1", "s1").await;
+    let r = connect(&a, "good", INSTALLATION).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["repo_ids"], json!([REPO]));
+    assert_eq!(
+        bind(&a, INSTALLATION, REPO).await.status,
+        StatusCode::CREATED
+    );
+    let r = bind(&a, INSTALLATION, REPO_2).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // Access granted later is picked up by "Redirect on update".
+    *fake.user_repos.lock().expect("lock") = vec![REPO, REPO_2];
+    let r = h
+        .get(&format!(
+            "/v2/github/callback?code=good&installation_id={INSTALLATION}&setup_action=update"
+        ))
+        .await;
+    assert!(text(&r).contains("Updated"), "{}", text(&r));
+    assert_eq!(
+        bind(&a, INSTALLATION, REPO_2).await.status,
+        StatusCode::CREATED
+    );
+
+    // A repo removed from the installation leaves the link's list too.
+    hook(
+        &h,
+        "installation_repositories",
+        &delivery(),
+        &json!({"action": "removed", "installation": {"id": INSTALLATION},
+                "repositories_added": [], "repositories_removed": [{"id": REPO_2}]}),
+    )
+    .await;
+    assert_eq!(
+        bind(&a, INSTALLATION, REPO_2).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn malformed_callback_queries_get_the_private_page() {
+    let (h, _) = harness().await;
+    let r = h.get("/v2/github/callback?code=a&code=b&state=s").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(text(&r).contains("Couldn't confirm this installation"));
+    assert_eq!(r.headers["referrer-policy"], "no-referrer");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    // The webhook refuses a missing signature before reading any body.
+    let r = hook_raw(&h, "issues", &delivery(), b"{}", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }

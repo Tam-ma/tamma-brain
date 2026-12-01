@@ -9,8 +9,9 @@
 //! | Method | Path | Auth |
 //! |---|---|---|
 //! | `POST` | `/v2/github/webhook` | GitHub HMAC (`X-Hub-Signature-256`) |
-//! | `GET` | `/v2/github/install` | seat bearer + device DPoP |
+//! | `GET` | `/v2/github/install?port=` | seat bearer + device DPoP |
 //! | `GET` | `/v2/github/callback` | single-use `state` from `/install` |
+//! | `POST` | `/v2/github/installations` | seat bearer + device DPoP; confirms an install with its ticket |
 //! | `GET` | `/v2/github/installations` | seat bearer + device DPoP |
 //! | `POST` | `/v2/github/bindings` | seat bearer + device DPoP |
 //! | `DELETE` | `/v2/github/bindings?installation_id=&repo_id=` | seat bearer + device DPoP |
@@ -27,6 +28,9 @@ pub const PATH_INSTALL: &str = "/v2/github/install";
 pub const PATH_CALLBACK: &str = "/v2/github/callback";
 /// Installations linked to the caller's tenant.
 pub const PATH_INSTALLATIONS: &str = "/v2/github/installations";
+/// Path on Desktop's loopback listener that receives the confirmation
+/// ticket: `http://127.0.0.1:<port>/github/linked?ticket=<ticket>`.
+pub const LOOPBACK_PATH: &str = "/github/linked";
 /// Repo → seat bindings.
 pub const PATH_BINDINGS: &str = "/v2/github/bindings";
 /// The per-seat event queue (long-poll).
@@ -187,4 +191,28 @@ pub struct InstallResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstallationsResponse {
     pub installation_ids: Vec<u64>,
+}
+
+/// `POST /v2/github/installations` body: confirm a verified install.
+///
+/// After the callback the gateway holds the install as *pending* and hands a
+/// one-time ticket to the browser: by redirect to Desktop's loopback port
+/// (when `/install` was called with `?port=`), or as a code shown on the page
+/// for the user to type into Desktop. Only the seat that started the flow
+/// can confirm it, and only with that ticket, so a link started by someone
+/// else cannot attach a victim's installation to their account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmInstallationRequest {
+    /// The ticket (`XXXXX-XXXXX`; case, spaces and dashes are ignored).
+    pub ticket: String,
+}
+
+/// `POST /v2/github/installations` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfirmInstallationResponse {
+    pub installation_id: u64,
+    /// Repos of the installation the installing GitHub user can access;
+    /// only these can be bound.
+    pub repo_ids: Vec<u64>,
 }
