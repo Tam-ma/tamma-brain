@@ -116,8 +116,10 @@ impl PackCache {
             packs.push(load_bundle(&ch, &v, &b, &settings.pack_keys).map_err(|e| e.to_string())?);
         }
         let built = LitePacks::build(&ch, packs, settings, now).map_err(|e| e.to_string())?;
-        if ch.seq > seen {
-            store.meta_put("channel_seq", &ch.seq.to_string());
+        // Record the high-water mark before serving the channel, so an older
+        // one can never be loaded after it.
+        if ch.seq > seen && !store.meta_put("channel_seq", &ch.seq.to_string()) {
+            return Err("channel seq not recorded".into());
         }
         console_log!(
             "lite packs loaded: channel seq {} active {}",

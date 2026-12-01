@@ -6,7 +6,7 @@ use worker::{
 
 use crate::{
     need, pick_revoke, route_by_tier, route_by_token, Need, RevokeAnswer, Target, DPOP_HEADER,
-    MAX_ROUTED_BODY, REVOKE_INCOMPLETE_BODY,
+    MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -80,6 +80,14 @@ async fn to_hetzner(
         .await
 }
 
+fn too_large() -> Result<Response> {
+    let h = Headers::new();
+    h.set("content-type", "application/json")?;
+    Ok(Response::ok(PAYLOAD_TOO_LARGE_BODY)?
+        .with_status(413)
+        .with_headers(h))
+}
+
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();
@@ -107,22 +115,14 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .and_then(|l| l.parse::<usize>().ok())
         .is_some_and(|l| l > MAX_ROUTED_BODY);
     if too_big {
-        // Not buffered: pass the original request on and let the gateway
-        // answer 413 for it.
-        return match env.var("UPSTREAM_ORIGIN") {
-            Ok(_) => {
-                let headers = req.headers().clone();
-                let body = req.bytes().await?;
-                to_hetzner(&upstream, method, &headers, Some(&body)).await
-            }
-            Err(_) => Fetch::Request(req).send().await,
-        };
+        // Refused unread, as either backend would.
+        return too_large();
     }
     let headers = req.headers().clone();
     let body = req.bytes().await?;
     if body.len() > MAX_ROUTED_BODY {
-        // No (or a wrong) content-length: the gateway answers 413.
-        return to_hetzner(&upstream, method, &headers, Some(&body)).await;
+        // No (or a wrong) content-length.
+        return too_large();
     }
     let lite_url = format!("https://lite.internal{path}");
     let target = match n {

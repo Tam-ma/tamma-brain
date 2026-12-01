@@ -27,7 +27,8 @@ pub const LITE_MIN_TOKEN_KID: u8 = 128;
 /// The DPoP proof header (`tamma_brain_protocol::DPOP_HEADER`). A revoke
 /// without it is the admin bearer.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
-/// Bodies above this are never buffered for routing (both backends cap at 256 KiB).
+/// Bodies above this are refused by the router with 413, as both backends
+/// would (they cap at 256 KiB), without reading them.
 pub const MAX_ROUTED_BODY: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,10 @@ pub enum RevokeAnswer {
     Incomplete,
 }
 
+/// The body sent with a 413 for an oversized routed request.
+pub const PAYLOAD_TOO_LARGE_BODY: &str =
+    r#"{"code":"payload_too_large","message":"request body too large"}"#;
+
 /// The body sent with [`RevokeAnswer::Incomplete`].
 pub const REVOKE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":"the revocation did not reach every engine; retry","retry_after_ms":5000}"#;
 
@@ -154,8 +159,10 @@ pub fn pick_revoke(
     };
     let (l, h) = match (lite, hetzner) {
         (Some(l), Some(h)) => (l, h),
-        (Some(_), None) if !admin => return RevokeAnswer::Lite,
-        (None, Some(_)) if !admin => return RevokeAnswer::Hetzner,
+        // One engine unreachable: only a revoke the other one did settles
+        // it; anything else may be the engine that holds the device failing.
+        (Some(l), None) if !admin && revoked(l) => return RevokeAnswer::Lite,
+        (None, Some(h)) if !admin && revoked(h) => return RevokeAnswer::Hetzner,
         _ => return RevokeAnswer::Incomplete,
     };
     if admin && !(ok(l.0) && ok(h.0)) {
@@ -282,6 +289,8 @@ mod tests {
         // One engine unreachable: the other one's answer stands.
         assert_eq!(seat(None, Some((200, yes))), RevokeAnswer::Hetzner);
         assert_eq!(seat(Some((200, yes)), None), RevokeAnswer::Lite);
+        assert_eq!(seat(None, Some((401, err))), RevokeAnswer::Incomplete);
+        assert_eq!(seat(Some((200, no)), None), RevokeAnswer::Incomplete);
         assert_eq!(seat(None, None), RevokeAnswer::Incomplete);
     }
 

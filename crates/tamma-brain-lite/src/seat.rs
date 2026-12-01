@@ -347,12 +347,13 @@ impl<S: SeatStorage> SeatService<S> {
             .store
             .meta_get("day_starts")
             .map_err(|_| STORAGE_UNAVAILABLE)?;
-        Ok(stored
-            .and_then(|v| {
-                let (d, n) = v.split_once(':')?;
-                (d.parse::<u64>().ok()? == day).then(|| n.parse().ok())?
-            })
-            .unwrap_or(0))
+        let Some(v) = stored else { return Ok(0) };
+        // Only this code writes the value: unparseable means corrupt, and a
+        // corrupt count must not reset the cap.
+        let (d, n) = v.split_once(':').ok_or(STORAGE_UNAVAILABLE)?;
+        let d: u64 = d.parse().map_err(|_| STORAGE_UNAVAILABLE)?;
+        let n: u32 = n.parse().map_err(|_| STORAGE_UNAVAILABLE)?;
+        Ok(if d == day { n } else { 0 })
     }
 
     fn start_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
@@ -422,10 +423,12 @@ impl<S: SeatStorage> SeatService<S> {
             return Err(STORAGE_UNAVAILABLE);
         }
         if let Some(key) = idem {
-            if let IdemOutcome::Hit(existing) =
-                self.idem.store(key, fp, Arc::from(out.clone()), now)
-            {
-                return Ok(LiteResponse::replay(existing.to_vec()));
+            match self.idem.store(key, fp, Arc::from(out.clone()), now) {
+                IdemOutcome::Miss => {}
+                IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+                // The answer could not be cached: a retry would start a second
+                // run, so do not hand this one out.
+                IdemOutcome::Conflict => return Err(STORAGE_UNAVAILABLE),
             }
         }
         self.record(run_events::on_start(&resp, now), now);

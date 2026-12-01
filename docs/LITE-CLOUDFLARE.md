@@ -62,7 +62,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 |---|---|
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
-| `devices/revoke` | both at once. An admin revoke (no DPoP proof) must get 2xx from both, else `503` and the caller retries. A seat revoke is answered by whichever engine knows the device: a revoke wins, then any 2xx |
+| `devices/revoke` | both at once. An admin revoke (no DPoP proof) must get 2xx from both, else `503` and the caller retries. A seat revoke is answered by whichever engine knows the device: a revoke wins, then any 2xx. If one engine is unreachable, only a revoke by the other counts; otherwise `503` |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the
