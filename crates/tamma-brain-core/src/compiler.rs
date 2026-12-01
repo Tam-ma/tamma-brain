@@ -28,6 +28,7 @@ pub enum Var {
     PriorSummary,
     Attempt,
     MaxAttempts,
+    UserDecisions,
 }
 
 impl Var {
@@ -41,6 +42,7 @@ impl Var {
             "prior.summary" => Var::PriorSummary,
             "attempt" => Var::Attempt,
             "max_attempts" => Var::MaxAttempts,
+            "user.decisions" => Var::UserDecisions,
             _ => return None,
         })
     }
@@ -113,6 +115,7 @@ pub struct BriefContext<'a> {
     /// 1-based attempt number for this stage.
     pub attempt: u8,
     pub max_attempts: u8,
+    pub user_decisions: &'a [String],
 }
 
 impl BriefContext<'_> {
@@ -162,7 +165,22 @@ impl BriefContext<'_> {
             Var::MaxAttempts => {
                 let _ = write!(out, "{}", self.max_attempts);
             }
+            Var::UserDecisions => write_ledger(out, self.user_decisions, "(none)"),
         }
+    }
+}
+
+fn write_ledger(out: &mut String, items: &[String], empty: &str) {
+    if items.is_empty() {
+        out.push_str(empty);
+        return;
+    }
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let s = sanitize_line(item, 400);
+        let _ = write!(out, "- {s}");
     }
 }
 
@@ -258,6 +276,11 @@ pub fn compile_brief(
     if !out.ends_with('\n') {
         out.push('\n');
     }
+    if !ctx.user_decisions.is_empty() && !template.uses(Var::UserDecisions) {
+        out.push_str("\n## Human guidance\n\n");
+        write_ledger(&mut out, ctx.user_decisions, "(none)");
+        out.push('\n');
+    }
     if !acceptance_checks.is_empty() {
         out.push_str("\n## Acceptance checks\n\n");
         for c in acceptance_checks {
@@ -301,6 +324,7 @@ mod tests {
             prior: None,
             attempt: 1,
             max_attempts: 3,
+            user_decisions: &[],
         };
         let out = compile_brief(
             "Implement",

@@ -317,6 +317,18 @@ impl DeliveryAction {
             DeliveryAction::Merge => "merge",
         }
     }
+
+    pub fn from_action_key(key: &str) -> Option<Self> {
+        [Self::Push, Self::OpenPullRequest, Self::Merge]
+            .into_iter()
+            .find(|a| a.action_key() == key)
+    }
+
+    /// Whether a `done` outcome of this action means the change was delivered.
+    /// An allowed merge or an opened pull request is delivery; a push alone is not.
+    pub const fn counts_as_delivery(self) -> bool {
+        matches!(self, Self::OpenPullRequest | Self::Merge)
+    }
 }
 
 /// Per-action outcome reported by the client after applying the user's
@@ -333,6 +345,10 @@ pub enum ActionOutcome {
     Denied,
 }
 
+/// Typed artifact kind reported in [`DocumentSummary`].
+///
+/// Canonical role → kind: planner → `plan`, implementer / repairer → `patch`,
+/// tester → `test_report`, reviewer → `review`, orchestrator → `summary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentKind {
@@ -342,6 +358,46 @@ pub enum DocumentKind {
     TestReport,
     Summary,
     Other,
+}
+
+impl DocumentKind {
+    /// Canonical document kind emitted by a client role.
+    pub const fn canonical_for_role(role: Role) -> Self {
+        match role {
+            Role::Planner => DocumentKind::Plan,
+            Role::Implementer | Role::Repairer => DocumentKind::Patch,
+            Role::Tester => DocumentKind::TestReport,
+            Role::Reviewer => DocumentKind::Review,
+            Role::Orchestrator => DocumentKind::Summary,
+        }
+    }
+
+    /// Global compatibility aliases accepted when a stage requires `self`
+    /// (`plan` satisfies a legacy `summary` requirement).
+    pub const fn compatibility_aliases(self) -> &'static [DocumentKind] {
+        match self {
+            DocumentKind::Summary => &[DocumentKind::Plan],
+            _ => &[],
+        }
+    }
+
+    /// Whether an emitted document of kind `self` satisfies `required`,
+    /// considering global aliases and optional per-stage aliases.
+    pub fn satisfies(self, required: DocumentKind, stage_aliases: &[DocumentKind]) -> bool {
+        self == required
+            || required.compatibility_aliases().contains(&self)
+            || stage_aliases.contains(&self)
+    }
+}
+
+/// Explicit tri-state reading of [`StepReceipt::review_approved`]. A missing
+/// value is never approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewApproval {
+    Approved,
+    ChangesRequested,
+    Unknown,
 }
 
 /// Digest of an artifact produced by a step. Never the artifact itself.
@@ -381,6 +437,17 @@ pub struct StepReceipt {
     /// `open_pull_request`, `merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+}
+
+impl StepReceipt {
+    /// Explicit tri-state review approval (`None` → [`ReviewApproval::Unknown`]).
+    pub fn review_approval(&self) -> ReviewApproval {
+        match self.review_approved {
+            Some(true) => ReviewApproval::Approved,
+            Some(false) => ReviewApproval::ChangesRequested,
+            None => ReviewApproval::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

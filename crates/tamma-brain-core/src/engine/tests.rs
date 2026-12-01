@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use tamma_brain_protocol::{
-    ChildRunSummary, DocumentKind, DocumentSummary, ExactCall, ModelOffer, ProviderOffer,
-    ReceiptStatus,
+    ActionOutcome, AnsweredBy, ChildRunSummary, DocumentKind, DocumentSummary, ExactCall,
+    ModelOffer, ProviderOffer, ReceiptStatus, RespondRequest, ResumeState,
 };
 
 use super::*;
@@ -11,10 +11,7 @@ use crate::pack::{CompiledPack, REFERENCE_PACK_JSON};
 const NOW: u64 = 1_800_000_000_000;
 
 fn engine() -> Engine {
-    let reg = Arc::new(PlaybookRegistry::new(
-        CompiledPack::reference().expect("pack"),
-        NOW,
-    ));
+    let reg = Arc::new(PlaybookRegistry::reference_default(NOW).expect("pack"));
     Engine::new(reg, TokenCodec::generate(1), Watermarker::generate())
 }
 
@@ -60,6 +57,15 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     }
 }
 
+/// Deliver-stage receipt reporting `outcome` for `action_key`.
+fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
+    StepReceipt {
+        action_key: Some(action_key.into()),
+        action_outcome: Some(outcome),
+        ..ok(&[])
+    }
+}
+
 fn failed() -> StepReceipt {
     StepReceipt {
         status: ReceiptStatus::Failed,
@@ -84,6 +90,14 @@ struct Run {
 }
 
 fn start(e: &Engine, workflow: &str) -> (Run, StartRunResponse) {
+    start_with(e, workflow, None)
+}
+
+fn start_with(
+    e: &Engine,
+    workflow: &str,
+    protocol_version: Option<&str>,
+) -> (Run, StartRunResponse) {
     let resp = e
         .start_run(
             &auth(),
@@ -91,7 +105,7 @@ fn start(e: &Engine, workflow: &str) -> (Run, StartRunResponse) {
                 workflow_id: workflow.into(),
                 issue: issue(),
                 client_request_id: None,
-                protocol_version: None,
+                protocol_version: protocol_version.map(str::to_string),
             },
             NOW,
         )
@@ -152,12 +166,16 @@ fn stage_of(d: &Decision) -> &str {
 #[test]
 fn happy_path_through_all_stages() {
     let e = engine();
+    // A v1 client (no protocol_version) is pinned to reference@1.0.0, the
+    // newest pack whose workflow supports v1, and completes there.
     let (mut run, resp) = start(&e, "issue-to-pr");
+    assert_eq!(resp.protocol_version, "v1");
     assert_eq!(resp.directive.stage_id, "clarify");
     assert_eq!(resp.pack_version, "reference@1.0.0");
     assert_eq!(resp.workflow_version, "1.0.0");
     use DocumentKind::*;
-    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Summary]))), "plan");
+    // Planner emits canonical Plan (and Summary alias also works on 1.0.0).
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Patch]))), "verify");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "review");
@@ -166,6 +184,8 @@ fn happy_path_through_all_stages() {
             assert_eq!(s.steps_executed, 5);
             assert_eq!(s.receipt_chain_hash.len(), 64);
             assert!(s.parent_run_id.is_none());
+            // v1 summaries carry no outcome field.
+            assert_eq!(s.outcome, None);
         }
         other => panic!("expected complete: {}", kind(&other)),
     }
@@ -358,19 +378,6 @@ fn directives_carry_exact_calls() {
         other => panic!("{}", kind(&other)),
     }
     step(&e, &mut run, ok(&[TestReport]));
-    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
-    let (_, wf) = e
-        .registry()
-        .resolve_pinned(&claims.pack_version, "issue-to-pr", "1.0.0")
-        .expect("wf");
-    let review = &wf.stages[claims.stage_idx as usize];
-    assert!(review
-        .exact_calls
-        .iter()
-        .any(|c| matches!(c, ExactCall::McpTool { server, .. } if server == "github")));
-    assert!(review.exact_calls.iter().any(
-        |c| matches!(c, ExactCall::GitAction { action_key } if action_key == "open_pull_request")
-    ));
 }
 
 fn finish_child(e: &Engine, spawn: &SubWorkflowSpawn, pass: bool) -> ChildRunSummary {
@@ -562,7 +569,8 @@ fn recursion_respects_max_depth() {
 #[test]
 fn depth_limit_without_redirect_halts() {
     // A pack whose recursive fan-out halts at the bound.
-    let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_0_JSON).expect("json");
     let wfs = v["workflows"].as_array_mut().expect("arr");
     let rd = wfs
         .iter_mut()
@@ -776,7 +784,7 @@ fn orc_selects_cross_provider_reviewer_and_escalates_on_retry() {
 #[test]
 fn in_flight_runs_stay_pinned_across_publish_and_retire() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
 
@@ -788,20 +796,20 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
         .publish(v2, false, vec![], NOW)
         .expect("publish");
 
-    // Old run continues on v1.
+    // Old run continues on 1.1.0.
     match step(&e, &mut run, ok(&[Plan])) {
         Decision::Execute(d) => {
-            assert_eq!(d.pack_version, "reference@1.0.0");
-            assert_eq!(d.workflow_version, "1.0.0");
+            assert_eq!(d.pack_version, "reference@1.1.0");
+            assert_eq!(d.workflow_version, "1.1.0");
         }
         other => panic!("{}", kind(&other)),
     }
-    // New run gets v2.
-    let (_, resp) = start(&e, "issue-to-pr");
+    // New v2 run gets v2.
+    let (_, resp) = start_with(&e, "issue-to-pr", Some("v2"));
     assert_eq!(resp.pack_version, "reference@2.0.0");
     assert_eq!(resp.workflow_version, "2.0.0");
 
-    e.registry().retire("reference@1.0.0").expect("retire");
+    e.registry().retire("reference@1.1.0").expect("retire");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let req = NextStepRequest {
         run_token: run.sealed.clone(),
@@ -860,4 +868,494 @@ fn receipt_bounds_enforced() {
     let mut r = ok(&[]);
     r.documents = (0..17).map(|_| doc(DocumentKind::Other, "x")).collect();
     assert!(validate_receipt(&r).is_err());
+}
+
+fn respond_req(run: &Run, wait_id: Option<&str>, choice: Option<&str>) -> RespondRequest {
+    RespondRequest {
+        run_token: run.sealed.clone(),
+        wait_id: wait_id.map(str::to_string),
+        choice: choice.map(str::to_string),
+        answer: None,
+        answered_by: Some(AnsweredBy::User),
+        resume_state: None,
+        client_request_id: None,
+    }
+}
+
+/// Apply a respond and track the run like `step` does.
+fn respond(e: &Engine, req: RespondRequest, run: &mut Run, now: u64) -> Decision {
+    let claims = e
+        .open_bound_for_resume(&auth(), &run.sealed, now, 86_400_000)
+        .expect("open");
+    let out = e.respond(claims, &req, now).expect("respond");
+    run.sealed = out.response.run_token.clone();
+    if let Decision::Execute(d) = &out.response.decision {
+        run.seq = d.step_seq;
+        run.stage = d.stage_id.clone();
+    }
+    out.response.decision
+}
+
+fn await_of(d: Decision) -> AwaitHumanDirective {
+    match d {
+        Decision::AwaitHuman(w) => w,
+        other => panic!("expected await_human, got {}", kind(&other)),
+    }
+}
+
+/// Drive a v2 issue-to-pr run up to its first delivery stage (`push`).
+fn issue_to_pr_at_push(e: &Engine) -> Run {
+    let (mut run, resp) = start_with(e, "issue-to-pr", Some("v2"));
+    assert_eq!(resp.protocol_version, "v2");
+    assert_eq!(resp.pack_version, "reference@1.1.0");
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(e, &mut run, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(e, &mut run, ok(&[Plan]))), "implement");
+    assert_eq!(stage_of(&step(e, &mut run, ok(&[Patch]))), "verify");
+    assert_eq!(stage_of(&step(e, &mut run, ok(&[TestReport]))), "review");
+    let push = match step(e, &mut run, ok(&[Review])) {
+        Decision::Execute(d) => d,
+        other => panic!("expected push, got {}", kind(&other)),
+    };
+    assert_eq!(push.stage_id, "push");
+    assert_eq!(
+        push.exact_calls,
+        vec![ExactCall::GitAction {
+            action_key: "push".into()
+        }]
+    );
+    run
+}
+
+fn summary_of(d: Decision) -> RunSummary {
+    match d {
+        Decision::Complete(s) => s,
+        other => panic!("expected complete, got {}", kind(&other)),
+    }
+}
+
+#[test]
+fn delivery_done_completes_as_succeeded() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let s = summary_of(step(
+        &e,
+        &mut run,
+        act("open_pull_request", ActionOutcome::Done),
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+}
+
+#[test]
+fn delivery_needs_approval_waits_then_approve_resumes() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(wait.kind, HumanWaitKind::ActionApproval);
+    assert_eq!(wait.action_key.as_deref(), Some("push"));
+    assert_eq!(wait.reason_code.as_deref(), Some("action_needs_approval"));
+    let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["approve", "deny", "abort"]);
+    assert!(wait.options.iter().all(|o| !o.label.is_empty()));
+
+    // next-step is refused while the run waits.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    assert!(claims.is_awaiting_human());
+    assert!(matches!(
+        e.advance(
+            claims.clone(),
+            &NextStepRequest {
+                run_token: run.sealed.clone(),
+                step_seq: claims.step_seq,
+                stage_id: "push".into(),
+                receipt: act("push", ActionOutcome::Done),
+            },
+            NOW + 5
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    // A choice that is not an option is rejected.
+    let bad = e.respond(
+        claims,
+        &respond_req(&run, Some(&wait.wait_id), Some("merge_anyway")),
+        NOW + 5,
+    );
+    assert!(matches!(bad, Err(CoreError::BadRequest(_))));
+
+    // Approve: the push stage is re-issued with the approval in its brief.
+    let d = respond(
+        &e,
+        respond_req(&run, Some(&wait.wait_id), Some("approve")),
+        &mut run,
+        NOW + 10,
+    );
+    match &d {
+        Decision::Execute(x) => {
+            assert_eq!(x.stage_id, "push");
+            assert!(x.compiled_brief.contains("push:approve"));
+        }
+        other => panic!("expected execute, got {}", kind(other)),
+    }
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let s = summary_of(step(
+        &e,
+        &mut run,
+        act("open_pull_request", ActionOutcome::Done),
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+}
+
+#[test]
+fn delivery_denied_falls_back_to_local_merge() {
+    let e = engine();
+    // PR denied → local merge; an allowed local merge counts as delivery.
+    let mut run = issue_to_pr_at_push(&e);
+    step(&e, &mut run, act("push", ActionOutcome::Done));
+    assert_eq!(
+        stage_of(&step(
+            &e,
+            &mut run,
+            act("open_pull_request", ActionOutcome::Denied)
+        )),
+        "merge_local"
+    );
+    let s = summary_of(step(&e, &mut run, act("merge", ActionOutcome::Done)));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+
+    // Push denied and merge denied → a clear `not_delivered` finish, not a failure.
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Denied))),
+        "merge_local"
+    );
+    let s = summary_of(step(&e, &mut run, act("merge", ActionOutcome::Denied)));
+    assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
+    let claims = e
+        .open_bound(&auth(), &run.sealed, NOW + 2)
+        .expect("terminal token");
+    assert!(claims.is_terminal());
+}
+
+#[test]
+fn delivery_denied_by_human_uses_the_fallback() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("deny")),
+            &mut run,
+            NOW + 10
+        )),
+        "merge_local"
+    );
+    // The merge also needs approval; abort ends the run as escalated.
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("merge", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(wait.action_key.as_deref(), Some("merge"));
+    match respond(
+        &e,
+        respond_req(&run, Some(&wait.wait_id), Some("abort")),
+        &mut run,
+        NOW + 20,
+    ) {
+        Decision::Escalate(x) => assert_eq!(x.reason_code, "aborted_by_human"),
+        other => panic!("expected escalate, got {}", kind(&other)),
+    }
+}
+
+#[test]
+fn bugfix_fast_merges_first_and_falls_back_to_a_pull_request() {
+    let e = engine();
+    use DocumentKind::*;
+    let (mut run, resp) = start_with(&e, "bugfix-fast", Some("v2"));
+    assert_eq!(resp.pack_version, "reference@1.1.0");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "fix");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Patch]))), "check");
+    assert_eq!(
+        stage_of(&step(&e, &mut run, ok(&[TestReport]))),
+        "merge_local"
+    );
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("merge", ActionOutcome::Denied))),
+        "push"
+    );
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let s = summary_of(step(
+        &e,
+        &mut run,
+        act("open_pull_request", ActionOutcome::Denied),
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
+}
+
+#[test]
+fn delivery_receipts_are_checked() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    // An outcome for a different action is a failed attempt (stage retried).
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("merge", ActionOutcome::Done))),
+        "push"
+    );
+    // So is an outcome without its action_key (the shared receipt check allows
+    // it, because Elsa cells judge it themselves).
+    let mut keyless = ok(&[]);
+    keyless.action_outcome = Some(ActionOutcome::Done);
+    assert!(validate_receipt(&keyless).is_ok());
+    // No outcome at all is a failed attempt too; the retry budget then escalates.
+    let wait = await_of(step(&e, &mut run, ok(&[])));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+
+    // action_outcome outside a deliver stage is rejected.
+    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let claims = e.open_bound(&auth(), &run2.sealed, NOW + 1).expect("open");
+    let res = e.advance(
+        claims,
+        &NextStepRequest {
+            run_token: run2.sealed.clone(),
+            step_seq: run2.seq,
+            stage_id: run2.stage.clone(),
+            receipt: act("push", ActionOutcome::Done),
+        },
+        NOW + 1,
+    );
+    assert!(matches!(res, Err(CoreError::BadRequest(_))));
+    assert_eq!(
+        stage_of(&step(&e, &mut run2, ok(&[DocumentKind::Plan]))),
+        "plan"
+    );
+}
+
+#[test]
+fn v2_blocked_respond_resume_carries_guidance() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    let wait = await_of(step(&e, &mut run, blocked));
+    assert_eq!(wait.stage_id, "clarify");
+    assert_eq!(wait.kind, HumanWaitKind::Escalation);
+    assert_eq!(wait.reason_code.as_deref(), Some("blocked"));
+    assert!(wait.options.iter().any(|o| o.id == "resume"));
+    assert!(wait.action_key.is_none());
+
+    let mut req = respond_req(&run, Some(&wait.wait_id), Some("resume"));
+    req.answer = Some("Target main and preserve legacy error codes".into());
+    req.answered_by = Some(AnsweredBy::Auto);
+    match respond(&e, req, &mut run, NOW + 20) {
+        Decision::Execute(d) => {
+            assert_eq!(d.stage_id, "clarify");
+            assert!(d.compiled_brief.contains("preserve legacy error codes"));
+        }
+        other => panic!("expected execute, got {}", kind(&other)),
+    }
+    // resume_state is refused when combined with a wait answer.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 21).expect("open");
+    let mut both = respond_req(&run, Some("wait_x"), Some("resume"));
+    both.resume_state = Some(ResumeState::Interrupted);
+    assert!(matches!(
+        e.respond(claims, &both, NOW + 21),
+        Err(CoreError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn v1_runs_never_wait_and_cannot_respond() {
+    let e = engine();
+    // A v1 client is pinned to reference@1.0.0 and gets a terminal escalate.
+    let (mut run, resp) = start(&e, "issue-to-pr");
+    assert_eq!(resp.protocol_version, "v1");
+    assert_eq!(resp.pack_version, "reference@1.0.0");
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    assert_eq!(kind(&step(&e, &mut run, blocked)), "escalate");
+
+    let (run, _) = start(&e, "bugfix-fast");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let mut req = respond_req(&run, None, None);
+    req.resume_state = Some(ResumeState::Interrupted);
+    assert!(matches!(
+        e.respond(claims, &req, NOW + 1),
+        Err(CoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
+    let e = engine();
+    for wf in ["parallel-feature", "recursive-decompose"] {
+        let r = e.start_run(
+            &auth(),
+            &StartRunRequest {
+                workflow_id: wf.into(),
+                issue: issue(),
+                client_request_id: None,
+                protocol_version: Some("v2".into()),
+            },
+            NOW,
+        );
+        assert!(matches!(r, Err(CoreError::NotFound(_))), "{wf} on v2");
+        let (_, resp) = start(&e, wf);
+        assert_eq!(resp.pack_version, "reference@1.0.0", "{wf} on v1");
+    }
+}
+
+#[test]
+fn expired_suspension_and_wait_halt_with_wait_expired() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+
+    // Resume an interrupted run within the 30 min window.
+    let mut req = respond_req(&run, None, None);
+    req.resume_state = Some(ResumeState::Interrupted);
+    req.answer = Some("resuming after restart".into());
+    assert_eq!(
+        stage_of(&respond(&e, req, &mut run, NOW + 60_000)),
+        "clarify"
+    );
+
+    // Resume a suspended run after the window → terminal wait_expired.
+    let mut req = respond_req(&run, None, None);
+    req.resume_state = Some(ResumeState::Suspended);
+    let d = respond(&e, req, &mut run, NOW + 60_000 + 1_800_000);
+    assert!(matches!(
+        d,
+        Decision::Halt(HaltReason {
+            code: HaltCode::WaitExpired,
+            ..
+        })
+    ));
+    let claims = e
+        .open_bound_for_resume(&auth(), &run.sealed, NOW + 60_000 + 1_800_001, 86_400_000)
+        .expect("open terminal");
+    assert!(claims.is_terminal());
+
+    // An expired human wait also halts with wait_expired.
+    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    let wait = await_of(step(&e, &mut run2, blocked));
+    let d = respond(
+        &e,
+        respond_req(&run2, Some(&wait.wait_id), Some("resume")),
+        &mut run2,
+        wait.expires_at_ms,
+    );
+    assert!(matches!(
+        d,
+        Decision::Halt(HaltReason {
+            code: HaltCode::WaitExpired,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn missing_review_approved_waits_with_explicit_unknown_reason() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    step(&e, &mut run, ok(&[Plan]));
+    step(&e, &mut run, ok(&[Plan]));
+    step(&e, &mut run, ok(&[Patch]));
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "review");
+
+    let mut missing_review = ok(&[Review]);
+    missing_review.review_approved = None;
+
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let eval = e
+        .evaluate(
+            &claims,
+            &EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind: EvaluateKind::Gate,
+                autonomy: AutonomyLevel::Autonomous,
+                issue: None,
+                receipt: Some(missing_review.clone()),
+            },
+        )
+        .expect("eval");
+    assert_eq!(eval.verdict, GateVerdict::Escalate);
+    assert!(!eval.proceed_autonomously);
+    assert!(eval
+        .findings
+        .iter()
+        .any(|f| f.code == "review_approval_unknown"));
+
+    let wait = await_of(step(&e, &mut run, missing_review));
+    assert_eq!(wait.reason_code.as_deref(), Some("review_approval_unknown"));
+    assert!(wait.options.iter().any(|o| o.id == "approve"));
+    let mut req = respond_req(&run, Some(&wait.wait_id), Some("approve"));
+    req.answer = Some("Reviewed the diff manually".into());
+    assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "push");
+}
+
+#[test]
+fn in_flight_reference_1_0_completes_while_1_1_is_active() {
+    // Start a run while 1.0.0 is active, then publish 1.1.0; the 1.0.0 run
+    // finishes cleanly even when Planner emits Plan for clarify!
+    let reg = Arc::new(PlaybookRegistry::new(
+        CompiledPack::reference_1_0().expect("1.0"),
+        NOW,
+    ));
+    let e = Engine::new(
+        reg.clone(),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run_1_0, resp_1_0) = start(&e, "issue-to-pr");
+    assert_eq!(resp_1_0.pack_version, "reference@1.0.0");
+
+    // Publish 1.1.0 as active (1.0.0 becomes draining).
+    reg.publish(
+        CompiledPack::reference().expect("1.1"),
+        false,
+        vec![],
+        NOW + 1,
+    )
+    .expect("publish 1.1");
+
+    // New v2 run gets 1.1.0; new v1 run pins to 1.0.0.
+    let (_, resp_1_1) = start_with(&e, "issue-to-pr", Some("v2"));
+    assert_eq!(resp_1_1.pack_version, "reference@1.1.0");
+    let (_, resp_v1) = start(&e, "issue-to-pr");
+    assert_eq!(resp_v1.pack_version, "reference@1.0.0");
+
+    // In-flight 1.0.0 run completes on 1.0.0; Plan alias satisfies clarify's summary requirement.
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(&e, &mut run_1_0, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(&e, &mut run_1_0, ok(&[Plan]))), "implement");
+    assert_eq!(stage_of(&step(&e, &mut run_1_0, ok(&[Patch]))), "verify");
+    assert_eq!(
+        stage_of(&step(&e, &mut run_1_0, ok(&[TestReport]))),
+        "review"
+    );
+    assert!(matches!(
+        step(&e, &mut run_1_0, ok(&[Review])),
+        Decision::Complete(_)
+    ));
 }

@@ -10,12 +10,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use tamma_brain_protocol::{
-    limits as L, AutonomyLevel, BudgetHint, ChildOutcome, Decision, EscalationDirective,
-    EvaluateKind, EvaluateRequest, EvaluateResponse, Finding, GateVerdict, HaltCode, HaltReason,
-    IssueContext, ModelTier, NextStepRequest, NextStepResponse, OrcDecideRequest,
-    OrcDecideResponse, ProviderSelection, ReceiptStatus, Role, RunSummary, SpawnSubWorkflows,
-    StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn,
-    PROTOCOL_VERSION,
+    limits as L, ActionOutcome, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
+    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
+    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
+    NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
+    RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
+    StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -26,8 +27,9 @@ use crate::{
         Band, CompiledPack, CompiledStage, CompiledWorkflow, PlaybookRegistry, StageKind, Target,
     },
     token::{
-        CompactIssue, RunClaims, TokenCodec, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
-        FLAG_TERMINAL, MAX_TOKEN_CHARS,
+        CompactIssue, PendingWait, RunClaims, TokenCodec, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
+        FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
+        FLAG_WAIT_EXPIRED, MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     watermark::Watermarker,
@@ -35,12 +37,36 @@ use crate::{
 };
 
 /// Classified result of a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Pass,
     Fail,
     Revise,
     Blocked,
+    /// Review/integrate stage received missing (`None`) `review_approved`.
+    ReviewApprovalUnknown,
+    /// Deliver stage: the requested action waits for the user's approval.
+    ActionNeedsApproval,
+    /// Deliver stage: the requested action was denied (not a run failure).
+    DeliveryDenied,
+}
+
+/// Parse and validate negotiated wire protocol version (`"v1"` or `"v2"`).
+pub fn parse_protocol_version(body: Option<&str>, header: Option<&str>) -> CoreResult<u8> {
+    if let (Some(b), Some(h)) = (body, header) {
+        if b != h {
+            return Err(CoreError::BadRequest(
+                "protocol_version in body and header must match".into(),
+            ));
+        }
+    }
+    match body.or(header) {
+        None | Some(PROTOCOL_VERSION) => Ok(1),
+        Some(PROTOCOL_VERSION_V2) => Ok(2),
+        Some(_) => Err(CoreError::BadRequest(
+            "unsupported protocol_version (expected v1 or v2)".into(),
+        )),
+    }
 }
 
 pub struct Engine {
@@ -49,7 +75,7 @@ pub struct Engine {
     watermark: Watermarker,
 }
 
-/// Result of `advance`, with metadata for audit/telemetry.
+/// Result of `advance` or `respond`, with metadata for audit/events/telemetry.
 pub struct Advanced {
     pub response: NextStepResponse,
     pub next_stage_id: Option<String>,
@@ -156,8 +182,50 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     Ok(())
 }
 
+/// Classify a deliver-stage receipt by its single per-action outcome.
+///
+/// `done` → `Pass`, `needs_approval` → `ActionNeedsApproval` (human wait),
+/// `denied` → `DeliveryDenied` (the stage's `on_denied` fallback). A missing
+/// outcome, a different `action_key`, or a failed step is a failed attempt.
+fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
+    if matches!(
+        r.status,
+        ReceiptStatus::Failed | ReceiptStatus::NeedsRevision
+    ) {
+        return Outcome::Fail;
+    }
+    let Some(action) = stage.delivery_action else {
+        return Outcome::Fail;
+    };
+    let Some(outcome) = r.action_outcome else {
+        // No outcome reported: a blocked step pauses, anything else failed.
+        return if r.status == ReceiptStatus::Blocked {
+            Outcome::Blocked
+        } else {
+            Outcome::Fail
+        };
+    };
+    // An outcome without a key, or for another action, is a failed attempt.
+    if r.action_key.as_deref() != Some(action.action_key()) {
+        return Outcome::Fail;
+    }
+    match outcome {
+        ActionOutcome::Done => Outcome::Pass,
+        ActionOutcome::NeedsApproval => Outcome::ActionNeedsApproval,
+        ActionOutcome::Denied => Outcome::DeliveryDenied,
+    }
+}
+
+/// Replace the outcome/pause flags while keeping the negotiated protocol bit.
+fn set_flags(c: &mut RunClaims, flags: u8) {
+    c.flags = (c.flags & FLAG_PROTOCOL_V2) | flags;
+}
+
 /// Classify a receipt against a (non fan-out) stage's requirements.
 pub fn classify(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
+    if stage.kind == StageKind::Deliver {
+        return classify_delivery(stage, r);
+    }
     let revise_or_fail = if stage.on_revise.is_some() {
         Outcome::Revise
     } else {
@@ -174,18 +242,21 @@ pub fn classify(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
             {
                 return Outcome::Fail;
             }
-            if !req
-                .documents
-                .iter()
-                .all(|k| r.documents.iter().any(|d| d.kind == *k))
-            {
+            if !req.documents.iter().all(|k| {
+                let aliases = req
+                    .document_aliases
+                    .get(k)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                r.documents.iter().any(|d| d.kind.satisfies(*k, aliases))
+            }) {
                 return Outcome::Fail;
             }
             if stage.kind == StageKind::Review {
-                return match r.review_approved {
-                    Some(true) => Outcome::Pass,
-                    Some(false) => revise_or_fail,
-                    None => Outcome::Fail,
+                return match r.review_approval() {
+                    ReviewApproval::Approved => Outcome::Pass,
+                    ReviewApproval::ChangesRequested => revise_or_fail,
+                    ReviewApproval::Unknown => Outcome::ReviewApprovalUnknown,
                 };
             }
             Outcome::Pass
@@ -234,13 +305,26 @@ impl Engine {
         req: &StartRunRequest,
         now_ms: u64,
     ) -> CoreResult<StartRunResponse> {
+        let pv = parse_protocol_version(req.protocol_version.as_deref(), None)?;
+        self.start_run_with_protocol(auth, req, pv, now_ms)
+    }
+
+    pub fn start_run_with_protocol(
+        &self,
+        auth: &AuthContext,
+        req: &StartRunRequest,
+        protocol_version: u8,
+        now_ms: u64,
+    ) -> CoreResult<StartRunResponse> {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
         let issue = compact_issue(&req.issue)?;
-        let (pack, wf) = self
-            .registry
-            .resolve_new(&auth.tenant_id, &req.workflow_id)?;
+        let (pack, wf) = self.registry.resolve_new_for_protocol(
+            &auth.tenant_id,
+            &req.workflow_id,
+            protocol_version,
+        )?;
         if wf.child_only {
             return Err(CoreError::NotFound("workflow".into()));
         }
@@ -258,7 +342,11 @@ impl Engine {
             retry_count: 0,
             loop_count: 0,
             total_steps: 0,
-            flags: 0,
+            flags: if protocol_version >= 2 {
+                FLAG_PROTOCOL_V2
+            } else {
+                0
+            },
             prev_receipt_hash: genesis(&run_id),
             parent_run_id: None,
             depth: 0,
@@ -270,10 +358,12 @@ impl Engine {
             pool: auth.pool,
             cell_id: None,
             cell: None,
+            pending_wait: None,
+            user_decisions: Vec::new(),
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
-            protocol_version: PROTOCOL_VERSION.into(),
+            protocol_version: claims.protocol_version().into(),
             run_id: run_id.to_string(),
             pack_version: pack.version_tag.clone(),
             workflow_version: wf.version.clone(),
@@ -290,13 +380,14 @@ impl Engine {
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open(sealed, now_ms)?;
-        Self::verify_binding(auth, c)
+        Self::check_binding(auth, &c)?;
+        Ok(c)
     }
 
     /// Open a run token for `POST /v1/workflows/respond` with `resume_state`,
     /// allowing an expired step token through as long as the run is still
-    /// within its total `run_ttl_ms` so the gateway can notify the cell to
-    /// terminate the parked workflow cleanly with `wait_expired` / `run_expired`.
+    /// within its total `run_ttl_ms`, so an expired suspension resolves to a
+    /// clean `wait_expired` / `run_expired` halt instead of a token error.
     pub fn open_bound_for_resume(
         &self,
         auth: &AuthContext,
@@ -305,14 +396,14 @@ impl Engine {
         run_ttl_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
-        let c = Self::verify_binding(auth, c)?;
+        Self::check_binding(auth, &c)?;
         if now_ms >= c.run_started_ms.saturating_add(run_ttl_ms) {
             return Err(CoreError::RunTokenExpired);
         }
         Ok(c)
     }
 
-    fn verify_binding(auth: &AuthContext, c: RunClaims) -> CoreResult<RunClaims> {
+    fn check_binding(auth: &AuthContext, c: &RunClaims) -> CoreResult<()> {
         // Pin-on-start: the sealed pool is authentic, so a mismatch is a
         // cross-surface resume attempt and is refused before anything else.
         if c.pool != auth.pool {
@@ -326,7 +417,7 @@ impl Engine {
                 "run token is bound to another seat or device",
             ));
         }
-        Ok(c)
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -341,6 +432,11 @@ impl Engine {
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
             return Err(CoreError::Conflict("run already finished"));
+        }
+        if claims.is_awaiting_human() {
+            return Err(CoreError::Conflict(
+                "run is awaiting human response; call /v1/workflows/respond",
+            ));
         }
         if req.step_seq != claims.step_seq {
             return Err(CoreError::StaleStep);
@@ -395,6 +491,11 @@ impl Engine {
                     "child_summaries are only valid at fan-in".into(),
                 ));
             }
+            if stage.kind != StageKind::Deliver && req.receipt.action_outcome.is_some() {
+                return Err(CoreError::BadRequest(
+                    "action_outcome is only valid at a deliver stage".into(),
+                ));
+            }
             classify(stage, &req.receipt)
         };
         let (target, reason) = match outcome {
@@ -405,8 +506,217 @@ impl Engine {
                 "revision_requested",
             ),
             Outcome::Blocked => (Target::Escalate, "blocked"),
+            Outcome::ReviewApprovalUnknown => (Target::Escalate, "review_approval_unknown"),
+            Outcome::ActionNeedsApproval => (Target::Escalate, "action_needs_approval"),
+            Outcome::DeliveryDenied => (stage.on_denied, "delivery_denied"),
         };
         self.route(&pack, &wf, next, target, reason, Some(&req.receipt), now_ms)
+    }
+
+    // -----------------------------------------------------------------------
+    // Respond / Resume (human waits, suspended, interrupted)
+    // -----------------------------------------------------------------------
+
+    pub fn respond(
+        &self,
+        claims: RunClaims,
+        req: &RespondRequest,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if claims.is_terminal() {
+            return Err(CoreError::Conflict("run already finished"));
+        }
+        if !claims.is_v2() {
+            return Err(CoreError::Conflict(
+                "respond requires a run started with protocol_version v2",
+            ));
+        }
+        let bad = |m: &str| CoreError::BadRequest(m.to_string());
+        if req
+            .answer
+            .as_deref()
+            .is_some_and(|a| a.chars().count() > L::MAX_ANSWER_CHARS)
+        {
+            return Err(bad("answer too long"));
+        }
+        let id_ok = |v: &Option<String>| {
+            v.as_deref()
+                .map_or(true, |x| !x.is_empty() && x.len() <= L::MAX_ID_CHARS)
+        };
+        if !id_ok(&req.wait_id) || !id_ok(&req.choice) {
+            return Err(bad("invalid wait_id or choice"));
+        }
+        if req.resume_state.is_some() && (req.wait_id.is_some() || req.choice.is_some()) {
+            return Err(bad(
+                "resume_state cannot be combined with wait_id or choice",
+            ));
+        }
+        let (pack, wf) = self.registry.resolve_pinned(
+            &claims.pack_version,
+            &claims.workflow_id,
+            &claims.workflow_version,
+        )?;
+        let stage = wf
+            .stages
+            .get(claims.stage_idx as usize)
+            .ok_or(CoreError::InvalidRunToken)?;
+
+        let canonical = serde_json::to_vec(req).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let mut next = claims.clone();
+        next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
+        next.total_steps = claims.total_steps.saturating_add(1);
+        next.step_seq = claims.step_seq.saturating_add(1);
+        next.issued_at_ms = now_ms;
+        let run_deadline = claims.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
+
+        // Case 1: answering the active human wait.
+        if let Some(pw) = claims
+            .pending_wait
+            .clone()
+            .filter(|_| claims.is_awaiting_human())
+        {
+            if req.resume_state.is_some() {
+                return Err(CoreError::Conflict(
+                    "run is awaiting a human answer; send wait_id and choice",
+                ));
+            }
+            if now_ms >= pw.wait_expires_at_ms || now_ms >= run_deadline {
+                return self.terminal_wait_expired(next, &wf, "human wait window expired", now_ms);
+            }
+            let wait_id = req
+                .wait_id
+                .as_deref()
+                .ok_or_else(|| bad("wait_id is required"))?;
+            if !ct_eq(wait_id.as_bytes(), pw.wait_id.as_bytes()) {
+                return Err(CoreError::StaleStep);
+            }
+            let choice = req
+                .choice
+                .as_deref()
+                .ok_or_else(|| bad("choice is required"))?;
+            if !pw.options.iter().any(|o| o == choice) {
+                return Err(bad("choice is not an option of this wait"));
+            }
+            let entry = match req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
+                Some(ans) if !ans.is_empty() => format!("{}:{choice}: {ans}", stage.stage_id),
+                _ => format!("{}:{choice}", stage.stage_id),
+            };
+            push_bounded(&mut next.user_decisions, entry);
+            set_flags(&mut next, 0);
+            next.pending_wait = None;
+
+            if next.total_steps >= wf.limits.max_total_steps {
+                return self.terminal_halt(
+                    next,
+                    &wf,
+                    HaltCode::StepBudgetExhausted,
+                    "run exceeded its step budget",
+                    now_ms,
+                );
+            }
+            return match (pw.reason_code.as_str(), choice) {
+                (_, "abort") => {
+                    self.terminal(next, &wf, FLAG_ESCALATED, "aborted_by_human", now_ms)
+                }
+                // Approved: re-issue the deliver step. The approval is recorded in
+                // the brief's human guidance; the Desktop now performs the action.
+                ("action_needs_approval", "approve") => {
+                    next.retry_count = 0;
+                    self.execute(&pack, &wf, next, None, now_ms)
+                }
+                ("action_needs_approval", "deny") => self.route(
+                    &pack,
+                    &wf,
+                    next,
+                    stage.on_denied,
+                    "delivery_denied",
+                    None,
+                    now_ms,
+                ),
+                ("review_approval_unknown", "approve") => self.route(
+                    &pack,
+                    &wf,
+                    next,
+                    stage.on_pass,
+                    "approved_by_human",
+                    None,
+                    now_ms,
+                ),
+                ("review_approval_unknown", "request_changes") => self.route(
+                    &pack,
+                    &wf,
+                    next,
+                    stage.on_revise.unwrap_or(stage.on_fail),
+                    "changes_requested_by_human",
+                    None,
+                    now_ms,
+                ),
+                _ => {
+                    // retry / resume: grant a fresh attempt at the same stage.
+                    next.retry_count = 0;
+                    if pw.reason_code == "loop_budget_exhausted" {
+                        next.loop_count = next.loop_count.saturating_sub(1);
+                    }
+                    self.reissue(&pack, &wf, stage, next, now_ms)
+                }
+            };
+        }
+
+        // Case 2: resuming a client-side suspended or interrupted run within
+        // its bounded window.
+        if req.resume_state.is_none() {
+            return Err(CoreError::Conflict(
+                "run is not awaiting a human answer; send resume_state to resume a suspended or interrupted run",
+            ));
+        }
+        let suspend_deadline = bounded_expiry(
+            wf.limits.effective_suspension_ttl_ms(),
+            wf.limits.run_ttl_ms,
+            claims.run_started_ms,
+            claims.issued_at_ms,
+        );
+        if now_ms >= suspend_deadline || now_ms >= run_deadline {
+            return self.terminal_wait_expired(
+                next,
+                &wf,
+                "suspended or interrupted run exceeded its resume window",
+                now_ms,
+            );
+        }
+        if next.total_steps >= wf.limits.max_total_steps {
+            return self.terminal_halt(
+                next,
+                &wf,
+                HaltCode::StepBudgetExhausted,
+                "run exceeded its step budget",
+                now_ms,
+            );
+        }
+        if let Some(ans) = req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
+            if !ans.is_empty() {
+                push_bounded(
+                    &mut next.user_decisions,
+                    format!("{}:resume: {ans}", stage.stage_id),
+                );
+            }
+        }
+        self.reissue(&pack, &wf, stage, next, now_ms)
+    }
+
+    /// Re-issue the current stage (execute, or re-spawn for a fan-out).
+    fn reissue(
+        &self,
+        pack: &CompiledPack,
+        wf: &CompiledWorkflow,
+        stage: &CompiledStage,
+        next: RunClaims,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if stage.kind == StageKind::Fanout {
+            self.spawn(pack, wf, next, now_ms)
+        } else {
+            self.execute(pack, wf, next, None, now_ms)
+        }
     }
 
     /// Follow `target` from the current stage of `next` to a decision.
@@ -466,7 +776,12 @@ impl Engine {
                     return self.spawn(pack, wf, next, now_ms);
                 }
                 Target::Complete => return self.terminal(next, wf, FLAG_COMPLETED, reason, now_ms),
-                Target::Escalate => return self.terminal(next, wf, FLAG_ESCALATED, reason, now_ms),
+                Target::Escalate => {
+                    if next.is_v2() {
+                        return self.await_human(next, wf, reason, now_ms);
+                    }
+                    return self.terminal(next, wf, FLAG_ESCALATED, reason, now_ms);
+                }
                 Target::Halt => {
                     return self.terminal_halt(
                         next,
@@ -495,12 +810,107 @@ impl Engine {
         let stage_id = directive.stage_id.clone();
         Ok(Advanced {
             response: NextStepResponse {
-                protocol_version: PROTOCOL_VERSION.into(),
+                protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::Execute(directive),
             },
             next_stage_id: Some(stage_id),
             watermark_ids: vec![wm],
+        })
+    }
+
+    fn await_human(
+        &self,
+        mut next: RunClaims,
+        wf: &CompiledWorkflow,
+        reason: &'static str,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        let stage = &wf.stages[next.stage_idx as usize];
+        let stage_id = stage.stage_id.clone();
+        let wait_id = format!(
+            "wait_{}",
+            hex_prefix(
+                &sha256(&[
+                    next.run_id.as_bytes(),
+                    &next.step_seq.to_le_bytes(),
+                    stage_id.as_bytes(),
+                ]),
+                16
+            )
+        );
+        let wait_expires_at_ms = bounded_expiry(
+            wf.limits.effective_wait_ttl_ms(),
+            wf.limits.run_ttl_ms,
+            next.run_started_ms,
+            now_ms,
+        );
+        let action_key = if reason == "action_needs_approval" {
+            stage.delivery_action.map(|a| a.action_key().to_string())
+        } else {
+            None
+        };
+        let (kind, question, options) = human_wait_prompt(&stage_id, reason, action_key.as_deref());
+        set_flags(&mut next, FLAG_AWAITING_HUMAN);
+        // Keep the token decryptable until the run TTL so a late respond after
+        // `wait_expires_at_ms` resolves cleanly to a `wait_expired` halt.
+        next.expires_at_ms = next.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
+        next.pending_wait = Some(PendingWait {
+            wait_id: wait_id.clone(),
+            kind,
+            reason_code: reason.into(),
+            action_key: action_key.clone(),
+            wait_expires_at_ms,
+            options: options.iter().map(|o| o.id.clone()).collect(),
+        });
+        let directive = AwaitHumanDirective {
+            wait_id,
+            step_seq: next.step_seq,
+            stage_id: stage_id.clone(),
+            kind,
+            reason_code: Some(reason.into()),
+            question,
+            options,
+            action_key,
+            expires_at_ms: wait_expires_at_ms,
+        };
+        Ok(Advanced {
+            response: NextStepResponse {
+                protocol_version: next.protocol_version().into(),
+                run_token: self.tokens.seal(&next)?,
+                decision: Decision::AwaitHuman(directive),
+            },
+            next_stage_id: Some(stage_id),
+            watermark_ids: Vec::new(),
+        })
+    }
+
+    fn terminal_wait_expired(
+        &self,
+        mut next: RunClaims,
+        wf: &CompiledWorkflow,
+        message: &str,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        let code = if next.is_v2() {
+            HaltCode::WaitExpired
+        } else {
+            HaltCode::RunExpired
+        };
+        set_flags(&mut next, FLAG_TERMINAL | FLAG_HALTED | FLAG_WAIT_EXPIRED);
+        next.pending_wait = None;
+        next.expires_at_ms = now_ms.saturating_add(wf.limits.run_ttl_ms);
+        Ok(Advanced {
+            response: NextStepResponse {
+                protocol_version: next.protocol_version().into(),
+                run_token: self.tokens.seal(&next)?,
+                decision: Decision::Halt(HaltReason {
+                    code,
+                    message: message.into(),
+                }),
+            },
+            next_stage_id: None,
+            watermark_ids: Vec::new(),
         })
     }
 
@@ -528,7 +938,12 @@ impl Engine {
         reason: &'static str,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        next.flags = FLAG_TERMINAL | outcome_flag;
+        // A run that ends because its last delivery option was denied is a
+        // normal finish, reported as `not_delivered` rather than `succeeded`.
+        let not_delivered = outcome_flag == FLAG_COMPLETED && reason == "delivery_denied";
+        let extra = if not_delivered { FLAG_NOT_DELIVERED } else { 0 };
+        set_flags(&mut next, FLAG_TERMINAL | outcome_flag | extra);
+        next.pending_wait = None;
         // Terminal tokens double as child completion proofs: give the parent
         // the full run budget to collect sibling results.
         next.expires_at_ms = now_ms.saturating_add(wf.limits.run_ttl_ms);
@@ -539,7 +954,11 @@ impl Engine {
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                 steps_executed: next.total_steps as u32,
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
-                outcome: None,
+                outcome: next.is_v2().then_some(if not_delivered {
+                    RunOutcome::NotDelivered
+                } else {
+                    RunOutcome::Succeeded
+                }),
             }),
             FLAG_ESCALATED => Decision::Escalate(EscalationDirective {
                 stage_id,
@@ -548,6 +967,8 @@ impl Engine {
                     "retries_exhausted" => "The stage did not succeed within its retry budget.",
                     "loop_budget_exhausted" => "The run exceeded its repair/review loop budget.",
                     "blocked" => "The step reported it is blocked and needs human input.",
+                    "review_approval_unknown" => "Review approval is unknown (missing review_approved); explicit approval is required.",
+                    "aborted_by_human" => "The run was aborted by the user.",
                     "max_workflow_depth" => "Sub-workflow depth limit reached.",
                     _ => "Human review required.",
                 }
@@ -560,7 +981,7 @@ impl Engine {
         };
         Ok(Advanced {
             response: NextStepResponse {
-                protocol_version: PROTOCOL_VERSION.into(),
+                protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision,
             },
@@ -609,7 +1030,7 @@ impl Engine {
                 retry_count: 0,
                 loop_count: 0,
                 total_steps: 0,
-                flags: 0,
+                flags: parent.flags & FLAG_PROTOCOL_V2,
                 prev_receipt_hash: genesis(&child_id),
                 parent_run_id: Some(parent.run_id),
                 depth: child_depth,
@@ -621,6 +1042,8 @@ impl Engine {
                 pool: parent.pool,
                 cell_id: parent.cell_id.clone(),
                 cell: None,
+                pending_wait: None,
+                user_decisions: Vec::new(),
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -639,7 +1062,7 @@ impl Engine {
         parent.expires_at_ms = parent.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
         Ok(Advanced {
             response: NextStepResponse {
-                protocol_version: PROTOCOL_VERSION.into(),
+                protocol_version: parent.protocol_version().into(),
                 run_token: self.tokens.seal(&parent)?,
                 decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
                     step_seq: parent.step_seq,
@@ -702,6 +1125,7 @@ impl Engine {
             prior,
             attempt: claims.retry_count + 1,
             max_attempts: stage.max_retries + 1,
+            user_decisions: &claims.user_decisions,
         };
         let brief = compile_brief(
             &stage.title,
@@ -772,7 +1196,19 @@ impl Engine {
             }
         };
         let score = (score.clamp(0.0, 1.0) * 100.0).round() / 100.0;
-        let verdict = if score >= band.pass_at {
+        let current_is_review = wf
+            .stages
+            .get(claims.stage_idx as usize)
+            .is_some_and(|s| s.kind == StageKind::Review);
+        let missing_review_on_review_stage = req.kind == EvaluateKind::Gate
+            && current_is_review
+            && req
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.review_approval() == ReviewApproval::Unknown);
+        let verdict = if missing_review_on_review_stage {
+            GateVerdict::Escalate
+        } else if score >= band.pass_at {
             GateVerdict::Pass
         } else if score >= band.revise_at {
             GateVerdict::Revise
@@ -786,7 +1222,7 @@ impl Engine {
                 AutonomyLevel::Autonomous => score >= g.autonomy.autonomous,
             };
         Ok(EvaluateResponse {
-            protocol_version: PROTOCOL_VERSION.into(),
+            protocol_version: claims.protocol_version().into(),
             kind: req.kind,
             verdict,
             score,
@@ -909,7 +1345,7 @@ impl Engine {
             rationale = "cross_provider_review";
         }
         Ok(OrcDecideResponse {
-            protocol_version: PROTOCOL_VERSION.into(),
+            protocol_version: claims.protocol_version().into(),
             stage_id: stage.stage_id.clone(),
             role,
             tier,
@@ -1289,15 +1725,98 @@ pub fn score_gate(r: &StepReceipt) -> (f32, Vec<Finding>) {
     if !r.documents.is_empty() {
         s += 0.1;
     }
-    if r.review_approved != Some(false) {
-        s += 0.1;
-    } else {
-        f.push(finding(
+    match r.review_approval() {
+        ReviewApproval::Approved => s += 0.1,
+        ReviewApproval::ChangesRequested => f.push(finding(
             "review_changes_requested",
             "Review requested changes.",
-        ));
+        )),
+        ReviewApproval::Unknown => f.push(finding(
+            "review_approval_unknown",
+            "Review approval was not reported (unknown); explicit approval is required.",
+        )),
     }
     (s.clamp(0.0, 1.0), f)
+}
+
+fn push_bounded(ledger: &mut Vec<String>, item: String) {
+    if ledger.len() >= MAX_TOKEN_USER_ENTRIES {
+        ledger.remove(0);
+    }
+    ledger.push(item);
+}
+
+fn option(id: &str, label: &str) -> WaitOption {
+    WaitOption {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+/// Wait kind, question and stable options for a human wait raised for `reason`.
+fn human_wait_prompt(
+    stage_id: &str,
+    reason: &str,
+    action_key: Option<&str>,
+) -> (HumanWaitKind, String, Vec<WaitOption>) {
+    match reason {
+        "action_needs_approval" => (
+            HumanWaitKind::ActionApproval,
+            format!(
+                "Stage '{stage_id}' requests '{}', which is above your automation level. Approve it?",
+                action_key.unwrap_or("delivery")
+            ),
+            vec![
+                option("approve", "Approve and run it"),
+                option("deny", "Deny (use the fallback)"),
+                option("abort", "Abort run"),
+            ],
+        ),
+        "review_approval_unknown" => (
+            HumanWaitKind::Escalation,
+            format!("Stage '{stage_id}' did not report review approval. Choose how to proceed."),
+            vec![
+                option("approve", "Approve and continue"),
+                option("request_changes", "Request changes"),
+                option("retry", "Re-run review"),
+                option("abort", "Abort run"),
+            ],
+        ),
+        "blocked" => (
+            HumanWaitKind::Escalation,
+            format!("Stage '{stage_id}' is blocked and needs your input to continue."),
+            vec![
+                option("resume", "Continue with my guidance"),
+                option("retry", "Retry stage"),
+                option("abort", "Abort run"),
+            ],
+        ),
+        "retries_exhausted" => (
+            HumanWaitKind::Escalation,
+            format!("Stage '{stage_id}' did not succeed within its retry budget."),
+            vec![
+                option("retry", "Grant another attempt"),
+                option("abort", "Abort run"),
+            ],
+        ),
+        "loop_budget_exhausted" => (
+            HumanWaitKind::Escalation,
+            format!("Stage '{stage_id}' exceeded the repair/review loop budget."),
+            vec![
+                option("retry", "Allow one more loop"),
+                option("abort", "Abort run"),
+            ],
+        ),
+        _ => (
+            HumanWaitKind::Escalation,
+            format!("Stage '{stage_id}' needs your confirmation before continuing."),
+            vec![
+                option("resume", "Continue"),
+                option("retry", "Retry"),
+                option("abort", "Abort run"),
+            ],
+        ),
+    }
 }
 
 #[cfg(test)]

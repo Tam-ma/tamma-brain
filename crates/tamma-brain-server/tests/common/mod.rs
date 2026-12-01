@@ -169,6 +169,7 @@ impl Harness {
             devices,
             device_bootstrap: BootstrapPolicy::AllowFirstDevice,
             initial_pack: CompiledPack::reference().expect("reference pack"),
+            draining_packs: vec![CompiledPack::reference_1_0().expect("reference 1.0.0 pack")],
             rate: opts.rate,
             anomaly: opts.anomaly,
             dpop_max_skew_ms: 60_000,
@@ -382,6 +383,27 @@ impl<'a> Client<'a> {
         .await
     }
 
+    /// Start a run as a protocol v2 client.
+    pub async fn start_v2(&self, workflow: &str) -> Resp {
+        self.post(
+            "/v1/workflows/start",
+            json!({"workflow_id": workflow, "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await
+    }
+
+    pub async fn respond(&self, body: Value) -> Resp {
+        self.post("/v1/workflows/respond", body).await
+    }
+
+    pub async fn events(&self, run_token: &Value, after_seq: u64) -> Resp {
+        self.post(
+            "/v1/workflows/events",
+            json!({"run_token": run_token, "after_seq": after_seq}),
+        )
+        .await
+    }
+
     pub async fn next(&self, cursor: &Value, step_seq: u64, stage: &str, receipt: Value) -> Resp {
         self.post(
             "/v1/workflows/next-step",
@@ -411,6 +433,16 @@ pub fn receipt(kinds: &[&str]) -> Value {
         "tests_passed": true,
         "lint_passed": true,
         "review_approved": true
+    })
+}
+
+/// Deliver-stage receipt: `outcome` (done / needs_approval / denied) for `action_key`.
+pub fn action_receipt(action_key: &str, outcome: &str) -> Value {
+    json!({
+        "status": "succeeded",
+        "documents": [],
+        "action_key": action_key,
+        "action_outcome": outcome,
     })
 }
 
