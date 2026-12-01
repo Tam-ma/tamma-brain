@@ -309,7 +309,12 @@ Elsa cell stores (workflow instances and the Desktop event ledger, which carry
 tenant and seat ids). Cell data needs its own erasure path.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
-router error answers `503`, so a `2xx` always means both engines erased. If its
+router error answers `503`, so a `2xx` always means both engines erased. It also
+records each completed erase in the erasure log (Workers KV, outside the
+backups) before answering `2xx`. After a backup restore, the log is replayed
+into the restored Redis with `tamma-brain-server erase-seats`, before the gateway
+takes traffic (`docs/BACKUPS.md`, `docs/LITE-CLOUDFLARE.md` "Erasure log"). If its
 Cloudflare route is switched off, the call reaches Hetzner directly, which answers
-`200` with Lite untouched; the runbook for switching the route off must include
-re-running every erase made while it was off.
+`200` with Lite untouched and nothing logged; the runbook for switching the route
+off must include re-running every erase made while it was off, which also logs
+them.

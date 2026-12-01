@@ -12,6 +12,11 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         return healthcheck();
     }
+    // `tamma-brain-server erase-seats --since-ms <backup ms>`: replay the
+    // seat-erasure log into the restored Redis (docs/BACKUPS.md).
+    if std::env::args().nth(1).as_deref() == Some("erase-seats") {
+        return erase_seats();
+    }
     tracing_subscriber::fmt()
         .json()
         .with_current_span(true)
@@ -70,6 +75,62 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Replay the seat-erasure log (stdin, `wrangler kv key list` JSON) into the
+/// Redis named by `TAMMA_BRAIN_REDIS_URL`. Prints one JSON line of counts;
+/// exits non-zero unless every selected seat was erased.
+fn erase_seats() -> ExitCode {
+    use std::io::Read;
+    use tamma_brain_server::replay;
+
+    let fail = |msg: &str| {
+        eprintln!("erase-seats: {msg}");
+        ExitCode::FAILURE
+    };
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let since = match args.as_slice() {
+        [flag, ms] if flag == "--since-ms" => match ms.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => return fail("--since-ms must be a Unix time in milliseconds"),
+        },
+        _ => {
+            return fail(
+                "usage: tamma-brain-server erase-seats --since-ms <backup time, Unix ms> \
+                 < erasure-log.json",
+            )
+        }
+    };
+    let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => return fail("system clock before 1970"),
+    };
+    if let Err(e) = replay::check_coverage(since, now) {
+        return fail(&e);
+    }
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        return fail(&format!("cannot read stdin: {e}"));
+    }
+    let sel = match replay::select(&input, since) {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    // Only the Redis registry: an in-memory one would erase nothing durable.
+    let stores = match tamma_brain_server::config::redis_from_env() {
+        Ok(Some(s)) => s,
+        Ok(None) => return fail("TAMMA_BRAIN_REDIS_URL is not set"),
+        Err(e) => return fail(&format!("redis: {e}")),
+    };
+    let report = replay::replay(stores.devices.as_ref(), &sel, now);
+    println!(
+        "{}",
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+    );
+    if report.failed > 0 {
+        return fail("some seats were not erased; run the replay again");
+    }
+    ExitCode::SUCCESS
 }
 
 /// `GET /healthz` on the loopback port of `TAMMA_BRAIN_ADDR`; exit 0 iff the

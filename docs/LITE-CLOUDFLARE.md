@@ -87,7 +87,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
-| `seats/erase` | both at once (admin only). Done only when both answer 2xx; Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
+| `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the
@@ -101,6 +101,63 @@ token cannot fall back (Hetzner cannot open it): it gets Lite's own `503`, or th
 router's `503 CELL.UNAVAILABLE` with `Retry-After`. Revocation is the other
 exception (see the table): it is never reported as done while the engine that may
 hold the device could not answer.
+
+## Erasure log
+
+A backup restore of the Hetzner Redis would bring back every seat erased after
+that backup. So the router records each completed erase in the Workers KV
+namespace bound as `ERASURE_LOG`, outside every backed-up store. After a restore,
+the runbook replays every entry newer than the backup (`docs/BACKUPS.md`, "After
+a restore").
+
+- **What an entry holds:** opaque ids and a time, nothing else. The key is
+  `erase/<ms>/<tenant_id>/<seat_id>` (`<ms>` is the Unix time in milliseconds,
+  13 digits, so keys sort by time) and the value is `1`. The format lives in
+  `tamma_brain_protocol::erasure_log`, shared by the router (writer) and the
+  gateway's `tamma-brain-server erase-seats` (reader).
+- **How long:** each entry is written with a 30-day TTL, the lifetime of the
+  backups (R2 lifecycle rule on `tamma-backups`). The replay refuses a backup the
+  log no longer fully covers (older than 30 days less an hour).
+- **When:** only after both engines answered 2xx, and before the router answers.
+  A failed write, or a missing binding, answers `503 CELL.UNAVAILABLE`. The
+  sign-in service retries erasure jobs until it gets a 2xx, and the retried erase
+  (idempotent on both engines) writes the entry again. So a 2xx from the router
+  always means the erase is logged. A Hetzner 4xx refusal is not logged: nothing
+  was erased.
+- **Logs and metrics** stay counts-only: the router logs that a write failed,
+  never the ids.
+- **Where the data lives:** Workers KV stores data in Cloudflare's central stores
+  and caches it at the edge. Unlike the `tamma-backups` bucket, it has no EU
+  jurisdiction setting. It holds only the opaque ids the erase endpoint takes. KV
+  was chosen over an R2 bucket because `wrangler kv key list` lists it with the
+  existing deploy token; wrangler cannot list R2 objects.
+
+**What bypasses the log.** Only erases that go through the router are logged.
+While the `brain.tamma.dev/*` route is off (`route=off`, or before the first
+`route=on`), the sign-in service's erase reaches Hetzner directly: Hetzner erases,
+Lite and the log do not see it. The rule for switching the route off already
+requires re-running every erase made while it was off (`docs/CELL-ARCHITECTURE.md`,
+"Seat erasure"). Re-running them through the router also writes them to the log.
+The sign-in service must call `https://brain.tamma.dev` (its `TAMMA_BRAIN_URL`),
+not a tunnel or origin hostname, or its erases are never logged.
+
+**Creating the namespace (owner, once).** The router's `wrangler.toml` ships with
+placeholder ids. Until they are replaced, **Deploy Tamma AI Lite** (`route=on`)
+stops before deploying anything, the weekly restore test fails, and the restore
+runbook's replay step stops. A router deployed by hand without the binding
+answers every erase with `503`.
+
+```sh
+cd crates/tamma-brain-router
+wrangler kv namespace create tamma-brain-erasure-log            # production
+wrangler kv namespace create tamma-brain-erasure-log-staging    # staging
+```
+
+Put each printed id in `wrangler.toml` (`[[kv_namespaces]]` for production,
+`[[env.staging.kv_namespaces]]` for staging), merge, then run **Deploy Tamma AI
+Lite** with `route=on`. The deploy checks that the namespace exists. After the
+contract it checks that the contract's own erase (a synthetic seat) is in the log.
+The org `CLOUDFLARE_API_TOKEN` needs **Workers KV Storage: Edit** on the account.
 
 ## Packs in R2
 
@@ -164,8 +221,11 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
   before the channel), deploys Lite with its secrets and the router, records the
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
-  then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`. Any
-  failure or cancellation deletes the route. Lite is redeployed without the
+  then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
+  and checks that the contract's erase is in the erasure log. Any
+  failure or cancellation deletes the route. It refuses to start while the
+  erasure-log namespace id in the router's `wrangler.toml` is a placeholder or
+  missing from the account. Lite is redeployed without the
   contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
   route that points at another Worker, and refuses to publish an older channel
   over a newer one in R2.

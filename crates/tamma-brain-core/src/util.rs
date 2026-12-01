@@ -92,4 +92,26 @@ mod tests {
         assert!(!is_valid_id("../etc"));
         assert!(!is_valid_id(""));
     }
+
+    #[test]
+    fn ids_match_the_erasure_log_rule() {
+        let long = "x".repeat(tamma_brain_protocol::limits::MAX_ID_CHARS + 1);
+        for s in [
+            "a",
+            "t-1",
+            "s:a.b_c",
+            "",
+            "a/b",
+            "a b",
+            "é",
+            "../x",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                is_valid_id(s),
+                tamma_brain_protocol::erasure_log::is_valid_id(s),
+                "{s:?}"
+            );
+        }
+    }
 }

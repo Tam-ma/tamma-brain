@@ -21,6 +21,15 @@ command = "worker-build --release"
 binding = "LITE"
 service = "tamma-brain-lite"
 
+# Seat-erasure log (docs/BACKUPS.md "After a restore"): one key per completed
+# erase, opaque ids and a time only, 30-day TTL set per write. The owner creates
+# the namespace once and replaces the id below (docs/LITE-CLOUDFLARE.md). Until
+# then the id is a placeholder: deploy-lite.yml refuses to deploy, and a router
+# without the binding answers every erase with 503 (fail closed).
+[[kv_namespaces]]
+binding = "ERASURE_LOG"
+id = "REPLACE_WITH_ERASURE_LOG_NAMESPACE_ID"
+
 # Keep Workers Logs for our own console output, but no per-request invocation
 # logs: those would record callers' IP addresses (privacy policy: "not logged").
 [observability]
@@ -36,6 +45,11 @@ workers_dev = true
 [[env.staging.services]]
 binding = "LITE"
 service = "tamma-brain-lite-staging"
+
+# Separate namespace: staging erases must never land in the production log.
+[[env.staging.kv_namespaces]]
+binding = "ERASURE_LOG"
+id = "REPLACE_WITH_STAGING_ERASURE_LOG_NAMESPACE_ID"
 
 [env.staging.vars]
 UPSTREAM_ORIGIN = "https://brain.tamma.dev"

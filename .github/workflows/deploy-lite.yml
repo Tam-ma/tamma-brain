@@ -123,6 +123,21 @@ jobs:
         if: env.ROUTE == 'on'
         run: cargo install worker-build --version 0.9.0 --locked
 
+      # Fail closed: without the erasure log a completed erase cannot be
+      # recorded (the router would answer every erase with 503), and a backup
+      # restore could bring erased seats back. Checked before anything deploys.
+      - name: Check the erasure-log namespace
+        if: env.ROUTE == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          ns=$(scripts/erasure-log-namespace.sh)
+          $WRANGLER kv namespace list </dev/null | jq -e --arg id "$ns" 'any(.[]; .id == $id)' >/dev/null \
+            || { echo "::error::KV namespace $ns (ERASURE_LOG) not found in this account"; exit 1; }
+          echo "ERASURE_LOG_NS=$ns" >> "$GITHUB_ENV"
+
       - name: Check the signed channel and pack
         if: env.ROUTE == 'on'
         run: |
@@ -285,6 +300,28 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$passed" -lt 16 ]; then echo "::error::expected 16 checks, got $passed"; exit 1; fi
+
+      - name: The contract's erase is in the erasure log
+        if: env.ROUTE == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # The contract erased a synthetic seat and printed its ids. Its entry
+          # must be in the log (listing is eventually consistent: retry).
+          probe=$(sed -n 's/^ERASURE_LOG_PROBE //p' contract.log | head -1)
+          [[ "$probe" =~ ^[A-Za-z0-9._:-]+/[A-Za-z0-9._:-]+$ ]] || { echo "::error::no erase probe in the contract log"; exit 1; }
+          for i in $(seq 1 24); do
+            if $WRANGLER kv key list --namespace-id "$ERASURE_LOG_NS" --prefix erase/ --remote </dev/null \
+                | jq -e --arg p "/$probe" 'any(.[]; .name | endswith($p))' >/dev/null; then
+              echo "erase logged (after $i look(s))"
+              echo "Erasure log: the contract's erase was recorded." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::the contract's erase is not in the erasure log after 2 minutes"; exit 1
 
       # Runs on success, failure and cancellation. Its own failure fails the
       # job, which then turns the route off below.

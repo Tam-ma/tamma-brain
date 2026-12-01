@@ -7,6 +7,7 @@
 //! - `Tam-ma/tamma` (TypeScript) pins the JSON Schemas exported to `schemas/v1/`.
 #![forbid(unsafe_code)]
 
+pub mod erasure_log;
 pub mod schema;
 pub mod v1;
 
