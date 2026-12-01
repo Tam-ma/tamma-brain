@@ -269,6 +269,7 @@ services:
     networks: [edge]
     environment:
       ELSASERVER__URL: ${STUDIO_DESKTOP_SERVER_URL:-https://elsa-desktop.tamma.dev/elsa/api}
+      ELSA_ADMIN_PASSWORD: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
 
   studio-saas:
     image: ${TAMMA_STUDIO_IMAGE:-ghcr.io/tam-ma/tamma-studio:main}
@@ -278,6 +279,7 @@ services:
     networks: [edge]
     environment:
       ELSASERVER__URL: ${STUDIO_SAAS_SERVER_URL:-https://elsa-saas.tamma.dev/elsa/api}
+      ELSA_ADMIN_PASSWORD: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
 
   # Separate per-pool admin tunnels so neither tunnel ever bridges cells-desktop
   # and cells-saas, and the public client tunnel (`cloudflared`) stays on `edge`

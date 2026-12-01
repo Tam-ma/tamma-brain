@@ -1760,5 +1760,119 @@ async fn real_cell_contract() {
             late_after_restart.body["decision"]["body"]["code"],
             "wait_expired"
         );
+
+        // 7. N3 (two-cell timer vs respond race): Start a wait-timeout:6 run on desktop-cell-1
+        //    (scheduling the timer in memory + Postgres), restart desktop-cell-2 so BOTH cells
+        //    schedule the same stored timer from Postgres, then race /respond at the deadline.
+        //    The shared PostgreSQL advisory lock `workflow-instance:{id}` must produce a single
+        //    consistent winner with zero duplicate ledger events.
+        if let Some(ref peer_desktop) = desktop_2_url {
+            let mut race_issue = issue();
+            race_issue["labels"] = json!(["plan-approval", "wait-timeout:6"]);
+            let start_race = c
+                .post(
+                    "/v1/workflows/start",
+                    json!({
+                        "workflow_id": "desktop-issue-cycle",
+                        "issue": race_issue,
+                        "protocol_version": "v2"
+                    }),
+                )
+                .await;
+            assert_eq!(start_race.status, StatusCode::OK, "{}", start_race.body);
+            let mut race_cur = Cursor::from_start(&start_race);
+            let (race_kind, race_wait) = race_cur.step(&c, receipt(&["plan"])).await;
+            assert_eq!(race_kind, "await_human", "{}", race_wait.body);
+            let race_wait_id = race_wait.body["decision"]["body"]["wait_id"]
+                .as_str()
+                .expect("race wait_id")
+                .to_string();
+            let paused_at = std::time::Instant::now();
+
+            // Restart desktop-cell-2 so it reloads the pending DelayFor bookmark from Postgres
+            // and races desktop-cell-1's already-scheduled timer + /respond!
+            let status2 = std::process::Command::new("docker")
+                .current_dir(repo_root)
+                .args([
+                    "compose",
+                    "-p",
+                    &compose_project,
+                    "-f",
+                    "deploy/docker-compose.cells.yml",
+                    "-f",
+                    "tests/cell-contract/compose.yml",
+                    "restart",
+                    "desktop-cell-2",
+                ])
+                .status()
+                .expect("docker compose restart desktop-cell-2");
+            assert!(
+                status2.success(),
+                "docker compose restart desktop-cell-2 failed"
+            );
+
+            // Wait until ~5.9s after pause (right at the 6s deadline) and send /respond.
+            let target = Duration::from_millis(5900);
+            if let Some(rem) = target.checked_sub(paused_at.elapsed()) {
+                tokio::time::sleep(rem).await;
+            }
+            let race_resp = c
+                .post(
+                    "/v1/workflows/respond",
+                    json!({
+                        "run_token": race_cur.run_token,
+                        "wait_id": race_wait_id,
+                        "choice": "approve",
+                        "answered_by": "user"
+                    }),
+                )
+                .await;
+            assert_eq!(race_resp.status, StatusCode::OK, "{}", race_resp.body);
+            let race_decision = race_resp.body["decision"]["kind"]
+                .as_str()
+                .expect("race decision kind");
+            assert!(
+                race_decision == "execute" || race_decision == "halt",
+                "unexpected two-cell race outcome: {}",
+                race_resp.body
+            );
+
+            // Allow any losing timer on either cell to finish attempting its post-lock check.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = peer_desktop; // peer cell participated via shared Postgres DB
+
+            let race_events = c
+                .post(
+                    "/v1/workflows/events",
+                    json!({"run_token": race_resp.body["run_token"]}),
+                )
+                .await;
+            assert_eq!(race_events.status, StatusCode::OK, "{}", race_events.body);
+            let race_kinds: Vec<&str> = race_events.body["events"]
+                .as_array()
+                .expect("race events")
+                .iter()
+                .filter_map(|e| e["kind"].as_str())
+                .collect();
+            let resumed_n = race_kinds.iter().filter(|k| **k == "run.resumed").count();
+            let expired_n = race_kinds
+                .iter()
+                .filter(|k| **k == "run.human_wait_expired")
+                .count();
+            let finished_n = race_kinds.iter().filter(|k| **k == "run.finished").count();
+            assert_eq!(
+                resumed_n + expired_n,
+                1,
+                "N3: two-cell race must produce exactly one winner: {race_kinds:?}"
+            );
+            if race_decision == "execute" {
+                assert_eq!(resumed_n, 1, "{race_kinds:?}");
+                assert_eq!(finished_n, 0, "{race_kinds:?}");
+            } else {
+                assert_eq!(race_resp.body["decision"]["body"]["code"], "wait_expired");
+                assert_eq!(expired_n, 1, "{race_kinds:?}");
+                assert_eq!(finished_n, 1, "{race_kinds:?}");
+            }
+        }
     }
 }

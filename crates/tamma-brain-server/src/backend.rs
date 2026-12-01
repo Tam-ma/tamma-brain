@@ -67,6 +67,11 @@ pub enum BackendKind {
 pub trait WorkflowBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
 
+    /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
+    fn run_ttl_ms(&self) -> u64 {
+        24 * 60 * 60_000
+    }
+
     fn start<'a>(
         &'a self,
         ctx: &'a AuthContext,
@@ -1205,6 +1210,10 @@ impl ElsaCellBackend {
 impl WorkflowBackend for ElsaCellBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::ElsaCells
+    }
+
+    fn run_ttl_ms(&self) -> u64 {
+        self.s.run_ttl_ms
     }
 
     fn start<'a>(

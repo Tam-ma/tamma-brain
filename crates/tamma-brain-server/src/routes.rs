@@ -523,7 +523,7 @@ async fn respond(
     };
     let claims_res = if req.resume_state.is_some() {
         st.engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, 24 * 60 * 60_000)
+            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms())
     } else {
         st.engine.open_bound(&ctx, &req.run_token, now)
     };
