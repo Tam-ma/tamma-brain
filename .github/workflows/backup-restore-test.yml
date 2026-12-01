@@ -1,0 +1,158 @@
+name: Backup restore test
+
+# Weekly proof that the latest backups decrypt and restore. Everything runs on
+# the GitHub runner in throwaway containers; production is never contacted.
+# See docs/BACKUPS.md.
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Backup date (YYYY-MM-DD). Empty: the newest of the last 4 days."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  BUCKET: tamma-backups
+  WRANGLER: npx --yes wrangler@4.169.1
+  INPUT_DATE: ${{ inputs.date }}
+
+jobs:
+  restore:
+    name: Decrypt and restore into throwaway stores
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install age
+        run: sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq age >/dev/null
+
+      - name: Download the backups
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p enc
+          get() {
+            $WRANGLER r2 object get "$BUCKET/brain/$1/$2" --file "enc/$2" --jurisdiction eu --remote \
+              </dev/null >"$RUNNER_TEMP/get.log" 2>&1 || { tail -3 "$RUNNER_TEMP/get.log"; return 1; }
+          }
+          if [ -n "$INPUT_DATE" ]; then
+            [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::date must be YYYY-MM-DD"; exit 1; }
+            days=("$INPUT_DATE")
+          else
+            days=(); for i in 0 1 2 3; do days+=("$(date -u -d "-$i day" +%F)"); done
+          fi
+          day=""
+          for d in "${days[@]}"; do
+            if get "$d" elsa-desktop.pgdump.gz.age; then day=$d; break; fi
+          done
+          [ -n "$day" ] || { echo "::error::no backup found for ${days[*]}"; exit 1; }
+          get "$day" elsa-saas.pgdump.gz.age || { echo "::error::elsa-saas missing for $day"; exit 1; }
+          get "$day" redis.rdb.gz.age || { echo "::error::redis missing for $day"; exit 1; }
+          echo "DAY=$day" >> "$GITHUB_ENV"
+          { echo "### Restore test of brain/$day"; echo "| object | bytes |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          for f in enc/*.age; do echo "| $(basename "$f") | $(stat -c %s "$f") |" >> "$GITHUB_STEP_SUMMARY"; done
+
+      - name: Decrypt
+        env:
+          BACKUP_AGE_PRIVATE_KEY: ${{ secrets.BACKUP_AGE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$BACKUP_AGE_PRIVATE_KEY" ] || { echo "::error::BACKUP_AGE_PRIVATE_KEY missing"; exit 1; }
+          k="$RUNNER_TEMP/age.key"
+          umask 077
+          trap 'rm -f "$k"' EXIT
+          printf '%s\n' "$BACKUP_AGE_PRIVATE_KEY" > "$k"
+          mkdir -p plain
+          for f in enc/*.age; do
+            n=$(basename "$f" .gz.age)
+            age -d -i "$k" "$f" | gunzip > "plain/$n"
+            [ -s "plain/$n" ] || { echo "::error::$n decrypted to nothing"; exit 1; }
+          done
+
+      - name: Restore Postgres dumps
+        run: |
+          set -euo pipefail
+          { echo; echo "| database | tables | rows (estimated) |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          for cell in desktop saas; do
+            c="restore-pg-$cell"
+            docker run -d --name "$c" --network none -e POSTGRES_HOST_AUTH_METHOD=trust \
+              -e POSTGRES_USER=elsa -e POSTGRES_DB=elsa postgres:16-alpine >/dev/null
+            # The image starts a temporary server for init, then restarts; wait for the real one.
+            for _ in $(seq 1 90); do
+              logs=$(docker logs "$c" 2>&1)
+              grep -q 'PostgreSQL init process complete' <<<"$logs" \
+                && docker exec "$c" pg_isready -U elsa -d elsa -q && break
+              sleep 1
+            done
+            docker exec "$c" pg_isready -U elsa -d elsa -q
+            docker exec -i "$c" pg_restore -U elsa -d elsa --no-owner --no-acl --exit-on-error < "plain/elsa-$cell.pgdump"
+            # Again over the populated database, with the runbook's production flags.
+            docker exec -i "$c" pg_restore -U elsa -d elsa --clean --if-exists --no-owner --exit-on-error < "plain/elsa-$cell.pgdump"
+            docker exec "$c" psql -U elsa -d elsa -c 'ANALYZE' -q
+            q="select count(*), coalesce(sum(n_live_tup),0) from pg_stat_user_tables"
+            read -r tables rows < <(docker exec "$c" psql -U elsa -d elsa -At -F ' ' -c "$q")
+            echo "elsa-$cell: $tables tables, ~$rows rows"
+            echo "| elsa-$cell | $tables | $rows |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$tables" -ge 5 ] || { echo "::error::elsa-$cell restored only $tables tables"; exit 1; }
+            # Elsa's own schema must be there (workflow definitions/instances).
+            n=$(docker exec "$c" psql -U elsa -d elsa -At -c \
+              "select count(*) from information_schema.tables where table_name ilike '%WorkflowDefinition%' or table_name ilike '%WorkflowInstance%'")
+            [ "$n" -ge 1 ] || { echo "::error::elsa-$cell has no Elsa workflow tables"; exit 1; }
+            docker rm -f "$c" >/dev/null
+          done
+
+      - name: Restore Redis snapshot (the runbook's procedure)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/redis"; mkdir -p "$d"; cp plain/redis.rdb "$d/dump.rdb"; chmod -R a+rwX "$d"
+          ping() {
+            for _ in $(seq 1 30); do
+              [ "$(docker exec "$1" redis-cli PING 2>/dev/null)" = PONG ] && return 0; sleep 1
+            done
+            docker logs "$1" | tail -20; return 1
+          }
+          # 1. Load the snapshot with AOF off (with AOF on, Redis ignores dump.rdb).
+          docker run -d --name restore-redis --network none -v "$d:/data" redis:7.4-alpine \
+            redis-server --dir /data --appendonly no >/dev/null
+          ping restore-redis
+          logs=$(docker logs restore-redis 2>&1)
+          grep -q 'DB loaded from disk' <<<"$logs" || { echo "::error::redis did not load the RDB"; exit 1; }
+          keys=$(docker exec restore-redis redis-cli DBSIZE)
+          [ "$keys" -gt 0 ] || { echo "::error::the Redis snapshot is empty"; exit 1; }
+          # 2. Turn AOF on live and wait for the rewrite, as production runs with AOF.
+          docker exec restore-redis redis-cli CONFIG SET appendonly yes >/dev/null
+          for _ in $(seq 1 60); do
+            info=$(docker exec restore-redis redis-cli INFO persistence)
+            grep -q '^aof_rewrite_in_progress:0' <<<"$info" && grep -q '^aof_rewrite_scheduled:0' <<<"$info" \
+              && grep -q '^aof_last_bgrewrite_status:ok' <<<"$info" && break
+            sleep 1
+          done
+          docker rm -f restore-redis >/dev/null
+          # 3. Restart as production does (AOF on) and expect the same keys.
+          docker run -d --name restore-redis --network none -v "$d:/data" redis:7.4-alpine \
+            redis-server --dir /data --appendonly yes >/dev/null
+          ping restore-redis
+          after=$(docker exec restore-redis redis-cli DBSIZE)
+          [ "$after" = "$keys" ] || { echo "::error::$keys keys before the AOF restart, $after after"; exit 1; }
+          brain=$(docker exec restore-redis redis-cli --scan --pattern 'tamma:brain:*' | wc -l)
+          echo "redis: $keys keys ($brain under tamma:brain:), same after an AOF restart"
+          { echo; echo "Redis: $keys keys, $brain under \`tamma:brain:\`, same after an AOF restart"; } >> "$GITHUB_STEP_SUMMARY"
+          docker rm -f restore-redis >/dev/null
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f restore-pg-desktop restore-pg-saas restore-redis >/dev/null 2>&1 || true
+          rm -rf enc plain "$RUNNER_TEMP/redis" "$RUNNER_TEMP/age.key"
