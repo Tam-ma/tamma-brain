@@ -321,13 +321,6 @@
         "needs-human"
       ]
     },
-    "TriageChildCount": {
-      "description": "A child issue count no larger than [`MAX_TRIAGE_CHILD_COUNT`].",
-      "type": "integer",
-      "format": "uint8",
-      "maximum": 32.0,
-      "minimum": 0.0
-    },
     "TriageClarity": {
       "type": "string",
       "enum": [
@@ -374,14 +367,13 @@
           ]
         },
         "child_count": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TriageChildCount"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "Any non-negative count: the cell splits into 2–8 children and falls back to \"no split\" for any other count, so the gateway must not refuse it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
         },
         "clarity": {
           "anyOf": [

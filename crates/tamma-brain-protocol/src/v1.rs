@@ -1324,7 +1324,10 @@ pub mod internal {
         pub options: Vec<WaitOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub action_key: Option<String>,
-        pub expires_at_ms: u64,
+        /// `None` (or `0`): the wait has no deadline of its own and lasts
+        /// until the run deadline.
+        #[serde(default)]
+        pub expires_at_ms: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

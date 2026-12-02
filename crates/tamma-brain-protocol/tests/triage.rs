@@ -44,7 +44,7 @@ fn every_fixed_label_value_is_accepted_and_round_trips() {
     for clarity in ["clear", "ambiguous"] {
         step(with_triage(json!({"clarity": clarity})));
     }
-    for n in [0, 2, 8, MAX_TRIAGE_CHILD_COUNT] {
+    for n in [0, 1, 2, 8, 9, 33, 1_000] {
         step(with_triage(json!({"child_count": n})));
     }
     step(with_triage(json!({})));
@@ -66,7 +66,7 @@ fn free_text_and_unknown_values_are_rejected() {
         json!({"split": "true"}),
         json!({"child_count": "3"}),
         json!({"child_count": -1}),
-        json!({"child_count": MAX_TRIAGE_CHILD_COUNT + 1}),
+        json!({"child_count": 2.5}),
         json!({"splitReason": "two parts"}),
         json!({"reasoning": "because"}),
         json!({"title": "Issue title"}),
@@ -121,4 +121,41 @@ fn gateway_checks_triage_and_changed_against_run_and_stage() {
     // Other workflows are unchanged.
     let plain = step(json!({"status": "succeeded", "notes": "anything"}));
     check_step_receipt("desktop-issue-cycle", "review", &plain).expect("unchanged");
+}
+
+#[test]
+fn closed_vocabulary_runs_refuse_actions_and_evaluate() {
+    let acted = step(json!({"status": "succeeded", "action_key": "private-issue-title"}));
+    assert!(check_receipt_fields(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.mark", &acted).is_err());
+    assert!(check_receipt_fields("repo-hygiene", "report", &acted).is_err());
+    let outcome = step(json!({"status": "succeeded", "action_outcome": "done"}));
+    assert!(check_receipt_fields(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.mark", &outcome).is_err());
+    // Other workflows keep their delivery actions.
+    let push = step(json!({"status": "succeeded", "action_key": "push", "action_outcome": "done"}));
+    check_receipt_fields("desktop-issue-cycle", "push", &push).expect("delivery action");
+
+    for wf in [
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+        "git-commit-push",
+        "repo-hygiene",
+    ] {
+        assert!(is_closed_vocabulary_workflow(wf), "{wf}");
+    }
+    for wf in ["desktop-issue-cycle", "issue-to-pr", "Repo-Hygiene", ""] {
+        assert!(!is_closed_vocabulary_workflow(wf), "{wf}");
+    }
+}
+
+#[test]
+fn a_wait_without_deadline_parses() {
+    use tamma_brain_protocol::internal::InternalAwaitHuman;
+    let base = json!({"wait_id": "wait-ambiguity.ask-1", "stage_id": "ambiguity.ask",
+        "kind": "question", "question": "q", "options": []});
+    for expires in [json!(null), json!(0), json!(123)] {
+        let mut v = base.clone();
+        v["expires_at_ms"] = expires.clone();
+        serde_json::from_value::<InternalAwaitHuman>(v)
+            .unwrap_or_else(|e| panic!("{expires}: {e}"));
+    }
+    serde_json::from_value::<InternalAwaitHuman>(base).expect("missing expiry");
 }

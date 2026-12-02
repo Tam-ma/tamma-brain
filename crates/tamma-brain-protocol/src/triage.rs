@@ -16,11 +16,6 @@ pub const DESKTOP_TRIAGE_WORKFLOW_ID: &str = "desktop-triage";
 /// Stage id whose receipt may carry `changed`.
 pub const SYNC_STAGE_ID: &str = "sync";
 
-/// Upper bound on a reported child issue count. The cell splits into 2–8
-/// children and falls back to "no split" for any other count, so the
-/// gateway only bounds it.
-pub const MAX_TRIAGE_CHILD_COUNT: u8 = 32;
-
 /// Every `desktop-triage` stage id.
 pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "triage.mark",
@@ -79,34 +74,6 @@ pub enum TriageAutomation {
     NeedsHuman,
 }
 
-/// A child issue count no larger than [`MAX_TRIAGE_CHILD_COUNT`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct TriageChildCount(#[schemars(range(min = 0, max = 32))] u8);
-
-impl TriageChildCount {
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl TryFrom<u8> for TriageChildCount {
-    type Error = &'static str;
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        if v <= MAX_TRIAGE_CHILD_COUNT {
-            Ok(Self(v))
-        } else {
-            Err("child_count is too large")
-        }
-    }
-}
-
-impl From<TriageChildCount> for u8 {
-    fn from(c: TriageChildCount) -> u8 {
-        c.0
-    }
-}
-
 /// What a `desktop-triage` step reports. Every field is optional; each stage
 /// reads the ones it needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -123,14 +90,16 @@ pub struct TriageReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child_count: Option<TriageChildCount>,
+    /// Any non-negative count: the cell splits into 2–8 children and falls
+    /// back to "no split" for any other count, so the gateway must not refuse it.
+    pub child_count: Option<u32>,
 }
 
 /// Gateway check of a `/next-step` receipt's `triage` and `changed` fields
 /// against the run's workflow and current stage.
 ///
-/// - `desktop-triage` runs: the stage must be a triage stage, and the
-///   free-text `notes` and `documents` must be absent.
+/// - `desktop-triage` runs: the stage must be a triage stage, and `notes`,
+///   `documents` and `action_key` / `action_outcome` must be absent.
 /// - Any other workflow: `triage` must be absent.
 /// - `changed` is only valid on the `sync` stage.
 pub fn check_step_receipt(
@@ -142,8 +111,12 @@ pub fn check_step_receipt(
         if !DESKTOP_TRIAGE_STAGES.contains(&stage_id) {
             return Err("stage is not a desktop-triage stage");
         }
-        if r.notes.is_some() || !r.documents.is_empty() {
-            return Err("desktop-triage receipts carry no notes or documents");
+        if r.notes.is_some()
+            || !r.documents.is_empty()
+            || r.action_key.is_some()
+            || r.action_outcome.is_some()
+        {
+            return Err("desktop-triage receipts carry no notes, documents or actions");
         }
     } else if r.triage.is_some() {
         return Err("triage receipt fields are only valid for desktop-triage");
@@ -152,4 +125,22 @@ pub fn check_step_receipt(
         return Err("changed is only valid on the sync stage");
     }
     Ok(())
+}
+
+/// Workflows whose receipts may carry only allowlisted values: no free text
+/// reaches their cell, so `/evaluate` (which forwards issue text and
+/// unchecked receipts) is refused for them.
+pub fn is_closed_vocabulary_workflow(workflow_id: &str) -> bool {
+    workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID
+        || serde_json::from_value::<crate::repo_hygiene::RepoWorkflowId>(workflow_id.into()).is_ok()
+}
+
+/// Every gateway receipt-field check: repo hygiene, then triage and `changed`.
+pub fn check_receipt_fields(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
+    crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
+    check_step_receipt(workflow_id, stage_id, r)
 }
