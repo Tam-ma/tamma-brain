@@ -3,6 +3,10 @@
 use serde_json::{json, Value};
 use tamma_brain_protocol::{repo_hygiene::*, v1::StepReceipt};
 
+fn step(v: Value) -> StepReceipt {
+    serde_json::from_value(v).expect("step receipt")
+}
+
 const RUN: &str = "0190f5b2-7c1a-7d3e-9a4b-1c2d3e4f5a6b";
 
 fn receipt(workflow: &str, step: &str, outcome: &str) -> Value {
@@ -227,6 +231,7 @@ fn run_id_is_a_uuid_never_a_path() {
         "",
         "0190f5b2-7c1a-7d3e-9a4b-1c2d3e4f5a6",
         "0190f5b2/7c1a-7d3e-9a4b-1c2d3e4f5a6b",
+        "0190f5b2-7c1a-4d3e-9a4b-1c2d3e4f5a6b",
     ] {
         let mut v = receipt("git-commit-push", "commit", "committed");
         v["run_id"] = json!(bad);
@@ -285,4 +290,42 @@ fn step_receipt_rejects_bad_hygiene_values() {
             "{k} = {bad}"
         );
     }
+}
+
+#[test]
+fn gateway_checks_step_receipt_against_run_and_stage() {
+    let ok = step(json!({"status": "succeeded", "outcome": "secret-staged",
+        "counts": {"secret": 1, "generated": 0, "local": 0}, "rules_added": 0, "files_untracked": 0}));
+    check_step_receipt("git-commit-push", "hygiene-check", &ok).expect("valid");
+    check_step_receipt("repo-hygiene", "hygiene-check", &ok).expect("valid");
+    // Every contract step outcome passes on its own stage.
+    for (wf, st, outcomes) in STEPS {
+        for o in *outcomes {
+            let r = step(json!({"status": "succeeded", "outcome": o}));
+            check_step_receipt(wf, st, &r).unwrap_or_else(|e| panic!("{wf}/{st}/{o}: {e}"));
+        }
+    }
+    // Outcome of another step.
+    let pushed = step(json!({"status": "succeeded", "outcome": "pushed"}));
+    assert!(check_step_receipt("git-commit-push", "stage", &pushed).is_err());
+    // Stage that is not a step of the workflow.
+    assert!(check_step_receipt("repo-hygiene", "commit", &pushed).is_err());
+    assert!(check_step_receipt(
+        "git-commit-push",
+        "plan",
+        &step(json!({"status": "succeeded"}))
+    )
+    .is_err());
+    // Free text never rides along.
+    let noted = step(json!({"status": "succeeded", "outcome": "staged", "notes": "src/.env"}));
+    assert!(check_step_receipt("git-commit-push", "stage", &noted).is_err());
+    let doc = step(
+        json!({"status": "succeeded", "documents": [{"kind": "other",
+        "sha256": "0".repeat(64), "byte_len": 1, "summary": "src/.env"}]}),
+    );
+    assert!(check_step_receipt("git-commit-push", "stage", &doc).is_err());
+    // Hygiene fields on another workflow are refused; plain receipts are untouched.
+    assert!(check_step_receipt("issue-to-pr", "plan", &ok).is_err());
+    let plain = step(json!({"status": "succeeded", "notes": "anything"}));
+    check_step_receipt("issue-to-pr", "plan", &plain).expect("other workflows unchanged");
 }

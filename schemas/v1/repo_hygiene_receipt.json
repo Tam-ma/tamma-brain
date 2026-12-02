@@ -95,9 +95,9 @@
       ]
     },
     "RepoRunId": {
-      "description": "Opaque run id: a canonical hyphenated UUID (the Desktop `workflow_id`, v7).",
+      "description": "Opaque run id: a canonical hyphenated UUID v7 (the Desktop `workflow_id`).",
       "type": "string",
-      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "RepoStepId": {
       "description": "Step ids of both workflows.",

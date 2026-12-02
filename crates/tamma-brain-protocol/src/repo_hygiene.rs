@@ -10,6 +10,8 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::v1::StepReceipt;
+
 /// Upper bound on every hygiene count.
 pub const MAX_HYGIENE_COUNT: u32 = 100_000;
 
@@ -198,12 +200,12 @@ pub struct HygieneCounts {
     pub local: HygieneCount,
 }
 
-/// Opaque run id: a canonical hyphenated UUID (the Desktop `workflow_id`, v7).
+/// Opaque run id: a canonical hyphenated UUID v7 (the Desktop `workflow_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct RepoRunId(
     #[schemars(regex(
-        pattern = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        pattern = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     ))]
     String,
 );
@@ -220,12 +222,13 @@ impl TryFrom<String> for RepoRunId {
         let ok = s.len() == 36
             && s.bytes().enumerate().all(|(i, b)| match i {
                 8 | 13 | 18 | 23 => b == b'-',
+                14 => b == b'7',
                 _ => b.is_ascii_hexdigit(),
             });
         if ok {
             Ok(Self(s))
         } else {
-            Err("run_id must be a canonical UUID")
+            Err("run_id must be a canonical UUID v7")
         }
     }
 }
@@ -290,4 +293,40 @@ impl JsonSchema for RepoHygieneReceipt {
     fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
         RepoHygieneReceiptWire::json_schema(gen)
     }
+}
+
+/// Gateway check of a `/next-step` receipt against the run's workflow and
+/// current stage.
+///
+/// - Runs of `git-commit-push` / `repo-hygiene`: the stage must be a step of
+///   the workflow, `outcome` (when present) must be allowed for that step,
+///   and the free-text `notes` and `documents` must be absent.
+/// - Runs of any other workflow: the hygiene fields must be absent.
+pub fn check_step_receipt(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
+    let has_hygiene = r.outcome.is_some()
+        || r.counts.is_some()
+        || r.rules_added.is_some()
+        || r.files_untracked.is_some();
+    let wf = match serde_json::from_value::<RepoWorkflowId>(workflow_id.into()) {
+        Ok(wf) => wf,
+        Err(_) if has_hygiene => {
+            return Err("hygiene receipt fields are only valid for repo workflows")
+        }
+        Err(_) => return Ok(()),
+    };
+    let step = serde_json::from_value::<RepoStepId>(stage_id.into())
+        .ok()
+        .filter(|s| wf.steps().contains(s))
+        .ok_or("stage is not a step of this workflow")?;
+    if r.outcome.is_some_and(|o| !wf.accepts(step, o)) {
+        return Err("outcome is not allowed for this step");
+    }
+    if r.notes.is_some() || !r.documents.is_empty() {
+        return Err("repo workflow receipts carry no notes or documents");
+    }
+    Ok(())
 }
