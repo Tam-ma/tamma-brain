@@ -210,6 +210,13 @@
             }
           ]
         },
+        "changed": {
+          "description": "`sync` stage only: whether the sync changed the branch.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "child_summaries": {
           "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",
           "type": "array",
@@ -292,8 +299,128 @@
             "boolean",
             "null"
           ]
+        },
+        "triage": {
+          "description": "`desktop-triage` stages only: fixed label values (never issue text).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriageReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
+    },
+    "TriageAutomation": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "assist",
+        "needs-human"
+      ]
+    },
+    "TriageChildCount": {
+      "description": "A child issue count no larger than [`MAX_TRIAGE_CHILD_COUNT`].",
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 32.0,
+      "minimum": 0.0
+    },
+    "TriageClarity": {
+      "type": "string",
+      "enum": [
+        "clear",
+        "ambiguous"
+      ]
+    },
+    "TriageKind": {
+      "type": "string",
+      "enum": [
+        "ui-bug",
+        "backend-bug",
+        "security-bug",
+        "feature",
+        "docs",
+        "design",
+        "test",
+        "investigation",
+        "chore",
+        "question"
+      ]
+    },
+    "TriagePriority": {
+      "type": "string",
+      "enum": [
+        "p0",
+        "p1",
+        "p2",
+        "p3"
+      ]
+    },
+    "TriageReceipt": {
+      "description": "What a `desktop-triage` step reports. Every field is optional; each stage reads the ones it needs.",
+      "type": "object",
+      "properties": {
+        "automation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriageAutomation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "child_count": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriageChildCount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clarity": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriageClarity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriageKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TriagePriority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "split": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

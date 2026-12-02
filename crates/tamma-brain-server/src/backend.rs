@@ -986,6 +986,12 @@ impl ElsaCellBackend {
             &req.receipt,
         )
         .map_err(|m| CoreError::BadRequest(m.into()))?;
+        tamma_brain_protocol::triage::check_step_receipt(
+            &claims.workflow_id,
+            &req.stage_id,
+            &req.receipt,
+        )
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
         if now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms) {
             let mut next = claims;
             next.step_seq = next.step_seq.saturating_add(1);

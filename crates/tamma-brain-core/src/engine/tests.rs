@@ -58,6 +58,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         counts: None,
         rules_added: None,
         files_untracked: None,
+        triage: None,
+        changed: None,
     }
 }
 
@@ -88,6 +90,8 @@ fn failed() -> StepReceipt {
         counts: None,
         rules_added: None,
         files_untracked: None,
+        triage: None,
+        changed: None,
     }
 }
 
