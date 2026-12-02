@@ -461,6 +461,16 @@ pub struct StepReceipt {
     /// `open_pull_request`, `merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    /// `git-commit-push` / `repo-hygiene` step or workflow outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::repo_hygiene::RepoOutcome>,
+    /// `git-commit-push` / `repo-hygiene` counts per category (never paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<crate::repo_hygiene::HygieneCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_added: Option<crate::repo_hygiene::HygieneCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_untracked: Option<crate::repo_hygiene::HygieneCount>,
 }
 
 impl StepReceipt {

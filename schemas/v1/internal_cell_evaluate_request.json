@@ -198,6 +198,34 @@
         }
       ]
     },
+    "HygieneCount": {
+      "description": "A non-negative count no larger than [`MAX_HYGIENE_COUNT`].",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 100000.0,
+      "minimum": 0.0
+    },
+    "HygieneCounts": {
+      "description": "Counts per category. Never paths.",
+      "type": "object",
+      "required": [
+        "generated",
+        "local",
+        "secret"
+      ],
+      "properties": {
+        "generated": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "local": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "secret": {
+          "$ref": "#/definitions/HygieneCount"
+        }
+      },
+      "additionalProperties": false
+    },
     "InternalCaller": {
       "description": "Verified caller identity forwarded to the cell.",
       "type": "object",
@@ -261,6 +289,35 @@
         "blocked"
       ]
     },
+    "RepoOutcome": {
+      "description": "Every step outcome and workflow outcome of both workflows.",
+      "type": "string",
+      "enum": [
+        "staged",
+        "nothing-to-commit",
+        "failed",
+        "clean",
+        "gaps-found",
+        "secret-staged",
+        "secret-tracked",
+        "proposed",
+        "nothing-to-propose",
+        "not-needed",
+        "waiting-approval",
+        "approved",
+        "declined",
+        "applied",
+        "skipped",
+        "committed",
+        "pushed",
+        "not-requested",
+        "blocked-secret",
+        "reported",
+        "fixed",
+        "needs-you",
+        "secret-tracked-rotate"
+      ]
+    },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",
       "oneOf": [
@@ -313,12 +370,33 @@
             "$ref": "#/definitions/ChildRunSummary"
           }
         },
+        "counts": {
+          "description": "`git-commit-push` / `repo-hygiene` counts per category (never paths).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HygieneCounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "documents": {
           "default": [],
           "type": "array",
           "items": {
             "$ref": "#/definitions/DocumentSummary"
           }
+        },
+        "files_untracked": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HygieneCount"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "lint_passed": {
           "type": [
@@ -332,10 +410,31 @@
             "null"
           ]
         },
+        "outcome": {
+          "description": "`git-commit-push` / `repo-hygiene` step or workflow outcome.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepoOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "review_approved": {
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "rules_added": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HygieneCount"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "status": {

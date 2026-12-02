@@ -54,6 +54,10 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         child_summaries: vec![],
         action_outcome: None,
         action_key: None,
+        outcome: None,
+        counts: None,
+        rules_added: None,
+        files_untracked: None,
     }
 }
 
@@ -80,6 +84,10 @@ fn failed() -> StepReceipt {
         child_summaries: vec![],
         action_outcome: None,
         action_key: None,
+        outcome: None,
+        counts: None,
+        rules_added: None,
+        files_untracked: None,
     }
 }
 

@@ -9,6 +9,7 @@
 
 pub mod erasure_log;
 pub mod github;
+pub mod repo_hygiene;
 pub mod schema;
 pub mod v1;
 

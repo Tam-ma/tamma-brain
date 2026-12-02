@@ -1,0 +1,293 @@
+//! Receipts of the `git-commit-push` and `repo-hygiene` workflows (contract v1).
+//!
+//! Source of truth: `Tam-ma/tamma-desktop` `docs/spec/REPO-HYGIENE-CONTRACT.md`.
+//! Every value here is an exact-string allowlist, a bounded integer or a
+//! canonical UUID, so no field can carry a path, a file name, a glob, a diff
+//! or a commit message.
+
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Upper bound on every hygiene count.
+pub const MAX_HYGIENE_COUNT: u32 = 100_000;
+
+/// Workflow ids (both version `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoWorkflowId {
+    GitCommitPush,
+    RepoHygiene,
+}
+
+/// Step ids of both workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoStepId {
+    Stage,
+    HygieneCheck,
+    Approve,
+    Commit,
+    Push,
+    Report,
+    Propose,
+    Apply,
+}
+
+/// Every step outcome and workflow outcome of both workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoOutcome {
+    // Step outcomes.
+    Staged,
+    NothingToCommit,
+    Failed,
+    Clean,
+    GapsFound,
+    SecretStaged,
+    SecretTracked,
+    Proposed,
+    NothingToPropose,
+    NotNeeded,
+    WaitingApproval,
+    Approved,
+    Declined,
+    Applied,
+    Skipped,
+    Committed,
+    Pushed,
+    NotRequested,
+    BlockedSecret,
+    Reported,
+    // Workflow-only outcomes (`repo-hygiene`).
+    Fixed,
+    NeedsYou,
+    SecretTrackedRotate,
+}
+
+/// What started a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoTrigger {
+    // `repo-hygiene`
+    ProjectAdded,
+    ProjectOpened,
+    Schedule,
+    ChatRequest,
+    // `git-commit-push`
+    AgentCommit,
+    AgentPush,
+}
+
+/// Who asked for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoSource {
+    AgentTool,
+    Workflow,
+    Brain,
+}
+
+impl RepoWorkflowId {
+    /// Steps of this workflow, in order.
+    pub const fn steps(self) -> &'static [RepoStepId] {
+        use RepoStepId::*;
+        match self {
+            Self::GitCommitPush => &[Stage, HygieneCheck, Approve, Commit, Push, Report],
+            Self::RepoHygiene => &[HygieneCheck, Propose, Approve, Apply, Report],
+        }
+    }
+
+    /// Workflow outcomes of this workflow.
+    pub const fn outcomes(self) -> &'static [RepoOutcome] {
+        use RepoOutcome::*;
+        match self {
+            Self::GitCommitPush => &[
+                Committed,
+                Pushed,
+                NothingToCommit,
+                BlockedSecret,
+                WaitingApproval,
+                Declined,
+                Failed,
+            ],
+            Self::RepoHygiene => &[Clean, Fixed, NeedsYou, SecretTrackedRotate, Failed],
+        }
+    }
+
+    /// Triggers that may start this workflow.
+    pub const fn triggers(self) -> &'static [RepoTrigger] {
+        use RepoTrigger::*;
+        match self {
+            Self::GitCommitPush => &[AgentCommit, AgentPush],
+            Self::RepoHygiene => &[ProjectAdded, ProjectOpened, Schedule, ChatRequest],
+        }
+    }
+
+    /// Whether `outcome` is a valid receipt outcome for `step` of this
+    /// workflow: one of the step's outcomes, or, at `report`, one of the
+    /// workflow outcomes.
+    pub fn accepts(self, step: RepoStepId, outcome: RepoOutcome) -> bool {
+        self.steps().contains(&step)
+            && (step.outcomes().contains(&outcome)
+                || (step == RepoStepId::Report && self.outcomes().contains(&outcome)))
+    }
+}
+
+impl RepoStepId {
+    /// Step outcomes of this step.
+    pub const fn outcomes(self) -> &'static [RepoOutcome] {
+        use RepoOutcome::*;
+        match self {
+            Self::Stage => &[Staged, NothingToCommit, Failed],
+            Self::HygieneCheck => &[Clean, GapsFound, SecretStaged, SecretTracked, Failed],
+            Self::Propose => &[Proposed, NothingToPropose],
+            Self::Approve => &[NotNeeded, WaitingApproval, Approved, Declined],
+            Self::Apply => &[Applied, Skipped, Failed],
+            Self::Commit => &[Committed, Failed],
+            Self::Push => &[Pushed, NotRequested, BlockedSecret, Failed],
+            Self::Report => &[Reported],
+        }
+    }
+}
+
+/// A non-negative count no larger than [`MAX_HYGIENE_COUNT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct HygieneCount(#[schemars(range(min = 0, max = 100000))] u32);
+
+impl HygieneCount {
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for HygieneCount {
+    type Error = CountTooLarge;
+    fn try_from(v: u32) -> Result<Self, Self::Error> {
+        if v <= MAX_HYGIENE_COUNT {
+            Ok(Self(v))
+        } else {
+            Err(CountTooLarge)
+        }
+    }
+}
+
+impl From<HygieneCount> for u32 {
+    fn from(c: HygieneCount) -> u32 {
+        c.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountTooLarge;
+
+impl fmt::Display for CountTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "count exceeds {MAX_HYGIENE_COUNT}")
+    }
+}
+
+/// Counts per category. Never paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HygieneCounts {
+    pub secret: HygieneCount,
+    pub generated: HygieneCount,
+    pub local: HygieneCount,
+}
+
+/// Opaque run id: a canonical hyphenated UUID (the Desktop `workflow_id`, v7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct RepoRunId(
+    #[schemars(regex(
+        pattern = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    ))]
+    String,
+);
+
+impl RepoRunId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RepoRunId {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        let ok = s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+        if ok {
+            Ok(Self(s))
+        } else {
+            Err("run_id must be a canonical UUID")
+        }
+    }
+}
+
+impl From<RepoRunId> for String {
+    fn from(r: RepoRunId) -> String {
+        r.0
+    }
+}
+
+/// The only shape that crosses to Brain from these workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RepoHygieneReceiptWire")]
+pub struct RepoHygieneReceipt {
+    pub workflow_id: RepoWorkflowId,
+    pub run_id: RepoRunId,
+    pub step_id: RepoStepId,
+    pub outcome: RepoOutcome,
+    pub counts: HygieneCounts,
+    pub rules_added: HygieneCount,
+    pub files_untracked: HygieneCount,
+}
+
+/// Wire form of [`RepoHygieneReceipt`], before the step/outcome check.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RepoHygieneReceiptWire {
+    workflow_id: RepoWorkflowId,
+    run_id: RepoRunId,
+    step_id: RepoStepId,
+    outcome: RepoOutcome,
+    counts: HygieneCounts,
+    rules_added: HygieneCount,
+    files_untracked: HygieneCount,
+}
+
+impl TryFrom<RepoHygieneReceiptWire> for RepoHygieneReceipt {
+    type Error = &'static str;
+    fn try_from(w: RepoHygieneReceiptWire) -> Result<Self, Self::Error> {
+        if !w.workflow_id.steps().contains(&w.step_id) {
+            return Err("step_id is not a step of workflow_id");
+        }
+        if !w.workflow_id.accepts(w.step_id, w.outcome) {
+            return Err("outcome is not allowed for this step");
+        }
+        Ok(Self {
+            workflow_id: w.workflow_id,
+            run_id: w.run_id,
+            step_id: w.step_id,
+            outcome: w.outcome,
+            counts: w.counts,
+            rules_added: w.rules_added,
+            files_untracked: w.files_untracked,
+        })
+    }
+}
+
+impl JsonSchema for RepoHygieneReceipt {
+    fn schema_name() -> String {
+        "RepoHygieneReceipt".into()
+    }
+    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        RepoHygieneReceiptWire::json_schema(gen)
+    }
+}
