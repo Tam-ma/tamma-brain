@@ -27,6 +27,10 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
         ("orc_decide_response", schema_for!(v1::OrcDecideResponse)),
         ("brain_error", schema_for!(v1::BrainError)),
+        (
+            "repo_hygiene_receipt",
+            schema_for!(crate::repo_hygiene::RepoHygieneReceipt),
+        ),
         ("github_event", schema_for!(crate::github::GitHubEvent)),
         (
             "github_events_response",

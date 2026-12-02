@@ -1,0 +1,125 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RepoHygieneReceipt",
+  "description": "Wire form of [`RepoHygieneReceipt`], before the step/outcome check.",
+  "type": "object",
+  "required": [
+    "counts",
+    "files_untracked",
+    "outcome",
+    "rules_added",
+    "run_id",
+    "step_id",
+    "workflow_id"
+  ],
+  "properties": {
+    "counts": {
+      "$ref": "#/definitions/HygieneCounts"
+    },
+    "files_untracked": {
+      "$ref": "#/definitions/HygieneCount"
+    },
+    "outcome": {
+      "$ref": "#/definitions/RepoOutcome"
+    },
+    "rules_added": {
+      "$ref": "#/definitions/HygieneCount"
+    },
+    "run_id": {
+      "$ref": "#/definitions/RepoRunId"
+    },
+    "step_id": {
+      "$ref": "#/definitions/RepoStepId"
+    },
+    "workflow_id": {
+      "$ref": "#/definitions/RepoWorkflowId"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "HygieneCount": {
+      "description": "A non-negative count no larger than [`MAX_HYGIENE_COUNT`].",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 100000.0,
+      "minimum": 0.0
+    },
+    "HygieneCounts": {
+      "description": "Counts per category. Never paths.",
+      "type": "object",
+      "required": [
+        "generated",
+        "local",
+        "secret"
+      ],
+      "properties": {
+        "generated": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "local": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "secret": {
+          "$ref": "#/definitions/HygieneCount"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RepoOutcome": {
+      "description": "Every step outcome and workflow outcome of both workflows.",
+      "type": "string",
+      "enum": [
+        "staged",
+        "nothing-to-commit",
+        "failed",
+        "clean",
+        "gaps-found",
+        "secret-staged",
+        "secret-tracked",
+        "proposed",
+        "nothing-to-propose",
+        "not-needed",
+        "waiting-approval",
+        "approved",
+        "declined",
+        "applied",
+        "skipped",
+        "committed",
+        "pushed",
+        "not-requested",
+        "blocked-secret",
+        "reported",
+        "fixed",
+        "needs-you",
+        "secret-tracked-rotate"
+      ]
+    },
+    "RepoRunId": {
+      "description": "Opaque run id: a canonical hyphenated UUID v7 (the Desktop `workflow_id`).",
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RepoStepId": {
+      "description": "Step ids of both workflows.",
+      "type": "string",
+      "enum": [
+        "stage",
+        "hygiene-check",
+        "approve",
+        "commit",
+        "push",
+        "report",
+        "propose",
+        "apply"
+      ]
+    },
+    "RepoWorkflowId": {
+      "description": "Workflow ids (both version `1`).",
+      "type": "string",
+      "enum": [
+        "git-commit-push",
+        "repo-hygiene"
+      ]
+    }
+  }
+}
