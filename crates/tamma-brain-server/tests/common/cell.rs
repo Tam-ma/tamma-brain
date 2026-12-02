@@ -463,7 +463,7 @@ async fn next(
                     },
                 ],
                 action_key: req.receipt.action_key,
-                expires_at_ms: now + 60_000,
+                expires_at_ms: Some(now + 60_000),
             }),
         );
     }

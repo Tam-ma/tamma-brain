@@ -11,6 +11,7 @@ pub mod erasure_log;
 pub mod github;
 pub mod repo_hygiene;
 pub mod schema;
+pub mod triage;
 pub mod v1;
 
 pub use v1::*;

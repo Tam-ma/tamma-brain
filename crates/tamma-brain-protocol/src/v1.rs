@@ -471,6 +471,12 @@ pub struct StepReceipt {
     pub rules_added: Option<crate::repo_hygiene::HygieneCount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_untracked: Option<crate::repo_hygiene::HygieneCount>,
+    /// `desktop-triage` stages only: fixed label values (never issue text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<crate::triage::TriageReceipt>,
+    /// `sync` stage only: whether the sync changed the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
 }
 
 impl StepReceipt {
@@ -1318,7 +1324,10 @@ pub mod internal {
         pub options: Vec<WaitOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub action_key: Option<String>,
-        pub expires_at_ms: u64,
+        /// `None` (or `0`): the wait has no deadline of its own and lasts
+        /// until the run deadline.
+        #[serde(default)]
+        pub expires_at_ms: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

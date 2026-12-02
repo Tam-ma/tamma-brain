@@ -216,7 +216,6 @@
       "description": "Non-terminal human wait payload produced by an Elsa activity.",
       "type": "object",
       "required": [
-        "expires_at_ms",
         "kind",
         "question",
         "stage_id",
@@ -230,7 +229,12 @@
           ]
         },
         "expires_at_ms": {
-          "type": "integer",
+          "description": "`None` (or `0`): the wait has no deadline of its own and lasts until the run deadline.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
           "minimum": 0.0
         },

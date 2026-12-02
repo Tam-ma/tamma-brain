@@ -300,7 +300,7 @@ impl JsonSchema for RepoHygieneReceipt {
 ///
 /// - Runs of `git-commit-push` / `repo-hygiene`: the stage must be a step of
 ///   the workflow, `outcome` (when present) must be allowed for that step,
-///   and the free-text `notes` and `documents` must be absent.
+///   and `notes`, `documents` and `action_key` / `action_outcome` must be absent.
 /// - Runs of any other workflow: the hygiene fields must be absent.
 pub fn check_step_receipt(
     workflow_id: &str,
@@ -325,8 +325,12 @@ pub fn check_step_receipt(
     if r.outcome.is_some_and(|o| !wf.accepts(step, o)) {
         return Err("outcome is not allowed for this step");
     }
-    if r.notes.is_some() || !r.documents.is_empty() {
-        return Err("repo workflow receipts carry no notes or documents");
+    if r.notes.is_some()
+        || !r.documents.is_empty()
+        || r.action_key.is_some()
+        || r.action_outcome.is_some()
+    {
+        return Err("repo workflow receipts carry no notes, documents or actions");
     }
     Ok(())
 }

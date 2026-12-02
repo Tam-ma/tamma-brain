@@ -43,7 +43,9 @@ use tamma_brain_protocol::{
         HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    limits as L, AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
+    limits as L,
+    triage::{check_receipt_fields, is_closed_vocabulary_workflow},
+    AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
     EvaluateResponse, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
     NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SpawnSubWorkflows, StartRunRequest,
@@ -366,6 +368,16 @@ fn upstream(msg: &'static str) -> CoreError {
     CoreError::CellUpstream(msg.to_string())
 }
 
+/// Expiry of a wait the cell asked for. `None` or `0` means the wait has no
+/// deadline of its own, so it runs until the run deadline; any other value is
+/// clamped to the run deadline so a wait never outlives its token.
+fn wait_expiry(cell_expires_at_ms: Option<u64>, run_deadline_ms: u64) -> u64 {
+    match cell_expires_at_ms {
+        Some(e) if e > 0 => e.min(run_deadline_ms),
+        _ => run_deadline_ms,
+    }
+}
+
 fn caller(ctx: &AuthContext) -> InternalCaller {
     InternalCaller {
         tenant_id: ctx.tenant_id.clone(),
@@ -672,7 +684,7 @@ impl ElsaCellBackend {
                 // the explicit terminal expiry outcome.
                 let run_deadline = next.run_started_ms.saturating_add(self.s.run_ttl_ms);
                 next.expires_at_ms = run_deadline;
-                let clamped_expires_at_ms = wait.expires_at_ms.min(run_deadline);
+                let clamped_expires_at_ms = wait_expiry(wait.expires_at_ms, run_deadline);
                 let stage = wait.stage_id.clone();
                 let options = wait
                     .options
@@ -980,12 +992,8 @@ impl ElsaCellBackend {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
-        tamma_brain_protocol::repo_hygiene::check_step_receipt(
-            &claims.workflow_id,
-            &req.stage_id,
-            &req.receipt,
-        )
-        .map_err(|m| CoreError::BadRequest(m.into()))?;
+        check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
+            .map_err(|m| CoreError::BadRequest(m.into()))?;
         if now_ms >= claims.run_started_ms.saturating_add(self.s.run_ttl_ms) {
             let mut next = claims;
             next.step_seq = next.step_seq.saturating_add(1);
@@ -1182,9 +1190,16 @@ impl ElsaCellBackend {
         req: &EvaluateRequest,
         now_ms: u64,
     ) -> CoreResult<EvaluateResponse> {
+        if is_closed_vocabulary_workflow(&claims.workflow_id) {
+            return Err(CoreError::BadRequest(
+                "evaluate is not available for this workflow".into(),
+            ));
+        }
         let (cell, cursor) = self.pinned_cell(claims)?;
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
+            check_receipt_fields(&claims.workflow_id, &cursor.stage_id, r)
+                .map_err(|m| CoreError::BadRequest(m.into()))?;
         }
         let issue = match &req.issue {
             Some(i) => {
@@ -1343,5 +1358,18 @@ impl WorkflowBackend for ElsaCellBackend {
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
         Box::pin(self.orc_impl(ctx, claims, req, now_ms))
+    }
+}
+
+#[cfg(test)]
+mod wait_expiry_tests {
+    use super::wait_expiry;
+
+    #[test]
+    fn no_deadline_runs_to_the_run_deadline() {
+        assert_eq!(wait_expiry(None, 1_000), 1_000);
+        assert_eq!(wait_expiry(Some(0), 1_000), 1_000);
+        assert_eq!(wait_expiry(Some(500), 1_000), 500);
+        assert_eq!(wait_expiry(Some(5_000), 1_000), 1_000);
     }
 }
