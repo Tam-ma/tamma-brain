@@ -260,6 +260,7 @@ fn image_digest(raw: &str) -> Option<String> {
     let repo_ok = !repo.is_empty()
         && repo.len() <= 160
         && repo.contains('/')
+        && !repo.contains("://")
         && repo
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/:".contains(&b));
@@ -998,6 +999,7 @@ mod version_tests {
             "ghcr.io/tam-ma/tamma-elsa:main",
             "tamma-elsa@sha256:0123",
             "redis://:secret@host",
+            &format!("http://user:pass/x@sha256:{HEX}"),
             "1:c2VjcmV0LWtleS1ieXRlcw",
             &format!("noslash@sha256:{HEX}"),
             &format!("ghcr.io/a b@sha256:{HEX}"),

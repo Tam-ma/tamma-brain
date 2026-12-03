@@ -400,10 +400,11 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 
 | Field | Source |
 | --- | --- |
+| `service` | always `tamma-brain-server` |
 | `version` | the gateway crate version |
 | `commit` | `GIT_SHA` build arg, set by `release-image.yml` |
 | `backend` | `pack` or `elsa_cells` |
 | `pack` | active pack `pack_id@version` (pack backend only) |
 | `brain_image`, `elsa_image` | image digests the deploy records in `/opt/tamma-brain/deploy/build-info/` after pulling, mounted read-only into the gateway |
 
-A value that is unset, oversized, or not shaped like an image reference or commit is `null`. The digests appear after the first deploy that includes this change.
+A value that is unset, oversized, or not an image digest (`<repo>@sha256:<64 hex>`) or a 7–40 hex commit is `null`. The digests appear after the first deploy that includes this change.
