@@ -1267,7 +1267,9 @@ async fn real_cell_contract() {
     assert_eq!(cross_pool_studio.status().as_u16(), 401);
 
     let h = Harness::with(Options {
-        initial_ms: tamma_brain_core::now_ms(),
+        // The run takes longer than the cells' signature freshness window, so
+        // a clock frozen at the start makes late requests fail as stale.
+        live_clock: true,
         backend: BackendChoice::ElsaCells(Box::new(settings)),
         cells: directory,
         ..Options::default()

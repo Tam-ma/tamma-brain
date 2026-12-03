@@ -57,6 +57,9 @@ pub struct Options {
     pub redis: Option<tamma_brain_redis::RedisStores>,
     /// GitHub App settings (unconfigured by default: its endpoints answer 503).
     pub github: tamma_brain_server::github::GitHubSettings,
+    /// Read the wall clock instead of the controllable one. For tests against
+    /// real cells, which refuse signatures older than their freshness window.
+    pub live_clock: bool,
 }
 
 /// Key material every replica of one deployment shares. Generated at runtime.
@@ -94,6 +97,7 @@ impl Default for Options {
             replica: None,
             redis: None,
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
+            live_clock: false,
         }
     }
 }
@@ -106,6 +110,16 @@ pub struct Harness {
     pub admin_bearer: String,
     pub audit: Arc<InMemoryAuditBackend>,
     now_ms: Arc<AtomicU64>,
+    live_clock: bool,
+}
+
+/// The controllable clock, or the wall clock when `live`.
+fn read_clock(now_ms: &AtomicU64, live: bool) -> u64 {
+    if live {
+        tamma_brain_core::now_ms()
+    } else {
+        now_ms.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Client<'a> {
@@ -165,6 +179,7 @@ impl Harness {
         keys.insert("test-kid".to_string(), issuer.verifying_key());
         let now_ms = Arc::new(AtomicU64::new(opts.initial_ms));
         let clock_ms = now_ms.clone();
+        let live_clock = opts.live_clock;
         let audit = Arc::new(InMemoryAuditBackend::default());
         let (state, _audit_task) = AppState::new(BrainSettings {
             tokens,
@@ -183,7 +198,7 @@ impl Harness {
             admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
             pack_keys: vec![pack_signer.verifying_key()],
             pack_dir: None,
-            clock: Arc::new(move || clock_ms.load(Ordering::Relaxed)),
+            clock: Arc::new(move || read_clock(&clock_ms, live_clock)),
             backend: opts.backend,
             cells: opts.cells,
             readiness,
@@ -197,11 +212,12 @@ impl Harness {
             admin_bearer,
             audit,
             now_ms,
+            live_clock,
         }
     }
 
     pub fn now(&self) -> u64 {
-        self.now_ms.load(Ordering::Relaxed)
+        read_clock(&self.now_ms, self.live_clock)
     }
 
     pub fn advance(&self, ms: u64) {
@@ -211,7 +227,8 @@ impl Harness {
     /// The harness clock, for loopback mock services.
     pub fn clock(&self) -> Clock {
         let clock_ms = self.now_ms.clone();
-        Arc::new(move || clock_ms.load(Ordering::Relaxed))
+        let live = self.live_clock;
+        Arc::new(move || read_clock(&clock_ms, live))
     }
 
     pub fn bearer_for(&self, tenant: &str, seat: &str, tier: SeatTier, tamma_ai: bool) -> String {
