@@ -37,7 +37,7 @@ manifests in `deploy/hetzner/`).
 
 | Method | Path | Auth |
 |---|---|---|
-| `GET` | `/healthz`, `/readyz`, `/v1/metrics` | none |
+| `GET` | `/healthz`, `/readyz`, `/version`, `/v1/metrics` | none |
 | `POST` | `/v1/devices/register` | seat bearer + self-signed DPoP |
 | `POST` | `/v1/devices/revoke` | seat bearer + active-device DPoP (own seat), or admin bearer |
 | `POST` | `/v1/seats/erase` | admin bearer only (account deletion; see `docs/CELL-ARCHITECTURE.md`) |

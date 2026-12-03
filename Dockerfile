@@ -57,6 +57,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry,sharin
     cp "target/$target/release/tamma-brain-server" /out/
 
 FROM ${RUNTIME_IMAGE}
+# Commit the image was built from, reported by GET /version.
+ARG GIT_SHA=
+ENV TAMMA_BRAIN_GIT_SHA=${GIT_SHA}
 COPY --from=build --chown=0:0 --chmod=0555 /out/tamma-brain-server /usr/local/bin/tamma-brain-server
 USER 65532:65532
 ENV TAMMA_BRAIN_ADDR=0.0.0.0:8080

@@ -108,6 +108,8 @@ services:
       TAMMA_BRAIN_REDIS_URL: ${TAMMA_BRAIN_REDIS_URL:-}
       TAMMA_BRAIN_REDIS_PREFIX: ${TAMMA_BRAIN_REDIS_PREFIX:-tamma:brain:v1}
       TAMMA_BRAIN_BACKEND: ${TAMMA_BRAIN_BACKEND:-elsa_cells}
+      # Image digests the deploy records after pulling; reported by GET /version.
+      TAMMA_BRAIN_BUILD_INFO_DIR: /etc/tamma-brain/build-info
       TAMMA_BRAIN_SEAT_ISSUER: ${TAMMA_BRAIN_SEAT_ISSUER:-tamma-desktop-id}
       TAMMA_BRAIN_SEAT_AUDIENCE: ${TAMMA_BRAIN_SEAT_AUDIENCE:-tamma-brain}
       TAMMA_BRAIN_SEAT_PUBKEYS: ${TAMMA_BRAIN_SEAT_PUBKEYS:?set in .env}
@@ -135,6 +137,7 @@ services:
       GH_APP_SLUG: ${GH_APP_SLUG:-}
     volumes:
       - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
+      - ${TAMMA_BRAIN_BUILD_INFO_HOST_DIR:-./build-info}:/etc/tamma-brain/build-info:ro
 
   # -------------------------------------------------------- Cloudflare Tunnel
   # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound

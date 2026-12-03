@@ -229,14 +229,14 @@ jobs:
           ufw default allow outgoing
           ufw allow "${SSH_PORT}/tcp" comment "SSH"
           ufw --force enable
-          mkdir -p /opt/tamma-brain/deploy/packs
+          mkdir -p /opt/tamma-brain/deploy/packs /opt/tamma-brain/deploy/build-info
           chmod 700 /opt/tamma-brain/deploy
           REMOTE_BOOTSTRAP
             echo "::endgroup::"
           fi
 
           # Ensure target directory exists and upload tracked compose file.
-          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/packs && chmod 700 /opt/tamma-brain/deploy"
+          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/packs /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
@@ -332,9 +332,35 @@ jobs:
               SERVICES+=(cloudflared)
             fi
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${SERVICES[@]}"
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
           else
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull
+          fi
+
+          # Record the pulled images' digests for GET /version (the gateway
+          # cannot see its own digest). Only image refs go in build-info/;
+          # an image that was not pulled is recorded as empty (null).
+          mkdir -p build-info
+          chmod 0755 build-info
+          for pair in brain_image=TAMMA_BRAIN_IMAGE elsa_image=TAMMA_ELSA_SERVER_IMAGE; do
+            name="${pair%%=*}"
+            var="${pair#*=}"
+            ref="$(grep -m1 "^${var}=" .env | cut -d= -f2- || true)"
+            digest=""
+            # The pack backend does not run Elsa; a cached image would be stale.
+            if [ "$name" = "elsa_image" ] && [ "$BACKEND" = "pack" ]; then
+              ref=""
+            fi
+            if [ -n "$ref" ]; then
+              digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+            fi
+            printf '%s\n' "$digest" > "build-info/${name}.tmp"
+            chmod 0644 "build-info/${name}.tmp"
+            mv "build-info/${name}.tmp" "build-info/${name}"
+          done
+
+          if [ "$BACKEND" = "pack" ]; then
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
+          else
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 180
           fi
 

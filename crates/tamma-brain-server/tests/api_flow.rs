@@ -16,6 +16,31 @@ async fn ops_endpoints() {
     let r = h.get("/readyz").await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["status"], "ready");
+    let r = h.get("/version").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["service"], "tamma-brain-server");
+    assert_eq!(r.body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(r.body["backend"], "pack");
+    assert!(r.body["pack"].is_string(), "{}", r.body);
+    assert!(r.body["elsa_image"].is_null());
+    let mut fields: Vec<&String> = r.body.as_object().expect("object").keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "backend",
+            "brain_image",
+            "commit",
+            "elsa_image",
+            "pack",
+            "service",
+            "version"
+        ]
+    );
 
     let c = h.client("tenant-a", "seat-1").await;
     assert_eq!(c.start("issue-to-pr").await.status, StatusCode::OK);
@@ -28,6 +53,7 @@ async fn ops_endpoints() {
         text.contains("tamma_brain_request_duration_seconds_bucket{route=\"/v1/workflows/start\"")
     );
     assert!(text.contains("tamma_brain_runs_started_total 1"));
+    assert!(text.contains("tamma_brain_requests_total{route=\"/version\",class=\"2xx\"} 1"));
     // No identifiers in metrics.
     assert!(!text.contains("tenant-a") && !text.contains("seat-1"));
 

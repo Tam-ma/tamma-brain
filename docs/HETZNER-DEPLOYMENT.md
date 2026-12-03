@@ -121,7 +121,7 @@ EOF
 
 ```sh
 cd /opt/tamma-brain
-mkdir -p packs   # place signed production pack here, or leave empty for reference pack in dev
+mkdir -p packs build-info   # build-info: image digests for /version; place signed production pack here, or leave empty for reference pack in dev
 docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
 docker compose -f docker-compose.cells.yml ps
 ```
@@ -132,6 +132,7 @@ Verify locally and through Cloudflare:
 curl -fsS http://127.0.0.1:8080/readyz
 curl -fsS https://brain.tamma.dev/readyz
 # Expected: {"redis_ok":true,"status":"ready"}
+curl -fsS https://brain.tamma.dev/version
 ```
 
 ### Step 5 — Updates & backups
@@ -392,3 +393,18 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 | `503 CELL.UNAVAILABLE` | Verify `desktop-cell-1` / `saas-cell-1` logs, matching `CELL_KEY_*`, and `TAMMA_BRAIN_CELLS_*` names |
 | `403 CELL.POOL_MISMATCH` | Expected guard: a Desktop run cannot resume on a SaaS cell or vice versa |
 | `brain.tamma.dev` returns 502 via Tunnel | Confirm `cloudflared` and `gateway` share the `edge` Docker network and Public Hostname points to `http://gateway:8080` |
+
+## Build identity (`GET /version`)
+
+`GET /version` (public, `no-store`) reports which build is serving:
+
+| Field | Source |
+| --- | --- |
+| `service` | always `tamma-brain-server` |
+| `version` | the gateway crate version |
+| `commit` | `GIT_SHA` build arg, set by `release-image.yml` |
+| `backend` | `pack` or `elsa_cells` |
+| `pack` | active pack `pack_id@version` (pack backend only) |
+| `brain_image`, `elsa_image` | image digests the deploy records in `/opt/tamma-brain/deploy/build-info/` after pulling, mounted read-only into the gateway |
+
+A value that is unset, oversized, or not an image digest (`<repo>@sha256:<64 hex>`) or a 7–40 hex commit is `null`. The digests appear after the first deploy that includes this change.
