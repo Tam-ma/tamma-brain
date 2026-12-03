@@ -128,10 +128,13 @@ Full Brain only (Desktop pool).
   that started the run, like every run route, and another seat's run answers `403` or
   `404`. The answer is the run's terminal decision: `halt` with code `cancelled` when this
   call ended it, or how it had already ended (`complete`, `escalate` or `halt`), so a
-  repeat cancel with a token you kept is safe. A token that is itself terminal answers
+  repeat cancel with a token you kept is safe. When the run had already ended, the
+  summary's `steps_executed` and `receipt_chain_hash` describe the token you sent, so
+  keep the original terminal response if you have it. A token that is itself terminal answers
   `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
-  ends `halted`, so its parent's fan-in escalates `child_not_completed` instead of
-  waiting. Cancelling a parent also halts its unfinished children. A cancel
+  ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
+  `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`
+  instead of waiting. Cancelling a parent also halts its unfinished children. A cancel
   still works after a step's token has expired, for the run's whole time limit.
   `not_a_root` is no longer returned.
 

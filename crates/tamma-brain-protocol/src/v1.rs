@@ -895,7 +895,8 @@ pub struct ActiveRunsResponse {
     pub runs: Vec<ActiveRun>,
 }
 
-/// End a root run the caller owns. Answers `halt` with code `cancelled`.
+/// End a root or child run the caller owns. Answers its terminal decision:
+/// `halt` with code `cancelled`, or how the run had already ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CancelRunRequest {
@@ -1705,8 +1706,9 @@ pub mod internal {
         pub runs: Vec<InternalActiveRun>,
     }
 
-    /// The owning seat ends a root run. Answers the terminal directive
-    /// (`halt`, code `cancelled`).
+    /// The owning seat ends a root or child run (a parent's unfinished
+    /// children too). Answers a terminal directive: `halt` (`cancelled`), or
+    /// the run's earlier outcome when it had already ended.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellCancelRequest {
         pub run_id: String,

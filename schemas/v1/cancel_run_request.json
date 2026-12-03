@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CancelRunRequest",
-  "description": "End a root run the caller owns. Answers `halt` with code `cancelled`.",
+  "description": "End a root or child run the caller owns. Answers its terminal decision: `halt` with code `cancelled`, or how the run had already ended.",
   "type": "object",
   "required": [
     "run_token"

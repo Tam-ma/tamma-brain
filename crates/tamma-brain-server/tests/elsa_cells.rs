@@ -2339,7 +2339,7 @@ async fn child_runs_can_be_cancelled() {
     };
 
     // Another seat: refused before the cell is asked.
-    let (_, ch) = spawn().await;
+    let (mut pcur, ch) = spawn().await;
     let token = ch["child_run_token"].clone();
     let before = cancels().len();
     let stolen = cancel(&other, &token).await;
@@ -2371,6 +2371,26 @@ async fn child_runs_can_be_cancelled() {
     let terminal = cancel(&owner, &done.body["run_token"]).await;
     assert_eq!(terminal.status, StatusCode::CONFLICT, "{}", terminal.body);
     assert_eq!(terminal.body["code"], "instance_finished");
+    // The cancelled child cannot advance any more.
+    let stage = ch["directive"]["stage_id"].as_str().expect("stage");
+    let seq = ch["directive"]["step_seq"].as_u64().expect("seq");
+    let stuck = owner
+        .next(&token, seq, stage, receipt(&["test_report"]))
+        .await;
+    assert_eq!(stuck.status, StatusCode::CONFLICT, "{}", stuck.body);
+    // Fan-in with the halted proof: the parent escalates, it does not hang.
+    let mut fan_in = receipt(&[]);
+    fan_in["child_summaries"] = json!([{
+        "child_run_id": ch["child_run_id"],
+        "outcome": "halted",
+        "completion_proof": done.body["run_token"],
+    }]);
+    let (kind, escalated) = pcur.step(&owner, fan_in).await;
+    assert_eq!(kind, "escalate", "{}", escalated.body);
+    assert_eq!(
+        escalated.body["decision"]["body"]["reason_code"],
+        "child_not_completed"
+    );
 
     // A child that already completed: cancel reports `complete`.
     let (_, ch) = spawn().await;

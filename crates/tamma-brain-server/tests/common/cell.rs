@@ -51,9 +51,10 @@ use tamma_brain_protocol::{
         PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
         PATH_START,
     },
-    ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EvaluateResponse,
-    ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse,
-    RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse, WaitOption, WaitQuestion,
+    ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
+    EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
+    OrcDecideResponse, RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse,
+    WaitOption, WaitQuestion,
 };
 
 use super::{Clock, BASE_MS};
@@ -486,7 +487,7 @@ async fn next(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
+    if inst.finished || inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
         return StatusCode::CONFLICT.into_response();
     }
     // The gateway must never forward raw completion proofs.
@@ -807,7 +808,6 @@ async fn next(
             let mut got: Vec<String> = req
                 .children
                 .iter()
-                .filter(|c| c.outcome == ChildOutcome::Completed)
                 .map(|c| c.elsa_instance_id.clone())
                 .collect();
             got.sort();
@@ -815,6 +815,22 @@ async fn next(
             want.sort();
             if got != want {
                 return StatusCode::CONFLICT.into_response();
+            }
+            if req
+                .children
+                .iter()
+                .any(|c| c.outcome != ChildOutcome::Completed)
+            {
+                let bm = advance_bookmark(inner, &id, "done");
+                return respond(
+                    id,
+                    bm,
+                    InternalCellDecision::Escalate(EscalationDirective {
+                        stage_id: "fan".into(),
+                        reason_code: "child_not_completed".into(),
+                        message: "a child run did not complete".into(),
+                    }),
+                );
             }
             let bm = advance_bookmark(inner, &id, "done");
             respond(id, bm, InternalCellDecision::Complete(None))

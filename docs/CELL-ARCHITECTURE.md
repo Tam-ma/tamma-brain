@@ -116,8 +116,10 @@ child's `run_id` and instance. The cell checks that the caller's tenant and seat
 run (`404` otherwise) and answers with a terminal decision: `halt(cancelled)` when this
 call ended the run, or the run's earlier outcome (`complete`, `not_delivered`, `escalate`
 or `halt`) when it had already ended, so a repeat cancel is safe. Any other decision is an
-upstream error. A cancelled child ends `halted`, so the cell's fan-in for its parent
-escalates `child_not_completed` instead of waiting. Cancelling a parent cascades to its
+upstream error. A cancelled child ends `halted`; once the client submits that terminal
+token at the parent's fan-in, the cell escalates `child_not_completed` instead of
+waiting. For an already-ended run the gateway seals the summary from the token it was
+sent, so `steps_executed` and `receipt_chain_hash` can lag the original completion. Cancelling a parent cascades to its
 unfinished children, which also end `halted`. The
 gateway answers `409 instance_finished` without asking the cell when the token itself is
 already terminal, and also when an older cell answers `409`.
