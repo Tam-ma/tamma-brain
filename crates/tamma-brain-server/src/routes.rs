@@ -76,6 +76,7 @@ pub fn build_router(state: AppState) -> Router {
     let ops = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/version", get(version))
         .route("/v1/metrics", get(metrics_text));
     // GitHub App endpoints call GitHub (several round trips at install time)
     // or take large webhook bodies, so they get a longer timeout; the event
@@ -182,6 +183,84 @@ async fn readyz(State(st): State<AppState>) -> Response {
     };
     body.insert("status".into(), label.into());
     (status, Json(serde_json::Value::Object(body))).into_response()
+}
+
+/// Public build identity, so a client can record which backend served a run.
+///
+/// Only allow-listed fields: the gateway's crate version, the commit it was
+/// built from, the backend kind, the active pack (pack backend), and the
+/// gateway and Elsa cell image digests the deploy recorded after pulling.
+/// Values come from the build and the deploy, never from requests. No
+/// hostnames, addresses or per-seat data.
+async fn version(State(st): State<AppState>) -> Response {
+    let (backend, pack) = match st.backend.kind() {
+        BackendKind::Pack => (
+            "pack",
+            st.engine.registry().active().map(|p| p.version_tag.clone()),
+        ),
+        BackendKind::ElsaCells => ("elsa_cells", None),
+    };
+    let info_dir = std::env::var_os("TAMMA_BRAIN_BUILD_INFO_DIR").map(std::path::PathBuf::from);
+    let (brain_image, elsa_image) = match info_dir {
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            (
+                build_file(&dir, "brain_image"),
+                build_file(&dir, "elsa_image"),
+            )
+        })
+        .await
+        .unwrap_or((None, None)),
+        None => (None, None),
+    };
+    let body = serde_json::json!({
+        "service": "tamma-brain-server",
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": build_value(std::env::var("TAMMA_BRAIN_GIT_SHA").ok()),
+        "backend": backend,
+        "pack": pack,
+        "brain_image": brain_image,
+        "elsa_image": elsa_image,
+    });
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// Upper bound on a build-info file; an image ref with digest is ~120 bytes.
+const MAX_BUILD_FILE_BYTES: u64 = 512;
+
+/// Reads one deploy-recorded value (`dir/name`), or `None` if missing,
+/// oversized, not a regular file, or not shaped like an image reference.
+fn build_file(dir: &std::path::Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BUILD_FILE_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_BUILD_FILE_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    build_value(Some(raw))
+}
+
+/// A build or deploy value, or `None` when unset or not shaped like an image
+/// reference or commit, so a misconfigured value (a URL, credentials) is
+/// never echoed. `@` is allowed only as an image digest (`@sha256:`).
+fn build_value(raw: Option<String>) -> Option<String> {
+    let v = raw?.trim().to_owned();
+    let ok = !v.is_empty()
+        && v.len() <= 200
+        && !v.contains("://")
+        && v.matches('@').count() == v.matches("@sha256:").count()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:/@".contains(&b));
+    ok.then_some(v)
 }
 
 async fn metrics_text(State(st): State<AppState>) -> Response {
@@ -864,4 +943,57 @@ fn open_for_read(
         }
         e.into()
     })
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::{build_file, build_value, MAX_BUILD_FILE_BYTES};
+
+    #[test]
+    fn build_files_are_read_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let digest = "ghcr.io/tam-ma/tamma-brain@sha256:0123abcd";
+        std::fs::write(dir.path().join("brain_image"), format!("{digest}\n")).expect("fixture");
+        assert_eq!(
+            build_file(dir.path(), "brain_image").as_deref(),
+            Some(digest)
+        );
+        // Missing, empty, oversized and malformed files report nothing.
+        assert_eq!(build_file(dir.path(), "elsa_image"), None);
+        std::fs::write(dir.path().join("empty"), "\n").expect("fixture");
+        assert_eq!(build_file(dir.path(), "empty"), None);
+        let big = "a".repeat(usize::try_from(MAX_BUILD_FILE_BYTES).expect("small") + 1);
+        std::fs::write(dir.path().join("big"), big).expect("fixture");
+        assert_eq!(build_file(dir.path(), "big"), None);
+        std::fs::write(dir.path().join("url"), "redis://:pw@redis:6379/").expect("fixture");
+        assert_eq!(build_file(dir.path(), "url"), None);
+        std::fs::create_dir(dir.path().join("dir")).expect("fixture");
+        assert_eq!(build_file(dir.path(), "dir"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("brain_image"), dir.path().join("link"))
+                .expect("fixture");
+            assert_eq!(build_file(dir.path(), "link"), None);
+        }
+    }
+
+    #[test]
+    fn build_values_are_allow_listed() {
+        assert_eq!(
+            build_value(Some("ghcr.io/tam-ma/tamma-elsa:main".into())).as_deref(),
+            Some("ghcr.io/tam-ma/tamma-elsa:main")
+        );
+        assert_eq!(
+            build_value(Some(" 2c02468abc ".into())).as_deref(),
+            Some("2c02468abc")
+        );
+        assert_eq!(build_value(None), None);
+        assert_eq!(build_value(Some(String::new())), None);
+        assert_eq!(build_value(Some("a b".into())), None);
+        assert_eq!(build_value(Some("x\ny".into())), None);
+        assert_eq!(build_value(Some("redis://:secret@host".into())), None);
+        assert_eq!(build_value(Some("user:secret@host".into())), None);
+        assert!(build_value(Some("ghcr.io/tam-ma/tamma-elsa@sha256:abc123".into())).is_some());
+        assert_eq!(build_value(Some("a".repeat(201))), None);
+    }
 }

@@ -16,6 +16,24 @@ async fn ops_endpoints() {
     let r = h.get("/readyz").await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["status"], "ready");
+    let r = h.get("/version").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["service"], "tamma-brain-server");
+    assert_eq!(r.body["version"], env!("CARGO_PKG_VERSION"));
+    let mut fields: Vec<&String> = r.body.as_object().expect("object").keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "backend",
+            "brain_image",
+            "commit",
+            "elsa_image",
+            "pack",
+            "service",
+            "version"
+        ]
+    );
 
     let c = h.client("tenant-a", "seat-1").await;
     assert_eq!(c.start("issue-to-pr").await.status, StatusCode::OK);

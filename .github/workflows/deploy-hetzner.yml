@@ -332,9 +332,31 @@ jobs:
               SERVICES+=(cloudflared)
             fi
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull "${SERVICES[@]}"
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
           else
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" pull
+          fi
+
+          # Record the pulled images' digests for GET /version (the gateway
+          # cannot see its own digest). Only image refs go in build-info/;
+          # an image that was not pulled is recorded as empty (null).
+          mkdir -p build-info
+          chmod 0755 build-info
+          for pair in brain_image=TAMMA_BRAIN_IMAGE elsa_image=TAMMA_ELSA_SERVER_IMAGE; do
+            name="${pair%%=*}"
+            var="${pair#*=}"
+            ref="$(grep -m1 "^${var}=" .env | cut -d= -f2- || true)"
+            digest=""
+            if [ -n "$ref" ]; then
+              digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+            fi
+            printf '%s\n' "$digest" > "build-info/${name}.tmp"
+            chmod 0644 "build-info/${name}.tmp"
+            mv "build-info/${name}.tmp" "build-info/${name}"
+          done
+
+          if [ "$BACKEND" = "pack" ]; then
+            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
+          else
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 180
           fi
 
