@@ -807,16 +807,17 @@ async fn cancel_run(
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
+    // The cell may report a run that had already ended another way; audit
+    // the outcome it reports, not a halt.
+    let kind = match &advanced.response.decision {
+        Decision::Complete(_) => AuditKind::RunCompleted,
+        Decision::Escalate(_) => AuditKind::RunEscalated,
+        _ => AuditKind::RunHalted,
+    };
     st.audit(AuditEvent {
         run_id: Some(run_id),
         step_seq: Some(step_seq),
-        ..event(
-            AuditKind::RunHalted,
-            &ctx.tenant_id,
-            &ctx.seat_id,
-            now,
-            "cancel",
-        )
+        ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, "cancel")
     });
     Ok(Json(advanced.response).into_response())
 }

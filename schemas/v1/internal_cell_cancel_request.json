@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "InternalCellCancelRequest",
-  "description": "The owning seat ends a root run. Answers the terminal directive (`halt`, code `cancelled`).",
+  "description": "The owning seat ends a root or child run (a parent's unfinished children too). Answers a terminal directive: `halt` (`cancelled`), or the run's earlier outcome when it had already ended.",
   "type": "object",
   "required": [
     "caller",

@@ -35,7 +35,7 @@ pub enum CoreError {
     Conflict(&'static str),
     #[error("the run has already finished")]
     InstanceFinished,
-    #[error("only a root run can be cancelled")]
+    #[error("not a root run")]
     NotARoot,
     #[error("rate limited")]
     RateLimited { retry_after_ms: u64 },

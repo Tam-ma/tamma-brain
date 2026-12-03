@@ -107,6 +107,22 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 | `/internal/brain/v1/workflows/events` | `InternalCellEventsRequest` | `RunEventsResponse` |
 | `/internal/brain/v1/workflows/evaluate` | `InternalCellEvaluateRequest` | `EvaluateResponse` |
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
+| `/internal/brain/v1/workflows/active` | `InternalCellActiveRequest` | `InternalActiveRunsResponse` |
+| `/internal/brain/v1/workflows/cancel` | `InternalCellCancelRequest` | `InternalCellDirectiveResponse` (decision must be terminal) |
+
+**Cancel** works on root and child runs (Tamma #633). The gateway forwards the run's own
+token: a child token is pinned to the child's cell and Elsa instance, so the cell sees the
+child's `run_id` and instance. The cell checks that the caller's tenant and seat own the
+run (`404` otherwise) and answers with a terminal decision: `halt(cancelled)` when this
+call ended the run, or the run's earlier outcome (`complete`, `not_delivered`, `escalate`
+or `halt`) when it had already ended, so a repeat cancel is safe. Any other decision is an
+upstream error. A cancelled child ends `halted`; once the client submits that terminal
+token at the parent's fan-in, the cell escalates `child_not_completed` instead of
+waiting. For an already-ended run the gateway seals the summary from the token it was
+sent, so `steps_executed` and `receipt_chain_hash` can lag the original completion. Cancelling a parent cascades to its
+unfinished children, which also end `halted`. The
+gateway answers `409 instance_finished` without asking the cell when the token itself is
+already terminal, and also when an older cell answers `409`.
 
 `InternalCellDecision` is one of `execute(InternalStep)`, `await_human(InternalAwaitHuman)`,
 `complete`, `not_delivered`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or

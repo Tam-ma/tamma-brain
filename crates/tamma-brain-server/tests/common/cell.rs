@@ -16,7 +16,9 @@
 //!   with `questions`; any other verdict → `complete` with a body. Every
 //!   answer echoes the start's `run_context`.
 //! * `active` lists the caller's unfinished root instances; `cancel` halts
-//!   one (`cancelled`), 404 for another seat, 409 once finished.
+//!   a root or child instance (`cancelled`) and, for a root, its children;
+//!   404 for another seat. A repeat cancel returns the final directive; an
+//!   instance that finished without a recorded outcome answers 409.
 
 use std::{
     collections::HashMap,
@@ -49,9 +51,10 @@ use tamma_brain_protocol::{
         PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
         PATH_START,
     },
-    ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EvaluateResponse,
-    ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse,
-    RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse, WaitOption, WaitQuestion,
+    ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
+    EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
+    OrcDecideResponse, RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse,
+    WaitOption, WaitQuestion,
 };
 
 use super::{Clock, BASE_MS};
@@ -84,6 +87,10 @@ struct Instance {
     root: Option<(String, String, String, Option<RunContext>)>,
     last_wait: Option<InternalAwaitHuman>,
     finished: bool,
+    /// Child instances only: the parent's instance id.
+    parent: Option<String>,
+    /// How a cancelled instance ended (returned by a repeat cancel).
+    outcome: Option<InternalCellDecision>,
 }
 
 struct Inner {
@@ -97,6 +104,8 @@ struct Inner {
     instances: Mutex<HashMap<String, Instance>>,
     /// When non-zero, the next request returns this status.
     fail_with: AtomicU16,
+    /// When set, the next owner cancel answers with this decision.
+    cancel_reply: Mutex<Option<InternalCellDecision>>,
 }
 
 #[derive(Clone)]
@@ -120,6 +129,7 @@ impl MockCell {
             seq: AtomicU64::new(0),
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
+            cancel_reply: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -168,6 +178,12 @@ impl MockCell {
         self.inner.fail_with.store(status, Ordering::Relaxed);
     }
 
+    /// The next owner cancel answers with `decision` (a run that already
+    /// ended some other way, or a misbehaving cell).
+    pub fn cancel_next_with(&self, decision: InternalCellDecision) {
+        *self.inner.cancel_reply.lock().expect("lock") = Some(decision);
+    }
+
     /// Every instance id and bookmark this cell has issued.
     pub fn internals(&self) -> Vec<String> {
         let m = self.inner.instances.lock().expect("lock");
@@ -175,6 +191,11 @@ impl MockCell {
             .flat_map(|(id, i)| [id.clone(), i.bookmark.clone()])
             .collect()
     }
+}
+
+/// A non-terminal `execute` decision (for refusal tests).
+pub fn execute(stage: &str) -> InternalCellDecision {
+    InternalCellDecision::Execute(step(stage, "next"))
 }
 
 fn step(stage: &str, title: &str) -> InternalStep {
@@ -345,6 +366,8 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             root: None,
             last_wait: None,
             finished: false,
+            parent: None,
+            outcome: None,
             events: vec![RunEvent {
                 origin: None,
                 seq: 1,
@@ -364,6 +387,19 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
         },
     );
     (id, bookmark)
+}
+
+/// Record `children` as `parent`'s fan-out.
+fn adopt(inner: &Inner, parent: &str, children: Vec<String>) {
+    let mut m = inner.instances.lock().expect("lock");
+    for c in &children {
+        if let Some(i) = m.get_mut(c) {
+            i.parent = Some(parent.to_string());
+        }
+    }
+    if let Some(i) = m.get_mut(parent) {
+        i.children = children;
+    }
 }
 
 fn respond(id: String, bookmark: String, decision: InternalCellDecision) -> Response {
@@ -451,7 +487,7 @@ async fn next(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
+    if inst.finished || inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
         return StatusCode::CONFLICT.into_response();
     }
     // The gateway must never forward raw completion proofs.
@@ -697,9 +733,7 @@ async fn next(
         "plan" if inst.workflow_id == "coding-fanout" => {
             let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
             let bm = advance_bookmark(inner, &id, "fan");
-            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
-                i.children = vec![cid.clone()];
-            }
+            adopt(inner, &id, vec![cid.clone()]);
             respond(
                 id,
                 bm,
@@ -718,6 +752,10 @@ async fn next(
         }
         "red" => {
             let bm = advance_bookmark(inner, &id, "done");
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.finished = true;
+                i.outcome = Some(InternalCellDecision::Complete(None));
+            }
             respond(id, bm, InternalCellDecision::Complete(None))
         }
         "plan" if inst.workflow_id == "fanout-review" => {
@@ -735,9 +773,7 @@ async fn next(
                 });
             }
             let bm = advance_bookmark(inner, &id, "fan");
-            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
-                i.children = child_ids;
-            }
+            adopt(inner, &id, child_ids);
             respond(
                 id,
                 bm,
@@ -772,7 +808,6 @@ async fn next(
             let mut got: Vec<String> = req
                 .children
                 .iter()
-                .filter(|c| c.outcome == ChildOutcome::Completed)
                 .map(|c| c.elsa_instance_id.clone())
                 .collect();
             got.sort();
@@ -780,6 +815,22 @@ async fn next(
             want.sort();
             if got != want {
                 return StatusCode::CONFLICT.into_response();
+            }
+            if req
+                .children
+                .iter()
+                .any(|c| c.outcome != ChildOutcome::Completed)
+            {
+                let bm = advance_bookmark(inner, &id, "done");
+                return respond(
+                    id,
+                    bm,
+                    InternalCellDecision::Escalate(EscalationDirective {
+                        stage_id: "fan".into(),
+                        reason_code: "child_not_completed".into(),
+                        message: "a child run did not complete".into(),
+                    }),
+                );
             }
             let bm = advance_bookmark(inner, &id, "done");
             respond(id, bm, InternalCellDecision::Complete(None))
@@ -1028,26 +1079,46 @@ async fn cancel(
         return fail;
     }
     let mut m = inner.instances.lock().expect("lock");
-    let Some(i) = m.get_mut(&req.elsa_instance_id) else {
+    let Some(i) = m.get(&req.elsa_instance_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((run_id, t, seat, ctx)) = i.root.clone() else {
+    // A child is owned by its parent's seat; the gateway assigns child
+    // run ids, so only a root's run id is checked here.
+    let (root, is_child) = match &i.parent {
+        Some(p) => (m.get(p).and_then(|p| p.root.clone()), true),
+        None => (i.root.clone(), false),
+    };
+    let Some((run_id, t, seat, ctx)) = root else {
         return StatusCode::CONFLICT.into_response();
     };
-    if t != req.caller.tenant_id || seat != req.caller.seat_id || run_id != req.run_id {
+    if t != req.caller.tenant_id
+        || seat != req.caller.seat_id
+        || (!is_child && run_id != req.run_id)
+    {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let ctx = if is_child { None } else { ctx };
+    let bookmark = i.bookmark.clone();
+    let children = i.children.clone();
+    if let Some(d) = inner.cancel_reply.lock().expect("lock").take() {
+        return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
     }
     if i.finished {
-        return StatusCode::CONFLICT.into_response();
+        return match i.outcome.clone() {
+            Some(d) => respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx),
+            None => StatusCode::CONFLICT.into_response(),
+        };
     }
-    i.finished = true;
-    respond_ctx(
-        req.elsa_instance_id.clone(),
-        i.bookmark.clone(),
-        InternalCellDecision::Halt(HaltReason {
-            code: HaltCode::Cancelled,
-            message: "cancelled by the user".into(),
-        }),
-        ctx,
-    )
+    let halted = InternalCellDecision::Halt(HaltReason {
+        code: HaltCode::Cancelled,
+        message: "cancelled by the user".into(),
+    });
+    // Cancelling a parent halts its unfinished children too.
+    for id in children.iter().chain([&req.elsa_instance_id]) {
+        if let Some(i) = m.get_mut(id).filter(|i| !i.finished) {
+            i.finished = true;
+            i.outcome = Some(halted.clone());
+        }
+    }
+    respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
 }
