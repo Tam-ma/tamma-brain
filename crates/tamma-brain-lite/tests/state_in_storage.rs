@@ -140,7 +140,19 @@ fn storage_serves_one_seat_only() {
 
 #[test]
 fn run_starts_have_no_daily_cap_by_default() {
-    let t = InProcess::new(Fixture::with(|_| {}), 2);
+    uncapped(Fixture::with(|_| {}));
+}
+
+#[test]
+fn daily_run_starts_zero_means_no_cap() {
+    // Production sets the variable explicitly.
+    uncapped(Fixture::with(|v| {
+        v.insert("DAILY_RUN_STARTS".into(), "0".into());
+    }));
+}
+
+fn uncapped(fixture: Fixture) {
+    let t = InProcess::new(fixture, 2);
     let k = &t.fixture.keys;
     let mut s = Seat::new(&t, k, "tenant-u", "seat-1");
     assert_eq!(s.register().status, 201);

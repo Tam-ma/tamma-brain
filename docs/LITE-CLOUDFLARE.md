@@ -33,7 +33,8 @@ storage and restart them mid-run.
 
 Only the per-seat rate limiter and anomaly counters are in memory; a restart (or
 eviction of an idle object) resets a seat's short-term budget and nothing else. The
-daily start cap is in storage, so it survives restarts.
+optional daily start cap (off by default, `DAILY_RUN_STARTS = 0`) is in storage, so it
+survives restarts.
 
 A paid seat may have a device on both engines (`/v1/lite/devices/register`). So a
 seat revoke signed by a device Lite does not know (registered only on the full Brain)
@@ -121,9 +122,10 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 * Lite seals run tokens with key ids **128–255** (enforced at startup); Hetzner uses
   0–127. Tokens from one engine never open on the other.
 * Lite serves protocol v2 only. A v1 `start` gets `426 PROTOCOL.UPDATE_REQUIRED`.
-* Free limits: 2 requests/s per seat (burst 20), 2 devices, 10 run starts per UTC
-  day (`429 RATE_LIMITED` with `retry_after_ms` until midnight UTC). Step, loop and
-  time limits come from the pack.
+* Limits: 2 requests/s per seat (burst 20) and 2 devices. No daily cap on run starts
+  (`DAILY_RUN_STARTS = 0`); a value above 0 caps starts per seat per UTC day
+  (`429 RATE_LIMITED` with `retry_after_ms` until midnight UTC). Step, loop and time
+  limits come from the pack.
 
 ## Router rules
 
