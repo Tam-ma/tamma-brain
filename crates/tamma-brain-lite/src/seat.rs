@@ -36,8 +36,8 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
     OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    PROTOCOL_VERSION_V2,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 use crate::{
@@ -153,10 +153,10 @@ impl<S: SeatStorage> SeatService<S> {
             return CoreError::NotFound("route".into()).into();
         }
         let res = match req.path.as_str() {
-            "/v1/devices/register" => self.register_device(req, now),
+            "/v1/devices/register" | LITE_REGISTER_DEVICE_PATH => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
             ERASE_PATH => self.erase_seat(req, now),
-            "/v1/workflows/start" => self.start_run(packs, req, now),
+            "/v1/workflows/start" | LITE_START_PATH => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
             "/v1/workflows/events" => self.run_events(packs, req, now),
@@ -252,7 +252,84 @@ impl<S: SeatStorage> SeatService<S> {
                 return Ok(RevokeCaller::Admin);
             }
         }
-        self.authed(req, now).map(RevokeCaller::Seat)
+        let (claims, bearer) = self.gate(req, now)?;
+        let proof = req.header(DPOP_HEADER);
+        if let Some(ctx) = self.foreign_signer(&claims, &bearer, proof, req, now)? {
+            return Ok(RevokeCaller::Seat(ctx));
+        }
+        match self
+            .auth
+            .verify_device(&claims, &bearer, proof, &req.method, &req.path, now)
+        {
+            Ok(ctx) => Ok(RevokeCaller::Seat(ctx)),
+            Err(e) => {
+                self.signal(
+                    &seat_key(&claims.tid, &claims.sub),
+                    Signal::AuthFailure,
+                    now,
+                )?;
+                Err(e)
+            }
+        }
+    }
+
+    /// A seat revoke signed by a device this storage has never seen.
+    ///
+    /// The router sends every revoke to both engines, and a paid seat can
+    /// have a device on each (`/v1/lite/devices/register`). A revoke signed
+    /// by a device registered only on the full Brain must still remove the
+    /// target from Lite, or leave a tombstone so it can never enrol here.
+    /// Lite cannot check that signature (it does not hold the key), so it
+    /// accepts the verified seat bearer plus a proof bound to this request.
+    /// That authority can only revoke, never grant: the worst a stolen
+    /// bearer can do with it is revoke the seat's own Lite devices.
+    ///
+    /// `None`: no proof, or the signer is known here (active or revoked), so
+    /// the full check applies.
+    fn foreign_signer(
+        &self,
+        claims: &SeatClaims,
+        bearer: &str,
+        proof: Option<&str>,
+        req: &LiteRequest,
+        now: u64,
+    ) -> CoreResult<Option<AuthContext>> {
+        let Some(proof) = proof else {
+            return Ok(None);
+        };
+        let (parsed, _, _) = DpopVerifier::parse(proof)?;
+        if self
+            .auth
+            .devices
+            .get(&claims.tid, &claims.sub, &parsed.device_id)
+            .is_some()
+            || self.store.device_is_revoked(&parsed.device_id)
+        {
+            return Ok(None);
+        }
+        let checked =
+            match self
+                .auth
+                .dpop
+                .check_binding_unsigned(proof, &req.method, &req.path, bearer, now)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    self.signal(
+                        &seat_key(&claims.tid, &claims.sub),
+                        Signal::AuthFailure,
+                        now,
+                    )?;
+                    return Err(e);
+                }
+            };
+        Ok(Some(AuthContext {
+            tenant_id: claims.tid.clone(),
+            seat_id: claims.sub.clone(),
+            device_id: checked.device_id,
+            pool: claims.surface,
+            seat_tier: claims.seat_tier,
+        }))
     }
 
     /// Open a run token for this seat and refuse retired or foreign tokens.

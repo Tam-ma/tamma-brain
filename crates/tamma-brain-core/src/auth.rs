@@ -606,6 +606,38 @@ impl DpopVerifier {
         Ok((claims, payload_b64, sig))
     }
 
+    /// Check a proof's binding to the request (method, path, bearer hash,
+    /// time window) **without** its signature, for a signer whose key this
+    /// engine does not hold. Grants nothing on its own: Lite uses it only to
+    /// apply a revoke signed by a device registered on the other engine. The
+    /// proof id is not recorded, so an unsigned proof can never poison the
+    /// replay store.
+    pub fn check_binding_unsigned(
+        &self,
+        proof: &str,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        now_ms: u64,
+    ) -> CoreResult<DpopClaims> {
+        const BAD: CoreError = CoreError::Unauthorized("invalid dpop proof");
+        let (claims, _, _) = Self::parse(proof)?;
+        if !(16..=128).contains(&claims.jti.len()) || !is_valid_id(&claims.device_id) {
+            return Err(BAD);
+        }
+        let expected_ath = b64e(&sha256(&[bearer.as_bytes()]));
+        let mut ok = ct_eq(claims.htm.as_bytes(), method.as_bytes());
+        ok &= ct_eq(claims.htu.as_bytes(), path.as_bytes());
+        ok &= ct_eq(claims.ath.as_bytes(), expected_ath.as_bytes());
+        if !ok {
+            return Err(BAD);
+        }
+        if now_ms.abs_diff(claims.iat_ms) > self.max_skew_ms {
+            return Err(CoreError::Unauthorized("dpop proof outside time window"));
+        }
+        Ok(claims)
+    }
+
     /// Fully verify a proof against the request and the device key.
     pub fn verify(
         &self,
