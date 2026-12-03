@@ -139,6 +139,33 @@ fn storage_serves_one_seat_only() {
 }
 
 #[test]
+fn run_starts_have_no_daily_cap_by_default() {
+    uncapped(Fixture::with(|_| {}));
+}
+
+#[test]
+fn daily_run_starts_zero_means_no_cap() {
+    // Production sets the variable explicitly.
+    uncapped(Fixture::with(|v| {
+        v.insert("DAILY_RUN_STARTS".into(), "0".into());
+    }));
+}
+
+fn uncapped(fixture: Fixture) {
+    let t = InProcess::new(fixture, 2);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-u", "seat-1");
+    assert_eq!(s.register().status, 201);
+    // Well past the old free-tier cap of 10, spaced out so the per-minute
+    // anomaly guard and the request rate limit are not what is tested.
+    for _ in 0..15 {
+        assert_eq!(s.start_v2("bugfix-fast").status, 200);
+        t.advance(10 * 60_000);
+        s.refresh(k);
+    }
+}
+
+#[test]
 fn daily_run_starts_are_capped_per_seat() {
     let t = InProcess::new(
         Fixture::with(|v| {

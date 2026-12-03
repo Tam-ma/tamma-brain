@@ -48,8 +48,9 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   `issue-to-pr`, `bugfix-fast`). The full Brain serves the Elsa cell workflows
   (`desktop-issue-cycle`, `desktop-subtask`, `git-commit-push`, `repo-hygiene`,
   `desktop-triage`, and so on).
-- **Lite limits.** 2 devices per seat, 2 requests/s (burst 20), and `DAILY_RUN_STARTS` run
-  starts per UTC day (production: 10), whatever the seat's tier.
+- **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
+  There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
+  a per-seat cap per UTC day.
 
 - **Revoking.** A device can be registered on both engines. Revoke it with `/v1/devices/revoke`
   from any device of the seat: the router sends the revoke to both engines. Lite applies a

@@ -19,7 +19,8 @@ pub const LITE_MIN_TOKEN_KID: u8 = 128;
 pub const DEFAULT_RATE_PER_SECOND: f64 = 2.0;
 pub const DEFAULT_RATE_BURST: u32 = 20;
 pub const DEFAULT_MAX_DEVICES: u32 = 2;
-pub const DEFAULT_DAILY_RUN_STARTS: u32 = 10;
+/// 0 = no per-seat daily cap on run starts.
+pub const DEFAULT_DAILY_RUN_STARTS: u32 = 0;
 pub const IDEMPOTENCY_TTL_MS: u64 = 15 * 60_000;
 /// Longer than any run token lives, so a stale token stays rejected.
 pub const RETENTION_MS: u64 = 48 * 3_600_000;
