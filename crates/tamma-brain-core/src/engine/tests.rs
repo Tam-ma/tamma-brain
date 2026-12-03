@@ -45,6 +45,7 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        debug: None,
         requirements: None,
         status: ReceiptStatus::Succeeded,
         documents: kinds.iter().map(|k| doc(*k, "done")).collect(),
@@ -75,6 +76,7 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        debug: None,
         requirements: None,
         status: ReceiptStatus::Failed,
         documents: vec![doc(

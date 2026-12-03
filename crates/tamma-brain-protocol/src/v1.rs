@@ -68,6 +68,10 @@ pub mod limits {
     pub const MAX_WAIT_QUESTION_OPTION_CHARS: usize = 256;
     /// Runs returned by `POST /v1/workflows/active`.
     pub const MAX_ACTIVE_RUNS: usize = 50;
+    /// Largest `debug` receipt object, serialized (`desktop-debug`). Fits
+    /// the cell's own limits (5 intake questions of 500 characters with 4
+    /// options each, all 3-byte UTF-8) with room for the other fields.
+    pub const MAX_DEBUG_RECEIPT_BYTES: usize = 32 * 1024;
     /// Length of each `run_context` field.
     pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
 }
@@ -541,6 +545,12 @@ pub struct StepReceipt {
     /// `desktop-requirements` stages only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirements: Option<RequirementsReceipt>,
+    /// `desktop-debug` stages only. Passed to the cell as sent: the cell
+    /// keeps only its closed values, ids and counts and refuses the rest
+    /// (`400 invalid_receipt`). The gateway checks only the workflow and
+    /// the size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask`
@@ -554,6 +564,10 @@ pub struct RequirementsReceipt {
     pub questions: Option<Vec<WaitQuestion>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_questions: Option<bool>,
+    /// `assess`: a bug report whose cause is not known (the run then names
+    /// `desktop-debug` as `next_workflow_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_unknown: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -938,6 +952,13 @@ pub struct RunSummary {
     /// `desktop-requirements`: the stage the run completed at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// `desktop-debug`: digest of the fix patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<DocumentSummary>,
+    /// `desktop-debug`: digest of the regression test report (absent when
+    /// the user went on without a reproduction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_test: Option<DocumentSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1600,13 +1621,21 @@ pub mod internal {
     /// Body of a `complete` decision (`desktop-requirements`).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCompleteBody {
-        pub stage_id: String,
+        /// Absent on a triage body that only names `next_workflow_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stage_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub document: Option<DocumentSummary>,
         #[serde(default)]
         pub assumed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub next_workflow_id: Option<String>,
+        /// `desktop-debug`: the fix patch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fix: Option<DocumentSummary>,
+        /// `desktop-debug`: the regression test report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub regression_test: Option<DocumentSummary>,
     }
 
     /// The caller's unfinished root runs on this cell.
