@@ -121,7 +121,7 @@ EOF
 
 ```sh
 cd /opt/tamma-brain
-mkdir -p packs   # place signed production pack here, or leave empty for reference pack in dev
+mkdir -p packs build-info   # build-info: image digests for /version; place signed production pack here, or leave empty for reference pack in dev
 docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
 docker compose -f docker-compose.cells.yml ps
 ```
@@ -131,8 +131,8 @@ Verify locally and through Cloudflare:
 ```sh
 curl -fsS http://127.0.0.1:8080/readyz
 curl -fsS https://brain.tamma.dev/readyz
-curl -fsS https://brain.tamma.dev/version
 # Expected: {"redis_ok":true,"status":"ready"}
+curl -fsS https://brain.tamma.dev/version
 ```
 
 ### Step 5 — Updates & backups

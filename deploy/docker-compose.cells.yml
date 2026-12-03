@@ -137,7 +137,7 @@ services:
       GH_APP_SLUG: ${GH_APP_SLUG:-}
     volumes:
       - ${TAMMA_BRAIN_PACK_HOST_DIR:-./packs}:/packs:ro
-      - ./build-info:/etc/tamma-brain/build-info:ro
+      - ${TAMMA_BRAIN_BUILD_INFO_HOST_DIR:-./build-info}:/etc/tamma-brain/build-info:ro
 
   # -------------------------------------------------------- Cloudflare Tunnel
   # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound

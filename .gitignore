@@ -9,3 +9,5 @@
 *.sqlite-shm
 *.sqlite-wal
 packs/private/
+# Image digests the deploy records for GET /version.
+deploy/build-info/

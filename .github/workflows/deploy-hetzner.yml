@@ -229,14 +229,14 @@ jobs:
           ufw default allow outgoing
           ufw allow "${SSH_PORT}/tcp" comment "SSH"
           ufw --force enable
-          mkdir -p /opt/tamma-brain/deploy/packs
+          mkdir -p /opt/tamma-brain/deploy/packs /opt/tamma-brain/deploy/build-info
           chmod 700 /opt/tamma-brain/deploy
           REMOTE_BOOTSTRAP
             echo "::endgroup::"
           fi
 
           # Ensure target directory exists and upload tracked compose file.
-          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/packs && chmod 700 /opt/tamma-brain/deploy"
+          ssh "${SSH_OPTS[@]}" "$TARGET" "mkdir -p /opt/tamma-brain/deploy/packs /opt/tamma-brain/deploy/build-info && chmod 700 /opt/tamma-brain/deploy"
           scp -P "$SSH_PORT" \
             -i "$SSH_DIR/id" \
             -o BatchMode=yes \
@@ -346,6 +346,10 @@ jobs:
             var="${pair#*=}"
             ref="$(grep -m1 "^${var}=" .env | cut -d= -f2- || true)"
             digest=""
+            # The pack backend does not run Elsa; a cached image would be stale.
+            if [ "$name" = "elsa_image" ] && [ "$BACKEND" = "pack" ]; then
+              ref=""
+            fi
             if [ -n "$ref" ]; then
               digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
             fi

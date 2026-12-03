@@ -193,19 +193,18 @@ async fn readyz(State(st): State<AppState>) -> Response {
 /// Values come from the build and the deploy, never from requests. No
 /// hostnames, addresses or per-seat data.
 async fn version(State(st): State<AppState>) -> Response {
-    let (backend, pack) = match st.backend.kind() {
-        BackendKind::Pack => (
-            "pack",
-            st.engine.registry().active().map(|p| p.version_tag.clone()),
-        ),
-        BackendKind::ElsaCells => ("elsa_cells", None),
+    let elsa = st.backend.kind() == BackendKind::ElsaCells;
+    let pack = match st.backend.kind() {
+        BackendKind::Pack => st.engine.registry().active().map(|p| p.version_tag.clone()),
+        BackendKind::ElsaCells => None,
     };
     let info_dir = std::env::var_os("TAMMA_BRAIN_BUILD_INFO_DIR").map(std::path::PathBuf::from);
     let (brain_image, elsa_image) = match info_dir {
         Some(dir) => tokio::task::spawn_blocking(move || {
             (
                 build_file(&dir, "brain_image"),
-                build_file(&dir, "elsa_image"),
+                // The pack backend runs no Elsa cells, so any digest would be stale.
+                elsa.then(|| build_file(&dir, "elsa_image")).flatten(),
             )
         })
         .await
@@ -215,8 +214,8 @@ async fn version(State(st): State<AppState>) -> Response {
     let body = serde_json::json!({
         "service": "tamma-brain-server",
         "version": env!("CARGO_PKG_VERSION"),
-        "commit": build_value(std::env::var("TAMMA_BRAIN_GIT_SHA").ok()),
-        "backend": backend,
+        "commit": commit_value(std::env::var("TAMMA_BRAIN_GIT_SHA").ok()),
+        "backend": if elsa { "elsa_cells" } else { "pack" },
         "pack": pack,
         "brain_image": brain_image,
         "elsa_image": elsa_image,
@@ -231,35 +230,47 @@ async fn version(State(st): State<AppState>) -> Response {
 /// Upper bound on a build-info file; an image ref with digest is ~120 bytes.
 const MAX_BUILD_FILE_BYTES: u64 = 512;
 
-/// Reads one deploy-recorded value (`dir/name`), or `None` if missing,
-/// oversized, not a regular file, or not shaped like an image reference.
+/// Reads one deploy-recorded image digest (`dir/name`), or `None` if missing,
+/// not a regular file, oversized, or not `<repo>@sha256:<64 hex>`.
 fn build_file(dir: &std::path::Path, name: &str) -> Option<String> {
     use std::io::Read;
     let path = dir.join(name);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BUILD_FILE_BYTES {
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut raw = String::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(MAX_BUILD_FILE_BYTES)
+    file.take(MAX_BUILD_FILE_BYTES + 1)
         .read_to_string(&mut raw)
         .ok()?;
-    build_value(Some(raw))
+    if raw.len() as u64 > MAX_BUILD_FILE_BYTES {
+        return None;
+    }
+    image_digest(&raw)
 }
 
-/// A build or deploy value, or `None` when unset or not shaped like an image
-/// reference or commit, so a misconfigured value (a URL, credentials) is
-/// never echoed. `@` is allowed only as an image digest (`@sha256:`).
-fn build_value(raw: Option<String>) -> Option<String> {
-    let v = raw?.trim().to_owned();
-    let ok = !v.is_empty()
-        && v.len() <= 200
-        && !v.contains("://")
-        && v.matches('@').count() == v.matches("@sha256:").count()
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-:/@".contains(&b));
+/// `<repo>@sha256:<64 lowercase hex>`, with a repo of image-name characters
+/// that contains a `/`. Anything else (a URL, a credential) is never echoed.
+fn image_digest(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    let (repo, hex) = v.split_once("@sha256:")?;
+    let repo_ok = !repo.is_empty()
+        && repo.len() <= 160
+        && repo.contains('/')
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/:".contains(&b));
+    let hex_ok = hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (repo_ok && hex_ok).then(|| v.to_owned())
+}
+
+/// A git commit: 7–40 hex characters, else `None`.
+fn commit_value(raw: Option<String>) -> Option<String> {
+    let v = raw?.trim().to_ascii_lowercase();
+    let ok = (7..=40).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit());
     ok.then_some(v)
 }
 
@@ -947,23 +958,25 @@ fn open_for_read(
 
 #[cfg(test)]
 mod version_tests {
-    use super::{build_file, build_value, MAX_BUILD_FILE_BYTES};
+    use super::{build_file, commit_value, image_digest, MAX_BUILD_FILE_BYTES};
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn build_files_are_read_safely() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let digest = "ghcr.io/tam-ma/tamma-brain@sha256:0123abcd";
+        let digest = format!("ghcr.io/tam-ma/tamma-brain@sha256:{HEX}");
         std::fs::write(dir.path().join("brain_image"), format!("{digest}\n")).expect("fixture");
-        assert_eq!(
-            build_file(dir.path(), "brain_image").as_deref(),
-            Some(digest)
-        );
+        assert_eq!(build_file(dir.path(), "brain_image"), Some(digest));
         // Missing, empty, oversized and malformed files report nothing.
         assert_eq!(build_file(dir.path(), "elsa_image"), None);
         std::fs::write(dir.path().join("empty"), "\n").expect("fixture");
         assert_eq!(build_file(dir.path(), "empty"), None);
-        let big = "a".repeat(usize::try_from(MAX_BUILD_FILE_BYTES).expect("small") + 1);
-        std::fs::write(dir.path().join("big"), big).expect("fixture");
+        let padded = format!(
+            "ghcr.io/tam-ma/tamma-brain@sha256:{HEX}{}",
+            " ".repeat(usize::try_from(MAX_BUILD_FILE_BYTES).expect("small"))
+        );
+        std::fs::write(dir.path().join("big"), padded).expect("fixture");
         assert_eq!(build_file(dir.path(), "big"), None);
         std::fs::write(dir.path().join("url"), "redis://:pw@redis:6379/").expect("fixture");
         assert_eq!(build_file(dir.path(), "url"), None);
@@ -978,22 +991,28 @@ mod version_tests {
     }
 
     #[test]
-    fn build_values_are_allow_listed() {
+    fn only_digests_and_commits_are_echoed() {
+        let ok = format!("ghcr.io/tam-ma/tamma-elsa@sha256:{HEX}");
+        assert_eq!(image_digest(&format!(" {ok}\n")), Some(ok));
+        for bad in [
+            "ghcr.io/tam-ma/tamma-elsa:main",
+            "tamma-elsa@sha256:0123",
+            "redis://:secret@host",
+            "1:c2VjcmV0LWtleS1ieXRlcw",
+            &format!("noslash@sha256:{HEX}"),
+            &format!("ghcr.io/a b@sha256:{HEX}"),
+            &format!("ghcr.io/tam-ma/x@sha256:{}", HEX.to_uppercase()),
+        ] {
+            assert_eq!(image_digest(bad), None, "{bad}");
+        }
         assert_eq!(
-            build_value(Some("ghcr.io/tam-ma/tamma-elsa:main".into())).as_deref(),
-            Some("ghcr.io/tam-ma/tamma-elsa:main")
-        );
-        assert_eq!(
-            build_value(Some(" 2c02468abc ".into())).as_deref(),
+            commit_value(Some(" 2C02468ABC ".into())).as_deref(),
             Some("2c02468abc")
         );
-        assert_eq!(build_value(None), None);
-        assert_eq!(build_value(Some(String::new())), None);
-        assert_eq!(build_value(Some("a b".into())), None);
-        assert_eq!(build_value(Some("x\ny".into())), None);
-        assert_eq!(build_value(Some("redis://:secret@host".into())), None);
-        assert_eq!(build_value(Some("user:secret@host".into())), None);
-        assert!(build_value(Some("ghcr.io/tam-ma/tamma-elsa@sha256:abc123".into())).is_some());
-        assert_eq!(build_value(Some("a".repeat(201))), None);
+        assert_eq!(commit_value(None), None);
+        assert_eq!(commit_value(Some("abc12".into())), None);
+        assert_eq!(commit_value(Some(HEX.into())), None);
+        assert_eq!(commit_value(Some("1:c2VjcmV0".into())), None);
+        assert_eq!(commit_value(Some("ghijklm".into())), None);
     }
 }
