@@ -1173,7 +1173,8 @@ pub enum ErrorCode {
     CellUpstreamError,
     /// `cancel`: the run has already finished. HTTP 409.
     InstanceFinished,
-    /// `cancel`: a child run; cancel its root. HTTP 409.
+    /// Unused since child runs became cancellable (Tamma #633); kept so
+    /// older clients still parse it. HTTP 409.
     NotARoot,
 }
 

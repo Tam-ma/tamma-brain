@@ -14,10 +14,10 @@ use tamma_brain_core::cells::{CellDirectory, CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
     internal::{
-        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_NEXT_STEP,
-        PATH_RESPOND, PATH_START,
+        InternalCellDecision, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
+        PATH_CANCEL, PATH_NEXT_STEP, PATH_RESPOND, PATH_START,
     },
-    CellPool, SeatTier,
+    CellPool, EscalationDirective, HaltCode, HaltReason, SeatTier,
 };
 use tamma_brain_server::{
     backend::{build_cell_http_client, ElsaCellSettings},
@@ -2014,12 +2014,13 @@ async fn desktop_requirements_bridge() {
         .await;
     assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
     assert_eq!(again.body["code"], "instance_finished");
-    // A stale, non-terminal token: the cell says finished, and so do we.
+    // A stale, non-terminal token: the cell answers with how the run ended.
     let stale = owner
         .post("/v1/workflows/cancel", json!({"run_token": cur.run_token}))
         .await;
-    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
-    assert_eq!(stale.body["code"], "instance_finished");
+    assert_eq!(stale.status, StatusCode::OK, "{}", stale.body);
+    assert_eq!(stale.body["decision"]["kind"], "halt");
+    assert_eq!(stale.body["decision"]["body"]["code"], "cancelled");
 
     // Proceed completes with the body's fields.
     let started = owner.post("/v1/workflows/start", start(ctx.clone())).await;
@@ -2297,4 +2298,152 @@ async fn desktop_coding_bridge() {
         .next(&cur.run_token, cur.step_seq, &cur.stage, stray)
         .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+}
+
+/// Tamma #633 / tamma-desktop #272: a child run is cancelled like a root.
+/// The gateway forwards the child's own token to its pinned cell; another
+/// seat is refused; a repeat cancel returns how the run ended; and any
+/// terminal directive from the cell passes through, while a non-terminal
+/// one is an upstream error.
+#[tokio::test]
+async fn child_runs_can_be_cancelled() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let cell = &t.desktop[0];
+    let owner =
+        t.h.client_on("tenant-k", "seat-owner", CellPool::Desktop)
+            .await;
+    let other =
+        t.h.client_on("tenant-k", "seat-other", CellPool::Desktop)
+            .await;
+    // A coding-fanout root that has spawned one desktop-coding child.
+    let spawn = || async {
+        let parent = owner
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "coding-fanout", "issue": issue(),
+                    "protocol_version": "v2"}),
+            )
+            .await;
+        assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
+        let mut pcur = Cursor::from_start(&parent);
+        let (kind, spawned) = pcur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "spawn_sub_workflows", "{}", spawned.body);
+        let ch = spawned.body["decision"]["body"]["children"][0].clone();
+        (pcur, ch)
+    };
+    let cancels = || {
+        cell.hits()
+            .into_iter()
+            .filter(|h| h.path == PATH_CANCEL)
+            .collect::<Vec<_>>()
+    };
+
+    // Another seat: refused before the cell is asked.
+    let (_, ch) = spawn().await;
+    let token = ch["child_run_token"].clone();
+    let before = cancels().len();
+    let stolen = cancel(&other, &token).await;
+    assert_eq!(stolen.status, StatusCode::FORBIDDEN, "{}", stolen.body);
+    assert_eq!(cancels().len(), before);
+    // The cell's owner check (404) reaches the client as 404.
+    cell.fail_next_with(404);
+    let missing = cancel(&owner, &token).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+
+    // The owner cancels the child: forwarded with the child's run id and
+    // instance, and the child ends halted (cancelled).
+    let done = cancel(&owner, &token).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["decision"]["kind"], "halt");
+    assert_eq!(done.body["decision"]["body"]["code"], "cancelled");
+    let hit = cancels().pop().expect("cancel forwarded");
+    assert_eq!(hit.body["run_id"], ch["child_run_id"]);
+    assert_eq!(hit.body["caller"]["seat_id"], "seat-owner");
+    assert!(hit.body["elsa_instance_id"]
+        .as_str()
+        .is_some_and(|i| i.starts_with("elsa-")));
+    assert!(!String::from_utf8_lossy(&done.raw).contains("elsa-"));
+    // Repeat with the same (stale) token: the final directive again.
+    let again = cancel(&owner, &token).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["decision"]["body"]["code"], "cancelled");
+    // The terminal token Brain returned: already finished.
+    let terminal = cancel(&owner, &done.body["run_token"]).await;
+    assert_eq!(terminal.status, StatusCode::CONFLICT, "{}", terminal.body);
+    assert_eq!(terminal.body["code"], "instance_finished");
+
+    // A child that already completed: cancel reports `complete`.
+    let (_, ch) = spawn().await;
+    let mut ccur = Cursor {
+        run_token: ch["child_run_token"].clone(),
+        step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: ch["directive"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .to_string(),
+    };
+    let (kind, _) = ccur.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete");
+    let late = cancel(&owner, &ch["child_run_token"]).await;
+    assert_eq!(late.status, StatusCode::OK, "{}", late.body);
+    assert_eq!(late.body["decision"]["kind"], "complete");
+    assert_eq!(late.body["decision"]["body"]["run_id"], ch["child_run_id"]);
+
+    // Cancelling the parent halts its children; a later child cancel says so.
+    let (pcur, ch) = spawn().await;
+    let parent = cancel(&owner, &pcur.run_token).await;
+    assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
+    assert_eq!(parent.body["decision"]["body"]["code"], "cancelled");
+    let child = cancel(&owner, &ch["child_run_token"]).await;
+    assert_eq!(child.status, StatusCode::OK, "{}", child.body);
+    assert_eq!(child.body["decision"]["kind"], "halt");
+    assert_eq!(child.body["decision"]["body"]["code"], "cancelled");
+
+    // Every terminal directive passes through.
+    let escalation = EscalationDirective {
+        stage_id: "red".into(),
+        reason_code: "needs_human".into(),
+        message: "stuck".into(),
+    };
+    let escalation = InternalCellDecision::Escalate(escalation);
+    for (decision, kind, field) in [
+        (InternalCellDecision::Complete(None), "complete", None),
+        (
+            InternalCellDecision::NotDelivered,
+            "complete",
+            Some(("outcome", json!("not_delivered"))),
+        ),
+        (
+            escalation,
+            "escalate",
+            Some(("reason_code", json!("needs_human"))),
+        ),
+        (
+            InternalCellDecision::Halt(HaltReason {
+                code: HaltCode::StepBudgetExhausted,
+                message: "budget".into(),
+            }),
+            "halt",
+            Some(("code", json!("step_budget_exhausted"))),
+        ),
+    ] {
+        let (_, ch) = spawn().await;
+        cell.cancel_next_with(decision);
+        let r = cancel(&owner, &ch["child_run_token"]).await;
+        assert_eq!(r.status, StatusCode::OK, "{kind}: {}", r.body);
+        assert_eq!(r.body["decision"]["kind"], kind, "{}", r.body);
+        if let Some((k, v)) = field {
+            assert_eq!(r.body["decision"]["body"][k], v, "{}", r.body);
+        }
+    }
+    // A non-terminal answer is refused as an upstream error.
+    let (_, ch) = spawn().await;
+    cell.cancel_next_with(execute("red"));
+    let bad = cancel(&owner, &ch["child_run_token"]).await;
+    assert_eq!(bad.status, StatusCode::BAD_GATEWAY, "{}", bad.body);
+}
+
+async fn cancel(c: &Client<'_>, token: &Value) -> Resp {
+    c.post("/v1/workflows/cancel", json!({"run_token": token}))
+        .await
 }

@@ -147,7 +147,8 @@ pub trait WorkflowBackend: Send + Sync {
         })))
     }
 
-    /// End a root run (`halt`, code `cancelled`).
+    /// End a root or child run (`halt`, code `cancelled`), or report how it
+    /// already ended.
     fn cancel<'a>(
         &'a self,
         _ctx: &'a AuthContext,
@@ -1557,9 +1558,8 @@ impl ElsaCellBackend {
         if claims.is_terminal() {
             return Err(CoreError::InstanceFinished);
         }
-        if claims.parent_run_id.is_some() {
-            return Err(CoreError::NotARoot);
-        }
+        // Root and child runs alike: a child's token is pinned to the child's
+        // own cell and instance, and the cell checks the owner (Tamma #633).
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let body = InternalCellCancelRequest {
             run_id: claims.run_id.to_string(),
@@ -1577,16 +1577,22 @@ impl ElsaCellBackend {
             )
             .await
             // The token held here is not terminal, so a cell conflict means
-            // the run finished meanwhile (`instance_finished`).
+            // the run finished meanwhile (`instance_finished`). Newer cells
+            // answer with the final directive instead.
             .map_err(|e| match e {
                 CoreError::Conflict(_) => CoreError::InstanceFinished,
                 e => e,
             })?;
+        // The cell answers with how the run ended: `halt (cancelled)` when this
+        // call ended it, or its earlier outcome when it had already finished.
         if !matches!(
             &resp.decision,
-            InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled
+            InternalCellDecision::Halt(_)
+                | InternalCellDecision::Complete(_)
+                | InternalCellDecision::NotDelivered
+                | InternalCellDecision::Escalate(_)
         ) {
-            return Err(upstream("cell cancel must return halt (cancelled)"));
+            return Err(upstream("cell cancel must return a terminal directive"));
         }
         let mut next = claims;
         next.step_seq = next.step_seq.saturating_add(1);

@@ -123,11 +123,17 @@ Full Brain only (Desktop pool).
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
   you kept for its `run_id`. Child runs are not listed yet (`children` is empty): a run
   waiting on its children shows `waiting_for: children`.
-- **Cancel** with `POST /v1/workflows/cancel {run_token}`. The token is bound to the device
-  that started the run, like every run route. A finished run answers `409` with
-  `code: "instance_finished"`, also when the token you sent is not the last one. A child
-  run answers `409` with `code: "not_a_root"`. A cancel still works
-  after a step's token has expired, for the run's whole time limit.
+- **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
+  (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
+  that started the run, like every run route, and another seat's run answers `403` or
+  `404`. The answer is the run's terminal decision: `halt` with code `cancelled` when this
+  call ended it, or how it had already ended (`complete`, `escalate` or `halt`), so a
+  repeat cancel with a token you kept is safe. A token that is itself terminal answers
+  `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
+  ends `halted`, so its parent's fan-in escalates `child_not_completed` instead of
+  waiting. Cancelling a parent also halts its unfinished children. A cancel
+  still works after a step's token has expired, for the run's whole time limit.
+  `not_a_root` is no longer returned.
 
 ## Debug runs (`desktop-debug`, Tamma #627)
 
