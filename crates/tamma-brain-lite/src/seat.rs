@@ -36,8 +36,8 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
     OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    PROTOCOL_VERSION_V2,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 use crate::{
@@ -153,10 +153,10 @@ impl<S: SeatStorage> SeatService<S> {
             return CoreError::NotFound("route".into()).into();
         }
         let res = match req.path.as_str() {
-            "/v1/devices/register" => self.register_device(req, now),
+            "/v1/devices/register" | LITE_REGISTER_DEVICE_PATH => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
             ERASE_PATH => self.erase_seat(req, now),
-            "/v1/workflows/start" => self.start_run(packs, req, now),
+            "/v1/workflows/start" | LITE_START_PATH => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
             "/v1/workflows/events" => self.run_events(packs, req, now),

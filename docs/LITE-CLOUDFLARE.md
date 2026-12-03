@@ -107,6 +107,9 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 
 * Lite accepts any valid seat with `tamma_ai_enabled`, whatever its tier, so a run
   started while free can finish after an upgrade. Hetzner still requires a paid tier.
+* A paid seat can choose Lite on purpose (benchmarks, trying the free tier): it
+  registers its device with `POST /v1/lite/devices/register` and starts with
+  `POST /v1/lite/workflows/start` (`docs/DESKTOP-CLIENT.md`).
 * Lite seals run tokens with key ids **128–255** (enforced at startup); Hetzner uses
   0–127. Tokens from one engine never open on the other.
 * Lite serves protocol v2 only. A v1 `start` gets `426 PROTOCOL.UPDATE_REQUIRED`.
@@ -120,6 +123,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 |---|---|
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
+| `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite. The DPoP proof binds the path, so the choice is signed. No fallback: if Lite is down the caller gets `503 CELL.UNAVAILABLE` |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |

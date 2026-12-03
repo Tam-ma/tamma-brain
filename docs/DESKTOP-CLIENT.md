@@ -1,0 +1,79 @@
+# Tamma Desktop client: what to call
+
+Tamma Desktop talks to one host, `https://brain.tamma.dev`, for both Tamma AI engines.
+The edge router there picks the engine (`docs/LITE-CLOUDFLARE.md`, "Router rules").
+Cells are internal: Desktop never calls a cell URL. The gateway picks the Desktop pool from
+the signed seat token.
+
+Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients can use
+`tamma-brain-protocol` directly). Every seat call carries:
+
+- `Authorization: Bearer <seat JWT>` (from tamma-desktop-web).
+- `x-tamma-dpop: <proof>`, an Ed25519 JWS from the registered device key. It binds `htm`,
+  `htu` (the request **path**), `iat` (±60 s), a single-use `jti`, and
+  `ath` = base64url(SHA-256(bearer)).
+- `x-tamma-protocol-version: v2`, or `"protocol_version": "v2"` on `start`. Pause and resume
+  need v2.
+
+## Choosing the engine
+
+| Seat | Default (`/v1/workflows/start`, `/v1/devices/register`) | Explicit Lite (`/v1/lite/workflows/start`, `/v1/lite/devices/register`) |
+|---|---|---|
+| `free` | Lite | Lite |
+| `pro`, `team`, `enterprise` | Full Brain (Hetzner, Elsa cells) | Lite |
+
+- **Signed choice.** The engine choice is the path. The DPoP proof binds the path, so the
+  device key signs the choice. A proof made for `/v1/workflows/start` does not open
+  `/v1/lite/workflows/start`, and the reverse is also true.
+- **Who may use Lite.** Lite accepts any seat with `tamma_ai_enabled`. The full Brain still
+  refuses `free` seats, so a seat can always choose its own tier or a lower one.
+- **Register on Lite first.** Lite has its own device registry. Before a seat's first
+  explicit-Lite start, register the device once with `POST /v1/lite/devices/register`, using
+  the same body as `/v1/devices/register`.
+- **No fallback.** Explicit-Lite requests never fall back to the full Brain. If Lite is down,
+  they get `503 CELL.UNAVAILABLE` with `Retry-After`.
+- **Rest of the run.** All later calls of a run (`next-step`, `respond`, `events`,
+  `evaluate`, `orc/decide`) use the ordinary paths. The router sends them to the engine that
+  sealed the `run_token`.
+- **Workflows.** Lite serves the signed pack in `deploy/lite/r2/` (today `reference@1.1.0`:
+  `issue-to-pr`, `bugfix-fast`). The full Brain serves the Elsa cell workflows
+  (`desktop-issue-cycle`, `desktop-subtask`, `git-commit-push`, `repo-hygiene`,
+  `desktop-triage`, and so on).
+- **Lite limits.** 2 devices per seat, 2 requests/s (burst 20), and `DAILY_RUN_STARTS` run
+  starts per UTC day (production: 10), whatever the seat's tier.
+
+## Endpoints
+
+All are `POST` with a JSON body.
+
+| Path | Body → answer |
+|---|---|
+| `/v1/devices/register` (or `/v1/lite/devices/register`) | `{device_id, public_key, label?}` → `201 {device_id, key_thumbprint, registered_at_ms}`. The proof must be signed by the key being registered. |
+| `/v1/devices/revoke` | `{device_id}` → `{revoked}`. The router sends it to both engines. |
+| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?}, client_request_id?, protocol_version:"v2"}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive}` |
+| `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
+| `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
+| `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}]}` |
+| `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
+
+`decision` is `{kind, body}`, where `kind` is one of:
+
+- `execute`: a `StepDirective`.
+- `complete`, `escalate`, `halt`.
+- `spawn_sub_workflows`.
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label}], action_key?, expires_at_ms}`.
+
+## Pause and resume (protocol v2)
+
+1. A `next-step` answer of `await_human` pauses the run. Keep the returned `run_token`. Show
+   `question` and `options`, or answer automatically within the user's automation level.
+2. Answer with `respond {run_token, wait_id, choice, answered_by}`. The decision that comes
+   back continues the run as `next-step` would.
+3. To resume a run the client suspended or lost, with no active wait, send
+   `respond {run_token, resume_state}` while the run is still within its time limit.
+4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
+5. Every call returns a new `run_token`. Always send the latest one. Repeating a call with
+   the same `client_request_id`, or the same `next-step` receipt, replays the original answer
+   and sets `x-tamma-idempotent-replay: true`.
+
+A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.

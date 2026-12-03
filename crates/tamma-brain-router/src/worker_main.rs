@@ -160,6 +160,7 @@ async fn route(
             route_by_tier(headers.get("authorization")?.as_deref()),
             LiteReason::FreeTier,
         ),
+        Need::Lite => (Target::Lite, LiteReason::Chosen),
         Need::Both => (Target::Both, LiteReason::FreeTier),
         Need::Nothing => (Target::Hetzner, LiteReason::FreeTier),
     };
@@ -287,9 +288,16 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let upstream = match hetzner_url(&req, &env) {
         Ok(u) => u,
         Err(e) => {
-            if on_router_error(&path) == OnRouterError::RetryErase {
-                console_error!("router error for {path}; 503: {e}");
-                return json(503, ERASE_INCOMPLETE_BODY, Some("5"));
+            match on_router_error(&path) {
+                OnRouterError::RetryErase => {
+                    console_error!("router error for {path}; 503: {e}");
+                    return json(503, ERASE_INCOMPLETE_BODY, Some("5"));
+                }
+                OnRouterError::RetryLite => {
+                    console_error!("router error for {path}; 503: {e}");
+                    return json(503, LITE_UNAVAILABLE_BODY, Some("5"));
+                }
+                OnRouterError::Hetzner => {}
             }
             console_error!("router error for {path}; passing through: {e}");
             return Fetch::Request(req).send().await;
@@ -329,6 +337,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             console_error!("erase body unreadable; 503: {e}");
             return json(503, ERASE_INCOMPLETE_BODY, Some("5"));
         }
+        Err(e) if on_router_error(&path) == OnRouterError::RetryLite => {
+            console_error!("body unreadable for {path}; 503: {e}");
+            return json(503, LITE_UNAVAILABLE_BODY, Some("5"));
+        }
         Err(e) => return Err(e),
     };
     if body.len() > MAX_ROUTED_BODY {
@@ -344,6 +356,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             OnRouterError::RetryErase => {
                 console_error!("router error for {path}; 503: {e}");
                 json(503, ERASE_INCOMPLETE_BODY, Some("5"))
+            }
+            OnRouterError::RetryLite => {
+                console_error!("router error for {path}; 503: {e}");
+                json(503, LITE_UNAVAILABLE_BODY, Some("5"))
             }
             OnRouterError::Hetzner => {
                 console_error!("router error for {path}; sending to Hetzner: {e}");
