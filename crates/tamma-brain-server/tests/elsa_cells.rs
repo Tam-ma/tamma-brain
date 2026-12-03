@@ -1894,3 +1894,156 @@ async fn real_cell_contract() {
         }
     }
 }
+
+/// Tamma #626: `run_context`, wait `questions`, the `complete` body,
+/// `/workflows/active` and `/workflows/cancel`, with the bridge's signing,
+/// pool and ownership rules.
+#[tokio::test]
+async fn desktop_requirements_bridge() {
+    let t = topology(&["desktop-cell-1", "desktop-cell-2"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-r", "seat-owner", CellPool::Desktop)
+            .await;
+    let other =
+        t.h.client_on("tenant-r", "seat-other", CellPool::Desktop)
+            .await;
+    let saas = t.h.client_on("tenant-r", "seat-saas", CellPool::Saas).await;
+    let ctx = json!({"device_id": "dev-1", "thread_id": "thread-1",
+        "project_id": "proj-1", "origin": "chat"});
+    let start = |run_context: Value| {
+        json!({"workflow_id": "desktop-requirements", "issue": issue(),
+            "protocol_version": "v2", "run_context": run_context})
+    };
+
+    // run_context is validated, forwarded and echoed.
+    for bad in [
+        json!({"device_id": "dev-1", "thread_id": "t", "origin": "email"}),
+        json!({"device_id": "", "thread_id": "t", "origin": "chat"}),
+        json!({"device_id": "d", "thread_id": "t", "origin": "chat", "path": "/x"}),
+        json!({"device_id": "d", "thread_id": "x".repeat(257), "origin": "chat"}),
+    ] {
+        let r = owner.post("/v1/workflows/start", start(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+    }
+    // run_context is a v2 field: refused on a v1 start.
+    let mut v1 = start(ctx.clone());
+    v1.as_object_mut().expect("obj").remove("protocol_version");
+    let r = owner.post("/v1/workflows/start", v1).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let started = owner.post("/v1/workflows/start", start(ctx.clone())).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(started.body["run_context"], ctx);
+    let fwd = t
+        .desktop
+        .iter()
+        .flat_map(|c| c.hits())
+        .find(|h| h.path == PATH_START)
+        .expect("start forwarded");
+    assert_eq!(fwd.body["run_context"], ctx);
+
+    // A clarify verdict pauses with questions; the context rides along.
+    let mut cur = Cursor::from_start(&started);
+    let mut clarify = receipt(&["plan"]);
+    clarify["requirements"] = json!({"verdict": "clarify", "new_questions": true,
+        "questions": [{"id": "q1", "text": "Which platforms?", "options": ["macOS"]}]});
+    let (kind, paused) = cur.step(&owner, clarify).await;
+    assert_eq!(kind, "await_human", "{}", paused.body);
+    assert_eq!(paused.body["run_context"], ctx);
+    assert_eq!(
+        paused.body["decision"]["body"]["questions"],
+        json!([{"id": "q1", "text": "Which platforms?", "options": ["macOS", "Windows"]}])
+    );
+
+    // Active lists it without any cell internals; other seats see nothing.
+    let active = owner
+        .post("/v1/workflows/active", json!({"thread_id": "thread-1"}))
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", active.body);
+    assert_eq!(runs[0]["run_id"], started.body["run_id"]);
+    assert_eq!(runs[0]["waiting_for"], "human");
+    assert_eq!(runs[0]["wait"]["wait_id"], "wait-requirements.ask-1");
+    assert_eq!(runs[0]["wait"]["questions"][0]["id"], "q1");
+    assert_eq!(runs[0]["run_context"], ctx);
+    assert_eq!(runs[0]["stage_label"], "Ask questions");
+    let text = String::from_utf8_lossy(&active.raw);
+    assert!(
+        !text.contains("elsa-") && !text.contains("bookmark"),
+        "{text}"
+    );
+    let none = owner
+        .post("/v1/workflows/active", json!({"thread_id": "thread-2"}))
+        .await;
+    assert_eq!(none.body["runs"], json!([]));
+    let theirs = other.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(theirs.status, StatusCode::OK);
+    assert_eq!(theirs.body["runs"], json!([]));
+    let saas_hits = t.saas[0].hit_count();
+    saas.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(t.desktop.iter().map(MockCell::rejected).sum::<u64>(), 0);
+    assert!(
+        t.saas[0].hit_count() > saas_hits,
+        "saas seat asks its own pool"
+    );
+    let bad = owner
+        .post("/v1/workflows/active", json!({"caller": {"seat_id": "x"}}))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    // Cancel: only with the owner's token; then the run is finished.
+    let stolen = other
+        .post("/v1/workflows/cancel", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(stolen.status, StatusCode::FORBIDDEN, "{}", stolen.body);
+    let cancelled = owner
+        .post("/v1/workflows/cancel", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert_eq!(cancelled.body["decision"]["kind"], "halt");
+    assert_eq!(cancelled.body["decision"]["body"]["code"], "cancelled");
+    assert_eq!(cancelled.body["run_context"], ctx);
+    let after = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(after.body["runs"], json!([]));
+    let done_token = cancelled.body["run_token"].as_str().expect("token");
+    let again = owner
+        .post("/v1/workflows/cancel", json!({"run_token": done_token}))
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(again.body["code"], "instance_finished");
+    // A stale, non-terminal token: the cell says finished, and so do we.
+    let stale = owner
+        .post("/v1/workflows/cancel", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(stale.body["code"], "instance_finished");
+
+    // Proceed completes with the body's fields.
+    let started = owner.post("/v1/workflows/start", start(ctx.clone())).await;
+    let mut cur = Cursor::from_start(&started);
+    let mut proceed = receipt(&["plan"]);
+    proceed["requirements"] = json!({"verdict": "proceed"});
+    let (kind, done) = cur.step(&owner, proceed).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let body = &done.body["decision"]["body"];
+    assert_eq!(body["assumed"], true);
+    assert_eq!(body["stage_id"], "requirements.write");
+    assert_eq!(body["next_workflow_id"], "desktop-issue-cycle");
+    assert_eq!(body["document"]["byte_len"], 42);
+    assert_eq!(done.body["run_context"], ctx);
+
+    // requirements only on desktop-requirements runs.
+    let plain = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let cur = Cursor::from_start(&plain);
+    let mut stray = receipt(&["plan"]);
+    stray["requirements"] = json!({"verdict": "proceed"});
+    let refused = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, stray)
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+}

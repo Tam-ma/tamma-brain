@@ -1,0 +1,771 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalActiveRunsResponse",
+  "type": "object",
+  "properties": {
+    "protocol_version": {
+      "default": "",
+      "type": "string"
+    },
+    "runs": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/InternalActiveRun"
+      }
+    }
+  },
+  "definitions": {
+    "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
+    "EscalationDirective": {
+      "type": "object",
+      "required": [
+        "message",
+        "reason_code",
+        "stage_id"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and turn budget.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "max_turns",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a pre-approved git action identified by key (e.g. `commit`, `open_pull_request`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HaltCode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The owning seat cancelled the run (`POST /v1/workflows/cancel`, v2+).",
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
+        }
+      ]
+    },
+    "HaltReason": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/HaltCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "InternalActiveRun": {
+      "description": "One unfinished run as the cell reports it. The gateway strips the instance ids and bookmarks before a client sees it.",
+      "type": "object",
+      "required": [
+        "bookmark_token",
+        "elsa_instance_id",
+        "run_id",
+        "stage_id",
+        "stage_label",
+        "started_at_ms",
+        "updated_at_ms",
+        "waiting_for",
+        "workflow_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "bookmark_token": {
+          "type": "string"
+        },
+        "child_instance_ids": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "children": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/InternalActiveRun"
+          }
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InternalCellDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "elsa_instance_id": {
+          "type": "string"
+        },
+        "round": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "run_context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "stage_label": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "waiting_for": {
+          "description": "`human`, `step` or `children`.",
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        },
+        "workflow_version": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalAwaitHuman": {
+      "description": "Non-terminal human wait payload produced by an Elsa activity.",
+      "type": "object",
+      "required": [
+        "kind",
+        "question",
+        "stage_id",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "description": "`None` (or `0`): the wait has no deadline of its own and lasts until the run deadline.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "questions": {
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalCellDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalStep"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "description": "`desktop-requirements` sends a body; every other workflow sends none.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InternalCompleteBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "complete"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Verified change finished without delivery (all delivery actions denied).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "not_delivered"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/EscalationDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "escalate"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/HaltReason"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "halt"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "type": "object",
+              "required": [
+                "await_all",
+                "children",
+                "stage_id"
+              ],
+              "properties": {
+                "await_all": {
+                  "type": "boolean"
+                },
+                "children": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/InternalChildSpawn"
+                  }
+                },
+                "stage_id": {
+                  "description": "Parent stage awaiting fan-in.",
+                  "type": "string"
+                }
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalAwaitHuman"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "InternalChildSpawn": {
+      "description": "A child instance started by the cell for a fan-out.",
+      "type": "object",
+      "required": [
+        "bookmark_token",
+        "elsa_instance_id",
+        "role",
+        "step",
+        "workflow_id"
+      ],
+      "properties": {
+        "bookmark_token": {
+          "type": "string"
+        },
+        "elsa_instance_id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "step": {
+          "$ref": "#/definitions/InternalStep"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalCompleteBody": {
+      "description": "Body of a `complete` decision (`desktop-requirements`).",
+      "type": "object",
+      "required": [
+        "stage_id"
+      ],
+      "properties": {
+        "assumed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_workflow_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalStep": {
+      "description": "The raw content of one step as produced by an Elsa activity. The gateway derives `step_id`, appends the per-seat watermark, computes `directive_hash` and sets expiry before anything reaches the client.",
+      "type": "object",
+      "required": [
+        "brief",
+        "recommended_tier",
+        "role",
+        "stage_id"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "brief": {
+          "description": "Compiled markdown brief (without working agreements).",
+          "type": "string"
+        },
+        "exact_calls": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "max_retries": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "recommended_tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.",
+      "type": "string",
+      "enum": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ]
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

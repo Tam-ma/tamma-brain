@@ -18,6 +18,17 @@
     "protocol_version": {
       "type": "string"
     },
+    "run_context": {
+      "description": "The run's `run_context`, as the cell holds it.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "run_id": {
       "type": "string"
     },
@@ -33,6 +44,39 @@
         "auto",
         "user"
       ]
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     },
     "RunEvent": {
       "description": "One lifecycle or stage event recorded by the cell for a run.",
@@ -85,6 +129,17 @@
         "kind": {
           "type": "string"
         },
+        "origin": {
+          "description": "`run.context_bound`: the run's origin.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "outcome": {
           "type": [
             "string",
@@ -121,6 +176,15 @@
           ]
         }
       }
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
     }
   }
 }

@@ -387,6 +387,7 @@ impl Engine {
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
+            run_context: None,
             protocol_version: claims.protocol_version().into(),
             run_id: run_id.to_string(),
             pack_version: pack.version_tag.clone(),
@@ -849,6 +850,7 @@ impl Engine {
         let stage_id = directive.stage_id.clone();
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::Execute(directive),
@@ -919,6 +921,7 @@ impl Engine {
             options: options.iter().map(|o| o.id.clone()).collect(),
         });
         let directive = AwaitHumanDirective {
+            questions: Vec::new(),
             wait_id,
             step_seq: next.step_seq,
             stage_id: stage_id.clone(),
@@ -931,6 +934,7 @@ impl Engine {
         };
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::AwaitHuman(directive),
@@ -957,6 +961,7 @@ impl Engine {
         next.expires_at_ms = now_ms.saturating_add(wf.limits.run_ttl_ms);
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::Halt(HaltReason {
@@ -1005,6 +1010,10 @@ impl Engine {
         let stage_id = wf.stages[next.stage_idx as usize].stage_id.clone();
         let decision = match outcome_flag {
             FLAG_COMPLETED => Decision::Complete(RunSummary {
+                stage_id: None,
+                assumed: None,
+                document: None,
+                next_workflow_id: None,
                 run_id: next.run_id.to_string(),
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                 steps_executed: next.total_steps as u32,
@@ -1036,6 +1045,7 @@ impl Engine {
         };
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision,
@@ -1117,6 +1127,7 @@ impl Engine {
         parent.expires_at_ms = parent.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version: parent.protocol_version().into(),
                 run_token: self.tokens.seal(&parent)?,
                 decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {

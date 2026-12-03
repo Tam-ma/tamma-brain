@@ -19,10 +19,11 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
-    NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
-    RevokeDeviceResponse, RunEventsRequest, StartRunRequest, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
+    EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
+    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -57,6 +58,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/respond", post(respond))
         .route("/v1/workflows/events", post(run_events))
         .route("/v1/workflows/evaluate", post(evaluate))
+        .route("/v1/workflows/active", post(active_runs))
+        .route("/v1/workflows/cancel", post(cancel_run))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let admin_api = Router::new()
@@ -756,6 +759,66 @@ async fn evaluate(
         )
     });
     Ok(Json(resp).into_response())
+}
+
+async fn active_runs(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<ActiveRunsRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let resp = st
+        .backend
+        .active(&ctx, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    Ok(Json(resp).into_response())
+}
+
+async fn cancel_run(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<CancelRunRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = ctx.seat_key();
+    // A suspended run's token may be past its step expiry; it stays
+    // cancellable for the run's whole time limit.
+    let claims =
+        match st
+            .engine
+            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms())
+        {
+            Ok(c) => c,
+            Err(e) => {
+                if matches!(
+                    e,
+                    CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+                ) {
+                    signal(&st, &seat, Signal::InvalidToken, now)?;
+                }
+                return Err(e.into());
+            }
+        };
+    let run_id = claims.run_id.to_string();
+    let step_seq = claims.step_seq;
+    let advanced = st
+        .backend
+        .cancel(&ctx, claims, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    st.audit(AuditEvent {
+        run_id: Some(run_id),
+        step_seq: Some(step_seq),
+        ..event(
+            AuditKind::RunHalted,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "cancel",
+        )
+    });
+    Ok(Json(advanced.response).into_response())
 }
 
 async fn orc_decide(

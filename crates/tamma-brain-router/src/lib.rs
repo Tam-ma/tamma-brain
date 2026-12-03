@@ -95,6 +95,7 @@ pub fn need(method: &str, path: &str) -> Need {
         | "/v1/workflows/respond"
         | "/v1/workflows/events"
         | "/v1/workflows/evaluate"
+        | "/v1/workflows/cancel"
         | "/v1/orc/decide" => Need::RunToken,
         "/v1/workflows/start" | "/v1/devices/register" => Need::SeatTier,
         LITE_START_PATH | LITE_REGISTER_DEVICE_PATH => Need::Lite,
@@ -515,6 +516,9 @@ mod tests {
         assert_eq!(need("POST", "/v1/workflows/next-step"), Need::RunToken);
         assert_eq!(need("POST", "/v1/workflows/events"), Need::RunToken);
         assert_eq!(need("POST", "/v1/orc/decide"), Need::RunToken);
+        assert_eq!(need("POST", "/v1/workflows/cancel"), Need::RunToken);
+        // Active runs live only on the full Brain's cells.
+        assert_eq!(need("POST", "/v1/workflows/active"), Need::Nothing);
         assert_eq!(need("POST", "/v1/workflows/start"), Need::SeatTier);
         assert_eq!(need("POST", "/v1/devices/register"), Need::SeatTier);
         assert_eq!(need("POST", LITE_START_PATH), Need::Lite);

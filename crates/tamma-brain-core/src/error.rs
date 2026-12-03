@@ -33,6 +33,10 @@ pub enum CoreError {
     StaleStep,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    #[error("the run has already finished")]
+    InstanceFinished,
+    #[error("only a root run can be cancelled")]
+    NotARoot,
     #[error("rate limited")]
     RateLimited { retry_after_ms: u64 },
     #[error("run token is pinned to a different cell pool")]
@@ -64,6 +68,8 @@ impl CoreError {
             CoreError::Replay => ErrorCode::ReplayDetected,
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
+            CoreError::InstanceFinished => ErrorCode::InstanceFinished,
+            CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
             CoreError::UnsupportedInPool => ErrorCode::CellUnsupportedInPool,
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
@@ -87,7 +93,10 @@ impl CoreError {
             CoreError::NotFound(_) => 404,
             CoreError::VersionRetired => 410,
             CoreError::UpdateRequired => 426,
-            CoreError::StaleStep | CoreError::Conflict(_) => 409,
+            CoreError::StaleStep
+            | CoreError::Conflict(_)
+            | CoreError::InstanceFinished
+            | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) => 502,

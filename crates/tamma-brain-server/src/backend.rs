@@ -30,27 +30,29 @@ use tamma_brain_core::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
-    util::{ct_eq, is_valid_id, sanitize_line, sanitize_text, sha256},
+    util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    admin::CellInfo,
+    admin::{CellInfo, CellStatus},
     internal::{
-        InternalCaller, InternalCellDecision, InternalCellDirectiveResponse,
-        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
-        InternalChildResult, InternalStep, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG,
-        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START,
+        InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
+        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
+        InternalCellDirectiveResponse, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
+        InternalCellStartRequest, InternalChildResult, InternalCompleteBody, InternalStep,
+        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
+        PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
+        PATH_START,
     },
     limits as L,
     triage::{check_receipt_fields, is_closed_vocabulary_workflow},
-    AwaitHumanDirective, CellPool, Decision, EscalationDirective, EvaluateRequest,
-    EvaluateResponse, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunEventsRequest,
-    RunEventsResponse, RunOutcome, RunSummary, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2,
+    ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
+    Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, Finding,
+    HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
+    OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest, RunEventsResponse, RunOutcome,
+    RunSummary, SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective,
+    SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -128,6 +130,30 @@ pub trait WorkflowBackend: Send + Sync {
         req: &'a OrcDecideRequest,
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<OrcDecideResponse>>;
+
+    /// The seat's unfinished root runs. The pack engine keeps none
+    /// server-side, so it answers an empty list.
+    fn active<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        _req: &'a ActiveRunsRequest,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<ActiveRunsResponse>> {
+        Box::pin(std::future::ready(Ok(ActiveRunsResponse {
+            protocol_version: PROTOCOL_VERSION_V2.into(),
+            runs: Vec::new(),
+        })))
+    }
+
+    /// End a root run (`halt`, code `cancelled`).
+    fn cancel<'a>(
+        &'a self,
+        _ctx: &'a AuthContext,
+        _claims: RunClaims,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        Box::pin(std::future::ready(Err(CoreError::UnsupportedInPool)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +271,7 @@ impl WorkflowBackend for PackEngineBackend {
         }
         let run_id = claims.run_id.to_string();
         Box::pin(std::future::ready(Ok(RunEventsResponse {
+            run_context: None,
             protocol_version: claims.protocol_version().into(),
             events: self.events.list(&run_id, req.after_seq, now_ms),
             run_id,
@@ -376,6 +403,123 @@ fn wait_expiry(cell_expires_at_ms: Option<u64>, run_deadline_ms: u64) -> u64 {
         Some(e) if e > 0 => e.min(run_deadline_ms),
         _ => run_deadline_ms,
     }
+}
+
+/// A `run_context` the cell echoed, or nothing if it is out of bounds.
+fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
+    c.filter(RunContext::is_bounded)
+}
+
+fn valid_wait(w: &InternalAwaitHuman) -> bool {
+    is_valid_id(&w.wait_id)
+        && is_valid_id(&w.stage_id)
+        && w.question.chars().count() <= L::MAX_QUESTION_CHARS
+        && w.options.len() <= L::MAX_WAIT_OPTIONS
+        && w.options.iter().all(|o| {
+            is_valid_id(&o.id)
+                && !o.label.trim().is_empty()
+                && o.label.chars().count() <= L::MAX_WAIT_OPTION_LABEL_CHARS
+        })
+        && w.action_key.as_deref().map_or(true, is_valid_id)
+        && w.reason_code.as_deref().map_or(true, is_valid_id)
+        && w.questions.as_ref().map_or(true, |qs| {
+            qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
+        })
+}
+
+fn wait_options(options: Vec<WaitOption>) -> Vec<WaitOption> {
+    options
+        .into_iter()
+        .map(|o| WaitOption {
+            id: o.id,
+            label: sanitize_line(&o.label, L::MAX_WAIT_OPTION_LABEL_CHARS),
+        })
+        .collect()
+}
+
+fn wait_questions(qs: Option<Vec<WaitQuestion>>) -> Vec<WaitQuestion> {
+    qs.unwrap_or_default()
+        .into_iter()
+        .map(|q| WaitQuestion {
+            id: q.id.map(|i| sanitize_line(&i, L::MAX_ID_CHARS)),
+            text: sanitize_text(&q.text, L::MAX_QUESTION_CHARS),
+            options: q
+                .options
+                .iter()
+                .map(|o| sanitize_line(o, L::MAX_WAIT_QUESTION_OPTION_CHARS))
+                .collect(),
+        })
+        .collect()
+}
+
+/// Checked and sanitized `complete` body of a `desktop-requirements` run.
+type CompleteParts = (Option<DocumentSummary>, bool, Option<String>, String);
+
+fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
+    let doc_ok = b.document.as_ref().map_or(true, |d| {
+        is_hex_sha256(&d.sha256) && d.summary.chars().count() <= L::MAX_DOCUMENT_SUMMARY_CHARS
+    });
+    if !is_valid_id(&b.stage_id)
+        || !doc_ok
+        || b.next_workflow_id
+            .as_deref()
+            .is_some_and(|w| !is_valid_id(w))
+    {
+        return Err(upstream("cell returned an invalid complete body"));
+    }
+    let document = b.document.map(|d| DocumentSummary {
+        summary: sanitize_text(&d.summary, L::MAX_DOCUMENT_SUMMARY_CHARS),
+        ..d
+    });
+    Ok((document, b.assumed, b.next_workflow_id, b.stage_id))
+}
+
+/// One cell-reported run as a client sees it: no instance ids, no
+/// bookmarks. `None` drops a run that breaks the bounds.
+fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
+    let waiting_for: WaitingFor = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
+    if !is_valid_id(&r.run_id)
+        || !is_valid_id(&r.workflow_id)
+        || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
+        || !is_valid_id(&r.stage_id)
+    {
+        return None;
+    }
+    let wait = match r.decision {
+        Some(InternalCellDecision::AwaitHuman(w)) if waiting_for == WaitingFor::Human => {
+            if !valid_wait(&w) {
+                return None;
+            }
+            Some(ActiveWait {
+                wait_id: w.wait_id,
+                stage_id: w.stage_id,
+                kind: w.kind,
+                reason_code: w.reason_code,
+                question: sanitize_text(&w.question, L::MAX_QUESTION_CHARS),
+                options: wait_options(w.options),
+                questions: wait_questions(w.questions),
+                expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
+            })
+        }
+        _ => None,
+    };
+    // Cells report child entries under the root's run id, which matches no
+    // child token the client holds, so they are left out until cells and
+    // gateway share child ids. `waiting_for: children` still says why.
+    Some(ActiveRun {
+        run_id: r.run_id,
+        workflow_id: r.workflow_id,
+        workflow_version: r.workflow_version,
+        stage_id: r.stage_id,
+        stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
+        waiting_for,
+        wait,
+        children: Vec::new(),
+        round: r.round,
+        run_context: bounded_context(r.run_context),
+        started_at_ms: r.started_at_ms,
+        updated_at_ms: r.updated_at_ms,
+    })
 }
 
 fn caller(ctx: &AuthContext) -> InternalCaller {
@@ -590,6 +734,7 @@ impl ElsaCellBackend {
         let protocol_version = next.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&next)?,
                 decision,
@@ -599,8 +744,22 @@ impl ElsaCellBackend {
         })
     }
 
-    /// Turn a cell decision into a client decision + sealed cursor.
+    /// Turn a cell decision into a client decision + sealed cursor, echoing
+    /// the run's `run_context`.
     fn apply(
+        &self,
+        next: RunClaims,
+        mut resp: InternalCellDirectiveResponse,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        // run_context is a v2 field: a v1 client never sees it.
+        let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
+        let mut adv = self.apply_decision(next, resp, now_ms)?;
+        adv.response.run_context = run_context;
+        Ok(adv)
+    }
+
+    fn apply_decision(
         &self,
         mut next: RunClaims,
         resp: InternalCellDirectiveResponse,
@@ -637,6 +796,7 @@ impl ElsaCellBackend {
                 let stage = directive.stage_id.clone();
                 Ok(Advanced {
                     response: NextStepResponse {
+                        run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
                         decision: Decision::Execute(directive),
@@ -646,18 +806,7 @@ impl ElsaCellBackend {
                 })
             }
             InternalCellDecision::AwaitHuman(wait) => {
-                if !is_valid_id(&wait.wait_id)
-                    || !is_valid_id(&wait.stage_id)
-                    || wait.question.chars().count() > L::MAX_QUESTION_CHARS
-                    || wait.options.len() > L::MAX_WAIT_OPTIONS
-                    || wait.options.iter().any(|o| {
-                        !is_valid_id(&o.id)
-                            || o.label.trim().is_empty()
-                            || o.label.chars().count() > L::MAX_WAIT_OPTION_LABEL_CHARS
-                    })
-                    || wait.action_key.as_deref().is_some_and(|k| !is_valid_id(k))
-                    || wait.reason_code.as_deref().is_some_and(|r| !is_valid_id(r))
-                {
+                if !valid_wait(&wait) {
                     return Err(upstream("cell returned an invalid await_human directive"));
                 }
                 // Defense-in-depth: v1 clients must NEVER receive `await_human`.
@@ -686,15 +835,9 @@ impl ElsaCellBackend {
                 next.expires_at_ms = run_deadline;
                 let clamped_expires_at_ms = wait_expiry(wait.expires_at_ms, run_deadline);
                 let stage = wait.stage_id.clone();
-                let options = wait
-                    .options
-                    .into_iter()
-                    .map(|o| WaitOption {
-                        id: o.id,
-                        label: sanitize_line(&o.label, L::MAX_WAIT_OPTION_LABEL_CHARS),
-                    })
-                    .collect();
+                let options = wait_options(wait.options);
                 let directive = AwaitHumanDirective {
+                    questions: wait_questions(wait.questions),
                     wait_id: wait.wait_id,
                     step_seq: next.step_seq,
                     stage_id: wait.stage_id,
@@ -710,6 +853,7 @@ impl ElsaCellBackend {
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
+                        run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
                         decision: Decision::AwaitHuman(directive),
@@ -718,8 +862,19 @@ impl ElsaCellBackend {
                     watermark_ids: Vec::new(),
                 })
             }
-            InternalCellDecision::Complete => {
+            InternalCellDecision::Complete(body) => {
+                let (document, assumed, next_workflow_id, stage_id) = match body {
+                    Some(b) if is_v2 => {
+                        let (d, a, n, st) = complete_body(b)?;
+                        (d, Some(a), n, Some(st))
+                    }
+                    _ => (None, None, None, None),
+                };
                 let summary = RunSummary {
+                    stage_id,
+                    assumed,
+                    document,
+                    next_workflow_id,
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                     steps_executed: u32::from(next.total_steps),
@@ -738,6 +893,10 @@ impl ElsaCellBackend {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
                 }
                 let summary = RunSummary {
+                    stage_id: None,
+                    assumed: None,
+                    document: None,
+                    next_workflow_id: None,
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                     steps_executed: u32::from(next.total_steps),
@@ -755,10 +914,10 @@ impl ElsaCellBackend {
                 self.terminal(next, FLAG_ESCALATED, d, now_ms)
             }
             InternalCellDecision::Halt(h) => {
-                let code = if !is_v2 && h.code == HaltCode::WaitExpired {
-                    HaltCode::RunExpired
-                } else {
-                    h.code
+                let code = match h.code {
+                    HaltCode::WaitExpired if !is_v2 => HaltCode::RunExpired,
+                    HaltCode::Cancelled if !is_v2 => HaltCode::PolicyViolation,
+                    c => c,
                 };
                 let d = Decision::Halt(HaltReason {
                     code,
@@ -866,6 +1025,7 @@ impl ElsaCellBackend {
         let protocol_version = parent.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&parent)?,
                 decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
@@ -904,10 +1064,21 @@ impl ElsaCellBackend {
             PROTOCOL_VERSION
         };
         let issue = compact_issue(&req.issue)?;
+        if let Some(c) = &req.run_context {
+            if !is_v2 {
+                return Err(CoreError::BadRequest(
+                    "run_context requires protocol_version v2".into(),
+                ));
+            }
+            if !c.is_bounded() {
+                return Err(CoreError::BadRequest("invalid run_context".into()));
+            }
+        }
         // Strict pool isolation: placement only ever looks at ctx.pool.
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
         let run_id = Uuid::new_v4();
         let body = InternalCellStartRequest {
+            run_context: req.run_context.clone(),
             run_id: run_id.to_string(),
             caller: caller(ctx),
             workflow_id: req.workflow_id.clone(),
@@ -961,6 +1132,7 @@ impl ElsaCellBackend {
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
         Ok(StartRunResponse {
+            run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
             protocol_version: negotiated.into(),
             run_id: run_id.to_string(),
             pack_version: claims.pack_version.clone(),
@@ -1178,6 +1350,12 @@ impl ElsaCellBackend {
             return Err(upstream("cell returned too many run events"));
         }
         resp.protocol_version = claims.protocol_version().into();
+        resp.run_context = bounded_context(resp.run_context.take()).filter(|_| claims.is_v2());
+        if !claims.is_v2() {
+            // v1 event shape: no origin, no context events.
+            resp.events.retain(|e| !e.kind.starts_with("run.context"));
+            resp.events.iter_mut().for_each(|e| e.origin = None);
+        }
         resp.run_id = claims.run_id.to_string();
         resp.workflow_version = claims.workflow_version.clone();
         Ok(resp)
@@ -1247,6 +1425,114 @@ impl ElsaCellBackend {
             })
             .collect();
         Ok(resp)
+    }
+
+    async fn active_impl(
+        &self,
+        ctx: &AuthContext,
+        req: &ActiveRunsRequest,
+        now_ms: u64,
+    ) -> CoreResult<ActiveRunsResponse> {
+        let ok = |v: &Option<String>| {
+            v.as_deref().map_or(true, |s| {
+                !s.is_empty() && s.len() <= L::MAX_RUN_CONTEXT_FIELD_CHARS
+            })
+        };
+        if !ok(&req.device_id) || !ok(&req.thread_id) || !ok(&req.project_id) {
+            return Err(CoreError::BadRequest("invalid active-runs filter".into()));
+        }
+        let body = InternalCellActiveRequest {
+            caller: caller(ctx),
+            device_id: req.device_id.clone(),
+            thread_id: req.thread_id.clone(),
+            project_id: req.project_id.clone(),
+        };
+        // A seat's runs live on whichever cells of its pool it was pinned
+        // to over time, so ask every reachable cell of that pool only.
+        let cells: Vec<CellInfo> = self
+            .cells
+            .list_pool(ctx.pool)
+            .into_iter()
+            .filter(|c| c.status != CellStatus::Offline)
+            .collect();
+        // Ask the cells concurrently; each call has the cell timeout.
+        let answers = futures_util::future::join_all(cells.iter().map(|cell| {
+            self.call::<_, InternalActiveRunsResponse>(
+                cell,
+                ctx.pool,
+                PATH_ACTIVE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+        }))
+        .await;
+        let mut runs = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(r) => runs.extend(
+                    r.runs
+                        .into_iter()
+                        .take(L::MAX_ACTIVE_RUNS)
+                        .filter_map(public_active_run),
+                ),
+                // A cell without the route yet has no runs to report.
+                Err(CoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse(r.updated_at_ms));
+        runs.truncate(L::MAX_ACTIVE_RUNS);
+        Ok(ActiveRunsResponse {
+            protocol_version: PROTOCOL_VERSION_V2.into(),
+            runs,
+        })
+    }
+
+    async fn cancel_impl(
+        &self,
+        ctx: &AuthContext,
+        claims: RunClaims,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        if claims.is_terminal() {
+            return Err(CoreError::InstanceFinished);
+        }
+        if claims.parent_run_id.is_some() {
+            return Err(CoreError::NotARoot);
+        }
+        let (cell, cursor) = self.pinned_cell(&claims)?;
+        let body = InternalCellCancelRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+        };
+        let resp: InternalCellDirectiveResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_CANCEL,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await
+            // The token held here is not terminal, so a cell conflict means
+            // the run finished meanwhile (`instance_finished`).
+            .map_err(|e| match e {
+                CoreError::Conflict(_) => CoreError::InstanceFinished,
+                e => e,
+            })?;
+        if !matches!(
+            &resp.decision,
+            InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled
+        ) {
+            return Err(upstream("cell cancel must return halt (cancelled)"));
+        }
+        let mut next = claims;
+        next.step_seq = next.step_seq.saturating_add(1);
+        next.issued_at_ms = now_ms;
+        self.apply(next, resp, now_ms)
     }
 
     async fn orc_impl(
@@ -1358,6 +1644,24 @@ impl WorkflowBackend for ElsaCellBackend {
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
         Box::pin(self.orc_impl(ctx, claims, req, now_ms))
+    }
+
+    fn active<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        req: &'a ActiveRunsRequest,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<ActiveRunsResponse>> {
+        Box::pin(self.active_impl(ctx, req, now_ms))
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        ctx: &'a AuthContext,
+        claims: RunClaims,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<Advanced>> {
+        Box::pin(self.cancel_impl(ctx, claims, now_ms))
     }
 }
 
