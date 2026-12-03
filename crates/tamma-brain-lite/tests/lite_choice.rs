@@ -73,3 +73,65 @@ fn a_seat_without_tamma_ai_cannot_choose_lite() {
     let r = register_on_lite(&s);
     assert_eq!(r.status, 403, "{}", r.body);
 }
+
+fn revoke(s: &Seat<'_>, device_id: &str) -> Resp {
+    s.post("/v1/devices/revoke", json!({"device_id": device_id}))
+}
+
+/// Device `a` exists only on the full Brain (never registered on Lite);
+/// device `b` chose Lite. The router sends every revoke to both engines.
+#[test]
+fn a_revoke_signed_by_a_full_brain_device_reaches_lite() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let b = Seat::with_tier(&t, k, "tenant-rev", "seat-1", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&b).status, 201);
+    let a = b.other_device(k, "dev-full-brain-only");
+
+    let r = revoke(&a, &b.device_id);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["revoked"], true, "{}", r.body);
+    let r = b.post(LITE_START_PATH, start_body());
+    assert_eq!(
+        r.status, 401,
+        "revoked device still starts on Lite: {}",
+        r.body
+    );
+}
+
+#[test]
+fn a_device_revoked_elsewhere_cannot_enrol_on_lite() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let owner = Seat::with_tier(&t, k, "tenant-rev", "seat-2", SeatTier::Pro, true);
+    let x = owner.other_device(k, "dev-x");
+    // Revoked by another full-Brain device before it ever reached Lite.
+    let r = revoke(&owner, &x.device_id);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["revoked"], false, "{}", r.body);
+    let r = register_on_lite(&x);
+    assert_eq!(r.status, 403, "revoked device enrolled on Lite: {}", r.body);
+    // The tombstone does not stop the seat's other devices from enrolling.
+    let r = register_on_lite(&owner);
+    assert_eq!(r.status, 201, "{}", r.body);
+}
+
+#[test]
+fn an_unbound_proof_from_an_unknown_device_is_refused() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let b = Seat::with_tier(&t, k, "tenant-rev", "seat-3", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&b).status, 201);
+    let a = b.other_device(k, "dev-elsewhere");
+    // A proof made for another path does not revoke.
+    let mut req = a.request(LITE_START_PATH, &json!({"device_id": b.device_id}));
+    req.path = "/v1/devices/revoke".into();
+    let r = to_resp(t.send(req));
+    assert_eq!(r.status, 401, "{}", r.body);
+    // A proof for another bearer does not either.
+    let mut req = a.request("/v1/devices/revoke", &json!({"device_id": b.device_id}));
+    req.headers[0].1 = format!("Bearer {}", b.bearer);
+    let r = to_resp(t.send(req));
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(b.post(LITE_START_PATH, start_body()).status, 200);
+}

@@ -35,6 +35,14 @@ Only the per-seat rate limiter and anomaly counters are in memory; a restart (or
 eviction of an idle object) resets a seat's short-term budget and nothing else. The
 daily start cap is in storage, so it survives restarts.
 
+A paid seat may have a device on both engines (`/v1/lite/devices/register`). So a
+seat revoke signed by a device Lite does not know (registered only on the full Brain)
+is still applied on Lite. Lite verifies the seat bearer and the proof's method, path,
+bearer hash and time, but it cannot check the signature without the key. That
+authority only revokes: a stolen bearer could at worst revoke the seat's own Lite
+devices. A revoke, seat or admin, of a device id Lite never saw leaves a tombstone
+(at most 256 per seat), so that device cannot enrol on Lite later.
+
 Device rows and revocation tombstones are kept for the life of the seat object; only
 proofs, cached answers, high-water marks and run events expire.
 

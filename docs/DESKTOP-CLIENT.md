@@ -9,9 +9,17 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
 `tamma-brain-protocol` directly). Every seat call carries:
 
 - `Authorization: Bearer <seat JWT>` (from tamma-desktop-web).
-- `x-tamma-dpop: <proof>`, an Ed25519 JWS from the registered device key. It binds `htm`,
-  `htu` (the request **path**), `iat` (±60 s), a single-use `jti`, and
-  `ath` = base64url(SHA-256(bearer)).
+- `x-tamma-dpop: <proof>`: `b64url(payload).b64url(Ed25519 signature)` by the registered device
+  key. The payload is JSON with these fields:
+  - `htm`: the method;
+  - `htu`: the request **path**;
+  - `iat_ms`: milliseconds since epoch, within ±60 s;
+  - `jti`: a single-use id, 16 to 128 chars;
+  - `device_id`;
+  - `ath` = base64url(SHA-256(bearer)).
+
+  Every request needs a fresh proof, including a retry: a proof sent twice is refused as a
+  replay.
 - `x-tamma-protocol-version: v2`, or `"protocol_version": "v2"` on `start`. Pause and resume
   need v2.
 
@@ -31,7 +39,8 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   explicit-Lite start, register the device once with `POST /v1/lite/devices/register`, using
   the same body as `/v1/devices/register`.
 - **No fallback.** Explicit-Lite requests never fall back to the full Brain. If Lite is down,
-  they get `503 CELL.UNAVAILABLE` with `Retry-After`.
+  they get `503 CELL.UNAVAILABLE`. Retry after the body's `retry_after_ms`, or after the
+  `Retry-After` header when it is present.
 - **Rest of the run.** All later calls of a run (`next-step`, `respond`, `events`,
   `evaluate`, `orc/decide`) use the ordinary paths. The router sends them to the engine that
   sealed the `run_token`.
@@ -41,6 +50,12 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   `desktop-triage`, and so on).
 - **Lite limits.** 2 devices per seat, 2 requests/s (burst 20), and `DAILY_RUN_STARTS` run
   starts per UTC day (production: 10), whatever the seat's tier.
+
+- **Revoking.** A device can be registered on both engines. Revoke it with `/v1/devices/revoke`
+  from any device of the seat: the router sends the revoke to both engines. Lite applies a
+  revoke signed by a device it does not know: it checks the seat bearer and the proof's
+  binding, because it cannot check the signature. It also keeps a tombstone for a revoked id
+  it never saw, so a device revoked on the full Brain cannot enrol on Lite later.
 
 ## Endpoints
 
@@ -72,8 +87,9 @@ All are `POST` with a JSON body.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
-5. Every call returns a new `run_token`. Always send the latest one. Repeating a call with
-   the same `client_request_id`, or the same `next-step` receipt, replays the original answer
-   and sets `x-tamma-idempotent-replay: true`.
+5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
+   `events` returns none, so keep the current token. Repeating one of those three calls,
+   with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
+   replays the original answer and sets `x-tamma-idempotent-replay: true`.
 
 A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.
