@@ -1,0 +1,272 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ActiveRunsResponse",
+  "type": "object",
+  "required": [
+    "protocol_version",
+    "runs"
+  ],
+  "properties": {
+    "protocol_version": {
+      "type": "string"
+    },
+    "runs": {
+      "description": "Newest first, at most [`limits::MAX_ACTIVE_RUNS`].",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ActiveRun"
+      }
+    }
+  },
+  "definitions": {
+    "ActiveRun": {
+      "description": "One unfinished run. Resume it with the `run_token` the client kept for `run_id`; this list carries no token.",
+      "type": "object",
+      "required": [
+        "run_id",
+        "stage_id",
+        "stage_label",
+        "started_at_ms",
+        "updated_at_ms",
+        "waiting_for",
+        "workflow_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "children": {
+          "description": "Unfinished child runs (`waiting_for: children`).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ActiveRun"
+          }
+        },
+        "round": {
+          "description": "Question rounds so far (`desktop-requirements`); 0 otherwise.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "run_context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "stage_label": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "wait": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ActiveWait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waiting_for": {
+          "$ref": "#/definitions/WaitingFor"
+        },
+        "workflow_id": {
+          "type": "string"
+        },
+        "workflow_version": {
+          "type": "string"
+        }
+      }
+    },
+    "ActiveWait": {
+      "description": "The open wait of a run waiting for a person.",
+      "type": "object",
+      "required": [
+        "kind",
+        "question",
+        "stage_id",
+        "wait_id"
+      ],
+      "properties": {
+        "expires_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "question": {
+          "type": "string"
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "WaitingFor": {
+      "description": "What an unfinished run is waiting for.",
+      "oneOf": [
+        {
+          "description": "A person's answer (`wait` is set): answer with `respond`.",
+          "type": "string",
+          "enum": [
+            "human"
+          ]
+        },
+        {
+          "description": "The client's next step: continue with `next-step`.",
+          "type": "string",
+          "enum": [
+            "step"
+          ]
+        },
+        {
+          "description": "Its child runs (`children`).",
+          "type": "string",
+          "enum": [
+            "children"
+          ]
+        }
+      ]
+    }
+  }
+}

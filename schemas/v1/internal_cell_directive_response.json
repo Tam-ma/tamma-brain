@@ -26,12 +26,62 @@
       "description": "Deployment/package version of the cell's workflow set.",
       "type": "string"
     },
+    "run_context": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "workflow_version": {
       "description": "Workflow definition version the instance runs (pinned).",
       "type": "string"
     }
   },
   "definitions": {
+    "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
     "EscalationDirective": {
       "type": "object",
       "required": [
@@ -184,6 +234,13 @@
           "enum": [
             "wait_expired"
           ]
+        },
+        {
+          "description": "The owning seat cancelled the run (`POST /v1/workflows/cancel`, v2+).",
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
         }
       ]
     },
@@ -251,6 +308,16 @@
         "question": {
           "type": "string"
         },
+        "questions": {
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
         "reason_code": {
           "type": [
             "string",
@@ -286,11 +353,23 @@
           }
         },
         {
+          "description": "`desktop-requirements` sends a body; every other workflow sends none.",
           "type": "object",
           "required": [
+            "body",
             "kind"
           ],
           "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InternalCompleteBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "kind": {
               "type": "string",
               "enum": [
@@ -436,6 +515,38 @@
         }
       }
     },
+    "InternalCompleteBody": {
+      "description": "Body of a `complete` decision (`desktop-requirements`).",
+      "type": "object",
+      "required": [
+        "stage_id"
+      ],
+      "properties": {
+        "assumed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "document": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_workflow_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
     "InternalStep": {
       "description": "The raw content of one step as produced by an Elsa activity. The gateway derives `step_id`, appends the per-seat watermark, computes `directive_hash` and sets expiry before anything reaches the client.",
       "type": "object",
@@ -502,6 +613,48 @@
         "orchestrator"
       ]
     },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    },
     "WaitOption": {
       "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
       "type": "object",
@@ -517,6 +670,32 @@
           "type": "string"
         }
       }
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

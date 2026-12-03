@@ -45,6 +45,7 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        requirements: None,
         status: ReceiptStatus::Succeeded,
         documents: kinds.iter().map(|k| doc(*k, "done")).collect(),
         tests_passed: Some(true),
@@ -74,6 +75,7 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        requirements: None,
         status: ReceiptStatus::Failed,
         documents: vec![doc(
             DocumentKind::TestReport,
@@ -114,6 +116,7 @@ fn start_with(
         .start_run(
             &auth(),
             &StartRunRequest {
+                run_context: None,
                 workflow_id: workflow.into(),
                 issue: issue(),
                 client_request_id: None,
@@ -622,6 +625,7 @@ fn child_only_workflows_cannot_be_started() {
     let r = e.start_run(
         &auth(),
         &StartRunRequest {
+            run_context: None,
             workflow_id: "subtask".into(),
             issue: issue(),
             client_request_id: None,
@@ -633,6 +637,7 @@ fn child_only_workflows_cannot_be_started() {
     let r = e.start_run(
         &auth(),
         &StartRunRequest {
+            run_context: None,
             workflow_id: "custom-user-flow".into(),
             issue: issue(),
             client_request_id: None,
@@ -1266,6 +1271,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
         let r = e.start_run(
             &auth(),
             &StartRunRequest {
+                run_context: None,
                 workflow_id: wf.into(),
                 issue: issue(),
                 client_request_id: None,

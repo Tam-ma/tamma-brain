@@ -23,6 +23,16 @@
         "null"
       ]
     },
+    "run_context": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "run_id": {
       "description": "Gateway run id (opaque to the cell; for correlation only).",
       "type": "string"
@@ -104,6 +114,48 @@
           "type": "string"
         }
       }
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
     },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",

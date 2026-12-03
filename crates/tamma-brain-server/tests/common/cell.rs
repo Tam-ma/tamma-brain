@@ -12,6 +12,11 @@
 //!   `spawn_sub_workflows` of two child instances (`implement`)
 //! * `implement` → `complete`
 //! * fan-in on `fan` with every child completed → `complete`
+//! * `desktop-requirements`: `plan` with verdict `clarify` → `await_human`
+//!   with `questions`; any other verdict → `complete` with a body. Every
+//!   answer echoes the start's `run_context`.
+//! * `active` lists the caller's unfinished root instances; `cancel` halts
+//!   one (`cancelled`), 404 for another seat, 409 once finished.
 
 use std::{
     collections::HashMap,
@@ -35,16 +40,18 @@ use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
     internal::{
-        InternalAwaitHuman, InternalCellDecision, InternalCellDirectiveResponse,
-        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
-        InternalChildSpawn, InternalStep, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG,
-        HEADER_TENANT_ID, HEADER_TS, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START,
+        InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
+        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
+        InternalCellDirectiveResponse, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
+        InternalCellStartRequest, InternalChildSpawn, InternalCompleteBody, InternalStep,
+        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
+        PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
+        PATH_START,
     },
-    ActionOutcome, CellPool, ChildOutcome, EvaluateResponse, ExactCall, GateVerdict, HaltCode,
-    HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse, Role, RunEvent, RunEventsResponse,
-    WaitOption,
+    ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EvaluateResponse,
+    ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier, OrcDecideResponse,
+    RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse, WaitOption, WaitQuestion,
 };
 
 use super::{Clock, BASE_MS};
@@ -73,6 +80,10 @@ struct Instance {
     children: Vec<String>,
     pending_wait: Option<String>,
     events: Vec<RunEvent>,
+    /// Root runs only: (run_id, tenant, seat, run_context).
+    root: Option<(String, String, String, Option<RunContext>)>,
+    last_wait: Option<InternalAwaitHuman>,
+    finished: bool,
 }
 
 struct Inner {
@@ -117,6 +128,8 @@ impl MockCell {
             .route(PATH_EVENTS, post(get_events))
             .route(PATH_EVALUATE, post(evaluate))
             .route(PATH_ORC_DECIDE, post(orc_decide))
+            .route(PATH_ACTIVE, post(active))
+            .route(PATH_CANCEL, post(cancel))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -329,7 +342,11 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             stage: stage.into(),
             children: vec![],
             pending_wait: None,
+            root: None,
+            last_wait: None,
+            finished: false,
             events: vec![RunEvent {
+                origin: None,
                 seq: 1,
                 at_ms: now,
                 kind: "run.started".into(),
@@ -350,7 +367,17 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
 }
 
 fn respond(id: String, bookmark: String, decision: InternalCellDecision) -> Response {
+    respond_ctx(id, bookmark, decision, None)
+}
+
+fn respond_ctx(
+    id: String,
+    bookmark: String,
+    decision: InternalCellDecision,
+    run_context: Option<RunContext>,
+) -> Response {
     Json(InternalCellDirectiveResponse {
+        run_context,
         elsa_instance_id: id,
         bookmark_token: bookmark,
         workflow_version: "2.3.0".into(),
@@ -375,11 +402,23 @@ async fn start(
     if req.workflow_id == "unknown-workflow" {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let (id, bookmark) = new_instance(inner, &req.workflow_id, "plan");
-    respond(
+    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+        i.root = Some((
+            req.run_id.clone(),
+            req.caller.tenant_id.clone(),
+            req.caller.seat_id.clone(),
+            req.run_context.clone(),
+        ));
+    }
+    respond_ctx(
         id,
         bookmark,
         InternalCellDecision::Execute(step("plan", &req.issue.title)),
+        req.run_context,
     )
 }
 
@@ -428,6 +467,7 @@ async fn next(
             i.pending_wait = Some(wait_id.clone());
             let seq = i.events.len() as u32 + 1;
             i.events.push(RunEvent {
+                origin: None,
                 seq,
                 at_ms: now,
                 kind: "run.awaiting_human".into(),
@@ -447,6 +487,7 @@ async fn next(
             id,
             bm,
             InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+                questions: None,
                 wait_id,
                 stage_id: inst.stage,
                 kind: HumanWaitKind::ActionApproval,
@@ -472,6 +513,54 @@ async fn next(
         return respond(id, bm, InternalCellDecision::NotDelivered);
     }
     match inst.stage.as_str() {
+        "plan" if inst.workflow_id == "desktop-requirements" => {
+            let ctx = inst.root.as_ref().and_then(|r| r.3.clone());
+            let clarify = req.receipt.requirements.as_ref().and_then(|r| r.verdict)
+                == Some(RequirementsVerdict::Clarify);
+            if clarify {
+                let bm = advance_bookmark(inner, &id, "requirements.ask");
+                let wait = InternalAwaitHuman {
+                    wait_id: "wait-requirements.ask-1".into(),
+                    stage_id: "requirements.ask".into(),
+                    kind: HumanWaitKind::Question,
+                    reason_code: Some("requirements_unclear".into()),
+                    question: "Two things to settle".into(),
+                    options: vec![],
+                    action_key: None,
+                    expires_at_ms: None,
+                    questions: Some(vec![WaitQuestion {
+                        id: Some("q1".into()),
+                        text: "Which platforms?".into(),
+                        options: vec!["macOS".into(), "Windows".into()],
+                    }]),
+                };
+                if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                    i.pending_wait = Some(wait.wait_id.clone());
+                    i.last_wait = Some(wait.clone());
+                }
+                return respond_ctx(id, bm, InternalCellDecision::AwaitHuman(wait), ctx);
+            }
+            let bm = advance_bookmark(inner, &id, "done");
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.finished = true;
+            }
+            respond_ctx(
+                id,
+                bm,
+                InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    stage_id: "requirements.write".into(),
+                    document: Some(DocumentSummary {
+                        kind: DocumentKind::Other,
+                        sha256: "a".repeat(64),
+                        byte_len: 42,
+                        summary: "requirements".into(),
+                    }),
+                    assumed: true,
+                    next_workflow_id: Some("desktop-issue-cycle".into()),
+                })),
+                ctx,
+            )
+        }
         "plan" if inst.workflow_id == "fanout-review" => {
             let mut children = Vec::new();
             let mut child_ids = Vec::new();
@@ -518,7 +607,7 @@ async fn next(
         }
         "implement" => {
             let bm = advance_bookmark(inner, &id, "done");
-            respond(id, bm, InternalCellDecision::Complete)
+            respond(id, bm, InternalCellDecision::Complete(None))
         }
         "fan" => {
             let mut got: Vec<String> = req
@@ -534,7 +623,7 @@ async fn next(
                 return StatusCode::CONFLICT.into_response();
             }
             let bm = advance_bookmark(inner, &id, "done");
-            respond(id, bm, InternalCellDecision::Complete)
+            respond(id, bm, InternalCellDecision::Complete(None))
         }
         _ => StatusCode::CONFLICT.into_response(),
     }
@@ -578,6 +667,7 @@ async fn respond_wait(
             {
                 let seq = i.events.len() as u32 + 1;
                 i.events.push(RunEvent {
+                    origin: None,
                     seq,
                     at_ms: now,
                     kind: "run.finished".into(),
@@ -611,6 +701,7 @@ async fn respond_wait(
         {
             let seq = i.events.len() as u32 + 1;
             i.events.push(RunEvent {
+                origin: None,
                 seq,
                 at_ms: now,
                 kind: "run.resumed".into(),
@@ -648,6 +739,7 @@ async fn respond_wait(
         i.pending_wait = None;
         let seq = i.events.len() as u32 + 1;
         i.events.push(RunEvent {
+            origin: None,
             seq,
             at_ms: now,
             kind: "run.resumed".into(),
@@ -699,10 +791,104 @@ async fn get_events(
         .filter(|e| e.seq > req.after_seq)
         .collect();
     Json(RunEventsResponse {
+        run_context: None,
         protocol_version: "v1".into(),
         run_id: req.run_id,
         workflow_version: "2.3.0".into(),
         events,
     })
     .into_response()
+}
+
+async fn active(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellActiveRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_ACTIVE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let runs = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|(_, i)| !i.finished)
+        .filter_map(|(id, i)| {
+            let (run_id, t, seat, ctx) = i.root.clone()?;
+            if t != req.caller.tenant_id || seat != req.caller.seat_id {
+                return None;
+            }
+            if req
+                .thread_id
+                .as_ref()
+                .is_some_and(|th| ctx.as_ref().map_or(true, |c| &c.thread_id != th))
+            {
+                return None;
+            }
+            let human = i.pending_wait.is_some();
+            Some(InternalActiveRun {
+                run_id,
+                elsa_instance_id: id.clone(),
+                workflow_id: i.workflow_id.clone(),
+                workflow_version: "2.3.0".into(),
+                stage_id: i.stage.clone(),
+                stage_label: "Ask \u{7}questions".into(),
+                waiting_for: if human { "human" } else { "step" }.into(),
+                decision: i
+                    .last_wait
+                    .clone()
+                    .filter(|_| human)
+                    .map(InternalCellDecision::AwaitHuman),
+                child_instance_ids: Some(vec![]),
+                children: None,
+                round: u32::from(human),
+                bookmark_token: i.bookmark.clone(),
+                run_context: ctx,
+                started_at_ms: BASE_MS,
+                updated_at_ms: BASE_MS + i.events.len() as u64,
+            })
+        })
+        .collect();
+    Json(InternalActiveRunsResponse {
+        protocol_version: "v2".into(),
+        runs,
+    })
+    .into_response()
+}
+
+async fn cancel(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellCancelRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_CANCEL, &tenant, &req) {
+        return fail;
+    }
+    let mut m = inner.instances.lock().expect("lock");
+    let Some(i) = m.get_mut(&req.elsa_instance_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some((run_id, t, seat, ctx)) = i.root.clone() else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if t != req.caller.tenant_id || seat != req.caller.seat_id || run_id != req.run_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if i.finished {
+        return StatusCode::CONFLICT.into_response();
+    }
+    i.finished = true;
+    respond_ctx(
+        req.elsa_instance_id.clone(),
+        i.bookmark.clone(),
+        InternalCellDecision::Halt(HaltReason {
+            code: HaltCode::Cancelled,
+            message: "cancelled by the user".into(),
+        }),
+        ctx,
+    )
 }

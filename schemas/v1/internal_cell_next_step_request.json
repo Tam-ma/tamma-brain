@@ -268,6 +268,46 @@
         "secret-tracked-rotate"
       ]
     },
+    "RequirementsReceipt": {
+      "description": "`desktop-requirements` step results: `assess` reports `verdict`, `ask` reports `questions`, `incorporate` reports `new_questions`.",
+      "type": "object",
+      "properties": {
+        "new_questions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "questions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequirementsVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RequirementsVerdict": {
+      "type": "string",
+      "enum": [
+        "proceed",
+        "clarify",
+        "escalate"
+      ]
+    },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",
       "oneOf": [
@@ -372,6 +412,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/RepoOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requirements": {
+          "description": "`desktop-requirements` stages only.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequirementsReceipt"
             },
             {
               "type": "null"
@@ -513,6 +564,32 @@
             "boolean",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
         }
       },
       "additionalProperties": false

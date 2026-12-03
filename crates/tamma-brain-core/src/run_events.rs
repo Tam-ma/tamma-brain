@@ -19,6 +19,7 @@ pub type RunScopedEvent = (String, RunEvent);
 
 fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
     let mut ev = RunEvent {
+        origin: None,
         seq: 0,
         at_ms: now_ms,
         kind: kind.into(),
@@ -53,6 +54,7 @@ pub fn halt_code_str(c: HaltCode) -> &'static str {
         HaltCode::RunExpired => "run_expired",
         HaltCode::PolicyViolation => "policy_violation",
         HaltCode::WaitExpired => "wait_expired",
+        HaltCode::Cancelled => "cancelled",
     }
 }
 

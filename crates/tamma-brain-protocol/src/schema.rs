@@ -22,6 +22,9 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         ("respond_request", schema_for!(v1::RespondRequest)),
         ("run_events_request", schema_for!(v1::RunEventsRequest)),
         ("run_events_response", schema_for!(v1::RunEventsResponse)),
+        ("active_runs_request", schema_for!(v1::ActiveRunsRequest)),
+        ("active_runs_response", schema_for!(v1::ActiveRunsResponse)),
+        ("cancel_run_request", schema_for!(v1::CancelRunRequest)),
         ("evaluate_request", schema_for!(v1::EvaluateRequest)),
         ("evaluate_response", schema_for!(v1::EvaluateResponse)),
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
@@ -121,6 +124,18 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
         (
             "internal_cell_orc_request",
             schema_for!(v1::internal::InternalCellOrcRequest),
+        ),
+        (
+            "internal_cell_active_request",
+            schema_for!(v1::internal::InternalCellActiveRequest),
+        ),
+        (
+            "internal_active_runs_response",
+            schema_for!(v1::internal::InternalActiveRunsResponse),
+        ),
+        (
+            "internal_cell_cancel_request",
+            schema_for!(v1::internal::InternalCellCancelRequest),
         ),
         (
             "internal_cell_directive_response",

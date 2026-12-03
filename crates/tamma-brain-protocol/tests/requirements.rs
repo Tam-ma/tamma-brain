@@ -1,0 +1,84 @@
+//! Tamma #626 shapes: `run_context`, wait questions, the `complete` body,
+//! `cancelled` and requirements receipts.
+
+use serde_json::{json, Value};
+use tamma_brain_protocol::{
+    internal::InternalCellDecision,
+    triage::{check_receipt_fields, DESKTOP_REQUIREMENTS_WORKFLOW_ID},
+    v1::{HaltCode, RunContext, StepReceipt, WaitQuestion},
+};
+
+fn ctx(v: Value) -> Result<RunContext, serde_json::Error> {
+    serde_json::from_value(v)
+}
+
+#[test]
+fn run_context_is_closed_and_bounded() {
+    for origin in ["chat", "issue", "connector"] {
+        let c = ctx(json!({"device_id": "d", "thread_id": "t", "origin": origin})).expect(origin);
+        assert!(c.is_bounded());
+    }
+    let full = json!({"device_id": "d", "thread_id": "t", "project_id": "p",
+        "request_id": "r", "origin": "chat"});
+    assert_eq!(
+        serde_json::to_value(ctx(full.clone()).expect("full")).expect("ser"),
+        full
+    );
+    for bad in [
+        json!({"device_id": "d", "thread_id": "t", "origin": "email"}),
+        json!({"device_id": "d", "origin": "chat"}),
+        json!({"device_id": "d", "thread_id": "t", "origin": "chat", "path": "/x"}),
+    ] {
+        assert!(ctx(bad.clone()).is_err(), "{bad}");
+    }
+    let long = ctx(json!({"device_id": "d", "thread_id": "x".repeat(257), "origin": "chat"}))
+        .expect("parses");
+    assert!(!long.is_bounded());
+}
+
+#[test]
+fn complete_body_is_optional() {
+    for v in [
+        json!({"kind": "complete"}),
+        json!({"kind": "complete", "body": null}),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<InternalCellDecision>(v).expect("no body"),
+            InternalCellDecision::Complete(None)
+        );
+    }
+    let d: InternalCellDecision = serde_json::from_value(json!({"kind": "complete",
+        "body": {"stage_id": "requirements.write", "assumed": true,
+                 "next_workflow_id": "desktop-issue-cycle"}}))
+    .expect("body");
+    let InternalCellDecision::Complete(Some(b)) = d else {
+        panic!("complete body");
+    };
+    assert!(b.assumed && b.document.is_none());
+    assert_eq!(
+        serde_json::from_value::<HaltCode>(json!("cancelled")).expect("code"),
+        HaltCode::Cancelled
+    );
+}
+
+#[test]
+fn requirements_receipts_only_on_their_workflow() {
+    let r: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "requirements": {"verdict": "clarify", "new_questions": true,
+            "questions": [{"id": "q1", "text": "Which?", "options": ["a", "b"]}]}}))
+    .expect("receipt");
+    check_receipt_fields(DESKTOP_REQUIREMENTS_WORKFLOW_ID, "requirements.check", &r)
+        .expect("allowed");
+    assert!(check_receipt_fields("desktop-issue-cycle", "plan", &r).is_err());
+    assert!(serde_json::from_value::<StepReceipt>(
+        json!({"status": "succeeded", "requirements": {"verdict": "maybe"}})
+    )
+    .is_err());
+    let many: Vec<Value> = (0..9).map(|i| json!({"text": format!("q{i}")})).collect();
+    let r: StepReceipt =
+        serde_json::from_value(json!({"status": "succeeded", "requirements": {"questions": many}}))
+            .expect("parses");
+    assert!(check_receipt_fields(DESKTOP_REQUIREMENTS_WORKFLOW_ID, "x", &r).is_err());
+    let blank: WaitQuestion = serde_json::from_value(json!({"text": " "})).expect("q");
+    assert!(!blank.is_bounded());
+}

@@ -135,12 +135,35 @@ pub fn is_closed_vocabulary_workflow(workflow_id: &str) -> bool {
         || serde_json::from_value::<crate::repo_hygiene::RepoWorkflowId>(workflow_id.into()).is_ok()
 }
 
-/// Every gateway receipt-field check: repo hygiene, then triage and `changed`.
+/// Workflow whose receipts may carry `requirements` (Tamma #626).
+pub const DESKTOP_REQUIREMENTS_WORKFLOW_ID: &str = "desktop-requirements";
+
+/// `requirements` only on `desktop-requirements` runs, with bounded
+/// questions. The cell checks the rest.
+pub fn check_requirements(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+    let Some(req) = &r.requirements else {
+        return Ok(());
+    };
+    if workflow_id != DESKTOP_REQUIREMENTS_WORKFLOW_ID {
+        return Err("requirements are only valid for desktop-requirements");
+    }
+    if req.questions.as_ref().is_some_and(|qs| {
+        qs.len() > crate::limits::MAX_WAIT_QUESTIONS
+            || !qs.iter().all(crate::v1::WaitQuestion::is_bounded)
+    }) {
+        return Err("requirements questions are out of bounds");
+    }
+    Ok(())
+}
+
+/// Every gateway receipt-field check: repo hygiene, triage and `changed`,
+/// then requirements.
 pub fn check_receipt_fields(
     workflow_id: &str,
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
-    check_step_receipt(workflow_id, stage_id, r)
+    check_step_receipt(workflow_id, stage_id, r)?;
+    check_requirements(workflow_id, r)
 }
