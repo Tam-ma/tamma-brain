@@ -172,9 +172,16 @@ fn coding_receipts() {
             "red_change_reason": "界".repeat(500)}}))
     .expect("coding receipt");
     check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &r).expect("fits");
+    // Terminal output escapes to 6 bytes per character.
+    let esc =
+        json!({"id": "tests_fail_first", "status": "done", "evidence": "\u{1b}".repeat(1000)});
+    let r2: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "coding": {"checks": vec![esc; 16]}}))
+    .expect("escaped receipt");
+    check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &r2).expect("escaped fits");
     assert!(check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID_FOR_TEST, "red", &r).is_err());
     let big: StepReceipt = serde_json::from_value(
-        json!({"status": "succeeded", "coding": {"pad": "x".repeat(70_000)}}),
+        json!({"status": "succeeded", "coding": {"pad": "x".repeat(140_000)}}),
     )
     .expect("parses");
     assert!(check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &big).is_err());

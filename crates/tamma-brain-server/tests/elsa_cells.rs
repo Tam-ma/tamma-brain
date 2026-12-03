@@ -2252,6 +2252,9 @@ async fn desktop_coding_bridge() {
     let body = &done.body["decision"]["body"];
     assert_eq!(body["coding"]["tests_written"], 3);
     assert_eq!(body["coding"]["checks"][0]["id"], "tests_fail_first");
+    // Evidence text never reaches the client, even if a cell sends it.
+    assert!(body["coding"]["checks"][0].get("evidence").is_none());
+    assert!(!String::from_utf8_lossy(&done.raw).contains("must not reach"));
     assert_eq!(done.body["run_context"], ctx);
 
     // As a planner child of another run: its receipts may carry `coding`.

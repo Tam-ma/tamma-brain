@@ -483,6 +483,19 @@ fn complete_doc(d: Option<DocumentSummary>) -> CoreResult<Option<DocumentSummary
     }
 }
 
+/// Evidence text stays on the computer: drop any `evidence` key a cell puts
+/// in a coding result, at any depth.
+fn strip_evidence(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            m.remove("evidence");
+            m.values_mut().for_each(strip_evidence);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(strip_evidence),
+        _ => {}
+    }
+}
+
 fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
     let id_ok = |v: &Option<String>| v.as_deref().map_or(true, is_valid_id);
     let coding_ok = b.coding.as_ref().map_or(true, |c| {
@@ -498,7 +511,14 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
         next_workflow_id: b.next_workflow_id,
         fix: complete_doc(b.fix)?,
         regression_test: complete_doc(b.regression_test)?,
-        coding: b.coding,
+        coding: b.coding.map(|c| {
+            let mut v = serde_json::Value::Object(c);
+            strip_evidence(&mut v);
+            match v {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            }
+        }),
     })
 }
 

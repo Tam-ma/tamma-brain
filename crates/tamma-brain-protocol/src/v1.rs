@@ -73,8 +73,9 @@ pub mod limits {
     /// options each, all 3-byte UTF-8) with room for the other fields.
     pub const MAX_DEBUG_RECEIPT_BYTES: usize = 32 * 1024;
     /// Largest `coding` receipt object, serialized (`desktop-coding`): 16
-    /// checks with 1000-character evidence, all 3-byte UTF-8, plus the rest.
-    pub const MAX_CODING_RECEIPT_BYTES: usize = 64 * 1024;
+    /// checks with 1000-character evidence at JSON's worst escaping (6 bytes
+    /// per character, `\u001b` terminal output), plus the rest.
+    pub const MAX_CODING_RECEIPT_BYTES: usize = 128 * 1024;
     /// Largest `coding` result on a `complete` body (ids, counts, hashes).
     pub const MAX_CODING_RESULT_BYTES: usize = 32 * 1024;
     /// Length of each `run_context` field.
