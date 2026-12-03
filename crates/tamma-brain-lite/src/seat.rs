@@ -536,7 +536,8 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
-        // Free-tier daily cap (UTC day). Replays above do not count.
+        // Optional daily cap (UTC day); 0 (the default) means none. Replays
+        // above do not count.
         let started_today = self.daily_starts(now)?;
         if self.daily_run_starts > 0 && started_today >= self.daily_run_starts {
             let next_day = (now / DAY_MS + 1) * DAY_MS;

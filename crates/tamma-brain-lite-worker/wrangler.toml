@@ -49,7 +49,7 @@ PACK_PUBKEYS = "NIuLvhTrQBRKy73XmZA500BPGqsLVtwM7-8RqV-w5Fo" # public key; gitle
 RATE_PER_SECOND = "2"
 RATE_BURST = "20"
 MAX_DEVICES = "2"
-DAILY_RUN_STARTS = "10"
+DAILY_RUN_STARTS = "0" # 0 = no daily cap (owner decision)
 
 [env.staging]
 name = "tamma-brain-lite-staging"
@@ -83,4 +83,4 @@ PACK_PUBKEYS = "NIuLvhTrQBRKy73XmZA500BPGqsLVtwM7-8RqV-w5Fo" # public key; gitle
 RATE_PER_SECOND = "2"
 RATE_BURST = "20"
 MAX_DEVICES = "2"
-DAILY_RUN_STARTS = "50"
+DAILY_RUN_STARTS = "0"
