@@ -464,6 +464,7 @@ struct CompleteParts {
     next_workflow_id: Option<String>,
     fix: Option<DocumentSummary>,
     regression_test: Option<DocumentSummary>,
+    coding: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn complete_doc(d: Option<DocumentSummary>) -> CoreResult<Option<DocumentSummary>> {
@@ -484,7 +485,10 @@ fn complete_doc(d: Option<DocumentSummary>) -> CoreResult<Option<DocumentSummary
 
 fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
     let id_ok = |v: &Option<String>| v.as_deref().map_or(true, is_valid_id);
-    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) {
+    let coding_ok = b.coding.as_ref().map_or(true, |c| {
+        serde_json::to_vec(c).is_ok_and(|v| v.len() <= L::MAX_CODING_RESULT_BYTES)
+    });
+    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) || !coding_ok {
         return Err(upstream("cell returned an invalid complete body"));
     }
     Ok(CompleteParts {
@@ -494,6 +498,7 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
         next_workflow_id: b.next_workflow_id,
         fix: complete_doc(b.fix)?,
         regression_test: complete_doc(b.regression_test)?,
+        coding: b.coding,
     })
 }
 
@@ -896,7 +901,8 @@ impl ElsaCellBackend {
                     next_workflow_id: parts.as_ref().and_then(|p| p.next_workflow_id.clone()),
                     document: parts.as_ref().and_then(|p| p.document.clone()),
                     fix: parts.as_ref().and_then(|p| p.fix.clone()),
-                    regression_test: parts.and_then(|p| p.regression_test),
+                    regression_test: parts.as_ref().and_then(|p| p.regression_test.clone()),
+                    coding: parts.and_then(|p| p.coding),
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                     steps_executed: u32::from(next.total_steps),
@@ -915,6 +921,7 @@ impl ElsaCellBackend {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
                 }
                 let summary = RunSummary {
+                    coding: None,
                     fix: None,
                     regression_test: None,
                     stage_id: None,

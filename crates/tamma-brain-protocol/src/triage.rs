@@ -196,9 +196,32 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
         || workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID
 }
 
-/// Workflows that need protocol v2 and a `run_context` on `start`.
+/// Workflow whose receipts may carry `coding` (Tamma #628). It runs as a
+/// root or as a child of `desktop-issue-cycle`.
+pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";
+
+/// `coding` only on `desktop-coding` runs, and bounded in size. Its values
+/// are the cell's to check.
+pub fn check_coding(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+    let Some(coding) = &r.coding else {
+        return Ok(());
+    };
+    if workflow_id != DESKTOP_CODING_WORKFLOW_ID {
+        return Err("coding is only valid for desktop-coding");
+    }
+    let len = serde_json::to_vec(coding).map_or(usize::MAX, |b| b.len());
+    if len > crate::limits::MAX_CODING_RECEIPT_BYTES {
+        return Err("coding receipt is too large");
+    }
+    Ok(())
+}
+
+/// Workflows that need protocol v2 and a `run_context` when started as a
+/// root (`start` only ever starts roots; children come from the cell).
 pub fn needs_run_context(workflow_id: &str) -> bool {
-    workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID || workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+    workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID
+        || workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+        || workflow_id == DESKTOP_CODING_WORKFLOW_ID
 }
 
 /// Every gateway receipt-field check: repo hygiene, triage and `changed`,
@@ -211,5 +234,6 @@ pub fn check_receipt_fields(
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
     check_step_receipt(workflow_id, stage_id, r)?;
     check_requirements(workflow_id, r)?;
-    check_debug(workflow_id, stage_id, r)
+    check_debug(workflow_id, stage_id, r)?;
+    check_coding(workflow_id, r)
 }

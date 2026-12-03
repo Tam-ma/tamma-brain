@@ -45,6 +45,7 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        coding: None,
         debug: None,
         requirements: None,
         status: ReceiptStatus::Succeeded,
@@ -76,6 +77,7 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        coding: None,
         debug: None,
         requirements: None,
         status: ReceiptStatus::Failed,

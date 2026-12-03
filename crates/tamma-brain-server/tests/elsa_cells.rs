@@ -2169,3 +2169,129 @@ async fn desktop_debug_bridge() {
     );
     assert!(done.body["decision"]["body"].get("stage_id").is_none());
 }
+
+/// Tamma #628: `desktop-coding`, as a root (v2, run_context) and as a
+/// planner child. The `coding` receipt reaches the cell as sent, a
+/// `needs_debug` escalation wait forwards the root-cause answer, and the
+/// `complete` body carries the coding result.
+#[tokio::test]
+async fn desktop_coding_bridge() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-c", "seat-owner", CellPool::Desktop)
+            .await;
+    let ctx = json!({"device_id": "dev-1", "thread_id": "thread-1", "origin": "chat"});
+    let start = json!({"workflow_id": "desktop-coding", "issue": issue(),
+        "protocol_version": "v2", "run_context": ctx});
+
+    // A root needs v2 and a run_context, before any cell traffic.
+    let hits = t.desktop[0].hit_count();
+    let bare = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-coding", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::BAD_REQUEST, "{}", bare.body);
+    assert_eq!(t.desktop[0].hit_count(), hits);
+
+    // Green keeps failing: a needs_debug escalation wait.
+    let started = owner.post("/v1/workflows/start", start.clone()).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    let coding = json!({"checks": [{"id": "tests_fail_first", "status": "done",
+        "evidence": "cargo test: 3 failed (assertion)"}],
+        "tests_written": 3, "tests_failed": 0, "fail_reason": "assertion",
+        "red_tests_sha256": "c".repeat(64)});
+    let mut r = receipt(&["test_report"]);
+    r["coding"] = coding.clone();
+    let (kind, paused) = cur.step(&owner, r).await;
+    assert_eq!(kind, "await_human", "{}", paused.body);
+    let wait = &paused.body["decision"]["body"];
+    assert_eq!(wait["kind"], "escalation");
+    assert_eq!(wait["reason_code"], "needs_debug");
+    assert_eq!(wait["options"][0]["id"], "retry");
+    assert_eq!(wait["options"][1]["id"], "abort");
+    let fwd = t.desktop[0]
+        .hits()
+        .into_iter()
+        .rev()
+        .find(|h| h.path == PATH_NEXT_STEP)
+        .expect("next-step forwarded");
+    assert_eq!(fwd.body["receipt"]["coding"], coding);
+    // `retry` carries the root cause as its answer, and it reaches the cell.
+    let answered = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": cur.run_token, "wait_id": "wait-green-1", "choice": "retry",
+                "answered_by": "user", "answer": "Off-by-one in the page size"}),
+        )
+        .await;
+    assert_ne!(
+        answered.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        answered.body
+    );
+    let fwd = t.desktop[0]
+        .hits()
+        .into_iter()
+        .rev()
+        .find(|h| h.path == PATH_RESPOND)
+        .expect("respond forwarded");
+    assert_eq!(fwd.body["choice"], "retry");
+    assert_eq!(fwd.body["answer"], "Off-by-one in the page size");
+
+    // Complete carries the coding result.
+    let started = owner.post("/v1/workflows/start", start).await;
+    let mut cur = Cursor::from_start(&started);
+    let mut r = receipt(&["test_report"]);
+    r["coding"] = json!({"tests_written": 3, "tests_failed": 3});
+    let (kind, done) = cur.step(&owner, r).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let body = &done.body["decision"]["body"];
+    assert_eq!(body["coding"]["tests_written"], 3);
+    assert_eq!(body["coding"]["checks"][0]["id"], "tests_fail_first");
+    assert_eq!(done.body["run_context"], ctx);
+
+    // As a planner child of another run: its receipts may carry `coding`.
+    let parent = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let mut pcur = Cursor::from_start(&parent);
+    let (kind, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let ch = &spawn.body["decision"]["body"]["children"][0];
+    assert_eq!(ch["workflow_id"], "desktop-coding");
+    assert_eq!(ch["role"], "planner");
+    let mut ccur = Cursor {
+        run_token: ch["child_run_token"].clone(),
+        step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: ch["directive"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .to_string(),
+    };
+    let mut r = receipt(&["test_report"]);
+    r["coding"] = json!({"tests_written": 1, "tests_failed": 1, "fail_reason": "missing_code"});
+    let (kind, _) = ccur.step(&owner, r).await;
+    assert_eq!(kind, "complete");
+
+    // `coding` only on desktop-coding runs.
+    let plain = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let cur = Cursor::from_start(&plain);
+    let mut stray = receipt(&["plan"]);
+    stray["coding"] = json!({"tests_written": 1});
+    let refused = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, stray)
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+}

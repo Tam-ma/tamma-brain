@@ -522,6 +522,14 @@
           "default": false,
           "type": "boolean"
         },
+        "coding": {
+          "description": "`desktop-coding`: the coding result.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
         "document": {
           "anyOf": [
             {
