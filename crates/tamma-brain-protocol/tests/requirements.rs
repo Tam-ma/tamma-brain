@@ -113,3 +113,33 @@ fn requirements_receipts_only_on_their_workflow() {
     let blank: WaitQuestion = serde_json::from_value(json!({"text": " "})).expect("q");
     assert!(!blank.is_bounded());
 }
+
+#[test]
+fn debug_receipts_and_cause_unknown() {
+    use tamma_brain_protocol::triage::DESKTOP_DEBUG_WORKFLOW_ID;
+    let r: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "lint_passed": true, "debug": {"verdict": "ready", "hypotheses": [{"id": "h1", "rank": 1}]}}))
+    .expect("debug receipt");
+    check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, "hypothesize", &r).expect("allowed");
+    assert!(check_receipt_fields("desktop-issue-cycle", "plan", &r).is_err());
+    let back = serde_json::to_value(&r).expect("ser");
+    assert_eq!(back["debug"]["hypotheses"][0]["id"], "h1");
+    assert_eq!(back["lint_passed"], true);
+    assert!(serde_json::from_value::<StepReceipt>(
+        json!({"status": "succeeded", "debug": ["not", "an", "object"]})
+    )
+    .is_err());
+    let big: StepReceipt =
+        serde_json::from_value(json!({"status": "succeeded", "debug": {"pad": "x".repeat(9_000)}}))
+            .expect("parses");
+    assert!(check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, "gather", &big).is_err());
+
+    let req: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "requirements": {"verdict": "proceed", "cause_unknown": true}}))
+    .expect("requirements");
+    assert_eq!(req.requirements.and_then(|r| r.cause_unknown), Some(true));
+    let tri: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "triage": {"kind": "backend-bug", "cause_unknown": true}}))
+    .expect("triage");
+    assert_eq!(tri.triage.and_then(|t| t.cause_unknown), Some(true));
+}

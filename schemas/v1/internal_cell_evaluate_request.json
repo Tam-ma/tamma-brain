@@ -322,6 +322,13 @@
       "description": "`desktop-requirements` step results: `assess` reports `verdict`, `ask` reports `questions`, `incorporate` reports `new_questions`.",
       "type": "object",
       "properties": {
+        "cause_unknown": {
+          "description": "`assess`: a bug report whose cause is not known (the run then names `desktop-debug` as `next_workflow_id`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "new_questions": {
           "type": [
             "boolean",
@@ -427,6 +434,14 @@
               "type": "null"
             }
           ]
+        },
+        "debug": {
+          "description": "`desktop-debug` stages only. Passed to the cell as sent: the cell keeps only its closed values, ids and counts and refuses the rest (`400 invalid_receipt`). The gateway checks only the workflow and the size.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
         },
         "documents": {
           "default": [],
@@ -568,6 +583,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "cause_unknown": {
+          "description": "`decision.draft`: a bug whose cause is not known (the run then names `desktop-debug` as `next_workflow_id`).",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "child_count": {

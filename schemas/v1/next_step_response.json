@@ -543,6 +543,17 @@
             }
           ]
         },
+        "fix": {
+          "description": "`desktop-debug`: digest of the fix patch.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "next_workflow_id": {
           "description": "`desktop-requirements`: the workflow the client starts next, with the same `run_context`.",
           "type": [
@@ -571,6 +582,17 @@
         "receipt_chain_hash": {
           "description": "Hex SHA-256 receipt chain head, for client-side audit.",
           "type": "string"
+        },
+        "regression_test": {
+          "description": "`desktop-debug`: digest of the regression test report (absent when the user went on without a reproduction).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "run_id": {
           "type": "string"

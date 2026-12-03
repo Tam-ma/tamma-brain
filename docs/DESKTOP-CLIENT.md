@@ -76,8 +76,10 @@ All are `POST` with a JSON body.
 `decision` is `{kind, body}`, where `kind` is one of:
 
 - `execute`: a `StepDirective`.
-- `complete`: a run summary. A `desktop-requirements` run adds `stage_id`, `document?`,
-  `assumed` and `next_workflow_id?`.
+- `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
+  `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
+  `fix` and `regression_test?`. A v2 `desktop-triage` run that names `desktop-debug` adds
+  only `assumed` and `next_workflow_id`.
 - `escalate`.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
@@ -110,7 +112,7 @@ Full Brain only (Desktop pool).
   run (`start`, `next-step`, `respond`, `cancel`, `events`) echoes it as `run_context`.
   Events may carry `origin`.
 - **Receipts** of this workflow may carry
-  `requirements: {verdict?: proceed|clarify|escalate, questions?:[{id?, text, options}], new_questions?}`,
+  `requirements: {verdict?: proceed|clarify|escalate, questions?:[{id?, text, options}], new_questions?, cause_unknown?}`,
   with at most 8 questions. Other workflows are refused with `400` if they send it.
 - **Questions.** An `await_human` may carry `questions`, which you answer with `respond`.
 - **Finish.** `complete` names the stage it finished at (`stage_id`), the requirements
@@ -126,3 +128,21 @@ Full Brain only (Desktop pool).
   `code: "instance_finished"`, also when the token you sent is not the last one. A child
   run answers `409` with `code: "not_a_root"`. A cancel still works
   after a step's token has expired, for the run's whole time limit.
+
+## Debug runs (`desktop-debug`, Tamma #627)
+
+Full Brain only (Desktop pool). Start them like a requirements run: `protocol_version: "v2"`
+and a `run_context` are required, and the gateway refuses a start without them with `400`.
+Start one when a requirements or triage run completes with
+`next_workflow_id: "desktop-debug"` (its receipts reported `cause_unknown: true`), with the
+same `run_context`.
+
+- **Receipts** may carry a `debug` object (the shape is in Tamma's
+  `docs/architecture/brain-cell-bridge.md`). The gateway passes it to the cell as sent and
+  checks only that the run is `desktop-debug` and that it is at most 8 KiB. The cell refuses
+  unknown values with `400`. `tests_passed`, `lint_passed` and `review_approved` are kept.
+- **Waits** may have the reasons `not_reproduced` and `no_root_cause`, with the choices
+  `more_info` and `no_repro`. Answer them with `respond` as usual.
+- **Finish.** `complete` carries the root-cause document (`document`), the patch (`fix`) and
+  the reproduction's test report (`regression_test`). `regression_test` is absent when the
+  user went on without a reproduction.

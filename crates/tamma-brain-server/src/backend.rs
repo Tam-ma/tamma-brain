@@ -46,7 +46,7 @@ use tamma_brain_protocol::{
         PATH_START,
     },
     limits as L,
-    triage::{check_receipt_fields, is_closed_vocabulary_workflow},
+    triage::{check_receipt_fields, is_closed_vocabulary_workflow, needs_run_context},
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
     Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, Finding,
     HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
@@ -453,25 +453,46 @@ fn wait_questions(qs: Option<Vec<WaitQuestion>>) -> Vec<WaitQuestion> {
 }
 
 /// Checked and sanitized `complete` body of a `desktop-requirements` run.
-type CompleteParts = (Option<DocumentSummary>, bool, Option<String>, String);
+/// Checked and sanitized `complete` body (`desktop-requirements`,
+/// `desktop-debug`, and triage naming `desktop-debug`).
+struct CompleteParts {
+    stage_id: Option<String>,
+    document: Option<DocumentSummary>,
+    assumed: bool,
+    next_workflow_id: Option<String>,
+    fix: Option<DocumentSummary>,
+    regression_test: Option<DocumentSummary>,
+}
+
+fn complete_doc(d: Option<DocumentSummary>) -> CoreResult<Option<DocumentSummary>> {
+    match d {
+        None => Ok(None),
+        Some(d)
+            if is_hex_sha256(&d.sha256)
+                && d.summary.chars().count() <= L::MAX_DOCUMENT_SUMMARY_CHARS =>
+        {
+            Ok(Some(DocumentSummary {
+                summary: sanitize_text(&d.summary, L::MAX_DOCUMENT_SUMMARY_CHARS),
+                ..d
+            }))
+        }
+        Some(_) => Err(upstream("cell returned an invalid complete body")),
+    }
+}
 
 fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
-    let doc_ok = b.document.as_ref().map_or(true, |d| {
-        is_hex_sha256(&d.sha256) && d.summary.chars().count() <= L::MAX_DOCUMENT_SUMMARY_CHARS
-    });
-    if !is_valid_id(&b.stage_id)
-        || !doc_ok
-        || b.next_workflow_id
-            .as_deref()
-            .is_some_and(|w| !is_valid_id(w))
-    {
+    let id_ok = |v: &Option<String>| v.as_deref().map_or(true, is_valid_id);
+    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) {
         return Err(upstream("cell returned an invalid complete body"));
     }
-    let document = b.document.map(|d| DocumentSummary {
-        summary: sanitize_text(&d.summary, L::MAX_DOCUMENT_SUMMARY_CHARS),
-        ..d
-    });
-    Ok((document, b.assumed, b.next_workflow_id, b.stage_id))
+    Ok(CompleteParts {
+        stage_id: b.stage_id,
+        document: complete_doc(b.document)?,
+        assumed: b.assumed,
+        next_workflow_id: b.next_workflow_id,
+        fix: complete_doc(b.fix)?,
+        regression_test: complete_doc(b.regression_test)?,
+    })
 }
 
 /// One cell-reported run as a client sees it: no instance ids, no
@@ -863,18 +884,17 @@ impl ElsaCellBackend {
                 })
             }
             InternalCellDecision::Complete(body) => {
-                let (document, assumed, next_workflow_id, stage_id) = match body {
-                    Some(b) if is_v2 => {
-                        let (d, a, n, st) = complete_body(b)?;
-                        (d, Some(a), n, Some(st))
-                    }
-                    _ => (None, None, None, None),
+                let parts = match body {
+                    Some(b) if is_v2 => Some(complete_body(b)?),
+                    _ => None,
                 };
                 let summary = RunSummary {
-                    stage_id,
-                    assumed,
-                    document,
-                    next_workflow_id,
+                    assumed: parts.as_ref().map(|p| p.assumed),
+                    stage_id: parts.as_ref().and_then(|p| p.stage_id.clone()),
+                    next_workflow_id: parts.as_ref().and_then(|p| p.next_workflow_id.clone()),
+                    document: parts.as_ref().and_then(|p| p.document.clone()),
+                    fix: parts.as_ref().and_then(|p| p.fix.clone()),
+                    regression_test: parts.and_then(|p| p.regression_test),
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                     steps_executed: u32::from(next.total_steps),
@@ -893,6 +913,8 @@ impl ElsaCellBackend {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
                 }
                 let summary = RunSummary {
+                    fix: None,
+                    regression_test: None,
                     stage_id: None,
                     assumed: None,
                     document: None,
@@ -1064,6 +1086,11 @@ impl ElsaCellBackend {
             PROTOCOL_VERSION
         };
         let issue = compact_issue(&req.issue)?;
+        if needs_run_context(&req.workflow_id) && (!is_v2 || req.run_context.is_none()) {
+            return Err(CoreError::BadRequest(
+                "this workflow needs protocol_version v2 and a run_context".into(),
+            ));
+        }
         if let Some(c) = &req.run_context {
             if !is_v2 {
                 return Err(CoreError::BadRequest(

@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 use tamma_brain_core::cells::{CellDirectory, CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
-    internal::{HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_START},
+    internal::{
+        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_NEXT_STEP,
+        PATH_START,
+    },
     CellPool, SeatTier,
 };
 use tamma_brain_server::{
@@ -2046,4 +2049,111 @@ async fn desktop_requirements_bridge() {
         .next(&cur.run_token, cur.step_seq, &cur.stage, stray)
         .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+}
+
+/// Tamma #627: `desktop-debug` runs. The `debug` receipt and `lint_passed`
+/// reach the cell as sent, the new wait reasons pass, and the `complete`
+/// body carries `fix` and `regression_test`.
+#[tokio::test]
+async fn desktop_debug_bridge() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-d", "seat-owner", CellPool::Desktop)
+            .await;
+    let ctx = json!({"device_id": "dev-1", "thread_id": "thread-1", "origin": "issue"});
+    let start = json!({"workflow_id": "desktop-debug", "issue": issue(),
+        "protocol_version": "v2", "run_context": ctx});
+
+    // v2 and a run_context are required, before any cell traffic.
+    let hits = t.desktop[0].hit_count();
+    for bad in [
+        json!({"workflow_id": "desktop-debug", "issue": issue(), "protocol_version": "v2"}),
+        json!({"workflow_id": "desktop-debug", "issue": issue()}),
+    ] {
+        let r = owner.post("/v1/workflows/start", bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    assert_eq!(t.desktop[0].hit_count(), hits);
+
+    // Not reproduced: a wait with the new reason and choices.
+    let started = owner.post("/v1/workflows/start", start.clone()).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    let debug = json!({"verdict": "ready", "reproduced": false,
+        "checks": [{"check": "repro", "status": "done", "commands": 2}]});
+    let mut r = receipt(&["test_report"]);
+    r["debug"] = debug.clone();
+    r["lint_passed"] = json!(false);
+    let (kind, paused) = cur.step(&owner, r).await;
+    assert_eq!(kind, "await_human", "{}", paused.body);
+    let wait = &paused.body["decision"]["body"];
+    assert_eq!(wait["reason_code"], "not_reproduced");
+    assert_eq!(wait["options"][0]["id"], "more_info");
+    assert_eq!(wait["options"][1]["id"], "no_repro");
+    let fwd = t.desktop[0]
+        .hits()
+        .into_iter()
+        .rev()
+        .find(|h| h.path == PATH_NEXT_STEP)
+        .expect("next-step forwarded");
+    assert_eq!(fwd.body["receipt"]["debug"], debug);
+    assert_eq!(fwd.body["receipt"]["lint_passed"], false);
+    let answered = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": cur.run_token, "wait_id": "wait-reproduce-1",
+                "choice": "no_repro", "answered_by": "user"}),
+        )
+        .await;
+    assert_ne!(
+        answered.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        answered.body
+    );
+
+    // Reproduced: complete with the fix and the regression test.
+    let started = owner.post("/v1/workflows/start", start).await;
+    let mut cur = Cursor::from_start(&started);
+    let mut r = receipt(&["test_report"]);
+    r["debug"] = json!({"reproduced": true});
+    let (kind, done) = cur.step(&owner, r).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let body = &done.body["decision"]["body"];
+    assert_eq!(body["fix"]["byte_len"], 940);
+    assert_eq!(body["regression_test"]["byte_len"], 610);
+    assert_eq!(body["document"]["byte_len"], 2210);
+    assert_eq!(body["stage_id"], "complete");
+    assert_eq!(done.body["run_context"], ctx);
+
+    // `debug` only on desktop-debug runs, and bounded.
+    let plain = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let cur = Cursor::from_start(&plain);
+    let mut stray = receipt(&["plan"]);
+    stray["debug"] = json!({"reproduced": true});
+    let refused = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, stray)
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+
+    // A triage body that only names the next workflow.
+    let triage = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "triage-names-debug", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let mut cur = Cursor::from_start(&triage);
+    let (kind, done) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    assert_eq!(
+        done.body["decision"]["body"]["next_workflow_id"],
+        "desktop-debug"
+    );
+    assert!(done.body["decision"]["body"].get("stage_id").is_none());
 }

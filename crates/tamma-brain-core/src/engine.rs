@@ -1010,6 +1010,8 @@ impl Engine {
         let stage_id = wf.stages[next.stage_idx as usize].stage_id.clone();
         let decision = match outcome_flag {
             FLAG_COMPLETED => Decision::Complete(RunSummary {
+                fix: None,
+                regression_test: None,
                 stage_id: None,
                 assumed: None,
                 document: None,

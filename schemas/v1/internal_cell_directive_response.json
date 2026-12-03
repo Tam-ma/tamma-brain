@@ -517,9 +517,6 @@
     "InternalCompleteBody": {
       "description": "Body of a `complete` decision (`desktop-requirements`).",
       "type": "object",
-      "required": [
-        "stage_id"
-      ],
       "properties": {
         "assumed": {
           "default": false,
@@ -535,14 +532,40 @@
             }
           ]
         },
+        "fix": {
+          "description": "`desktop-debug`: the fix patch.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "next_workflow_id": {
           "type": [
             "string",
             "null"
           ]
         },
+        "regression_test": {
+          "description": "`desktop-debug`: the regression test report.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "stage_id": {
-          "type": "string"
+          "description": "Absent on a triage body that only names `next_workflow_id`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

@@ -548,7 +548,9 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
-                    stage_id: "requirements.write".into(),
+                    fix: None,
+                    regression_test: None,
+                    stage_id: Some("requirements.write".into()),
                     document: Some(DocumentSummary {
                         kind: DocumentKind::Other,
                         sha256: "a".repeat(64),
@@ -559,6 +561,78 @@ async fn next(
                     next_workflow_id: Some("desktop-issue-cycle".into()),
                 })),
                 ctx,
+            )
+        }
+        "plan" if inst.workflow_id == "desktop-debug" => {
+            let ctx = inst.root.as_ref().and_then(|r| r.3.clone());
+            let reproduced = req
+                .receipt
+                .debug
+                .as_ref()
+                .and_then(|d| d.get("reproduced"))
+                .and_then(Value::as_bool);
+            if reproduced == Some(false) {
+                let bm = advance_bookmark(inner, &id, "reproduce");
+                let wait = InternalAwaitHuman {
+                    wait_id: "wait-reproduce-1".into(),
+                    stage_id: "reproduce".into(),
+                    kind: HumanWaitKind::Question,
+                    reason_code: Some("not_reproduced".into()),
+                    question: "The bug did not reproduce.".into(),
+                    options: vec![
+                        WaitOption {
+                            id: "more_info".into(),
+                            label: "Add more information".into(),
+                        },
+                        WaitOption {
+                            id: "no_repro".into(),
+                            label: "Go on without a reproduction".into(),
+                        },
+                    ],
+                    action_key: None,
+                    expires_at_ms: None,
+                    questions: None,
+                };
+                if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                    i.pending_wait = Some(wait.wait_id.clone());
+                    i.last_wait = Some(wait.clone());
+                }
+                return respond_ctx(id, bm, InternalCellDecision::AwaitHuman(wait), ctx);
+            }
+            let bm = advance_bookmark(inner, &id, "done");
+            let doc = |kind, n| DocumentSummary {
+                kind,
+                sha256: "b".repeat(64),
+                byte_len: n,
+                summary: String::new(),
+            };
+            respond_ctx(
+                id,
+                bm,
+                InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    stage_id: Some("complete".into()),
+                    document: Some(doc(DocumentKind::Other, 2210)),
+                    assumed: false,
+                    next_workflow_id: None,
+                    fix: Some(doc(DocumentKind::Other, 940)),
+                    regression_test: Some(doc(DocumentKind::Other, 610)),
+                })),
+                ctx,
+            )
+        }
+        "plan" if inst.workflow_id == "triage-names-debug" => {
+            let bm = advance_bookmark(inner, &id, "done");
+            respond(
+                id,
+                bm,
+                InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    stage_id: None,
+                    document: None,
+                    assumed: false,
+                    next_workflow_id: Some("desktop-debug".into()),
+                    fix: None,
+                    regression_test: None,
+                })),
             )
         }
         "plan" if inst.workflow_id == "fanout-review" => {

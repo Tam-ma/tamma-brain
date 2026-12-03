@@ -93,6 +93,10 @@ pub struct TriageReceipt {
     /// Any non-negative count: the cell splits into 2–8 children and falls
     /// back to "no split" for any other count, so the gateway must not refuse it.
     pub child_count: Option<u32>,
+    /// `decision.draft`: a bug whose cause is not known (the run then names
+    /// `desktop-debug` as `next_workflow_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_unknown: Option<bool>,
 }
 
 /// Gateway check of a `/next-step` receipt's `triage` and `changed` fields
@@ -156,8 +160,32 @@ pub fn check_requirements(workflow_id: &str, r: &StepReceipt) -> Result<(), &'st
     Ok(())
 }
 
+/// Workflow whose receipts may carry `debug` (Tamma #627).
+pub const DESKTOP_DEBUG_WORKFLOW_ID: &str = "desktop-debug";
+
+/// `debug` only on `desktop-debug` runs, and bounded in size. Its values
+/// are the cell's to check.
+pub fn check_debug(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+    let Some(debug) = &r.debug else {
+        return Ok(());
+    };
+    if workflow_id != DESKTOP_DEBUG_WORKFLOW_ID {
+        return Err("debug is only valid for desktop-debug");
+    }
+    let len = serde_json::to_vec(debug).map_or(usize::MAX, |b| b.len());
+    if len > crate::limits::MAX_DEBUG_RECEIPT_BYTES {
+        return Err("debug receipt is too large");
+    }
+    Ok(())
+}
+
+/// Workflows that need protocol v2 and a `run_context` on `start`.
+pub fn needs_run_context(workflow_id: &str) -> bool {
+    workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID || workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+}
+
 /// Every gateway receipt-field check: repo hygiene, triage and `changed`,
-/// then requirements.
+/// then requirements and debug.
 pub fn check_receipt_fields(
     workflow_id: &str,
     stage_id: &str,
@@ -165,5 +193,6 @@ pub fn check_receipt_fields(
 ) -> Result<(), &'static str> {
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
     check_step_receipt(workflow_id, stage_id, r)?;
-    check_requirements(workflow_id, r)
+    check_requirements(workflow_id, r)?;
+    check_debug(workflow_id, r)
 }
