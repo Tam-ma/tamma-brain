@@ -21,6 +21,9 @@ pub struct SeatDevices<S> {
     max_per_seat: u32,
 }
 
+/// Most revocation tombstones a seat keeps for device ids it never saw.
+pub const MAX_TOMBSTONES: u32 = 256;
+
 impl<S: SeatStorage> SeatDevices<S> {
     pub fn new(store: Arc<S>, max_per_seat: u32) -> Self {
         Self {
@@ -89,7 +92,21 @@ impl<S: SeatStorage> DeviceRegistry for SeatDevices<S> {
     }
 
     fn revoke(&self, tenant: &str, seat: &str, device_id: &str) -> bool {
-        self.owns(tenant, seat) && self.store.device_revoke(device_id, 0)
+        if !self.owns(tenant, seat) {
+            return false;
+        }
+        if self.store.device_revoke(device_id, 0) {
+            return true;
+        }
+        // Unknown here, maybe registered on the full Brain: leave a
+        // tombstone so this id can never enrol on Lite afterwards. Bounded,
+        // so revokes of made-up ids cannot grow the seat's storage forever.
+        if !self.store.device_is_revoked(device_id) && self.store.device_counts().1 < MAX_TOMBSTONES
+        {
+            self.store.device_insert(device_id, [0u8; 32], 0);
+            self.store.device_revoke(device_id, 0);
+        }
+        false
     }
 
     fn erase_seat(&self, tenant: &str, seat: &str, now_ms: u64) -> CoreResult<usize> {

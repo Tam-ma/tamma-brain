@@ -196,6 +196,32 @@ fn router_over_http() {
     assert_eq!(r.status, 401, "paid seat should reach Hetzner: {}", r.body);
     println!("PASS via router: paid seat → Hetzner");
 
+    // The same paid seat that chooses Lite by path reaches Lite (which trusts
+    // the contract key), and its run stays on Lite by its run token.
+    let r = paid.post(
+        tamma_brain_protocol::LITE_REGISTER_DEVICE_PATH,
+        serde_json::json!({"device_id": paid.device_id,
+            "public_key": tamma_brain_core::util::b64e(paid.device.verifying_key().as_bytes())}),
+    );
+    assert_eq!(
+        r.status, 201,
+        "paid seat choosing Lite (register): {}",
+        r.body
+    );
+    let r = paid.post(
+        tamma_brain_protocol::LITE_START_PATH,
+        serde_json::json!({"workflow_id": "issue-to-pr", "issue": common::issue(), "protocol_version": "v2"}),
+    );
+    assert_eq!(r.status, 200, "paid seat choosing Lite (start): {}", r.body);
+    let mut run = common::Cursor::from_start(&r);
+    let (kind, r) = run.step(&paid, common::receipt(&["plan"]));
+    assert_eq!(
+        kind, "execute",
+        "paid seat's Lite run (next-step): {}",
+        r.body
+    );
+    println!("PASS via router: paid seat that chooses Lite → Lite");
+
     // A Hetzner run token (key id 1) goes to Hetzner.
     let free = Seat::new(&t, &keys, &tenant, "seat-free");
     assert_eq!(free.register().status, 201);

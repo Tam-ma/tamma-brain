@@ -25,6 +25,16 @@ pub const DPOP_HEADER: &str = "x-tamma-dpop";
 /// Header carrying a DPoP proof from an already-registered device that
 /// authorizes registering an additional device for the same seat.
 pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
+/// Start a run on Tamma AI Lite whatever the seat's tier. The DPoP proof
+/// binds the path, so the choice is signed by the device key. Lite accepts any
+/// seat with Tamma AI enabled (free and above); later calls of the run go to
+/// Lite by its run token. Same body and answer as `/v1/workflows/start`.
+pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
+/// Register a device on Tamma AI Lite whatever the seat's tier (a paid seat's
+/// device must be registered on Lite once before [`LITE_START_PATH`]). Same
+/// body and answer as `/v1/devices/register`.
+pub const LITE_REGISTER_DEVICE_PATH: &str = "/v1/lite/devices/register";
+
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 

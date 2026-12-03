@@ -10,6 +10,7 @@
 //! |---|---|
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
+//! | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite (the DPoP proof binds the path); no fallback |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
 //! | `seats/erase` (admin) | both at once; done only if both erased and the erasure is logged; see [`pick_erase`] and [`erasure_log_entry`] |
 //! | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, streamed untouched; see [`is_github_app`] |
@@ -36,7 +37,7 @@
 #![forbid(unsafe_code)]
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use tamma_brain_protocol::erasure_log;
+use tamma_brain_protocol::{erasure_log, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH};
 
 #[cfg(target_arch = "wasm32")]
 mod worker_main;
@@ -68,6 +69,9 @@ pub enum Need {
     RunToken,
     /// Read `seat_tier` from the bearer.
     SeatTier,
+    /// The caller chose Lite by path ([`LITE_START_PATH`],
+    /// [`LITE_REGISTER_DEVICE_PATH`]): Lite only.
+    Lite,
     /// Send to both backends.
     Both,
 }
@@ -94,6 +98,7 @@ pub fn need(method: &str, path: &str) -> Need {
         | "/v1/workflows/cancel"
         | "/v1/orc/decide" => Need::RunToken,
         "/v1/workflows/start" | "/v1/devices/register" => Need::SeatTier,
+        LITE_START_PATH | LITE_REGISTER_DEVICE_PATH => Need::Lite,
         "/v1/devices/revoke" | ERASE_PATH => Need::Both,
         _ => Need::Nothing,
     }
@@ -158,6 +163,9 @@ pub enum LiteReason {
     LiteToken,
     /// The bearer says `seat_tier: free`; Hetzner can still answer it.
     FreeTier,
+    /// The caller chose Lite by path. Hetzner does not serve the path, and a
+    /// silent fallback to the full Brain would defeat the choice.
+    Chosen,
 }
 
 /// What to do with Lite's answer.
@@ -187,6 +195,8 @@ pub fn after_lite(reason: LiteReason, lite_status: Option<u16>) -> AfterLite {
         (_, LiteReason::FreeTier) => AfterLite::Hetzner,
         (Some(503), LiteReason::LiteToken) => AfterLite::Serve,
         (_, LiteReason::LiteToken) => AfterLite::Unavailable,
+        (Some(503), LiteReason::Chosen) => AfterLite::Serve,
+        (_, LiteReason::Chosen) => AfterLite::Unavailable,
     }
 }
 
@@ -392,16 +402,19 @@ pub enum OnRouterError {
     /// both engines; sending it to Hetzner alone could report it done while
     /// Lite still holds the seat.
     RetryErase,
+    /// Answer `503` with [`LITE_UNAVAILABLE_BODY`]: the caller chose Lite,
+    /// and Hetzner does not serve the path.
+    RetryLite,
 }
 
-/// The fail-open rule, with its one exception: a seat erase never falls back
+/// The fail-open rule, with two exceptions: a seat erase never falls back
 /// to a single backend, so a `2xx` from the router always means both engines
-/// erased.
+/// erased; and a request that chose Lite by path never falls back to Hetzner.
 pub fn on_router_error(path: &str) -> OnRouterError {
-    if path == ERASE_PATH {
-        OnRouterError::RetryErase
-    } else {
-        OnRouterError::Hetzner
+    match path {
+        ERASE_PATH => OnRouterError::RetryErase,
+        LITE_START_PATH | LITE_REGISTER_DEVICE_PATH => OnRouterError::RetryLite,
+        _ => OnRouterError::Hetzner,
     }
 }
 
@@ -508,6 +521,10 @@ mod tests {
         assert_eq!(need("POST", "/v1/workflows/active"), Need::Nothing);
         assert_eq!(need("POST", "/v1/workflows/start"), Need::SeatTier);
         assert_eq!(need("POST", "/v1/devices/register"), Need::SeatTier);
+        assert_eq!(need("POST", LITE_START_PATH), Need::Lite);
+        assert_eq!(need("POST", LITE_REGISTER_DEVICE_PATH), Need::Lite);
+        assert_eq!(need("GET", LITE_START_PATH), Need::Nothing);
+        assert_eq!(need("POST", "/v1/lite/workflows/next-step"), Need::Nothing);
         assert_eq!(need("POST", "/v1/devices/revoke"), Need::Both);
         assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);
         assert_eq!(need("GET", "/v1/seats/erase"), Need::Nothing);
@@ -872,5 +889,27 @@ mod tests {
         ] {
             assert_eq!(on_router_error(p), OnRouterError::Hetzner, "{p}");
         }
+    }
+
+    #[test]
+    fn a_chosen_lite_request_never_falls_back_to_hetzner() {
+        assert_eq!(after_lite(LiteReason::Chosen, Some(200)), AfterLite::Serve);
+        assert_eq!(after_lite(LiteReason::Chosen, Some(401)), AfterLite::Serve);
+        assert_eq!(after_lite(LiteReason::Chosen, Some(429)), AfterLite::Serve);
+        assert_eq!(after_lite(LiteReason::Chosen, Some(503)), AfterLite::Serve);
+        assert_eq!(
+            after_lite(LiteReason::Chosen, Some(500)),
+            AfterLite::Unavailable
+        );
+        assert_eq!(after_lite(LiteReason::Chosen, None), AfterLite::Unavailable);
+        assert_eq!(on_router_error(LITE_START_PATH), OnRouterError::RetryLite);
+        assert_eq!(
+            on_router_error(LITE_REGISTER_DEVICE_PATH),
+            OnRouterError::RetryLite
+        );
+        assert_eq!(
+            on_router_error("/v1/workflows/start"),
+            OnRouterError::Hetzner
+        );
     }
 }
