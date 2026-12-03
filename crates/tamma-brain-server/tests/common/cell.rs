@@ -548,6 +548,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    coding: None,
                     fix: None,
                     regression_test: None,
                     stage_id: Some("requirements.write".into()),
@@ -610,6 +611,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    coding: None,
                     stage_id: Some("complete".into()),
                     document: Some(doc(DocumentKind::Summary, 2210)),
                     assumed: false,
@@ -626,6 +628,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    coding: None,
                     stage_id: None,
                     document: None,
                     assumed: false,
@@ -634,6 +637,88 @@ async fn next(
                     regression_test: None,
                 })),
             )
+        }
+        "plan" if inst.workflow_id == "desktop-coding" => {
+            let ctx = inst.root.as_ref().and_then(|r| r.3.clone());
+            let failed = req
+                .receipt
+                .coding
+                .as_ref()
+                .and_then(|c| c.get("tests_failed"))
+                .and_then(Value::as_u64);
+            if failed == Some(0) {
+                let bm = advance_bookmark(inner, &id, "green");
+                let wait = InternalAwaitHuman {
+                    wait_id: "wait-green-1".into(),
+                    stage_id: "green".into(),
+                    kind: HumanWaitKind::Escalation,
+                    reason_code: Some("needs_debug".into()),
+                    question: "Green failed 3 times. Find the root cause?".into(),
+                    options: vec![
+                        WaitOption {
+                            id: "retry".into(),
+                            label: "Retry with the root cause".into(),
+                        },
+                        WaitOption {
+                            id: "abort".into(),
+                            label: "Stop".into(),
+                        },
+                    ],
+                    action_key: None,
+                    expires_at_ms: None,
+                    questions: None,
+                };
+                if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                    i.pending_wait = Some(wait.wait_id.clone());
+                    i.last_wait = Some(wait.clone());
+                }
+                return respond_ctx(id, bm, InternalCellDecision::AwaitHuman(wait), ctx);
+            }
+            let bm = advance_bookmark(inner, &id, "done");
+            let coding = json!({"tests_written": 3, "red_tests_failed": 3, "red_rewrites": 0,
+                "red_tests_changed": false, "debug_rounds": 0,
+                "checks": [{"stage_id": "red", "id": "tests_fail_first", "status": "done",
+                    "evidence": "cargo test output that must not reach the client"}]});
+            respond_ctx(
+                id,
+                bm,
+                InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    stage_id: Some("complete".into()),
+                    document: None,
+                    assumed: false,
+                    next_workflow_id: None,
+                    fix: None,
+                    regression_test: None,
+                    coding: coding.as_object().cloned(),
+                })),
+                ctx,
+            )
+        }
+        "plan" if inst.workflow_id == "coding-fanout" => {
+            let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
+            let bm = advance_bookmark(inner, &id, "fan");
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.children = vec![cid.clone()];
+            }
+            respond(
+                id,
+                bm,
+                InternalCellDecision::SpawnSubWorkflows {
+                    stage_id: "fan".into(),
+                    await_all: true,
+                    children: vec![InternalChildSpawn {
+                        elsa_instance_id: cid,
+                        bookmark_token: cbm,
+                        workflow_id: "desktop-coding".into(),
+                        role: Role::Planner,
+                        step: step("red", "write the failing tests"),
+                    }],
+                },
+            )
+        }
+        "red" => {
+            let bm = advance_bookmark(inner, &id, "done");
+            respond(id, bm, InternalCellDecision::Complete(None))
         }
         "plan" if inst.workflow_id == "fanout-review" => {
             let mut children = Vec::new();

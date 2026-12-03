@@ -78,7 +78,7 @@ All are `POST` with a JSON body.
 - `execute`: a `StepDirective`.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
-  `fix` and `regression_test?`. A v2 `desktop-triage` run that names `desktop-debug` adds
+  `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds
   only `assumed` and `next_workflow_id`.
 - `escalate`.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
@@ -149,3 +149,31 @@ same `run_context`.
 - **Finish.** `complete` carries the root-cause document (`document`), the patch (`fix`) and
   the reproduction's test report (`regression_test`). `regression_test` is absent when the
   user went on without a reproduction.
+
+## Coding runs (`desktop-coding`, Tamma #628)
+
+One task, one tested change: `design → red → green (→ red_review) → refactor → verify →
+self_review → complete`. It runs as a child of `desktop-issue-cycle` for each code task (role
+`planner`), or as a root on the Desktop pool. A root needs `protocol_version: "v2"` and a
+`run_context`; the gateway refuses a start without them with `400`.
+
+- **Receipts** carry a `coding` object: `checks:[{id, status: done|n/a|failed, evidence}]`,
+  `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`
+  (the stages and rules are in Tamma's `docs/architecture/brain-cell-bridge.md`). The gateway
+  passes it to the cell as sent and checks only that the run is `desktop-coding` and that it
+  is at most 128 KiB. The cell refuses bad values with `400`. Take the counts and the hash from
+  the test process and the files on disk, not from the model's text. The usual receipt limits
+  still apply at the gateway: at most 16 documents, `sha256` as 64 **lowercase** hex
+  characters, document summaries and `notes` up to 2,000 characters. Lowercase digests and
+  trim optional text before sending.
+- **Escalations** may have the reasons `needs_debug`, `action_needs_approval` and
+  `action_denied`.
+- **Stuck on green.** When green fails 3 times, a v2 root pauses with `await_human` (kind
+  `escalation`, reason `needs_debug`). Answer `retry` with the root cause as `answer` (it is
+  forwarded to the cell), or `abort`. The gateway takes answers up to 4,000 characters, but
+  the cell keeps only the first 2,000, so send a concise root cause. You can start a `desktop-debug` run for the failing task
+  to find the root cause. A child or v1 run escalates with `needs_debug` instead.
+- **Finish.** `complete` carries `coding`: `tests_written`, `red_tests_failed`,
+  `red_rewrites`, `red_tests_changed`, `debug_rounds`, each checklist item's final
+  `{stage_id, id, status}` and the document hashes. Evidence travels to the cell in receipts
+  but never comes back: the gateway drops any `evidence` from the result.

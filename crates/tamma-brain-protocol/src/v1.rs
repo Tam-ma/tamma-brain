@@ -72,6 +72,12 @@ pub mod limits {
     /// the cell's own limits (5 intake questions of 500 characters with 4
     /// options each, all 3-byte UTF-8) with room for the other fields.
     pub const MAX_DEBUG_RECEIPT_BYTES: usize = 32 * 1024;
+    /// Largest `coding` receipt object, serialized (`desktop-coding`): 16
+    /// checks with 1000-character evidence at JSON's worst escaping (6 bytes
+    /// per character, `\u001b` terminal output), plus the rest.
+    pub const MAX_CODING_RECEIPT_BYTES: usize = 128 * 1024;
+    /// Largest `coding` result on a `complete` body (ids, counts, hashes).
+    pub const MAX_CODING_RESULT_BYTES: usize = 32 * 1024;
     /// Length of each `run_context` field.
     pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
 }
@@ -551,6 +557,12 @@ pub struct StepReceipt {
     /// the size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `desktop-coding` stages only (`checks`, `tests_written`,
+    /// `tests_failed`, `fail_reason`, `red_tests_sha256`,
+    /// `red_change_reason`). Passed to the cell as sent; the cell checks
+    /// the values (`400 invalid_receipt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask`
@@ -959,6 +971,10 @@ pub struct RunSummary {
     /// the user went on without a reproduction).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regression_test: Option<DocumentSummary>,
+    /// `desktop-coding`: the cell's coding result (counts, checklist ids and
+    /// statuses, document hashes; never evidence text), as the cell sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1636,6 +1652,9 @@ pub mod internal {
         /// `desktop-debug`: the regression test report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub regression_test: Option<DocumentSummary>,
+        /// `desktop-coding`: the coding result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub coding: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
     /// The caller's unfinished root runs on this cell.

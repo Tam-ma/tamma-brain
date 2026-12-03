@@ -374,6 +374,14 @@
             "$ref": "#/definitions/ChildRunSummary"
           }
         },
+        "coding": {
+          "description": "`desktop-coding` stages only (`checks`, `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`). Passed to the cell as sent; the cell checks the values (`400 invalid_receipt`).",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
         "counts": {
           "description": "`git-commit-push` / `repo-hygiene` counts per category (never paths).",
           "anyOf": [

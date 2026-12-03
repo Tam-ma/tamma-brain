@@ -532,6 +532,14 @@
             "null"
           ]
         },
+        "coding": {
+          "description": "`desktop-coding`: the cell's coding result (counts, checklist ids and statuses, document hashes; never evidence text), as the cell sent it.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
         "document": {
           "description": "`desktop-requirements`: digest of the requirements document (the document stays on the computer).",
           "anyOf": [

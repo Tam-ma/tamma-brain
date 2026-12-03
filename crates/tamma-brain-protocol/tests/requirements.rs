@@ -159,3 +159,43 @@ fn debug_receipts_and_cause_unknown() {
     .expect("triage");
     assert_eq!(tri.triage.and_then(|t| t.cause_unknown), Some(true));
 }
+
+#[test]
+fn coding_receipts() {
+    use tamma_brain_protocol::triage::{needs_run_context, DESKTOP_CODING_WORKFLOW_ID};
+    assert!(needs_run_context(DESKTOP_CODING_WORKFLOW_ID));
+    // The cell's largest coding receipt: 16 checks of 1000 three-byte chars.
+    let check = json!({"id": "tests_fail_first", "status": "done", "evidence": "界".repeat(1000)});
+    let r: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "coding": {"checks": vec![check; 16], "tests_written": 2, "tests_failed": 2,
+            "fail_reason": "assertion", "red_tests_sha256": "a".repeat(64),
+            "red_change_reason": "界".repeat(500)}}))
+    .expect("coding receipt");
+    check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &r).expect("fits");
+    // Terminal output escapes to 6 bytes per character.
+    let esc =
+        json!({"id": "tests_fail_first", "status": "done", "evidence": "\u{1b}".repeat(1000)});
+    let r2: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "coding": {"checks": vec![esc; 16]}}))
+    .expect("escaped receipt");
+    check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &r2).expect("escaped fits");
+    assert!(check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID_FOR_TEST, "red", &r).is_err());
+    let big: StepReceipt = serde_json::from_value(
+        json!({"status": "succeeded", "coding": {"pad": "x".repeat(140_000)}}),
+    )
+    .expect("parses");
+    assert!(check_receipt_fields(DESKTOP_CODING_WORKFLOW_ID, "red", &big).is_err());
+    // An older cell's bodyless or coding-less complete still parses.
+    let d: InternalCellDecision = serde_json::from_value(json!({"kind": "complete",
+        "body": {"stage_id": "complete", "coding": {"tests_written": 1}}}))
+    .expect("coding body");
+    let InternalCellDecision::Complete(Some(b)) = d else {
+        panic!("complete body");
+    };
+    assert_eq!(
+        b.coding.and_then(|c| c.get("tests_written").cloned()),
+        Some(json!(1))
+    );
+}
+
+const DESKTOP_DEBUG_WORKFLOW_ID_FOR_TEST: &str = "desktop-debug";
