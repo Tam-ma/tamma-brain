@@ -2003,6 +2003,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "hmac",
  "http-body-util",

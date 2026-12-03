@@ -6,6 +6,13 @@ use crate::v1;
 
 /// Every exported top-level type as `(file stem, schema)`.
 pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
+    v1_schemas_raw()
+        .into_iter()
+        .map(|(n, s)| (n, patched(s)))
+        .collect()
+}
+
+fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
     vec![
         (
             "register_device_request",
@@ -142,6 +149,37 @@ pub fn v1_schemas() -> Vec<(&'static str, RootSchema)> {
             schema_for!(v1::internal::InternalCellDirectiveResponse),
         ),
     ]
+}
+
+/// `complete` may come without a body (every workflow but
+/// `desktop-requirements`), but schemars marks the adjacent `body` of a
+/// newtype variant as required. Drop `body` from `required` there.
+fn optional_complete_body(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            let is_complete = m
+                .get("properties")
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| k.get("enum"))
+                .is_some_and(|e| *e == serde_json::json!(["complete"]));
+            if is_complete {
+                if let Some(serde_json::Value::Array(req)) = m.get_mut("required") {
+                    req.retain(|r| r != "body");
+                }
+            }
+            m.values_mut().for_each(optional_complete_body);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(optional_complete_body),
+        _ => {}
+    }
+}
+
+fn patched(schema: RootSchema) -> RootSchema {
+    let Ok(mut v) = serde_json::to_value(&schema) else {
+        return schema;
+    };
+    optional_complete_body(&mut v);
+    serde_json::from_value(v).unwrap_or(schema)
 }
 
 /// Render a schema exactly as written to disk (pretty JSON + trailing newline).

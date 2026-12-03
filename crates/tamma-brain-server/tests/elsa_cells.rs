@@ -1925,6 +1925,11 @@ async fn desktop_requirements_bridge() {
         let r = owner.post("/v1/workflows/start", start(bad.clone())).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
     }
+    // run_context is a v2 field: refused on a v1 start.
+    let mut v1 = start(ctx.clone());
+    v1.as_object_mut().expect("obj").remove("protocol_version");
+    let r = owner.post("/v1/workflows/start", v1).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     let started = owner.post("/v1/workflows/start", start(ctx.clone())).await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
     assert_eq!(started.body["run_context"], ctx);
@@ -2005,6 +2010,13 @@ async fn desktop_requirements_bridge() {
         .post("/v1/workflows/cancel", json!({"run_token": done_token}))
         .await;
     assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(again.body["code"], "instance_finished");
+    // A stale, non-terminal token: the cell says finished, and so do we.
+    let stale = owner
+        .post("/v1/workflows/cancel", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(stale.body["code"], "instance_finished");
 
     // Proceed completes with the body's fields.
     let started = owner.post("/v1/workflows/start", start(ctx.clone())).await;
@@ -2015,6 +2027,7 @@ async fn desktop_requirements_bridge() {
     assert_eq!(kind, "complete", "{}", done.body);
     let body = &done.body["decision"]["body"];
     assert_eq!(body["assumed"], true);
+    assert_eq!(body["stage_id"], "requirements.write");
     assert_eq!(body["next_workflow_id"], "desktop-issue-cycle");
     assert_eq!(body["document"]["byte_len"], 42);
     assert_eq!(done.body["run_context"], ctx);

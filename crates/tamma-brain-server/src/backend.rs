@@ -453,9 +453,9 @@ fn wait_questions(qs: Option<Vec<WaitQuestion>>) -> Vec<WaitQuestion> {
 }
 
 /// Checked and sanitized `complete` body of a `desktop-requirements` run.
-fn complete_body(
-    b: InternalCompleteBody,
-) -> CoreResult<(Option<DocumentSummary>, bool, Option<String>)> {
+type CompleteParts = (Option<DocumentSummary>, bool, Option<String>, String);
+
+fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
     let doc_ok = b.document.as_ref().map_or(true, |d| {
         is_hex_sha256(&d.sha256) && d.summary.chars().count() <= L::MAX_DOCUMENT_SUMMARY_CHARS
     });
@@ -471,12 +471,12 @@ fn complete_body(
         summary: sanitize_text(&d.summary, L::MAX_DOCUMENT_SUMMARY_CHARS),
         ..d
     });
-    Ok((document, b.assumed, b.next_workflow_id))
+    Ok((document, b.assumed, b.next_workflow_id, b.stage_id))
 }
 
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds.
-fn public_active_run(r: InternalActiveRun, depth: u8) -> Option<ActiveRun> {
+fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
     let waiting_for: WaitingFor = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
     if !is_valid_id(&r.run_id)
         || !is_valid_id(&r.workflow_id)
@@ -503,16 +503,9 @@ fn public_active_run(r: InternalActiveRun, depth: u8) -> Option<ActiveRun> {
         }
         _ => None,
     };
-    let children = if depth < L::MAX_WORKFLOW_DEPTH {
-        r.children
-            .unwrap_or_default()
-            .into_iter()
-            .take(MAX_PENDING_CHILDREN)
-            .filter_map(|c| public_active_run(c, depth + 1))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Cells report child entries under the root's run id, which matches no
+    // child token the client holds, so they are left out until cells and
+    // gateway share child ids. `waiting_for: children` still says why.
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -521,7 +514,7 @@ fn public_active_run(r: InternalActiveRun, depth: u8) -> Option<ActiveRun> {
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         wait,
-        children,
+        children: Vec::new(),
         round: r.round,
         run_context: bounded_context(r.run_context),
         started_at_ms: r.started_at_ms,
@@ -759,7 +752,8 @@ impl ElsaCellBackend {
         mut resp: InternalCellDirectiveResponse,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        let run_context = bounded_context(resp.run_context.take());
+        // run_context is a v2 field: a v1 client never sees it.
+        let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
         let mut adv = self.apply_decision(next, resp, now_ms)?;
         adv.response.run_context = run_context;
         Ok(adv)
@@ -869,14 +863,15 @@ impl ElsaCellBackend {
                 })
             }
             InternalCellDecision::Complete(body) => {
-                let (document, assumed, next_workflow_id) = match body {
+                let (document, assumed, next_workflow_id, stage_id) = match body {
                     Some(b) if is_v2 => {
-                        let (d, a, n) = complete_body(b)?;
-                        (d, Some(a), n)
+                        let (d, a, n, st) = complete_body(b)?;
+                        (d, Some(a), n, Some(st))
                     }
-                    _ => (None, None, None),
+                    _ => (None, None, None, None),
                 };
                 let summary = RunSummary {
+                    stage_id,
                     assumed,
                     document,
                     next_workflow_id,
@@ -898,6 +893,7 @@ impl ElsaCellBackend {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
                 }
                 let summary = RunSummary {
+                    stage_id: None,
                     assumed: None,
                     document: None,
                     next_workflow_id: None,
@@ -1068,8 +1064,15 @@ impl ElsaCellBackend {
             PROTOCOL_VERSION
         };
         let issue = compact_issue(&req.issue)?;
-        if req.run_context.as_ref().is_some_and(|c| !c.is_bounded()) {
-            return Err(CoreError::BadRequest("invalid run_context".into()));
+        if let Some(c) = &req.run_context {
+            if !is_v2 {
+                return Err(CoreError::BadRequest(
+                    "run_context requires protocol_version v2".into(),
+                ));
+            }
+            if !c.is_bounded() {
+                return Err(CoreError::BadRequest("invalid run_context".into()));
+            }
         }
         // Strict pool isolation: placement only ever looks at ctx.pool.
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
@@ -1129,7 +1132,7 @@ impl ElsaCellBackend {
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
         Ok(StartRunResponse {
-            run_context: bounded_context(resp.run_context.clone()),
+            run_context: bounded_context(resp.run_context.clone()).filter(|_| is_v2),
             protocol_version: negotiated.into(),
             run_id: run_id.to_string(),
             pack_version: claims.pack_version.clone(),
@@ -1347,7 +1350,12 @@ impl ElsaCellBackend {
             return Err(upstream("cell returned too many run events"));
         }
         resp.protocol_version = claims.protocol_version().into();
-        resp.run_context = bounded_context(resp.run_context.take());
+        resp.run_context = bounded_context(resp.run_context.take()).filter(|_| claims.is_v2());
+        if !claims.is_v2() {
+            // v1 event shape: no origin, no context events.
+            resp.events.retain(|e| !e.kind.starts_with("run.context"));
+            resp.events.iter_mut().for_each(|e| e.origin = None);
+        }
         resp.run_id = claims.run_id.to_string();
         resp.workflow_version = claims.workflow_version.clone();
         Ok(resp)
@@ -1447,24 +1455,26 @@ impl ElsaCellBackend {
             .into_iter()
             .filter(|c| c.status != CellStatus::Offline)
             .collect();
+        // Ask the cells concurrently; each call has the cell timeout.
+        let answers = futures_util::future::join_all(cells.iter().map(|cell| {
+            self.call::<_, InternalActiveRunsResponse>(
+                cell,
+                ctx.pool,
+                PATH_ACTIVE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+        }))
+        .await;
         let mut runs = Vec::new();
-        for cell in &cells {
-            let answer = self
-                .call::<_, InternalActiveRunsResponse>(
-                    cell,
-                    ctx.pool,
-                    PATH_ACTIVE,
-                    &ctx.tenant_id,
-                    &body,
-                    now_ms,
-                )
-                .await;
+        for answer in answers {
             match answer {
                 Ok(r) => runs.extend(
                     r.runs
                         .into_iter()
                         .take(L::MAX_ACTIVE_RUNS)
-                        .filter_map(|r| public_active_run(r, 0)),
+                        .filter_map(public_active_run),
                 ),
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}
@@ -1486,12 +1496,10 @@ impl ElsaCellBackend {
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
-            return Err(CoreError::Conflict(
-                "instance_finished: run already finished",
-            ));
+            return Err(CoreError::InstanceFinished);
         }
         if claims.parent_run_id.is_some() {
-            return Err(CoreError::Conflict("not_a_root: cancel the root run"));
+            return Err(CoreError::NotARoot);
         }
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let body = InternalCellCancelRequest {
@@ -1508,7 +1516,13 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await?;
+            .await
+            // The token held here is not terminal, so a cell conflict means
+            // the run finished meanwhile (`instance_finished`).
+            .map_err(|e| match e {
+                CoreError::Conflict(_) => CoreError::InstanceFinished,
+                e => e,
+            })?;
         if !matches!(
             &resp.decision,
             InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled

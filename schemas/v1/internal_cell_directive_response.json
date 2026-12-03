@@ -356,7 +356,6 @@
           "description": "`desktop-requirements` sends a body; every other workflow sends none.",
           "type": "object",
           "required": [
-            "body",
             "kind"
           ],
           "properties": {

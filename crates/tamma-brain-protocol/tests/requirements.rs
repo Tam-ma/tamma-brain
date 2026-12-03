@@ -37,6 +37,37 @@ fn run_context_is_closed_and_bounded() {
 }
 
 #[test]
+fn schemas_allow_a_bodyless_complete() {
+    fn complete_variants(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(m) => {
+                if m.get("properties")
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|k| k.get("enum"))
+                    == Some(&json!(["complete"]))
+                {
+                    out.push(v.clone());
+                }
+                m.values().for_each(|x| complete_variants(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| complete_variants(x, out)),
+            _ => {}
+        }
+    }
+    for (name, schema) in tamma_brain_protocol::schema::v1_schemas() {
+        if !name.starts_with("internal_cell_directive") && name != "internal_active_runs_response" {
+            continue;
+        }
+        let mut found = Vec::new();
+        complete_variants(&serde_json::to_value(&schema).expect("schema"), &mut found);
+        assert!(!found.is_empty(), "{name}");
+        for f in found {
+            assert_eq!(f["required"], json!(["kind"]), "{name}");
+        }
+    }
+}
+
+#[test]
 fn complete_body_is_optional() {
     for v in [
         json!({"kind": "complete"}),

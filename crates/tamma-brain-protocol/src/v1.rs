@@ -935,6 +935,9 @@ pub struct RunSummary {
     /// same `run_context`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_workflow_id: Option<String>,
+    /// `desktop-requirements`: the stage the run completed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1131,6 +1134,10 @@ pub enum ErrorCode {
     /// The Elsa cell returned an invalid or failed response.
     #[serde(rename = "CELL.UPSTREAM_ERROR")]
     CellUpstreamError,
+    /// `cancel`: the run has already finished. HTTP 409.
+    InstanceFinished,
+    /// `cancel`: a child run; cancel its root. HTTP 409.
+    NotARoot,
 }
 
 // ---------------------------------------------------------------------------

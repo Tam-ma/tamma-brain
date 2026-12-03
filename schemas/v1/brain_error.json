@@ -92,6 +92,20 @@
           "enum": [
             "CELL.UPSTREAM_ERROR"
           ]
+        },
+        {
+          "description": "`cancel`: the run has already finished. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "instance_finished"
+          ]
+        },
+        {
+          "description": "`cancel`: a child run; cancel its root. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "not_a_root"
+          ]
         }
       ]
     }

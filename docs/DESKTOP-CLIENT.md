@@ -76,8 +76,8 @@ All are `POST` with a JSON body.
 `decision` is `{kind, body}`, where `kind` is one of:
 
 - `execute`: a `StepDirective`.
-- `complete`: a run summary. A `desktop-requirements` run adds `document?`, `assumed` and
-  `next_workflow_id?`.
+- `complete`: a run summary. A `desktop-requirements` run adds `stage_id`, `document?`,
+  `assumed` and `next_workflow_id?`.
 - `escalate`.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
@@ -105,21 +105,24 @@ A wait lasts until its `expires_at_ms`, which is capped at the run's own time li
 Full Brain only (Desktop pool).
 
 - **Start** with `run_context: {device_id, thread_id, project_id?, request_id?, origin: chat|issue|connector}`.
-  It is required for `desktop-requirements`; a missing or malformed one is refused with
-  `400`. Each field is 1–256 characters, and unknown fields are refused. Every answer of the
+  It is required for `desktop-requirements`, and it needs `protocol_version: "v2"`; a
+  missing or malformed one, or one on a v1 start, is refused with `400`. Each field is 1–256 characters, and unknown fields are refused. Every answer of the
   run (`start`, `next-step`, `respond`, `cancel`, `events`) echoes it as `run_context`.
   Events may carry `origin`.
 - **Receipts** of this workflow may carry
   `requirements: {verdict?: proceed|clarify|escalate, questions?:[{id?, text, options}], new_questions?}`,
   with at most 8 questions. Other workflows are refused with `400` if they send it.
 - **Questions.** An `await_human` may carry `questions`, which you answer with `respond`.
-- **Finish.** `complete` names the requirements document (`document`), whether Brain
-  assumed answers (`assumed`), and the workflow to start next (`next_workflow_id`).
+- **Finish.** `complete` names the stage it finished at (`stage_id`), the requirements
+  document (`document`), whether Brain assumed answers (`assumed`), and the workflow to
+  start next (`next_workflow_id`).
 - **Recovering after a restart.** `POST /v1/workflows/active` lists the seat's unfinished
   root runs, newest first, up to 50. The filters only narrow the list, and another seat's
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
-  you kept for its `run_id`.
+  you kept for its `run_id`. Child runs are not listed yet (`children` is empty): a run
+  waiting on its children shows `waiting_for: children`.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`. The token is bound to the device
-  that started the run, like every run route. A finished run answers
-  `409 instance_finished`, and a child run answers `409 not_a_root`. A cancel still works
+  that started the run, like every run route. A finished run answers `409` with
+  `code: "instance_finished"`, also when the token you sent is not the last one. A child
+  run answers `409` with `code: "not_a_root"`. A cancel still works
   after a step's token has expired, for the run's whole time limit.
