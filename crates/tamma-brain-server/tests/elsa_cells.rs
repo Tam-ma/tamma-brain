@@ -15,7 +15,7 @@ use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
     internal::{
         HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_NEXT_STEP,
-        PATH_START,
+        PATH_RESPOND, PATH_START,
     },
     CellPool, SeatTier,
 };
@@ -2102,7 +2102,8 @@ async fn desktop_debug_bridge() {
         .post(
             "/v1/workflows/respond",
             json!({"run_token": cur.run_token, "wait_id": "wait-reproduce-1",
-                "choice": "no_repro", "answered_by": "user"}),
+                "choice": "no_repro", "answered_by": "user",
+                "answer": "TypeError at customer-42 checkout"}),
         )
         .await;
     assert_ne!(
@@ -2111,6 +2112,15 @@ async fn desktop_debug_bridge() {
         "{}",
         answered.body
     );
+    // The choice crosses; the answer text stays on the computer.
+    let fwd = t.desktop[0]
+        .hits()
+        .into_iter()
+        .rev()
+        .find(|h| h.path == PATH_RESPOND)
+        .expect("respond forwarded");
+    assert_eq!(fwd.body["choice"], "no_repro");
+    assert!(fwd.body["answer"].is_null(), "{}", fwd.body);
 
     // Reproduced: complete with the fix and the regression test.
     let started = owner.post("/v1/workflows/start", start).await;
@@ -2121,7 +2131,9 @@ async fn desktop_debug_bridge() {
     assert_eq!(kind, "complete", "{}", done.body);
     let body = &done.body["decision"]["body"];
     assert_eq!(body["fix"]["byte_len"], 940);
+    assert_eq!(body["fix"]["kind"], "patch");
     assert_eq!(body["regression_test"]["byte_len"], 610);
+    assert_eq!(body["regression_test"]["kind"], "test_report");
     assert_eq!(body["document"]["byte_len"], 2210);
     assert_eq!(body["stage_id"], "complete");
     assert_eq!(done.body["run_context"], ctx);

@@ -129,10 +129,26 @@ fn debug_receipts_and_cause_unknown() {
         json!({"status": "succeeded", "debug": ["not", "an", "object"]})
     )
     .is_err());
-    let big: StepReceipt =
-        serde_json::from_value(json!({"status": "succeeded", "debug": {"pad": "x".repeat(9_000)}}))
-            .expect("parses");
+    // The cell's largest intake: 5 questions of 500 three-byte characters,
+    // each with 4 options of 151 of them.
+    let q = json!({"text": "界".repeat(500), "options": vec!["界".repeat(151); 4]});
+    let intake: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "debug": {"verdict": "clarify", "environment": "prod", "questions": vec![q; 5]}}))
+    .expect("parses");
+    check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, "intake", &intake).expect("fits");
+    let big: StepReceipt = serde_json::from_value(
+        json!({"status": "succeeded", "debug": {"pad": "x".repeat(33_000)}}),
+    )
+    .expect("parses");
     assert!(check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, "gather", &big).is_err());
+    // instrumentation_added only where the workflow adds instrumentation.
+    let stray: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
+        "debug": {"evidence": "enough", "instrumentation_added": true}}))
+    .expect("parses");
+    assert!(check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, "gather", &stray).is_err());
+    for stage in ["instrument", "experiment"] {
+        check_receipt_fields(DESKTOP_DEBUG_WORKFLOW_ID, stage, &stray).expect(stage);
+    }
 
     let req: StepReceipt = serde_json::from_value(json!({"status": "succeeded",
         "requirements": {"verdict": "proceed", "cause_unknown": true}}))

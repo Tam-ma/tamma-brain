@@ -139,10 +139,13 @@ same `run_context`.
 
 - **Receipts** may carry a `debug` object (the shape is in Tamma's
   `docs/architecture/brain-cell-bridge.md`). The gateway passes it to the cell as sent and
-  checks only that the run is `desktop-debug` and that it is at most 8 KiB. The cell refuses
-  unknown values with `400`. `tests_passed`, `lint_passed` and `review_approved` are kept.
+  checks only that the run is `desktop-debug`, that it is at most 32 KiB, and that
+  `instrumentation_added` comes only from the `instrument` and `experiment` stages. The cell
+  refuses unknown values with `400`. `tests_passed`, `lint_passed` and `review_approved` are kept.
 - **Waits** may have the reasons `not_reproduced` and `no_root_cause`, with the choices
-  `more_info` and `no_repro`. Answer them with `respond` as usual.
+  `more_info` and `no_repro`. Answer them with `respond` as usual. Answers to requirements,
+  triage and debug waits stay on the computer: the gateway forwards the `choice` and drops
+  any `answer` text.
 - **Finish.** `complete` carries the root-cause document (`document`), the patch (`fix`) and
   the reproduction's test report (`regression_test`). `regression_test` is absent when the
   user went on without a reproduction.

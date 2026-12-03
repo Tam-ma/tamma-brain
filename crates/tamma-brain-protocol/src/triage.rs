@@ -163,9 +163,15 @@ pub fn check_requirements(workflow_id: &str, r: &StepReceipt) -> Result<(), &'st
 /// Workflow whose receipts may carry `debug` (Tamma #627).
 pub const DESKTOP_DEBUG_WORKFLOW_ID: &str = "desktop-debug";
 
-/// `debug` only on `desktop-debug` runs, and bounded in size. Its values
-/// are the cell's to check.
-pub fn check_debug(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+/// Stages whose `debug` receipt may set `instrumentation_added`. The cell
+/// applies that flag before it branches on the stage, so the gateway keeps
+/// it to its stages.
+pub const DEBUG_INSTRUMENT_STAGES: &[&str] = &["instrument", "experiment"];
+
+/// `debug` only on `desktop-debug` runs, bounded in size, and
+/// `instrumentation_added` only at its stages. The other values are the
+/// cell's to check.
+pub fn check_debug(workflow_id: &str, stage_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
     let Some(debug) = &r.debug else {
         return Ok(());
     };
@@ -176,7 +182,18 @@ pub fn check_debug(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static st
     if len > crate::limits::MAX_DEBUG_RECEIPT_BYTES {
         return Err("debug receipt is too large");
     }
+    if debug.contains_key("instrumentation_added") && !DEBUG_INSTRUMENT_STAGES.contains(&stage_id) {
+        return Err("instrumentation_added is only valid at instrument and experiment");
+    }
     Ok(())
+}
+
+/// Workflows whose wait answers stay on the computer: the gateway forwards
+/// the chosen option, never the answer text.
+pub fn answers_stay_local(workflow_id: &str) -> bool {
+    workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+        || workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID
+        || workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID
 }
 
 /// Workflows that need protocol v2 and a `run_context` on `start`.
@@ -194,5 +211,5 @@ pub fn check_receipt_fields(
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
     check_step_receipt(workflow_id, stage_id, r)?;
     check_requirements(workflow_id, r)?;
-    check_debug(workflow_id, r)
+    check_debug(workflow_id, stage_id, r)
 }

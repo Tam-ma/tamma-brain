@@ -68,8 +68,10 @@ pub mod limits {
     pub const MAX_WAIT_QUESTION_OPTION_CHARS: usize = 256;
     /// Runs returned by `POST /v1/workflows/active`.
     pub const MAX_ACTIVE_RUNS: usize = 50;
-    /// Largest `debug` receipt object, serialized (`desktop-debug`).
-    pub const MAX_DEBUG_RECEIPT_BYTES: usize = 8 * 1024;
+    /// Largest `debug` receipt object, serialized (`desktop-debug`). Fits
+    /// the cell's own limits (5 intake questions of 500 characters with 4
+    /// options each, all 3-byte UTF-8) with room for the other fields.
+    pub const MAX_DEBUG_RECEIPT_BYTES: usize = 32 * 1024;
     /// Length of each `run_context` field.
     pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
 }

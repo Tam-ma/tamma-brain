@@ -611,11 +611,11 @@ async fn next(
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
                     stage_id: Some("complete".into()),
-                    document: Some(doc(DocumentKind::Other, 2210)),
+                    document: Some(doc(DocumentKind::Summary, 2210)),
                     assumed: false,
                     next_workflow_id: None,
-                    fix: Some(doc(DocumentKind::Other, 940)),
-                    regression_test: Some(doc(DocumentKind::Other, 610)),
+                    fix: Some(doc(DocumentKind::Patch, 940)),
+                    regression_test: Some(doc(DocumentKind::TestReport, 610)),
                 })),
                 ctx,
             )

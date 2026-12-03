@@ -46,7 +46,9 @@ use tamma_brain_protocol::{
         PATH_START,
     },
     limits as L,
-    triage::{check_receipt_fields, is_closed_vocabulary_workflow, needs_run_context},
+    triage::{
+        answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow, needs_run_context,
+    },
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
     Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, Finding,
     HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
@@ -1324,9 +1326,12 @@ impl ElsaCellBackend {
             bookmark_token: cursor.bookmark_token,
             wait_id,
             choice,
+            // Answers to requirements, triage and debug waits stay on the
+            // computer; only the choice crosses.
             answer: req
                 .answer
                 .as_deref()
+                .filter(|_| !answers_stay_local(&claims.workflow_id))
                 .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
             answered_by: req.answered_by,
             resume_state: req.resume_state,
