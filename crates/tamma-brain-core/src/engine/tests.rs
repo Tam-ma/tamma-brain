@@ -1314,7 +1314,8 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
         "clarify"
     );
 
-    // A human wait has no deadline (`expires_at_ms == 0`) and resumes even after 72h.
+    // A human wait has no deadline (`expires_at_ms == 0`) and stays answerable
+    // past the old 30m wait TTL and 24h run TTL (up to HWM retention).
     let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
@@ -1324,7 +1325,7 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
         .options
         .iter()
         .any(|o| o.id == "abort" && o.label == "Cancel request"));
-    let later = NOW + 72 * 3_600_000;
+    let later = NOW + 36 * 3_600_000;
     let claims = e.open_bound(&auth(), &run2.sealed, later).expect("open");
     let out = e
         .respond(
@@ -1334,6 +1335,28 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
         )
         .expect("respond");
     assert_eq!(stage_of(&out.response.decision), "clarify");
+
+    // Once past the 48h HWM retention window from when the token was issued,
+    // stateless tokens are rejected so already-consumed or pre-cancel tokens
+    // can never replay after HWM eviction.
+    let wait_issued_at = e
+        .open_bound(&auth(), &run2.sealed, later)
+        .expect("open before expiry")
+        .issued_at_ms;
+    let past_hwm = wait_issued_at + crate::store::DEFAULT_HIGH_WATER_TTL_MS;
+    assert!(matches!(
+        e.open_bound(&auth(), &run2.sealed, past_hwm),
+        Err(CoreError::RunTokenExpired)
+    ));
+    assert!(matches!(
+        e.open_bound_for_resume(
+            &auth(),
+            &run2.sealed,
+            past_hwm,
+            crate::store::DEFAULT_HIGH_WATER_TTL_MS,
+        ),
+        Err(CoreError::RunTokenExpired)
+    ));
 }
 
 #[test]
@@ -1616,6 +1639,40 @@ fn non_terminal_on_exhausted_goto_recovery_is_followed() {
 }
 
 #[test]
+fn max_retries_zero_with_on_exhausted_goto_follows_recovery_immediately() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    let wf = v["workflows"]
+        .as_array_mut()
+        .expect("wfs")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .expect("wf");
+    let implement = wf["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "implement")
+        .expect("implement");
+    implement["max_retries"] = 0.into();
+    implement["on_fail"] = "retry".into();
+    implement["on_exhausted"] = serde_json::json!({"goto": "repair"});
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
+    // With `max_retries = 0` and non-terminal `on_exhausted = goto repair`,
+    // the very first failure follows the recovery route instead of looping.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "repair");
+}
+
+#[test]
 fn long_running_parent_and_child_proofs_never_expire() {
     let e = engine();
     let (mut parent, spawn) = to_fanout(&e);
@@ -1650,10 +1707,12 @@ fn long_running_parent_and_child_proofs_never_expire() {
             completion_proof: r.sealed,
         }
     };
+    // Child 1 finishes after 1 hour; child 2 finishes after 36 hours (past the
+    // old 24h run_ttl_ms, within the 48h HWM retention window).
     let c1 = finish_at(&spawn.children[0], NOW + 3_600_000);
-    let c2 = finish_at(&spawn.children[1], NOW + 96 * 3_600_000);
-    // Parent fans in at 96+ hours with both child proofs intact.
-    let fan_in_at = NOW + 96 * 3_600_000 + 10;
+    let c2 = finish_at(&spawn.children[1], NOW + 36 * 3_600_000);
+    // Parent fans in at 36+ hours with both child proofs intact.
+    let fan_in_at = NOW + 36 * 3_600_000 + 10;
     let mut fan_in = ok(&[]);
     fan_in.child_summaries = vec![c1, c2];
     assert_eq!(
@@ -1690,7 +1749,7 @@ fn step_seq_overflow_is_rejected_and_steps_executed_tracks_past_u16_max() {
         "open_pr"
     );
     let mut claims = e.open_bound(&auth(), &run2.sealed, NOW + 1).expect("open");
-    claims.total_steps = u16::MAX;
+    claims.total_steps = u32::from(u16::MAX);
     claims.step_seq = 70_000;
     let req = NextStepRequest {
         run_token: run2.sealed.clone(),
@@ -1940,8 +1999,9 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
     }
     assert!(now - NOW > 24 * 3_600_000);
 
-    // Suspended resume even after a 72h weekend pause still works.
-    let resume_at = now + 72 * 3_600_000;
+    // Suspended resume past the old 1h step TTL and 24h run TTL (within 48h HWM)
+    // refreshes `issued_at_ms` so active work continues unboundedly past 72h total.
+    let resume_at = now + 36 * 3_600_000;
     let claims = e
         .open_bound_for_resume(
             &auth(),
@@ -1959,6 +2019,7 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
         run.stage = d.stage_id.clone();
     }
     assert_eq!(stage_of(&out.response.decision), "verify");
+    assert!(resume_at - NOW > 60 * 3_600_000);
 
     // Normal single-step token still expires after step_ttl_ms on `open_bound`.
     assert!(matches!(
@@ -1966,12 +2027,13 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
         Err(CoreError::RunTokenExpired)
     ));
 
-    // Explicit human cancel ("abort") still stops cleanly even after 72h wait.
+    // Explicit human cancel ("abort") still stops cleanly after a 36h wait
+    // (total elapsed > 96h across active steps + pauses).
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step_at(&e, &mut run, blocked, resume_at + 1_000));
     assert_eq!(wait.expires_at_ms, 0);
-    let cancel_at = resume_at + 72 * 3_600_000;
+    let cancel_at = resume_at + 36 * 3_600_000;
     let claims = e.open_bound(&auth(), &run.sealed, cancel_at).expect("open");
     let out = e
         .respond(

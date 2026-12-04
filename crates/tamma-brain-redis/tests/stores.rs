@@ -151,6 +151,31 @@ mod suite {
             b.idempotency.lookup(&k(scope, 10, Op::NextStep), &fp, 0),
             IdemOutcome::Hit(empty)
         );
+        // Atomic cross-op claim: cancelling locks the run (`u32::MAX`) so a
+        // racing respond or next-step on the same step_seq fails with Conflict,
+        // while an identical cancel replays idempotently.
+        let race_scope: [u8; 16] = rand::random();
+        assert_eq!(
+            a.idempotency
+                .store(k(race_scope, 5, Op::Cancel), fp, body.clone(), 0),
+            IdemOutcome::Miss
+        );
+        assert_eq!(
+            b.idempotency
+                .store(k(race_scope, 5, Op::Cancel), fp, body.clone(), 0),
+            IdemOutcome::Hit(body.clone())
+        );
+        assert_eq!(
+            b.idempotency
+                .store(k(race_scope, 5, Op::Respond), other_fp, body.clone(), 0),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(
+            b.idempotency
+                .store(k(race_scope, 6, Op::NextStep), other_fp, body.clone(), 0),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(a.idempotency.high_water(&race_scope), Some(u32::MAX));
         assert_eq!(a.idempotency.purge_expired(u64::MAX), 0);
     }
 

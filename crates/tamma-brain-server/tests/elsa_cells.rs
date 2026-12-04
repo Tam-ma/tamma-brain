@@ -2567,17 +2567,20 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         assert_eq!(cur.apply(&resumed), "execute");
     }
 
-    // 3. Cell budget halts (`StepBudgetExhausted`, `RunExpired`, non-opted-in
-    //    `WaitExpired`) are refused on `next-step` instead of ending work.
-    for code in [
-        HaltCode::StepBudgetExhausted,
-        HaltCode::RunExpired,
-        HaltCode::WaitExpired,
+    // 3. Legitimate upstream terminals (including v1 step caps and child-run
+    //    halts, as well as an older cell returning a budget halt after
+    //    consuming its bookmark) pass through cleanly with terminal tokens —
+    //    never turned into 502.
+    for (proto, code, expected_code) in [
+        ("v1", HaltCode::StepBudgetExhausted, "step_budget_exhausted"),
+        ("v1", HaltCode::RunExpired, "run_expired"),
+        ("v1", HaltCode::WaitExpired, "run_expired"),
+        ("v2", HaltCode::StepBudgetExhausted, "step_budget_exhausted"),
     ] {
         let s2 = owner
             .post(
                 "/v1/workflows/start",
-                json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+                json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": proto}),
             )
             .await;
         let c2 = Cursor::from_start(&s2);
@@ -2588,12 +2591,106 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         let r = owner
             .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
             .await;
-        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{code:?}: {}", r.body);
-        assert_eq!(r.body["code"], "CELL.UPSTREAM_ERROR");
+        assert_eq!(r.status, StatusCode::OK, "{proto} {code:?}: {}", r.body);
+        assert_eq!(r.body["decision"]["kind"], "halt");
+        assert_eq!(r.body["decision"]["body"]["code"], expected_code);
+        assert!(r.body["run_token"].is_string());
     }
 
-    // 4. Retention-pruned / missing instance returns HTTP 404 `unknown_instance`,
-    //    distinct from `404 not_found` for an unknown workflow.
+    // 4. Elsa `steps_executed` tracks past `u16::MAX` (via v4 token encoding),
+    //    and `step_seq == u32::MAX` rejects BEFORE calling the upstream cell.
+    let s_big = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(s_big.status, StatusCode::OK, "{}", s_big.body);
+    let mut big_claims =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(s_big.body["run_token"].as_str().expect("tok"))
+            .expect("open");
+    big_claims.total_steps = 70_000;
+    let big_tok = json!(t
+        .h
+        .state
+        .engine
+        .tokens()
+        .seal(&big_claims)
+        .expect("seal v4"));
+    cell.next_step_with(InternalCellDecision::Complete(None));
+    let completed_big = owner
+        .next(
+            &big_tok,
+            u64::from(big_claims.step_seq),
+            "plan",
+            receipt(&["plan"]),
+        )
+        .await;
+    assert_eq!(
+        completed_big.status,
+        StatusCode::OK,
+        "{}",
+        completed_big.body
+    );
+    assert_eq!(completed_big.body["decision"]["kind"], "complete");
+    assert_eq!(
+        completed_big.body["decision"]["body"]["steps_executed"],
+        70_001
+    );
+
+    let s_ovf = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let mut ovf_claims =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(s_ovf.body["run_token"].as_str().expect("tok"))
+            .expect("open");
+    ovf_claims.step_seq = u32::MAX;
+    let ovf_tok = json!(t
+        .h
+        .state
+        .engine
+        .tokens()
+        .seal(&ovf_claims)
+        .expect("seal ovf"));
+    let hits_before_ovf = cell.hit_count();
+    let ovf_next = owner
+        .next(&ovf_tok, u64::from(u32::MAX), "plan", receipt(&["plan"]))
+        .await;
+    assert_eq!(ovf_next.status, StatusCode::CONFLICT, "{}", ovf_next.body);
+    let ovf_resp = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": ovf_tok, "resume_state": "suspended"}),
+        )
+        .await;
+    assert_eq!(ovf_resp.status, StatusCode::CONFLICT, "{}", ovf_resp.body);
+    let ovf_cancel = owner
+        .post("/v1/workflows/cancel", json!({"run_token": ovf_tok}))
+        .await;
+    assert_eq!(
+        ovf_cancel.status,
+        StatusCode::CONFLICT,
+        "{}",
+        ovf_cancel.body
+    );
+    assert_eq!(
+        cell.hit_count(),
+        hits_before_ovf,
+        "step_seq overflow must be rejected BEFORE mutating or calling the upstream cell"
+    );
+
+    // 5. Retention-pruned / missing instance (`{"error":"unknown_instance"}`)
+    //    returns HTTP 404 `unknown_instance`, distinct from `404 not_found`
+    //    for an unknown workflow.
     let s3 = owner
         .post(
             "/v1/workflows/start",
@@ -2614,6 +2711,9 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             .await,
         owner
             .post("/v1/workflows/events", json!({"run_token": c3.run_token}))
+            .await,
+        owner
+            .post("/v1/workflows/cancel", json!({"run_token": c3.run_token}))
             .await,
     ] {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);

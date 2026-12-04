@@ -54,10 +54,12 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
         Some("run.finished")
     );
 
-    // 2. Suspended run resumes even after a 72h pause (past step TTL and 48h HWM).
+    // 2. Suspended run resumes past the old 1h step TTL and 24h run TTL
+    //    (within the 48h HWM retention window), and pre-cancel tokens NEVER
+    //    revive a cancelled run even after the 48h HWM record is evicted.
     let start2 = s.start_v2("bugfix-fast");
     let mut run2 = Cursor::from_start(&start2);
-    t.advance(72 * 3_600_000);
+    t.advance(36 * 3_600_000);
     s.refresh(k);
     let resumed = s.respond(json!({
         "run_token": run2.run_token,
@@ -67,7 +69,22 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     assert_eq!(run2.apply(&resumed), "execute");
     assert_eq!(run2.stage, "reproduce");
 
-    // 3. Event storage retains `run.started` and latest events past MAX_RUN_EVENTS.
+    // Advance past 48h HWM retention and fire retention alarms so HWM is
+    // evicted; submitting the pre-cancel token from `run` (cancelled above)
+    // must be rejected as expired, NEVER reviving a zombie run!
+    t.advance(49 * 3_600_000);
+    t.fire_alarms();
+    s.refresh(k);
+    let zombie = s.respond(json!({
+        "run_token": run.run_token,
+        "resume_state": "suspended",
+    }));
+    assert_eq!(zombie.status, 401, "{}", zombie.body);
+    assert_eq!(zombie.body["code"], "run_token_expired", "{}", zombie.body);
+
+    // 3. Event storage retains earliest + latest events past MAX_RUN_EVENTS
+    //    AND keeps monotonic sequence across retention purges so existing
+    //    `after_seq` cursors still see `run.finished`.
     let st = t.storage("tenant-wud/seat-1");
     let long_id = "run-long-events";
     let mk_ev = |kind: &str| -> tamma_brain_protocol::RunEvent {
@@ -97,6 +114,25 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
         .map(|e| e.seq)
         .collect();
     assert_eq!(tail, vec![298, 299, 300]);
+
+    // After retention purge deletes the old event rows, a later `run.finished`
+    // continues monotonically at seq 301 so a client holding `after_seq = 300`
+    // still observes it.
+    assert!(st.purge(
+        300 + tamma_brain_lite::retention::RETENTION.run_idle_ms + 1,
+        &tamma_brain_lite::retention::RETENTION
+    ));
+    assert!(st.events_after(long_id, 0).is_empty());
+    let post_purge_seq = st.event_append(
+        long_id,
+        &mk_ev("run.finished"),
+        300 + tamma_brain_lite::retention::RETENTION.run_idle_ms + 10,
+    );
+    assert_eq!(post_purge_seq, Some(301));
+    let seen = st.events_after(long_id, 300);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].seq, 301);
+    assert_eq!(seen[0].kind, "run.finished");
 }
 
 /// Run the contract against a deployed Lite Worker.

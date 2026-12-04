@@ -275,10 +275,16 @@ impl IdempotencyStore for RedisIdempotencyStore {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
-        let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) {
+        let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
+        {
             "1"
         } else {
             "0"
+        };
+        let target_hwm = if key.op == Op::Cancel {
+            u32::MAX
+        } else {
+            key.step_seq
         };
         let res = sh.pool.with_conn(|c| {
             sh.idem_store
@@ -290,12 +296,14 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .arg(key.step_seq)
                 .arg(next)
                 .arg(self.hwm_ttl_ms)
+                .arg(target_hwm)
                 .invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
         });
         match res {
             Ok((0, _)) => IdemOutcome::Miss,
             Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
+            Ok((2, _)) => IdemOutcome::Conflict,
             Ok(_) => {
                 log_err("idempotency.store", &protocol_error());
                 IdemOutcome::Conflict

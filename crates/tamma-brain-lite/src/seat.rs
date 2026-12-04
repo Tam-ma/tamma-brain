@@ -725,6 +725,9 @@ impl<S: SeatStorage> SeatService<S> {
         let seat = ctx.seat_key();
         let body: CancelRunRequest = parse(&req.body)?;
         let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
+        if claims.is_terminal() {
+            return Err(CoreError::InstanceFinished);
+        }
         let step_seq = claims.step_seq;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),

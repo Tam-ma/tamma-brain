@@ -500,7 +500,7 @@ async fn next(
     else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"code": "unknown_instance"})),
+            Json(serde_json::json!({"error": "unknown_instance"})),
         )
             .into_response();
     };
@@ -890,7 +890,7 @@ async fn respond_wait(
     else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"code": "unknown_instance"})),
+            Json(serde_json::json!({"error": "unknown_instance"})),
         )
             .into_response();
     };
@@ -1030,7 +1030,7 @@ async fn get_events(
     else {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"code": "unknown_instance"})),
+            Json(serde_json::json!({"error": "unknown_instance"})),
         )
             .into_response();
     };
@@ -1119,7 +1119,11 @@ async fn cancel(
     }
     let mut m = inner.instances.lock().expect("lock");
     let Some(i) = m.get(&req.elsa_instance_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     };
     // A child is owned by its parent's seat; the gateway assigns child
     // run ids, so only a root's run id is checked here.

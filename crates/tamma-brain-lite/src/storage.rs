@@ -109,6 +109,7 @@ struct MemInner {
     idem: HashMap<String, IdemRow>,
     hwm: HashMap<String, (u32, u64)>,
     runs: HashMap<String, MemRun>,
+    run_last_seq: HashMap<String, u32>,
     meta: HashMap<String, String>,
 }
 
@@ -203,19 +204,21 @@ impl SeatStorage for MemSeatStorage {
     }
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
         self.with(|m| {
+            let prev_seq = m.run_last_seq.get(run_id).copied().unwrap_or(0);
             let run = m.runs.entry(run_id.to_string()).or_insert_with(|| MemRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
-                next_seq: 0,
+                next_seq: prev_seq,
                 events: Vec::new(),
             });
             run.updated_ms = now_ms;
-            let seq = run.next_seq.checked_add(1)?;
+            let seq = run.next_seq.max(prev_seq).checked_add(1)?;
             run.next_seq = seq;
+            m.run_last_seq.insert(run_id.to_string(), seq);
             let mut ev = event.clone();
             ev.seq = seq;
             if run.events.len() >= MAX_RUN_EVENTS {
-                // Keep `run.started` (index 0) and evict the oldest
+                // Keep the earliest retained event (index 0) and evict the oldest
                 // intermediate event so later waits and `run.finished` stay visible.
                 run.events.remove(1);
             }
@@ -258,6 +261,7 @@ impl SeatStorage for MemSeatStorage {
             m.idem.clear();
             m.hwm.clear();
             m.runs.clear();
+            m.run_last_seq.clear();
             // A repeated erase keeps the first erase time (never later), if
             // it is readable; a corrupt one is replaced.
             let first = m

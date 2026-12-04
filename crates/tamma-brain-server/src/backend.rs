@@ -24,7 +24,7 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, validate_receipt,
         verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
-    run_events::{self, RunScopedEvent},
+    run_events::RunScopedEvent,
     store::InMemoryRunEventLog,
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
@@ -85,6 +85,11 @@ pub trait WorkflowBackend: Send + Sync {
     fn purge_expired(&self, _now_ms: u64) -> usize {
         0
     }
+
+    /// Persist per-run lifecycle events once the caller has atomically claimed
+    /// the step in the idempotency / high-water store. No-op for Elsa cells,
+    /// which maintain their own event ledger.
+    fn record_events(&self, _events: Vec<RunScopedEvent>, _now_ms: u64) {}
 
     fn start<'a>(
         &'a self,
@@ -201,6 +206,10 @@ impl WorkflowBackend for PackEngineBackend {
         self.events.purge_expired(now_ms)
     }
 
+    fn record_events(&self, events: Vec<RunScopedEvent>, now_ms: u64) {
+        self.record(events, now_ms);
+    }
+
     fn start<'a>(
         &'a self,
         ctx: &'a AuthContext,
@@ -208,14 +217,13 @@ impl WorkflowBackend for PackEngineBackend {
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
         let res = self.engine.start_run(ctx, req, now_ms);
-        if let Ok(r) = &res {
+        if res.is_ok() {
             let n = self
                 .starts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n % 1024 == 1023 {
                 self.events.purge_expired(now_ms);
             }
-            self.record(run_events::on_start(r, now_ms), now_ms);
         }
         Box::pin(std::future::ready(res))
     }
@@ -231,16 +239,7 @@ impl WorkflowBackend for PackEngineBackend {
             // A token minted by the Elsa backend cannot drive the pack engine.
             return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
         }
-        let run_id = claims.run_id.to_string();
-        let from = self.engine.stage_id_of(&claims);
-        let res = self.engine.advance(claims, req, now_ms);
-        if let Ok(adv) = &res {
-            self.record(
-                run_events::on_advance(&run_id, &from, req, adv, now_ms),
-                now_ms,
-            );
-        }
-        Box::pin(std::future::ready(res))
+        Box::pin(std::future::ready(self.engine.advance(claims, req, now_ms)))
     }
 
     fn respond<'a>(
@@ -253,17 +252,7 @@ impl WorkflowBackend for PackEngineBackend {
         if claims.cell.is_some() {
             return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
         }
-        let run_id = claims.run_id.to_string();
-        let from = self.engine.stage_id_of(&claims);
-        let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
-        let res = self.engine.respond(claims, req, now_ms);
-        if let Ok(adv) = &res {
-            self.record(
-                run_events::on_respond(&run_id, &from, wait_id, req, adv, now_ms),
-                now_ms,
-            );
-        }
-        Box::pin(std::future::ready(res))
+        Box::pin(std::future::ready(self.engine.respond(claims, req, now_ms)))
     }
 
     fn events<'a>(
@@ -315,13 +304,7 @@ impl WorkflowBackend for PackEngineBackend {
         if claims.cell.is_some() {
             return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
         }
-        let run_id = claims.run_id.to_string();
-        let from = self.engine.stage_id_of(&claims);
-        let res = self.engine.cancel(claims, now_ms);
-        if let Ok(adv) = &res {
-            self.record(run_events::on_cancel(&run_id, &from, adv, now_ms), now_ms);
-        }
-        Box::pin(std::future::ready(res))
+        Box::pin(std::future::ready(self.engine.cancel(claims, now_ms)))
     }
 }
 
@@ -428,6 +411,10 @@ fn wait_expiry(cell_expires_at_ms: Option<u64>) -> u64 {
 
 #[derive(serde::Deserialize)]
 struct CellErrorCodeBody {
+    /// Primary error code field emitted by `BrainCellEndpoints` (`{"error":"unknown_instance"}`).
+    #[serde(default)]
+    error: Option<String>,
+    /// Legacy fallback error code field (`{"code":"unknown_instance"}`).
     #[serde(default)]
     code: Option<String>,
 }
@@ -719,8 +706,10 @@ impl ElsaCellBackend {
                 }
                 if serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
                     .ok()
-                    .and_then(|b| b.code)
-                    .is_some_and(|c| c == "unknown_instance")
+                    .is_some_and(|b| {
+                        b.error.as_deref() == Some("unknown_instance")
+                            || b.code.as_deref() == Some("unknown_instance")
+                    })
                 {
                     return Err(CoreError::UnknownInstance);
                 }
@@ -973,7 +962,7 @@ impl ElsaCellBackend {
                     coding: parts.and_then(|p| p.coding),
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
-                    steps_executed: u32::from(next.total_steps),
+                    steps_executed: next.total_steps,
                     receipt_chain_hash: hex::encode(next.prev_receipt_hash),
                     outcome: if is_v2 {
                         Some(RunOutcome::Succeeded)
@@ -998,7 +987,7 @@ impl ElsaCellBackend {
                     next_workflow_id: None,
                     run_id: next.run_id.to_string(),
                     parent_run_id: next.parent_run_id.map(|p| p.to_string()),
-                    steps_executed: u32::from(next.total_steps),
+                    steps_executed: next.total_steps,
                     receipt_chain_hash: hex::encode(next.prev_receipt_hash),
                     outcome: Some(RunOutcome::NotDelivered),
                 };
@@ -1013,7 +1002,13 @@ impl ElsaCellBackend {
                 self.terminal(next, FLAG_ESCALATED, d, now_ms)
             }
             InternalCellDecision::Halt(h) => {
-                if !allow_budget_halt {
+                // v1 and child runs may still legitimately halt at their caps,
+                // and an older cell during rollout may already have consumed
+                // its bookmark before returning a budget halt. Never turn
+                // legitimate upstream terminals into 502; log unexpectedly
+                // halted v2 roots for observability and pass the terminal
+                // directive through cleanly.
+                if !allow_budget_halt && is_v2 && next.parent_run_id.is_none() {
                     let explicit_wait_timeout = next
                         .issue
                         .labels
@@ -1022,7 +1017,11 @@ impl ElsaCellBackend {
                     if matches!(h.code, HaltCode::StepBudgetExhausted | HaltCode::RunExpired)
                         || (h.code == HaltCode::WaitExpired && !explicit_wait_timeout)
                     {
-                        return Err(upstream("cell halted unfinished run on a budget"));
+                        tracing::warn!(
+                            run_id = %next.run_id,
+                            code = ?h.code,
+                            "elsa cell returned unexpected budget halt for v2 root run"
+                        );
                     }
                 }
                 let code = match h.code {
@@ -1279,6 +1278,12 @@ impl ElsaCellBackend {
         {
             return Err(CoreError::StaleStep);
         }
+        // Check step_seq overflow BEFORE mutating or consuming the upstream
+        // Elsa bookmark so a rejected request leaves the cell untouched.
+        let next_step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         validate_receipt(&req.receipt)?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
@@ -1342,10 +1347,7 @@ impl ElsaCellBackend {
         let mut next = claims.clone();
         next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
         next.total_steps = claims.total_steps.saturating_add(1);
-        next.step_seq = claims
-            .step_seq
-            .checked_add(1)
-            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.step_seq = next_step_seq;
         next.pending_children.clear();
         next.issued_at_ms = now_ms;
         self.apply(next, resp, now_ms)
@@ -1398,6 +1400,10 @@ impl ElsaCellBackend {
             (Some(w.to_string()), Some(c.to_string()), false)
         };
         let (cell, cursor) = self.pinned_cell(&claims)?;
+        let next_step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -1427,10 +1433,7 @@ impl ElsaCellBackend {
             )
             .await?;
         let mut next = claims;
-        next.step_seq = next
-            .step_seq
-            .checked_add(1)
-            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.step_seq = next_step_seq;
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)
@@ -1615,6 +1618,10 @@ impl ElsaCellBackend {
         // Root and child runs alike: a child's token is pinned to the child's
         // own cell and instance, and the cell checks the owner (Tamma #633).
         let (cell, cursor) = self.pinned_cell(&claims)?;
+        let next_step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         let body = InternalCellCancelRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -1649,10 +1656,7 @@ impl ElsaCellBackend {
             return Err(upstream("cell cancel must return a terminal directive"));
         }
         let mut next = claims;
-        next.step_seq = next
-            .step_seq
-            .checked_add(1)
-            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.step_seq = next_step_seq;
         next.issued_at_ms = now_ms;
         self.apply_inner(next, resp, now_ms, true)
     }

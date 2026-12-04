@@ -400,9 +400,10 @@ impl Engine {
     /// Open a run token and check it is bound to the caller's seat + device.
     ///
     /// Single-step tokens enforce `expires_at_ms` (clients recover expired step
-    /// tokens via `POST /v1/workflows/respond { resume_state }`). Active human
-    /// waits, parents waiting on child runs, and tokens with `expires_at_ms == 0`
-    /// never expire unfinished work.
+    /// tokens via `POST /v1/workflows/respond { resume_state }`). Stateless
+    /// pack/Lite tokens are also bounded by `DEFAULT_HIGH_WATER_TTL_MS` from
+    /// `issued_at_ms` so a consumed or pre-cancel token can never replay after
+    /// its high-water mark is evicted.
     pub fn open_bound(
         &self,
         auth: &AuthContext,
@@ -411,6 +412,14 @@ impl Engine {
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
         Self::check_binding(auth, &c)?;
+        if c.cell.is_none()
+            && !c.is_terminal()
+            && now_ms
+                >= c.issued_at_ms
+                    .saturating_add(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
+        {
+            return Err(CoreError::RunTokenExpired);
+        }
         let exempt_expiry =
             c.expires_at_ms == 0 || !c.pending_children.is_empty() || c.is_awaiting_human();
         if !exempt_expiry && now_ms >= c.expires_at_ms {
@@ -419,19 +428,33 @@ impl Engine {
         Ok(c)
     }
 
-    /// Open a run token for `respond`, `events`, or `cancel` without rejecting
-    /// on wall-clock token expiry so paused, suspended, interrupted, or
-    /// long-waiting runs remain recoverable and cancellable. Callers still
-    /// enforce replay / high-water checks on state-mutating operations.
+    /// Open a run token for `respond`, `events`, or `cancel`.
+    ///
+    /// For stateless pack/Lite runs (`cell.is_none()`), non-terminal tokens
+    /// are accepted within `max_idle_ms` (capped at `DEFAULT_HIGH_WATER_TTL_MS`)
+    /// from `issued_at_ms` so a pre-cancel or already-consumed token can never
+    /// revive a run after its high-water mark is evicted. Active runs refresh
+    /// `issued_at_ms` on every step, wait, or resume, so work continues
+    /// unboundedly without any total run TTL.
     pub fn open_bound_for_resume(
         &self,
         auth: &AuthContext,
         sealed: &str,
-        _now_ms: u64,
-        _run_ttl_ms: u64,
+        now_ms: u64,
+        max_idle_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
         Self::check_binding(auth, &c)?;
+        if c.cell.is_none() && !c.is_terminal() {
+            let window = if max_idle_ms == 0 {
+                crate::store::DEFAULT_HIGH_WATER_TTL_MS
+            } else {
+                max_idle_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
+            };
+            if now_ms >= c.issued_at_ms.saturating_add(window) {
+                return Err(CoreError::RunTokenExpired);
+            }
+        }
         Ok(c)
     }
 
@@ -770,7 +793,6 @@ impl Engine {
             match target {
                 Target::Retry => {
                     if has_non_terminal_retry_fallback(cur, next.is_v2())
-                        && cur.max_retries > 0
                         && next.retry_count >= cur.max_retries
                     {
                         target = cur.on_exhausted;
@@ -975,7 +997,7 @@ impl Engine {
                 next_workflow_id: None,
                 run_id: next.run_id.to_string(),
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
-                steps_executed: u32::from(next.total_steps).max(next.step_seq.saturating_sub(1)),
+                steps_executed: next.total_steps.max(next.step_seq.saturating_sub(1)),
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
                 outcome: next.is_v2().then_some(if not_delivered {
                     RunOutcome::NotDelivered
@@ -1145,12 +1167,11 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| CoreError::Internal("executable stage without template".into()))?;
         let step_id = derive_step_id(claims, &stage.stage_id);
-        let max_attempts =
-            if has_non_terminal_retry_fallback(stage, claims.is_v2()) && stage.max_retries > 0 {
-                stage.max_retries.saturating_add(1)
-            } else {
-                0
-            };
+        let max_attempts = if has_non_terminal_retry_fallback(stage, claims.is_v2()) {
+            stage.max_retries.saturating_add(1)
+        } else {
+            0
+        };
         let ctx = BriefContext {
             issue: &claims.issue,
             prior,

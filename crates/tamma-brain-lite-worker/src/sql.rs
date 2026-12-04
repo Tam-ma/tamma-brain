@@ -29,6 +29,10 @@ const SCHEMA: &[&str] = &[
     // created before it need no migration; a run without a row here (one
     // started before this table existed) falls back to its last activity.
     "CREATE TABLE IF NOT EXISTS run_starts (run_id TEXT PRIMARY KEY, started REAL NOT NULL)",
+    // Monotonic last assigned event sequence per run (no event payload). Kept
+    // across retention purges so a later event (such as `run.finished`) never
+    // restarts at 1 and existing client `after_seq` cursors still observe it.
+    "CREATE TABLE IF NOT EXISTS run_event_seq (run_id TEXT PRIMARY KEY, seq REAL NOT NULL)",
 ];
 
 pub struct SqlSeatStorage {
@@ -214,10 +218,13 @@ impl SeatStorage for SqlSeatStorage {
     }
 
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
-        let n = match self
-            .first::<One<f64>>("SELECT n AS v FROM runs WHERE run_id = ?", vec![s(run_id)])
-        {
-            Ok(r) => r.map_or(0, |r| r.v as u32),
+        let n = match self.first::<One<Option<f64>>>(
+            "SELECT MAX(v) AS v FROM ( \
+               SELECT n AS v FROM runs WHERE run_id = ? \
+               UNION ALL SELECT seq AS v FROM run_event_seq WHERE run_id = ?)",
+            vec![s(run_id), s(run_id)],
+        ) {
+            Ok(r) => r.and_then(|o| o.v).map_or(0, |v| v as u32),
             Err(()) => return None,
         };
         let seq = n.checked_add(1)?;
@@ -227,6 +234,9 @@ impl SeatStorage for SqlSeatStorage {
         // Count first: if the event write then fails, the next append skips a
         // seq instead of overwriting one a reader may already have seen.
         let mut ok = self.exec(
+            "INSERT OR REPLACE INTO run_event_seq (run_id, seq) VALUES (?, ?)",
+            vec![s(run_id), num(seq.into())],
+        ) && self.exec(
             "INSERT OR REPLACE INTO runs (run_id, n, at) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), num(now_ms)],
         ) && self.exec(
@@ -301,6 +311,7 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM run_events", vec![])
             && self.exec("DELETE FROM runs", vec![])
             && self.exec("DELETE FROM run_starts", vec![])
+            && self.exec("DELETE FROM run_event_seq", vec![])
             && self.exec("DELETE FROM dpop", vec![])
             && self.exec(
                 // Keep the seat binding and a readable erase time; a corrupt

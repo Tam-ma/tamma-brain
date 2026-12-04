@@ -195,6 +195,23 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 };
             }
         }
+        let step_advancing =
+            matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
+        let scope = if step_advancing {
+            let scope = hex::encode(key.scope);
+            // Atomically reject if another operation (e.g. `/cancel` vs `/respond`
+            // or `/next-step`) already claimed this `(run_id, step_seq)` or higher.
+            if self
+                .store
+                .hwm_get(&scope)
+                .is_some_and(|h| h >= key.step_seq)
+            {
+                return IdemOutcome::Conflict;
+            }
+            Some(scope)
+        } else {
+            None
+        };
         let stored = self.store.idem_put(
             &k,
             IdemRow {
@@ -205,11 +222,16 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         );
         // The answer first, then the mark: if only the answer is written, a
         // retry replays it instead of failing as stale.
+        let target_hwm = if key.op == Op::Cancel {
+            u32::MAX
+        } else {
+            key.step_seq
+        };
         let marked = stored
-            && (!matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel)
-                || self
-                    .store
-                    .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms));
+            && match scope {
+                Some(ref s) => self.store.hwm_put(s, target_hwm, now_ms),
+                None => true,
+            };
         if marked {
             IdemOutcome::Miss
         } else {

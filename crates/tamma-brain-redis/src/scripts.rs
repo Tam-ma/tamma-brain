@@ -5,26 +5,35 @@
 //! keys) are **not** done in Lua: the scripts return the stored value and the
 //! client compares it in constant time.
 
-/// Idempotency insert-if-absent + high-water update.
+/// Idempotency insert-if-absent + atomic high-water claim.
 ///
 /// * `KEYS[1]` entry key, `KEYS[2]` high-water key
 /// * `ARGV[1]` fingerprint (32 bytes), `ARGV[2]` body, `ARGV[3]` entry TTL ms,
-///   `ARGV[4]` step_seq, `ARGV[5]` `1` iff op is next-step, `ARGV[6]` hwm TTL ms
+///   `ARGV[4]` step_seq, `ARGV[5]` `1` iff step-advancing op (`next`/`respond`/`cancel`
+///   with `step_seq > 0`), `ARGV[6]` hwm TTL ms, `ARGV[7]` target hwm (`u32::MAX`
+///   for cancel, else `step_seq`)
 ///
-/// Returns `{0}` when inserted, `{1, stored}` when an entry already exists
-/// (`stored` = `fingerprint ‖ body`).
+/// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
+/// already exists (`stored` = `fingerprint ‖ body`), or `{2}` when another
+/// operation already claimed `(run_id, step_seq)` (or a higher step).
 pub const IDEM_STORE: &str = r#"
 local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
 end
-redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
 if ARGV[5] == '1' then
   local seq = tonumber(ARGV[4])
   local hwm = tonumber(redis.call('GET', KEYS[2]) or '-1')
-  if seq > hwm then hwm = seq end
-  redis.call('SET', KEYS[2], tostring(hwm), 'PX', ARGV[6])
+  if hwm >= seq then
+    return {2}
+  end
+  local next_hwm = tonumber(ARGV[7])
+  if next_hwm < seq then next_hwm = seq end
+  redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
+  redis.call('SET', KEYS[2], tostring(next_hwm), 'PX', ARGV[6])
+  return {0}
 end
+redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
 return {0}
 "#;
 
