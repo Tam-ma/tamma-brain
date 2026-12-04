@@ -98,6 +98,7 @@ async fn bearer_and_dpop_are_required_and_bound() {
             tamma_ai_enabled: true,
             cnf: None,
             surface: Default::default(),
+            test_seat: false,
         },
     );
     assert_eq!(

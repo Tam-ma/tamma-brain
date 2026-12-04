@@ -412,6 +412,7 @@ pub fn mint_bearer(
             jkt: key_thumbprint(&device.verifying_key()),
         }),
         surface: CellPool::Desktop,
+        test_seat: false,
     };
     client::mint_seat_jwt(&k.seat_signer, &k.seat_kid, &claims)
 }

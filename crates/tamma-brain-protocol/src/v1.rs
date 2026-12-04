@@ -1340,6 +1340,16 @@ pub mod admin {
         pub cell_failures: u64,
         pub audit_written: u64,
         pub audit_dropped: u64,
+        /// Runs started by owner-made test seats (benchmarks). Kept out of
+        /// `runs_started` so analytics count customers only.
+        #[serde(default)]
+        pub test_seat_runs_started: u64,
+        /// Child sub-workflows spawned by test seats (kept out of `children_spawned`).
+        #[serde(default)]
+        pub test_seat_children_spawned: u64,
+        /// Test-seat requests refused by the stricter test-seat rate limit.
+        #[serde(default)]
+        pub test_seat_rate_limited: u64,
     }
 
     /// Per-route volume and bucket-estimated latency percentiles (in ms).

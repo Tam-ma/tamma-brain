@@ -5,7 +5,8 @@
 //! 1. bearer signature (cached after first sight),
 //! 2. **entitlement gate** — Free / non-Tamma-AI seats are rejected here,
 //!    before any rate-limit, anomaly or engine work,
-//! 3. anomaly block + token-bucket rate limit,
+//! 3. anomaly block + token-bucket rate limit (plus the stricter test-seat
+//!    bucket for an owner-made test seat),
 //! 4. device-bound DPoP proof (one Ed25519 verify + replay cache insert).
 
 use axum::{
@@ -71,6 +72,14 @@ impl SeatGate {
         if let Err(ms) = st.limiter.check(&key, now) {
             st.metrics.rate_limited();
             return Err(ApiError::rate_limited(ms));
+        }
+        // An owner-made test seat (benchmarks) also draws from its own,
+        // much smaller bucket.
+        if claims.test_seat {
+            if let Err(ms) = st.test_seat_limiter.check(&key, now) {
+                st.metrics.test_seat_rate_limited();
+                return Err(ApiError::rate_limited(ms));
+            }
         }
         Ok(Self {
             claims,

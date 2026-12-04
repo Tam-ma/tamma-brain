@@ -48,6 +48,8 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct Options {
     pub initial_ms: u64,
     pub rate: RateConfig,
+    /// The extra bucket of owner-made test seats.
+    pub test_seat_rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub backend: BackendChoice,
     pub cells: Arc<CellDirectory>,
@@ -88,6 +90,7 @@ impl Default for Options {
                 burst: 10_000,
                 per_second: 10_000.0,
             },
+            test_seat_rate: RateConfig::TEST_SEAT,
             anomaly: AnomalyConfig {
                 max_run_starts: 100_000,
                 ..AnomalyConfig::default()
@@ -190,6 +193,7 @@ impl Harness {
             initial_pack: CompiledPack::reference().expect("reference pack"),
             draining_packs: vec![CompiledPack::reference_1_0().expect("reference 1.0.0 pack")],
             rate: opts.rate,
+            test_seat_rate: opts.test_seat_rate,
             anomaly: opts.anomaly,
             dpop_max_skew_ms: 60_000,
             replay_store,
@@ -243,6 +247,29 @@ impl Harness {
         tamma_ai: bool,
         surface: CellPool,
     ) -> String {
+        self.mint_bearer(tenant, seat, tier, tamma_ai, surface, false)
+    }
+
+    /// A bearer for an owner-made test seat (`test_seat: true`).
+    pub fn test_seat_bearer(
+        &self,
+        tenant: &str,
+        seat: &str,
+        tier: SeatTier,
+        tamma_ai: bool,
+    ) -> String {
+        self.mint_bearer(tenant, seat, tier, tamma_ai, CellPool::Desktop, true)
+    }
+
+    fn mint_bearer(
+        &self,
+        tenant: &str,
+        seat: &str,
+        tier: SeatTier,
+        tamma_ai: bool,
+        surface: CellPool,
+        test_seat: bool,
+    ) -> String {
         client::mint_seat_jwt(
             &self.issuer,
             "test-kid",
@@ -258,6 +285,7 @@ impl Harness {
                 tamma_ai_enabled: tamma_ai,
                 cnf: None,
                 surface,
+                test_seat,
             },
         )
     }
@@ -325,6 +353,19 @@ impl Harness {
             device: SigningKey::generate(&mut OsRng),
             device_id: format!("dev-{seat}"),
         }
+    }
+
+    /// A paid owner-made test seat (`test_seat: true`) with a registered device.
+    pub async fn test_seat_client(&self, tenant: &str, seat: &str) -> Client<'_> {
+        let c = Client {
+            h: self,
+            bearer: self.test_seat_bearer(tenant, seat, SeatTier::Pro, true),
+            device: SigningKey::generate(&mut OsRng),
+            device_id: format!("dev-{seat}"),
+        };
+        let r = c.register().await;
+        assert_eq!(r.status, StatusCode::CREATED, "register: {}", r.body);
+        c
     }
 
     /// A paid seat on `surface` with a registered device.

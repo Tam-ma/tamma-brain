@@ -33,6 +33,16 @@ impl Default for RateConfig {
     }
 }
 
+impl RateConfig {
+    /// The default budget of an owner-made test seat (`test_seat` claim, used
+    /// by benchmarks): much smaller than a customer's. A test seat must pass
+    /// this bucket as well as the normal one.
+    pub const TEST_SEAT: RateConfig = RateConfig {
+        burst: 30,
+        per_second: 5.0,
+    };
+}
+
 impl RateLimiter {
     pub fn new(cfg: RateConfig) -> Self {
         Self {

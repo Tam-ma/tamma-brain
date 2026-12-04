@@ -317,6 +317,7 @@ fn event(kind: AuditKind, tenant: &str, seat: &str, now: u64, detail: &'static s
         stage_id: None,
         watermark_id: None,
         detail,
+        test_seat: false,
     }
 }
 
@@ -354,13 +355,16 @@ async fn register_device(
             now,
         )
         .inspect_err(|_| st.metrics.auth_failure())?;
-    st.audit(event(
-        AuditKind::DeviceRegistered,
-        &gate.claims.tid,
-        &gate.claims.sub,
-        now,
-        "device_registered",
-    ));
+    st.audit(AuditEvent {
+        test_seat: gate.claims.test_seat,
+        ..event(
+            AuditKind::DeviceRegistered,
+            &gate.claims.tid,
+            &gate.claims.sub,
+            now,
+            "device_registered",
+        )
+    });
     Ok((StatusCode::CREATED, Json(resp)).into_response())
 }
 
@@ -384,9 +388,11 @@ async fn revoke_device(
     if !is_valid_id(&body.device_id) {
         return Err(CoreError::BadRequest("invalid device_id".into()).into());
     }
-    let (tenant, seat) = match caller {
+    // An admin revocation does not see the seat token, so it cannot say
+    // whether the seat is a test seat; a seat revoking its own device can.
+    let (tenant, seat, test_seat) = match caller {
         RevokeCaller::Admin => match (body.tenant_id, body.seat_id) {
-            (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => (t, s),
+            (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => (t, s, false),
             _ => {
                 return Err(CoreError::BadRequest(
                     "admin revocation requires tenant_id and seat_id".into(),
@@ -404,19 +410,22 @@ async fn revoke_device(
                 st.metrics.auth_failure();
                 return Err(CoreError::Forbidden("cannot revoke a device of another seat").into());
             }
-            (ctx.tenant_id, ctx.seat_id)
+            (ctx.tenant_id, ctx.seat_id, ctx.test_seat)
         }
     };
     let revoked = st.auth.devices.revoke(&tenant, &seat, &body.device_id);
     if revoked {
         st.metrics.device_revoked();
-        st.audit(event(
-            AuditKind::DeviceRevoked,
-            &tenant,
-            &seat,
-            now,
-            "device_revoked",
-        ));
+        st.audit(AuditEvent {
+            test_seat,
+            ..event(
+                AuditKind::DeviceRevoked,
+                &tenant,
+                &seat,
+                now,
+                "device_revoked",
+            )
+        });
     }
     Ok(Json(RevokeDeviceResponse { revoked }).into_response())
 }
@@ -457,6 +466,7 @@ async fn erase_seat(
     }
     let key = seat_key(&tenant, &seat);
     st.limiter.forget(&key);
+    st.test_seat_limiter.forget(&key);
     st.anomaly.forget(&key);
     st.engine.watermarker().forget_seat(&tenant, &seat);
     st.metrics.seat_erased();
@@ -560,8 +570,9 @@ async fn start_run(
             return Ok(json_bytes(existing, true));
         }
     }
-    st.metrics.run_started();
+    st.metrics.run_started(ctx.test_seat);
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(resp.run_id.clone()),
         step_seq: Some(resp.directive.step_seq),
         stage_id: Some(resp.directive.stage_id.clone()),
@@ -649,7 +660,8 @@ async fn next_step(
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::StepAdvanced, "execute"),
         Decision::SpawnSubWorkflows(s) => {
-            st.metrics.children_spawned(s.children.len() as u64);
+            st.metrics
+                .children_spawned(s.children.len() as u64, ctx.test_seat);
             (AuditKind::ChildrenSpawned, "spawn_sub_workflows")
         }
         Decision::Complete(_) => (AuditKind::RunCompleted, "complete"),
@@ -658,6 +670,7 @@ async fn next_step(
         Decision::AwaitHuman(_) => (AuditKind::RunAwaitingHuman, "await_human"),
     };
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(run_id),
         step_seq: Some(req.step_seq),
         stage_id: advanced.next_stage_id.clone(),
@@ -784,7 +797,8 @@ async fn respond(
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::RunResumed, "respond_execute"),
         Decision::SpawnSubWorkflows(s) => {
-            st.metrics.children_spawned(s.children.len() as u64);
+            st.metrics
+                .children_spawned(s.children.len() as u64, ctx.test_seat);
             (AuditKind::ChildrenSpawned, "respond_spawn")
         }
         Decision::Complete(_) => (AuditKind::RunCompleted, "respond_complete"),
@@ -793,6 +807,7 @@ async fn respond(
         Decision::AwaitHuman(_) => (AuditKind::RunAwaitingHuman, "respond_await_human"),
     };
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(run_id),
         step_seq: Some(step_seq),
         stage_id: advanced.next_stage_id.clone(),
@@ -815,6 +830,7 @@ async fn run_events(
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(claims.run_id.to_string()),
         ..event(
             AuditKind::EventsQueried,
@@ -840,6 +856,7 @@ async fn evaluate(
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(claims.run_id.to_string()),
         ..event(
             AuditKind::Evaluated,
@@ -906,6 +923,7 @@ async fn cancel_run(
         _ => AuditKind::RunHalted,
     };
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(run_id),
         step_seq: Some(step_seq),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, "cancel")
@@ -926,6 +944,7 @@ async fn orc_decide(
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
         run_id: Some(claims.run_id.to_string()),
         ..event(
             AuditKind::OrcDecided,

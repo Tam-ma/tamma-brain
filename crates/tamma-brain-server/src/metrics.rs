@@ -74,6 +74,9 @@ pub struct Metrics {
     devices_revoked: AtomicU64,
     seats_erased: AtomicU64,
     cell_failures: AtomicU64,
+    test_seat_runs_started: AtomicU64,
+    test_seat_children_spawned: AtomicU64,
+    test_seat_rate_limited: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -97,6 +100,9 @@ impl Metrics {
             devices_revoked: AtomicU64::new(0),
             seats_erased: AtomicU64::new(0),
             cell_failures: AtomicU64::new(0),
+            test_seat_runs_started: AtomicU64::new(0),
+            test_seat_children_spawned: AtomicU64::new(0),
+            test_seat_rate_limited: AtomicU64::new(0),
         }
     }
 
@@ -115,11 +121,25 @@ impl Metrics {
     pub fn idempotent_replay(&self) {
         self.idempotent_replays.fetch_add(1, Relaxed);
     }
-    pub fn run_started(&self) {
-        self.runs_started.fetch_add(1, Relaxed);
+    /// A run started. A test seat's run is counted apart from customers'.
+    pub fn run_started(&self, test_seat: bool) {
+        if test_seat {
+            self.test_seat_runs_started.fetch_add(1, Relaxed);
+        } else {
+            self.runs_started.fetch_add(1, Relaxed);
+        }
     }
-    pub fn children_spawned(&self, n: u64) {
-        self.children_spawned.fetch_add(n, Relaxed);
+    /// Children spawned. A test seat's are counted apart from customers'.
+    pub fn children_spawned(&self, n: u64, test_seat: bool) {
+        if test_seat {
+            self.test_seat_children_spawned.fetch_add(n, Relaxed);
+        } else {
+            self.children_spawned.fetch_add(n, Relaxed);
+        }
+    }
+    /// A test seat hit the stricter test-seat rate limit.
+    pub fn test_seat_rate_limited(&self) {
+        self.test_seat_rate_limited.fetch_add(1, Relaxed);
     }
 
     pub fn device_revoked(&self) {
@@ -248,6 +268,21 @@ impl Metrics {
                 &self.cell_failures,
                 "Elsa cell requests that failed (unavailable or upstream error).",
             ),
+            (
+                "tamma_brain_test_seat_runs_started_total",
+                &self.test_seat_runs_started,
+                "Runs started by owner-made test seats (not in runs_started).",
+            ),
+            (
+                "tamma_brain_test_seat_children_spawned_total",
+                &self.test_seat_children_spawned,
+                "Child sub-workflows spawned by test seats (not in children_spawned).",
+            ),
+            (
+                "tamma_brain_test_seat_rate_limited_total",
+                &self.test_seat_rate_limited,
+                "Test-seat requests refused by the test-seat rate limit.",
+            ),
         ];
         for (name, v, help) in counters {
             let _ = writeln!(
@@ -336,6 +371,9 @@ impl Metrics {
             cell_failures: self.cell_failures.load(Relaxed),
             audit_written,
             audit_dropped,
+            test_seat_runs_started: self.test_seat_runs_started.load(Relaxed),
+            test_seat_children_spawned: self.test_seat_children_spawned.load(Relaxed),
+            test_seat_rate_limited: self.test_seat_rate_limited.load(Relaxed),
         };
 
         (self.started.elapsed().as_secs(), totals, routes)

@@ -14,6 +14,7 @@
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
 //! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
 //! | `TAMMA_BRAIN_RATE_BURST` / `TAMMA_BRAIN_RATE_PER_SEC` | Per-seat token bucket |
+//! | `TAMMA_BRAIN_TEST_SEAT_RATE_BURST` / `TAMMA_BRAIN_TEST_SEAT_RATE_PER_SEC` | Extra, stricter bucket for owner-made test seats (default 30 / 5) |
 //! | `TAMMA_BRAIN_BACKEND` | `pack` (default) or `elsa_cells` |
 //! | `TAMMA_BRAIN_CELLS_DESKTOP` / `TAMMA_BRAIN_CELLS_SAAS` | `cell_id=base_url,...` initial cells of each pool |
 //! | `TAMMA_BRAIN_CELL_KEY_DESKTOP` / `TAMMA_BRAIN_CELL_KEY_SAAS` | base64url (≥ 32 bytes) HMAC service key per pool (must differ) |
@@ -365,6 +366,18 @@ impl ServerConfig {
                 .map_err(|_| "TAMMA_BRAIN_RATE_PER_SEC must be a number".to_string())?;
         }
 
+        let mut test_seat_rate = RateConfig::TEST_SEAT;
+        if let Some(v) = var("TAMMA_BRAIN_TEST_SEAT_RATE_BURST") {
+            test_seat_rate.burst = v
+                .parse()
+                .map_err(|_| "TAMMA_BRAIN_TEST_SEAT_RATE_BURST must be an integer".to_string())?;
+        }
+        if let Some(v) = var("TAMMA_BRAIN_TEST_SEAT_RATE_PER_SEC") {
+            test_seat_rate.per_second = v
+                .parse()
+                .map_err(|_| "TAMMA_BRAIN_TEST_SEAT_RATE_PER_SEC must be a number".to_string())?;
+        }
+
         let redis = redis_from_env()?;
         let shared_stores = redis.is_some();
         let cells = Arc::new(match &redis {
@@ -427,6 +440,7 @@ impl ServerConfig {
                 initial_pack,
                 draining_packs,
                 rate,
+                test_seat_rate,
                 anomaly: AnomalyConfig::default(),
                 dpop_max_skew_ms: 60_000,
                 replay_store,
