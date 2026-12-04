@@ -88,31 +88,49 @@ pub struct WorkflowDef {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsDef {
+    /// Maximum total steps; `0` means unbounded.
     pub max_total_steps: u16,
+    /// Maximum backward loops; `0` means unbounded.
     pub max_loops: u8,
+    /// Total run lifetime in ms; `0` means unbounded (individual tokens remain
+    /// capped at `DEFAULT_HIGH_WATER_TTL_MS`).
     pub run_ttl_ms: u64,
     pub step_ttl_ms: u64,
-    /// Bounded resume window for `Decision::AwaitHuman` waits. Defaults to 30 min
-    /// (capped at `run_ttl_ms`).
+    /// Wait window in ms for `Decision::AwaitHuman`. `None` or `Some(0)` means
+    /// unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ttl_ms: Option<u64>,
-    /// Bounded resume window for `suspended` / `interrupted` runs. Defaults to 30 min
-    /// (capped at `run_ttl_ms`).
+    /// Resume window in ms for `suspended` / `interrupted` runs. `None` or
+    /// `Some(0)` means unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension_ttl_ms: Option<u64>,
 }
 
 impl LimitsDef {
+    /// Per-token lifetime ceiling (always <= `DEFAULT_HIGH_WATER_TTL_MS` so
+    /// no stale token can outlive its high-water mark).
+    pub fn token_ttl_ms(&self) -> u64 {
+        if self.run_ttl_ms == 0 {
+            crate::store::DEFAULT_HIGH_WATER_TTL_MS
+        } else {
+            self.run_ttl_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
+        }
+    }
+
     pub fn effective_wait_ttl_ms(&self) -> u64 {
-        self.wait_ttl_ms
-            .unwrap_or(DEFAULT_WAIT_TTL_MS)
-            .min(self.run_ttl_ms)
+        let cap = self.token_ttl_ms();
+        match self.wait_ttl_ms {
+            None | Some(0) => cap,
+            Some(w) => w.min(cap),
+        }
     }
 
     pub fn effective_suspension_ttl_ms(&self) -> u64 {
-        self.suspension_ttl_ms
-            .unwrap_or(DEFAULT_WAIT_TTL_MS)
-            .min(self.run_ttl_ms)
+        let cap = self.token_ttl_ms();
+        match self.suspension_ttl_ms {
+            None | Some(0) => cap,
+            Some(s) => s.min(cap),
+        }
     }
 }
 
@@ -406,16 +424,23 @@ fn compile_workflow(
         return Err("workflows with deliver stages require min_protocol 2".into());
     }
     let l = &wf.limits;
-    // run_ttl is capped at the idempotency high-water retention so a stale
-    // run token can never outlive the mark that rejects it.
-    if l.max_total_steps == 0
-        || l.run_ttl_ms < 60_000
-        || l.run_ttl_ms > crate::store::DEFAULT_HIGH_WATER_TTL_MS
+    // Individual step/wait/resume tokens are capped at the idempotency
+    // high-water retention so a stale run token can never outlive the mark
+    // that rejects it. `0` for `max_total_steps`, `max_loops`, `run_ttl_ms`,
+    // `wait_ttl_ms`, or `suspension_ttl_ms` means unbounded (work until done).
+    let max_token_ttl = if l.run_ttl_ms == 0 {
+        crate::store::DEFAULT_HIGH_WATER_TTL_MS
+    } else {
+        l.run_ttl_ms
+    };
+    if (l.run_ttl_ms != 0
+        && (l.run_ttl_ms < 60_000 || l.run_ttl_ms > crate::store::DEFAULT_HIGH_WATER_TTL_MS))
         || l.step_ttl_ms < 10_000
-        || l.step_ttl_ms > l.run_ttl_ms
-        || l.wait_ttl_ms.is_some_and(|w| w < 1_000 || w > l.run_ttl_ms)
+        || l.step_ttl_ms > max_token_ttl
+        || l.wait_ttl_ms
+            .is_some_and(|w| w != 0 && (w < 1_000 || w > max_token_ttl))
         || l.suspension_ttl_ms
-            .is_some_and(|s| s < 1_000 || s > l.run_ttl_ms)
+            .is_some_and(|s| s != 0 && (s < 1_000 || s > max_token_ttl))
     {
         return Err("invalid limits".into());
     }
@@ -1633,6 +1658,21 @@ mod tests {
             mutate(|v| v["workflows"][0]["limits"]["run_ttl_ms"] = (49u64 * 3_600_000).into())
                 .is_err()
         );
+        // Unbounded (0) step/loop/run/wait/suspension limits compile cleanly while
+        // step_ttl_ms stays bounded by the high-water retention.
+        assert!(mutate_lite(|wf| {
+            wf["limits"]["max_total_steps"] = 0.into();
+            wf["limits"]["max_loops"] = 0.into();
+            wf["limits"]["run_ttl_ms"] = 0.into();
+            wf["limits"]["wait_ttl_ms"] = 0.into();
+            wf["limits"]["suspension_ttl_ms"] = 0.into();
+        })
+        .is_ok());
+        assert!(mutate_lite(|wf| {
+            wf["limits"]["run_ttl_ms"] = 0.into();
+            wf["limits"]["step_ttl_ms"] = (49u64 * 3_600_000).into();
+        })
+        .is_err());
     }
 
     fn versioned(version: &str) -> CompiledPack {

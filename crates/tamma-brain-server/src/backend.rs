@@ -193,6 +193,10 @@ impl WorkflowBackend for PackEngineBackend {
         BackendKind::Pack
     }
 
+    fn run_ttl_ms(&self) -> u64 {
+        tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS
+    }
+
     fn purge_expired(&self, now_ms: u64) -> usize {
         self.events.purge_expired(now_ms)
     }

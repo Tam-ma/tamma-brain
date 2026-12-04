@@ -29,7 +29,7 @@ use crate::{
     token::{
         CompactIssue, PendingWait, RunClaims, TokenCodec, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
         FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
-        FLAG_WAIT_EXPIRED, MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
+        MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     watermark::Watermarker,
@@ -377,7 +377,7 @@ impl Engine {
             pending_children: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
-            expires_at_ms: step_expiry(&wf, now_ms, now_ms),
+            expires_at_ms: step_expiry(&wf, now_ms),
             issue,
             pool: auth.pool,
             cell_id: None,
@@ -410,9 +410,13 @@ impl Engine {
     }
 
     /// Open a run token for `POST /v1/workflows/respond` with `resume_state`,
-    /// allowing an expired step token through as long as the run is still
-    /// within its total `run_ttl_ms`, so an expired suspension resolves to a
-    /// clean `wait_expired` / `run_expired` halt instead of a token error.
+    /// allowing an expired step token through while still keeping the token
+    /// inside the high-water retention window so stale tokens cannot be
+    /// replayed after eviction.
+    ///
+    /// Pack-engine runs anchor the resume window to `issued_at_ms` (so a long
+    /// run that has been active for days can still resume after a pause), while
+    /// Elsa-cell runs retain their `run_started_ms + run_ttl_ms` check.
     pub fn open_bound_for_resume(
         &self,
         auth: &AuthContext,
@@ -422,7 +426,17 @@ impl Engine {
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
         Self::check_binding(auth, &c)?;
-        if now_ms >= c.run_started_ms.saturating_add(run_ttl_ms) {
+        let (anchor, max_age) = if c.cell.is_some() {
+            (c.run_started_ms, run_ttl_ms)
+        } else {
+            let cap = if run_ttl_ms == 0 {
+                crate::store::DEFAULT_HIGH_WATER_TTL_MS
+            } else {
+                run_ttl_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
+            };
+            (c.issued_at_ms, cap)
+        };
+        if now_ms >= anchor.saturating_add(max_age) {
             return Err(CoreError::RunTokenExpired);
         }
         Ok(c)
@@ -488,25 +502,6 @@ impl Engine {
         next.step_seq = claims.step_seq.saturating_add(1);
         next.pending_children.clear();
         next.issued_at_ms = now_ms;
-
-        if now_ms >= claims.run_started_ms.saturating_add(wf.limits.run_ttl_ms) {
-            return self.terminal_halt(
-                next,
-                &wf,
-                HaltCode::RunExpired,
-                "run exceeded its time budget",
-                now_ms,
-            );
-        }
-        if next.total_steps >= wf.limits.max_total_steps {
-            return self.terminal_halt(
-                next,
-                &wf,
-                HaltCode::StepBudgetExhausted,
-                "run exceeded its step budget",
-                now_ms,
-            );
-        }
 
         let outcome = if stage.kind == StageKind::Fanout {
             self.fan_in(&claims, stage, &req.receipt, now_ms)?
@@ -589,7 +584,6 @@ impl Engine {
         next.total_steps = claims.total_steps.saturating_add(1);
         next.step_seq = claims.step_seq.saturating_add(1);
         next.issued_at_ms = now_ms;
-        let run_deadline = claims.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
 
         // Case 1: answering the active human wait.
         if let Some(pw) = claims
@@ -601,9 +595,6 @@ impl Engine {
                 return Err(CoreError::Conflict(
                     "run is awaiting a human answer; send wait_id and choice",
                 ));
-            }
-            if now_ms >= pw.wait_expires_at_ms || now_ms >= run_deadline {
-                return self.terminal_wait_expired(next, &wf, "human wait window expired", now_ms);
             }
             let wait_id = req
                 .wait_id
@@ -627,15 +618,6 @@ impl Engine {
             set_flags(&mut next, 0);
             next.pending_wait = None;
 
-            if next.total_steps >= wf.limits.max_total_steps {
-                return self.terminal_halt(
-                    next,
-                    &wf,
-                    HaltCode::StepBudgetExhausted,
-                    "run exceeded its step budget",
-                    now_ms,
-                );
-            }
             return match (pw.reason_code.as_str(), choice) {
                 (_, "abort") => {
                     self.terminal(next, &wf, FLAG_ESCALATED, "aborted_by_human", now_ms)
@@ -694,36 +676,13 @@ impl Engine {
         // `resume_state` is a client claim the stateless pack engine cannot
         // verify, so it is limited to what a suspended or interrupted run can
         // be: a single in-progress step. A run parked at fan-in waits for child
-        // completion receipts instead. Each resume re-issues the step, renews
-        // only its step expiry, counts toward `max_total_steps`, and must land
-        // within `suspension_ttl_ms` of the last token and within the run TTL.
+        // completion receipts instead. Each resume re-issues the step and
+        // renews its step expiry; unfinished runs never halt on a time or step
+        // budget.
         if !claims.pending_children.is_empty() {
             return Err(CoreError::Conflict(
                 "run is waiting for child runs; send their completion receipts",
             ));
-        }
-        let suspend_deadline = bounded_expiry(
-            wf.limits.effective_suspension_ttl_ms(),
-            wf.limits.run_ttl_ms,
-            claims.run_started_ms,
-            claims.issued_at_ms,
-        );
-        if now_ms >= suspend_deadline || now_ms >= run_deadline {
-            return self.terminal_wait_expired(
-                next,
-                &wf,
-                "suspended or interrupted run exceeded its resume window",
-                now_ms,
-            );
-        }
-        if next.total_steps >= wf.limits.max_total_steps {
-            return self.terminal_halt(
-                next,
-                &wf,
-                HaltCode::StepBudgetExhausted,
-                "run exceeded its step budget",
-                now_ms,
-            );
         }
         // v1 briefs never carried human guidance; keeping v1 tokens free of the
         // v3 section also keeps them readable by older gateways.
@@ -771,27 +730,17 @@ impl Engine {
         prior: Option<&StepReceipt>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        // Bounded: depth-limit redirects and exhausted retries resolve in a
-        // handful of hops; a cap guards against pathological packs.
+        // Bounded: depth-limit redirects resolve in a handful of hops; a cap
+        // guards against pathological packs.
         for _ in 0..8 {
-            let cur = &wf.stages[next.stage_idx as usize];
             match target {
                 Target::Retry => {
-                    if next.retry_count < cur.max_retries {
-                        next.retry_count += 1;
-                        return self.execute(pack, wf, next, prior, now_ms);
-                    }
-                    target = cur.on_exhausted;
-                    reason = "retries_exhausted";
+                    next.retry_count = next.retry_count.saturating_add(1);
+                    return self.execute(pack, wf, next, prior, now_ms);
                 }
                 Target::Goto(j) => {
                     if j <= next.stage_idx {
                         next.loop_count = next.loop_count.saturating_add(1);
-                        if next.loop_count > wf.limits.max_loops {
-                            target = Target::Escalate;
-                            reason = "loop_budget_exhausted";
-                            continue;
-                        }
                     }
                     next.stage_idx = j;
                     next.retry_count = 0;
@@ -844,7 +793,7 @@ impl Engine {
         prior: Option<&StepReceipt>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        next.expires_at_ms = step_expiry(wf, next.run_started_ms, now_ms);
+        next.expires_at_ms = step_expiry(wf, now_ms);
         let directive = self.compile_directive(pack, wf, &next, prior, now_ms)?;
         let wm = directive.watermark_id.clone();
         let stage_id = directive.stage_id.clone();
@@ -880,12 +829,10 @@ impl Engine {
                 16
             )
         );
-        let wait_expires_at_ms = bounded_expiry(
-            wf.limits.effective_wait_ttl_ms(),
-            wf.limits.run_ttl_ms,
-            next.run_started_ms,
-            now_ms,
-        );
+        // Human waits never expire unfinished work; keep the wait token valid
+        // for the full high-water retention window so stale tokens cannot
+        // outlive their high-water mark.
+        let wait_expires_at_ms = now_ms.saturating_add(crate::store::DEFAULT_HIGH_WATER_TTL_MS);
         let action_key = if reason == "action_needs_approval" {
             stage.delivery_action.map(|a| a.action_key().to_string())
         } else {
@@ -909,9 +856,7 @@ impl Engine {
             );
         }
         set_flags(&mut next, FLAG_AWAITING_HUMAN);
-        // Keep the token decryptable until the run TTL so a late respond after
-        // `wait_expires_at_ms` resolves cleanly to a `wait_expired` halt.
-        next.expires_at_ms = next.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
+        next.expires_at_ms = wait_expires_at_ms;
         next.pending_wait = Some(PendingWait {
             wait_id: wait_id.clone(),
             kind,
@@ -940,36 +885,6 @@ impl Engine {
                 decision: Decision::AwaitHuman(directive),
             },
             next_stage_id: Some(stage_id),
-            watermark_ids: Vec::new(),
-        })
-    }
-
-    fn terminal_wait_expired(
-        &self,
-        mut next: RunClaims,
-        wf: &CompiledWorkflow,
-        message: &str,
-        now_ms: u64,
-    ) -> CoreResult<Advanced> {
-        let code = if next.is_v2() {
-            HaltCode::WaitExpired
-        } else {
-            HaltCode::RunExpired
-        };
-        set_flags(&mut next, FLAG_TERMINAL | FLAG_HALTED | FLAG_WAIT_EXPIRED);
-        next.pending_wait = None;
-        next.expires_at_ms = now_ms.saturating_add(wf.limits.run_ttl_ms);
-        Ok(Advanced {
-            response: NextStepResponse {
-                run_context: None,
-                protocol_version: next.protocol_version().into(),
-                run_token: self.tokens.seal(&next)?,
-                decision: Decision::Halt(HaltReason {
-                    code,
-                    message: message.into(),
-                }),
-            },
-            next_stage_id: None,
             watermark_ids: Vec::new(),
         })
     }
@@ -1004,9 +919,10 @@ impl Engine {
         let extra = if not_delivered { FLAG_NOT_DELIVERED } else { 0 };
         set_flags(&mut next, FLAG_TERMINAL | outcome_flag | extra);
         next.pending_wait = None;
-        // Terminal tokens double as child completion proofs: give the parent
-        // the full run budget to collect sibling results.
-        next.expires_at_ms = now_ms.saturating_add(wf.limits.run_ttl_ms);
+        // Terminal tokens double as child completion proofs: keep them valid
+        // for the per-token retention ceiling so the parent can collect sibling
+        // results.
+        next.expires_at_ms = now_ms.saturating_add(wf.limits.token_ttl_ms());
         let stage_id = wf.stages[next.stage_idx as usize].stage_id.clone();
         let decision = match outcome_flag {
             FLAG_COMPLETED => Decision::Complete(RunSummary {
@@ -1035,7 +951,7 @@ impl Engine {
                     "loop_budget_exhausted" => "The run exceeded its repair/review loop budget.",
                     "blocked" => "The step reported it is blocked and needs human input.",
                     "review_approval_unknown" => "Review approval is unknown (missing review_approved); explicit approval is required.",
-                    "aborted_by_human" => "The run was aborted by the user.",
+                    "aborted_by_human" => "The request was cancelled by the user.",
                     "max_workflow_depth" => "Sub-workflow depth limit reached.",
                     _ => "Human review required.",
                 }
@@ -1105,7 +1021,7 @@ impl Engine {
                 pending_children: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
-                expires_at_ms: step_expiry(child_wf, now_ms, now_ms),
+                expires_at_ms: step_expiry(child_wf, now_ms),
                 issue,
                 pool: parent.pool,
                 cell_id: parent.cell_id.clone(),
@@ -1126,8 +1042,9 @@ impl Engine {
             ids.push(child_id);
         }
         parent.pending_children = ids;
-        // The parent waits for its children: keep it alive for the run budget.
-        parent.expires_at_ms = parent.run_started_ms.saturating_add(wf.limits.run_ttl_ms);
+        // The parent waits for its children: keep it alive for the per-token
+        // retention ceiling.
+        parent.expires_at_ms = now_ms.saturating_add(wf.limits.token_ttl_ms());
         Ok(Advanced {
             response: NextStepResponse {
                 run_context: None,
@@ -1192,8 +1109,8 @@ impl Engine {
         let ctx = BriefContext {
             issue: &claims.issue,
             prior,
-            attempt: claims.retry_count + 1,
-            max_attempts: stage.max_retries + 1,
+            attempt: claims.retry_count.saturating_add(1),
+            max_attempts: 0,
             user_decisions: &claims.user_decisions,
         };
         let brief = compile_brief(
@@ -1577,13 +1494,8 @@ pub fn genesis_hash(run_id: &Uuid) -> [u8; 32] {
     genesis(run_id)
 }
 
-fn step_expiry(wf: &CompiledWorkflow, run_started_ms: u64, now_ms: u64) -> u64 {
-    bounded_expiry(
-        wf.limits.step_ttl_ms,
-        wf.limits.run_ttl_ms,
-        run_started_ms,
-        now_ms,
-    )
+fn step_expiry(wf: &CompiledWorkflow, now_ms: u64) -> u64 {
+    now_ms.saturating_add(wf.limits.step_ttl_ms)
 }
 
 fn finding(code: &str, message: &str) -> Finding {
@@ -1844,7 +1756,7 @@ fn human_wait_prompt(
             vec![
                 option("approve", "Approve and run it"),
                 option("deny", "Deny (use the fallback)"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
         "review_approval_unknown" => (
@@ -1854,7 +1766,7 @@ fn human_wait_prompt(
                 option("approve", "Approve and continue"),
                 option("request_changes", "Request changes"),
                 option("retry", "Re-run review"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
         "blocked" => (
@@ -1863,7 +1775,7 @@ fn human_wait_prompt(
             vec![
                 option("resume", "Continue with my guidance"),
                 option("retry", "Retry stage"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
         "retries_exhausted" => (
@@ -1871,7 +1783,7 @@ fn human_wait_prompt(
             format!("Stage '{stage_id}' did not succeed within its retry budget."),
             vec![
                 option("retry", "Grant another attempt"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
         "loop_budget_exhausted" => (
@@ -1879,7 +1791,7 @@ fn human_wait_prompt(
             format!("Stage '{stage_id}' exceeded the repair/review loop budget."),
             vec![
                 option("retry", "Allow one more loop"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
         _ => (
@@ -1888,7 +1800,7 @@ fn human_wait_prompt(
             vec![
                 option("resume", "Continue"),
                 option("retry", "Retry"),
-                option("abort", "Abort run"),
+                option("abort", "Cancel request"),
             ],
         ),
     }

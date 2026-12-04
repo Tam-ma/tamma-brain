@@ -163,7 +163,11 @@ impl BriefContext<'_> {
                 let _ = write!(out, "{}", self.attempt);
             }
             Var::MaxAttempts => {
-                let _ = write!(out, "{}", self.max_attempts);
+                if self.max_attempts == 0 {
+                    out.push_str("unlimited");
+                } else {
+                    let _ = write!(out, "{}", self.max_attempts);
+                }
             }
             Var::UserDecisions => write_ledger(out, self.user_decisions, "(none)"),
         }
@@ -263,15 +267,26 @@ pub fn compile_brief(
     ctx: &BriefContext<'_>,
 ) -> String {
     let mut out = String::with_capacity(1024 + ctx.issue.summary.len());
-    let _ = write!(
-        out,
-        "# Work order: {}\n\nRole: {} · Attempt {} of {}\nIssue: {}\n\n",
-        stage_title,
-        role_label(role),
-        ctx.attempt,
-        ctx.max_attempts,
-        sanitize_line(&ctx.issue.title, 256)
-    );
+    if ctx.max_attempts == 0 {
+        let _ = write!(
+            out,
+            "# Work order: {}\n\nRole: {} · Attempt {}\nIssue: {}\n\n",
+            stage_title,
+            role_label(role),
+            ctx.attempt,
+            sanitize_line(&ctx.issue.title, 256)
+        );
+    } else {
+        let _ = write!(
+            out,
+            "# Work order: {}\n\nRole: {} · Attempt {} of {}\nIssue: {}\n\n",
+            stage_title,
+            role_label(role),
+            ctx.attempt,
+            ctx.max_attempts,
+            sanitize_line(&ctx.issue.title, 256)
+        );
+    }
     template.render_into(&mut out, ctx);
     if !out.ends_with('\n') {
         out.push('\n');

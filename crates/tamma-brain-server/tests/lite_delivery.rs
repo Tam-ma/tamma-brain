@@ -169,14 +169,13 @@ async fn v1_clients_resume_like_elsa_and_never_wait() {
         .await;
     assert_eq!(run.apply(&r), "execute", "{}", r.body);
     assert_eq!(r.body["protocol_version"], "v1");
-    // After the resume window it halts with run_expired, not 409.
+    // Past the legacy 30-min window, resuming still continues the work.
     h.advance(31 * 60_000);
     let r = c
         .respond(json!({"run_token": run.run_token, "resume_state": "suspended"}))
         .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["decision"]["kind"], "halt");
-    assert_eq!(r.body["decision"]["body"]["code"], "run_expired");
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v1");
 }
 
 #[tokio::test]

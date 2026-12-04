@@ -45,7 +45,7 @@ use crate::{
     channel::LitePacks,
     http::{LiteRequest, LiteResponse},
     retention::RETENTION,
-    settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RUN_TTL_MS},
+    settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
     storage::SeatStorage,
 };
 
@@ -354,7 +354,7 @@ impl<S: SeatStorage> SeatService<S> {
         let opened = if resume {
             packs
                 .engine
-                .open_bound_for_resume(ctx, sealed, now, RUN_TTL_MS)
+                .open_bound_for_resume(ctx, sealed, now, RETENTION_MS)
         } else {
             packs.engine.open_bound(ctx, sealed, now)
         };

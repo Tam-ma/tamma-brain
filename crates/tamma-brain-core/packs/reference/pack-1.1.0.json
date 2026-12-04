@@ -43,12 +43,12 @@
       "min_protocol": 2,
       "entry": "clarify",
       "limits": {
-        "max_total_steps": 40,
-        "max_loops": 4,
-        "run_ttl_ms": 86400000,
+        "max_total_steps": 0,
+        "max_loops": 0,
+        "run_ttl_ms": 0,
         "step_ttl_ms": 7200000,
-        "wait_ttl_ms": 1800000,
-        "suspension_ttl_ms": 1800000
+        "wait_ttl_ms": 0,
+        "suspension_ttl_ms": 0
       },
       "gates": {
         "ambiguity": {
@@ -80,7 +80,7 @@
             "Clarification restates the goal in one paragraph",
             "Open questions are explicit or marked as none"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "plan"
@@ -109,7 +109,7 @@
             "Each step has a verification method",
             "Risks and rollback are stated"
           ],
-          "max_retries": 2,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "plan"
@@ -132,7 +132,7 @@
             "Change is limited to the planned scope",
             "New behaviour is covered by tests"
           ],
-          "max_retries": 2,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "patch"
@@ -220,12 +220,12 @@
           "role": "repairer",
           "tier": "balanced",
           "kind": "work",
-          "template": "Verification failed for: {{issue.title}}\n\nFailure report:\n{{prior.summary}}\n\nFix the root cause of the failures without weakening or deleting tests. Attempt {{attempt}} of {{max_attempts}}.",
+          "template": "Verification failed for: {{issue.title}}\n\nFailure report:\n{{prior.summary}}\n\nFix the root cause of the failures without weakening or deleting tests. Attempt {{attempt}}.",
           "acceptance_checks": [
             "Root cause is identified",
             "No tests were removed or weakened"
           ],
-          "max_retries": 2,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "patch"
@@ -249,7 +249,7 @@
             "Security-relevant code paths were examined",
             "review_approved is explicitly reported"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "review"
@@ -290,7 +290,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": {
             "goto": "open_pr"
@@ -317,7 +317,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": "complete",
           "on_fail": "retry",
@@ -342,7 +342,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": "complete",
           "on_fail": "retry",
@@ -364,12 +364,12 @@
       "min_protocol": 2,
       "entry": "reproduce",
       "limits": {
-        "max_total_steps": 20,
-        "max_loops": 3,
-        "run_ttl_ms": 43200000,
+        "max_total_steps": 0,
+        "max_loops": 0,
+        "run_ttl_ms": 0,
         "step_ttl_ms": 3600000,
-        "wait_ttl_ms": 1800000,
-        "suspension_ttl_ms": 1800000
+        "wait_ttl_ms": 0,
+        "suspension_ttl_ms": 0
       },
       "gates": {
         "ambiguity": {
@@ -400,7 +400,7 @@
           "acceptance_checks": [
             "A test fails for the reported reason"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "test_report"
@@ -423,7 +423,7 @@
             "Reproduction test passes",
             "No unrelated changes"
           ],
-          "max_retries": 2,
+          "max_retries": 0,
           "requires": {
             "documents": [
               "patch"
@@ -466,7 +466,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": "complete",
           "on_fail": "retry",
@@ -491,7 +491,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": {
             "goto": "open_pr"
@@ -516,7 +516,7 @@
           "acceptance_checks": [
             "action_key and action_outcome are reported for the requested action"
           ],
-          "max_retries": 1,
+          "max_retries": 0,
           "requires": {},
           "on_pass": "complete",
           "on_fail": "retry",
