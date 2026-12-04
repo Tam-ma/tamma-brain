@@ -29,6 +29,27 @@ const SCHEMA: &[&str] = &[
     // created before it need no migration; a run without a row here (one
     // started before this table existed) falls back to its last activity.
     "CREATE TABLE IF NOT EXISTS run_starts (run_id TEXT PRIMARY KEY, started REAL NOT NULL)",
+    // Monotonic last assigned event sequence per run (no event payload). Kept
+    // until HWM retention (`hwm_ms`, 48h > 47h event payload purge) so a later
+    // event (such as `run.finished`) never restarts at 1 and existing client
+    // `after_seq` cursors still observe it, while dead runs are pruned by alarm.
+    "CREATE TABLE IF NOT EXISTS run_event_seq (run_id TEXT PRIMARY KEY, seq REAL NOT NULL, at REAL NOT NULL)",
+    // Backfill existing runs on upgrade before any alarm purge can drop `runs`.
+    "INSERT OR IGNORE INTO run_event_seq (run_id, seq, at) SELECT run_id, n, at FROM runs",
+    // Single-statement atomic `(hwm, idem)` claim view + trigger: SQLite runs
+    // the entire `INSTEAD OF INSERT` trigger inside one implicit statement
+    // transaction, rolling back both `hwm` and `idem` on any conflict or error.
+    "CREATE VIEW IF NOT EXISTS idem_claim AS \
+     SELECT '' AS k, '' AS fp, '' AS body, 0.0 AS at, '' AS scope, 0.0 AS step_seq, 0.0 AS target_hwm WHERE 0",
+    "CREATE TRIGGER IF NOT EXISTS idem_claim_insert \
+     INSTEAD OF INSERT ON idem_claim \
+     BEGIN \
+       SELECT RAISE(ABORT, 'hwm_conflict') \
+       WHERE EXISTS (SELECT 1 FROM hwm WHERE scope = NEW.scope AND seq >= NEW.step_seq); \
+       INSERT INTO hwm (scope, seq, at) VALUES (NEW.scope, NEW.target_hwm, NEW.at) \
+       ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at; \
+       INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (NEW.k, NEW.fp, NEW.body, NEW.at); \
+     END",
 ];
 
 pub struct SqlSeatStorage {
@@ -212,24 +233,53 @@ impl SeatStorage for SqlSeatStorage {
             vec![s(scope), num(step_seq.into()), num(now_ms)],
         )
     }
+    fn idem_claim_step(
+        &self,
+        key: &str,
+        row: IdemRow,
+        scope: &str,
+        step_seq: u32,
+        target_hwm: u32,
+    ) -> bool {
+        let Ok(body) = String::from_utf8(row.body) else {
+            console_error!("idempotent body is not UTF-8; not cached");
+            return false;
+        };
+        self.exec(
+            "INSERT INTO idem_claim (k, fp, body, at, scope, step_seq, target_hwm) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                s(key),
+                s(&hex::encode(row.fingerprint)),
+                V::String(body),
+                num(row.stored_at_ms),
+                s(scope),
+                num(step_seq.into()),
+                num(target_hwm.into()),
+            ],
+        )
+    }
 
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
-        let n = match self
-            .first::<One<f64>>("SELECT n AS v FROM runs WHERE run_id = ?", vec![s(run_id)])
-        {
-            Ok(r) => r.map_or(0, |r| r.v as u32),
+        let n = match self.first::<One<Option<f64>>>(
+            "SELECT MAX(v) AS v FROM ( \
+               SELECT n AS v FROM runs WHERE run_id = ? \
+               UNION ALL SELECT seq AS v FROM run_event_seq WHERE run_id = ?)",
+            vec![s(run_id), s(run_id)],
+        ) {
+            Ok(r) => r.and_then(|o| o.v).map_or(0, |v| v as u32),
             Err(()) => return None,
         };
-        if n as usize >= MAX_RUN_EVENTS {
-            return None;
-        }
-        let seq = n + 1;
+        let seq = n.checked_add(1)?;
         let mut ev = event.clone();
         ev.seq = seq;
         let json = serde_json::to_string(&ev).ok()?;
         // Count first: if the event write then fails, the next append skips a
         // seq instead of overwriting one a reader may already have seen.
-        let ok = self.exec(
+        let mut ok = self.exec(
+            "INSERT OR REPLACE INTO run_event_seq (run_id, seq, at) VALUES (?, ?, ?)",
+            vec![s(run_id), num(seq.into()), num(now_ms)],
+        ) && self.exec(
             "INSERT OR REPLACE INTO runs (run_id, n, at) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), num(now_ms)],
         ) && self.exec(
@@ -239,6 +289,15 @@ impl SeatStorage for SqlSeatStorage {
             "INSERT INTO run_events (run_id, seq, ev) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), V::String(json)],
         );
+        // Bound stored rows to `MAX_RUN_EVENTS` while preserving `seq = 1`
+        // (`run.started`) and the latest events (including waits and `run.finished`).
+        if ok && seq > MAX_RUN_EVENTS as u32 {
+            let prune_through = seq - (MAX_RUN_EVENTS as u32 - 1);
+            ok = self.exec(
+                "DELETE FROM run_events WHERE run_id = ? AND seq > 1 AND seq <= ?",
+                vec![s(run_id), num(prune_through.into())],
+            );
+        }
         ok.then_some(seq)
     }
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent> {
@@ -295,6 +354,7 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM run_events", vec![])
             && self.exec("DELETE FROM runs", vec![])
             && self.exec("DELETE FROM run_starts", vec![])
+            && self.exec("DELETE FROM run_event_seq", vec![])
             && self.exec("DELETE FROM dpop", vec![])
             && self.exec(
                 // Keep the seat binding and a readable erase time; a corrupt
@@ -344,6 +404,7 @@ impl SeatStorage for SqlSeatStorage {
                 "DELETE FROM run_starts WHERE run_id NOT IN (SELECT run_id FROM runs)",
                 vec![],
             )
+            & self.exec("DELETE FROM run_event_seq WHERE at <= ?", vec![cut(r.hwm_ms)])
     }
 
     fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError> {
@@ -352,10 +413,12 @@ impl SeatStorage for SqlSeatStorage {
                SELECT MIN(r.at + ?, COALESCE(s.started, r.at) + ?) AS e \
                  FROM runs r LEFT JOIN run_starts s ON s.run_id = r.run_id \
                UNION ALL SELECT at + ? AS e FROM hwm \
+               UNION ALL SELECT at + ? AS e FROM run_event_seq \
                UNION ALL SELECT at + ? AS e FROM idem)",
             vec![
                 num(r.run_idle_ms),
                 num(r.run_max_age_ms),
+                num(r.hwm_ms),
                 num(r.hwm_ms),
                 num(r.idem_ttl_ms),
             ],

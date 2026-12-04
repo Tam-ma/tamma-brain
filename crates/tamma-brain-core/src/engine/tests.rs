@@ -245,56 +245,49 @@ fn repair_loop_and_review_revise_loop() {
 }
 
 #[test]
-fn missing_requirements_retry_then_escalate() {
+fn missing_requirements_retry_until_satisfied() {
     let e = engine();
     let (mut run, _) = start(&e, "issue-to-pr");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
-    // plan without plan document: retry ×2 then escalate.
-    let d = step(&e, &mut run, ok(&[Summary]));
-    match &d {
-        Decision::Execute(x) => {
-            assert_eq!(x.stage_id, "plan");
-            assert!(x.compiled_brief.contains("Attempt 2 of 3"));
+    // plan without plan document: keeps retrying past legacy max_retries until satisfied.
+    for attempt in 2..=6 {
+        let d = step(&e, &mut run, ok(&[Summary]));
+        match &d {
+            Decision::Execute(x) => {
+                assert_eq!(x.stage_id, "plan");
+                assert!(
+                    x.compiled_brief.contains(&format!("Attempt {attempt}\n")),
+                    "{}",
+                    x.compiled_brief
+                );
+            }
+            other => panic!("{}", kind(other)),
         }
-        other => panic!("{}", kind(other)),
     }
-    step(&e, &mut run, ok(&[Summary]));
-    match step(&e, &mut run, ok(&[Summary])) {
-        Decision::Escalate(x) => {
-            assert_eq!(x.reason_code, "retries_exhausted");
-            assert_eq!(x.stage_id, "plan");
-        }
-        other => panic!("{}", kind(&other)),
-    }
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
 }
 
 #[test]
-fn loop_budget_escalates() {
+fn repair_loops_continue_past_legacy_loop_budget() {
     let e = engine();
     let (mut run, _) = start(&e, "issue-to-pr");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
     step(&e, &mut run, ok(&[Plan]));
     step(&e, &mut run, ok(&[Patch]));
-    // verify ↔ repair ping-pong: each repair→verify is a backward edge.
-    let mut last = None;
-    for _ in 0..10 {
-        let d = step(&e, &mut run, failed());
-        if let Decision::Escalate(_) = d {
-            last = Some(d);
-            break;
-        }
-        let d = step(&e, &mut run, ok(&[Patch]));
-        if let Decision::Escalate(_) = d {
-            last = Some(d);
-            break;
-        }
+    // verify ↔ repair ping-pong: continues past 4+ backward edges until tests pass.
+    for _ in 0..8 {
+        assert_eq!(stage_of(&step(&e, &mut run, failed())), "repair");
+        assert_eq!(stage_of(&step(&e, &mut run, ok(&[Patch]))), "verify");
     }
-    match last {
-        Some(Decision::Escalate(x)) => assert_eq!(x.reason_code, "loop_budget_exhausted"),
-        other => panic!("{}", other.as_ref().map_or("none", kind)),
-    }
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert_eq!(claims.loop_count, 8);
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "review");
+    assert!(matches!(
+        step(&e, &mut run, ok(&[Review])),
+        Decision::Complete(_)
+    ));
 }
 
 #[test]
@@ -846,7 +839,7 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
 }
 
 #[test]
-fn run_and_step_budgets_halt() {
+fn run_and_step_budgets_never_halt_unfinished_work() {
     let e = engine();
     let (run, _) = start(&e, "issue-to-pr");
     let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
@@ -856,27 +849,22 @@ fn run_and_step_budgets_halt() {
         stage_id: run.stage.clone(),
         receipt: ok(&[DocumentKind::Summary]),
     };
-    // Past the run budget (token itself still valid in this direct call).
+    // Elapsed run time beyond 24 h (and 48 h) does not halt active work.
     let mut old = claims.clone();
-    old.run_started_ms = NOW - 86_400_001;
+    old.run_started_ms = NOW - 72 * 3_600_000;
     let out = e.advance(old, &req, NOW).expect("advance");
-    assert!(matches!(
-        out.response.decision,
-        Decision::Halt(HaltReason {
-            code: HaltCode::RunExpired,
-            ..
-        })
-    ));
+    assert_eq!(stage_of(&out.response.decision), "plan");
+    // Fresh step token is anchored to `now`, not `run_started_ms`.
+    let reopened = e
+        .open_bound(&auth(), &out.response.run_token, NOW + 60_000)
+        .expect("fresh token");
+    assert_eq!(reopened.step_seq, 2);
+
+    // 40+ total steps do not halt unfinished work.
     let mut many = claims;
-    many.total_steps = 39;
+    many.total_steps = 120;
     let out = e.advance(many, &req, NOW).expect("advance");
-    assert!(matches!(
-        out.response.decision,
-        Decision::Halt(HaltReason {
-            code: HaltCode::StepBudgetExhausted,
-            ..
-        })
-    ));
+    assert_eq!(stage_of(&out.response.decision), "plan");
 }
 
 #[test]
@@ -1147,9 +1135,27 @@ fn delivery_receipts_are_checked() {
     let mut keyless = ok(&[]);
     keyless.action_outcome = Some(ActionOutcome::Done);
     assert!(validate_receipt(&keyless).is_ok());
-    // No outcome at all is a failed attempt too; the retry budget then escalates.
+    // No outcome at all is a failed attempt too; on a deliver stage with a
+    // fallback (`on_denied: goto merge_local`), reaching max_retries opens the
+    // non-terminal human delivery fallback instead of dead-ending or halting.
     let wait = await_of(step(&e, &mut run, ok(&[])));
     assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    // Choosing retry grants another attempt on push, which can then succeed.
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("retry")),
+            &mut run,
+            NOW + 5
+        )),
+        "push"
+    );
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
 
     // action_outcome outside a deliver stage is rejected.
     let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
@@ -1238,17 +1244,13 @@ fn v1_runs_never_wait_and_resume_like_elsa() {
         }
         other => panic!("expected execute, got {}", kind(&other)),
     }
-    // After the window: run_expired, as Elsa cells answer v1 (not 409).
+    // Even past the legacy 30-min window, resuming still continues the work.
     let mut req = respond_req(&run, None, None);
     req.resume_state = Some(ResumeState::Suspended);
-    let d = respond(&e, req, &mut run, NOW + 60_000 + 1_800_000);
-    assert!(matches!(
-        d,
-        Decision::Halt(HaltReason {
-            code: HaltCode::RunExpired,
-            ..
-        })
-    ));
+    assert_eq!(
+        stage_of(&respond(&e, req, &mut run, NOW + 60_000 + 1_800_000)),
+        "reproduce"
+    );
 }
 
 #[test]
@@ -1291,11 +1293,11 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
 }
 
 #[test]
-fn expired_suspension_and_wait_halt_with_wait_expired() {
+fn suspension_and_human_wait_continue_past_legacy_windows() {
     let e = engine();
     let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
 
-    // Resume an interrupted run within the 30 min window.
+    // Resume an interrupted run after 1 min.
     let mut req = respond_req(&run, None, None);
     req.resume_state = Some(ResumeState::Interrupted);
     req.answer = Some("resuming after restart".into());
@@ -1304,39 +1306,56 @@ fn expired_suspension_and_wait_halt_with_wait_expired() {
         "clarify"
     );
 
-    // Resume a suspended run after the window → terminal wait_expired.
+    // Resume a suspended run after 3 hours (past legacy 30-min window) → still executes!
     let mut req = respond_req(&run, None, None);
     req.resume_state = Some(ResumeState::Suspended);
-    let d = respond(&e, req, &mut run, NOW + 60_000 + 1_800_000);
-    assert!(matches!(
-        d,
-        Decision::Halt(HaltReason {
-            code: HaltCode::WaitExpired,
-            ..
-        })
-    ));
-    let claims = e
-        .open_bound_for_resume(&auth(), &run.sealed, NOW + 60_000 + 1_800_001, 86_400_000)
-        .expect("open terminal");
-    assert!(claims.is_terminal());
+    assert_eq!(
+        stage_of(&respond(&e, req, &mut run, NOW + 60_000 + 3 * 3_600_000)),
+        "clarify"
+    );
 
-    // An expired human wait also halts with wait_expired.
+    // A human wait has no deadline (`expires_at_ms == 0`) and stays answerable
+    // past the old 30m wait TTL and 24h run TTL (up to HWM retention).
     let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run2, blocked));
-    let d = respond(
-        &e,
-        respond_req(&run2, Some(&wait.wait_id), Some("resume")),
-        &mut run2,
-        wait.expires_at_ms,
-    );
+    assert_eq!(wait.expires_at_ms, 0);
+    assert!(wait
+        .options
+        .iter()
+        .any(|o| o.id == "abort" && o.label == "Cancel request"));
+    let later = NOW + 36 * 3_600_000;
+    let claims = e.open_bound(&auth(), &run2.sealed, later).expect("open");
+    let out = e
+        .respond(
+            claims,
+            &respond_req(&run2, Some(&wait.wait_id), Some("resume")),
+            later,
+        )
+        .expect("respond");
+    assert_eq!(stage_of(&out.response.decision), "clarify");
+
+    // Once past the 48h HWM retention window from when the token was issued,
+    // stateless tokens are rejected so already-consumed or pre-cancel tokens
+    // can never replay after HWM eviction.
+    let wait_issued_at = e
+        .open_bound(&auth(), &run2.sealed, later)
+        .expect("open before expiry")
+        .issued_at_ms;
+    let past_hwm = wait_issued_at + crate::store::DEFAULT_HIGH_WATER_TTL_MS;
     assert!(matches!(
-        d,
-        Decision::Halt(HaltReason {
-            code: HaltCode::WaitExpired,
-            ..
-        })
+        e.open_bound(&auth(), &run2.sealed, past_hwm),
+        Err(CoreError::RunTokenExpired)
+    ));
+    assert!(matches!(
+        e.open_bound_for_resume(
+            &auth(),
+            &run2.sealed,
+            past_hwm,
+            crate::store::DEFAULT_HIGH_WATER_TTL_MS,
+        ),
+        Err(CoreError::RunTokenExpired)
     ));
 }
 
@@ -1469,24 +1488,27 @@ fn v1_missing_review_approved_keeps_retry_then_escalate() {
     );
     assert!(score_gate(&missing, true).0 < score_gate(&approved, true).0);
 
-    // First missing verdict: the review stage is retried.
-    assert_eq!(stage_of(&step(&e, &mut run, missing.clone())), "review");
-    // Retry budget spent: a terminal escalate (v1 never waits).
-    match step(&e, &mut run, missing) {
-        Decision::Escalate(x) => assert_eq!(x.reason_code, "retries_exhausted"),
-        other => panic!("expected escalate, got {}", kind(&other)),
+    // Missing verdict on v1 retries without waiting or halting on retries_exhausted.
+    for _ in 0..4 {
+        assert_eq!(stage_of(&step(&e, &mut run, missing.clone())), "review");
     }
+    assert!(matches!(
+        step(&e, &mut run, ok(&[Review])),
+        Decision::Complete(_)
+    ));
 }
 
 #[test]
 fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
-    // A push that keeps failing (e.g. no remote) must be able to reach the
-    // local-merge fallback, and then a clear `not_delivered`, not only `escalated`.
+    // A push that keeps failing (e.g. no remote) retries up to its recovery
+    // threshold, then opens the non-terminal human fallback (`use_fallback`)
+    // leading to local merge and then a clear `not_delivered`.
     let e = engine();
     let mut run = issue_to_pr_at_push(&e);
     assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
     let wait = await_of(step(&e, &mut run, failed()));
     assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
     let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(ids, ["retry", "use_fallback", "abort"]);
     assert_eq!(
@@ -1543,8 +1565,485 @@ fn use_fallback_is_not_offered_when_the_denied_route_escalates() {
         Watermarker::generate(),
     );
     let mut run = issue_to_pr_at_push(&e);
-    step(&e, &mut run, failed());
-    let wait = await_of(step(&e, &mut run, failed()));
+    // Without a non-escalating fallback, failed attempts keep retrying.
+    for _ in 0..3 {
+        assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
+    }
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    let wait = await_of(step(&e, &mut run, blocked));
     let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, ["retry", "abort"]);
+    assert_eq!(ids, ["resume", "retry", "abort"]);
+}
+
+#[test]
+fn repeated_failed_open_pull_request_reaches_local_merge_fallback() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    // First failure retries open_pr; second opens non-terminal fallback wait.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "open_pr");
+    let wait = await_of(step(&e, &mut run, failed()));
+    assert_eq!(wait.stage_id, "open_pr");
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("use_fallback")),
+            &mut run,
+            NOW + 10
+        )),
+        "merge_local"
+    );
+    let s = summary_of(step(&e, &mut run, act("merge", ActionOutcome::Done)));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+}
+
+#[test]
+fn non_terminal_on_exhausted_goto_recovery_is_followed() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    let wf = v["workflows"]
+        .as_array_mut()
+        .expect("wfs")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .expect("wf");
+    let implement = wf["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "implement")
+        .expect("implement");
+    implement["max_retries"] = 2.into();
+    implement["on_exhausted"] = serde_json::json!({"goto": "repair"});
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
+    // Two retries, then follows non-terminal `on_exhausted: goto repair`.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "implement");
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "implement");
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "repair");
+}
+
+#[test]
+fn max_retries_zero_with_on_exhausted_goto_follows_recovery_immediately() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    let wf = v["workflows"]
+        .as_array_mut()
+        .expect("wfs")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .expect("wf");
+    let implement = wf["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "implement")
+        .expect("implement");
+    implement["max_retries"] = 0.into();
+    implement["on_fail"] = "retry".into();
+    implement["on_exhausted"] = serde_json::json!({"goto": "repair"});
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
+    // With `max_retries = 0` and non-terminal `on_exhausted = goto repair`,
+    // the very first failure follows the recovery route instead of looping.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "repair");
+}
+
+#[test]
+fn long_running_parent_and_child_proofs_never_expire() {
+    let e = engine();
+    let (mut parent, spawn) = to_fanout(&e);
+    // Child 1 finishes after 1 hour; child 2 finishes after 4 days (96 hours).
+    let finish_at = |sp: &SubWorkflowSpawn, at: u64| -> ChildRunSummary {
+        let mut r = Run {
+            sealed: sp.child_run_token.clone(),
+            seq: sp.directive.step_seq,
+            stage: sp.directive.stage_id.clone(),
+        };
+        // Resume child if step token expired, then advance.
+        let claims = e
+            .open_bound_for_resume(&auth(), &r.sealed, at, 0)
+            .expect("resume open");
+        let mut resume_req = respond_req(&r, None, None);
+        resume_req.resume_state = Some(ResumeState::Suspended);
+        let resumed = e.respond(claims, &resume_req, at).expect("resume");
+        r.sealed = resumed.response.run_token;
+        if let Decision::Execute(d) = resumed.response.decision {
+            r.seq = d.step_seq;
+            r.stage = d.stage_id;
+        }
+        assert_eq!(
+            stage_of(&step_at(&e, &mut r, ok(&[DocumentKind::Patch]), at + 1)),
+            "check"
+        );
+        let d = step_at(&e, &mut r, ok(&[DocumentKind::TestReport]), at + 2);
+        assert!(matches!(d, Decision::Complete(_)));
+        ChildRunSummary {
+            child_run_id: sp.child_run_id.clone(),
+            outcome: ChildOutcome::Completed,
+            completion_proof: r.sealed,
+        }
+    };
+    // Child 1 finishes after 1 hour; child 2 finishes after 36 hours (past the
+    // old 24h run_ttl_ms, within the 48h HWM retention window).
+    let c1 = finish_at(&spawn.children[0], NOW + 3_600_000);
+    let c2 = finish_at(&spawn.children[1], NOW + 36 * 3_600_000);
+    // Parent fans in at 36+ hours with both child proofs intact.
+    let fan_in_at = NOW + 36 * 3_600_000 + 10;
+    let mut fan_in = ok(&[]);
+    fan_in.child_summaries = vec![c1, c2];
+    assert_eq!(
+        stage_of(&step_at(&e, &mut parent, fan_in, fan_in_at)),
+        "integrate"
+    );
+    assert!(matches!(
+        step_at(&e, &mut parent, ok(&[DocumentKind::Review]), fan_in_at + 1),
+        Decision::Complete(_)
+    ));
+}
+
+#[test]
+fn step_seq_overflow_is_rejected_and_steps_executed_tracks_past_u16_max() {
+    let e = engine();
+    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
+    claims.step_seq = u32::MAX;
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: u32::MAX,
+        stage_id: run.stage.clone(),
+        receipt: ok(&[DocumentKind::Plan]),
+    };
+    assert!(matches!(
+        e.advance(claims, &req, NOW + 1),
+        Err(CoreError::Conflict(_))
+    ));
+
+    // steps_executed reports > u16::MAX accurately via step_seq.
+    let mut run2 = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run2, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let mut claims = e.open_bound(&auth(), &run2.sealed, NOW + 1).expect("open");
+    claims.total_steps = u32::from(u16::MAX);
+    claims.step_seq = 70_000;
+    let req = NextStepRequest {
+        run_token: run2.sealed.clone(),
+        step_seq: 70_000,
+        stage_id: "open_pr".into(),
+        receipt: act("open_pull_request", ActionOutcome::Done),
+    };
+    let out = e.advance(claims, &req, NOW + 2).expect("complete");
+    let s = summary_of(out.response.decision);
+    assert_eq!(s.steps_executed, 70_000);
+}
+
+#[test]
+fn explicit_cancel_halts_active_run_and_rejects_already_finished() {
+    let e = engine();
+    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
+    let cancelled = e.cancel(claims, NOW + 1).expect("cancel");
+    assert!(matches!(
+        cancelled.response.decision,
+        Decision::Halt(HaltReason {
+            code: HaltCode::Cancelled,
+            ..
+        })
+    ));
+    let term_claims = e
+        .open_bound(&auth(), &cancelled.response.run_token, NOW + 2)
+        .expect("terminal token");
+    assert!(term_claims.is_terminal());
+    assert!(matches!(
+        e.cancel(term_claims, NOW + 3),
+        Err(CoreError::InstanceFinished)
+    ));
+}
+
+fn step_at(e: &Engine, run: &mut Run, receipt: StepReceipt, now: u64) -> Decision {
+    let claims = e.open_bound(&auth(), &run.sealed, now).expect("open");
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt,
+    };
+    let out = e.advance(claims, &req, now).expect("advance");
+    run.sealed = out.response.run_token.clone();
+    if let Decision::Execute(d) = &out.response.decision {
+        run.seq = d.step_seq;
+        run.stage = d.stage_id.clone();
+    }
+    out.response.decision
+}
+
+#[test]
+fn issue_to_pr_works_until_done_past_steps_loops_retries_and_time() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    let mut now = NOW;
+    let mut advance_clock = || {
+        now += 45 * 60_000; // 45 min per step (within 2h step_ttl_ms, crosses > 30h total)
+        now
+    };
+
+    // Clarify retries 4 times before succeeding.
+    for _ in 0..4 {
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "clarify");
+    }
+    let t = advance_clock();
+    assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Plan]), t)), "plan");
+    let t = advance_clock();
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[Plan]), t)),
+        "implement"
+    );
+
+    // 5 full review-revision rounds, each with multiple implement retries & verify/repair loops.
+    for _ in 0..5 {
+        for _ in 0..3 {
+            let t = advance_clock();
+            assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "implement");
+        }
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Patch]), t)), "verify");
+
+        for _ in 0..2 {
+            let t = advance_clock();
+            assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "repair");
+            let t = advance_clock();
+            assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "repair");
+            let t = advance_clock();
+            assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Patch]), t)), "verify");
+        }
+        let t = advance_clock();
+        assert_eq!(
+            stage_of(&step_at(&e, &mut run, ok(&[TestReport]), t)),
+            "review"
+        );
+        let mut revise = ok(&[Review]);
+        revise.review_approved = Some(false);
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, revise, t)), "implement");
+    }
+
+    // Final pass through implement -> verify -> review -> push -> open_pr -> complete.
+    let t = advance_clock();
+    assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Patch]), t)), "verify");
+    let t = advance_clock();
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[TestReport]), t)),
+        "review"
+    );
+    let t = advance_clock();
+    assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Review]), t)), "push");
+    let t = advance_clock();
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, act("push", ActionOutcome::Done), t)),
+        "open_pr"
+    );
+    let t = advance_clock();
+    let s = summary_of(step_at(
+        &e,
+        &mut run,
+        act("open_pull_request", ActionOutcome::Done),
+        t,
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+    assert!(
+        s.steps_executed > 60,
+        "expected > 60 steps, got {}",
+        s.steps_executed
+    );
+    assert!(
+        now - NOW > 36 * 3_600_000,
+        "expected > 36 hours total run duration"
+    );
+}
+
+#[test]
+fn bugfix_fast_works_until_done_past_steps_loops_retries_and_time() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "bugfix-fast", Some("v2"));
+    use DocumentKind::*;
+    let mut now = NOW;
+    let mut advance_clock = || {
+        now += 30 * 60_000; // 30 min per step (within 1h step_ttl_ms, crosses > 24h total)
+        now
+    };
+
+    // Reproduce retries 4 times before succeeding.
+    for _ in 0..4 {
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "reproduce");
+    }
+    let t = advance_clock();
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[TestReport]), t)),
+        "fix"
+    );
+
+    // 10 fix/check loops with 3 fix retries per loop (> 50 steps total, > 24h elapsed).
+    for _ in 0..10 {
+        for _ in 0..3 {
+            let t = advance_clock();
+            assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "fix");
+        }
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Patch]), t)), "check");
+        let t = advance_clock();
+        assert_eq!(stage_of(&step_at(&e, &mut run, failed(), t)), "fix");
+    }
+
+    let t = advance_clock();
+    assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Patch]), t)), "check");
+    let t = advance_clock();
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[TestReport]), t)),
+        "merge_local"
+    );
+    let t = advance_clock();
+    let s = summary_of(step_at(&e, &mut run, act("merge", ActionOutcome::Done), t));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+    assert!(
+        s.steps_executed > 50,
+        "expected > 50 steps, got {}",
+        s.steps_executed
+    );
+    assert!(
+        now - NOW > 24 * 3_600_000,
+        "expected > 24 hours total run duration"
+    );
+}
+
+#[test]
+fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
+    // Mirrors the already-signed production R2 reference@1.1.0 bundle, which
+    // still carries finite numeric caps in its signed JSON.
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    for wf in v["workflows"].as_array_mut().expect("wfs") {
+        wf["limits"]["max_total_steps"] = 20.into();
+        wf["limits"]["max_loops"] = 2.into();
+        wf["limits"]["run_ttl_ms"] = 86_400_000u64.into();
+        wf["limits"]["wait_ttl_ms"] = 1_800_000u64.into();
+        wf["limits"]["suspension_ttl_ms"] = 1_800_000u64.into();
+        for st in wf["stages"].as_array_mut().expect("stages") {
+            if st["kind"] != "verify" {
+                st["max_retries"] = 1.into();
+            }
+        }
+    }
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    let mut now = NOW;
+    // Past 24h run_ttl_ms, 20 max_total_steps, 2 max_loops, and 1 max_retries.
+    for _ in 0..3 {
+        now += 60 * 60_000;
+        assert_eq!(stage_of(&step_at(&e, &mut run, failed(), now)), "clarify");
+    }
+    now += 60 * 60_000;
+    assert_eq!(stage_of(&step_at(&e, &mut run, ok(&[Plan]), now)), "plan");
+    now += 60 * 60_000;
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[Plan]), now)),
+        "implement"
+    );
+    now += 60 * 60_000;
+    assert_eq!(
+        stage_of(&step_at(&e, &mut run, ok(&[Patch]), now)),
+        "verify"
+    );
+    for _ in 0..12 {
+        now += 60 * 60_000;
+        assert_eq!(stage_of(&step_at(&e, &mut run, failed(), now)), "repair");
+        now += 60 * 60_000;
+        assert_eq!(
+            stage_of(&step_at(&e, &mut run, ok(&[Patch]), now)),
+            "verify"
+        );
+    }
+    assert!(now - NOW > 24 * 3_600_000);
+
+    // Suspended resume past the old 1h step TTL and 24h run TTL (within 48h HWM)
+    // refreshes `issued_at_ms` so active work continues unboundedly past 72h total.
+    let resume_at = now + 36 * 3_600_000;
+    let claims = e
+        .open_bound_for_resume(
+            &auth(),
+            &run.sealed,
+            resume_at,
+            crate::store::DEFAULT_HIGH_WATER_TTL_MS,
+        )
+        .expect("resume open");
+    let mut rreq = respond_req(&run, None, None);
+    rreq.resume_state = Some(ResumeState::Suspended);
+    let out = e.respond(claims, &rreq, resume_at).expect("resume");
+    run.sealed = out.response.run_token.clone();
+    if let Decision::Execute(d) = &out.response.decision {
+        run.seq = d.step_seq;
+        run.stage = d.stage_id.clone();
+    }
+    assert_eq!(stage_of(&out.response.decision), "verify");
+    assert!(resume_at - NOW > 60 * 3_600_000);
+
+    // Normal single-step token still expires after step_ttl_ms on `open_bound`.
+    assert!(matches!(
+        e.open_bound(&auth(), &run.sealed, resume_at + 7_200_000 + 1),
+        Err(CoreError::RunTokenExpired)
+    ));
+
+    // Explicit human cancel ("abort") still stops cleanly after a 36h wait
+    // (total elapsed > 96h across active steps + pauses).
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
+    let wait = await_of(step_at(&e, &mut run, blocked, resume_at + 1_000));
+    assert_eq!(wait.expires_at_ms, 0);
+    let cancel_at = resume_at + 36 * 3_600_000;
+    let claims = e.open_bound(&auth(), &run.sealed, cancel_at).expect("open");
+    let out = e
+        .respond(
+            claims,
+            &respond_req(&run, Some(&wait.wait_id), Some("abort")),
+            cancel_at,
+        )
+        .expect("cancel");
+    match out.response.decision {
+        Decision::Escalate(x) => assert_eq!(x.reason_code, "aborted_by_human"),
+        other => panic!("expected escalate, got {}", kind(&other)),
+    }
 }

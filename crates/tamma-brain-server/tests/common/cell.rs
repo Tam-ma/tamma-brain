@@ -106,6 +106,8 @@ struct Inner {
     fail_with: AtomicU16,
     /// When set, the next owner cancel answers with this decision.
     cancel_reply: Mutex<Option<InternalCellDecision>>,
+    /// When set, the next `next-step` answers with this decision.
+    next_reply: Mutex<Option<InternalCellDecision>>,
 }
 
 #[derive(Clone)]
@@ -130,6 +132,7 @@ impl MockCell {
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
             cancel_reply: Mutex::new(None),
+            next_reply: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -182,6 +185,16 @@ impl MockCell {
     /// ended some other way, or a misbehaving cell).
     pub fn cancel_next_with(&self, decision: InternalCellDecision) {
         *self.inner.cancel_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// The next `next-step` answers with `decision`.
+    pub fn next_step_with(&self, decision: InternalCellDecision) {
+        *self.inner.next_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// Drop every stored workflow instance, simulating cell retention pruning.
+    pub fn prune_instances(&self) {
+        self.inner.instances.lock().expect("lock").clear();
     }
 
     /// Every instance id and bookmark this cell has issued.
@@ -485,10 +498,28 @@ async fn next(
         .get(&req.elsa_instance_id)
         .cloned()
     else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     };
     if inst.finished || inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
         return StatusCode::CONFLICT.into_response();
+    }
+    if let Some(d) = inner.next_reply.lock().expect("lock").take() {
+        let bm = advance_bookmark(inner, &req.elsa_instance_id, &inst.stage);
+        if let InternalCellDecision::AwaitHuman(ref w) = d {
+            if let Some(i) = inner
+                .instances
+                .lock()
+                .expect("lock")
+                .get_mut(&req.elsa_instance_id)
+            {
+                i.pending_wait = Some(w.wait_id.clone());
+            }
+        }
+        return respond(req.elsa_instance_id, bm, d);
     }
     // The gateway must never forward raw completion proofs.
     if !req.receipt.child_summaries.is_empty() {
@@ -857,7 +888,11 @@ async fn respond_wait(
         .get(&req.elsa_instance_id)
         .cloned()
     else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     };
     if inst.bookmark != req.bookmark_token {
         return StatusCode::CONFLICT.into_response();
@@ -993,7 +1028,11 @@ async fn get_events(
         .get(&req.elsa_instance_id)
         .cloned()
     else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     };
     let events = inst
         .events
@@ -1080,7 +1119,11 @@ async fn cancel(
     }
     let mut m = inner.instances.lock().expect("lock");
     let Some(i) = m.get(&req.elsa_instance_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     };
     // A child is owned by its parent's seat; the gateway assigns child
     // run ids, so only a root's run id is checked here.

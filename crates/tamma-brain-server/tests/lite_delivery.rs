@@ -169,14 +169,13 @@ async fn v1_clients_resume_like_elsa_and_never_wait() {
         .await;
     assert_eq!(run.apply(&r), "execute", "{}", r.body);
     assert_eq!(r.body["protocol_version"], "v1");
-    // After the resume window it halts with run_expired, not 409.
+    // Past the legacy 30-min window, resuming still continues the work.
     h.advance(31 * 60_000);
     let r = c
         .respond(json!({"run_token": run.run_token, "resume_state": "suspended"}))
         .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["decision"]["kind"], "halt");
-    assert_eq!(r.body["decision"]["body"]["code"], "run_expired");
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v1");
 }
 
 #[tokio::test]
@@ -202,4 +201,116 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
             .purge_expired(t0 + RUN_DATA_RETENTION_MS + 30_000),
         1
     );
+}
+
+#[tokio::test]
+async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
+    let h = Harness::new();
+    let c = h.client("tenant-a", "seat-1").await;
+    let s = c.start_v2("issue-to-pr").await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let run = Cursor::from_start(&s);
+
+    // Cancel an active in-flight run outside any human wait.
+    let cancelled = c
+        .post("/v1/workflows/cancel", json!({"run_token": run.run_token}))
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert_eq!(cancelled.body["decision"]["kind"], "halt");
+    assert_eq!(cancelled.body["decision"]["body"]["code"], "cancelled");
+
+    // Pre-cancel token can no longer advance or resume.
+    let stale_next = c
+        .next(&run.run_token, run.step_seq, &run.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(
+        stale_next.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_next.body
+    );
+
+    // Calling cancel with the terminal token returns 409 instance_finished.
+    let again = c
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": cancelled.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(again.body["code"], "instance_finished");
+
+    // Event feed records run.finished for the cancelled run.
+    let ev = c.events(&cancelled.body["run_token"], 0).await;
+    assert_eq!(ev.status, StatusCode::OK, "{}", ev.body);
+    assert_eq!(
+        kinds(&ev.body).last().map(String::as_str),
+        Some("run.finished")
+    );
+    let event_count_after_cancel = ev.body["events"].as_array().expect("events").len();
+
+    // Even after advancing past 48h HWM retention and purging expired HWM
+    // entries, the pre-cancel token can NEVER revive the cancelled run.
+    let purge_at = h.now() + tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS + 1;
+    h.state.idem.purge_expired(purge_at);
+    h.advance(tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS + 1);
+    let c = c.refreshed();
+    let zombie = c
+        .respond(json!({
+            "run_token": run.run_token,
+            "resume_state": "suspended",
+        }))
+        .await;
+    assert_eq!(zombie.status, StatusCode::UNAUTHORIZED, "{}", zombie.body);
+    assert_eq!(zombie.body["code"], "run_token_expired", "{}", zombie.body);
+
+    // Racing `/cancel` against `/next-step` on the same `(run_id, step_seq)`:
+    // at most one operation wins and NO events are written for the loser.
+    let s2 = c.start_v2("issue-to-pr").await;
+    assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
+    let run2 = Cursor::from_start(&s2);
+    let (res_cancel, res_next) = tokio::join!(
+        c.post("/v1/workflows/cancel", json!({"run_token": run2.run_token})),
+        c.next(
+            &run2.run_token,
+            run2.step_seq,
+            &run2.stage,
+            receipt(&["plan"])
+        ),
+    );
+    let statuses = [res_cancel.status, res_next.status];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "exactly one of cancel/next-step may win: cancel={} next={}",
+        res_cancel.body,
+        res_next.body
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "the losing op must get 409 Conflict: cancel={} next={}",
+        res_cancel.body,
+        res_next.body
+    );
+    let winner_tok = if res_cancel.status == StatusCode::OK {
+        &res_cancel.body["run_token"]
+    } else {
+        &res_next.body["run_token"]
+    };
+    let ev2 = c.events(winner_tok, 0).await;
+    assert_eq!(ev2.status, StatusCode::OK, "{}", ev2.body);
+    let k2 = kinds(&ev2.body);
+    // `on_start` records `run.started` + initial `stage.changed`. Only the
+    // single winning operation appends its event (`run.finished` or a second
+    // `stage.changed`); the losing op writes zero events.
+    if res_cancel.status == StatusCode::OK {
+        assert_eq!(k2, vec!["run.started", "stage.changed", "run.finished"]);
+    } else {
+        assert_eq!(k2, vec!["run.started", "stage.changed", "stage.changed"]);
+    }
+    let _ = event_count_after_cancel;
 }

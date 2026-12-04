@@ -141,6 +141,18 @@ pub fn on_respond(
     out
 }
 
+/// Events for a successful `cancel`.
+pub fn on_cancel(
+    run_id: &str,
+    from_stage: &str,
+    adv: &Advanced,
+    now_ms: u64,
+) -> Vec<RunScopedEvent> {
+    let mut out = Vec::new();
+    decision_events(&mut out, run_id, from_stage, adv, now_ms);
+    out
+}
+
 fn stage_changed(out: &mut Vec<RunScopedEvent>, run_id: &str, from: &str, to: &str, now_ms: u64) {
     if from != to {
         out.push((

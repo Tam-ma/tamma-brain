@@ -208,7 +208,8 @@ mod tests {
         );
         assert!(st.events_after("old", 0).is_empty());
         assert_eq!(st.events_after("new", 0).len(), 1);
-        // Then the high-water mark, then the new run, then nothing.
+        // Then the high-water mark and old sequence counter, then the new run
+        // at 47h, then its sequence counter at 48h, then nothing.
         assert_eq!(
             on_alarm(&st, RETENTION_MS),
             AlarmAction::SetAt(10 * H + RUN_DATA_RETENTION_MS)
@@ -216,9 +217,42 @@ mod tests {
         assert_eq!(st.hwm_get("scope"), None);
         assert_eq!(
             on_alarm(&st, 10 * H + RUN_DATA_RETENTION_MS),
-            AlarmAction::Clear
+            AlarmAction::SetAt(10 * H + RETENTION_MS)
         );
         assert!(st.events_after("new", 0).is_empty());
+        assert_eq!(on_alarm(&st, 10 * H + RETENTION_MS), AlarmAction::Clear);
+    }
+
+    #[test]
+    fn sequence_counter_survives_47h_purge_and_is_pruned_at_48h() {
+        let st = MemSeatStorage::default();
+        assert_eq!(st.event_append("r1", &ev(), 1_000), Some(1));
+        assert_eq!(st.event_append("r1", &ev(), 2_000), Some(2));
+        // 47h alarm purges event payloads, keeps sequence counter until 48h.
+        assert_eq!(
+            on_alarm(&st, 2_000 + RUN_DATA_RETENTION_MS),
+            AlarmAction::SetAt(2_000 + RETENTION_MS)
+        );
+        assert!(st.events_after("r1", 0).is_empty());
+        // Appending within the 48h window continues monotonically at seq 3.
+        let t_fin = 2_000 + RUN_DATA_RETENTION_MS + 10_000;
+        assert_eq!(st.event_append("r1", &ev(), t_fin), Some(3));
+        let seen = st.events_after("r1", 2);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].seq, 3);
+        // Once idle past 48h from the last event, both payload and sequence
+        // counter are pruned and the alarm clears cleanly.
+        assert_eq!(
+            on_alarm(&st, t_fin + RUN_DATA_RETENTION_MS),
+            AlarmAction::SetAt(t_fin + RETENTION_MS)
+        );
+        assert_eq!(on_alarm(&st, t_fin + RETENTION_MS), AlarmAction::Clear);
+        assert_eq!(st.next_expiry(&RETENTION), Ok(None));
+        // A fresh append after 48h GC starts clean at 1 (no leaked row).
+        assert_eq!(
+            st.event_append("r1", &ev(), t_fin + RETENTION_MS + 1),
+            Some(1)
+        );
     }
 
     #[test]

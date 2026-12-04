@@ -23,6 +23,144 @@ fn contract_in_process_across_many_instances() {
     run_contract(&t, &t.fixture.keys);
 }
 
+#[test]
+fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
+    use serde_json::json;
+    use tamma_brain_lite::SeatStorage;
+    use tamma_brain_protocol::limits::MAX_RUN_EVENTS;
+
+    let t = InProcess::new(Fixture::new(), 2);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-wud", "seat-1");
+    assert_eq!(s.register().status, 201);
+
+    // 1. Explicit `/v1/workflows/cancel` stops an active in-flight Lite run
+    //    outside any human wait, replays idempotently, and blocks pre-cancel tokens.
+    let start = s.start_v2("issue-to-pr");
+    let run = Cursor::from_start(&start);
+    let c1 = s.post("/v1/workflows/cancel", json!({"run_token": run.run_token}));
+    assert_eq!(c1.status, 200, "{}", c1.body);
+    assert_eq!(c1.body["decision"]["kind"], "halt");
+    assert_eq!(c1.body["decision"]["body"]["code"], "cancelled");
+    let c2 = s.post("/v1/workflows/cancel", json!({"run_token": run.run_token}));
+    assert_eq!(c2.status, 200);
+    assert!(c2.replay);
+    let stale = s.next(&run, receipt(&["plan"]));
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    let ev = s.events(&c1.body["run_token"], 0);
+    assert_eq!(ev.status, 200, "{}", ev.body);
+    assert_eq!(
+        event_kinds(&ev.body).last().map(String::as_str),
+        Some("run.finished")
+    );
+
+    // 2. Suspended run resumes past the old 1h step TTL and 24h run TTL
+    //    (within the 48h HWM retention window), and pre-cancel tokens NEVER
+    //    revive a cancelled run even after the 48h HWM record is evicted.
+    let start2 = s.start_v2("bugfix-fast");
+    let mut run2 = Cursor::from_start(&start2);
+    t.advance(36 * 3_600_000);
+    s.refresh(k);
+    let resumed = s.respond(json!({
+        "run_token": run2.run_token,
+        "resume_state": "suspended",
+    }));
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert_eq!(run2.apply(&resumed), "execute");
+    assert_eq!(run2.stage, "reproduce");
+
+    // Advance past 48h HWM retention and fire retention alarms so HWM is
+    // evicted; submitting the pre-cancel token from `run` (cancelled above)
+    // must be rejected as expired, NEVER reviving a zombie run!
+    t.advance(49 * 3_600_000);
+    t.fire_alarms();
+    s.refresh(k);
+    let zombie = s.respond(json!({
+        "run_token": run.run_token,
+        "resume_state": "suspended",
+    }));
+    assert_eq!(zombie.status, 401, "{}", zombie.body);
+    assert_eq!(zombie.body["code"], "run_token_expired", "{}", zombie.body);
+
+    // 3. Event storage retains earliest + latest events past MAX_RUN_EVENTS
+    //    AND keeps monotonic sequence across retention purges so existing
+    //    `after_seq` cursors still see `run.finished`.
+    let st = t.storage("tenant-wud/seat-1");
+    let long_id = "run-long-events";
+    let mk_ev = |kind: &str| -> tamma_brain_protocol::RunEvent {
+        serde_json::from_value(json!({"seq": 0, "at_ms": 0, "kind": kind})).expect("ev")
+    };
+    assert_eq!(st.event_append(long_id, &mk_ev("run.started"), 1), Some(1));
+    for i in 2..=300u32 {
+        let kind = if i == 300 {
+            "run.finished"
+        } else {
+            "stage.changed"
+        };
+        assert_eq!(
+            st.event_append(long_id, &mk_ev(kind), u64::from(i)),
+            Some(i)
+        );
+    }
+    let all = st.events_after(long_id, 0);
+    assert_eq!(all.len(), MAX_RUN_EVENTS);
+    assert_eq!(all.first().expect("first").seq, 1);
+    assert_eq!(all.first().expect("first").kind, "run.started");
+    assert_eq!(all.last().expect("last").seq, 300);
+    assert_eq!(all.last().expect("last").kind, "run.finished");
+    let tail: Vec<u32> = st
+        .events_after(long_id, 297)
+        .into_iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(tail, vec![298, 299, 300]);
+
+    // After retention purge deletes the old event rows, a later `run.finished`
+    // continues monotonically at seq 301 so a client holding `after_seq = 300`
+    // still observes it.
+    assert!(st.purge(
+        300 + tamma_brain_lite::retention::RETENTION.run_idle_ms + 1,
+        &tamma_brain_lite::retention::RETENTION
+    ));
+    assert!(st.events_after(long_id, 0).is_empty());
+    let post_purge_seq = st.event_append(
+        long_id,
+        &mk_ev("run.finished"),
+        300 + tamma_brain_lite::retention::RETENTION.run_idle_ms + 10,
+    );
+    assert_eq!(post_purge_seq, Some(301));
+    let seen = st.events_after(long_id, 300);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].seq, 301);
+    assert_eq!(seen[0].kind, "run.finished");
+
+    // 4. Atomic Lite `(hwm, idem)` claim: a competing op on an already-claimed
+    //    step fails atomically and leaves no cached entry behind.
+    let idem = tamma_brain_lite::adapters::SeatIdempotency::new(st.clone(), 60_000);
+    use tamma_brain_core::store::{IdemKey, IdemOutcome, IdempotencyStore, Op};
+    let scope = [0x42; 16];
+    let k_cancel = IdemKey {
+        scope,
+        step_seq: 3,
+        op: Op::Cancel,
+    };
+    let k_respond = IdemKey {
+        scope,
+        step_seq: 3,
+        op: Op::Respond,
+    };
+    assert_eq!(
+        idem.store(k_cancel, [1; 32], std::sync::Arc::from(&b"cancel"[..]), 100),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        idem.store(k_respond, [2; 32], std::sync::Arc::from(&b"resp"[..]), 101),
+        IdemOutcome::Conflict
+    );
+    assert_eq!(idem.lookup(&k_respond, &[2; 32], 101), IdemOutcome::Miss);
+    assert_eq!(idem.high_water(&scope), Some(u32::MAX));
+}
+
 /// Run the contract against a deployed Lite Worker.
 ///
 /// ```text

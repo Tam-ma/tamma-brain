@@ -57,6 +57,18 @@ pub trait SeatStorage: Send + Sync + 'static {
     fn hwm_get(&self, scope: &str) -> Option<u32>;
     /// `false` if the mark could not be written.
     fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool;
+    /// Atomically verify `hwm(scope) < step_seq`, advance `hwm(scope)` to
+    /// `max(current, target_hwm)`, and cache `row` under `key`. Returns `true`
+    /// iff both writes succeeded together; on any conflict or storage error
+    /// neither `hwm` nor `idem` is modified.
+    fn idem_claim_step(
+        &self,
+        key: &str,
+        row: IdemRow,
+        scope: &str,
+        step_seq: u32,
+        target_hwm: u32,
+    ) -> bool;
 
     /// Append a run event, assigning the next `seq` (1-based). Events past
     /// `MAX_RUN_EVENTS` for a run are dropped (`None`). The first event of a
@@ -109,12 +121,14 @@ struct MemInner {
     idem: HashMap<String, IdemRow>,
     hwm: HashMap<String, (u32, u64)>,
     runs: HashMap<String, MemRun>,
+    run_last_seq: HashMap<String, (u32, u64)>,
     meta: HashMap<String, String>,
 }
 
 struct MemRun {
     started_ms: u64,
     updated_ms: u64,
+    next_seq: u32,
     events: Vec<RunEvent>,
 }
 
@@ -200,21 +214,51 @@ impl SeatStorage for MemSeatStorage {
         });
         true
     }
+    fn idem_claim_step(
+        &self,
+        key: &str,
+        row: IdemRow,
+        scope: &str,
+        step_seq: u32,
+        target_hwm: u32,
+    ) -> bool {
+        self.with(|m| {
+            if m.hwm.get(scope).is_some_and(|h| h.0 >= step_seq) {
+                return false;
+            }
+            let now_ms = row.stored_at_ms;
+            let h = m
+                .hwm
+                .entry(scope.to_string())
+                .or_insert((target_hwm, now_ms));
+            h.0 = h.0.max(target_hwm);
+            h.1 = now_ms;
+            m.idem.insert(key.to_string(), row);
+            true
+        })
+    }
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
         self.with(|m| {
+            let prev_seq = m.run_last_seq.get(run_id).map_or(0, |s| s.0);
             let run = m.runs.entry(run_id.to_string()).or_insert_with(|| MemRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
+                next_seq: prev_seq,
                 events: Vec::new(),
             });
             run.updated_ms = now_ms;
-            if run.events.len() >= MAX_RUN_EVENTS {
-                return None;
-            }
+            let seq = run.next_seq.max(prev_seq).checked_add(1)?;
+            run.next_seq = seq;
+            m.run_last_seq.insert(run_id.to_string(), (seq, now_ms));
             let mut ev = event.clone();
-            ev.seq = run.events.len() as u32 + 1;
+            ev.seq = seq;
+            if run.events.len() >= MAX_RUN_EVENTS {
+                // Keep the earliest retained event (index 0) and evict the oldest
+                // intermediate event so later waits and `run.finished` stay visible.
+                run.events.remove(1);
+            }
             run.events.push(ev);
-            Some(run.events.len() as u32)
+            Some(seq)
         })
     }
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent> {
@@ -252,6 +296,7 @@ impl SeatStorage for MemSeatStorage {
             m.idem.clear();
             m.hwm.clear();
             m.runs.clear();
+            m.run_last_seq.clear();
             // A repeated erase keeps the first erase time (never later), if
             // it is readable; a corrupt one is replaced.
             let first = m
@@ -277,6 +322,8 @@ impl SeatStorage for MemSeatStorage {
                 .retain(|_, i| i.stored_at_ms.saturating_add(r.idem_ttl_ms) > now_ms);
             m.hwm.retain(|_, h| h.1.saturating_add(r.hwm_ms) > now_ms);
             m.runs.retain(|_, run| run_expiry(run, r) > now_ms);
+            m.run_last_seq
+                .retain(|_, s| s.1.saturating_add(r.hwm_ms) > now_ms);
         });
         true
     }
@@ -288,7 +335,11 @@ impl SeatStorage for MemSeatStorage {
                 .map(|i| i.stored_at_ms.saturating_add(r.idem_ttl_ms));
             let hwm = m.hwm.values().map(|h| h.1.saturating_add(r.hwm_ms));
             let runs = m.runs.values().map(|run| run_expiry(run, r));
-            idem.chain(hwm).chain(runs).min()
+            let seqs = m
+                .run_last_seq
+                .values()
+                .map(|s| s.1.saturating_add(r.hwm_ms));
+            idem.chain(hwm).chain(runs).chain(seqs).min()
         }))
     }
 }

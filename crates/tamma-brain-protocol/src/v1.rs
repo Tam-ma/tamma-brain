@@ -1174,6 +1174,8 @@ pub enum ErrorCode {
     CellUpstreamError,
     /// `cancel`: the run has already finished. HTTP 409.
     InstanceFinished,
+    /// Upstream workflow instance was pruned or does not exist. HTTP 404.
+    UnknownInstance,
     /// Unused since child runs became cancellable (Tamma #633); kept so
     /// older clients still parse it. HTTP 409.
     NotARoot,

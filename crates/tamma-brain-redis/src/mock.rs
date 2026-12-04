@@ -582,18 +582,26 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
-                let mut v = a(0)?.clone();
-                v.extend_from_slice(a(1)?);
-                db.set_str(k(0)?, v, Some(num(2)? as u64));
                 if a(4)?.as_slice() == b"1" {
                     let seq = num(3)?;
                     let cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    if cur >= seq {
+                        return Ok(Reply::Array(vec![Reply::Int(2)]));
+                    }
+                    let next_hwm = num(6)?.max(seq);
+                    let mut v = a(0)?.clone();
+                    v.extend_from_slice(a(1)?);
+                    db.set_str(k(0)?, v, Some(num(2)? as u64));
                     db.set_str(
                         k(1)?,
-                        seq.max(cur).to_string().into_bytes(),
+                        next_hwm.to_string().into_bytes(),
                         Some(num(5)? as u64),
                     );
+                    return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
+                let mut v = a(0)?.clone();
+                v.extend_from_slice(a(1)?);
+                db.set_str(k(0)?, v, Some(num(2)? as u64));
                 Ok(Reply::Array(vec![Reply::Int(0)]))
             }
             ScriptKind::DeviceRegister => {

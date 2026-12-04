@@ -29,6 +29,7 @@ pub enum Op {
     Start,
     NextStep,
     Respond,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,38 +143,97 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         now_ms: u64,
     ) -> IdemOutcome {
         use dashmap::mapref::entry::Entry;
-        let outcome = match self.entries.entry(key) {
-            Entry::Occupied(mut e) => {
-                if now_ms.saturating_sub(e.get().stored_at_ms) >= self.ttl_ms {
-                    e.insert(Cached {
+        let step_advancing =
+            matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
+        if !step_advancing {
+            return match self.entries.entry(key) {
+                Entry::Occupied(mut e) => {
+                    if now_ms.saturating_sub(e.get().stored_at_ms) >= self.ttl_ms {
+                        e.insert(Cached {
+                            fingerprint,
+                            body,
+                            stored_at_ms: now_ms,
+                        });
+                        IdemOutcome::Miss
+                    } else if crate::util::ct_eq(&e.get().fingerprint, &fingerprint) {
+                        IdemOutcome::Hit(e.get().body.clone())
+                    } else {
+                        IdemOutcome::Conflict
+                    }
+                }
+                Entry::Vacant(v) => {
+                    v.insert(Cached {
                         fingerprint,
                         body,
                         stored_at_ms: now_ms,
                     });
                     IdemOutcome::Miss
-                } else if crate::util::ct_eq(&e.get().fingerprint, &fingerprint) {
-                    IdemOutcome::Hit(e.get().body.clone())
-                } else {
-                    IdemOutcome::Conflict
                 }
-            }
-            Entry::Vacant(v) => {
-                v.insert(Cached {
-                    fingerprint,
-                    body,
-                    stored_at_ms: now_ms,
-                });
+            };
+        }
+
+        // Lock the per-run high-water entry first so concurrent `/next-step`,
+        // `/respond`, and `/cancel` calls for the same `(run_id, step_seq)`
+        // are serialized and at most one operation can win the step.
+        let target_hwm = if key.op == Op::Cancel {
+            u32::MAX
+        } else {
+            key.step_seq
+        };
+        match self.hwm.entry(key.scope) {
+            Entry::Occupied(mut h) => {
+                // First allow idempotent replay of the exact winning op.
+                if let Some(c) = self.entries.get(&key) {
+                    if now_ms.saturating_sub(c.stored_at_ms) < self.ttl_ms {
+                        return if crate::util::ct_eq(&c.fingerprint, &fingerprint) {
+                            IdemOutcome::Hit(c.body.clone())
+                        } else {
+                            IdemOutcome::Conflict
+                        };
+                    }
+                }
+                let hwm_live = now_ms.saturating_sub(h.get().1) < self.hwm_ttl_ms;
+                if hwm_live && h.get().0 >= key.step_seq {
+                    return IdemOutcome::Conflict;
+                }
+                self.entries.insert(
+                    key,
+                    Cached {
+                        fingerprint,
+                        body,
+                        stored_at_ms: now_ms,
+                    },
+                );
+                let next_hwm = if hwm_live {
+                    h.get().0.max(target_hwm)
+                } else {
+                    target_hwm
+                };
+                *h.get_mut() = (next_hwm, now_ms);
                 IdemOutcome::Miss
             }
-        };
-        if outcome == IdemOutcome::Miss && matches!(key.op, Op::NextStep | Op::Respond) {
-            let mut h = self.hwm.entry(key.scope).or_insert((key.step_seq, now_ms));
-            if key.step_seq > h.0 {
-                h.0 = key.step_seq;
+            Entry::Vacant(hv) => {
+                if let Some(c) = self.entries.get(&key) {
+                    if now_ms.saturating_sub(c.stored_at_ms) < self.ttl_ms {
+                        return if crate::util::ct_eq(&c.fingerprint, &fingerprint) {
+                            IdemOutcome::Hit(c.body.clone())
+                        } else {
+                            IdemOutcome::Conflict
+                        };
+                    }
+                }
+                self.entries.insert(
+                    key,
+                    Cached {
+                        fingerprint,
+                        body,
+                        stored_at_ms: now_ms,
+                    },
+                );
+                hv.insert((target_hwm, now_ms));
+                IdemOutcome::Miss
             }
-            h.1 = now_ms;
         }
-        outcome
     }
 
     fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
@@ -410,13 +470,20 @@ async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &Au
 /// the next [`purge_expired`](Self::purge_expired).
 pub struct InMemoryRunEventLog {
     runs: DashMap<String, LoggedRun>,
+    /// Monotonic last assigned `(seq, updated_at_ms)` per run, kept until
+    /// `seq_ttl_ms` (`>= DEFAULT_HIGH_WATER_TTL_MS`, strictly longer than the
+    /// 47h event payload purge) so live runs keep sequence continuity across
+    /// event payload purges while expired/dead runs are garbage-collected.
+    last_seq: DashMap<String, (u32, u64)>,
     ttl_ms: u64,
     max_age_ms: u64,
+    seq_ttl_ms: u64,
 }
 
 struct LoggedRun {
     started_ms: u64,
     updated_ms: u64,
+    next_seq: u32,
     events: Vec<RunEvent>,
 }
 
@@ -432,8 +499,10 @@ impl InMemoryRunEventLog {
     pub fn new(ttl_ms: u64, max_age_ms: u64) -> Self {
         Self {
             runs: DashMap::new(),
+            last_seq: DashMap::new(),
             ttl_ms,
             max_age_ms,
+            seq_ttl_ms: ttl_ms.max(DEFAULT_HIGH_WATER_TTL_MS),
         }
     }
 
@@ -442,8 +511,10 @@ impl InMemoryRunEventLog {
             && now_ms.saturating_sub(r.started_ms) < self.max_age_ms
     }
 
-    /// Append `event` (its `seq` is assigned here, 1-based). Events past
-    /// `MAX_RUN_EVENTS` per run are dropped.
+    /// Append `event` (its `seq` is assigned here, 1-based and monotonically
+    /// increasing). Keeps at most `MAX_RUN_EVENTS` entries per run by retaining
+    /// the first stored event and evicting the oldest intermediate events so
+    /// later waits and `run.finished` are never dropped.
     pub fn append(&self, run_id: &str, mut event: RunEvent, now_ms: u64) {
         let mut entry = self
             .runs
@@ -451,14 +522,29 @@ impl InMemoryRunEventLog {
             .or_insert_with(|| LoggedRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
+                next_seq: self
+                    .last_seq
+                    .get(run_id)
+                    .filter(|s| now_ms.saturating_sub(s.1) < self.seq_ttl_ms)
+                    .map_or(0, |s| s.0),
                 events: Vec::new(),
             });
         let run = entry.value_mut();
-        run.updated_ms = now_ms;
-        if run.events.len() < MAX_RUN_EVENTS {
-            event.seq = run.events.len() as u32 + 1;
-            run.events.push(event);
+        if !run.events.is_empty() && !self.live(run, now_ms) {
+            run.started_ms = now_ms;
+            run.events.clear();
         }
+        run.updated_ms = now_ms;
+        let Some(seq) = run.next_seq.checked_add(1) else {
+            return;
+        };
+        run.next_seq = seq;
+        self.last_seq.insert(run_id.to_string(), (seq, now_ms));
+        event.seq = seq;
+        if run.events.len() >= MAX_RUN_EVENTS {
+            run.events.remove(1);
+        }
+        run.events.push(event);
     }
 
     /// Events with `seq > after_seq`.
@@ -477,6 +563,9 @@ impl InMemoryRunEventLog {
     pub fn purge_expired(&self, now_ms: u64) -> usize {
         let before = self.runs.len();
         self.runs.retain(|_, r| self.live(r, now_ms));
+        let seq_ttl = self.seq_ttl_ms;
+        self.last_seq
+            .retain(|_, &mut (_, at)| now_ms.saturating_sub(at) < seq_ttl);
         before - self.runs.len()
     }
 }
@@ -551,6 +640,128 @@ mod tests {
         assert_eq!(log.purge_expired(RUN_DATA_MAX_AGE_MS), 1);
         const { assert!(RUN_DATA_RETENTION_MS < 48 * 3_600_000) };
         const { assert!(RUN_DATA_MAX_AGE_MS < 7 * 24 * 3_600_000) };
+    }
+
+    #[test]
+    fn run_events_retain_started_and_latest_past_max_run_events() {
+        let log = InMemoryRunEventLog::default();
+        log.append("long", run_ev(), 1);
+        for i in 2..=300u32 {
+            let kind = if i == 300 {
+                "run.finished"
+            } else {
+                "stage.changed"
+            };
+            let ev: RunEvent = serde_json::from_value(serde_json::json!({
+                "seq": 0, "at_ms": u64::from(i), "kind": kind
+            }))
+            .expect("ev");
+            log.append("long", ev, u64::from(i));
+        }
+        let all = log.list("long", 0, 301);
+        assert_eq!(all.len(), MAX_RUN_EVENTS);
+        assert_eq!(all.first().expect("first").seq, 1);
+        assert_eq!(all.first().expect("first").kind, "run.started");
+        assert_eq!(all.last().expect("last").seq, 300);
+        assert_eq!(all.last().expect("last").kind, "run.finished");
+        let tail = log.list("long", 295, 301);
+        let seqs: Vec<u32> = tail.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![296, 297, 298, 299, 300]);
+    }
+
+    #[test]
+    fn atomic_claim_across_ops_and_cancel_locks_run() {
+        let s = InMemoryIdempotencyStore::new(10_000);
+        let scope_a = [0xaa; 16];
+        let body_a: Arc<[u8]> = Arc::from(&b"{\"decision\":\"cancel\"}"[..]);
+        let body_b: Arc<[u8]> = Arc::from(&b"{\"decision\":\"execute\"}"[..]);
+        let cancel_key = IdemKey {
+            scope: scope_a,
+            step_seq: 5,
+            op: Op::Cancel,
+        };
+        let respond_key = IdemKey {
+            scope: scope_a,
+            step_seq: 5,
+            op: Op::Respond,
+        };
+        let next_key = IdemKey {
+            scope: scope_a,
+            step_seq: 6,
+            op: Op::NextStep,
+        };
+        assert_eq!(
+            s.store(cancel_key, [1; 32], body_a.clone(), 100),
+            IdemOutcome::Miss
+        );
+        // Same cancel request replays idempotently.
+        assert_eq!(
+            s.store(cancel_key, [1; 32], body_a.clone(), 101),
+            IdemOutcome::Hit(body_a)
+        );
+        // Concurrent respond or later next-step on the same run loses atomically.
+        assert_eq!(
+            s.store(respond_key, [2; 32], body_b.clone(), 101),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(
+            s.store(next_key, [3; 32], body_b.clone(), 101),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(s.high_water(&scope_a), Some(u32::MAX));
+
+        // Reverse race: respond wins step 5, then cancel at step 5 loses atomically.
+        let scope_b = [0xbb; 16];
+        let r_key = IdemKey {
+            scope: scope_b,
+            step_seq: 5,
+            op: Op::Respond,
+        };
+        let c_key = IdemKey {
+            scope: scope_b,
+            step_seq: 5,
+            op: Op::Cancel,
+        };
+        assert_eq!(
+            s.store(r_key, [4; 32], body_b.clone(), 100),
+            IdemOutcome::Miss
+        );
+        assert_eq!(s.store(c_key, [5; 32], body_b, 101), IdemOutcome::Conflict);
+        assert_eq!(s.high_water(&scope_b), Some(5));
+    }
+
+    #[test]
+    fn run_events_sequence_stays_monotonic_across_retention_purge() {
+        let log = InMemoryRunEventLog::default();
+        log.append("r-seq", run_ev(), 1_000);
+        log.append("r-seq", run_ev(), 2_000);
+        let initial = log.list("r-seq", 0, 2_001);
+        assert_eq!(initial.len(), 2);
+        let cursor = initial.last().expect("last").seq;
+        assert_eq!(cursor, 2);
+
+        // Idle retention purge removes the old event payload rows.
+        let purged_at = 2_000 + RUN_DATA_RETENTION_MS;
+        assert_eq!(log.purge_expired(purged_at), 1);
+        assert!(log.list("r-seq", 0, purged_at).is_empty());
+
+        // Appending `run.finished` after purge continues at seq = 3, so the
+        // client's prior `after_seq = 2` cursor still receives it!
+        let finished: RunEvent = serde_json::from_value(serde_json::json!({
+            "seq": 0, "at_ms": purged_at + 10, "kind": "run.finished"
+        }))
+        .expect("finished");
+        log.append("r-seq", finished, purged_at + 10);
+        let seen = log.list("r-seq", cursor, purged_at + 20);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].seq, 3);
+        assert_eq!(seen[0].kind, "run.finished");
+
+        // Once idle past DEFAULT_HIGH_WATER_TTL_MS (48h), purge_expired
+        // garbage-collects the sequence counter too so dead runs never leak.
+        let gc_at = purged_at + 10 + DEFAULT_HIGH_WATER_TTL_MS;
+        log.purge_expired(gc_at);
+        assert!(log.last_seq.get("r-seq").is_none());
     }
 
     struct Slow;

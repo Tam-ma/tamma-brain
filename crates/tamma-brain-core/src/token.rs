@@ -25,13 +25,16 @@ use crate::{
 const PREFIX: &str = "v1.";
 const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// v2 appends `pool`, `cell_id` and the Elsa cell cursor; v3 appends the pack
-/// engine's pending human wait and decision ledger. v1 and v2 tokens still
-/// decode so a rolling deploy does not strand in-flight runs.
+/// engine's pending human wait and decision ledger; v4 appends a full `u32`
+/// `total_steps` counter when `total_steps > u16::MAX`. v1, v2 and v3 tokens
+/// still decode so a rolling deploy does not strand in-flight runs.
 ///
-/// Tokens are sealed as v3 **only** when the v3 section is non-empty (a pack v2
-/// run with a pending wait or recorded decisions). Everything else — every v1
-/// run and every Elsa-cell token — is still sealed as v2, so gateways from
+/// Tokens are sealed as v4 **only** when `total_steps > u16::MAX`, and as v3
+/// **only** when the v3 section is non-empty (a pack v2 run with a pending wait
+/// or recorded decisions). Everything else — every normal v1 run and every
+/// Elsa-cell token up to 65,535 steps — is still sealed as v2, so gateways from
 /// before this format remain able to read them during a rolling deploy.
+const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
 const PLAINTEXT_VERSION_V1: u8 = 1;
@@ -110,7 +113,7 @@ pub struct RunClaims {
     pub step_seq: u32,
     pub retry_count: u8,
     pub loop_count: u8,
-    pub total_steps: u16,
+    pub total_steps: u32,
     pub flags: u8,
     pub prev_receipt_hash: [u8; 32],
     /// Parent run for sub-workflow children.
@@ -260,11 +263,12 @@ impl TokenCodec {
         Ok(out)
     }
 
-    /// Decrypt, authenticate and check expiry. Any tampering yields
-    /// [`CoreError::InvalidRunToken`] without detail.
+    /// Decrypt, authenticate and check expiry (`expires_at_ms == 0` means no
+    /// expiry deadline). Any tampering yields [`CoreError::InvalidRunToken`]
+    /// without detail.
     pub fn open(&self, sealed: &str, now_ms: u64) -> CoreResult<RunClaims> {
         let claims = self.open_unchecked_expiry(sealed)?;
-        if now_ms >= claims.expires_at_ms {
+        if claims.expires_at_ms != 0 && now_ms >= claims.expires_at_ms {
             return Err(CoreError::RunTokenExpired);
         }
         Ok(claims)
@@ -381,7 +385,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     w.u32(c.step_seq);
     w.u8(c.retry_count);
     w.u8(c.loop_count);
-    w.u16(c.total_steps);
+    w.u16(c.total_steps.min(u16::MAX as u32) as u16);
     w.u8(c.flags);
     w.0.extend_from_slice(&c.prev_receipt_hash);
     match &c.parent_run_id {
@@ -434,8 +438,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
-    // v3 extension, only when there is something to carry.
-    if c.pending_wait.is_none() && c.user_decisions.is_empty() {
+    // v3/v4 extensions, only when there is something to carry.
+    let needs_v4 = c.total_steps > u16::MAX as u32;
+    if !needs_v4 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
     }
@@ -471,6 +476,10 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     for d in c.user_decisions.iter().take(n) {
         w.str(d);
     }
+    if needs_v4 {
+        w.0[0] = PLAINTEXT_VERSION_V4;
+        w.u32(c.total_steps);
+    }
     w.0
 }
 
@@ -479,7 +488,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION | PLAINTEXT_VERSION_V2 | PLAINTEXT_VERSION_V1
+        PLAINTEXT_VERSION_V4 | PLAINTEXT_VERSION | PLAINTEXT_VERSION_V2 | PLAINTEXT_VERSION_V1
     ) {
         return None;
     }
@@ -494,7 +503,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let step_seq = r.u32()?;
     let retry_count = r.u8()?;
     let loop_count = r.u8()?;
-    let total_steps = r.u16()?;
+    let mut total_steps = u32::from(r.u16()?);
     let flags = r.u8()?;
     let prev_receipt_hash: [u8; 32] = r.take(32)?.try_into().ok()?;
     let parent_run_id = match r.u8()? {
@@ -600,6 +609,9 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         }
         (pw, decisions)
     };
+    if version == PLAINTEXT_VERSION_V4 {
+        total_steps = r.u32()?;
+    }
     if !r.0.is_empty() {
         return None;
     }
@@ -740,6 +752,27 @@ mod tests {
         let b = encode_claims(&c);
         assert_eq!(b[0], PLAINTEXT_VERSION);
         assert!(decode_claims(&b) == Some(c));
+    }
+
+    #[test]
+    fn v4_round_trips_total_steps_past_u16_max_and_keeps_v2_v3_otherwise() {
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        c.total_steps = u32::from(u16::MAX);
+        let b_max_u16 = encode_claims(&c);
+        assert_eq!(b_max_u16[0], PLAINTEXT_VERSION_V2);
+        assert_eq!(decode_claims(&b_max_u16), Some(c.clone()));
+
+        c.total_steps = 70_123;
+        let b_v4 = encode_claims(&c);
+        assert_eq!(b_v4[0], PLAINTEXT_VERSION_V4);
+        assert_eq!(decode_claims(&b_v4), Some(c.clone()));
+
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&c).expect("seal v4");
+        let opened = codec.open(&sealed, 2_000).expect("open v4");
+        assert_eq!(opened.total_steps, 70_123);
     }
 
     #[test]

@@ -159,6 +159,7 @@ pub(crate) fn idem_key_string(key: &IdemKey) -> String {
         Op::Start => "start",
         Op::NextStep => "next",
         Op::Respond => "respond",
+        Op::Cancel => "cancel",
     };
     format!("{}:{op}:{}", hex::encode(key.scope), key.step_seq)
 }
@@ -194,22 +195,29 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 };
             }
         }
-        let stored = self.store.idem_put(
-            &k,
-            IdemRow {
-                fingerprint,
-                body: body.to_vec(),
-                stored_at_ms: now_ms,
-            },
-        );
-        // The answer first, then the mark: if only the answer is written, a
-        // retry replays it instead of failing as stale.
-        let marked = stored
-            && (!matches!(key.op, Op::NextStep | Op::Respond)
-                || self
-                    .store
-                    .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms));
-        if marked {
+        let row = IdemRow {
+            fingerprint,
+            body: body.to_vec(),
+            stored_at_ms: now_ms,
+        };
+        let step_advancing =
+            matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
+        let committed = if step_advancing {
+            let scope = hex::encode(key.scope);
+            let target_hwm = if key.op == Op::Cancel {
+                u32::MAX
+            } else {
+                key.step_seq
+            };
+            // Atomically check `hwm < step_seq`, advance `hwm`, and store the
+            // cached answer in one transaction so a cached response is never
+            // exposed unless the high-water claim persisted too.
+            self.store
+                .idem_claim_step(&k, row, &scope, key.step_seq, target_hwm)
+        } else {
+            self.store.idem_put(&k, row)
+        };
+        if committed {
             IdemOutcome::Miss
         } else {
             // Fail closed: a step whose answer or high-water mark was not
