@@ -398,47 +398,40 @@ impl Engine {
     }
 
     /// Open a run token and check it is bound to the caller's seat + device.
+    ///
+    /// Single-step tokens enforce `expires_at_ms` (clients recover expired step
+    /// tokens via `POST /v1/workflows/respond { resume_state }`). Active human
+    /// waits, parents waiting on child runs, and tokens with `expires_at_ms == 0`
+    /// never expire unfinished work.
     pub fn open_bound(
         &self,
         auth: &AuthContext,
         sealed: &str,
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
-        let c = self.tokens.open(sealed, now_ms)?;
+        let c = self.tokens.open_unchecked_expiry(sealed)?;
         Self::check_binding(auth, &c)?;
+        let exempt_expiry =
+            c.expires_at_ms == 0 || !c.pending_children.is_empty() || c.is_awaiting_human();
+        if !exempt_expiry && now_ms >= c.expires_at_ms {
+            return Err(CoreError::RunTokenExpired);
+        }
         Ok(c)
     }
 
-    /// Open a run token for `POST /v1/workflows/respond` with `resume_state`,
-    /// allowing an expired step token through while still keeping the token
-    /// inside the high-water retention window so stale tokens cannot be
-    /// replayed after eviction.
-    ///
-    /// Pack-engine runs anchor the resume window to `issued_at_ms` (so a long
-    /// run that has been active for days can still resume after a pause), while
-    /// Elsa-cell runs retain their `run_started_ms + run_ttl_ms` check.
+    /// Open a run token for `respond`, `events`, or `cancel` without rejecting
+    /// on wall-clock token expiry so paused, suspended, interrupted, or
+    /// long-waiting runs remain recoverable and cancellable. Callers still
+    /// enforce replay / high-water checks on state-mutating operations.
     pub fn open_bound_for_resume(
         &self,
         auth: &AuthContext,
         sealed: &str,
-        now_ms: u64,
-        run_ttl_ms: u64,
+        _now_ms: u64,
+        _run_ttl_ms: u64,
     ) -> CoreResult<RunClaims> {
         let c = self.tokens.open_unchecked_expiry(sealed)?;
         Self::check_binding(auth, &c)?;
-        let (anchor, max_age) = if c.cell.is_some() {
-            (c.run_started_ms, run_ttl_ms)
-        } else {
-            let cap = if run_ttl_ms == 0 {
-                crate::store::DEFAULT_HIGH_WATER_TTL_MS
-            } else {
-                run_ttl_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
-            };
-            (c.issued_at_ms, cap)
-        };
-        if now_ms >= anchor.saturating_add(max_age) {
-            return Err(CoreError::RunTokenExpired);
-        }
         Ok(c)
     }
 
@@ -499,7 +492,10 @@ impl Engine {
         let mut next = claims.clone();
         next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
         next.total_steps = claims.total_steps.saturating_add(1);
-        next.step_seq = claims.step_seq.saturating_add(1);
+        next.step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.pending_children.clear();
         next.issued_at_ms = now_ms;
 
@@ -582,7 +578,10 @@ impl Engine {
         let mut next = claims.clone();
         next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
         next.total_steps = claims.total_steps.saturating_add(1);
-        next.step_seq = claims.step_seq.saturating_add(1);
+        next.step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.issued_at_ms = now_ms;
 
         // Case 1: answering the active human wait.
@@ -702,6 +701,40 @@ impl Engine {
         self.reissue(&pack, &wf, stage, next, now_ms)
     }
 
+    /// Explicitly cancel a non-terminal run (root or child), whether in-flight,
+    /// awaiting human input, suspended, or waiting for child runs.
+    pub fn cancel(&self, claims: RunClaims, now_ms: u64) -> CoreResult<Advanced> {
+        if claims.is_terminal() {
+            return Err(CoreError::InstanceFinished);
+        }
+        let (_, wf) = self.registry.resolve_pinned(
+            &claims.pack_version,
+            &claims.workflow_id,
+            &claims.workflow_version,
+        )?;
+        let mut next = claims.clone();
+        next.step_seq = claims
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.total_steps = claims.total_steps.saturating_add(1);
+        next.pending_children.clear();
+        next.pending_wait = None;
+        next.issued_at_ms = now_ms;
+        let code = if next.is_v2() {
+            HaltCode::Cancelled
+        } else {
+            HaltCode::PolicyViolation
+        };
+        self.terminal_halt(
+            next,
+            &wf,
+            code,
+            "The request was cancelled by the user.",
+            now_ms,
+        )
+    }
+
     /// Re-issue the current stage (execute, or re-spawn for a fan-out).
     fn reissue(
         &self,
@@ -730,11 +763,20 @@ impl Engine {
         prior: Option<&StepReceipt>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        // Bounded: depth-limit redirects resolve in a handful of hops; a cap
-        // guards against pathological packs.
+        // Bounded: depth-limit and non-terminal retry-fallback redirects resolve
+        // in a handful of hops; a cap guards against pathological packs.
         for _ in 0..8 {
+            let cur = &wf.stages[next.stage_idx as usize];
             match target {
                 Target::Retry => {
+                    if has_non_terminal_retry_fallback(cur, next.is_v2())
+                        && cur.max_retries > 0
+                        && next.retry_count >= cur.max_retries
+                    {
+                        target = cur.on_exhausted;
+                        reason = "retries_exhausted";
+                        continue;
+                    }
                     next.retry_count = next.retry_count.saturating_add(1);
                     return self.execute(pack, wf, next, prior, now_ms);
                 }
@@ -814,7 +856,7 @@ impl Engine {
         mut next: RunClaims,
         wf: &CompiledWorkflow,
         reason: &'static str,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> CoreResult<Advanced> {
         let stage = &wf.stages[next.stage_idx as usize];
         let stage_id = stage.stage_id.clone();
@@ -829,10 +871,9 @@ impl Engine {
                 16
             )
         );
-        // Human waits never expire unfinished work; keep the wait token valid
-        // for the full high-water retention window so stale tokens cannot
-        // outlive their high-water mark.
-        let wait_expires_at_ms = now_ms.saturating_add(crate::store::DEFAULT_HIGH_WATER_TTL_MS);
+        // Human waits have no deadline (`expires_at_ms == 0`): work waits until
+        // the user responds or explicitly cancels.
+        let wait_expires_at_ms = 0;
         let action_key = if reason == "action_needs_approval" {
             stage.delivery_action.map(|a| a.action_key().to_string())
         } else {
@@ -911,7 +952,7 @@ impl Engine {
         wf: &CompiledWorkflow,
         outcome_flag: u8,
         reason: &'static str,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> CoreResult<Advanced> {
         // A run that ends because its last delivery option was denied is a
         // normal finish, reported as `not_delivered` rather than `succeeded`.
@@ -919,10 +960,9 @@ impl Engine {
         let extra = if not_delivered { FLAG_NOT_DELIVERED } else { 0 };
         set_flags(&mut next, FLAG_TERMINAL | outcome_flag | extra);
         next.pending_wait = None;
-        // Terminal tokens double as child completion proofs: keep them valid
-        // for the per-token retention ceiling so the parent can collect sibling
-        // results.
-        next.expires_at_ms = now_ms.saturating_add(wf.limits.token_ttl_ms());
+        // Terminal tokens double as child completion proofs and event cursors:
+        // never expire them on wall-clock time.
+        next.expires_at_ms = 0;
         let stage_id = wf.stages[next.stage_idx as usize].stage_id.clone();
         let decision = match outcome_flag {
             FLAG_COMPLETED => Decision::Complete(RunSummary {
@@ -935,7 +975,7 @@ impl Engine {
                 next_workflow_id: None,
                 run_id: next.run_id.to_string(),
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
-                steps_executed: next.total_steps as u32,
+                steps_executed: u32::from(next.total_steps).max(next.step_seq.saturating_sub(1)),
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
                 outcome: next.is_v2().then_some(if not_delivered {
                     RunOutcome::NotDelivered
@@ -1042,9 +1082,8 @@ impl Engine {
             ids.push(child_id);
         }
         parent.pending_children = ids;
-        // The parent waits for its children: keep it alive for the per-token
-        // retention ceiling.
-        parent.expires_at_ms = now_ms.saturating_add(wf.limits.token_ttl_ms());
+        // Parents waiting on long-running children have no expiry deadline.
+        parent.expires_at_ms = 0;
         Ok(Advanced {
             response: NextStepResponse {
                 run_context: None,
@@ -1106,11 +1145,17 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| CoreError::Internal("executable stage without template".into()))?;
         let step_id = derive_step_id(claims, &stage.stage_id);
+        let max_attempts =
+            if has_non_terminal_retry_fallback(stage, claims.is_v2()) && stage.max_retries > 0 {
+                stage.max_retries.saturating_add(1)
+            } else {
+                0
+            };
         let ctx = BriefContext {
             issue: &claims.issue,
             prior,
             attempt: claims.retry_count.saturating_add(1),
-            max_attempts: 0,
+            max_attempts,
             user_decisions: &claims.user_decisions,
         };
         let brief = compile_brief(
@@ -1455,8 +1500,12 @@ pub fn verify_child_proofs(
     let mut seen: HashSet<Uuid> = HashSet::new();
     let mut out = Vec::with_capacity(summaries.len());
     for s in summaries {
+        // Terminal child completion proofs are AEAD-authenticated, bound to
+        // this parent's `pending_children`, and single-use at fan-in; do not
+        // expire an early sibling's proof while a slower sibling is still running.
+        let _ = now_ms;
         let child = tokens
-            .open(&s.completion_proof, now_ms)
+            .open_unchecked_expiry(&s.completion_proof)
             .map_err(|_| invalid())?;
         let flags_outcome = if child.flags & FLAG_COMPLETED != 0 {
             ChildOutcome::Completed
@@ -1492,6 +1541,19 @@ pub fn bounded_expiry(step_ttl_ms: u64, run_ttl_ms: u64, run_started_ms: u64, no
 /// Genesis receipt-chain hash for a new run.
 pub fn genesis_hash(run_id: &Uuid) -> [u8; 32] {
     genesis(run_id)
+}
+
+/// Whether a stage's `on_exhausted` target is a non-terminal recovery or
+/// fallback transition (rather than a terminal halt/escalation that would
+/// abandon unfinished work).
+fn has_non_terminal_retry_fallback(stage: &CompiledStage, is_v2: bool) -> bool {
+    match stage.on_exhausted {
+        Target::Goto(_) => true,
+        Target::Escalate => {
+            stage.kind == StageKind::Deliver && is_v2 && stage.on_denied != Target::Escalate
+        }
+        Target::Complete | Target::Retry | Target::Halt => false,
+    }
 }
 
 fn step_expiry(wf: &CompiledWorkflow, now_ms: u64) -> u64 {

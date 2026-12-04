@@ -29,6 +29,7 @@ pub enum Op {
     Start,
     NextStep,
     Respond,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,7 +167,8 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 IdemOutcome::Miss
             }
         };
-        if outcome == IdemOutcome::Miss && matches!(key.op, Op::NextStep | Op::Respond) {
+        if outcome == IdemOutcome::Miss && matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel)
+        {
             let mut h = self.hwm.entry(key.scope).or_insert((key.step_seq, now_ms));
             if key.step_seq > h.0 {
                 h.0 = key.step_seq;
@@ -417,6 +419,7 @@ pub struct InMemoryRunEventLog {
 struct LoggedRun {
     started_ms: u64,
     updated_ms: u64,
+    next_seq: u32,
     events: Vec<RunEvent>,
 }
 
@@ -442,8 +445,10 @@ impl InMemoryRunEventLog {
             && now_ms.saturating_sub(r.started_ms) < self.max_age_ms
     }
 
-    /// Append `event` (its `seq` is assigned here, 1-based). Events past
-    /// `MAX_RUN_EVENTS` per run are dropped.
+    /// Append `event` (its `seq` is assigned here, 1-based and monotonically
+    /// increasing). Keeps at most `MAX_RUN_EVENTS` entries per run by retaining
+    /// the initial `run.started` event and evicting the oldest intermediate
+    /// events so later waits and `run.finished` are never dropped.
     pub fn append(&self, run_id: &str, mut event: RunEvent, now_ms: u64) {
         let mut entry = self
             .runs
@@ -451,14 +456,20 @@ impl InMemoryRunEventLog {
             .or_insert_with(|| LoggedRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
+                next_seq: 0,
                 events: Vec::new(),
             });
         let run = entry.value_mut();
         run.updated_ms = now_ms;
-        if run.events.len() < MAX_RUN_EVENTS {
-            event.seq = run.events.len() as u32 + 1;
-            run.events.push(event);
+        let Some(seq) = run.next_seq.checked_add(1) else {
+            return;
+        };
+        run.next_seq = seq;
+        event.seq = seq;
+        if run.events.len() >= MAX_RUN_EVENTS {
+            run.events.remove(1);
         }
+        run.events.push(event);
     }
 
     /// Events with `seq > after_seq`.
@@ -551,6 +562,33 @@ mod tests {
         assert_eq!(log.purge_expired(RUN_DATA_MAX_AGE_MS), 1);
         const { assert!(RUN_DATA_RETENTION_MS < 48 * 3_600_000) };
         const { assert!(RUN_DATA_MAX_AGE_MS < 7 * 24 * 3_600_000) };
+    }
+
+    #[test]
+    fn run_events_retain_started_and_latest_past_max_run_events() {
+        let log = InMemoryRunEventLog::default();
+        log.append("long", run_ev(), 1);
+        for i in 2..=300u32 {
+            let kind = if i == 300 {
+                "run.finished"
+            } else {
+                "stage.changed"
+            };
+            let ev: RunEvent = serde_json::from_value(serde_json::json!({
+                "seq": 0, "at_ms": u64::from(i), "kind": kind
+            }))
+            .expect("ev");
+            log.append("long", ev, u64::from(i));
+        }
+        let all = log.list("long", 0, 301);
+        assert_eq!(all.len(), MAX_RUN_EVENTS);
+        assert_eq!(all.first().expect("first").seq, 1);
+        assert_eq!(all.first().expect("first").kind, "run.started");
+        assert_eq!(all.last().expect("last").seq, 300);
+        assert_eq!(all.last().expect("last").kind, "run.finished");
+        let tail = log.list("long", 295, 301);
+        let seqs: Vec<u32> = tail.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![296, 297, 298, 299, 300]);
     }
 
     struct Slow;

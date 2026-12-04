@@ -33,8 +33,8 @@ use tamma_brain_core::{
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
-    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    limits::MAX_BODY_BYTES, CancelRunRequest, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
+    NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
     DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
     PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
@@ -162,6 +162,7 @@ impl<S: SeatStorage> SeatService<S> {
             "/v1/workflows/start" | LITE_START_PATH => self.start_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
+            "/v1/workflows/cancel" => self.cancel_run(packs, req, now),
             "/v1/workflows/events" => self.run_events(packs, req, now),
             "/v1/workflows/evaluate" => self.evaluate(packs, req, now),
             "/v1/orc/decide" => self.orc_decide(packs, req, now),
@@ -660,14 +661,7 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
-        let claims = self.open(
-            packs,
-            &ctx,
-            &body.run_token,
-            now,
-            body.resume_state.is_some(),
-            false,
-        )?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
         let step_seq = claims.step_seq;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
@@ -726,10 +720,52 @@ impl<S: SeatStorage> SeatService<S> {
         Ok(LiteResponse::json_bytes(200, out))
     }
 
+    fn cancel_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let seat = ctx.seat_key();
+        let body: CancelRunRequest = parse(&req.body)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
+        let step_seq = claims.step_seq;
+        let key = IdemKey {
+            scope: *claims.run_id.as_bytes(),
+            step_seq,
+            op: Op::Cancel,
+        };
+        let fp = sha256(&[&encode(&body)?]);
+        match self.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Conflict => {
+                self.signal(&seat, Signal::OutOfOrder, now)?;
+                return Err(CoreError::Conflict("cancel request conflict"));
+            }
+            IdemOutcome::Miss => {}
+        }
+        if self
+            .idem
+            .high_water(&key.scope)
+            .is_some_and(|h| h >= step_seq)
+        {
+            self.signal(&seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep);
+        }
+        Self::not_retired(packs, &claims)?;
+        let run_id = claims.run_id.to_string();
+        let from = packs.engine.stage_id_of(&claims);
+        let advanced = packs.engine.cancel(claims, now)?;
+        let out = encode(&advanced.response)?;
+        match self.idem.store(key, fp, Arc::from(out.clone()), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
+        }
+        self.record(run_events::on_cancel(&run_id, &from, &advanced, now), now);
+        Ok(LiteResponse::json_bytes(200, out))
+    }
+
     fn run_events(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: RunEventsRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, true, true)?;
         let run_id = claims.run_id.to_string();
         Ok(LiteResponse::json(
             200,

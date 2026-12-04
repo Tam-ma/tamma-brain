@@ -723,12 +723,9 @@ async fn respond(
         }
         None => None,
     };
-    let claims_res = if req.resume_state.is_some() {
+    let claims_res =
         st.engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms())
-    } else {
-        st.engine.open_bound(&ctx, &req.run_token, now)
-    };
+            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms());
     let claims = match claims_res {
         Ok(c) => c,
         Err(e) => {
@@ -823,7 +820,7 @@ async fn run_events(
     WireJson(req): WireJson<RunEventsRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let claims = open_for_read(&st, &ctx, &req.run_token, now)?;
+    let claims = open_for_read_unchecked_expiry(&st, &ctx, &req.run_token, now)?;
     let resp = st
         .backend
         .events(&ctx, &claims, &req, now)
@@ -910,11 +907,53 @@ async fn cancel_run(
         };
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
+    // For the stateless pack backend, record cancellation in the idempotency
+    // store + high-water mark so pre-cancel tokens cannot advance the run.
+    let pack_cancel_idem = if st.backend.kind() == BackendKind::Pack {
+        let key = IdemKey {
+            scope: *claims.run_id.as_bytes(),
+            step_seq,
+            op: Op::Cancel,
+        };
+        let fp = sha256(&[&encode(&req)?]);
+        match st.idem.lookup(&key, &fp, now) {
+            IdemOutcome::Hit(body) => {
+                st.metrics.idempotent_replay();
+                return Ok(json_bytes(body, true));
+            }
+            IdemOutcome::Conflict => {
+                signal(&st, &seat, Signal::OutOfOrder, now)?;
+                return Err(CoreError::Conflict("cancel request conflict").into());
+            }
+            IdemOutcome::Miss => {}
+        }
+        if st
+            .idem
+            .high_water(&key.scope)
+            .is_some_and(|h| h >= step_seq)
+        {
+            signal(&st, &seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::StaleStep.into());
+        }
+        Some((key, fp))
+    } else {
+        None
+    };
     let advanced = st
         .backend
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
+    let body = encode(&advanced.response)?;
+    if let Some((key, fp)) = pack_cancel_idem {
+        match st.idem.store(key, fp, body.clone(), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict("cancel request conflict").into());
+            }
+        }
+    }
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.
     let kind = match &advanced.response.decision {
@@ -928,7 +967,7 @@ async fn cancel_run(
         step_seq: Some(step_seq),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, "cancel")
     });
-    Ok(Json(advanced.response).into_response())
+    Ok(json_bytes(body, false))
 }
 
 async fn orc_decide(
@@ -974,6 +1013,27 @@ fn open_for_read(
         }
         e.into()
     })
+}
+
+fn open_for_read_unchecked_expiry(
+    st: &AppState,
+    ctx: &tamma_brain_core::auth::AuthContext,
+    sealed: &str,
+    now: u64,
+) -> Result<tamma_brain_core::token::RunClaims, ApiError> {
+    st.engine
+        .open_bound_for_resume(ctx, sealed, now, st.backend.run_ttl_ms())
+        .map_err(|e| {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
+                if let Err(blocked) = signal(st, &ctx.seat_key(), Signal::InvalidToken, now) {
+                    return blocked;
+                }
+            }
+            e.into()
+        })
 }
 
 #[cfg(test)]

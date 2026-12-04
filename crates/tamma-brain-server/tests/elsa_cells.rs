@@ -971,50 +971,50 @@ async fn respond_and_events_enforce_seat_pool_and_wait_lifecycle() {
     assert_eq!(v2_mid.status, StatusCode::OK, "{}", v2_mid.body);
     assert_eq!(v2_mid.body["decision"]["kind"], "execute");
 
-    // Advance past the 60-min window (still within 24h run_ttl_ms): gateway forwards expired=true to cell.
-    t.h.advance(61 * 60_000);
+    // Advance past the legacy 60-min suspension window AND past 24h:
+    // the gateway never sends `expired: true` — parked runs stay resumable
+    // until limits reset or the user explicitly cancels.
+    t.h.advance(30 * 60 * 60_000);
     // The client refreshes its bearer (it lives at most an hour).
     let owner = owner.refreshed();
-    let hits_before_exp = t.desktop[0].hit_count();
-    let v2_expired = owner
+    let hits_before_resume = t.desktop[0].hit_count();
+    let v2_resumed = owner
         .post(
             "/v1/workflows/respond",
             json!({"run_token": v2_mid.body["run_token"], "resume_state": "interrupted"}),
         )
         .await;
-    assert_eq!(v2_expired.status, StatusCode::OK, "{}", v2_expired.body);
-    assert_eq!(v2_expired.body["decision"]["kind"], "halt");
-    assert_eq!(v2_expired.body["decision"]["body"]["code"], "wait_expired");
+    assert_eq!(v2_resumed.status, StatusCode::OK, "{}", v2_resumed.body);
+    assert_eq!(v2_resumed.body["decision"]["kind"], "execute");
     assert_eq!(
         t.desktop[0].hit_count(),
-        hits_before_exp + 1,
-        "expiry must be forwarded to the cell so the parked instance finishes cleanly"
+        hits_before_resume + 1,
+        "resume must be forwarded to the cell with expired=false"
     );
-    let exp_events = owner
+    let res_events = owner
         .post(
             "/v1/workflows/events",
-            json!({"run_token": v2_expired.body["run_token"]}),
+            json!({"run_token": v2_resumed.body["run_token"]}),
         )
         .await;
-    assert_eq!(exp_events.status, StatusCode::OK);
+    assert_eq!(res_events.status, StatusCode::OK);
     assert!(
-        exp_events.body["events"]
+        res_events.body["events"]
             .as_array()
             .expect("events")
             .iter()
-            .any(|e| e["kind"] == "run.finished"),
-        "cell must record run.finished on suspension expiry"
+            .any(|e| e["kind"] == "run.resumed"),
+        "cell must record run.resumed on long suspension resume"
     );
 
-    let v1_expired = owner
+    let v1_resumed = owner
         .post(
             "/v1/workflows/respond",
             json!({"run_token": v1_susp.body["run_token"], "resume_state": "interrupted"}),
         )
         .await;
-    assert_eq!(v1_expired.status, StatusCode::OK, "{}", v1_expired.body);
-    assert_eq!(v1_expired.body["decision"]["kind"], "halt");
-    assert_eq!(v1_expired.body["decision"]["body"]["code"], "run_expired");
+    assert_eq!(v1_resumed.status, StatusCode::OK, "{}", v1_resumed.body);
+    assert_eq!(v1_resumed.body["decision"]["kind"], "execute");
 
     // Defense-in-depth full v1 gating in the gateway (S4):
     // 1. A v1 client NEVER receives await_human (downgraded to escalate).
@@ -2468,4 +2468,158 @@ async fn child_runs_can_be_cancelled() {
 async fn cancel(c: &Client<'_>, token: &Value) -> Resp {
     c.post("/v1/workflows/cancel", json!({"run_token": token}))
         .await
+}
+
+#[tokio::test]
+async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance() {
+    use tamma_brain_protocol::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HaltCode, HaltReason, HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let cell = &t.desktop[0];
+    let mut owner = t.h.client("tenant-wud", "seat-1").await;
+
+    // 1. Run past 24h run_ttl_ms via steady steps — no gateway RunExpired halt
+    //    and every step gets a fresh step_ttl_ms token.
+    let s = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let mut cur = Cursor::from_start(&s);
+    for _ in 0..30 {
+        // 50 min per step (< 60 min step_ttl_ms) -> > 25 hours total run time.
+        t.h.advance(50 * 60_000);
+        owner = owner.refreshed();
+        cell.next_step_with(InternalCellDecision::Execute(
+            tamma_brain_protocol::internal::InternalStep {
+                stage_id: "plan".into(),
+                role: tamma_brain_protocol::Role::Planner,
+                recommended_tier: tamma_brain_protocol::ModelTier::Balanced,
+                brief: "keep working".into(),
+                acceptance_checks: vec![],
+                exact_calls: vec![],
+                max_retries: 0,
+            },
+        ));
+        let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(k, "execute", "{}", r.body);
+    }
+
+    // 2. All #641 `await_human` escalation reason codes + `expires_at_ms == 0`
+    //    pass through cleanly and stay answerable past 72h.
+    for reason in [
+        "retries_exhausted",
+        "step_failed",
+        "blocked",
+        "action_needs_approval",
+        "evidence_missing",
+        "fix_masks_symptom",
+        "fix_rejected",
+        "needs_debug",
+    ] {
+        cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            wait_id: format!("wait-{reason}"),
+            stage_id: "plan".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some(reason.into()),
+            question: format!("Paused for {reason}"),
+            options: vec![
+                WaitOption {
+                    id: "retry".into(),
+                    label: "Retry".into(),
+                },
+                WaitOption {
+                    id: "abort".into(),
+                    label: "Cancel".into(),
+                },
+            ],
+            questions: None,
+            action_key: None,
+            expires_at_ms: Some(0),
+        }));
+        let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(k, "await_human", "{reason}: {}", r.body);
+        assert_eq!(r.body["decision"]["body"]["reason_code"], reason);
+        assert_eq!(
+            r.body["decision"]["body"]["expires_at_ms"], 0,
+            "{reason} must pass expires_at_ms=0 through as no deadline"
+        );
+        // Wait 72 hours and still answer cleanly!
+        t.h.advance(72 * 3_600_000);
+        owner = owner.refreshed();
+        let resumed = owner
+            .post(
+                "/v1/workflows/respond",
+                json!({
+                    "run_token": cur.run_token,
+                    "wait_id": format!("wait-{reason}"),
+                    "choice": "retry",
+                    "answered_by": "user",
+                }),
+            )
+            .await;
+        assert_eq!(resumed.status, StatusCode::OK, "{reason}: {}", resumed.body);
+        assert_eq!(cur.apply(&resumed), "execute");
+    }
+
+    // 3. Cell budget halts (`StepBudgetExhausted`, `RunExpired`, non-opted-in
+    //    `WaitExpired`) are refused on `next-step` instead of ending work.
+    for code in [
+        HaltCode::StepBudgetExhausted,
+        HaltCode::RunExpired,
+        HaltCode::WaitExpired,
+    ] {
+        let s2 = owner
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        let c2 = Cursor::from_start(&s2);
+        cell.next_step_with(InternalCellDecision::Halt(HaltReason {
+            code,
+            message: "budget".into(),
+        }));
+        let r = owner
+            .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{code:?}: {}", r.body);
+        assert_eq!(r.body["code"], "CELL.UPSTREAM_ERROR");
+    }
+
+    // 4. Retention-pruned / missing instance returns HTTP 404 `unknown_instance`,
+    //    distinct from `404 not_found` for an unknown workflow.
+    let s3 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let c3 = Cursor::from_start(&s3);
+    cell.prune_instances();
+    for r in [
+        owner
+            .next(&c3.run_token, c3.step_seq, &c3.stage, receipt(&["plan"]))
+            .await,
+        owner
+            .post(
+                "/v1/workflows/respond",
+                json!({"run_token": c3.run_token, "resume_state": "suspended"}),
+            )
+            .await,
+        owner
+            .post("/v1/workflows/events", json!({"run_token": c3.run_token}))
+            .await,
+    ] {
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+        assert_eq!(r.body["code"], "unknown_instance", "{}", r.body);
+    }
+    let unknown_wf = owner.start("unknown-workflow").await;
+    assert_eq!(unknown_wf.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_wf.body["code"], "not_found");
 }

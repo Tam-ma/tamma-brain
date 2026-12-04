@@ -159,6 +159,7 @@ pub(crate) fn idem_key_string(key: &IdemKey) -> String {
         Op::Start => "start",
         Op::NextStep => "next",
         Op::Respond => "respond",
+        Op::Cancel => "cancel",
     };
     format!("{}:{op}:{}", hex::encode(key.scope), key.step_seq)
 }
@@ -205,7 +206,7 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         // The answer first, then the mark: if only the answer is written, a
         // retry replays it instead of failing as stale.
         let marked = stored
-            && (!matches!(key.op, Op::NextStep | Op::Respond)
+            && (!matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel)
                 || self
                     .store
                     .hwm_put(&hex::encode(key.scope), key.step_seq, now_ms));

@@ -202,3 +202,49 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
         1
     );
 }
+
+#[tokio::test]
+async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
+    let h = Harness::new();
+    let c = h.client("tenant-a", "seat-1").await;
+    let s = c.start_v2("issue-to-pr").await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.body);
+    let run = Cursor::from_start(&s);
+
+    // Cancel an active in-flight run outside any human wait.
+    let cancelled = c
+        .post("/v1/workflows/cancel", json!({"run_token": run.run_token}))
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert_eq!(cancelled.body["decision"]["kind"], "halt");
+    assert_eq!(cancelled.body["decision"]["body"]["code"], "cancelled");
+
+    // Pre-cancel token can no longer advance or resume.
+    let stale_next = c
+        .next(&run.run_token, run.step_seq, &run.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(
+        stale_next.status,
+        StatusCode::CONFLICT,
+        "{}",
+        stale_next.body
+    );
+
+    // Calling cancel with the terminal token returns 409 instance_finished.
+    let again = c
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": cancelled.body["run_token"]}),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(again.body["code"], "instance_finished");
+
+    // Event feed records run.finished for the cancelled run.
+    let ev = c.events(&cancelled.body["run_token"], 0).await;
+    assert_eq!(ev.status, StatusCode::OK, "{}", ev.body);
+    assert_eq!(
+        kinds(&ev.body).last().map(String::as_str),
+        Some("run.finished")
+    );
+}

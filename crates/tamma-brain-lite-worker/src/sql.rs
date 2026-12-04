@@ -220,16 +220,13 @@ impl SeatStorage for SqlSeatStorage {
             Ok(r) => r.map_or(0, |r| r.v as u32),
             Err(()) => return None,
         };
-        if n as usize >= MAX_RUN_EVENTS {
-            return None;
-        }
-        let seq = n + 1;
+        let seq = n.checked_add(1)?;
         let mut ev = event.clone();
         ev.seq = seq;
         let json = serde_json::to_string(&ev).ok()?;
         // Count first: if the event write then fails, the next append skips a
         // seq instead of overwriting one a reader may already have seen.
-        let ok = self.exec(
+        let mut ok = self.exec(
             "INSERT OR REPLACE INTO runs (run_id, n, at) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), num(now_ms)],
         ) && self.exec(
@@ -239,6 +236,15 @@ impl SeatStorage for SqlSeatStorage {
             "INSERT INTO run_events (run_id, seq, ev) VALUES (?, ?, ?)",
             vec![s(run_id), num(seq.into()), V::String(json)],
         );
+        // Bound stored rows to `MAX_RUN_EVENTS` while preserving `seq = 1`
+        // (`run.started`) and the latest events (including waits and `run.finished`).
+        if ok && seq > MAX_RUN_EVENTS as u32 {
+            let prune_through = seq - (MAX_RUN_EVENTS as u32 - 1);
+            ok = self.exec(
+                "DELETE FROM run_events WHERE run_id = ? AND seq > 1 AND seq <= ?",
+                vec![s(run_id), num(prune_through.into())],
+            );
+        }
         ok.then_some(seq)
     }
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent> {

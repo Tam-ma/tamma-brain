@@ -1135,9 +1135,23 @@ fn delivery_receipts_are_checked() {
     let mut keyless = ok(&[]);
     keyless.action_outcome = Some(ActionOutcome::Done);
     assert!(validate_receipt(&keyless).is_ok());
-    // No outcome at all is a failed attempt too; retries continue without halting.
-    assert_eq!(stage_of(&step(&e, &mut run, ok(&[]))), "push");
-    assert_eq!(stage_of(&step(&e, &mut run, ok(&[]))), "push");
+    // No outcome at all is a failed attempt too; on a deliver stage with a
+    // fallback (`on_denied: goto merge_local`), reaching max_retries opens the
+    // non-terminal human delivery fallback instead of dead-ending or halting.
+    let wait = await_of(step(&e, &mut run, ok(&[])));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    // Choosing retry grants another attempt on push, which can then succeed.
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("retry")),
+            &mut run,
+            NOW + 5
+        )),
+        "push"
+    );
     assert_eq!(
         stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
         "open_pr"
@@ -1300,16 +1314,17 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
         "clarify"
     );
 
-    // A human wait answered hours later (past legacy 30-min and 24-h windows) resumes cleanly.
+    // A human wait has no deadline (`expires_at_ms == 0`) and resumes even after 72h.
     let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run2, blocked));
+    assert_eq!(wait.expires_at_ms, 0);
     assert!(wait
         .options
         .iter()
         .any(|o| o.id == "abort" && o.label == "Cancel request"));
-    let later = NOW + 30 * 3_600_000;
+    let later = NOW + 72 * 3_600_000;
     let claims = e.open_bound(&auth(), &run2.sealed, later).expect("open");
     let out = e
         .respond(
@@ -1462,19 +1477,17 @@ fn v1_missing_review_approved_keeps_retry_then_escalate() {
 
 #[test]
 fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
-    // A push that fails retries continuously; when blocked (e.g. no remote) it
-    // offers the local-merge fallback, and then a clear `not_delivered`.
+    // A push that keeps failing (e.g. no remote) retries up to its recovery
+    // threshold, then opens the non-terminal human fallback (`use_fallback`)
+    // leading to local merge and then a clear `not_delivered`.
     let e = engine();
     let mut run = issue_to_pr_at_push(&e);
-    for _ in 0..3 {
-        assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
-    }
-    let mut blocked = ok(&[]);
-    blocked.status = ReceiptStatus::Blocked;
-    let wait = await_of(step(&e, &mut run, blocked.clone()));
-    assert_eq!(wait.reason_code.as_deref(), Some("blocked"));
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
+    let wait = await_of(step(&e, &mut run, failed()));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
     let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, ["resume", "retry", "use_fallback", "abort"]);
+    assert_eq!(ids, ["retry", "use_fallback", "abort"]);
     assert_eq!(
         stage_of(&respond(
             &e,
@@ -1485,8 +1498,9 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
         "merge_local"
     );
 
-    // The merge is blocked too; using its fallback completes as not_delivered.
-    let wait = await_of(step(&e, &mut run, blocked.clone()));
+    // The merge fails too; using its fallback completes as not_delivered.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "merge_local");
+    let wait = await_of(step(&e, &mut run, failed()));
     assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
     let s = summary_of(respond(
         &e,
@@ -1498,6 +1512,8 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
 
     // Non-deliver stages never offer it.
     let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut blocked = ok(&[]);
+    blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run2, blocked));
     assert!(!wait.options.iter().any(|o| o.id == "use_fallback"));
 }
@@ -1526,11 +1542,188 @@ fn use_fallback_is_not_offered_when_the_denied_route_escalates() {
         Watermarker::generate(),
     );
     let mut run = issue_to_pr_at_push(&e);
+    // Without a non-escalating fallback, failed attempts keep retrying.
+    for _ in 0..3 {
+        assert_eq!(stage_of(&step(&e, &mut run, failed())), "push");
+    }
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run, blocked));
     let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(ids, ["resume", "retry", "abort"]);
+}
+
+#[test]
+fn repeated_failed_open_pull_request_reaches_local_merge_fallback() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    // First failure retries open_pr; second opens non-terminal fallback wait.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "open_pr");
+    let wait = await_of(step(&e, &mut run, failed()));
+    assert_eq!(wait.stage_id, "open_pr");
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(wait.expires_at_ms, 0);
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("use_fallback")),
+            &mut run,
+            NOW + 10
+        )),
+        "merge_local"
+    );
+    let s = summary_of(step(&e, &mut run, act("merge", ActionOutcome::Done)));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+}
+
+#[test]
+fn non_terminal_on_exhausted_goto_recovery_is_followed() {
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+    let wf = v["workflows"]
+        .as_array_mut()
+        .expect("wfs")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .expect("wf");
+    let implement = wf["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "implement")
+        .expect("implement");
+    implement["max_retries"] = 2.into();
+    implement["on_exhausted"] = serde_json::json!({"goto": "repair"});
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
+    // Two retries, then follows non-terminal `on_exhausted: goto repair`.
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "implement");
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "implement");
+    assert_eq!(stage_of(&step(&e, &mut run, failed())), "repair");
+}
+
+#[test]
+fn long_running_parent_and_child_proofs_never_expire() {
+    let e = engine();
+    let (mut parent, spawn) = to_fanout(&e);
+    // Child 1 finishes after 1 hour; child 2 finishes after 4 days (96 hours).
+    let finish_at = |sp: &SubWorkflowSpawn, at: u64| -> ChildRunSummary {
+        let mut r = Run {
+            sealed: sp.child_run_token.clone(),
+            seq: sp.directive.step_seq,
+            stage: sp.directive.stage_id.clone(),
+        };
+        // Resume child if step token expired, then advance.
+        let claims = e
+            .open_bound_for_resume(&auth(), &r.sealed, at, 0)
+            .expect("resume open");
+        let mut resume_req = respond_req(&r, None, None);
+        resume_req.resume_state = Some(ResumeState::Suspended);
+        let resumed = e.respond(claims, &resume_req, at).expect("resume");
+        r.sealed = resumed.response.run_token;
+        if let Decision::Execute(d) = resumed.response.decision {
+            r.seq = d.step_seq;
+            r.stage = d.stage_id;
+        }
+        assert_eq!(
+            stage_of(&step_at(&e, &mut r, ok(&[DocumentKind::Patch]), at + 1)),
+            "check"
+        );
+        let d = step_at(&e, &mut r, ok(&[DocumentKind::TestReport]), at + 2);
+        assert!(matches!(d, Decision::Complete(_)));
+        ChildRunSummary {
+            child_run_id: sp.child_run_id.clone(),
+            outcome: ChildOutcome::Completed,
+            completion_proof: r.sealed,
+        }
+    };
+    let c1 = finish_at(&spawn.children[0], NOW + 3_600_000);
+    let c2 = finish_at(&spawn.children[1], NOW + 96 * 3_600_000);
+    // Parent fans in at 96+ hours with both child proofs intact.
+    let fan_in_at = NOW + 96 * 3_600_000 + 10;
+    let mut fan_in = ok(&[]);
+    fan_in.child_summaries = vec![c1, c2];
+    assert_eq!(
+        stage_of(&step_at(&e, &mut parent, fan_in, fan_in_at)),
+        "integrate"
+    );
+    assert!(matches!(
+        step_at(&e, &mut parent, ok(&[DocumentKind::Review]), fan_in_at + 1),
+        Decision::Complete(_)
+    ));
+}
+
+#[test]
+fn step_seq_overflow_is_rejected_and_steps_executed_tracks_past_u16_max() {
+    let e = engine();
+    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let mut claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
+    claims.step_seq = u32::MAX;
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: u32::MAX,
+        stage_id: run.stage.clone(),
+        receipt: ok(&[DocumentKind::Plan]),
+    };
+    assert!(matches!(
+        e.advance(claims, &req, NOW + 1),
+        Err(CoreError::Conflict(_))
+    ));
+
+    // steps_executed reports > u16::MAX accurately via step_seq.
+    let mut run2 = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run2, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let mut claims = e.open_bound(&auth(), &run2.sealed, NOW + 1).expect("open");
+    claims.total_steps = u16::MAX;
+    claims.step_seq = 70_000;
+    let req = NextStepRequest {
+        run_token: run2.sealed.clone(),
+        step_seq: 70_000,
+        stage_id: "open_pr".into(),
+        receipt: act("open_pull_request", ActionOutcome::Done),
+    };
+    let out = e.advance(claims, &req, NOW + 2).expect("complete");
+    let s = summary_of(out.response.decision);
+    assert_eq!(s.steps_executed, 70_000);
+}
+
+#[test]
+fn explicit_cancel_halts_active_run_and_rejects_already_finished() {
+    let e = engine();
+    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
+    let cancelled = e.cancel(claims, NOW + 1).expect("cancel");
+    assert!(matches!(
+        cancelled.response.decision,
+        Decision::Halt(HaltReason {
+            code: HaltCode::Cancelled,
+            ..
+        })
+    ));
+    let term_claims = e
+        .open_bound(&auth(), &cancelled.response.run_token, NOW + 2)
+        .expect("terminal token");
+    assert!(term_claims.is_terminal());
+    assert!(matches!(
+        e.cancel(term_claims, NOW + 3),
+        Err(CoreError::InstanceFinished)
+    ));
 }
 
 fn step_at(e: &Engine, run: &mut Run, receipt: StepReceipt, now: u64) -> Decision {
@@ -1747,8 +1940,8 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
     }
     assert!(now - NOW > 24 * 3_600_000);
 
-    // Suspended resume past 30m suspension_ttl_ms AND past 24h run_started_ms still works.
-    let resume_at = now + 4 * 3_600_000;
+    // Suspended resume even after a 72h weekend pause still works.
+    let resume_at = now + 72 * 3_600_000;
     let claims = e
         .open_bound_for_resume(
             &auth(),
@@ -1767,22 +1960,18 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
     }
     assert_eq!(stage_of(&out.response.decision), "verify");
 
-    // Token idle past the 48h high-water retention window is still rejected.
+    // Normal single-step token still expires after step_ttl_ms on `open_bound`.
     assert!(matches!(
-        e.open_bound_for_resume(
-            &auth(),
-            &run.sealed,
-            resume_at + crate::store::DEFAULT_HIGH_WATER_TTL_MS,
-            crate::store::DEFAULT_HIGH_WATER_TTL_MS,
-        ),
+        e.open_bound(&auth(), &run.sealed, resume_at + 7_200_000 + 1),
         Err(CoreError::RunTokenExpired)
     ));
 
-    // Explicit human cancel ("abort") still stops cleanly.
+    // Explicit human cancel ("abort") still stops cleanly even after 72h wait.
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step_at(&e, &mut run, blocked, resume_at + 1_000));
-    let cancel_at = resume_at + 3 * 3_600_000; // past legacy 30m wait_ttl_ms
+    assert_eq!(wait.expires_at_ms, 0);
+    let cancel_at = resume_at + 72 * 3_600_000;
     let claims = e.open_bound(&auth(), &run.sealed, cancel_at).expect("open");
     let out = e
         .respond(

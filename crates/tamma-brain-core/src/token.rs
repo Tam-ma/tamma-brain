@@ -260,11 +260,12 @@ impl TokenCodec {
         Ok(out)
     }
 
-    /// Decrypt, authenticate and check expiry. Any tampering yields
-    /// [`CoreError::InvalidRunToken`] without detail.
+    /// Decrypt, authenticate and check expiry (`expires_at_ms == 0` means no
+    /// expiry deadline). Any tampering yields [`CoreError::InvalidRunToken`]
+    /// without detail.
     pub fn open(&self, sealed: &str, now_ms: u64) -> CoreResult<RunClaims> {
         let claims = self.open_unchecked_expiry(sealed)?;
-        if now_ms >= claims.expires_at_ms {
+        if claims.expires_at_ms != 0 && now_ms >= claims.expires_at_ms {
             return Err(CoreError::RunTokenExpired);
         }
         Ok(claims)

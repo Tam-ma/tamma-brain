@@ -23,6 +23,8 @@ pub enum CoreError {
     UpdateRequired,
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("workflow run instance not found")]
+    UnknownInstance,
     #[error("invalid run token")]
     InvalidRunToken,
     #[error("run token expired")]
@@ -63,6 +65,7 @@ impl CoreError {
             CoreError::VersionRetired => ErrorCode::WorkflowVersionRetired,
             CoreError::UpdateRequired => ErrorCode::ProtocolUpdateRequired,
             CoreError::NotFound(_) => ErrorCode::NotFound,
+            CoreError::UnknownInstance => ErrorCode::UnknownInstance,
             CoreError::InvalidRunToken => ErrorCode::InvalidRunToken,
             CoreError::RunTokenExpired => ErrorCode::RunTokenExpired,
             CoreError::Replay => ErrorCode::ReplayDetected,
@@ -90,7 +93,7 @@ impl CoreError {
             | CoreError::Replay
             | CoreError::EntitlementRequired
             | CoreError::PoolMismatch => 403,
-            CoreError::NotFound(_) => 404,
+            CoreError::NotFound(_) | CoreError::UnknownInstance => 404,
             CoreError::VersionRetired => 410,
             CoreError::UpdateRequired => 426,
             CoreError::StaleStep

@@ -115,6 +115,7 @@ struct MemInner {
 struct MemRun {
     started_ms: u64,
     updated_ms: u64,
+    next_seq: u32,
     events: Vec<RunEvent>,
 }
 
@@ -205,16 +206,21 @@ impl SeatStorage for MemSeatStorage {
             let run = m.runs.entry(run_id.to_string()).or_insert_with(|| MemRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
+                next_seq: 0,
                 events: Vec::new(),
             });
             run.updated_ms = now_ms;
-            if run.events.len() >= MAX_RUN_EVENTS {
-                return None;
-            }
+            let seq = run.next_seq.checked_add(1)?;
+            run.next_seq = seq;
             let mut ev = event.clone();
-            ev.seq = run.events.len() as u32 + 1;
+            ev.seq = seq;
+            if run.events.len() >= MAX_RUN_EVENTS {
+                // Keep `run.started` (index 0) and evict the oldest
+                // intermediate event so later waits and `run.finished` stay visible.
+                run.events.remove(1);
+            }
             run.events.push(ev);
-            Some(run.events.len() as u32)
+            Some(seq)
         })
     }
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent> {
