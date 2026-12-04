@@ -268,15 +268,31 @@ contract runs.
 
 Production deploys run only from GitHub Actions, with the org's
 `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (the account that owns the
-live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
+live `tamma.dev` zone).
 
-- `route=on`: checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
+**Deploys are automatic.** When CI passes on a push to `main` and that commit is
+still `main`'s head, the workflow deploys it with `route=on`, like the Hetzner deploy
+after **Release image**. There is no path filter, because Lite and the router build
+from the shared crates. A commit that is no longer `main`'s head is skipped (checked
+when the run starts and again on every attempt, re-runs included), so an older commit
+never replaces a newer one. If the newest commit then fails CI, nothing deploys until
+the next green push or a manual `route=on`. Setting the repository variable
+`LITE_AUTO_DEPLOY` to `off` stops automatic deploys before they join the queue; manual
+runs still work.
+
+Run **Deploy Tamma AI Lite** by hand with:
+
+- `route=on` (also what the automatic deploy runs, on `main`'s latest commit):
+  checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
   before the channel), deploys Lite with its secrets and the router, records the
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
   then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
   and checks that the contract's erase is in the erasure log. Any
-  failure or cancellation deletes the route. It refuses to start while the
+  failure or cancellation after the run has changed something live deletes the
+  route: from the R2 upload on when the route was already live, otherwise from the
+  route step on. A failure in the checks before that leaves the live route and
+  Workers as they were. It refuses to start while the
   erasure-log namespace id in the router's `wrangler.toml` is a placeholder or
   missing from the account. Lite is redeployed without the
   contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
@@ -285,9 +301,19 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
 - `route=off`: the rollback. Only deletes the route, so traffic goes straight to
   Hetzner again within a minute.
 
-The workflow runs only from `main`. Runs share one queue, so a `route=off` waits behind a
-running `route=on`: to roll back fast, cancel that run first (cancelling also
-turns the route off), then run `route=off` if the route is still there.
+The workflow runs only from `main`. Runs share one queue, and GitHub keeps only one
+waiting run: a newer run replaces a waiting one. Automatic runs that are switched off
+or stale never join the queue, so with the variable set a waiting `route=off` stays.
+To roll back:
+
+1. Set the repository variable `LITE_AUTO_DEPLOY` to `off`, so no automatic
+   deploy joins the queue.
+2. Cancel any running or waiting deploy (cancelling a running one also turns the
+   route off).
+3. Run `route=off` if the route is still there.
+
+To go live again, delete the variable (or set it to anything else) and run
+`route=on`, or merge to `main`.
 
 The `production` environment holds `LITE_TOKEN_KEYS`, `LITE_WATERMARK_KEY`,
 `LITE_CONTRACT_ADMIN_TOKEN` and the gateway's
