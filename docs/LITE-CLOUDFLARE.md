@@ -268,9 +268,19 @@ contract runs.
 
 Production deploys run only from GitHub Actions, with the org's
 `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (the account that owns the
-live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
+live `tamma.dev` zone).
 
-- `route=on`: checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
+**Deploys are automatic.** Every push to `main` deploys with `route=on` once CI
+passes on that commit, like the Hetzner deploy after **Release image**. Every merge
+deploys, because Lite and the router build from the shared crates. If `main` has
+already moved on when CI finishes, that run skips and the newer commit's run deploys,
+so an older commit never replaces a newer one. Setting the repository variable
+`LITE_AUTO_DEPLOY` to `off` stops automatic deploys; manual runs still work.
+
+Run **Deploy Tamma AI Lite** by hand with:
+
+- `route=on` (also what the automatic deploy runs, on `main`'s latest commit):
+  checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
   before the channel), deploys Lite with its secrets and the router, records the
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
@@ -285,9 +295,17 @@ live `tamma.dev` zone). Run **Deploy Tamma AI Lite** with:
 - `route=off`: the rollback. Only deletes the route, so traffic goes straight to
   Hetzner again within a minute.
 
-The workflow runs only from `main`. Runs share one queue, so a `route=off` waits behind a
-running `route=on`: to roll back fast, cancel that run first (cancelling also
-turns the route off), then run `route=off` if the route is still there.
+The workflow runs only from `main`. Runs share one queue, and GitHub keeps only one
+waiting run, so a queued automatic deploy can replace a waiting `route=off`. To roll
+back:
+
+1. Set the repository variable `LITE_AUTO_DEPLOY` to `off`, so no new automatic
+   deploy starts.
+2. Cancel any running deploy (cancelling also turns the route off).
+3. Run `route=off` if the route is still there.
+
+To go live again, delete the variable (or set it to anything else) and run
+`route=on`, or merge to `main`.
 
 The `production` environment holds `LITE_TOKEN_KEYS`, `LITE_WATERMARK_KEY`,
 `LITE_CONTRACT_ADMIN_TOKEN` and the gateway's
