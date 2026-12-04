@@ -470,12 +470,14 @@ async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &Au
 /// the next [`purge_expired`](Self::purge_expired).
 pub struct InMemoryRunEventLog {
     runs: DashMap<String, LoggedRun>,
-    /// Monotonic last assigned sequence per run, kept across retention purges
-    /// so post-purge events never reset to `1` and existing client cursors
-    /// still observe later events (including `run.finished`).
-    last_seq: DashMap<String, u32>,
+    /// Monotonic last assigned `(seq, updated_at_ms)` per run, kept until
+    /// `seq_ttl_ms` (`>= DEFAULT_HIGH_WATER_TTL_MS`, strictly longer than the
+    /// 47h event payload purge) so live runs keep sequence continuity across
+    /// event payload purges while expired/dead runs are garbage-collected.
+    last_seq: DashMap<String, (u32, u64)>,
     ttl_ms: u64,
     max_age_ms: u64,
+    seq_ttl_ms: u64,
 }
 
 struct LoggedRun {
@@ -500,6 +502,7 @@ impl InMemoryRunEventLog {
             last_seq: DashMap::new(),
             ttl_ms,
             max_age_ms,
+            seq_ttl_ms: ttl_ms.max(DEFAULT_HIGH_WATER_TTL_MS),
         }
     }
 
@@ -519,7 +522,11 @@ impl InMemoryRunEventLog {
             .or_insert_with(|| LoggedRun {
                 started_ms: now_ms,
                 updated_ms: now_ms,
-                next_seq: self.last_seq.get(run_id).map_or(0, |s| *s),
+                next_seq: self
+                    .last_seq
+                    .get(run_id)
+                    .filter(|s| now_ms.saturating_sub(s.1) < self.seq_ttl_ms)
+                    .map_or(0, |s| s.0),
                 events: Vec::new(),
             });
         let run = entry.value_mut();
@@ -532,7 +539,7 @@ impl InMemoryRunEventLog {
             return;
         };
         run.next_seq = seq;
-        self.last_seq.insert(run_id.to_string(), seq);
+        self.last_seq.insert(run_id.to_string(), (seq, now_ms));
         event.seq = seq;
         if run.events.len() >= MAX_RUN_EVENTS {
             run.events.remove(1);
@@ -556,6 +563,9 @@ impl InMemoryRunEventLog {
     pub fn purge_expired(&self, now_ms: u64) -> usize {
         let before = self.runs.len();
         self.runs.retain(|_, r| self.live(r, now_ms));
+        let seq_ttl = self.seq_ttl_ms;
+        self.last_seq
+            .retain(|_, &mut (_, at)| now_ms.saturating_sub(at) < seq_ttl);
         before - self.runs.len()
     }
 }
@@ -746,6 +756,12 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].seq, 3);
         assert_eq!(seen[0].kind, "run.finished");
+
+        // Once idle past DEFAULT_HIGH_WATER_TTL_MS (48h), purge_expired
+        // garbage-collects the sequence counter too so dead runs never leak.
+        let gc_at = purged_at + 10 + DEFAULT_HIGH_WATER_TTL_MS;
+        log.purge_expired(gc_at);
+        assert!(log.last_seq.get("r-seq").is_none());
     }
 
     struct Slow;

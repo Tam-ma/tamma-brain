@@ -133,6 +133,32 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].seq, 301);
     assert_eq!(seen[0].kind, "run.finished");
+
+    // 4. Atomic Lite `(hwm, idem)` claim: a competing op on an already-claimed
+    //    step fails atomically and leaves no cached entry behind.
+    let idem = tamma_brain_lite::adapters::SeatIdempotency::new(st.clone(), 60_000);
+    use tamma_brain_core::store::{IdemKey, IdemOutcome, IdempotencyStore, Op};
+    let scope = [0x42; 16];
+    let k_cancel = IdemKey {
+        scope,
+        step_seq: 3,
+        op: Op::Cancel,
+    };
+    let k_respond = IdemKey {
+        scope,
+        step_seq: 3,
+        op: Op::Respond,
+    };
+    assert_eq!(
+        idem.store(k_cancel, [1; 32], std::sync::Arc::from(&b"cancel"[..]), 100),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        idem.store(k_respond, [2; 32], std::sync::Arc::from(&b"resp"[..]), 101),
+        IdemOutcome::Conflict
+    );
+    assert_eq!(idem.lookup(&k_respond, &[2; 32], 101), IdemOutcome::Miss);
+    assert_eq!(idem.high_water(&scope), Some(u32::MAX));
 }
 
 /// Run the contract against a deployed Lite Worker.

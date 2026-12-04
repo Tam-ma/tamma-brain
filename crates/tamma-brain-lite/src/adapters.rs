@@ -195,44 +195,29 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
                 };
             }
         }
+        let row = IdemRow {
+            fingerprint,
+            body: body.to_vec(),
+            stored_at_ms: now_ms,
+        };
         let step_advancing =
             matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
-        let scope = if step_advancing {
+        let committed = if step_advancing {
             let scope = hex::encode(key.scope);
-            // Atomically reject if another operation (e.g. `/cancel` vs `/respond`
-            // or `/next-step`) already claimed this `(run_id, step_seq)` or higher.
-            if self
-                .store
-                .hwm_get(&scope)
-                .is_some_and(|h| h >= key.step_seq)
-            {
-                return IdemOutcome::Conflict;
-            }
-            Some(scope)
-        } else {
-            None
-        };
-        let stored = self.store.idem_put(
-            &k,
-            IdemRow {
-                fingerprint,
-                body: body.to_vec(),
-                stored_at_ms: now_ms,
-            },
-        );
-        // The answer first, then the mark: if only the answer is written, a
-        // retry replays it instead of failing as stale.
-        let target_hwm = if key.op == Op::Cancel {
-            u32::MAX
-        } else {
-            key.step_seq
-        };
-        let marked = stored
-            && match scope {
-                Some(ref s) => self.store.hwm_put(s, target_hwm, now_ms),
-                None => true,
+            let target_hwm = if key.op == Op::Cancel {
+                u32::MAX
+            } else {
+                key.step_seq
             };
-        if marked {
+            // Atomically check `hwm < step_seq`, advance `hwm`, and store the
+            // cached answer in one transaction so a cached response is never
+            // exposed unless the high-water claim persisted too.
+            self.store
+                .idem_claim_step(&k, row, &scope, key.step_seq, target_hwm)
+        } else {
+            self.store.idem_put(&k, row)
+        };
+        if committed {
             IdemOutcome::Miss
         } else {
             // Fail closed: a step whose answer or high-water mark was not

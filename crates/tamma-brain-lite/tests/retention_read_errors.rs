@@ -67,6 +67,19 @@ impl SeatStorage for Failing {
     fn hwm_put(&self, s: &str, q: u32, n: u64) -> bool {
         self.m.hwm_put(s, q, n)
     }
+    fn idem_claim_step(
+        &self,
+        k: &str,
+        r: IdemRow,
+        scope: &str,
+        step_seq: u32,
+        target_hwm: u32,
+    ) -> bool {
+        if self.failing() {
+            return false;
+        }
+        self.m.idem_claim_step(k, r, scope, step_seq, target_hwm)
+    }
     fn event_append(&self, r: &str, e: &RunEvent, n: u64) -> Option<u32> {
         self.m.event_append(r, e, n)
     }
@@ -133,4 +146,28 @@ fn stored_data_gets_a_retry_alarm_when_its_expiry_cannot_be_read() {
     );
     // An alarm already sooner is left alone.
     assert_eq!(after_request(&st, Some(1_500), 1_000), None);
+}
+
+#[test]
+fn failed_atomic_step_claim_leaves_no_replayable_cache_or_hwm() {
+    use std::sync::Arc;
+    use tamma_brain_core::store::{IdemKey, IdemOutcome, IdempotencyStore, Op};
+    use tamma_brain_lite::adapters::SeatIdempotency;
+
+    let st = Arc::new(live_seat_with_a_run());
+    let idem = SeatIdempotency::new(st.clone(), 60_000);
+    let key = IdemKey {
+        scope: [0x99; 16],
+        step_seq: 1,
+        op: Op::Cancel,
+    };
+    let fp = [0x11; 32];
+    assert_eq!(
+        idem.store(key, fp, Arc::from(&b"{\"decision\":\"halt\"}"[..]), 1_000),
+        IdemOutcome::Conflict
+    );
+    // Neither cached response nor HWM was written when the atomic claim failed.
+    st.fail.store(false, Ordering::SeqCst);
+    assert_eq!(idem.lookup(&key, &fp, 1_001), IdemOutcome::Miss);
+    assert_eq!(idem.high_water(&key.scope), None);
 }
