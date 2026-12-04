@@ -63,6 +63,9 @@ pub struct BrainSettings {
     /// (e.g. `reference@1.0.0` while `reference@1.1.0` is active).
     pub draining_packs: Vec<CompiledPack>,
     pub rate: RateConfig,
+    /// The stricter extra budget of an owner-made test seat
+    /// ([`RateConfig::TEST_SEAT`] by default).
+    pub test_seat_rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub dpop_max_skew_ms: u64,
     /// Single-use DPoP proof store. Must be shared across replicas in a
@@ -94,6 +97,8 @@ pub struct Inner {
     pub cells: Arc<CellDirectory>,
     pub auth: Authenticator,
     pub limiter: RateLimiter,
+    /// Second bucket that only test seats draw from.
+    pub test_seat_limiter: RateLimiter,
     pub anomaly: AnomalyDetector,
     pub idem: Arc<dyn IdempotencyStore>,
     pub audit: WriteBehindAuditor,
@@ -157,6 +162,7 @@ impl AppState {
                 bootstrap: s.device_bootstrap,
             },
             limiter: RateLimiter::new(s.rate),
+            test_seat_limiter: RateLimiter::new(s.test_seat_rate),
             anomaly: AnomalyDetector::new(s.anomaly),
             idem: s.idempotency,
             audit,
@@ -184,6 +190,7 @@ impl AppState {
                 st.auth.devices.purge_erased(now);
                 st.backend.purge_expired(now);
                 st.limiter.purge_idle(now);
+                st.test_seat_limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);
                 st.github.store().purge_expired(now);
                 st.github.waiters.purge();

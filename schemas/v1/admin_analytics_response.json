@@ -143,6 +143,27 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        },
+        "test_seat_children_spawned": {
+          "description": "Child sub-workflows spawned by test seats (kept out of `children_spawned`).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "test_seat_rate_limited": {
+          "description": "Test-seat requests refused by the stricter test-seat rate limit.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "test_seat_runs_started": {
+          "description": "Runs started by owner-made test seats (benchmarks). Kept out of `runs_started` so analytics count customers only.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
         }
       }
     },

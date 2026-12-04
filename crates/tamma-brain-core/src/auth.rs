@@ -39,6 +39,10 @@ pub struct AuthContext {
     pub pool: CellPool,
     /// Verified commercial tier (forwarded to Elsa cells).
     pub seat_tier: SeatTier,
+    /// Verified `test_seat` claim: an owner-made test seat (benchmarks). It
+    /// gets the stricter test-seat rate limit, its audit events are marked,
+    /// and its runs are counted apart from customers' in analytics.
+    pub test_seat: bool,
 }
 
 impl AuthContext {
@@ -88,6 +92,11 @@ pub struct SeatClaims {
     /// the (strictly disjoint) Elsa cell pool. Missing ⇒ `desktop`.
     #[serde(default)]
     pub surface: CellPool,
+    /// `true` only for a test seat the platform owner created (no customer
+    /// behind it). Missing ⇒ `false`. It never grants anything: it only adds
+    /// the stricter test-seat rate limit and marks events and analytics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_seat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -738,6 +747,7 @@ impl Authenticator {
             device_id: verified.device_id,
             pool: seat.surface,
             seat_tier: seat.seat_tier,
+            test_seat: seat.test_seat,
         })
     }
 
@@ -949,6 +959,7 @@ mod tests {
             tamma_ai_enabled: true,
             cnf: None,
             surface: CellPool::Desktop,
+            test_seat: false,
         }
     }
 

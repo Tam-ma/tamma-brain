@@ -229,6 +229,9 @@ pub struct AuditEvent {
     pub stage_id: Option<String>,
     pub watermark_id: Option<String>,
     pub detail: &'static str,
+    /// The seat is an owner-made test seat (benchmarks), not a customer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub test_seat: bool,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -571,6 +574,7 @@ mod tests {
             stage_id: None,
             watermark_id: None,
             detail: "",
+            test_seat: false,
         }
     }
 

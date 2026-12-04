@@ -25,7 +25,7 @@ use tamma_brain_core::{
         bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
         SeatClaims, SeatVerifier,
     },
-    limits::{AnomalyDetector, RateLimiter, Signal},
+    limits::{AnomalyDetector, RateConfig, RateLimiter, Signal},
     run_events::{self, RunScopedEvent},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
     token::RunClaims,
@@ -65,6 +65,8 @@ pub struct SeatService<S: SeatStorage> {
     auth: Authenticator,
     idem: SeatIdempotency<S>,
     limiter: RateLimiter,
+    /// Second, much smaller bucket that only owner-made test seats draw from.
+    test_seat_limiter: RateLimiter,
     anomaly: AnomalyDetector,
     admin_token_sha256: Option<[u8; 32]>,
     daily_run_starts: u32,
@@ -127,6 +129,7 @@ impl<S: SeatStorage> SeatService<S> {
             },
             idem: SeatIdempotency::new(store.clone(), IDEMPOTENCY_TTL_MS),
             limiter: RateLimiter::new(settings.rate),
+            test_seat_limiter: RateLimiter::new(RateConfig::TEST_SEAT),
             anomaly: AnomalyDetector::new(settings.anomaly),
             admin_token_sha256: settings.admin_token_sha256,
             daily_run_starts: settings.daily_run_starts,
@@ -217,6 +220,11 @@ impl<S: SeatStorage> SeatService<S> {
         self.limiter
             .check(&key, now)
             .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })?;
+        if claims.test_seat {
+            self.test_seat_limiter
+                .check(&key, now)
+                .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })?;
+        }
         Ok((claims, bearer.to_string()))
     }
 
@@ -329,6 +337,7 @@ impl<S: SeatStorage> SeatService<S> {
             device_id: checked.device_id,
             pool: claims.surface,
             seat_tier: claims.seat_tier,
+            test_seat: claims.test_seat,
         }))
     }
 
@@ -461,6 +470,7 @@ impl<S: SeatStorage> SeatService<S> {
             .devices
             .erase_seat(&body.tenant_id, &body.seat_id, now)?;
         self.limiter.forget(&key);
+        self.test_seat_limiter.forget(&key);
         self.anomaly.forget(&key);
         Ok(LiteResponse::json(
             200,
