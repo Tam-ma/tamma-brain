@@ -4,18 +4,19 @@ name: Deploy Tamma AI Lite
 # account that owns the live tamma.dev zone (org secrets CLOUDFLARE_API_TOKEN
 # and CLOUDFLARE_ACCOUNT_ID), then switches the route.
 #
-# * Automatic: route=on after CI passes on a push to main. Skipped when main
-#   has already moved on: the newer commit's CI run deploys instead, so an
-#   older commit never replaces a newer one. The repository variable
-#   LITE_AUTO_DEPLOY=off turns the automatic deploy off (set it before a
-#   manual rollback, so a queued deploy cannot turn the route back on).
+# * Automatic: route=on after CI passes on a push to main, when that commit
+#   is still main's head (checked before the run joins the queue and again
+#   on every attempt), so an older commit never replaces a newer one. The
+#   repository variable LITE_AUTO_DEPLOY=off stops automatic runs before they
+#   join the queue (set it before a manual rollback).
 # * Manual: Actions -> Deploy Tamma AI Lite -> Run workflow, route=on to
 #   redeploy main, route=off to roll back.
 #
 #   route=on   publish the signed channel, deploy both Workers, add
 #              brain.tamma.dev/* → tamma-brain-router, wait for the router to
 #              answer, run the router contract against the live host. Any
-#              failure or cancellation deletes the route.
+#              failure or cancellation once the run has changed something
+#              live (R2, Workers, route) deletes the route.
 #   route=off  delete the route and nothing else. This is the rollback:
 #              traffic goes straight to Hetzner again.
 #
@@ -45,10 +46,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-lite-production
-  cancel-in-progress: false
-
 env:
   CARGO_TERM_COLOR: always
   WRANGLER: npx --yes wrangler@4.169.1
@@ -60,54 +57,59 @@ env:
   ROUTE: ${{ inputs.route || 'on' }}
 
 jobs:
-  gate:
-    name: Decide whether to deploy
-    # Production secrets only for the workflow as merged on main. A
-    # workflow_run deploy needs a green CI run of a push to main in this
-    # repository (not a pull request whose head branch is called main).
+  deploy:
+    name: Deploy Lite + router (route=${{ inputs.route || 'on' }})
+    # Production secrets only for the workflow as merged on main. An
+    # automatic run needs a green CI run of a push to main in this repository
+    # (not a pull request whose head branch is called main) whose commit is
+    # still main's head (github.sha is main's head when this run was created).
+    # This filter runs before the job joins the production queue, so a stale
+    # or switched-off automatic run never replaces a waiting manual run.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (vars.LITE_AUTO_DEPLOY != 'off' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      sha: ${{ steps.pick.outputs.sha }}
-    steps:
-      - name: Pick the commit
-        id: pick
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$RUN_SHA" != "$head" ]; then
-            echo "::notice::main moved on from $RUN_SHA to $head; its own CI run deploys it"
-            echo "sha=" >> "$GITHUB_OUTPUT"
-          else
-            echo "sha=$head" >> "$GITHUB_OUTPUT"
-          fi
-
-  deploy:
-    name: Deploy Lite + router (route=${{ inputs.route || 'on' }})
-    needs: gate
-    if: needs.gate.outputs.sha != ''
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_sha == github.sha))
+    concurrency:
+      group: deploy-lite-production
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 45
     steps:
+      # Checked on every attempt, inside the production queue: re-running an
+      # old run must not put an older commit over a newer deploy.
+      - name: Check this is main's latest commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Expression comparisons ignore case; this one does not.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::runs only from refs/heads/main, not $GITHUB_REF"; exit 1
+          fi
+          if [ "$ROUTE" = "on" ]; then
+            head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+            if [ "$SHA" != "$head" ]; then
+              echo "::notice::main moved on from $SHA to $head; not deploying an older commit"
+              echo "ROUTE=skip" >> "$GITHUB_ENV"
+            fi
+          fi
+          echo "DEPLOY_SHA=$SHA" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
+        if: env.ROUTE != 'skip'
         with:
-          ref: ${{ needs.gate.outputs.sha }}
+          ref: ${{ env.DEPLOY_SHA }}
           persist-credentials: false
 
       - name: Find the zone and record the current routes
+        if: env.ROUTE != 'skip'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -133,6 +135,9 @@ jobs:
           other=$(awk -F'\t' -v p="$ROUTE_PATTERN" -v s="$ROUTER_SCRIPT" '$2==p && $3!=s {print $3}' routes-before.tsv)
           if [ -n "$other" ]; then
             echo "::error::$ROUTE_PATTERN already routes to '$other'; remove it by hand first"; exit 1
+          fi
+          if awk -F'\t' -v p="$ROUTE_PATTERN" '$2==p {f=1} END {exit !f}' routes-before.tsv; then
+            echo "ROUTE_LIVE=1" >> "$GITHUB_ENV"
           fi
 
       - name: Check secrets
@@ -201,6 +206,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          # From here on, live traffic can see what this run changes: when the
+          # route is already live, any failure from now on turns it off.
+          if [ "${ROUTE_LIVE:-}" = "1" ]; then echo "ROUTE_TOUCHED=1" >> "$GITHUB_ENV"; fi
           seq_of() {
             python3 -I -c 'import base64,json,sys
           p=json.load(open(sys.argv[1]))["payload"]
