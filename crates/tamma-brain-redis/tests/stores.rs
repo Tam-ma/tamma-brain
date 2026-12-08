@@ -328,6 +328,18 @@ mod suite {
         assert_eq!(a.pins.tenant_count(p, "c2"), 1);
         // Same tenant id in the other pool is pinned independently.
         assert_eq!(a.pins.get(CellPool::Saas, &t), None);
+
+        // Account deletion: B deletes the pin, A sees it gone and the cell's
+        // count drops; a second delete finds nothing.
+        let t2 = format!("{t}-2");
+        assert_eq!(a.pins.compare_and_set(p, &t2, None, "c2"), Ok(()));
+        assert_eq!(a.pins.tenant_count(p, "c2"), 2);
+        assert_eq!(b.pins.forget(p, &t), Ok(true));
+        assert_eq!(a.pins.get(p, &t), None);
+        assert_eq!(a.pins.tenant_count(p, "c2"), 1);
+        assert_eq!(b.pins.forget(p, &t), Ok(false));
+        assert_eq!(b.pins.forget(p, &t2), Ok(true));
+        assert_eq!(a.pins.tenant_count(p, "c2"), 0);
     }
 
     /// Two `CellDirectory` replicas over the same Redis converge on identical
@@ -689,6 +701,10 @@ fn outage_fails_closed_everywhere() {
     assert!(!a.devices.revoke(tenant, "seat", "dev-1"));
     assert_eq!(a.pins.get(CellPool::Desktop, tenant), None);
     assert_eq!(a.pins.tenant_count(CellPool::Desktop, "c1"), u64::MAX);
+    assert!(matches!(
+        a.pins.forget(CellPool::Desktop, tenant),
+        Err(CoreError::Internal(_))
+    ));
     assert!(matches!(
         dir.assign_tenant(CellPool::Desktop, "new-tenant"),
         Err(CoreError::Conflict(_) | CoreError::CellUnavailable { .. })

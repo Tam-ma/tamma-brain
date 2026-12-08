@@ -102,12 +102,14 @@ pub struct Report {
 }
 
 /// Erase every selected seat again: its devices and, when given, its GitHub
-/// App state (queue, bindings, installation link). A failure does not stop
+/// App state (queue, bindings, installation link) and its tenant's cell pins
+/// in both pools. A failure does not stop
 /// the others; the report counts it, and the caller must run the replay
 /// again.
 pub fn replay(
     devices: &dyn DeviceRegistry,
     github: Option<&dyn tamma_brain_core::github::GitHubStore>,
+    pins: Option<&dyn tamma_brain_core::cells::TenantCellStore>,
     sel: &Selection,
     now_ms: u64,
 ) -> Report {
@@ -124,7 +126,15 @@ pub fn replay(
             (Some(g), Ok(seat)) => g.erase_seat(&seat).is_ok(),
             _ => true,
         };
-        if !gh_ok {
+        let pins_ok = pins.map_or(true, |p| {
+            [
+                tamma_brain_protocol::CellPool::Desktop,
+                tamma_brain_protocol::CellPool::Saas,
+            ]
+            .into_iter()
+            .all(|pool| p.forget(pool, &e.tenant_id).is_ok())
+        });
+        if !gh_ok || !pins_ok {
             r.failed += 1;
             continue;
         }
@@ -241,7 +251,7 @@ mod tests {
             T0,
         )
         .expect("select");
-        let r = replay(&reg, None, &sel, T0 + DAY_MS);
+        let r = replay(&reg, None, None, &sel, T0 + DAY_MS);
         assert_eq!(
             r,
             Report {
@@ -255,7 +265,7 @@ mod tests {
         assert!(reg.get("t", "erased", "d1").is_none());
         assert!(reg.get("t", "old", "d1").is_some());
         // Idempotent: a second run removes nothing more and still succeeds.
-        let again = replay(&reg, None, &sel, T0 + DAY_MS);
+        let again = replay(&reg, None, None, &sel, T0 + DAY_MS);
         assert_eq!((again.erased, again.devices_removed), (1, 0));
         // And the erased seat cannot enrol during the grace period.
         assert!(reg.register("t", "erased", "d3", key, false).is_err());
@@ -270,9 +280,25 @@ mod tests {
         use tamma_brain_core::github::GitHubStore;
         gh.bind_repo(1, 2, &seat, T0).expect("bind");
         gh.push(&seat, "x", T0).expect("push");
-        let r = replay(&reg, Some(&gh), &sel, T0 + DAY_MS);
+        let r = replay(&reg, Some(&gh), None, &sel, T0 + DAY_MS);
         assert_eq!(r.failed, 0);
         assert!(gh.repo_seats(1, 2, T0).expect("seats").is_empty());
         assert!(gh.read(&seat, 0, 10, T0).expect("read").events.is_empty());
+
+        // With the pin store, the tenant's cell pins go too.
+        use tamma_brain_core::cells::{InMemoryTenantCellStore, TenantCellStore};
+        use tamma_brain_protocol::CellPool;
+        let pins = InMemoryTenantCellStore::new();
+        let tenant = sel.selected[0].tenant_id.as_str();
+        for pool in [CellPool::Desktop, CellPool::Saas] {
+            pins.compare_and_set(pool, tenant, None, "cell-1")
+                .expect("pin");
+        }
+        let r = replay(&reg, None, Some(&pins), &sel, T0 + DAY_MS);
+        assert_eq!(r.failed, 0);
+        for pool in [CellPool::Desktop, CellPool::Saas] {
+            assert_eq!(pins.get(pool, tenant), None);
+            assert_eq!(pins.tenant_count(pool, "cell-1"), 0);
+        }
     }
 }

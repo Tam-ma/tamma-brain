@@ -86,6 +86,12 @@ pub trait TenantCellStore: Send + Sync {
     ) -> Result<(), Option<String>>;
     /// Number of tenants currently pinned to `cell_id` in `pool`.
     fn tenant_count(&self, pool: CellPool, cell_id: &str) -> u64;
+    /// Delete the tenant's pin in `pool` (account deletion), keeping the
+    /// per-cell counts right. Returns whether a pin existed. A store failure
+    /// is an error so the erase fails closed. Removing a pin never strands a
+    /// run: runs route by the cell in their token, and the tenant's next new
+    /// run is placed again.
+    fn forget(&self, pool: CellPool, tenant: &str) -> CoreResult<bool>;
 }
 
 #[derive(Default)]
@@ -144,6 +150,20 @@ impl TenantCellStore for InMemoryTenantCellStore {
             .get(&(pool, cell_id.to_string()))
             .map(|c| *c)
             .unwrap_or(0)
+    }
+
+    fn forget(&self, pool: CellPool, tenant: &str) -> CoreResult<bool> {
+        let Some((_, prev)) = self.pins.remove(&(pool, tenant.to_string())) else {
+            return Ok(false);
+        };
+        if let dashmap::mapref::entry::Entry::Occupied(mut c) = self.counts.entry((pool, prev)) {
+            if *c.get() > 1 {
+                *c.get_mut() -= 1;
+            } else {
+                c.remove();
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -640,6 +660,21 @@ impl CellDirectory {
             })
             .map(|(c, _)| c.clone())
             .ok_or_else(|| self.unavailable())
+    }
+
+    /// The tenant's pin in `pool`, if any (tests and diagnostics).
+    pub fn pinned_cell(&self, pool: CellPool, tenant: &str) -> Option<String> {
+        self.pins.get(pool, tenant)
+    }
+
+    /// Delete the tenant's pins in both pools (account deletion). Fails closed
+    /// on a store error.
+    pub fn forget_tenant(&self, tenant: &str) -> CoreResult<usize> {
+        let mut removed = 0;
+        for pool in [CellPool::Desktop, CellPool::Saas] {
+            removed += usize::from(self.pins.forget(pool, tenant)?);
+        }
+        Ok(removed)
     }
 
     /// Route an **in-flight** run to the cell sealed in its token.

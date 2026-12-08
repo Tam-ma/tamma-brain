@@ -19,12 +19,15 @@
 //!   a root or child instance (`cancelled`) and, for a root, its children;
 //!   404 for another seat. A repeat cancel returns the final directive; an
 //!   instance that finished without a recorded outcome answers 409.
+//! * `seats/erase` deletes every instance of the caller's tenant + seat
+//!   (roots and their children) and answers `{"erased":true,"deleted":n}`;
+//!   [`MockCell::busy_next`] makes it answer `503 seat_busy` first.
 
 use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -44,12 +47,13 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
-        InternalCellDirectiveResponse, InternalCellEvaluateRequest, InternalCellEventsRequest,
-        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
-        InternalCellStartRequest, InternalChildSpawn, InternalCompleteBody, InternalStep,
+        InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
+        InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
+        InternalCellRespondRequest, InternalCellStartRequest, InternalChildSpawn,
+        InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
         HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
-        PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
-        PATH_START,
+        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
+        PATH_RESPOND, PATH_START,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -108,6 +112,8 @@ struct Inner {
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
     next_reply: Mutex<Option<InternalCellDecision>>,
+    /// Seat erases still to answer `503 seat_busy`.
+    busy: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -133,6 +139,7 @@ impl MockCell {
             fail_with: AtomicU16::new(0),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
+            busy: AtomicU32::new(0),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -143,6 +150,7 @@ impl MockCell {
             .route(PATH_ORC_DECIDE, post(orc_decide))
             .route(PATH_ACTIVE, post(active))
             .route(PATH_CANCEL, post(cancel))
+            .route(PATH_ERASE_SEAT, post(erase_seat))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -190,6 +198,22 @@ impl MockCell {
     /// The next `next-step` answers with `decision`.
     pub fn next_step_with(&self, decision: InternalCellDecision) {
         *self.inner.next_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// The next `n` seat erases answer `503 {"error":"seat_busy"}`.
+    pub fn busy_next(&self, n: u32) {
+        self.inner.busy.store(n, Ordering::Relaxed);
+    }
+
+    /// Instances (roots and children) owned by `tenant` + `seat`.
+    pub fn instances_of(&self, tenant: &str, seat: &str) -> usize {
+        let m = self.inner.instances.lock().expect("lock");
+        m.values().filter(|i| owned_by(&m, i, tenant, seat)).count()
+    }
+
+    /// Hits on `path`.
+    pub fn hits_on(&self, path: &str) -> Vec<Hit> {
+        self.hits().into_iter().filter(|h| h.path == path).collect()
     }
 
     /// Drop every stored workflow instance, simulating cell retention pruning.
@@ -1164,4 +1188,63 @@ async fn cancel(
         }
     }
     respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
+}
+
+/// Whether `i` (a root, or a child through its parent) belongs to the seat.
+fn owned_by(m: &HashMap<String, Instance>, i: &Instance, tenant: &str, seat: &str) -> bool {
+    let root = match &i.parent {
+        Some(p) => m.get(p),
+        None => Some(i),
+    };
+    root.and_then(|r| r.root.as_ref())
+        .is_some_and(|(_, t, s, _)| t == tenant && s == seat)
+}
+
+async fn erase_seat(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellEraseSeatRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_ERASE_SEAT, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut left = inner.busy.load(Ordering::Relaxed);
+    let mut busy = false;
+    while left > 0 {
+        match inner
+            .busy
+            .compare_exchange(left, left - 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                busy = true;
+                break;
+            }
+            Err(now) => left = now,
+        }
+    }
+    if busy {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": ERROR_SEAT_BUSY})),
+        )
+            .into_response();
+    }
+    let mut m = inner.instances.lock().expect("lock");
+    let doomed: Vec<String> = m
+        .iter()
+        .filter(|(_, i)| owned_by(&m, i, &req.caller.tenant_id, &req.caller.seat_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &doomed {
+        m.remove(id);
+    }
+    Json(InternalEraseSeatResponse {
+        protocol_version: Some("cell".into()),
+        erased: true,
+        deleted: doomed.len() as u64,
+    })
+    .into_response()
 }

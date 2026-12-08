@@ -321,11 +321,28 @@ On the gateway it:
   Raising the issuer's cap requires raising both. After the grace period the
   tombstones are deleted too: with Redis by a `PX` TTL on the tombstone set, in
   memory by the maintenance task;
+* deletes the seat's runs in **every Elsa cell of both pools**: it reads
+  the shared cell registry first (so a cell just registered on another
+  replica is included), then calls `POST /internal/brain/v1/seats/erase`
+  (body `{"caller": {...}}`) on each registered cell, offline ones included,
+  signed with that pool's key. The cells run in parallel. A cell's
+  `503 {"error":"seat_busy"}` (a run of the seat is being resumed) is retried
+  with backoff (250 ms doubling to 2 s, at most 5 calls, 15 s in all; each
+  call may take what is left). The route's own timeout is 20 s and answers
+  `503`. If the registry cannot be read, or any cell does not answer
+  `{"erased": true}` (down, busy to the end, no route, a pool with cells but
+  no service key), the erase **fails closed**: `503`, nothing reported
+  erased, `tamma_brain_seat_erases_failed_total` counts it, and the caller
+  retries the whole erase (every step is idempotent);
+* deletes the tenant's cell pins in both pools (Redis `pin` keys, with the
+  per-cell counts). Pins are placement only: other seats' runs keep their
+  cell, and the tenant's next new run is placed again;
 * drops the seat's rate-limit bucket, anomaly counters and watermark-ledger
   entries on the replica that served the call (these are per-replica memory and
   expire on their own elsewhere: buckets and counters within minutes, ledger
   entries after 7 days);
-* writes a `seat_erased` audit event (opaque ids only) and counts
+* writes a `seat_erased` audit event with **no tenant or seat id** (it
+  records that an erase happened, not whose) and counts
   `tamma_brain_seats_erased_total`.
 
 It does not reach: idempotent answers and per-run high-water marks (keyed by run,
@@ -333,9 +350,7 @@ not seat; they expire after 15 minutes and 48 hours by default), the pack engine
 in-memory run events (keyed by run; hidden and then purged by the 30-second
 maintenance task 47 hours after the run's last event, or 7 days less an hour after
 its first, whichever is sooner),
-audit events already written, and anything an
-Elsa cell stores (workflow instances and the Desktop event ledger, which carry
-tenant and seat ids). Cell data needs its own erasure path.
+and audit events already written.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any
 router error answers `503`, so a `2xx` always means both engines erased. It also

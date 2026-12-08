@@ -73,6 +73,7 @@ pub struct Metrics {
     children_spawned: AtomicU64,
     devices_revoked: AtomicU64,
     seats_erased: AtomicU64,
+    seat_erases_failed: AtomicU64,
     cell_failures: AtomicU64,
     test_seat_runs_started: AtomicU64,
     test_seat_children_spawned: AtomicU64,
@@ -99,6 +100,7 @@ impl Metrics {
             children_spawned: AtomicU64::new(0),
             devices_revoked: AtomicU64::new(0),
             seats_erased: AtomicU64::new(0),
+            seat_erases_failed: AtomicU64::new(0),
             cell_failures: AtomicU64::new(0),
             test_seat_runs_started: AtomicU64::new(0),
             test_seat_children_spawned: AtomicU64::new(0),
@@ -147,6 +149,10 @@ impl Metrics {
     }
     pub fn seat_erased(&self) {
         self.seats_erased.fetch_add(1, Relaxed);
+    }
+    /// A seat erase answered 503 because a workflow cell did not confirm.
+    pub fn seat_erase_failed(&self) {
+        self.seat_erases_failed.fetch_add(1, Relaxed);
     }
     pub fn cell_failure(&self) {
         self.cell_failures.fetch_add(1, Relaxed);
@@ -262,6 +268,11 @@ impl Metrics {
                 "tamma_brain_seats_erased_total",
                 &self.seats_erased,
                 "Seats erased by the admin (account deletion).",
+            ),
+            (
+                "tamma_brain_seat_erases_failed_total",
+                &self.seat_erases_failed,
+                "Seat erases refused (503) because a workflow cell did not confirm.",
             ),
             (
                 "tamma_brain_cell_failures_total",

@@ -144,7 +144,9 @@ again.
    shred -u erasure-log.json                     # and delete the local copy
    ```
    It erases every seat logged at or after the backup time (less one hour, for
-   clock skew), using the same registry call as `POST /v1/seats/erase`. It prints
+   clock skew), using the same registry calls as `POST /v1/seats/erase` (devices,
+   GitHub App state, the tenant's cell pins). It does not call the Elsa cells:
+   their databases are not in this Redis backup. It prints
    counts only. It exits non-zero, and you must run it again, if any seat failed,
    if Redis is unreachable, if the input is not the log, or if the backup is older
    than the log keeps (30 days less two hours: restore a newer backup). It is

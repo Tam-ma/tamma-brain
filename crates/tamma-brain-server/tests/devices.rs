@@ -313,10 +313,10 @@ async fn admin_erase_removes_every_device_and_none_can_come_back() {
         }
     }
     assert_eq!(erased.len(), 3);
-    assert_eq!(
-        (erased[0].tenant_id.as_str(), erased[0].seat_id.as_str()),
-        ("tenant-e", "seat-1")
-    );
+    // The erasure event records that an erase happened, not whose.
+    for e in &erased {
+        assert_eq!((e.tenant_id.as_str(), e.seat_id.as_str()), ("", ""));
+    }
     assert_eq!(erased[0].detail, "seat_erased");
 }
 

@@ -46,6 +46,11 @@ use crate::{
     state::AppState,
 };
 
+/// Timeout of `POST /v1/seats/erase`: room for the Redis work plus the cells'
+/// [`EraseRetry::deadline`](crate::backend::EraseRetry). It answers `503`, so
+/// a caller (and the edge router) treats a timeout as "not erased, retry".
+pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Admin publish bodies carry whole packs.
 pub const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -53,7 +58,6 @@ pub fn build_router(state: AppState) -> Router {
     let seat_api = Router::new()
         .route("/v1/devices/register", post(register_device))
         .route("/v1/devices/revoke", post(revoke_device))
-        .route("/v1/seats/erase", post(erase_seat))
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/respond", post(respond))
@@ -63,6 +67,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/cancel", post(cancel_run))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    // Account deletion waits for every Elsa cell (with `seat_busy` retries),
+    // so it has its own, longer timeout, answering 503.
+    let erase_api = Router::new()
+        .route("/v1/seats/erase", post(erase_seat))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ERASE_ROUTE_TIMEOUT,
+        ));
     let admin_api = Router::new()
         .route("/v1/admin/analytics", get(admin::analytics))
         .route("/v1/admin/packs", get(admin::list))
@@ -128,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .merge(github_api)
         .merge(long_poll)
+        .merge(erase_api)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
         .layer(
@@ -435,9 +449,15 @@ async fn revoke_device(
 ///
 /// Removes every device of the seat (tombstoned for
 /// [`SEAT_ERASE_GRACE_MS`](tamma_brain_core::auth::SEAT_ERASE_GRACE_MS), then
-/// deleted), and this replica's rate-limit, anomaly and watermark-ledger
-/// entries for it. Idempotent: an erased or unknown seat answers
-/// `{"erased":true}`. A registry failure is a 5xx, so the caller retries.
+/// deleted), its GitHub App state, its runs in every Elsa cell of both pools
+/// (`POST /internal/brain/v1/seats/erase`, signed with each pool's key,
+/// `seat_busy` retried with bounded backoff), its tenant's cell pins in
+/// Redis, and this replica's rate-limit, anomaly and watermark-ledger entries.
+///
+/// Fails closed: if any cell does not confirm, the answer is `503` and the
+/// seat is not reported erased, so the caller retries. Idempotent: an erased
+/// or unknown seat answers `{"erased":true}`. The `seat_erased` audit event
+/// carries no tenant or seat id.
 async fn erase_seat(
     State(st): State<AppState>,
     _admin: Admin,
@@ -448,6 +468,7 @@ async fn erase_seat(
         return Err(CoreError::BadRequest("invalid tenant_id or seat_id".into()).into());
     }
     let (tenant, seat) = (body.tenant_id, body.seat_id);
+    // Devices first: from here no new run can start for the seat.
     let devices = {
         let st = st.clone();
         let (t, s) = (tenant.clone(), seat.clone());
@@ -465,20 +486,41 @@ async fn erase_seat(
             .await
             .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??;
     }
+    // Run data in the Elsa cells. Any cell that does not confirm fails the
+    // whole erase (503): the caller keeps the job and retries.
+    let cells = match st.backend.erase_seat(&tenant, &seat, now).await {
+        Ok(done) => done,
+        Err(e) => {
+            st.metrics.seat_erase_failed();
+            tracing::warn!("seat erase incomplete: a workflow cell did not confirm");
+            return Err(e.into());
+        }
+    };
+    // The tenant's cell pins (Redis with a shared store). Pins are placement
+    // only: other seats' runs keep their cell, and the next new run is
+    // placed again.
+    let pins = {
+        let st = st.clone();
+        let t = tenant.clone();
+        tokio::task::spawn_blocking(move || st.cells.forget_tenant(&t))
+            .await
+            .map_err(|_| CoreError::Internal("seat erasure aborted".into()))??
+    };
     let key = seat_key(&tenant, &seat);
     st.limiter.forget(&key);
     st.test_seat_limiter.forget(&key);
     st.anomaly.forget(&key);
     st.engine.watermarker().forget_seat(&tenant, &seat);
     st.metrics.seat_erased();
-    tracing::info!(devices, "seat erased");
-    st.audit(event(
-        AuditKind::SeatErased,
-        &tenant,
-        &seat,
-        now,
-        "seat_erased",
-    ));
+    tracing::info!(
+        devices,
+        cells = cells.cells,
+        cell_instances = cells.deleted,
+        pins,
+        "seat erased"
+    );
+    // No personal data: the event records that an erase happened, not whose.
+    st.audit(event(AuditKind::SeatErased, "", "", now, "seat_erased"));
     Ok(Json(EraseSeatResponse {
         erased: true,
         logged: None,

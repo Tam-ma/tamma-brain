@@ -125,6 +125,7 @@ fn erase_seats() -> ExitCode {
     let report = replay::replay(
         stores.devices.as_ref(),
         Some(stores.github.as_ref()),
+        Some(stores.pins.as_ref()),
         &sel,
         now,
     );

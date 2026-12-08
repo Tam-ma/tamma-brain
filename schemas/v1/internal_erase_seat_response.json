@@ -1,0 +1,29 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalEraseSeatResponse",
+  "description": "The cell's answer to a seat erase.",
+  "type": "object",
+  "required": [
+    "erased"
+  ],
+  "properties": {
+    "deleted": {
+      "description": "Workflow instances deleted by this call (0 on a repeat).",
+      "default": 0,
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "erased": {
+      "description": "`true` when every run of the seat in this cell is gone.",
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

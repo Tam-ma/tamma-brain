@@ -77,6 +77,7 @@ pub struct RedisShared {
     dev_revoke: Script,
     dev_erase: Script,
     pin_cas: Script,
+    pin_delete: Script,
     cell_upsert: Script,
     cell_seed: Script,
     cell_set_status: Script,
@@ -101,6 +102,7 @@ impl RedisShared {
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
             pin_cas: Script::new(scripts::PIN_CAS),
+            pin_delete: Script::new(scripts::PIN_DELETE),
             cell_upsert: Script::new(scripts::CELL_UPSERT),
             cell_seed: Script::new(scripts::CELL_SEED),
             cell_set_status: Script::new(scripts::CELL_SET_STATUS),
@@ -572,6 +574,25 @@ impl TenantCellStore for RedisTenantCellStore {
             Err(e) => {
                 log_err("pins.tenant_count", &e);
                 u64::MAX
+            }
+        }
+    }
+
+    fn forget(&self, pool: CellPool, tenant: &str) -> CoreResult<bool> {
+        let (pin, counts) = self
+            .shared
+            .keys
+            .pin(pool, tenant)
+            .ok_or_else(|| CoreError::BadRequest("invalid tenant_id".into()))?;
+        let sh = &self.shared;
+        match sh
+            .pool
+            .with_conn(|c| sh.pin_delete.key(&pin).key(&counts).invoke::<i64>(c))
+        {
+            Ok(n) => Ok(n == 1),
+            Err(e) => {
+                log_err("pins.forget", &e);
+                Err(CoreError::Internal("tenant pin store unavailable".into()))
             }
         }
     }
