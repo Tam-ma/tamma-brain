@@ -201,8 +201,11 @@ pub struct EraseRetry {
     /// Wait before the second call; doubles after each busy answer.
     pub first_backoff: Duration,
     pub max_backoff: Duration,
-    /// Wall-clock budget for one cell (every attempt and wait). Kept under
-    /// the gateway's 10 s request timeout so the caller gets a clean 503.
+    /// Wall-clock budget for the cells (every attempt and wait; each
+    /// attempt's HTTP timeout is what is left of it, since a cell may hold a
+    /// busy answer for 2 s per locked run). Kept under the erase route's
+    /// timeout ([`ERASE_ROUTE_TIMEOUT`](crate::routes::ERASE_ROUTE_TIMEOUT))
+    /// so the caller gets a clean 503.
     pub deadline: Duration,
 }
 
@@ -212,7 +215,7 @@ impl Default for EraseRetry {
             max_attempts: 5,
             first_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(2),
-            deadline: Duration::from_secs(8),
+            deadline: Duration::from_secs(15),
         }
     }
 }
@@ -713,7 +716,9 @@ impl ElsaCellBackend {
             return Err(CoreError::PoolMismatch);
         }
         let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
-        let mut resp = self.send(cell, path, tenant_id, bytes, now_ms).await?;
+        let mut resp = self
+            .send(cell, path, tenant_id, bytes, now_ms, None)
+            .await?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => {}
@@ -764,6 +769,7 @@ impl ElsaCellBackend {
         tenant_id: &str,
         bytes: Vec<u8>,
         now_ms: u64,
+        timeout: Option<Duration>,
     ) -> CoreResult<reqwest::Response> {
         let key = self.key(cell.pool)?;
         let sig = key.sign(
@@ -780,10 +786,11 @@ impl ElsaCellBackend {
         let mut url = String::with_capacity(cell.base_url.len() + path.len());
         url.push_str(&cell.base_url);
         url.push_str(path);
-        self.s
-            .http
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+        let mut req = self.s.http.post(url);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        req.header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(HEADER_SIG, sig.sig)
             .header(HEADER_TS, sig.ts_ms.to_string())
             .header(HEADER_POOL, cell.pool.as_str())
@@ -839,18 +846,27 @@ impl ElsaCellBackend {
         now_ms: u64,
     ) -> CoreResult<SeatErasure> {
         let started = Instant::now();
+        // A cell registered on another replica in the last sync interval may
+        // already hold the seat's runs: read the shared registry first, and
+        // fail closed if it cannot be read.
+        let cells = self.cells.clone();
+        match tokio::task::spawn_blocking(move || cells.sync_from_registry()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("seat erase: cell registry unreadable");
+                return Err(unavailable());
+            }
+        }
         let mut targets = Vec::new();
         for pool in [CellPool::Desktop, CellPool::Saas] {
-            let cells = self.cells.list_pool(pool);
-            if cells.is_empty() {
-                continue;
-            }
-            // A pool we cannot sign for is a pool we cannot erase.
-            self.key(pool)?;
-            targets.extend(cells);
+            targets.extend(self.cells.list_pool(pool));
         }
         let deadline = self.s.erase_retry.deadline;
         let answers = futures_util::future::join_all(targets.iter().map(|cell| async move {
+            // A pool we cannot sign for is a pool we cannot erase.
+            if self.key(cell.pool).is_err() {
+                return Err("no_key");
+            }
             let body = InternalCellEraseSeatRequest {
                 caller: InternalCaller {
                     tenant_id: tenant.to_string(),
@@ -906,7 +922,11 @@ impl ElsaCellBackend {
             // Sign each attempt with a fresh timestamp.
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ts = now_ms.saturating_add(elapsed);
-            match self.erase_once(cell, tenant, bytes.clone(), ts).await {
+            let left = r.deadline.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err("deadline");
+            }
+            match self.erase_once(cell, tenant, bytes.clone(), ts, left).await {
                 Ok(n) => return Ok(n),
                 Err("seat_busy") if attempt < r.max_attempts => {
                     tokio::time::sleep(backoff).await;
@@ -924,9 +944,10 @@ impl ElsaCellBackend {
         tenant: &str,
         bytes: Vec<u8>,
         ts_ms: u64,
+        timeout: Duration,
     ) -> Result<u64, &'static str> {
         let mut resp = self
-            .send(cell, PATH_ERASE_SEAT, tenant, bytes, ts_ms)
+            .send(cell, PATH_ERASE_SEAT, tenant, bytes, ts_ms, Some(timeout))
             .await
             .map_err(|_| "transport")?;
         match resp.status().as_u16() {

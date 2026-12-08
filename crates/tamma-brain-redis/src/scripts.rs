@@ -143,7 +143,7 @@ if not cur then
   return 0
 end
 redis.call('DEL', KEYS[1])
-local n = tonumber(redis.call('HGET', KEYS[2], cur) or '0')
+local n = tonumber(redis.call('HGET', KEYS[2], cur)) or 0
 if n > 1 then
   redis.call('HINCRBY', KEYS[2], cur, -1)
 else

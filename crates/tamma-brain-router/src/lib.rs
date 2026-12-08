@@ -291,13 +291,15 @@ pub const ERASE_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":
 ///
 /// An erase is reported done only when **both** engines answered 2xx; the
 /// caller then gets Hetzner's answer. Hetzner's own 4xx refusal (a bad id or
-/// admin credential) stands, as it would without the router. Anything else —
-/// an engine unreachable, a 5xx, or Lite refusing while Hetzner erased — is
-/// `503`, so the caller retries.
+/// admin credential) stands, as it would without the router, except a
+/// timeout (`408`) or rate limit (`429`), which mean "not done yet". Anything
+/// else — an engine unreachable, a 5xx, or Lite refusing while Hetzner
+/// erased — is `503`, so the caller retries.
 pub fn pick_erase(lite: Option<(u16, &[u8])>, hetzner: Option<(u16, &[u8])>) -> EraseAnswer {
     let ok = |s: u16| (200..300).contains(&s);
+    let refusal = |s: u16| (400..500).contains(&s) && s != 408 && s != 429;
     match (lite.map(|l| l.0), hetzner.map(|h| h.0)) {
-        (_, Some(h)) if (400..500).contains(&h) => EraseAnswer::Hetzner,
+        (_, Some(h)) if refusal(h) => EraseAnswer::Hetzner,
         (Some(l), Some(h)) if ok(l) && ok(h) => EraseAnswer::Hetzner,
         _ => EraseAnswer::Incomplete,
     }
@@ -593,6 +595,9 @@ mod tests {
             (Some((200, yes)), None),
             (Some((200, yes)), Some((500, boom))),
             (Some((200, yes)), Some((503, boom))),
+            // A gateway timeout or rate limit is "not done yet", not a refusal.
+            (Some((200, yes)), Some((408, boom))),
+            (Some((200, yes)), Some((429, boom))),
             (None, None),
         ] {
             assert_eq!(

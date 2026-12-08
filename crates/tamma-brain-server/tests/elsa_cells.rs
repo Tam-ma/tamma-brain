@@ -66,6 +66,26 @@ async fn topology_on(
     cells: Arc<CellDirectory>,
     redis: Option<tamma_brain_redis::RedisStores>,
 ) -> Topology {
+    topology_keys(
+        desktop_ids,
+        saas_ids,
+        gateway_desktop_material,
+        cells,
+        redis,
+        true,
+    )
+    .await
+}
+
+/// [`topology_on`], optionally without the gateway's SaaS service key.
+async fn topology_keys(
+    desktop_ids: &[&str],
+    saas_ids: &[&str],
+    gateway_desktop_material: Option<Vec<u8>>,
+    cells: Arc<CellDirectory>,
+    redis: Option<tamma_brain_redis::RedisStores>,
+    with_saas_key: bool,
+) -> Topology {
     let (_, desktop_material) = CellServiceKey::generate();
     let (_, saas_material) = CellServiceKey::generate();
     let mut desktop = Vec::new();
@@ -85,7 +105,9 @@ async fn topology_on(
     let mut settings = ElsaCellSettings::new(http);
     let gw_desktop = gateway_desktop_material.unwrap_or_else(|| desktop_material.clone());
     settings.desktop_key = CellServiceKey::new(&gw_desktop);
-    settings.saas_key = CellServiceKey::new(&saas_material);
+    if with_saas_key {
+        settings.saas_key = CellServiceKey::new(&saas_material);
+    }
     // Fast `seat_busy` retries for the erase tests.
     settings.erase_retry = EraseRetry {
         max_attempts: 4,
@@ -2989,4 +3011,49 @@ async fn seat_erase_deletes_the_tenant_pins_in_redis() {
         .key_names()
         .iter()
         .all(|k| !(k.contains("tenant-r/seat-1") && k.ends_with(":active"))));
+}
+
+#[tokio::test]
+async fn seat_erase_without_a_pools_key_fails_closed_but_erases_the_other_pool() {
+    let t = topology_keys(
+        &["desktop-cell-1"],
+        &["saas-cell-1"],
+        None,
+        Arc::new(CellDirectory::default()),
+        None,
+        false,
+    )
+    .await;
+    let d = t.h.client_on("tenant-k", "seat-1", CellPool::Desktop).await;
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+
+    let r = erase(&t.h, "tenant-k", "seat-1").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(t.desktop[0].instances_of("tenant-k", "seat-1"), 0);
+    assert!(t.saas[0].hits_on(PATH_ERASE_SEAT).is_empty());
+    assert!(erased_events(&t.h, 1).await.is_empty());
+}
+
+#[tokio::test]
+async fn seat_erase_reads_the_shared_registry_first() {
+    use tamma_brain_core::cells::{InMemoryCellRegistryStore, InMemoryTenantCellStore};
+    let registry = Arc::new(InMemoryCellRegistryStore::new());
+    let pins = Arc::new(InMemoryTenantCellStore::new());
+    let this = Arc::new(CellDirectory::with_registry(pins.clone(), registry.clone()));
+    let other = CellDirectory::with_registry(pins, registry);
+    let t = topology_on(&["desktop-cell-1"], &[], None, this, None).await;
+    // Another replica registers a cell; this replica has not synced yet.
+    let fresh = MockCell::spawn("desktop-cell-new", CellPool::Desktop, &t.desktop_material).await;
+    fresh.set_clock(t.h.clock());
+    other
+        .register_cell(&reg(&fresh))
+        .expect("register on the other replica");
+    assert!(
+        t.h.state.cells.get("desktop-cell-new").is_none(),
+        "stale snapshot"
+    );
+
+    let r = erase(&t.h, "tenant-s", "seat-1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(fresh.hits_on(PATH_ERASE_SEAT).len(), 1);
 }

@@ -46,6 +46,11 @@ use crate::{
     state::AppState,
 };
 
+/// Timeout of `POST /v1/seats/erase`: room for the Redis work plus the cells'
+/// [`EraseRetry::deadline`](crate::backend::EraseRetry). It answers `503`, so
+/// a caller (and the edge router) treats a timeout as "not erased, retry".
+pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Admin publish bodies carry whole packs.
 pub const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -53,7 +58,6 @@ pub fn build_router(state: AppState) -> Router {
     let seat_api = Router::new()
         .route("/v1/devices/register", post(register_device))
         .route("/v1/devices/revoke", post(revoke_device))
-        .route("/v1/seats/erase", post(erase_seat))
         .route("/v1/workflows/start", post(start_run))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/respond", post(respond))
@@ -63,6 +67,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/cancel", post(cancel_run))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    // Account deletion waits for every Elsa cell (with `seat_busy` retries),
+    // so it has its own, longer timeout, answering 503.
+    let erase_api = Router::new()
+        .route("/v1/seats/erase", post(erase_seat))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ERASE_ROUTE_TIMEOUT,
+        ));
     let admin_api = Router::new()
         .route("/v1/admin/analytics", get(admin::analytics))
         .route("/v1/admin/packs", get(admin::list))
@@ -128,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .merge(github_api)
         .merge(long_poll)
+        .merge(erase_api)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), metrics::track))
         .layer(

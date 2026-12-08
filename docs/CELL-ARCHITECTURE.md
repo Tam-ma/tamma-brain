@@ -321,12 +321,15 @@ On the gateway it:
   Raising the issuer's cap requires raising both. After the grace period the
   tombstones are deleted too: with Redis by a `PX` TTL on the tombstone set, in
   memory by the maintenance task;
-* deletes the seat's runs in **every Elsa cell of both pools**: it calls
-  `POST /internal/brain/v1/seats/erase` (body `{"caller": {...}}`) on each
-  registered cell, offline ones included, signed with that pool's key. The
-  cells run in parallel. A cell's `503 {"error":"seat_busy"}` (a run of the
-  seat is being resumed) is retried with backoff (250 ms doubling to 2 s, at
-  most 5 calls, 8 s per cell). If any cell does not answer
+* deletes the seat's runs in **every Elsa cell of both pools**: it reads
+  the shared cell registry first (so a cell just registered on another
+  replica is included), then calls `POST /internal/brain/v1/seats/erase`
+  (body `{"caller": {...}}`) on each registered cell, offline ones included,
+  signed with that pool's key. The cells run in parallel. A cell's
+  `503 {"error":"seat_busy"}` (a run of the seat is being resumed) is retried
+  with backoff (250 ms doubling to 2 s, at most 5 calls, 15 s in all; each
+  call may take what is left). The route's own timeout is 20 s and answers
+  `503`. If the registry cannot be read, or any cell does not answer
   `{"erased": true}` (down, busy to the end, no route, a pool with cells but
   no service key), the erase **fails closed**: `503`, nothing reported
   erased, `tamma_brain_seat_erases_failed_total` counts it, and the caller
