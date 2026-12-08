@@ -37,6 +37,7 @@ enum ScriptKind {
     DeviceRevoke,
     DeviceErase,
     PinCas,
+    PinDelete,
     CellUpsert,
     CellSeed,
     CellSetStatus,
@@ -143,6 +144,7 @@ impl MockRedis {
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
             (scripts::PIN_CAS, ScriptKind::PinCas),
+            (scripts::PIN_DELETE, ScriptKind::PinDelete),
             (scripts::CELL_UPSERT, ScriptKind::CellUpsert),
             (scripts::CELL_SEED, ScriptKind::CellSeed),
             (scripts::CELL_SET_STATUS, ScriptKind::CellSetStatus),
@@ -683,6 +685,23 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 }
                 db.hincrby(counts, a(2)?, 1)?;
                 Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::PinDelete => {
+                let (pin, counts) = (k(0)?, k(1)?);
+                let Some(cur) = db.get_str(pin)? else {
+                    return Ok(Reply::Int(0));
+                };
+                db.map.remove(pin);
+                let n = db
+                    .hget(counts, &cur)?
+                    .and_then(|v| int_arg(&v))
+                    .unwrap_or(0);
+                if n > 1 {
+                    db.hincrby(counts, &cur, -1)?;
+                } else {
+                    db.hdel(counts, &cur)?;
+                }
+                Ok(Reply::Int(1))
             }
             ScriptKind::CellUpsert | ScriptKind::CellSeed => {
                 let (map, ver, id) = (k(0)?, k(1)?, a(0)?);

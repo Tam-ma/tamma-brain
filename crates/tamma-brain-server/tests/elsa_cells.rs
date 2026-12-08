@@ -15,12 +15,12 @@ use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
     internal::{
         InternalCellDecision, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
-        PATH_CANCEL, PATH_NEXT_STEP, PATH_RESPOND, PATH_START,
+        PATH_CANCEL, PATH_ERASE_SEAT, PATH_NEXT_STEP, PATH_RESPOND, PATH_START,
     },
     CellPool, EscalationDirective, HaltCode, HaltReason, SeatTier,
 };
 use tamma_brain_server::{
-    backend::{build_cell_http_client, ElsaCellSettings},
+    backend::{build_cell_http_client, ElsaCellSettings, EraseRetry},
     state::BackendChoice,
 };
 
@@ -47,9 +47,27 @@ async fn topology_with(
     saas_ids: &[&str],
     gateway_desktop_material: Option<Vec<u8>>,
 ) -> Topology {
+    topology_on(
+        desktop_ids,
+        saas_ids,
+        gateway_desktop_material,
+        Arc::new(CellDirectory::default()),
+        None,
+    )
+    .await
+}
+
+/// A topology whose tenant pins live in `cells` (e.g. Redis-backed), with
+/// the gateway's other stores in `redis` when given.
+async fn topology_on(
+    desktop_ids: &[&str],
+    saas_ids: &[&str],
+    gateway_desktop_material: Option<Vec<u8>>,
+    cells: Arc<CellDirectory>,
+    redis: Option<tamma_brain_redis::RedisStores>,
+) -> Topology {
     let (_, desktop_material) = CellServiceKey::generate();
     let (_, saas_material) = CellServiceKey::generate();
-    let cells = Arc::new(CellDirectory::default());
     let mut desktop = Vec::new();
     for id in desktop_ids {
         let m = MockCell::spawn(id, CellPool::Desktop, &desktop_material).await;
@@ -68,9 +86,17 @@ async fn topology_with(
     let gw_desktop = gateway_desktop_material.unwrap_or_else(|| desktop_material.clone());
     settings.desktop_key = CellServiceKey::new(&gw_desktop);
     settings.saas_key = CellServiceKey::new(&saas_material);
+    // Fast `seat_busy` retries for the erase tests.
+    settings.erase_retry = EraseRetry {
+        max_attempts: 4,
+        first_backoff: Duration::from_millis(10),
+        max_backoff: Duration::from_millis(40),
+        deadline: Duration::from_secs(3),
+    };
     let h = Harness::with(Options {
         backend: BackendChoice::ElsaCells(Box::new(settings)),
         cells,
+        redis,
         ..Options::default()
     });
     for m in desktop.iter().chain(saas.iter()) {
@@ -2722,4 +2748,245 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
     let unknown_wf = owner.start("unknown-workflow").await;
     assert_eq!(unknown_wf.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown_wf.body["code"], "not_found");
+}
+
+// ---------------------------------------------------------------------------
+// Seat erase (account deletion)
+// ---------------------------------------------------------------------------
+
+const ERASE: &str = "/v1/seats/erase";
+
+async fn erase(h: &Harness, tenant: &str, seat: &str) -> Resp {
+    h.admin(
+        Method::POST,
+        ERASE,
+        Some(json!({"tenant_id": tenant, "seat_id": seat})),
+    )
+    .await
+}
+
+/// `SeatErased` audit events, waiting for the write-behind flush.
+async fn erased_events(h: &Harness, want: usize) -> Vec<tamma_brain_core::store::AuditEvent> {
+    let mut found = Vec::new();
+    for _ in 0..40 {
+        found = h
+            .audit
+            .events()
+            .into_iter()
+            .filter(|e| e.kind == tamma_brain_core::store::AuditKind::SeatErased)
+            .collect();
+        if found.len() >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    found
+}
+
+fn metrics_has(raw: &[u8], line: &str) -> bool {
+    String::from_utf8_lossy(raw).lines().any(|l| l == line)
+}
+
+#[tokio::test]
+async fn seat_erase_deletes_the_seats_runs_on_every_cell_of_both_pools() {
+    let t = topology(&["desktop-cell-1", "desktop-cell-2"], &["saas-cell-1"]).await;
+    let d = t.h.client_on("tenant-e", "seat-1", CellPool::Desktop).await;
+    let s = d.on_surface(CellPool::Saas);
+    let neighbour = t.h.client_on("tenant-e", "seat-2", CellPool::Desktop).await;
+
+    // A fan-out run (root + two children) and a plain run on Desktop, one on SaaS.
+    let fan = d.start("fanout-review").await;
+    assert_eq!(fan.status, StatusCode::OK, "{}", fan.body);
+    let (kind, _) = Cursor::from_start(&fan).step(&d, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows");
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+    assert_eq!(s.start("single-issue-cycle").await.status, StatusCode::OK);
+    assert_eq!(
+        neighbour.start("single-issue-cycle").await.status,
+        StatusCode::OK
+    );
+    let mine = |cells: &[MockCell]| -> usize {
+        cells
+            .iter()
+            .map(|m| m.instances_of("tenant-e", "seat-1"))
+            .sum()
+    };
+    assert_eq!(mine(&t.desktop), 4, "root + 2 children + plain run");
+    assert_eq!(mine(&t.saas), 1);
+    let cells = &t.h.state.cells;
+    assert!(cells.pinned_cell(CellPool::Desktop, "tenant-e").is_some());
+    assert!(cells.pinned_cell(CellPool::Saas, "tenant-e").is_some());
+
+    let r = erase(&t.h, "tenant-e", "seat-1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["erased"], true);
+
+    // Every cell of both pools got one signed erase for this seat, even a
+    // cell the tenant was never pinned to.
+    for m in t.desktop.iter().chain(t.saas.iter()) {
+        let hits = m.hits_on(PATH_ERASE_SEAT);
+        assert_eq!(hits.len(), 1, "{}", m.cell_id);
+        assert_eq!(hits[0].tenant_id, "tenant-e");
+        assert_eq!(hits[0].body["caller"]["seat_id"], "seat-1");
+        assert_eq!(hits[0].body["caller"]["pool"], m.pool.as_str());
+        assert_eq!(m.rejected(), 0, "{}: signed with its pool's key", m.cell_id);
+    }
+    assert_eq!(mine(&t.desktop) + mine(&t.saas), 0);
+    // Another seat of the same tenant keeps its run.
+    let theirs: usize = t
+        .desktop
+        .iter()
+        .map(|m| m.instances_of("tenant-e", "seat-2"))
+        .sum();
+    assert_eq!(theirs, 1);
+    // The tenant's pins are gone.
+    assert_eq!(cells.pinned_cell(CellPool::Desktop, "tenant-e"), None);
+    assert_eq!(cells.pinned_cell(CellPool::Saas, "tenant-e"), None);
+
+    // The erasure event names nobody.
+    let events = erased_events(&t.h, 1).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (events[0].tenant_id.as_str(), events[0].seat_id.as_str()),
+        ("", "")
+    );
+    assert_eq!(events[0].detail, "seat_erased");
+
+    // Repeating is a success.
+    let again = erase(&t.h, "tenant-e", "seat-1").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+}
+
+#[tokio::test]
+async fn seat_erase_retries_seat_busy_then_succeeds() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let d = t.h.client_on("tenant-b", "seat-1", CellPool::Desktop).await;
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+    t.desktop[0].busy_next(2);
+
+    let r = erase(&t.h, "tenant-b", "seat-1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        t.desktop[0].hits_on(PATH_ERASE_SEAT).len(),
+        3,
+        "busy, busy, done"
+    );
+    assert_eq!(t.saas[0].hits_on(PATH_ERASE_SEAT).len(), 1);
+    assert_eq!(t.desktop[0].instances_of("tenant-b", "seat-1"), 0);
+    assert_eq!(erased_events(&t.h, 1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn seat_erase_fails_closed_when_a_cell_stays_busy() {
+    let t = topology(&["desktop-cell-1"], &[]).await;
+    let d = t.h.client_on("tenant-b", "seat-1", CellPool::Desktop).await;
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+    t.desktop[0].busy_next(100);
+
+    let r = erase(&t.h, "tenant-b", "seat-1").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_ne!(r.body["erased"], true);
+    // Bounded: exactly `max_attempts` calls.
+    assert_eq!(t.desktop[0].hits_on(PATH_ERASE_SEAT).len(), 4);
+}
+
+#[tokio::test]
+async fn seat_erase_with_one_cell_down_reports_failure() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let d = t.h.client_on("tenant-c", "seat-1", CellPool::Desktop).await;
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+    // A second Desktop cell that is registered but not answering (a closed
+    // port), marked offline: its data still exists, so it must confirm too.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", l.local_addr().expect("addr"))
+    };
+    t.h.state
+        .cells
+        .register_cell(&AdminRegisterCellRequest {
+            cell_id: "desktop-cell-down".into(),
+            pool: CellPool::Desktop,
+            base_url: dead,
+            region: "test-1".into(),
+            weight: 100,
+            max_tenants: 0,
+        })
+        .expect("register");
+    t.h.state
+        .cells
+        .set_offline("desktop-cell-down")
+        .expect("offline");
+
+    let r = erase(&t.h, "tenant-c", "seat-1").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_ne!(r.body["erased"], true);
+    // The reachable cells were still erased; the job is retried as a whole.
+    assert_eq!(t.desktop[0].instances_of("tenant-c", "seat-1"), 0);
+    assert_eq!(t.saas[0].hits_on(PATH_ERASE_SEAT).len(), 1);
+    // Not reported erased: no erasure event, not counted, failure counted.
+    assert!(erased_events(&t.h, 1).await.is_empty());
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(metrics_has(&m, "tamma_brain_seats_erased_total 0"));
+    assert!(metrics_has(&m, "tamma_brain_seat_erases_failed_total 1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seat_erase_deletes_the_tenant_pins_in_redis() {
+    use tamma_brain_redis::{mock::MockRedis, RedisConfig, RedisStores, StoreSettings};
+    let m = MockRedis::start().expect("mock redis");
+    let cfg = RedisConfig::new(m.url())
+        .with_pool_size(4)
+        .with_timeout(Duration::from_millis(2_000));
+    let stores = RedisStores::connect(&cfg, StoreSettings::default()).expect("redis");
+    let cells = Arc::new(CellDirectory::new(stores.pins.clone()));
+    let t = topology_on(
+        &["desktop-cell-1"],
+        &["saas-cell-1"],
+        None,
+        cells,
+        Some(stores),
+    )
+    .await;
+    let d = t.h.client_on("tenant-r", "seat-1", CellPool::Desktop).await;
+    let other = t.h.client_on("tenant-o", "seat-1", CellPool::Desktop).await;
+    assert_eq!(d.start("single-issue-cycle").await.status, StatusCode::OK);
+    assert_eq!(
+        d.on_surface(CellPool::Saas)
+            .start("single-issue-cycle")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        other.start("single-issue-cycle").await.status,
+        StatusCode::OK
+    );
+    let pin_keys = |tenant: &str| -> Vec<String> {
+        m.key_names()
+            .into_iter()
+            .filter(|k| k.contains(":pin:") && k.ends_with(&format!(":{tenant}")))
+            .collect()
+    };
+    assert_eq!(pin_keys("tenant-r").len(), 2, "{:?}", m.key_names());
+
+    let r = erase(&t.h, "tenant-r", "seat-1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    assert!(pin_keys("tenant-r").is_empty(), "{:?}", m.key_names());
+    assert_eq!(
+        pin_keys("tenant-o").len(),
+        1,
+        "another tenant keeps its pin"
+    );
+    // The per-cell tenant counts moved with the pins.
+    let pins = &t.h.state.cells;
+    assert_eq!(
+        pins.pinned_cell(CellPool::Desktop, "tenant-o").as_deref(),
+        Some("desktop-cell-1")
+    );
+    // Device keys of the seat are tombstoned, not live.
+    assert!(m
+        .key_names()
+        .iter()
+        .all(|k| !(k.contains("tenant-r/seat-1") && k.ends_with(":active"))));
 }

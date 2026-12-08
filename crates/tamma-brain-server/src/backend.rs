@@ -14,7 +14,12 @@
 //! authenticated, entitlement-checked and rate-limited, so a Free-tier seat
 //! can never cause traffic to an Elsa cell.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::{de::DeserializeOwned, Serialize};
 use tamma_brain_core::{
@@ -38,12 +43,13 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
-        InternalCellDirectiveResponse, InternalCellEvaluateRequest, InternalCellEventsRequest,
-        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
-        InternalCellStartRequest, InternalChildResult, InternalCompleteBody, InternalStep,
+        InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
+        InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
+        InternalCellRespondRequest, InternalCellStartRequest, InternalChildResult,
+        InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
         HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
-        PATH_CANCEL, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND,
-        PATH_START,
+        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
+        PATH_RESPOND, PATH_START,
     },
     limits as L,
     triage::{
@@ -53,7 +59,7 @@ use tamma_brain_protocol::{
     Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, Finding,
     HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
     OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest, RunEventsResponse, RunOutcome,
-    RunSummary, SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective,
+    RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective,
     SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
@@ -152,6 +158,20 @@ pub trait WorkflowBackend: Send + Sync {
         })))
     }
 
+    /// Account deletion: delete the seat's runs wherever this backend keeps
+    /// them. `Ok` only when every place confirmed; any doubt is an error so
+    /// the caller does not report the seat erased. The pack engine keeps no
+    /// per-seat run state server-side (its run events are keyed by run and
+    /// expire), so it has nothing to erase.
+    fn erase_seat<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _seat: &'a str,
+        _now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<SeatErasure>> {
+        Box::pin(std::future::ready(Ok(SeatErasure::default())))
+    }
+
     /// End a root or child run (`halt`, code `cancelled`), or report how it
     /// already ended.
     fn cancel<'a>(
@@ -161,6 +181,39 @@ pub trait WorkflowBackend: Send + Sync {
         _now_ms: u64,
     ) -> BoxFut<'a, CoreResult<Advanced>> {
         Box::pin(std::future::ready(Err(CoreError::UnsupportedInPool)))
+    }
+}
+
+/// What a backend's seat erase did. Counts only, no identifiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatErasure {
+    /// Cells that confirmed the erase.
+    pub cells: usize,
+    /// Workflow instances the cells deleted.
+    pub deleted: u64,
+}
+
+/// Bounded retry of a cell's `503 seat_busy` during a seat erase.
+#[derive(Debug, Clone, Copy)]
+pub struct EraseRetry {
+    /// Calls per cell, the first included.
+    pub max_attempts: u32,
+    /// Wait before the second call; doubles after each busy answer.
+    pub first_backoff: Duration,
+    pub max_backoff: Duration,
+    /// Wall-clock budget for one cell (every attempt and wait). Kept under
+    /// the gateway's 10 s request timeout so the caller gets a clean 503.
+    pub deadline: Duration,
+}
+
+impl Default for EraseRetry {
+    fn default() -> Self {
+        Self {
+            max_attempts: 5,
+            first_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(2),
+            deadline: Duration::from_secs(8),
+        }
     }
 }
 
@@ -343,6 +396,8 @@ pub struct ElsaCellSettings {
     pub run_ttl_ms: u64,
     /// Upper bound on a cell response body.
     pub max_response_bytes: usize,
+    /// Retry of `seat_busy` during a seat erase.
+    pub erase_retry: EraseRetry,
 }
 
 impl ElsaCellSettings {
@@ -356,6 +411,7 @@ impl ElsaCellSettings {
             suspension_ttl_ms: 60 * 60_000,
             run_ttl_ms: 24 * 60 * 60_000,
             max_response_bytes: 1024 * 1024,
+            erase_retry: EraseRetry::default(),
         }
     }
 }
@@ -397,6 +453,12 @@ pub struct ElsaCellBackend {
 
 fn opaque_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn unavailable() -> CoreError {
+    CoreError::CellUnavailable {
+        retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+    }
 }
 
 fn upstream(msg: &'static str) -> CoreError {
@@ -650,46 +712,8 @@ impl ElsaCellBackend {
         if cell.pool != expected_pool {
             return Err(CoreError::PoolMismatch);
         }
-        let key = self.key(cell.pool)?;
         let bytes = serde_json::to_vec(body).map_err(|e| CoreError::Internal(e.to_string()))?;
-        let sig = key.sign(
-            &SignedRequest {
-                method: "POST",
-                path,
-                pool: cell.pool,
-                cell_id: &cell.cell_id,
-                tenant_id,
-                body: &bytes,
-            },
-            now_ms,
-        );
-        let unavailable = || CoreError::CellUnavailable {
-            retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
-        };
-        let mut url = String::with_capacity(cell.base_url.len() + path.len());
-        url.push_str(&cell.base_url);
-        url.push_str(path);
-        let mut resp = self
-            .s
-            .http
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(HEADER_SIG, sig.sig)
-            .header(HEADER_TS, sig.ts_ms.to_string())
-            .header(HEADER_POOL, cell.pool.as_str())
-            .header(HEADER_CELL_ID, cell.cell_id.as_str())
-            .header(HEADER_TENANT_ID, tenant_id)
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), timeout = e.is_timeout(), connect = e.is_connect(), "elsa cell request failed");
-                if e.is_connect() || e.is_timeout() {
-                    unavailable()
-                } else {
-                    upstream("cell transport error")
-                }
-            })?;
+        let mut resp = self.send(cell, path, tenant_id, bytes, now_ms).await?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => {}
@@ -727,6 +751,59 @@ impl ElsaCellBackend {
                 return Err(upstream("cell returned an error status"));
             }
         }
+        let buf = self.read_body(resp).await?;
+        serde_json::from_slice(&buf).map_err(|_| upstream("cell response did not match contract"))
+    }
+
+    /// Sign `bytes` for `cell` and POST them. Transport failures map to
+    /// `CellUnavailable` (connect / timeout) or `CellUpstream`.
+    async fn send(
+        &self,
+        cell: &CellInfo,
+        path: &'static str,
+        tenant_id: &str,
+        bytes: Vec<u8>,
+        now_ms: u64,
+    ) -> CoreResult<reqwest::Response> {
+        let key = self.key(cell.pool)?;
+        let sig = key.sign(
+            &SignedRequest {
+                method: "POST",
+                path,
+                pool: cell.pool,
+                cell_id: &cell.cell_id,
+                tenant_id,
+                body: &bytes,
+            },
+            now_ms,
+        );
+        let mut url = String::with_capacity(cell.base_url.len() + path.len());
+        url.push_str(&cell.base_url);
+        url.push_str(path);
+        self.s
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HEADER_SIG, sig.sig)
+            .header(HEADER_TS, sig.ts_ms.to_string())
+            .header(HEADER_POOL, cell.pool.as_str())
+            .header(HEADER_CELL_ID, cell.cell_id.as_str())
+            .header(HEADER_TENANT_ID, tenant_id)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), timeout = e.is_timeout(), connect = e.is_connect(), "elsa cell request failed");
+                if e.is_connect() || e.is_timeout() {
+                    unavailable()
+                } else {
+                    upstream("cell transport error")
+                }
+            })
+    }
+
+    /// Read a success body, bounded by `max_response_bytes`.
+    async fn read_body(&self, mut resp: reqwest::Response) -> CoreResult<Vec<u8>> {
         if resp
             .content_length()
             .is_some_and(|n| n > self.s.max_response_bytes as u64)
@@ -747,7 +824,139 @@ impl ElsaCellBackend {
                 Err(_) => return Err(upstream("cell response truncated")),
             }
         }
-        serde_json::from_slice(&buf).map_err(|_| upstream("cell response did not match contract"))
+        Ok(buf)
+    }
+
+    /// Erase the seat on every registered cell of both pools: its runs may
+    /// be on any cell its tenant was pinned to over time, in either pool if
+    /// its surface changed. Offline cells are included (their data still
+    /// exists), so an unreachable cell fails the erase. Cells run in
+    /// parallel; each retries `seat_busy` with bounded backoff.
+    async fn erase_seat_impl(
+        &self,
+        tenant: &str,
+        seat: &str,
+        now_ms: u64,
+    ) -> CoreResult<SeatErasure> {
+        let started = Instant::now();
+        let mut targets = Vec::new();
+        for pool in [CellPool::Desktop, CellPool::Saas] {
+            let cells = self.cells.list_pool(pool);
+            if cells.is_empty() {
+                continue;
+            }
+            // A pool we cannot sign for is a pool we cannot erase.
+            self.key(pool)?;
+            targets.extend(cells);
+        }
+        let deadline = self.s.erase_retry.deadline;
+        let answers = futures_util::future::join_all(targets.iter().map(|cell| async move {
+            let body = InternalCellEraseSeatRequest {
+                caller: InternalCaller {
+                    tenant_id: tenant.to_string(),
+                    seat_id: seat.to_string(),
+                    // The cell checks tenant and pool only; the tier of an
+                    // account being deleted is not known here.
+                    seat_tier: SeatTier::Pro,
+                    pool: cell.pool,
+                },
+            };
+            tokio::time::timeout(
+                deadline,
+                self.erase_on_cell(cell, tenant, &body, now_ms, started),
+            )
+            .await
+            .unwrap_or(Err("deadline"))
+        }))
+        .await;
+        let mut done = SeatErasure::default();
+        let mut failed = 0usize;
+        for (cell, answer) in targets.iter().zip(answers) {
+            match answer {
+                Ok(n) => {
+                    done.cells += 1;
+                    done.deleted = done.deleted.saturating_add(n);
+                }
+                Err(reason) => {
+                    failed += 1;
+                    tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), reason, "cell did not confirm seat erase");
+                }
+            }
+        }
+        if failed > 0 {
+            return Err(unavailable());
+        }
+        Ok(done)
+    }
+
+    /// One cell's erase with `seat_busy` retries. `Ok(deleted)` only on a
+    /// confirmed `{"erased": true}`; `Err` names why not (no identifiers).
+    async fn erase_on_cell(
+        &self,
+        cell: &CellInfo,
+        tenant: &str,
+        body: &InternalCellEraseSeatRequest,
+        now_ms: u64,
+        started: Instant,
+    ) -> Result<u64, &'static str> {
+        let bytes = serde_json::to_vec(body).map_err(|_| "encode")?;
+        let r = self.s.erase_retry;
+        let mut backoff = r.first_backoff;
+        for attempt in 1..=r.max_attempts.max(1) {
+            // Sign each attempt with a fresh timestamp.
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let ts = now_ms.saturating_add(elapsed);
+            match self.erase_once(cell, tenant, bytes.clone(), ts).await {
+                Ok(n) => return Ok(n),
+                Err("seat_busy") if attempt < r.max_attempts => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(r.max_backoff);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err("seat_busy")
+    }
+
+    async fn erase_once(
+        &self,
+        cell: &CellInfo,
+        tenant: &str,
+        bytes: Vec<u8>,
+        ts_ms: u64,
+    ) -> Result<u64, &'static str> {
+        let mut resp = self
+            .send(cell, PATH_ERASE_SEAT, tenant, bytes, ts_ms)
+            .await
+            .map_err(|_| "transport")?;
+        match resp.status().as_u16() {
+            200..=299 => {
+                let buf = self.read_body(resp).await.map_err(|_| "body")?;
+                match serde_json::from_slice::<InternalEraseSeatResponse>(&buf) {
+                    Ok(r) if r.erased => Ok(r.deleted),
+                    Ok(_) => Err("not_erased"),
+                    Err(_) => Err("contract"),
+                }
+            }
+            503 => {
+                let mut err_buf = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if err_buf.len() + chunk.len() > 4096 {
+                        break;
+                    }
+                    err_buf.extend_from_slice(&chunk);
+                }
+                let busy = serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
+                    .ok()
+                    .is_some_and(|b| {
+                        b.error.as_deref() == Some(ERROR_SEAT_BUSY)
+                            || b.code.as_deref() == Some(ERROR_SEAT_BUSY)
+                    });
+                Err(if busy { "seat_busy" } else { "unavailable" })
+            }
+            404 => Err("no_route"),
+            _ => Err("status"),
+        }
     }
 
     fn expiry(&self, _c: &RunClaims, now_ms: u64) -> u64 {
@@ -1788,6 +1997,15 @@ impl WorkflowBackend for ElsaCellBackend {
         now_ms: u64,
     ) -> BoxFut<'a, CoreResult<Advanced>> {
         Box::pin(self.cancel_impl(ctx, claims, now_ms))
+    }
+
+    fn erase_seat<'a>(
+        &'a self,
+        tenant: &'a str,
+        seat: &'a str,
+        now_ms: u64,
+    ) -> BoxFut<'a, CoreResult<SeatErasure>> {
+        Box::pin(self.erase_seat_impl(tenant, seat, now_ms))
     }
 }
 

@@ -131,6 +131,27 @@ redis.call('HINCRBY', KEYS[2], ARGV[3], 1)
 return {0}
 "#;
 
+/// Tenant pin delete (account deletion).
+///
+/// * `KEYS[1]` pin key, `KEYS[2]` per-cell counts hash
+///
+/// Returns `1` when a pin was deleted (and its cell's count decremented),
+/// `0` when there was none.
+pub const PIN_DELETE: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+local n = tonumber(redis.call('HGET', KEYS[2], cur) or '0')
+if n > 1 then
+  redis.call('HINCRBY', KEYS[2], cur, -1)
+else
+  redis.call('HDEL', KEYS[2], cur)
+end
+return 1
+"#;
+
 /// Cell registry upsert (register / update).
 ///
 /// * `KEYS[1]` registry hash, `KEYS[2]` version key

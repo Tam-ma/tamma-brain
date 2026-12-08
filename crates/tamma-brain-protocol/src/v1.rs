@@ -1440,6 +1440,7 @@ pub mod internal {
     pub const PATH_ORC_DECIDE: &str = "/internal/brain/v1/orc/decide";
     pub const PATH_ACTIVE: &str = "/internal/brain/v1/workflows/active";
     pub const PATH_CANCEL: &str = "/internal/brain/v1/workflows/cancel";
+    pub const PATH_ERASE_SEAT: &str = "/internal/brain/v1/seats/erase";
 
     /// Hex HMAC-SHA256 over the canonical signing string.
     pub const HEADER_SIG: &str = "x-tamma-brain-sig";
@@ -1727,6 +1728,30 @@ pub mod internal {
         pub caller: InternalCaller,
         pub elsa_instance_id: String,
     }
+
+    /// Account deletion: the cell deletes every run (any status, with its
+    /// fan-out children) of `caller`'s tenant + seat in its pool. Answers
+    /// `503 {"error":"seat_busy"}` while one of those runs is locked (being
+    /// resumed); the other runs are still deleted and a repeat call is safe.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellEraseSeatRequest {
+        pub caller: InternalCaller,
+    }
+
+    /// The cell's answer to a seat erase.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalEraseSeatResponse {
+        #[serde(default)]
+        pub protocol_version: Option<String>,
+        /// `true` when every run of the seat in this cell is gone.
+        pub erased: bool,
+        /// Workflow instances deleted by this call (0 on a repeat).
+        #[serde(default)]
+        pub deleted: u64,
+    }
+
+    /// Error code a cell answers (503) while a run of the seat is busy.
+    pub const ERROR_SEAT_BUSY: &str = "seat_busy";
 }
 
 /// Error envelope returned with every non-2xx response.

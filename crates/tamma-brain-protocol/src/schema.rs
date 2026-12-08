@@ -145,6 +145,14 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
             schema_for!(v1::internal::InternalCellCancelRequest),
         ),
         (
+            "internal_cell_erase_seat_request",
+            schema_for!(v1::internal::InternalCellEraseSeatRequest),
+        ),
+        (
+            "internal_erase_seat_response",
+            schema_for!(v1::internal::InternalEraseSeatResponse),
+        ),
+        (
             "internal_cell_directive_response",
             schema_for!(v1::internal::InternalCellDirectiveResponse),
         ),
