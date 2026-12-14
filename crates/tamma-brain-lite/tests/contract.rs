@@ -313,7 +313,22 @@ fn router_over_http() {
             "seat bearer erased its seat via router: {}",
             r.body
         );
-        let r = erase(&admin);
+        // A 503 CELL.UNAVAILABLE means an Elsa cell did not confirm, e.g. while
+        // deploy-hetzner restarts the cells. The answer says "retry", so the
+        // contract retries as a client would, for up to about 3 minutes.
+        let mut r = erase(&admin);
+        for _ in 0..36 {
+            if !(r.status == 503 && r.body["code"] == "CELL.UNAVAILABLE") {
+                break;
+            }
+            let wait_ms = r.body["retry_after_ms"]
+                .as_u64()
+                .unwrap_or(5000)
+                .min(10_000);
+            println!("admin erase via router: 503, retrying in {wait_ms} ms");
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            r = erase(&admin);
+        }
         assert_eq!(r.status, 200, "admin erase via router: {}", r.body);
         assert_eq!(r.body["erased"], true, "{}", r.body);
         // Only the router says the erase is in the erasure log.
