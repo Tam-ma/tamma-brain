@@ -106,6 +106,15 @@ and carries only `issue-to-pr` and `bugfix-fast`, both `min_protocol: 2`.
   * `denied` → `on_denied`. Denial is not a failure. `issue-to-pr` pushes and opens a
     PR, and falls back to a local merge. If that is denied too, the run completes with
     outcome `not_delivered`. An allowed local merge counts as delivery.
+  * A failed step whose `notes` is `git_action.premerge_failed` means the change failed
+    the Desktop's done checks before the action, so nothing was delivered. It is routed
+    like a failed verification: to the `on_fail` of the last `verify` stage before the
+    deliver stage (`repair` in `issue-to-pr`, `fix` in `bugfix-fast`), then on through
+    verify and review to delivery again. Each round is a backward loop; once the run's
+    loop count reaches `max_loops` the person gets an `await_human` wait (reason
+    `done_checks_failed`, options repair / use_fallback / abort). Which checks failed
+    never leaves the Desktop; it adds them to the repair turn and to the question it
+    shows the person.
 * **Waits and resume** use the same `POST /v1/workflows/respond` contract as Elsa
   cells: `wait_id` + `choice` (+ `answer`, `answered_by`) for a pending wait, or
   `resume_state` (`suspended` / `interrupted`) for a run the client stopped. An

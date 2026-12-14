@@ -49,6 +49,10 @@ pub enum Outcome {
     ActionNeedsApproval,
     /// Deliver stage: the requested action was denied (not a run failure).
     DeliveryDenied,
+    /// Deliver stage: the change failed its done checks before the action, so nothing was
+    /// delivered (receipt notes [`PREMERGE_FAILED`]). A verification failure, not a failed
+    /// delivery: it is repaired, not retried.
+    ChecksFailed,
 }
 
 /// Parse and validate negotiated wire protocol version (`"v1"` or `"v2"`).
@@ -182,12 +186,35 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     Ok(())
 }
 
+/// Receipt `notes` code of a deliver step whose done checks (acceptance criteria evidence,
+/// tests, …) failed on the change before the action, so nothing was delivered.
+pub const PREMERGE_FAILED: &str = "git_action.premerge_failed";
+
+/// Reason (and human-wait reason code) for a change that failed its done checks at delivery.
+const DONE_CHECKS_FAILED: &str = "done_checks_failed";
+
+/// Where a deliver stage sends a change that failed its done checks: where the workflow's
+/// last verify stage before it sends a failed verification (`repair` in `issue-to-pr`, `fix`
+/// in `bugfix-fast`). `None` when no earlier verify stage routes a failure back by `goto`.
+fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
+    wf.stages
+        .get(..stage_idx as usize)?
+        .iter()
+        .rev()
+        .find(|s| s.kind == StageKind::Verify)
+        .map(|s| s.on_fail)
+        .filter(|t| matches!(t, Target::Goto(_)))
+}
+
 /// Classify a deliver-stage receipt by its single per-action outcome.
 ///
 /// `done` → `Pass`, `needs_approval` → `ActionNeedsApproval` (human wait),
 /// `denied` → `DeliveryDenied` (the stage's `on_denied` fallback). A missing
 /// outcome, a different `action_key`, or a failed step is a failed attempt.
 fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
+    if r.status == ReceiptStatus::Failed && r.notes.as_deref() == Some(PREMERGE_FAILED) {
+        return Outcome::ChecksFailed;
+    }
     if matches!(
         r.status,
         ReceiptStatus::Failed | ReceiptStatus::NeedsRevision
@@ -548,6 +575,13 @@ impl Engine {
             Outcome::ReviewApprovalUnknown => (Target::Escalate, "review_approval_unknown"),
             Outcome::ActionNeedsApproval => (Target::Escalate, "action_needs_approval"),
             Outcome::DeliveryDenied => (stage.on_denied, "delivery_denied"),
+            // Back to repair, like a failed verification, while the run's loop budget lasts
+            // (each round is a backward loop); then the person decides.
+            Outcome::ChecksFailed => match checks_failed_target(&wf, claims.stage_idx) {
+                Some(t) if claims.loop_count < wf.limits.max_loops => (t, DONE_CHECKS_FAILED),
+                Some(_) => (Target::Escalate, DONE_CHECKS_FAILED),
+                None => (stage.on_fail, "stage_failed"),
+            },
         };
         self.route(&pack, &wf, next, target, reason, Some(&req.receipt), now_ms)
     }
@@ -659,6 +693,14 @@ impl Engine {
                     None,
                     now_ms,
                 ),
+                // One more repair round for a change that still fails its done checks.
+                (DONE_CHECKS_FAILED, "repair") => match checks_failed_target(&wf, claims.stage_idx)
+                {
+                    Some(target) => {
+                        self.route(&pack, &wf, next, target, DONE_CHECKS_FAILED, None, now_ms)
+                    }
+                    None => self.reissue(&pack, &wf, stage, next, now_ms),
+                },
                 ("review_approval_unknown", "approve") => self.route(
                     &pack,
                     &wf,
@@ -1011,6 +1053,7 @@ impl Engine {
                 message: match reason {
                     "retries_exhausted" => "The stage did not succeed within its retry budget.",
                     "loop_budget_exhausted" => "The run exceeded its repair/review loop budget.",
+                    DONE_CHECKS_FAILED => "The change still fails its done checks after the repair rounds the run allows.",
                     "blocked" => "The step reported it is blocked and needs human input.",
                     "review_approval_unknown" => "Review approval is unknown (missing review_approved); explicit approval is required.",
                     "aborted_by_human" => "The request was cancelled by the user.",
@@ -1866,6 +1909,16 @@ fn human_wait_prompt(
             format!("Stage '{stage_id}' did not succeed within its retry budget."),
             vec![
                 option("retry", "Grant another attempt"),
+                option("abort", "Cancel request"),
+            ],
+        ),
+        DONE_CHECKS_FAILED => (
+            HumanWaitKind::Escalation,
+            format!(
+                "The change still fails Tamma's done checks at stage '{stage_id}' after the repair rounds this run allows, so nothing was delivered. Allow one more repair round?"
+            ),
+            vec![
+                option("repair", "Allow one more repair round"),
                 option("abort", "Cancel request"),
             ],
         ),
