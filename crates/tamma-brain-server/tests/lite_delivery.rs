@@ -314,3 +314,25 @@ async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
     }
     let _ = event_count_after_cancel;
 }
+
+/// A Desktop whose done checks fail on the change before the push reports
+/// `git_action.premerge_failed`. The run goes back to `repair` (not a retry of the push, not
+/// a wait for the person), then verify → review → push again.
+#[tokio::test]
+async fn failed_done_checks_at_delivery_go_back_to_repair() {
+    let h = Harness::new();
+    let c = h.client("tenant-a", "seat-1").await;
+    let mut run = at_push(&c).await;
+    let failed = json!({
+        "status": "failed",
+        "documents": [],
+        "notes": "git_action.premerge_failed",
+    });
+    let (k, r) = run.step(&c, failed).await;
+    assert_eq!(k, "execute", "{}", r.body);
+    assert_eq!(run.stage, "repair", "{}", r.body);
+    for kinds in [["patch"], ["test_report"], ["review"]] {
+        assert_eq!(run.step(&c, receipt(&kinds)).await.0, "execute");
+    }
+    assert_eq!(run.stage, "push");
+}

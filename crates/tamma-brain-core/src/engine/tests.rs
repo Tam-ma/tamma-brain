@@ -2047,3 +2047,138 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
         other => panic!("expected escalate, got {}", kind(&other)),
     }
 }
+
+/// A deliver-stage receipt from a Desktop whose done checks (acceptance criteria evidence,
+/// tests, …) failed on the commit before the action: nothing was delivered.
+fn premerge_failed() -> StepReceipt {
+    StepReceipt {
+        status: ReceiptStatus::Failed,
+        notes: Some(PREMERGE_FAILED.into()),
+        tests_passed: None,
+        lint_passed: None,
+        review_approved: None,
+        ..ok(&[])
+    }
+}
+
+/// Repair → verify → review on a run that was sent back from delivery, back to `push`.
+fn repair_round_to_push(e: &Engine, run: &mut Run) {
+    use DocumentKind::*;
+    assert_eq!(stage_of(&step(e, run, ok(&[Patch]))), "verify");
+    assert_eq!(stage_of(&step(e, run, ok(&[TestReport]))), "review");
+    assert_eq!(stage_of(&step(e, run, ok(&[Review]))), "push");
+}
+
+/// The benchmark case: the done checks fail at delivery. The run does not retry the same
+/// delivery or wait for the person; it goes back to `repair` (where the verify stage sends a
+/// failure), then verify → review → deliver again.
+#[test]
+fn failed_done_checks_at_delivery_go_back_to_repair() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    let repair = match step(&e, &mut run, premerge_failed()) {
+        Decision::Execute(d) => d,
+        other => panic!("expected repair, got {}", kind(&other)),
+    };
+    assert_eq!(repair.stage_id, "repair");
+    // The repair brief says why it was sent back (the Desktop adds what failed locally).
+    assert!(
+        repair.compiled_brief.contains(PREMERGE_FAILED),
+        "{}",
+        repair.compiled_brief
+    );
+    repair_round_to_push(&e, &mut run);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "open_pr"
+    );
+    let s = summary_of(step(
+        &e,
+        &mut run,
+        act("open_pull_request", ActionOutcome::Done),
+    ));
+    assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
+
+    // The same at the local merge (the stage that paused in the benchmark).
+    let mut run = issue_to_pr_at_push(&e);
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Denied))),
+        "merge_local"
+    );
+    assert_eq!(stage_of(&step(&e, &mut run, premerge_failed())), "repair");
+
+    // bugfix-fast sends it back to `fix`, where its `check` stage sends a failure.
+    use DocumentKind::*;
+    let (mut run, _) = start_with(&e, "bugfix-fast", Some("v2"));
+    step(&e, &mut run, ok(&[TestReport]));
+    step(&e, &mut run, ok(&[Patch]));
+    assert_eq!(
+        stage_of(&step(&e, &mut run, ok(&[TestReport]))),
+        "merge_local"
+    );
+    assert_eq!(stage_of(&step(&e, &mut run, premerge_failed())), "fix");
+}
+
+/// Repair rounds after failed done checks share the run's loop budget (`max_loops`). Once it
+/// is spent the person is asked, with a question that says the done checks still fail; they
+/// can allow one more repair round, take the delivery fallback, or cancel.
+#[test]
+fn failed_done_checks_wait_for_the_person_once_the_loop_budget_is_spent() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    let max_loops = e
+        .registry()
+        .resolve_pinned("reference@1.1.0", "issue-to-pr", "1.1.0")
+        .expect("pack")
+        .1
+        .limits
+        .max_loops;
+    let mut rounds = 0;
+    let wait = loop {
+        match step(&e, &mut run, premerge_failed()) {
+            Decision::Execute(d) => {
+                assert_eq!(d.stage_id, "repair");
+                rounds += 1;
+                assert!(rounds <= max_loops, "repair rounds are bounded");
+                repair_round_to_push(&e, &mut run);
+            }
+            other => break await_of(other),
+        }
+    };
+    assert!(rounds >= 1, "at least one repair round before the person");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert!(claims.loop_count >= max_loops, "{}", claims.loop_count);
+    assert_eq!(wait.stage_id, "push");
+    assert_eq!(wait.reason_code.as_deref(), Some("done_checks_failed"));
+    assert_eq!(wait.kind, HumanWaitKind::Escalation);
+    assert!(wait.question.contains("done checks"), "{}", wait.question);
+    let ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["repair", "use_fallback", "abort"]);
+
+    // One more repair round, granted by the person; a further failure asks again.
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("repair")),
+            &mut run,
+            NOW + 10
+        )),
+        "repair"
+    );
+    repair_round_to_push(&e, &mut run);
+    let again = await_of(step(&e, &mut run, premerge_failed()));
+    assert_eq!(again.reason_code.as_deref(), Some("done_checks_failed"));
+}
+
+/// Only the done-check failure goes back to repair: any other failed delivery keeps the
+/// stage's retry and then waits for the person, as before.
+#[test]
+fn other_failed_deliveries_still_retry_then_wait() {
+    let e = engine();
+    let mut run = issue_to_pr_at_push(&e);
+    let mut failed_push = premerge_failed();
+    failed_push.notes = Some("git_action.failed".into());
+    assert_eq!(stage_of(&step(&e, &mut run, failed_push.clone())), "push");
+    let wait = await_of(step(&e, &mut run, failed_push));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+}
