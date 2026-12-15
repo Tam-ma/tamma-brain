@@ -13,6 +13,16 @@
     "caller": {
       "$ref": "#/definitions/InternalCaller"
     },
+    "capabilities": {
+      "description": "The client's `capabilities`, as sent.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },

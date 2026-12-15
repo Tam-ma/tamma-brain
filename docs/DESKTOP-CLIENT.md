@@ -66,7 +66,7 @@ All are `POST` with a JSON body.
 |---|---|
 | `/v1/devices/register` (or `/v1/lite/devices/register`) | `{device_id, public_key, label?}` → `201 {device_id, key_thumbprint, registered_at_ms}`. The proof must be signed by the key being registered. |
 | `/v1/devices/revoke` | `{device_id}` → `{revoked}`. The router sends it to both engines. |
-| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?}, client_request_id?, protocol_version:"v2", run_context?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
+| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}]}` |
@@ -187,3 +187,17 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
   `red_rewrites`, `red_tests_changed`, `debug_rounds`, each checklist item's final
   `{stage_id, id, status}` and the document hashes. Evidence travels to the cell in receipts
   but never comes back: the gateway drops any `evidence` from the result.
+
+## Acceptance and review issues (Tamma #732, #737, #739)
+
+The gateway passes these fields between Desktop and the cell unchanged. All are optional,
+so a client that sends none of them works as before.
+
+- **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
+  characters). `acceptance` means the client runs the `accept` stage itself.
+- **Receipts** may carry `acceptance: {criteria, met, unmet, untested}` (the `accept`
+  stage's counts) and `review_issues: [{id, severity, category}]` (the issues a review left
+  open). The gateway refuses a receipt with more than 32 review issues, or a field longer
+  than 32 UTF-16 code units, with `400` before it reaches the cell, as the cell would.
+- **Events:** `run.finished` of a Desktop issue cycle may carry `acceptance`: `judged`,
+  `accepted_by_person` or `not_judged`.

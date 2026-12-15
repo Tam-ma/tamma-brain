@@ -49,6 +49,34 @@
     }
   },
   "definitions": {
+    "AcceptanceCounts": {
+      "description": "Final acceptance counts on an `accept` receipt.",
+      "type": "object",
+      "required": [
+        "criteria",
+        "met",
+        "unmet",
+        "untested"
+      ],
+      "properties": {
+        "criteria": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "met": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "unmet": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "untested": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
     "ActionOutcome": {
       "description": "Per-action outcome reported by the client after applying the user's autonomy dial against the requested action's threshold.",
       "oneOf": [
@@ -315,6 +343,30 @@
         "escalate"
       ]
     },
+    "ReviewIssueRef": {
+      "description": "One issue a review left open. Each field is optional on the wire, as on the cell: the cell decides what a missing value means.",
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",
       "oneOf": [
@@ -342,6 +394,17 @@
         "status"
       ],
       "properties": {
+        "acceptance": {
+          "description": "The `accept` stage's counts, never criterion text (Tamma #732). Passed to the cell as sent.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AcceptanceCounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "action_key": {
           "description": "Optional action key associated with `action_outcome` (e.g. `push`, `open_pull_request`, `merge`).",
           "type": [
@@ -457,6 +520,16 @@
             "boolean",
             "null"
           ]
+        },
+        "review_issues": {
+          "description": "Review stages: the issues the review left open, as ids and closed values, never text (Tamma #739). Passed to the cell as sent within the cell's limits ([`crate::triage::check_review_issues`]); the cell checks the values.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ReviewIssueRef"
+          }
         },
         "rules_added": {
           "anyOf": [

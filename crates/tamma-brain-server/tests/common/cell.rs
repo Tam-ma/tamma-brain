@@ -406,6 +406,7 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             parent: None,
             outcome: None,
             events: vec![RunEvent {
+                acceptance: None,
                 origin: None,
                 seq: 1,
                 at_ms: now,
@@ -558,6 +559,7 @@ async fn next(
             i.pending_wait = Some(wait_id.clone());
             let seq = i.events.len() as u32 + 1;
             i.events.push(RunEvent {
+                acceptance: None,
                 origin: None,
                 seq,
                 at_ms: now,
@@ -839,6 +841,39 @@ async fn next(
                 },
             )
         }
+        // Tamma #737: a run that finishes in one step and records on
+        // `run.finished` whether its acceptance was judged (an
+        // `acceptance` receipt) or not.
+        "plan" if inst.workflow_id == "acceptance-cycle" => {
+            let bm = advance_bookmark(inner, &id, "done");
+            let judged = if req.receipt.acceptance.is_some() {
+                "judged"
+            } else {
+                "not_judged"
+            };
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.finished = true;
+                let seq = i.events.len() as u32 + 1;
+                i.events.push(RunEvent {
+                    acceptance: Some(judged.into()),
+                    origin: None,
+                    seq,
+                    at_ms: now,
+                    kind: "run.finished".into(),
+                    stage_id: Some("done".into()),
+                    from_stage: None,
+                    to_stage: None,
+                    action_key: None,
+                    action_outcome: None,
+                    wait_id: None,
+                    choice: None,
+                    answered_by: None,
+                    outcome: Some("succeeded".into()),
+                    reason_code: None,
+                });
+            }
+            respond(id, bm, InternalCellDecision::Complete(None))
+        }
         "plan" if inst.workflow_id == "v2-leak-stage" => {
             let bm = advance_bookmark(inner, &id, "open_pull_request");
             respond(
@@ -936,6 +971,7 @@ async fn respond_wait(
             {
                 let seq = i.events.len() as u32 + 1;
                 i.events.push(RunEvent {
+                    acceptance: None,
                     origin: None,
                     seq,
                     at_ms: now,
@@ -970,6 +1006,7 @@ async fn respond_wait(
         {
             let seq = i.events.len() as u32 + 1;
             i.events.push(RunEvent {
+                acceptance: None,
                 origin: None,
                 seq,
                 at_ms: now,
@@ -1008,6 +1045,7 @@ async fn respond_wait(
         i.pending_wait = None;
         let seq = i.events.len() as u32 + 1;
         i.events.push(RunEvent {
+            acceptance: None,
             origin: None,
             seq,
             at_ms: now,

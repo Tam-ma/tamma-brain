@@ -8,6 +8,16 @@
     "workflow_id"
   ],
   "properties": {
+    "capabilities": {
+      "description": "What the client can do beyond its protocol version (Tamma #732), e.g. `acceptance`: it runs the `accept` stage and reports `acceptance` on its receipt. Passed to the cell as sent; the cell ignores values it does not know. Bounded by [`check_capabilities`].",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "client_request_id": {
       "description": "Optional client idempotency key; retries with the same key return the original response.",
       "type": [

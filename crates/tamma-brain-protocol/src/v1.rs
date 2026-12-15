@@ -80,6 +80,15 @@ pub mod limits {
     pub const MAX_CODING_RESULT_BYTES: usize = 32 * 1024;
     /// Length of each `run_context` field.
     pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
+    /// `review_issues` on one receipt, and the length of each item's
+    /// `id`, `severity` and `category` in UTF-16 code units. The cell's own
+    /// limits (`DesktopReviewSettle.IsValidWire`): it refuses a receipt
+    /// over them, so the gateway refuses it first.
+    pub const MAX_REVIEW_ISSUES: usize = 32;
+    pub const MAX_REVIEW_ISSUE_CHARS: usize = 32;
+    /// `capabilities` on a start request, and the length of each.
+    pub const MAX_CAPABILITIES: usize = 16;
+    pub const MAX_CAPABILITY_CHARS: usize = 32;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -276,6 +285,30 @@ pub struct StartRunRequest {
     /// validates it (`400` on a bad value) and echoes it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// What the client can do beyond its protocol version (Tamma #732),
+    /// e.g. `acceptance`: it runs the `accept` stage and reports
+    /// `acceptance` on its receipt. Passed to the cell as sent; the cell
+    /// ignores values it does not know. Bounded by [`check_capabilities`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+}
+
+/// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
+/// [`limits::MAX_CAPABILITY_CHARS`] characters.
+pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {
+    let Some(caps) = &req.capabilities else {
+        return Ok(());
+    };
+    if caps.len() > limits::MAX_CAPABILITIES {
+        return Err("too many capabilities");
+    }
+    if caps
+        .iter()
+        .any(|c| c.chars().count() > limits::MAX_CAPABILITY_CHARS)
+    {
+        return Err("capability too long");
+    }
+    Ok(())
 }
 
 /// What started a run on the client.
@@ -563,6 +596,37 @@ pub struct StepReceipt {
     /// the values (`400 invalid_receipt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Review stages: the issues the review left open, as ids and closed
+    /// values, never text (Tamma #739). Passed to the cell as sent within
+    /// the cell's limits ([`crate::triage::check_review_issues`]); the
+    /// cell checks the values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_issues: Option<Vec<ReviewIssueRef>>,
+    /// The `accept` stage's counts, never criterion text (Tamma #732).
+    /// Passed to the cell as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<AcceptanceCounts>,
+}
+
+/// One issue a review left open. Each field is optional on the wire, as on
+/// the cell: the cell decides what a missing value means.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewIssueRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// Final acceptance counts on an `accept` receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptanceCounts {
+    pub criteria: i32,
+    pub met: i32,
+    pub unmet: i32,
+    pub untested: i32,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask`
@@ -799,6 +863,11 @@ pub struct RunEvent {
     /// `run.context_bound`: the run's origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RunOrigin>,
+    /// `run.finished` of a Desktop issue cycle (Tamma #737): `judged`,
+    /// `accepted_by_person` or `not_judged`; absent when the change was
+    /// never accepted. Passed through as the cell sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
 }
 
 /// Query run/stage events for a run owned by the authenticated seat.
@@ -1473,6 +1542,9 @@ pub mod internal {
         pub protocol_version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub run_context: Option<RunContext>,
+        /// The client's `capabilities`, as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
     }
 
     /// Verified completion of a child instance, forwarded at fan-in.

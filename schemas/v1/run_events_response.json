@@ -87,6 +87,13 @@
         "seq"
       ],
       "properties": {
+        "acceptance": {
+          "description": "`run.finished` of a Desktop issue cycle (Tamma #737): `judged`, `accepted_by_person` or `not_judged`; absent when the change was never accepted. Passed through as the cell sends it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "action_key": {
           "type": [
             "string",
