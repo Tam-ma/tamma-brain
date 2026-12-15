@@ -19,6 +19,7 @@ pub type RunScopedEvent = (String, RunEvent);
 
 fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
     let mut ev = RunEvent {
+        acceptance: None,
         origin: None,
         seq: 0,
         at_ms: now_ms,

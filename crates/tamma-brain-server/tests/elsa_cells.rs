@@ -3057,3 +3057,122 @@ async fn seat_erase_reads_the_shared_registry_first() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(fresh.hits_on(PATH_ERASE_SEAT).len(), 1);
 }
+
+/// TAM-113 / TAM-114 (Tamma #732, #737, #739): `capabilities` on start,
+/// `review_issues` and `acceptance` on the receipt, and `acceptance` on
+/// `run.finished` pass through the gateway unchanged. A client that sends
+/// none of them still works, and nothing extra reaches the cell.
+#[tokio::test]
+async fn desktop_fields_pass_through_to_the_cell_and_back() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-p", "seat-owner", CellPool::Desktop)
+            .await;
+    let last = |path: &str| {
+        t.desktop[0]
+            .hits_on(path)
+            .pop()
+            .unwrap_or_else(|| panic!("{path} forwarded"))
+    };
+    let finished = |r: &Resp| -> Value {
+        r.body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|e| e["kind"] == "run.finished")
+            .cloned()
+            .unwrap_or_else(|| panic!("run.finished in {}", r.body))
+    };
+
+    // New client: every field reaches the cell as sent.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "acceptance-cycle", "issue": issue(),
+                "protocol_version": "v2", "capabilities": ["acceptance"]}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(last(PATH_START).body["capabilities"], json!(["acceptance"]));
+    let mut cur = Cursor::from_start(&started);
+    let issues = json!([
+        {"id": "sec-1", "severity": "high", "category": "security"},
+        {"id": "perf_2", "severity": "low", "category": "performance"}
+    ]);
+    let acceptance = json!({"criteria": 3, "met": 2, "unmet": 0, "untested": 1});
+    let mut r = receipt(&["review"]);
+    r["review_issues"] = issues.clone();
+    r["acceptance"] = acceptance.clone();
+    let (kind, done) = cur.step(&owner, r).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let fwd = last(PATH_NEXT_STEP);
+    assert_eq!(fwd.body["receipt"]["review_issues"], issues);
+    assert_eq!(fwd.body["receipt"]["acceptance"], acceptance);
+    let events = owner
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+    assert_eq!(finished(&events)["acceptance"], "judged");
+
+    // Old client: none of the fields; the run still completes, and the
+    // cell sees no empty placeholders.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "acceptance-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert!(last(PATH_START).body.get("capabilities").is_none());
+    let mut cur = Cursor::from_start(&started);
+    let (kind, done) = cur.step(&owner, receipt(&["review"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let fwd = last(PATH_NEXT_STEP);
+    assert!(
+        fwd.body["receipt"].get("review_issues").is_none(),
+        "{}",
+        fwd.body
+    );
+    assert!(
+        fwd.body["receipt"].get("acceptance").is_none(),
+        "{}",
+        fwd.body
+    );
+    let events = owner
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(finished(&events)["acceptance"], "not_judged");
+
+    // Over the cell's review_issues limits: refused before any cell traffic.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "acceptance-cycle", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let cur = Cursor::from_start(&started);
+    let hits = t.desktop[0].hit_count();
+    let too_many: Vec<Value> = (0..33)
+        .map(|i| json!({"id": format!("i{i}"), "severity": "low", "category": "style"}))
+        .collect();
+    let long = json!([{"id": "a", "severity": "x".repeat(33), "category": "style"}]);
+    for bad in [json!(too_many), long] {
+        let mut r = receipt(&["review"]);
+        r["review_issues"] = bad;
+        let resp = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
+    }
+    // Too many capabilities: refused at start.
+    let caps: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+    let resp = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "acceptance-cycle", "issue": issue(),
+                "protocol_version": "v2", "capabilities": caps}),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
+    assert_eq!(t.desktop[0].hit_count(), hits);
+}

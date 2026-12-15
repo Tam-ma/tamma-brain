@@ -40,6 +40,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
+    check_capabilities,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
@@ -1404,6 +1405,7 @@ impl ElsaCellBackend {
             PROTOCOL_VERSION
         };
         let issue = compact_issue(&req.issue)?;
+        check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
         if needs_run_context(&req.workflow_id) && (!is_v2 || req.run_context.is_none()) {
             return Err(CoreError::BadRequest(
                 "this workflow needs protocol_version v2 and a run_context".into(),
@@ -1423,6 +1425,7 @@ impl ElsaCellBackend {
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
         let run_id = Uuid::new_v4();
         let body = InternalCellStartRequest {
+            capabilities: req.capabilities.clone(),
             run_context: req.run_context.clone(),
             run_id: run_id.to_string(),
             caller: caller(ctx),

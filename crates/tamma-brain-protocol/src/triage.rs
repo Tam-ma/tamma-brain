@@ -224,8 +224,33 @@ pub fn needs_run_context(workflow_id: &str) -> bool {
         || workflow_id == DESKTOP_CODING_WORKFLOW_ID
 }
 
+/// `review_issues` within the cell's limits: at most
+/// [`MAX_REVIEW_ISSUES`](crate::limits::MAX_REVIEW_ISSUES) items, each
+/// field at most [`MAX_REVIEW_ISSUE_CHARS`](crate::limits::MAX_REVIEW_ISSUE_CHARS)
+/// UTF-16 code units (the cell's `string.Length`). The cell refuses a
+/// receipt over them; the values are the cell's to check.
+pub fn check_review_issues(r: &StepReceipt) -> Result<(), &'static str> {
+    let Some(issues) = &r.review_issues else {
+        return Ok(());
+    };
+    if issues.len() > crate::limits::MAX_REVIEW_ISSUES {
+        return Err("too many review_issues");
+    }
+    let too_long = |f: &Option<String>| {
+        f.as_deref()
+            .is_some_and(|s| s.encode_utf16().count() > crate::limits::MAX_REVIEW_ISSUE_CHARS)
+    };
+    if issues
+        .iter()
+        .any(|i| too_long(&i.id) || too_long(&i.severity) || too_long(&i.category))
+    {
+        return Err("review_issues field too long");
+    }
+    Ok(())
+}
+
 /// Every gateway receipt-field check: repo hygiene, triage and `changed`,
-/// then requirements and debug.
+/// then requirements, debug, coding and review issues.
 pub fn check_receipt_fields(
     workflow_id: &str,
     stage_id: &str,
@@ -235,5 +260,6 @@ pub fn check_receipt_fields(
     check_step_receipt(workflow_id, stage_id, r)?;
     check_requirements(workflow_id, r)?;
     check_debug(workflow_id, stage_id, r)?;
-    check_coding(workflow_id, r)
+    check_coding(workflow_id, r)?;
+    check_review_issues(r)
 }

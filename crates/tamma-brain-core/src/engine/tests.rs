@@ -46,6 +46,8 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        acceptance: None,
+        review_issues: None,
         coding: None,
         debug: None,
         requirements: None,
@@ -78,6 +80,8 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        acceptance: None,
+        review_issues: None,
         coding: None,
         debug: None,
         requirements: None,
@@ -121,6 +125,7 @@ fn start_with(
         .start_run(
             &auth(),
             &StartRunRequest {
+                capabilities: None,
                 run_context: None,
                 workflow_id: workflow.into(),
                 issue: issue(),
@@ -623,6 +628,7 @@ fn child_only_workflows_cannot_be_started() {
     let r = e.start_run(
         &auth(),
         &StartRunRequest {
+            capabilities: None,
             run_context: None,
             workflow_id: "subtask".into(),
             issue: issue(),
@@ -635,6 +641,7 @@ fn child_only_workflows_cannot_be_started() {
     let r = e.start_run(
         &auth(),
         &StartRunRequest {
+            capabilities: None,
             run_context: None,
             workflow_id: "custom-user-flow".into(),
             issue: issue(),
@@ -1278,6 +1285,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
         let r = e.start_run(
             &auth(),
             &StartRunRequest {
+                capabilities: None,
                 run_context: None,
                 workflow_id: wf.into(),
                 issue: issue(),
