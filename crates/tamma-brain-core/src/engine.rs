@@ -980,6 +980,8 @@ impl Engine {
             question,
             options,
             action_key,
+            assumed: None,
+            assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
         };
         Ok(Advanced {

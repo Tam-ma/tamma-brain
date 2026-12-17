@@ -542,6 +542,7 @@ async fn next(
                 .get_mut(&req.elsa_instance_id)
             {
                 i.pending_wait = Some(w.wait_id.clone());
+                i.last_wait = Some(w.clone());
             }
         }
         return respond(req.elsa_instance_id, bm, d);
@@ -597,6 +598,8 @@ async fn next(
                     },
                 ],
                 action_key: req.receipt.action_key,
+                assumed: None,
+                assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
             }),
         );
@@ -620,6 +623,8 @@ async fn next(
                     question: "Two things to settle".into(),
                     options: vec![],
                     action_key: None,
+                    assumed: None,
+                    assumption_reason: None,
                     expires_at_ms: None,
                     questions: Some(vec![WaitQuestion {
                         id: Some("q1".into()),
@@ -684,6 +689,8 @@ async fn next(
                         },
                     ],
                     action_key: None,
+                    assumed: None,
+                    assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
                 };
@@ -758,6 +765,8 @@ async fn next(
                         },
                     ],
                     action_key: None,
+                    assumed: None,
+                    assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
                 };

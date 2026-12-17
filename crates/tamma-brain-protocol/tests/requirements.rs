@@ -199,3 +199,68 @@ fn coding_receipts() {
 }
 
 const DESKTOP_DEBUG_WORKFLOW_ID_FOR_TEST: &str = "desktop-debug";
+
+#[test]
+fn wait_metadata_fields_are_optional_and_round_trip() {
+    use tamma_brain_protocol::v1::{internal::InternalAwaitHuman, ActiveWait, AwaitHumanDirective};
+
+    // Old payloads without action_key / assumed / assumption_reason still deserialize.
+    let old_internal: InternalAwaitHuman = serde_json::from_value(json!({
+        "wait_id": "w1",
+        "stage_id": "approve",
+        "kind": "plan_decision",
+        "question": "Approve?",
+        "options": []
+    }))
+    .expect("old internal");
+    assert_eq!(old_internal.action_key, None);
+    assert_eq!(old_internal.assumed, None);
+    assert_eq!(old_internal.assumption_reason, None);
+
+    let old_active: ActiveWait = serde_json::from_value(json!({
+        "wait_id": "w1",
+        "stage_id": "approve",
+        "kind": "plan_decision",
+        "question": "Approve?"
+    }))
+    .expect("old active");
+    assert_eq!(old_active.action_key, None);
+    assert_eq!(old_active.assumed, None);
+    assert_eq!(old_active.assumption_reason, None);
+
+    // New payloads carrying all three fields round-trip cleanly.
+    let directive: AwaitHumanDirective = serde_json::from_value(json!({
+        "wait_id": "w2",
+        "step_seq": 3,
+        "stage_id": "approve",
+        "kind": "plan_decision",
+        "question": "Approve?",
+        "options": [],
+        "action_key": "doc.accept.acceptance_criteria",
+        "assumed": true,
+        "assumption_reason": "round_cap",
+        "expires_at_ms": 0
+    }))
+    .expect("new directive");
+    assert_eq!(
+        directive.action_key.as_deref(),
+        Some("doc.accept.acceptance_criteria")
+    );
+    assert_eq!(directive.assumed, Some(true));
+    assert_eq!(directive.assumption_reason.as_deref(), Some("round_cap"));
+
+    let active: ActiveWait = serde_json::from_value(json!({
+        "wait_id": "w2",
+        "stage_id": "approve",
+        "kind": "plan_decision",
+        "question": "Approve?",
+        "action_key": "doc.accept.acceptance_criteria",
+        "assumed": true,
+        "assumption_reason": "round_cap"
+    }))
+    .expect("new active");
+    let wire = serde_json::to_value(&active).expect("serialize");
+    assert_eq!(wire["action_key"], "doc.accept.acceptance_criteria");
+    assert_eq!(wire["assumed"], true);
+    assert_eq!(wire["assumption_reason"], "round_cap");
+}

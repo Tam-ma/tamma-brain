@@ -501,6 +501,7 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
                 && o.label.chars().count() <= L::MAX_WAIT_OPTION_LABEL_CHARS
         })
         && w.action_key.as_deref().map_or(true, is_valid_id)
+        && w.assumption_reason.as_deref().map_or(true, is_valid_id)
         && w.reason_code.as_deref().map_or(true, is_valid_id)
         && w.questions.as_ref().map_or(true, |qs| {
             qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
@@ -616,6 +617,8 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
             if !valid_wait(&w) {
                 return None;
             }
+            let assumed = w.assumed.filter(|a| *a);
+            let assumption_reason = assumed.and(w.assumption_reason);
             Some(ActiveWait {
                 wait_id: w.wait_id,
                 stage_id: w.stage_id,
@@ -624,6 +627,9 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
                 question: sanitize_text(&w.question, L::MAX_QUESTION_CHARS),
                 options: wait_options(w.options),
                 questions: wait_questions(w.questions),
+                action_key: w.action_key,
+                assumed,
+                assumption_reason,
                 expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
             })
         }
@@ -1152,6 +1158,8 @@ impl ElsaCellBackend {
                 let wire_expires_at_ms = wait_expiry(wait.expires_at_ms);
                 let stage = wait.stage_id.clone();
                 let options = wait_options(wait.options);
+                let assumed = wait.assumed.filter(|a| *a);
+                let assumption_reason = assumed.and(wait.assumption_reason);
                 let directive = AwaitHumanDirective {
                     questions: wait_questions(wait.questions),
                     wait_id: wait.wait_id,
@@ -1165,6 +1173,8 @@ impl ElsaCellBackend {
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
                     options,
                     action_key: wait.action_key,
+                    assumed,
+                    assumption_reason,
                     expires_at_ms: wire_expires_at_ms,
                 };
                 Ok(Advanced {

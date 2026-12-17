@@ -2588,6 +2588,8 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             ],
             questions: None,
             action_key: None,
+            assumed: None,
+            assumption_reason: None,
             expires_at_ms: Some(0),
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3175,4 +3177,133 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         .await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
+#[tokio::test]
+async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-meta",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+
+    // Cell sends approve wait carrying action_key, assumed, and assumption_reason.
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-approve-1".into(),
+        stage_id: "approve".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: Some("requirements_review".into()),
+        question: "Approve these requirements, or ask for a change.".into(),
+        options: vec![
+            WaitOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+            },
+            WaitOption {
+                id: "change".into(),
+                label: "Ask for a change".into(),
+            },
+        ],
+        action_key: Some("doc.accept.acceptance_criteria".into()),
+        assumed: Some(true),
+        assumption_reason: Some("round_cap".into()),
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    let body = &next.body["decision"]["body"];
+    assert_eq!(body["action_key"], "doc.accept.acceptance_criteria");
+    assert_eq!(body["assumed"], true);
+    assert_eq!(body["assumption_reason"], "round_cap");
+
+    // `/v1/workflows/active` must preserve all three fields on the active wait.
+    let active = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-meta"}),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", active.body);
+    let wait = &runs[0]["wait"];
+    assert_eq!(wait["action_key"], "doc.accept.acceptance_criteria");
+    assert_eq!(wait["assumed"], true);
+    assert_eq!(wait["assumption_reason"], "round_cap");
+
+    // Old wait without any of the three fields still works and omits them on the wire.
+    let started2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-old",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
+    let mut cur2 = Cursor::from_start(&started2);
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-ask-1".into(),
+        stage_id: "ask".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("clarifying_questions".into()),
+        question: "Any questions?".into(),
+        options: vec![WaitOption {
+            id: "answer".into(),
+            label: "Answer".into(),
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+    let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind2, "await_human", "{}", next2.body);
+    let body2 = &next2.body["decision"]["body"];
+    assert!(body2.get("action_key").is_none(), "{body2}");
+    assert!(body2.get("assumed").is_none(), "{body2}");
+    assert!(body2.get("assumption_reason").is_none(), "{body2}");
+
+    let active2 = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-old"}),
+        )
+        .await;
+    assert_eq!(active2.status, StatusCode::OK, "{}", active2.body);
+    let wait2 = &active2.body["runs"][0]["wait"];
+    assert!(wait2.get("action_key").is_none(), "{wait2}");
+    assert!(wait2.get("assumed").is_none(), "{wait2}");
+    assert!(wait2.get("assumption_reason").is_none(), "{wait2}");
 }
