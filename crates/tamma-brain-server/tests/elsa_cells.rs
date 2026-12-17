@@ -3542,4 +3542,64 @@ async fn cell_400_error_code_passes_through_on_respond() {
         "{}",
         sanitized.body
     );
+
+    // 400 with free-text `error` and structured `code`: `code` wins and passes through.
+    cell.fail_next_with_body(
+        400,
+        json!({"error": "Only the person may skip questions", "code": "proceed_requires_user"}),
+    );
+    let coded_400 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-free-error-with-code"
+            }),
+        )
+        .await;
+    assert_eq!(
+        coded_400.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        coded_400.body
+    );
+    assert!(
+        coded_400.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("proceed_requires_user")),
+        "expected proceed_requires_user from code field: {}",
+        coded_400.body
+    );
+
+    // Legacy 404 with free-text `error` and `code: "unknown_instance"` still maps to unknown_instance.
+    cell.fail_next_with_body(
+        404,
+        json!({"error": "Instance missing", "code": "unknown_instance"}),
+    );
+    let legacy_404 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "answer",
+                "answered_by": "user",
+                "client_request_id": "cid-legacy-404"
+            }),
+        )
+        .await;
+    assert_eq!(
+        legacy_404.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        legacy_404.body
+    );
+    assert_eq!(
+        legacy_404.body["code"], "unknown_instance",
+        "{}",
+        legacy_404.body
+    );
 }
