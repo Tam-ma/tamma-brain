@@ -2190,3 +2190,149 @@ fn other_failed_deliveries_still_retry_then_wait() {
     let wait = await_of(step(&e, &mut run, failed_push));
     assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
 }
+
+/// P0-1 mixed-version contract:
+/// 1. Old Desktop client (no `optional_max_turns` capability) × new gateway receives a legacy
+///    integer `max_turns` on both `start_run` and `next_step` so its strict `max_turns: u16`
+///    decoder succeeds, including for in-flight v2 tokens.
+/// 2. New Desktop client (declaring `optional_max_turns`) × new gateway receives omitted
+///    `max_turns` (`None`) on both `start_run` and `next_step` so no turn cap is silently
+///    re-imposed.
+#[test]
+fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum StrictLegacyExactCall {
+        ProviderTurn {
+            #[allow(dead_code)]
+            role: Role,
+            #[allow(dead_code)]
+            tier: ModelTier,
+            #[allow(dead_code)]
+            allowed_tools: Vec<String>,
+            max_turns: u16,
+        },
+        VerifyGate {},
+        GitAction {},
+        McpTool {},
+    }
+
+    let e = engine();
+    // 1) Old client (no `optional_max_turns` capability) on v2 Lite pack:
+    let old_start = e
+        .start_run(
+            &auth(),
+            &StartRunRequest {
+                workflow_id: "issue-to-pr".into(),
+                issue: IssueContext {
+                    title: "Old client".into(),
+                    summary: "Check compat".into(),
+                    labels: vec![],
+                    language: None,
+                },
+                client_request_id: None,
+                protocol_version: Some("v2".into()),
+                run_context: None,
+                capabilities: Some(vec!["file_issue".into()]),
+            },
+            NOW,
+        )
+        .expect("old client start");
+    let wire_old_start = serde_json::to_value(&old_start.directive.exact_calls).expect("ser");
+    let decoded_old: Vec<StrictLegacyExactCall> =
+        serde_json::from_value(wire_old_start).expect("old client strict decoder must succeed");
+    assert!(
+        decoded_old.iter().any(|c| matches!(
+            c,
+            StrictLegacyExactCall::ProviderTurn {
+                max_turns: crate::engine::LEGACY_DEFAULT_MAX_TURNS,
+                ..
+            }
+        )),
+        "old client must receive legacy fallback max_turns"
+    );
+    // In-flight token from that old client advancing to next_step also keeps legacy max_turns:
+    let old_claims = e
+        .open_bound(&auth(), &old_start.run_token, NOW + 1)
+        .expect("open old token");
+    assert!(!old_claims.optional_max_turns);
+    let old_next = e
+        .advance(
+            old_claims,
+            &NextStepRequest {
+                run_token: old_start.run_token.clone(),
+                step_seq: old_start.directive.step_seq,
+                stage_id: old_start.directive.stage_id.clone(),
+                receipt: ok(&[DocumentKind::Plan]),
+            },
+            NOW + 2,
+        )
+        .expect("old client next");
+    let Decision::Execute(old_next_dir) = old_next.response.decision else {
+        panic!("expected execute");
+    };
+    let wire_old_next = serde_json::to_value(&old_next_dir.exact_calls).expect("ser");
+    let _: Vec<StrictLegacyExactCall> = serde_json::from_value(wire_old_next)
+        .expect("in-flight old client token must still decode strictly on next_step");
+
+    // 2) New client (declaring `optional_max_turns`) receives omitted `max_turns` (no cap):
+    let new_start = e
+        .start_run(
+            &auth(),
+            &StartRunRequest {
+                workflow_id: "issue-to-pr".into(),
+                issue: IssueContext {
+                    title: "New client".into(),
+                    summary: "No cap".into(),
+                    labels: vec![],
+                    language: None,
+                },
+                client_request_id: None,
+                protocol_version: Some("v2".into()),
+                run_context: None,
+                capabilities: Some(vec![
+                    "file_issue".into(),
+                    tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into(),
+                ]),
+            },
+            NOW,
+        )
+        .expect("new client start");
+    let wire_new_start = serde_json::to_value(&new_start.directive.exact_calls).expect("ser");
+    assert!(
+        wire_new_start
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|c| c.get("max_turns").is_none()),
+        "new client must not get a silently re-imposed max_turns: {wire_new_start}"
+    );
+    let new_claims = e
+        .open_bound(&auth(), &new_start.run_token, NOW + 1)
+        .expect("open new v5 token");
+    assert!(new_claims.optional_max_turns);
+    let new_next = e
+        .advance(
+            new_claims,
+            &NextStepRequest {
+                run_token: new_start.run_token.clone(),
+                step_seq: new_start.directive.step_seq,
+                stage_id: new_start.directive.stage_id.clone(),
+                receipt: ok(&[DocumentKind::Plan]),
+            },
+            NOW + 2,
+        )
+        .expect("new client next");
+    let Decision::Execute(new_next_dir) = new_next.response.decision else {
+        panic!("expected execute");
+    };
+    let wire_new_next = serde_json::to_value(&new_next_dir.exact_calls).expect("ser");
+    assert!(
+        wire_new_next
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|c| c.get("max_turns").is_none()),
+        "new client next_step must stay unlimited: {wire_new_next}"
+    );
+}

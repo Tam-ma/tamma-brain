@@ -411,6 +411,9 @@ impl Engine {
             cell: None,
             pending_wait: None,
             user_decisions: Vec::new(),
+            optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
+                req.capabilities.as_deref(),
+            ),
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
@@ -1133,6 +1136,7 @@ impl Engine {
                 cell: None,
                 pending_wait: None,
                 user_decisions: Vec::new(),
+                optional_max_turns: parent.optional_max_turns,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -1486,9 +1490,17 @@ pub struct DirectiveParts<'a> {
     pub workflow_version: &'a str,
 }
 
+/// Wire fallback for older Desktop clients (and in-flight runs started before
+/// `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn` decoder
+/// requires an integer `max_turns` field. New clients declaring
+/// `optional_max_turns` receive `None` (field omitted on the wire).
+pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
+
 /// The single path every directive takes to the client, whichever backend
-/// produced it: append the per-seat watermark, compute `directive_hash` and
-/// stamp the expiry from the sealed claims.
+/// produced it: append the per-seat watermark, materialize a wire-compatible
+/// `max_turns` ONLY for legacy clients that have not declared
+/// `optional_max_turns`, compute `directive_hash` and stamp the expiry from
+/// the sealed claims.
 pub fn finalize_directive(
     watermark: &Watermarker,
     claims: &RunClaims,
@@ -1507,11 +1519,33 @@ pub fn finalize_directive(
         pack_version,
         workflow_version,
     } = parts;
+    let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
+        exact_calls.to_vec()
+    } else {
+        exact_calls
+            .iter()
+            .cloned()
+            .map(|call| match call {
+                tamma_brain_protocol::ExactCall::ProviderTurn {
+                    role,
+                    tier,
+                    allowed_tools,
+                    max_turns: None,
+                } => tamma_brain_protocol::ExactCall::ProviderTurn {
+                    role,
+                    tier,
+                    allowed_tools,
+                    max_turns: Some(LEGACY_DEFAULT_MAX_TURNS),
+                },
+                other => other,
+            })
+            .collect()
+    };
     let (agreements, watermark_id) =
         watermark.embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
     brief.push('\n');
     brief.push_str(&agreements);
-    let exact = serde_json::to_vec(exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let exact = serde_json::to_vec(&exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
     let checks = acceptance_checks.join("\u{1f}");
     let directive_hash = hex::encode(sha256(&[
         step_id.as_bytes(),
@@ -1543,7 +1577,7 @@ pub fn finalize_directive(
         recommended_tier: tier,
         compiled_brief: brief,
         acceptance_checks: acceptance_checks.to_vec(),
-        exact_calls: exact_calls.to_vec(),
+        exact_calls,
         max_retries,
         directive_hash,
         expires_at_ms: claims.expires_at_ms,

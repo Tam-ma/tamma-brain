@@ -293,6 +293,18 @@ pub struct StartRunRequest {
     pub capabilities: Option<Vec<String>>,
 }
 
+/// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
+/// when `max_turns` is omitted or `null` (no turn limit). Clients that do not
+/// declare this capability (and in-flight runs started before it existed)
+/// receive a legacy integer `max_turns` fallback so older decoders do not fail
+/// with `missing field max_turns`.
+pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
+
+/// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].
+pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> bool {
+    capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
+}
+
 /// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
 /// [`limits::MAX_CAPABILITY_CHARS`] characters.
 pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {

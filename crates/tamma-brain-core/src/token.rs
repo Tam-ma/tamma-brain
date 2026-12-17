@@ -34,6 +34,11 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// or recorded decisions). Everything else — every normal v1 run and every
 /// Elsa-cell token up to 65,535 steps — is still sealed as v2, so gateways from
 /// before this format remain able to read them during a rolling deploy.
+/// v5 appends a `u8` client-capability flag (`optional_max_turns`) after v4's
+/// `total_steps` when the client declared `optional_max_turns`. v1–v4 tokens
+/// decode with `optional_max_turns = false` so in-flight runs from older
+/// Desktop clients keep receiving the legacy wire `max_turns`.
+const PLAINTEXT_VERSION_V5: u8 = 5;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -139,6 +144,11 @@ pub struct RunClaims {
     pub pending_wait: Option<PendingWait>,
     /// Pack engine: bounded ledger of human decisions, echoed into later briefs.
     pub user_decisions: Vec<String>,
+    /// True when the client declared [`tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS`]
+    /// at run start (or inherited from a parent run). `false` for older clients
+    /// and in-flight v1–v4 tokens so directives still materialize a legacy
+    /// integer `max_turns` for strict older decoders.
+    pub optional_max_turns: bool,
 }
 
 impl RunClaims {
@@ -438,9 +448,10 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
-    // v3/v4 extensions, only when there is something to carry.
+    // v3/v4/v5 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    if !needs_v4 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
+    if !needs_v4 && !c.optional_max_turns && c.pending_wait.is_none() && c.user_decisions.is_empty()
+    {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
     }
@@ -476,9 +487,16 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     for d in c.user_decisions.iter().take(n) {
         w.str(d);
     }
-    if needs_v4 {
-        w.0[0] = PLAINTEXT_VERSION_V4;
+    if needs_v4 || c.optional_max_turns {
+        w.0[0] = if c.optional_max_turns {
+            PLAINTEXT_VERSION_V5
+        } else {
+            PLAINTEXT_VERSION_V4
+        };
         w.u32(c.total_steps);
+        if c.optional_max_turns {
+            w.u8(1);
+        }
     }
     w.0
 }
@@ -488,7 +506,11 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V4 | PLAINTEXT_VERSION | PLAINTEXT_VERSION_V2 | PLAINTEXT_VERSION_V1
+        PLAINTEXT_VERSION_V5
+            | PLAINTEXT_VERSION_V4
+            | PLAINTEXT_VERSION
+            | PLAINTEXT_VERSION_V2
+            | PLAINTEXT_VERSION_V1
     ) {
         return None;
     }
@@ -609,8 +631,12 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         }
         (pw, decisions)
     };
-    if version == PLAINTEXT_VERSION_V4 {
+    let mut optional_max_turns = false;
+    if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
+    }
+    if version >= PLAINTEXT_VERSION_V5 {
+        optional_max_turns = r.u8()? != 0;
     }
     if !r.0.is_empty() {
         return None;
@@ -647,6 +673,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         cell,
         pending_wait,
         user_decisions,
+        optional_max_turns,
     })
 }
 
@@ -698,6 +725,7 @@ mod tests {
                 options: vec!["approve".into(), "deny".into(), "abort".into()],
             }),
             user_decisions: vec!["push:approve".into()],
+            optional_max_turns: false,
         }
     }
 
