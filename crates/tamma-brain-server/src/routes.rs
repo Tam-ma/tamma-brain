@@ -564,12 +564,15 @@ async fn start_run(
             );
         }
     }
-    tamma_brain_protocol::merge_header_capabilities(
-        &mut req,
-        headers
-            .get(CLIENT_CAPABILITIES_HEADER)
-            .and_then(|v| v.to_str().ok()),
-    );
+    let cap_hdr = match headers.get(CLIENT_CAPABILITIES_HEADER) {
+        Some(v) => Some(
+            v.to_str()
+                .map_err(|_| CoreError::BadRequest("invalid x-tamma-client-capabilities".into()))?,
+        ),
+        None => None,
+    };
+    tamma_brain_protocol::merge_header_capabilities(&mut req, cap_hdr)
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {

@@ -3185,8 +3185,7 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
             .await;
 
     // 1) Old Desktop client (omits `optional_max_turns` capability): Elsa cell returns
-    //    `max_turns: None`, gateway materializes the historical stage budget (`plan` -> 24,
-    //    `implement` -> 60) on `start` AND `next_step`.
+    //    `max_turns: None`, gateway materializes legacy fallback on `start` AND `next_step`.
     let old_start = owner
         .post(
             "/v1/workflows/start",
@@ -3205,8 +3204,8 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         .expect("exact_calls");
     assert_eq!(
         old_calls[0]["max_turns"].as_u64(),
-        Some(24),
-        "old client on plan stage must receive historical plan budget (24): {}",
+        Some(40),
+        "old client on synthetic workflow must receive default fallback (40): {}",
         old_start.body
     );
     let mut old_cur = Cursor::from_start(&old_start);
@@ -3215,9 +3214,44 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
     assert_eq!(next.body["decision"]["body"]["stage_id"], "implement");
     assert_eq!(
         next.body["decision"]["body"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(60),
-        "old client on implement stage must receive historical implement budget (60): {}",
+        Some(40),
+        "old client next_step must keep numeric fallback: {}",
         next.body
+    );
+
+    // 1b) Capability header validation: reject >32-char capability AND reject non-header-negotiable
+    //     capabilities (`file_issue`, `acceptance`) so they are NEVER forwarded to Elsa cells.
+    let hits_before_bad = t.desktop[0].hit_count();
+    for bad_hdr in [
+        "unknown_capability_far_over_limit_of_32_characters",
+        "file_issue",
+        "acceptance",
+        "optional_max_turns,acceptance",
+    ] {
+        let bad = owner
+            .post_with_headers(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "single-issue-cycle",
+                    "issue": issue(),
+                }),
+                &[
+                    ("x-tamma-protocol-version", "v2"),
+                    ("x-tamma-client-capabilities", bad_hdr),
+                ],
+            )
+            .await;
+        assert_eq!(
+            bad.status,
+            StatusCode::BAD_REQUEST,
+            "bad capability header `{bad_hdr}` must be rejected with 400: {}",
+            bad.body
+        );
+    }
+    assert_eq!(
+        t.desktop[0].hit_count(),
+        hits_before_bad,
+        "rejected capability headers must never reach any Elsa cell"
     );
 
     // 2) New Desktop client on plain v1 start (no `protocol_version` and no `capabilities` in body,

@@ -2245,10 +2245,11 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
     assert!(
         decoded_old
             .iter()
-            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 8, .. })),
-        "old client on clarify stage must receive historical clarify budget (8)"
+            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
+        "old client on Lite issue-to-pr/clarify must receive pre-change budget (40)"
     );
-    // In-flight token from that old client advancing to `plan` gets 24, then `implement` gets 60:
+    // In-flight token from that old client advancing through `plan` (40) -> `implement` (60) ->
+    // `verify` (20) -> `review` (30) receives every exact pre-change Lite pack budget:
     let old_claims = e
         .open_bound(&auth(), &old_start.run_token, NOW + 1)
         .expect("open old token");
@@ -2275,8 +2276,8 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
     assert!(
         decoded_old_plan
             .iter()
-            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 24, .. })),
-        "old client on plan stage must receive historical plan budget (24)"
+            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
+        "old client on Lite issue-to-pr/plan must receive pre-change budget (40)"
     );
     let old_plan_claims = e
         .open_bound(&auth(), &old_next.response.run_token, NOW + 3)
@@ -2304,19 +2305,226 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old_impl
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 60, .. })),
-        "old client on implement stage must receive historical implement budget (60)"
+        "old client on Lite issue-to-pr/implement must receive pre-change budget (60)"
+    );
+    let old_impl_claims = e
+        .open_bound(&auth(), &old_impl.response.run_token, NOW + 5)
+        .expect("open old impl token");
+    let old_verify = e
+        .advance(
+            old_impl_claims,
+            &NextStepRequest {
+                run_token: old_impl.response.run_token.clone(),
+                step_seq: old_impl_dir.step_seq,
+                stage_id: old_impl_dir.stage_id.clone(),
+                receipt: ok(&[DocumentKind::Patch]),
+            },
+            NOW + 6,
+        )
+        .expect("old client next -> verify");
+    let Decision::Execute(old_verify_dir) = old_verify.response.decision else {
+        panic!("expected execute for verify");
+    };
+    assert_eq!(old_verify_dir.stage_id, "verify");
+    assert!(
+        old_verify_dir.exact_calls.iter().any(|c| matches!(
+            c,
+            tamma_brain_protocol::ExactCall::ProviderTurn {
+                max_turns: Some(20),
+                ..
+            }
+        )),
+        "old client on Lite issue-to-pr/verify must receive pre-change budget (20)"
+    );
+    let old_verify_claims = e
+        .open_bound(&auth(), &old_verify.response.run_token, NOW + 7)
+        .expect("open old verify token");
+    let old_review = e
+        .advance(
+            old_verify_claims,
+            &NextStepRequest {
+                run_token: old_verify.response.run_token.clone(),
+                step_seq: old_verify_dir.step_seq,
+                stage_id: old_verify_dir.stage_id.clone(),
+                receipt: ok(&[DocumentKind::TestReport]),
+            },
+            NOW + 8,
+        )
+        .expect("old client next -> review");
+    let Decision::Execute(old_review_dir) = old_review.response.decision else {
+        panic!("expected execute for review");
+    };
+    assert_eq!(old_review_dir.stage_id, "review");
+    assert!(
+        old_review_dir.exact_calls.iter().any(|c| matches!(
+            c,
+            tamma_brain_protocol::ExactCall::ProviderTurn {
+                max_turns: Some(30),
+                ..
+            }
+        )),
+        "old client on Lite issue-to-pr/review must receive pre-change budget (30)"
     );
 
-    // Stage-specific legacy table check for core stages:
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("plan"), 24);
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("review"), 24);
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("tests"), 40);
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("red"), 40);
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("implement"), 60);
-    assert_eq!(crate::engine::legacy_max_turns_for_stage("green"), 60);
+    // Regression fixture covering every pre-change Lite pack stage and Full Brain cell directive
+    // (including multi-call `desktop-issue-cycle/accept` tester=24 + reviewer=12).
+    let expected_legacy: &[(&str, &str, Role, usize, u16)] = &[
+        // Lite packs (pack.json & pack-1.1.0.json)
+        ("issue-to-pr", "clarify", Role::Planner, 0, 40),
+        ("issue-to-pr", "plan", Role::Planner, 0, 40),
+        ("issue-to-pr", "implement", Role::Implementer, 0, 60),
+        ("issue-to-pr", "verify", Role::Tester, 0, 20),
+        ("issue-to-pr", "repair", Role::Repairer, 0, 40),
+        ("issue-to-pr", "review", Role::Reviewer, 0, 30),
+        ("bugfix-fast", "reproduce", Role::Tester, 0, 40),
+        ("bugfix-fast", "fix", Role::Repairer, 0, 40),
+        ("bugfix-fast", "check", Role::Tester, 0, 40),
+        ("parallel-feature", "plan", Role::Planner, 0, 40),
+        ("parallel-feature", "delegate", Role::Orchestrator, 0, 40),
+        ("parallel-feature", "integrate", Role::Implementer, 0, 40),
+        ("subtask", "execute", Role::Implementer, 0, 40),
+        ("subtask", "check", Role::Tester, 0, 40),
+        ("recursive-decompose", "assess", Role::Planner, 0, 40),
+        ("recursive-decompose", "split", Role::Planner, 0, 40),
+        ("recursive-decompose", "solve", Role::Implementer, 0, 40),
+        ("recursive-decompose", "merge", Role::Implementer, 0, 40),
+        // Full Brain: DesktopCyclePolicy
+        ("desktop-issue-cycle", "plan", Role::Planner, 0, 24),
+        ("desktop-issue-cycle", "implement", Role::Implementer, 0, 60),
+        ("desktop-issue-cycle", "repair", Role::Repairer, 0, 40),
+        ("desktop-issue-cycle", "sync", Role::Implementer, 0, 40),
+        ("desktop-issue-cycle", "review", Role::Reviewer, 0, 24),
+        ("desktop-issue-cycle", "accept", Role::Tester, 0, 24),
+        ("desktop-issue-cycle", "accept", Role::Reviewer, 1, 12),
+        ("desktop-subtask", "plan", Role::Planner, 0, 24),
+        ("desktop-subtask", "implement", Role::Implementer, 0, 60),
+        // Full Brain: DesktopCodingPolicy
+        ("desktop-coding", "design", Role::Planner, 0, 24),
+        ("desktop-coding", "red", Role::Tester, 0, 40),
+        ("desktop-coding", "green", Role::Implementer, 0, 60),
+        ("desktop-coding", "red_review", Role::Reviewer, 0, 16),
+        ("desktop-coding", "refactor", Role::Implementer, 0, 40),
+        ("desktop-coding", "verify", Role::Tester, 0, 24),
+        ("desktop-coding", "self_review", Role::Implementer, 0, 24),
+        // Full Brain: DesktopDebugPolicy
+        ("desktop-debug", "intake", Role::Planner, 0, 12),
+        ("desktop-debug", "gather", Role::Tester, 0, 32),
+        ("desktop-debug", "instrument", Role::Implementer, 0, 32),
+        ("desktop-debug", "reproduce", Role::Tester, 0, 40),
+        ("desktop-debug", "hypothesize", Role::Planner, 0, 24),
+        ("desktop-debug", "experiment", Role::Implementer, 0, 40),
+        ("desktop-debug", "root_cause", Role::Planner, 0, 12),
+        ("desktop-debug", "root_cause_review", Role::Reviewer, 0, 16),
+        ("desktop-debug", "fix", Role::Implementer, 0, 60),
+        ("desktop-debug", "verify", Role::Tester, 0, 24),
+        ("desktop-debug", "review", Role::Reviewer, 0, 24),
+        // Full Brain: DesktopRequirementsPolicy
+        ("desktop-requirements", "assess", Role::Planner, 0, 8),
+        ("desktop-requirements", "ask", Role::Planner, 0, 8),
+        ("desktop-requirements", "incorporate", Role::Planner, 0, 8),
+        ("desktop-requirements", "write", Role::Planner, 0, 16),
+        // Full Brain: DesktopTriagePolicy
+        ("desktop-triage", "triage.context", Role::Planner, 0, 24),
+        ("desktop-triage", "ambiguity.score", Role::Planner, 0, 8),
+        ("desktop-triage", "ambiguity.ask", Role::Planner, 0, 8),
+        ("desktop-triage", "ambiguity.fold", Role::Planner, 0, 8),
+        ("desktop-triage", "decision.ac", Role::Planner, 0, 8),
+        ("desktop-triage", "decision.draft", Role::Planner, 0, 12),
+        (
+            "desktop-triage",
+            "decision.review.architect",
+            Role::Reviewer,
+            0,
+            16,
+        ),
+        ("desktop-triage", "split.decompose", Role::Planner, 0, 16),
+        // Shared DesktopReviewSettle stages
+        ("desktop-issue-cycle", "settle", Role::Reviewer, 0, 8),
+        (
+            "desktop-issue-cycle",
+            "settle_orchestrator",
+            Role::Orchestrator,
+            0,
+            8,
+        ),
+        (
+            "desktop-coding",
+            "settle_orchestrator",
+            Role::Orchestrator,
+            0,
+            8,
+        ),
+        // Unknown future stage falls back to 40
+        (
+            "unknown-workflow",
+            "unknown-stage",
+            Role::Planner,
+            0,
+            crate::engine::LEGACY_DEFAULT_MAX_TURNS,
+        ),
+    ];
+    for &(wf, st, role, idx, want) in expected_legacy {
+        assert_eq!(
+            crate::engine::legacy_max_turns_for_call(wf, st, role, idx),
+            want,
+            "legacy max_turns mismatch for ({wf}, {st}, {role:?}, call #{idx})"
+        );
+    }
+
+    // Verify `finalize_directive` assigns distinct legacy limits to multi-call `accept` stage:
+    let mut accept_claims = e
+        .open_bound(&auth(), &old_start.run_token, NOW + 9)
+        .expect("open claims");
+    accept_claims.workflow_id = "desktop-issue-cycle".into();
+    accept_claims.optional_max_turns = false;
+    let wm = crate::watermark::Watermarker::new(b"test-watermark-key-32-bytes-long!").expect("wm");
+    let accept_dir = crate::engine::finalize_directive(
+        &wm,
+        &accept_claims,
+        crate::engine::DirectiveParts {
+            step_id: "s-accept".into(),
+            stage_id: "accept",
+            role: Role::Reviewer,
+            tier: ModelTier::Frontier,
+            brief: "accept".into(),
+            acceptance_checks: &[],
+            exact_calls: &[
+                tamma_brain_protocol::ExactCall::ProviderTurn {
+                    role: Role::Tester,
+                    tier: ModelTier::Balanced,
+                    allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                    max_turns: None,
+                },
+                tamma_brain_protocol::ExactCall::ProviderTurn {
+                    role: Role::Reviewer,
+                    tier: ModelTier::Frontier,
+                    allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                    max_turns: None,
+                },
+            ],
+            max_retries: 2,
+            pack_version: "elsa@1.0.0",
+            workflow_version: "desktop-issue-cycle@5",
+        },
+        NOW + 10,
+    )
+    .expect("finalize accept");
     assert_eq!(
-        crate::engine::legacy_max_turns_for_stage("unknown-future-stage"),
-        crate::engine::LEGACY_DEFAULT_MAX_TURNS
+        accept_dir.exact_calls,
+        vec![
+            tamma_brain_protocol::ExactCall::ProviderTurn {
+                role: Role::Tester,
+                tier: ModelTier::Balanced,
+                allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                max_turns: Some(24),
+            },
+            tamma_brain_protocol::ExactCall::ProviderTurn {
+                role: Role::Reviewer,
+                tier: ModelTier::Frontier,
+                allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                max_turns: Some(12),
+            },
+        ]
     );
 
     // 2) New client (declaring `optional_max_turns` on plain v1 — no protocol_version) receives omitted `max_turns`:

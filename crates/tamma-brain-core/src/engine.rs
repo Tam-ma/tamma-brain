@@ -1498,38 +1498,81 @@ pub struct DirectiveParts<'a> {
 /// `None` (field omitted on the wire).
 pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 
-/// Historical per-stage `max_turns` fallback for legacy Desktop clients that
-/// require an integer `max_turns` field on `ExactCall::ProviderTurn`.
+/// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
+/// Desktop clients that require an integer `max_turns` field on `ExactCall::ProviderTurn`.
 ///
-/// Only invoked when `!claims.optional_max_turns` and the backend emitted
-/// `max_turns: None`. New clients never receive these numbers.
-pub fn legacy_max_turns_for_stage(stage_id: &str) -> u16 {
-    let normalized = stage_id.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "plan" | "design" | "review" | "self_review" | "self-review" | "hypothesize"
-        | "context" | "triage.context" | "accept" | "verify" => 24,
-        "red" | "tests" | "test" | "refactor" | "reproduce" | "experiment" | "sync" | "repair"
-        | "revise" => 40,
-        "green" | "implement" | "implement_fix" | "fix" => 60,
-        "red_review" | "red-review" | "root_cause_review" | "requirements.write" | "write"
-        | "draft" => 16,
-        "gather" | "instrument" => 32,
-        "intake" | "root_cause" => 12,
-        "clarify"
-        | "requirements.assess"
-        | "requirements.ask"
-        | "requirements.incorporate"
-        | "assess"
-        | "ask"
-        | "incorporate"
-        | "score"
-        | "fold"
-        | "criteria"
-        | "settle"
-        | "settle.team"
-        | "settle.orchestrator"
-        | "review.settle"
-        | "review.settle.orchestrator" => 8,
+/// Generated directly from the pre-change Lite reference packs (`pack.json` / `pack-1.1.0.json`)
+/// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
+/// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
+/// `DesktopReviewSettle`). Only invoked when `!claims.optional_max_turns` and the backend
+/// emitted `max_turns: None`; new clients never receive these numbers.
+pub fn legacy_max_turns_for_call(
+    workflow_id: &str,
+    stage_id: &str,
+    role: Role,
+    provider_call_index: usize,
+) -> u16 {
+    let wf = workflow_id.trim().to_ascii_lowercase();
+    let st = stage_id.trim().to_ascii_lowercase();
+    match (wf.as_str(), st.as_str()) {
+        // Lite reference packs (`pack.json` and `pack-1.1.0.json`)
+        ("issue-to-pr", "implement") => 60,
+        ("issue-to-pr", "verify") => 20,
+        ("issue-to-pr", "review") => 30,
+        ("issue-to-pr", "clarify" | "plan" | "repair") => 40,
+        ("bugfix-fast", "reproduce" | "fix" | "check") => 40,
+        ("parallel-feature", "plan" | "delegate" | "integrate") => 40,
+        ("subtask", "execute" | "check") => 40,
+        ("recursive-decompose", "assess" | "split" | "solve" | "merge") => 40,
+
+        // Full Brain: DesktopCyclePolicy (`desktop-issue-cycle`, `desktop-subtask`)
+        ("desktop-issue-cycle" | "desktop-subtask", "plan") => 24,
+        ("desktop-issue-cycle" | "desktop-subtask", "implement") => 60,
+        ("desktop-issue-cycle" | "desktop-subtask", "repair" | "sync") => 40,
+        ("desktop-issue-cycle" | "desktop-subtask", "review") => 24,
+        ("desktop-issue-cycle" | "desktop-subtask", "accept") => {
+            match (role, provider_call_index) {
+                (Role::Tester, 0) => 24,
+                (Role::Reviewer, _) => 12,
+                (_, 0) => 24,
+                _ => 12,
+            }
+        }
+
+        // Full Brain: DesktopCodingPolicy (`desktop-coding`)
+        ("desktop-coding", "design") => 24,
+        ("desktop-coding", "red") => 40,
+        ("desktop-coding", "green") => 60,
+        ("desktop-coding", "red_review") => 16,
+        ("desktop-coding", "refactor") => 40,
+        ("desktop-coding", "verify" | "self_review") => 24,
+
+        // Full Brain: DesktopDebugPolicy (`desktop-debug`)
+        ("desktop-debug", "intake" | "root_cause") => 12,
+        ("desktop-debug", "gather" | "instrument") => 32,
+        ("desktop-debug", "reproduce" | "experiment") => 40,
+        ("desktop-debug", "hypothesize" | "verify" | "review") => 24,
+        ("desktop-debug", "root_cause_review") => 16,
+        ("desktop-debug", "fix") => 60,
+
+        // Full Brain: DesktopRequirementsPolicy (`desktop-requirements`)
+        ("desktop-requirements", "assess" | "ask" | "incorporate") => 8,
+        ("desktop-requirements", "write") => 16,
+
+        // Full Brain: DesktopTriagePolicy (`desktop-triage`)
+        ("desktop-triage", "triage.context") => 24,
+        (
+            "desktop-triage",
+            "ambiguity.score" | "ambiguity.ask" | "ambiguity.fold" | "decision.ac",
+        ) => 8,
+        ("desktop-triage", "decision.draft") => 12,
+        ("desktop-triage", s) if s.starts_with("decision.review.") => 16,
+        ("desktop-triage", "split.decompose") => 16,
+
+        // Shared DesktopReviewSettle stages across any workflow
+        (_, "settle" | "settle_orchestrator") => 8,
+
+        // Any other workflow/stage defaults to the historical fallback (40).
         _ => LEGACY_DEFAULT_MAX_TURNS,
     }
 }
@@ -1560,7 +1603,7 @@ pub fn finalize_directive(
     let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
         exact_calls.to_vec()
     } else {
-        let fallback = legacy_max_turns_for_stage(stage_id);
+        let mut provider_call_idx = 0usize;
         exact_calls
             .iter()
             .cloned()
@@ -1569,13 +1612,19 @@ pub fn finalize_directive(
                     role,
                     tier,
                     allowed_tools,
-                    max_turns: None,
-                } => tamma_brain_protocol::ExactCall::ProviderTurn {
-                    role,
-                    tier,
-                    allowed_tools,
-                    max_turns: Some(fallback),
-                },
+                    max_turns,
+                } => {
+                    let idx = provider_call_idx;
+                    provider_call_idx += 1;
+                    tamma_brain_protocol::ExactCall::ProviderTurn {
+                        role,
+                        tier,
+                        allowed_tools,
+                        max_turns: Some(max_turns.unwrap_or_else(|| {
+                            legacy_max_turns_for_call(&claims.workflow_id, stage_id, role, idx)
+                        })),
+                    }
+                }
                 other => other,
             })
             .collect()

@@ -164,7 +164,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     );
 
     // Without the capability header or body capability, old Lite client (sending only v2 header)
-    // still gets stage-specific fallback (clarify -> 8):
+    // still gets exact pre-change Lite pack budget (issue-to-pr/clarify -> 40):
     let mut req_old = s.request(LITE_START_PATH, &plain_body);
     req_old
         .headers
@@ -174,8 +174,34 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     assert_eq!(r_old.body["directive"]["stage_id"], "clarify");
     assert_eq!(
         r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(8),
-        "old Lite client must receive historical clarify budget (8): {}",
+        Some(40),
+        "old Lite client on issue-to-pr/clarify must receive pre-change budget (40): {}",
         r_old.body
     );
+
+    // P2: Capability header must be bounded and restricted to header-negotiable capabilities
+    // on Lite too (overlong, >16 items, or non-header-negotiable tokens return 400).
+    let too_many_caps = vec!["optional_max_turns"; 17].join(",");
+    for bad_hdr in [
+        "unknown_capability_far_over_limit_of_32_characters",
+        "file_issue",
+        "acceptance",
+        "optional_max_turns,acceptance",
+        too_many_caps.as_str(),
+    ] {
+        let mut bad_req = s.request(LITE_START_PATH, &plain_body);
+        bad_req
+            .headers
+            .push(("x-tamma-protocol-version".into(), "v2".into()));
+        bad_req.headers.push((
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+            bad_hdr.into(),
+        ));
+        let bad_resp = to_resp(t.send(bad_req));
+        assert_eq!(
+            bad_resp.status, 400,
+            "Lite must reject bad capability header `{bad_hdr}` with 400: {}",
+            bad_resp.body
+        );
+    }
 }

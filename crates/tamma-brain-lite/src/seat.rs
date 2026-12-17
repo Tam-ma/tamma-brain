@@ -530,7 +530,8 @@ impl<S: SeatStorage> SeatService<S> {
         tamma_brain_protocol::merge_header_capabilities(
             &mut body,
             req.header(CLIENT_CAPABILITIES_HEADER),
-        );
+        )
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {

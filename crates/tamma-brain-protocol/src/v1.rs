@@ -311,29 +311,65 @@ pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> boo
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
 }
 
-/// Merge comma-separated capability tokens from [`CLIENT_CAPABILITIES_HEADER`]
-/// into `req.capabilities` (deduplicated). Bounded afterwards by
-/// [`check_capabilities`].
-pub fn merge_header_capabilities(req: &mut StartRunRequest, header: Option<&str>) {
+/// Capabilities accepted from [`CLIENT_CAPABILITIES_HEADER`].
+///
+/// Only transport-level compatibility capabilities that plain v1 start bodies cannot carry
+/// safely are accepted from the HTTP header; workflow feature capabilities such as `file_issue`
+/// or `acceptance` must come from the JSON start body.
+const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[CAPABILITY_OPTIONAL_MAX_TURNS];
+
+/// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
+const MAX_CAPABILITIES_HEADER_BYTES: usize =
+    limits::MAX_CAPABILITIES * (limits::MAX_CAPABILITY_CHARS + 2);
+
+/// Validate and merge comma-separated capability tokens from [`CLIENT_CAPABILITIES_HEADER`]
+/// into `req.capabilities` (deduplicated), then enforce [`check_capabilities`].
+///
+/// Bounds header length, item count, and token length BEFORE allocating, and rejects any
+/// capability token not in [`HEADER_NEGOTIABLE_CAPABILITIES`] so arbitrary capabilities cannot
+/// be smuggled to cells via HTTP headers.
+pub fn merge_header_capabilities(
+    req: &mut StartRunRequest,
+    header: Option<&str>,
+) -> Result<(), &'static str> {
+    check_capabilities(req)?;
     let Some(raw) = header else {
-        return;
+        return Ok(());
     };
-    let mut added: Vec<String> = Vec::new();
+    if raw.len() > MAX_CAPABILITIES_HEADER_BYTES {
+        return Err("capability header too long");
+    }
+    let mut header_tokens = 0usize;
+    let mut add_optional_max_turns = false;
     for part in raw.split(',') {
         let cap = part.trim();
-        if !cap.is_empty() && !added.iter().any(|existing| existing == cap) {
-            added.push(cap.to_string());
+        if cap.is_empty() {
+            continue;
+        }
+        header_tokens += 1;
+        if header_tokens > limits::MAX_CAPABILITIES {
+            return Err("too many capabilities");
+        }
+        if cap.chars().count() > limits::MAX_CAPABILITY_CHARS {
+            return Err("capability too long");
+        }
+        if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
+            return Err("unsupported capability in x-tamma-client-capabilities header");
+        }
+        if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
+            add_optional_max_turns = true;
         }
     }
-    if added.is_empty() {
-        return;
-    }
-    let caps = req.capabilities.get_or_insert_with(Vec::new);
-    for cap in added {
-        if !caps.iter().any(|existing| existing == &cap) {
-            caps.push(cap);
+    if add_optional_max_turns {
+        let caps = req.capabilities.get_or_insert_with(Vec::new);
+        if !caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS) {
+            if caps.len() >= limits::MAX_CAPABILITIES {
+                return Err("too many capabilities");
+            }
+            caps.push(CAPABILITY_OPTIONAL_MAX_TURNS.to_string());
         }
     }
+    check_capabilities(req)
 }
 
 /// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
