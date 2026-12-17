@@ -564,14 +564,17 @@ async fn start_run(
             );
         }
     }
-    let cap_hdr = match headers.get(CLIENT_CAPABILITIES_HEADER) {
-        Some(v) => Some(
-            v.to_str()
-                .map_err(|_| CoreError::BadRequest("invalid x-tamma-client-capabilities".into()))?,
-        ),
-        None => None,
-    };
-    tamma_brain_protocol::merge_header_capabilities(&mut req, cap_hdr)
+    let mut cap_hdrs = Vec::new();
+    for v in headers.get_all(CLIENT_CAPABILITIES_HEADER) {
+        if cap_hdrs.len() >= tamma_brain_protocol::limits::MAX_CAPABILITIES {
+            return Err(CoreError::BadRequest("too many capability headers".into()).into());
+        }
+        let s = v
+            .to_str()
+            .map_err(|_| CoreError::BadRequest("invalid x-tamma-client-capabilities".into()))?;
+        cap_hdrs.push(s);
+    }
+    tamma_brain_protocol::merge_header_capabilities_all(&mut req, cap_hdrs)
         .map_err(|m| CoreError::BadRequest(m.into()))?;
     let idem = match &req.client_request_id {
         Some(cid) => {

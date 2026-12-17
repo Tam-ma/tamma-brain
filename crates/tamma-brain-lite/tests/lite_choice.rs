@@ -204,4 +204,46 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
             bad_resp.body
         );
     }
+
+    // R5-P2: Repeated `x-tamma-client-capabilities` headers on Lite must ALL be validated
+    // together (e.g. valid `optional_max_turns` then `acceptance`, or >16 tokens split across
+    // multiple headers, must return 400).
+    let mut rep_bad = s.request(LITE_START_PATH, &plain_body);
+    rep_bad
+        .headers
+        .push(("x-tamma-protocol-version".into(), "v2".into()));
+    rep_bad.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        "optional_max_turns".into(),
+    ));
+    rep_bad.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        "acceptance".into(),
+    ));
+    let rep_bad_resp = to_resp(t.send(rep_bad));
+    assert_eq!(
+        rep_bad_resp.status, 400,
+        "Lite must reject repeated capability headers with disallowed 2nd header: {}",
+        rep_bad_resp.body
+    );
+
+    let nine_valid = ["optional_max_turns"; 9].join(",");
+    let mut rep_over = s.request(LITE_START_PATH, &plain_body);
+    rep_over
+        .headers
+        .push(("x-tamma-protocol-version".into(), "v2".into()));
+    rep_over.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        nine_valid.clone(),
+    ));
+    rep_over.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        nine_valid,
+    ));
+    let rep_over_resp = to_resp(t.send(rep_over));
+    assert_eq!(
+        rep_over_resp.status, 400,
+        "Lite must reject repeated capability headers exceeding total token cap: {}",
+        rep_over_resp.body
+    );
 }

@@ -3248,6 +3248,50 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
             bad.body
         );
     }
+    // R5-P2: Repeated `x-tamma-client-capabilities` headers must ALL be validated together under
+    // total size/token limits (e.g. `optional_max_turns` followed by `acceptance`, or >16 total
+    // tokens split across multiple headers, must return 400 and never reach the cell).
+    let repeated_bad = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+            }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", "optional_max_turns"),
+                ("x-tamma-client-capabilities", "acceptance"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        repeated_bad.status,
+        StatusCode::BAD_REQUEST,
+        "repeated capability headers with non-negotiable 2nd header must return 400: {}",
+        repeated_bad.body
+    );
+    let nine_valid = ["optional_max_turns"; 9].join(",");
+    let repeated_over_cap = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+            }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", nine_valid.as_str()),
+                ("x-tamma-client-capabilities", nine_valid.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        repeated_over_cap.status,
+        StatusCode::BAD_REQUEST,
+        "repeated capability headers exceeding total token cap must return 400: {}",
+        repeated_over_cap.body
+    );
     assert_eq!(
         t.desktop[0].hit_count(),
         hits_before_bad,

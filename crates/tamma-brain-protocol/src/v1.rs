@@ -322,42 +322,50 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[CAPABILITY_OPTIONAL_MAX_TURNS]
 const MAX_CAPABILITIES_HEADER_BYTES: usize =
     limits::MAX_CAPABILITIES * (limits::MAX_CAPABILITY_CHARS + 2);
 
-/// Validate and merge comma-separated capability tokens from [`CLIENT_CAPABILITIES_HEADER`]
-/// into `req.capabilities` (deduplicated), then enforce [`check_capabilities`].
-///
-/// Bounds header length, item count, and token length BEFORE allocating, and rejects any
-/// capability token not in [`HEADER_NEGOTIABLE_CAPABILITIES`] so arbitrary capabilities cannot
-/// be smuggled to cells via HTTP headers.
+/// Validate and merge comma-separated capability tokens from one [`CLIENT_CAPABILITIES_HEADER`]
+/// occurrence into `req.capabilities` (deduplicated), then enforce [`check_capabilities`].
 pub fn merge_header_capabilities(
     req: &mut StartRunRequest,
     header: Option<&str>,
 ) -> Result<(), &'static str> {
+    merge_header_capabilities_all(req, header)
+}
+
+/// Validate and merge ALL occurrences of [`CLIENT_CAPABILITIES_HEADER`] together under shared
+/// total byte-length and token-count limits BEFORE allocating, rejecting any capability token
+/// not in [`HEADER_NEGOTIABLE_CAPABILITIES`] so repeated headers cannot bypass validation or
+/// smuggle arbitrary capabilities to cells.
+pub fn merge_header_capabilities_all<'a>(
+    req: &mut StartRunRequest,
+    headers: impl IntoIterator<Item = &'a str>,
+) -> Result<(), &'static str> {
     check_capabilities(req)?;
-    let Some(raw) = header else {
-        return Ok(());
-    };
-    if raw.len() > MAX_CAPABILITIES_HEADER_BYTES {
-        return Err("capability header too long");
-    }
+    let mut total_bytes = 0usize;
     let mut header_tokens = 0usize;
     let mut add_optional_max_turns = false;
-    for part in raw.split(',') {
-        let cap = part.trim();
-        if cap.is_empty() {
-            continue;
+    for raw in headers {
+        total_bytes = total_bytes.saturating_add(raw.len());
+        if total_bytes > MAX_CAPABILITIES_HEADER_BYTES {
+            return Err("capability header too long");
         }
-        header_tokens += 1;
-        if header_tokens > limits::MAX_CAPABILITIES {
-            return Err("too many capabilities");
-        }
-        if cap.chars().count() > limits::MAX_CAPABILITY_CHARS {
-            return Err("capability too long");
-        }
-        if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
-            return Err("unsupported capability in x-tamma-client-capabilities header");
-        }
-        if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
-            add_optional_max_turns = true;
+        for part in raw.split(',') {
+            let cap = part.trim();
+            if cap.is_empty() {
+                continue;
+            }
+            header_tokens += 1;
+            if header_tokens > limits::MAX_CAPABILITIES {
+                return Err("too many capabilities");
+            }
+            if cap.chars().count() > limits::MAX_CAPABILITY_CHARS {
+                return Err("capability too long");
+            }
+            if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
+                return Err("unsupported capability in x-tamma-client-capabilities header");
+            }
+            if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
+                add_optional_max_turns = true;
+            }
         }
     }
     if add_optional_max_turns {
