@@ -19,6 +19,12 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const PROTOCOL_VERSION_V2: &str = "v2";
 /// Optional request header allowing clients to negotiate protocol version (`v1` | `v2`).
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
+/// Optional comma-separated request header advertising client capabilities
+/// (e.g. `optional_max_turns`) on `POST /v1/workflows/start` and
+/// `POST /v1/lite/workflows/start`. Using a header keeps plain v1 start bodies
+/// compatible with strict v1-only servers while allowing new Desktop clients to
+/// advertise capabilities on every start (Full and Lite, including chat).
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -303,6 +309,31 @@ pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 /// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].
 pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
+}
+
+/// Merge comma-separated capability tokens from [`CLIENT_CAPABILITIES_HEADER`]
+/// into `req.capabilities` (deduplicated). Bounded afterwards by
+/// [`check_capabilities`].
+pub fn merge_header_capabilities(req: &mut StartRunRequest, header: Option<&str>) {
+    let Some(raw) = header else {
+        return;
+    };
+    let mut added: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let cap = part.trim();
+        if !cap.is_empty() && !added.iter().any(|existing| existing == cap) {
+            added.push(cap.to_string());
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let caps = req.capabilities.get_or_insert_with(Vec::new);
+    for cap in added {
+        if !caps.iter().any(|existing| existing == &cap) {
+            caps.push(cap);
+        }
+    }
 }
 
 /// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most

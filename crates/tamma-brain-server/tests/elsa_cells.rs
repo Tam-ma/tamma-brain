@@ -3220,16 +3220,21 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         next.body
     );
 
-    // 2) New Desktop client on plain v1 start (no `protocol_version`, declares `optional_max_turns`):
-    //    gateway omits `max_turns` on both `start` and `next_step`.
+    // 2) New Desktop client on plain v1 start (no `protocol_version` and no `capabilities` in body,
+    //    advertising `optional_max_turns` via `x-tamma-client-capabilities` header, exactly as
+    //    plain `run_start` / `run_from_chat` do): gateway omits `max_turns` on both `start` and
+    //    `next_step`.
     let new_v1_start = owner
-        .post(
+        .post_with_headers(
             "/v1/workflows/start",
             json!({
                 "workflow_id": "single-issue-cycle",
                 "issue": issue(),
-                "capabilities": ["optional_max_turns"],
             }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", "optional_max_turns"),
+            ],
         )
         .await;
     assert_eq!(new_v1_start.status, StatusCode::OK, "{}", new_v1_start.body);
@@ -3237,7 +3242,7 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         new_v1_start.body["directive"]["exact_calls"][0]
             .get("max_turns")
             .is_none(),
-        "plain v1 new client must receive omitted max_turns: {}",
+        "plain header-advertised new client must receive omitted max_turns: {}",
         new_v1_start.body
     );
     let mut new_v1_cur = Cursor::from_start(&new_v1_start);
@@ -3247,7 +3252,7 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         next_v1.body["decision"]["body"]["exact_calls"][0]
             .get("max_turns")
             .is_none(),
-        "plain v1 new client next_step must omit max_turns: {}",
+        "plain header-advertised new client next_step must omit max_turns: {}",
         next_v1.body
     );
 

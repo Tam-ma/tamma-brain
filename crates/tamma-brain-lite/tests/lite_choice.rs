@@ -135,3 +135,47 @@ fn an_unbound_proof_from_an_unknown_device_is_refused() {
     assert_eq!(r.status, 401, "{}", r.body);
     assert_eq!(b.post(LITE_START_PATH, start_body()).status, 200);
 }
+
+#[test]
+fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::with_tier(&t, k, "tenant-cap", "seat-cap", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&s).status, 201);
+
+    // Plain v1 body (no `protocol_version`, no `capabilities`) + headers as sent by Desktop:
+    let plain_body = json!({"workflow_id": "issue-to-pr", "issue": issue()});
+    let mut req = s.request(LITE_START_PATH, &plain_body);
+    req.headers
+        .push(("x-tamma-protocol-version".into(), "v2".into()));
+    req.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into(),
+    ));
+    let r = to_resp(t.send(req));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let calls = r.body["directive"]["exact_calls"]
+        .as_array()
+        .expect("calls");
+    assert!(
+        calls.iter().all(|c| c.get("max_turns").is_none()),
+        "header-advertised optional_max_turns on Lite must omit max_turns: {}",
+        r.body
+    );
+
+    // Without the capability header or body capability, old Lite client (sending only v2 header)
+    // still gets stage-specific fallback (clarify -> 8):
+    let mut req_old = s.request(LITE_START_PATH, &plain_body);
+    req_old
+        .headers
+        .push(("x-tamma-protocol-version".into(), "v2".into()));
+    let r_old = to_resp(t.send(req_old));
+    assert_eq!(r_old.status, 200, "{}", r_old.body);
+    assert_eq!(r_old.body["directive"]["stage_id"], "clarify");
+    assert_eq!(
+        r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
+        Some(8),
+        "old Lite client must receive historical clarify budget (8): {}",
+        r_old.body
+    );
+}

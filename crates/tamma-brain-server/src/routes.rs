@@ -23,8 +23,8 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
     EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -564,6 +564,12 @@ async fn start_run(
             );
         }
     }
+    tamma_brain_protocol::merge_header_capabilities(
+        &mut req,
+        headers
+            .get(CLIENT_CAPABILITIES_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    );
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {
