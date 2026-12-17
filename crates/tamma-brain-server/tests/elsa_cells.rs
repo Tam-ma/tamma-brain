@@ -3185,7 +3185,8 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
             .await;
 
     // 1) Old Desktop client (omits `optional_max_turns` capability): Elsa cell returns
-    //    `max_turns: None`, gateway materializes legacy default `40` on `start` AND `next_step`.
+    //    `max_turns: None`, gateway materializes the historical stage budget (`plan` -> 24,
+    //    `implement` -> 60) on `start` AND `next_step`.
     let old_start = owner
         .post(
             "/v1/workflows/start",
@@ -3198,26 +3199,59 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         )
         .await;
     assert_eq!(old_start.status, StatusCode::OK, "{}", old_start.body);
+    assert_eq!(old_start.body["directive"]["stage_id"], "plan");
     let old_calls = old_start.body["directive"]["exact_calls"]
         .as_array()
         .expect("exact_calls");
     assert_eq!(
         old_calls[0]["max_turns"].as_u64(),
-        Some(40),
-        "old client must receive numeric max_turns from Full Brain directives: {}",
+        Some(24),
+        "old client on plan stage must receive historical plan budget (24): {}",
         old_start.body
     );
     let mut old_cur = Cursor::from_start(&old_start);
     let (kind, next) = old_cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["stage_id"], "implement");
     assert_eq!(
         next.body["decision"]["body"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(40),
-        "old client next_step must keep numeric max_turns: {}",
+        Some(60),
+        "old client on implement stage must receive historical implement budget (60): {}",
         next.body
     );
 
-    // 2) New Desktop client (declares `optional_max_turns`): gateway omits `max_turns` on both
+    // 2) New Desktop client on plain v1 start (no `protocol_version`, declares `optional_max_turns`):
+    //    gateway omits `max_turns` on both `start` and `next_step`.
+    let new_v1_start = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+                "capabilities": ["optional_max_turns"],
+            }),
+        )
+        .await;
+    assert_eq!(new_v1_start.status, StatusCode::OK, "{}", new_v1_start.body);
+    assert!(
+        new_v1_start.body["directive"]["exact_calls"][0]
+            .get("max_turns")
+            .is_none(),
+        "plain v1 new client must receive omitted max_turns: {}",
+        new_v1_start.body
+    );
+    let mut new_v1_cur = Cursor::from_start(&new_v1_start);
+    let (kind, next_v1) = new_v1_cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next_v1.body);
+    assert!(
+        next_v1.body["decision"]["body"]["exact_calls"][0]
+            .get("max_turns")
+            .is_none(),
+        "plain v1 new client next_step must omit max_turns: {}",
+        next_v1.body
+    );
+
+    // 3) New Desktop client on v2 (declares `optional_max_turns`): gateway omits `max_turns` on both
     //    `start` and `next_step` (never silently re-imposing a turn limit).
     let new_start = owner
         .post(

@@ -2238,20 +2238,17 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             NOW,
         )
         .expect("old client start");
+    assert_eq!(old_start.directive.stage_id, "clarify");
     let wire_old_start = serde_json::to_value(&old_start.directive.exact_calls).expect("ser");
     let decoded_old: Vec<StrictLegacyExactCall> =
         serde_json::from_value(wire_old_start).expect("old client strict decoder must succeed");
     assert!(
-        decoded_old.iter().any(|c| matches!(
-            c,
-            StrictLegacyExactCall::ProviderTurn {
-                max_turns: crate::engine::LEGACY_DEFAULT_MAX_TURNS,
-                ..
-            }
-        )),
-        "old client must receive legacy fallback max_turns"
+        decoded_old
+            .iter()
+            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 8, .. })),
+        "old client on clarify stage must receive historical clarify budget (8)"
     );
-    // In-flight token from that old client advancing to next_step also keeps legacy max_turns:
+    // In-flight token from that old client advancing to `plan` gets 24, then `implement` gets 60:
     let old_claims = e
         .open_bound(&auth(), &old_start.run_token, NOW + 1)
         .expect("open old token");
@@ -2263,19 +2260,98 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 run_token: old_start.run_token.clone(),
                 step_seq: old_start.directive.step_seq,
                 stage_id: old_start.directive.stage_id.clone(),
-                receipt: ok(&[DocumentKind::Plan]),
+                receipt: ok(&[DocumentKind::Summary]),
             },
             NOW + 2,
         )
-        .expect("old client next");
-    let Decision::Execute(old_next_dir) = old_next.response.decision else {
-        panic!("expected execute");
+        .expect("old client next -> plan");
+    let Decision::Execute(old_plan_dir) = old_next.response.decision else {
+        panic!("expected execute for plan");
     };
-    let wire_old_next = serde_json::to_value(&old_next_dir.exact_calls).expect("ser");
-    let _: Vec<StrictLegacyExactCall> = serde_json::from_value(wire_old_next)
-        .expect("in-flight old client token must still decode strictly on next_step");
+    assert_eq!(old_plan_dir.stage_id, "plan");
+    let wire_old_plan = serde_json::to_value(&old_plan_dir.exact_calls).expect("ser");
+    let decoded_old_plan: Vec<StrictLegacyExactCall> = serde_json::from_value(wire_old_plan)
+        .expect("in-flight old client token must still decode strictly on plan");
+    assert!(
+        decoded_old_plan
+            .iter()
+            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 24, .. })),
+        "old client on plan stage must receive historical plan budget (24)"
+    );
+    let old_plan_claims = e
+        .open_bound(&auth(), &old_next.response.run_token, NOW + 3)
+        .expect("open old plan token");
+    let old_impl = e
+        .advance(
+            old_plan_claims,
+            &NextStepRequest {
+                run_token: old_next.response.run_token.clone(),
+                step_seq: old_plan_dir.step_seq,
+                stage_id: old_plan_dir.stage_id.clone(),
+                receipt: ok(&[DocumentKind::Plan]),
+            },
+            NOW + 4,
+        )
+        .expect("old client next -> implement");
+    let Decision::Execute(old_impl_dir) = old_impl.response.decision else {
+        panic!("expected execute for implement");
+    };
+    assert_eq!(old_impl_dir.stage_id, "implement");
+    let wire_old_impl = serde_json::to_value(&old_impl_dir.exact_calls).expect("ser");
+    let decoded_old_impl: Vec<StrictLegacyExactCall> = serde_json::from_value(wire_old_impl)
+        .expect("in-flight old client token must still decode strictly on implement");
+    assert!(
+        decoded_old_impl
+            .iter()
+            .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 60, .. })),
+        "old client on implement stage must receive historical implement budget (60)"
+    );
 
-    // 2) New client (declaring `optional_max_turns`) receives omitted `max_turns` (no cap):
+    // Stage-specific legacy table check for core stages:
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("plan"), 24);
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("review"), 24);
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("tests"), 40);
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("red"), 40);
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("implement"), 60);
+    assert_eq!(crate::engine::legacy_max_turns_for_stage("green"), 60);
+    assert_eq!(
+        crate::engine::legacy_max_turns_for_stage("unknown-future-stage"),
+        crate::engine::LEGACY_DEFAULT_MAX_TURNS
+    );
+
+    // 2) New client (declaring `optional_max_turns` on plain v1 — no protocol_version) receives omitted `max_turns`:
+    let new_v1_start = e
+        .start_run(
+            &auth(),
+            &StartRunRequest {
+                workflow_id: "issue-to-pr".into(),
+                issue: IssueContext {
+                    title: "New v1 client".into(),
+                    summary: "No cap on plain v1 start".into(),
+                    labels: vec![],
+                    language: None,
+                },
+                client_request_id: None,
+                protocol_version: None,
+                run_context: None,
+                capabilities: Some(vec![
+                    tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into()
+                ]),
+            },
+            NOW,
+        )
+        .expect("new v1 client start");
+    let wire_new_v1 = serde_json::to_value(&new_v1_start.directive.exact_calls).expect("ser");
+    assert!(
+        wire_new_v1
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|c| c.get("max_turns").is_none()),
+        "plain v1 client declaring optional_max_turns must omit max_turns: {wire_new_v1}"
+    );
+
+    // 3) New client (declaring `optional_max_turns` on v2) receives omitted `max_turns` (no cap):
     let new_start = e
         .start_run(
             &auth(),

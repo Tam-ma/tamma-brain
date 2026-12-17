@@ -1492,9 +1492,47 @@ pub struct DirectiveParts<'a> {
 
 /// Wire fallback for older Desktop clients (and in-flight runs started before
 /// `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn` decoder
-/// requires an integer `max_turns` field. New clients declaring
-/// `optional_max_turns` receive `None` (field omitted on the wire).
+/// Fallback turn limit materialized ONLY for legacy clients that did not
+/// declare the `optional_max_turns` capability when a stage has no specific
+/// historical budget. New clients declaring `optional_max_turns` receive
+/// `None` (field omitted on the wire).
 pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
+
+/// Historical per-stage `max_turns` fallback for legacy Desktop clients that
+/// require an integer `max_turns` field on `ExactCall::ProviderTurn`.
+///
+/// Only invoked when `!claims.optional_max_turns` and the backend emitted
+/// `max_turns: None`. New clients never receive these numbers.
+pub fn legacy_max_turns_for_stage(stage_id: &str) -> u16 {
+    let normalized = stage_id.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "plan" | "design" | "review" | "self_review" | "self-review" | "hypothesize"
+        | "context" | "triage.context" | "accept" | "verify" => 24,
+        "red" | "tests" | "test" | "refactor" | "reproduce" | "experiment" | "sync" | "repair"
+        | "revise" => 40,
+        "green" | "implement" | "implement_fix" | "fix" => 60,
+        "red_review" | "red-review" | "root_cause_review" | "requirements.write" | "write"
+        | "draft" => 16,
+        "gather" | "instrument" => 32,
+        "intake" | "root_cause" => 12,
+        "clarify"
+        | "requirements.assess"
+        | "requirements.ask"
+        | "requirements.incorporate"
+        | "assess"
+        | "ask"
+        | "incorporate"
+        | "score"
+        | "fold"
+        | "criteria"
+        | "settle"
+        | "settle.team"
+        | "settle.orchestrator"
+        | "review.settle"
+        | "review.settle.orchestrator" => 8,
+        _ => LEGACY_DEFAULT_MAX_TURNS,
+    }
+}
 
 /// The single path every directive takes to the client, whichever backend
 /// produced it: append the per-seat watermark, materialize a wire-compatible
@@ -1522,6 +1560,7 @@ pub fn finalize_directive(
     let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
         exact_calls.to_vec()
     } else {
+        let fallback = legacy_max_turns_for_stage(stage_id);
         exact_calls
             .iter()
             .cloned()
@@ -1535,7 +1574,7 @@ pub fn finalize_directive(
                     role,
                     tier,
                     allowed_tools,
-                    max_turns: Some(LEGACY_DEFAULT_MAX_TURNS),
+                    max_turns: Some(fallback),
                 },
                 other => other,
             })
