@@ -250,7 +250,7 @@ fn step(stage: &str, title: &str) -> InternalStep {
             role: Role::Implementer,
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
-            max_turns: 8,
+            max_turns: None,
         }],
         max_retries: 2,
     }

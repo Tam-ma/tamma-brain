@@ -392,12 +392,13 @@ pub struct StepDirective {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExactCall {
     /// One model conversation as `role` on a `tier` model, restricted to the
-    /// listed tools and turn budget.
+    /// listed tools and optional turn budget.
     ProviderTurn {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
     },
     /// Run a verification gate; every listed check must be reported.
     VerifyGate {

@@ -782,7 +782,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
                 max_turns,
                 ..
             } => {
-                (1..=500).contains(max_turns)
+                max_turns.map_or(true, |n| (1..=500).contains(&n))
                     && allowed_tools.len() <= 64
                     && allowed_tools.iter().all(|t| valid_token(t))
             }
@@ -822,7 +822,7 @@ fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
             role: s.role,
             tier: s.tier,
             allowed_tools: tools.iter().map(|t| t.to_string()).collect(),
-            max_turns: 40,
+            max_turns: None,
         });
     }
     if s.kind == StageKind::Verify {
@@ -1518,10 +1518,30 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["spawn"] =
             serde_json::json!([{"workflow_id": "subtask", "role": "implementer", "label": "x"}]))
         .is_err());
-        // Invalid exact call.
+        // Invalid exact call (explicit 0 is still rejected; omitted max_turns is valid).
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": [], "max_turns": 0}]))
         .is_err());
+        assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
+            serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
+        .is_ok());
+        // Reference packs carry no fixed turn budgets (no turn limits from the start).
+        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON] {
+            let compiled = CompiledPack::compile(pack_json, &|_| None).expect("compile");
+            for wf in compiled.workflows.values() {
+                for stage in &wf.stages {
+                    for call in &stage.exact_calls {
+                        if let ExactCall::ProviderTurn { max_turns, .. } = call {
+                            assert_eq!(
+                                *max_turns, None,
+                                "reference pack stage {} should not fix max_turns",
+                                stage.stage_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Mutate the 1.0.0 pack (it still carries the fan-out and recursion flows).
