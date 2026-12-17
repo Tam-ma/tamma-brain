@@ -3307,3 +3307,130 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
     assert!(wait2.get("assumed").is_none(), "{wait2}");
     assert!(wait2.get("assumption_reason").is_none(), "{wait2}");
 }
+
+#[tokio::test]
+async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collision() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let approve_wait = || {
+        InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            wait_id: "wait-approve-1".into(),
+            stage_id: "approve".into(),
+            kind: HumanWaitKind::PlanDecision,
+            reason_code: Some("requirements_review".into()),
+            question: "Approve these requirements, or ask for a change.".into(),
+            options: vec![
+                WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                },
+                WaitOption {
+                    id: "change".into(),
+                    label: "Ask for a change".into(),
+                },
+            ],
+            action_key: Some("doc.accept.acceptance_criteria".into()),
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: Some(0),
+            questions: None,
+        })
+    };
+
+    // Run 1 approves `wait-approve-1` with a wait-only client_request_id (as older clients sent).
+    let start1 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-run-1",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(start1.status, StatusCode::OK, "{}", start1.body);
+    let mut cur1 = Cursor::from_start(&start1);
+    cell.next_step_with(approve_wait());
+    let (kind1, next1) = cur1.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind1, "await_human", "{}", next1.body);
+
+    let resp1 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur1.run_token,
+                "wait_id": "wait-approve-1",
+                "choice": "approve",
+                "answered_by": "auto",
+                "client_request_id": "wait-approve-1:approve"
+            }),
+        )
+        .await;
+    assert_eq!(resp1.status, StatusCode::OK, "{}", resp1.body);
+    assert_eq!(resp1.body["decision"]["kind"], "execute", "{}", resp1.body);
+
+    // Run 2 immediately follows on the same seat with the same wait_id AND same client_request_id.
+    let start2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-run-2",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(start2.status, StatusCode::OK, "{}", start2.body);
+    let mut cur2 = Cursor::from_start(&start2);
+    cell.next_step_with(approve_wait());
+    let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind2, "await_human", "{}", next2.body);
+
+    let req2 = json!({
+        "run_token": cur2.run_token,
+        "wait_id": "wait-approve-1",
+        "choice": "approve",
+        "answered_by": "auto",
+        "client_request_id": "wait-approve-1:approve"
+    });
+    let resp2 = owner.post("/v1/workflows/respond", req2.clone()).await;
+    assert_eq!(resp2.status, StatusCode::OK, "{}", resp2.body);
+    assert_eq!(resp2.body["decision"]["kind"], "execute", "{}", resp2.body);
+
+    // Same-run replay still hits the idempotency cache.
+    let replay2 = owner.post("/v1/workflows/respond", req2).await;
+    assert_eq!(replay2.status, StatusCode::OK, "{}", replay2.body);
+    assert_eq!(replay2.body, resp2.body);
+
+    // Same-run reuse of the same client_request_id with a different choice still conflicts.
+    let conflict2 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur2.run_token,
+                "wait_id": "wait-approve-1",
+                "choice": "change",
+                "answered_by": "user",
+                "client_request_id": "wait-approve-1:approve"
+            }),
+        )
+        .await;
+    assert_eq!(conflict2.status, StatusCode::CONFLICT, "{}", conflict2.body);
+}

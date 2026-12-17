@@ -753,16 +753,37 @@ async fn respond(
     let now = st.now();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
+    if let Some(cid) = &req.client_request_id {
+        if cid.is_empty() || cid.len() > 128 {
+            return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+        }
+    }
+    let claims_res =
+        st.engine
+            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms());
+    let claims = match claims_res {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
+                signal(&st, &seat, Signal::InvalidToken, now)?;
+            }
+            return Err(e.into());
+        }
+    };
     let cid_idem = match &req.client_request_id {
         Some(cid) => {
-            if cid.is_empty() || cid.len() > 128 {
-                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
-            }
+            // Scope respond idempotency per run as well as per seat so two runs on the same
+            // seat whose waits share a local wait_id (e.g. `wait-approve-1`) never collide.
             let scope_full = sha256(&[
                 ctx.tenant_id.as_bytes(),
                 b"\0",
                 ctx.seat_id.as_bytes(),
                 b"\0respond\0",
+                claims.run_id.as_bytes(),
+                b"\0",
                 cid.as_bytes(),
             ]);
             let mut scope = [0u8; 16];
@@ -787,21 +808,6 @@ async fn respond(
             }
         }
         None => None,
-    };
-    let claims_res =
-        st.engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms());
-    let claims = match claims_res {
-        Ok(c) => c,
-        Err(e) => {
-            if matches!(
-                e,
-                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
-            ) {
-                signal(&st, &seat, Signal::InvalidToken, now)?;
-            }
-            return Err(e.into());
-        }
     };
     let step_seq = claims.step_seq;
     let key = IdemKey {

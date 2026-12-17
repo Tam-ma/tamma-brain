@@ -88,16 +88,32 @@ fn encode<T: serde::Serialize>(v: &T) -> CoreResult<Vec<u8>> {
 }
 
 fn cid_scope(ctx: &AuthContext, sep: &[u8], cid: &str) -> CoreResult<[u8; 16]> {
+    cid_scope_parts(ctx, sep, &[], cid)
+}
+
+fn cid_scope_parts(ctx: &AuthContext, sep: &[u8], extra: &[u8], cid: &str) -> CoreResult<[u8; 16]> {
     if cid.is_empty() || cid.len() > 128 {
         return Err(CoreError::BadRequest("invalid client_request_id".into()));
     }
-    let full = sha256(&[
-        ctx.tenant_id.as_bytes(),
-        b"\0",
-        ctx.seat_id.as_bytes(),
-        sep,
-        cid.as_bytes(),
-    ]);
+    let full = if extra.is_empty() {
+        sha256(&[
+            ctx.tenant_id.as_bytes(),
+            b"\0",
+            ctx.seat_id.as_bytes(),
+            sep,
+            cid.as_bytes(),
+        ])
+    } else {
+        sha256(&[
+            ctx.tenant_id.as_bytes(),
+            b"\0",
+            ctx.seat_id.as_bytes(),
+            sep,
+            extra,
+            b"\0",
+            cid.as_bytes(),
+        ])
+    };
     let mut scope = [0u8; 16];
     scope.copy_from_slice(&full[..16]);
     Ok(scope)
@@ -642,10 +658,16 @@ impl<S: SeatStorage> SeatService<S> {
         let seat = ctx.seat_key();
         let body: RespondRequest = parse(&req.body)?;
         let fp = sha256(&[&encode(&body)?]);
+        if let Some(cid) = &body.client_request_id {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()));
+            }
+        }
+        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
         let cid_key = match &body.client_request_id {
             Some(cid) => {
                 let key = IdemKey {
-                    scope: cid_scope(&ctx, b"\0respond\0", cid)?,
+                    scope: cid_scope_parts(&ctx, b"\0respond\0", claims.run_id.as_bytes(), cid)?,
                     step_seq: 0,
                     op: Op::Respond,
                 };
@@ -661,7 +683,6 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
-        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
         let step_seq = claims.step_seq;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
