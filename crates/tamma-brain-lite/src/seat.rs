@@ -663,7 +663,24 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(CoreError::BadRequest("invalid client_request_id".into()));
             }
         }
-        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
+        let claims = match packs
+            .engine
+            .open_bound_unchecked_expiry(&ctx, &body.run_token)
+        {
+            Ok(c) => {
+                if c.cell.is_some() {
+                    return Err(CoreError::InvalidRunToken);
+                }
+                c
+            }
+            Err(e) => {
+                if token_error(&e) {
+                    self.signal(&seat, Signal::InvalidToken, now)?;
+                }
+                return Err(e);
+            }
+        };
+        let mut cid_conflict = false;
         let cid_key = match &body.client_request_id {
             Some(cid) => {
                 let key = IdemKey {
@@ -674,9 +691,8 @@ impl<S: SeatStorage> SeatService<S> {
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
                     IdemOutcome::Conflict => {
-                        return Err(CoreError::Conflict(
-                            "client_request_id reused with a different request",
-                        ))
+                        cid_conflict = true;
+                        None
                     }
                     IdemOutcome::Miss => Some(key),
                 }
@@ -689,15 +705,26 @@ impl<S: SeatStorage> SeatService<S> {
             step_seq,
             op: Op::Respond,
         };
+        let mut wait_conflict = false;
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
             IdemOutcome::Conflict => {
-                self.signal(&seat, Signal::OutOfOrder, now)?;
-                return Err(CoreError::Conflict(
-                    "a different response was already submitted for this wait",
-                ));
+                wait_conflict = true;
             }
             IdemOutcome::Miss => {}
+        }
+        // Anything that was not a cached replay must still pass the token expiry check.
+        tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, RETENTION_MS)?;
+        if cid_conflict {
+            return Err(CoreError::Conflict(
+                "client_request_id reused with a different request",
+            ));
+        }
+        if wait_conflict {
+            self.signal(&seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(
+                "a different response was already submitted for this wait",
+            ));
         }
         if self
             .idem

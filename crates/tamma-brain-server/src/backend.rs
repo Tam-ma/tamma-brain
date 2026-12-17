@@ -485,6 +485,19 @@ struct CellErrorCodeBody {
     code: Option<String>,
 }
 
+async fn read_cell_error_code(resp: &mut reqwest::Response) -> Option<String> {
+    let mut err_buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if err_buf.len() + chunk.len() > 4096 {
+            break;
+        }
+        err_buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
+        .ok()
+        .and_then(|b| b.error.or(b.code))
+}
+
 /// A `run_context` the cell echoed, or nothing if it is out of bounds.
 fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
     c.filter(RunContext::is_bounded)
@@ -729,24 +742,17 @@ impl ElsaCellBackend {
         let status = resp.status().as_u16();
         match status {
             200..=299 => {}
-            400 => return Err(CoreError::BadRequest("rejected by workflow cell".into())),
+            400 => {
+                let detail = read_cell_error_code(&mut resp)
+                    .await
+                    .filter(|c| is_valid_id(c))
+                    .unwrap_or_else(|| "rejected by workflow cell".into());
+                return Err(CoreError::BadRequest(detail));
+            }
             404 => {
                 // Distinguish retention-pruned / missing instances (`unknown_instance`)
                 // from unknown workflow ids so clients can restart cleanly.
-                let mut err_buf = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if err_buf.len() + chunk.len() > 4096 {
-                        break;
-                    }
-                    err_buf.extend_from_slice(&chunk);
-                }
-                if serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
-                    .ok()
-                    .is_some_and(|b| {
-                        b.error.as_deref() == Some("unknown_instance")
-                            || b.code.as_deref() == Some("unknown_instance")
-                    })
-                {
+                if read_cell_error_code(&mut resp).await.as_deref() == Some("unknown_instance") {
                     return Err(CoreError::UnknownInstance);
                 }
                 return Err(CoreError::NotFound("workflow".into()));

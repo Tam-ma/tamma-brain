@@ -3434,3 +3434,112 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
         .await;
     assert_eq!(conflict2.status, StatusCode::CONFLICT, "{}", conflict2.body);
 }
+
+#[tokio::test]
+async fn cell_400_error_code_passes_through_on_respond() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-400",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-ask-1".into(),
+        stage_id: "ask".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("clarifying_questions".into()),
+        question: "Answer the questions.".into(),
+        options: vec![
+            WaitOption {
+                id: "answer".into(),
+                label: "Answer".into(),
+            },
+            WaitOption {
+                id: "proceed".into(),
+                label: "Proceed".into(),
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+
+    // Valid cell error code (`proceed_requires_user`) passes through in the 400 error message.
+    cell.fail_next_with_error(400, "proceed_requires_user");
+    let rejected = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-auto-proceed"
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rejected.body
+    );
+    assert_eq!(rejected.body["code"], "bad_request", "{}", rejected.body);
+    assert!(
+        rejected.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("proceed_requires_user")),
+        "expected proceed_requires_user in message: {}",
+        rejected.body
+    );
+
+    // Free-form / unsafe cell error text never leaks through: falls back to generic message.
+    cell.fail_next_with_error(400, "secret details with spaces");
+    let sanitized = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-unsafe-error"
+            }),
+        )
+        .await;
+    assert_eq!(
+        sanitized.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        sanitized.body
+    );
+    assert_eq!(
+        sanitized.body["message"], "bad request: rejected by workflow cell",
+        "{}",
+        sanitized.body
+    );
+}

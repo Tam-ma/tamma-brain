@@ -108,6 +108,8 @@ struct Inner {
     instances: Mutex<HashMap<String, Instance>>,
     /// When non-zero, the next request returns this status.
     fail_with: AtomicU16,
+    /// When set, the next request returns `(status, {"error": code})`.
+    fail_error: Mutex<Option<(u16, String)>>,
     /// When set, the next owner cancel answers with this decision.
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
@@ -137,6 +139,7 @@ impl MockCell {
             seq: AtomicU64::new(0),
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
+            fail_error: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             busy: AtomicU32::new(0),
@@ -187,6 +190,10 @@ impl MockCell {
 
     pub fn fail_next_with(&self, status: u16) {
         self.inner.fail_with.store(status, Ordering::Relaxed);
+    }
+
+    pub fn fail_next_with_error(&self, status: u16, error: &str) {
+        *self.inner.fail_error.lock().expect("lock") = Some((status, error.to_string()));
     }
 
     /// The next owner cancel answers with `decision` (a run that already
@@ -314,6 +321,15 @@ fn record<T: serde::Serialize>(
         tenant_id: tenant.into(),
         body: serde_json::to_value(req).unwrap_or(Value::Null),
     });
+    if let Some((code, error)) = inner.fail_error.lock().expect("lock").take() {
+        return Some(
+            (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(json!({ "error": error })),
+            )
+                .into_response(),
+        );
+    }
     match inner.fail_with.swap(0, Ordering::Relaxed) {
         0 => None,
         code => Some(

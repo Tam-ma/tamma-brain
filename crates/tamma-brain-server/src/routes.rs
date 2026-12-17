@@ -758,9 +758,7 @@ async fn respond(
             return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
         }
     }
-    let claims_res =
-        st.engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms());
+    let claims_res = st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token);
     let claims = match claims_res {
         Ok(c) => c,
         Err(e) => {
@@ -773,6 +771,7 @@ async fn respond(
             return Err(e.into());
         }
     };
+    let mut cid_conflict = false;
     let cid_idem = match &req.client_request_id {
         Some(cid) => {
             // Scope respond idempotency per run as well as per seat so two runs on the same
@@ -799,10 +798,8 @@ async fn respond(
                     return Ok(json_bytes(body, true));
                 }
                 IdemOutcome::Conflict => {
-                    return Err(CoreError::Conflict(
-                        "client_request_id reused with a different request",
-                    )
-                    .into());
+                    cid_conflict = true;
+                    None
                 }
                 IdemOutcome::Miss => Some(key),
             }
@@ -815,19 +812,30 @@ async fn respond(
         step_seq,
         op: Op::Respond,
     };
+    let mut wait_conflict = false;
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
             return Ok(json_bytes(body, true));
         }
         IdemOutcome::Conflict => {
-            signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::Conflict(
-                "a different response was already submitted for this wait",
-            )
-            .into());
+            wait_conflict = true;
         }
         IdemOutcome::Miss => {}
+    }
+    // Anything that was not a cached replay must still pass the token expiry check.
+    tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, st.backend.run_ttl_ms())?;
+    if cid_conflict {
+        return Err(
+            CoreError::Conflict("client_request_id reused with a different request").into(),
+        );
+    }
+    if wait_conflict {
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::Conflict(
+            "a different response was already submitted for this wait",
+        )
+        .into());
     }
     if st
         .idem
