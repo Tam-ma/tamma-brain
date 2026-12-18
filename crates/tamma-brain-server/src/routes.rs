@@ -753,16 +753,36 @@ async fn respond(
     let now = st.now();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
+    if let Some(cid) = &req.client_request_id {
+        if cid.is_empty() || cid.len() > 128 {
+            return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+        }
+    }
+    let claims_res = st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token);
+    let claims = match claims_res {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
+                signal(&st, &seat, Signal::InvalidToken, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let mut cid_conflict = false;
     let cid_idem = match &req.client_request_id {
         Some(cid) => {
-            if cid.is_empty() || cid.len() > 128 {
-                return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
-            }
+            // Scope respond idempotency per run as well as per seat so two runs on the same
+            // seat whose waits share a local wait_id (e.g. `wait-approve-1`) never collide.
             let scope_full = sha256(&[
                 ctx.tenant_id.as_bytes(),
                 b"\0",
                 ctx.seat_id.as_bytes(),
                 b"\0respond\0",
+                claims.run_id.as_bytes(),
+                b"\0",
                 cid.as_bytes(),
             ]);
             let mut scope = [0u8; 16];
@@ -778,30 +798,13 @@ async fn respond(
                     return Ok(json_bytes(body, true));
                 }
                 IdemOutcome::Conflict => {
-                    return Err(CoreError::Conflict(
-                        "client_request_id reused with a different request",
-                    )
-                    .into());
+                    cid_conflict = true;
+                    None
                 }
                 IdemOutcome::Miss => Some(key),
             }
         }
         None => None,
-    };
-    let claims_res =
-        st.engine
-            .open_bound_for_resume(&ctx, &req.run_token, now, st.backend.run_ttl_ms());
-    let claims = match claims_res {
-        Ok(c) => c,
-        Err(e) => {
-            if matches!(
-                e,
-                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
-            ) {
-                signal(&st, &seat, Signal::InvalidToken, now)?;
-            }
-            return Err(e.into());
-        }
     };
     let step_seq = claims.step_seq;
     let key = IdemKey {
@@ -809,19 +812,30 @@ async fn respond(
         step_seq,
         op: Op::Respond,
     };
+    let mut wait_conflict = false;
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
             return Ok(json_bytes(body, true));
         }
         IdemOutcome::Conflict => {
-            signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::Conflict(
-                "a different response was already submitted for this wait",
-            )
-            .into());
+            wait_conflict = true;
         }
         IdemOutcome::Miss => {}
+    }
+    // Anything that was not a cached replay must still pass the token expiry check.
+    tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, st.backend.run_ttl_ms())?;
+    if cid_conflict {
+        return Err(
+            CoreError::Conflict("client_request_id reused with a different request").into(),
+        );
+    }
+    if wait_conflict {
+        signal(&st, &seat, Signal::OutOfOrder, now)?;
+        return Err(CoreError::Conflict(
+            "a different response was already submitted for this wait",
+        )
+        .into());
     }
     if st
         .idem

@@ -88,16 +88,32 @@ fn encode<T: serde::Serialize>(v: &T) -> CoreResult<Vec<u8>> {
 }
 
 fn cid_scope(ctx: &AuthContext, sep: &[u8], cid: &str) -> CoreResult<[u8; 16]> {
+    cid_scope_parts(ctx, sep, &[], cid)
+}
+
+fn cid_scope_parts(ctx: &AuthContext, sep: &[u8], extra: &[u8], cid: &str) -> CoreResult<[u8; 16]> {
     if cid.is_empty() || cid.len() > 128 {
         return Err(CoreError::BadRequest("invalid client_request_id".into()));
     }
-    let full = sha256(&[
-        ctx.tenant_id.as_bytes(),
-        b"\0",
-        ctx.seat_id.as_bytes(),
-        sep,
-        cid.as_bytes(),
-    ]);
+    let full = if extra.is_empty() {
+        sha256(&[
+            ctx.tenant_id.as_bytes(),
+            b"\0",
+            ctx.seat_id.as_bytes(),
+            sep,
+            cid.as_bytes(),
+        ])
+    } else {
+        sha256(&[
+            ctx.tenant_id.as_bytes(),
+            b"\0",
+            ctx.seat_id.as_bytes(),
+            sep,
+            extra,
+            b"\0",
+            cid.as_bytes(),
+        ])
+    };
     let mut scope = [0u8; 16];
     scope.copy_from_slice(&full[..16]);
     Ok(scope)
@@ -642,41 +658,73 @@ impl<S: SeatStorage> SeatService<S> {
         let seat = ctx.seat_key();
         let body: RespondRequest = parse(&req.body)?;
         let fp = sha256(&[&encode(&body)?]);
+        if let Some(cid) = &body.client_request_id {
+            if cid.is_empty() || cid.len() > 128 {
+                return Err(CoreError::BadRequest("invalid client_request_id".into()));
+            }
+        }
+        let claims = match packs
+            .engine
+            .open_bound_unchecked_expiry(&ctx, &body.run_token)
+        {
+            Ok(c) => {
+                if c.cell.is_some() {
+                    return Err(CoreError::InvalidRunToken);
+                }
+                c
+            }
+            Err(e) => {
+                if token_error(&e) {
+                    self.signal(&seat, Signal::InvalidToken, now)?;
+                }
+                return Err(e);
+            }
+        };
+        let mut cid_conflict = false;
         let cid_key = match &body.client_request_id {
             Some(cid) => {
                 let key = IdemKey {
-                    scope: cid_scope(&ctx, b"\0respond\0", cid)?,
+                    scope: cid_scope_parts(&ctx, b"\0respond\0", claims.run_id.as_bytes(), cid)?,
                     step_seq: 0,
                     op: Op::Respond,
                 };
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
                     IdemOutcome::Conflict => {
-                        return Err(CoreError::Conflict(
-                            "client_request_id reused with a different request",
-                        ))
+                        cid_conflict = true;
+                        None
                     }
                     IdemOutcome::Miss => Some(key),
                 }
             }
             None => None,
         };
-        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
         let step_seq = claims.step_seq;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
             step_seq,
             op: Op::Respond,
         };
+        let mut wait_conflict = false;
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
             IdemOutcome::Conflict => {
-                self.signal(&seat, Signal::OutOfOrder, now)?;
-                return Err(CoreError::Conflict(
-                    "a different response was already submitted for this wait",
-                ));
+                wait_conflict = true;
             }
             IdemOutcome::Miss => {}
+        }
+        // Anything that was not a cached replay must still pass the token expiry check.
+        tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, RETENTION_MS)?;
+        if cid_conflict {
+            return Err(CoreError::Conflict(
+                "client_request_id reused with a different request",
+            ));
+        }
+        if wait_conflict {
+            self.signal(&seat, Signal::OutOfOrder, now)?;
+            return Err(CoreError::Conflict(
+                "a different response was already submitted for this wait",
+            ));
         }
         if self
             .idem

@@ -336,3 +336,55 @@ async fn failed_done_checks_at_delivery_go_back_to_repair() {
     }
     assert_eq!(run.stage, "push");
 }
+
+#[tokio::test]
+async fn respond_replay_after_token_expiry_returns_cached_response() {
+    use tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS;
+    use tamma_brain_protocol::SeatTier;
+
+    let h = Harness::new();
+    let mut c = h.client("tenant-a", "seat-1").await;
+    let mut run = at_push(&c).await;
+
+    let (k, r) = run.step(&c, action_receipt("push", "needs_approval")).await;
+    assert_eq!(k, "await_human", "{}", r.body);
+    let wait_id = r.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_string();
+
+    // Advance to 10 seconds before the run token's idle expiry window.
+    let window = h.state.backend.run_ttl_ms().min(DEFAULT_HIGH_WATER_TTL_MS);
+    h.advance(window - 10_000);
+    c.bearer = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
+
+    let body = json!({
+        "run_token": run.run_token,
+        "wait_id": wait_id,
+        "choice": "approve",
+        "answered_by": "user",
+        "client_request_id": "cid-before-expiry",
+    });
+    let first = c.respond(body.clone()).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["decision"]["kind"], "execute");
+
+    // Advance past the token's idle expiry (still within the 15-minute response cache).
+    h.advance(30_000);
+    let replay = c.respond(body).await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+    assert_eq!(replay.body, first.body);
+
+    // Anything that is not an identical cache hit is refused as expired.
+    let miss = c
+        .respond(json!({
+            "run_token": run.run_token,
+            "wait_id": wait_id,
+            "choice": "deny",
+            "answered_by": "user",
+            "client_request_id": "cid-before-expiry",
+        }))
+        .await;
+    assert_eq!(miss.status, StatusCode::UNAUTHORIZED, "{}", miss.body);
+    assert_eq!(miss.body["code"], "run_token_expired", "{}", miss.body);
+}

@@ -752,6 +752,10 @@ pub struct AwaitHumanDirective {
     pub options: Vec<WaitOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     pub expires_at_ms: u64,
     /// Questions to answer in one go (`desktop-requirements`). The answer goes
     /// back in `respond.answer`.
@@ -929,6 +933,12 @@ pub struct ActiveWait {
     pub options: Vec<WaitOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
 }
@@ -1677,6 +1687,10 @@ pub mod internal {
         pub options: Vec<WaitOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub action_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assumed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assumption_reason: Option<String>,
         /// `None` (or `0`): the wait has no deadline of its own and lasts
         /// until the run deadline.
         #[serde(default)]

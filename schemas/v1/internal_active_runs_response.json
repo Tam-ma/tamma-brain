@@ -356,6 +356,18 @@
             "null"
           ]
         },
+        "assumed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "assumption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "expires_at_ms": {
           "description": "`None` (or `0`): the wait has no deadline of its own and lasts until the run deadline.",
           "default": null,

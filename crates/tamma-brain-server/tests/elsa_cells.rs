@@ -2588,6 +2588,8 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             ],
             questions: None,
             action_key: None,
+            assumed: None,
+            assumption_reason: None,
             expires_at_ms: Some(0),
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3175,4 +3177,429 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         .await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
+#[tokio::test]
+async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-meta",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+
+    // Cell sends approve wait carrying action_key, assumed, and assumption_reason.
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-approve-1".into(),
+        stage_id: "approve".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: Some("requirements_review".into()),
+        question: "Approve these requirements, or ask for a change.".into(),
+        options: vec![
+            WaitOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+            },
+            WaitOption {
+                id: "change".into(),
+                label: "Ask for a change".into(),
+            },
+        ],
+        action_key: Some("doc.accept.acceptance_criteria".into()),
+        assumed: Some(true),
+        assumption_reason: Some("round_cap".into()),
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    let body = &next.body["decision"]["body"];
+    assert_eq!(body["action_key"], "doc.accept.acceptance_criteria");
+    assert_eq!(body["assumed"], true);
+    assert_eq!(body["assumption_reason"], "round_cap");
+
+    // `/v1/workflows/active` must preserve all three fields on the active wait.
+    let active = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-meta"}),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", active.body);
+    let wait = &runs[0]["wait"];
+    assert_eq!(wait["action_key"], "doc.accept.acceptance_criteria");
+    assert_eq!(wait["assumed"], true);
+    assert_eq!(wait["assumption_reason"], "round_cap");
+
+    // Old wait without any of the three fields still works and omits them on the wire.
+    let started2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-old",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
+    let mut cur2 = Cursor::from_start(&started2);
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-ask-1".into(),
+        stage_id: "ask".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("clarifying_questions".into()),
+        question: "Any questions?".into(),
+        options: vec![WaitOption {
+            id: "answer".into(),
+            label: "Answer".into(),
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+    let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind2, "await_human", "{}", next2.body);
+    let body2 = &next2.body["decision"]["body"];
+    assert!(body2.get("action_key").is_none(), "{body2}");
+    assert!(body2.get("assumed").is_none(), "{body2}");
+    assert!(body2.get("assumption_reason").is_none(), "{body2}");
+
+    let active2 = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-old"}),
+        )
+        .await;
+    assert_eq!(active2.status, StatusCode::OK, "{}", active2.body);
+    let wait2 = &active2.body["runs"][0]["wait"];
+    assert!(wait2.get("action_key").is_none(), "{wait2}");
+    assert!(wait2.get("assumed").is_none(), "{wait2}");
+    assert!(wait2.get("assumption_reason").is_none(), "{wait2}");
+}
+
+#[tokio::test]
+async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collision() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let approve_wait = || {
+        InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            wait_id: "wait-approve-1".into(),
+            stage_id: "approve".into(),
+            kind: HumanWaitKind::PlanDecision,
+            reason_code: Some("requirements_review".into()),
+            question: "Approve these requirements, or ask for a change.".into(),
+            options: vec![
+                WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                },
+                WaitOption {
+                    id: "change".into(),
+                    label: "Ask for a change".into(),
+                },
+            ],
+            action_key: Some("doc.accept.acceptance_criteria".into()),
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: Some(0),
+            questions: None,
+        })
+    };
+
+    // Run 1 approves `wait-approve-1` with a wait-only client_request_id (as older clients sent).
+    let start1 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-run-1",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(start1.status, StatusCode::OK, "{}", start1.body);
+    let mut cur1 = Cursor::from_start(&start1);
+    cell.next_step_with(approve_wait());
+    let (kind1, next1) = cur1.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind1, "await_human", "{}", next1.body);
+
+    let resp1 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur1.run_token,
+                "wait_id": "wait-approve-1",
+                "choice": "approve",
+                "answered_by": "auto",
+                "client_request_id": "wait-approve-1:approve"
+            }),
+        )
+        .await;
+    assert_eq!(resp1.status, StatusCode::OK, "{}", resp1.body);
+    assert_eq!(resp1.body["decision"]["kind"], "execute", "{}", resp1.body);
+
+    // Run 2 immediately follows on the same seat with the same wait_id AND same client_request_id.
+    let start2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-run-2",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(start2.status, StatusCode::OK, "{}", start2.body);
+    let mut cur2 = Cursor::from_start(&start2);
+    cell.next_step_with(approve_wait());
+    let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind2, "await_human", "{}", next2.body);
+
+    let req2 = json!({
+        "run_token": cur2.run_token,
+        "wait_id": "wait-approve-1",
+        "choice": "approve",
+        "answered_by": "auto",
+        "client_request_id": "wait-approve-1:approve"
+    });
+    let resp2 = owner.post("/v1/workflows/respond", req2.clone()).await;
+    assert_eq!(resp2.status, StatusCode::OK, "{}", resp2.body);
+    assert_eq!(resp2.body["decision"]["kind"], "execute", "{}", resp2.body);
+
+    // Same-run replay still hits the idempotency cache.
+    let replay2 = owner.post("/v1/workflows/respond", req2).await;
+    assert_eq!(replay2.status, StatusCode::OK, "{}", replay2.body);
+    assert_eq!(replay2.body, resp2.body);
+
+    // Same-run reuse of the same client_request_id with a different choice still conflicts.
+    let conflict2 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur2.run_token,
+                "wait_id": "wait-approve-1",
+                "choice": "change",
+                "answered_by": "user",
+                "client_request_id": "wait-approve-1:approve"
+            }),
+        )
+        .await;
+    assert_eq!(conflict2.status, StatusCode::CONFLICT, "{}", conflict2.body);
+}
+
+#[tokio::test]
+async fn cell_400_error_code_passes_through_on_respond() {
+    use tamma_brain_protocol::v1::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        HumanWaitKind, WaitOption,
+    };
+
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-a", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {
+                    "device_id": "dev-1",
+                    "thread_id": "thread-400",
+                    "origin": "chat"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-ask-1".into(),
+        stage_id: "ask".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("clarifying_questions".into()),
+        question: "Answer the questions.".into(),
+        options: vec![
+            WaitOption {
+                id: "answer".into(),
+                label: "Answer".into(),
+            },
+            WaitOption {
+                id: "proceed".into(),
+                label: "Proceed".into(),
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+    }));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+
+    // Valid cell error code (`proceed_requires_user`) passes through in the 400 error message.
+    cell.fail_next_with_error(400, "proceed_requires_user");
+    let rejected = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-auto-proceed"
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rejected.body
+    );
+    assert_eq!(rejected.body["code"], "bad_request", "{}", rejected.body);
+    assert!(
+        rejected.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("proceed_requires_user")),
+        "expected proceed_requires_user in message: {}",
+        rejected.body
+    );
+
+    // Free-form / unsafe cell error text never leaks through: falls back to generic message.
+    cell.fail_next_with_error(400, "secret details with spaces");
+    let sanitized = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-unsafe-error"
+            }),
+        )
+        .await;
+    assert_eq!(
+        sanitized.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        sanitized.body
+    );
+    assert_eq!(
+        sanitized.body["message"], "bad request: rejected by workflow cell",
+        "{}",
+        sanitized.body
+    );
+
+    // 400 with free-text `error` and structured `code`: `code` wins and passes through.
+    cell.fail_next_with_body(
+        400,
+        json!({"error": "Only the person may skip questions", "code": "proceed_requires_user"}),
+    );
+    let coded_400 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "proceed",
+                "answered_by": "auto",
+                "client_request_id": "cid-free-error-with-code"
+            }),
+        )
+        .await;
+    assert_eq!(
+        coded_400.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        coded_400.body
+    );
+    assert!(
+        coded_400.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("proceed_requires_user")),
+        "expected proceed_requires_user from code field: {}",
+        coded_400.body
+    );
+
+    // Legacy 404 with free-text `error` and `code: "unknown_instance"` still maps to unknown_instance.
+    cell.fail_next_with_body(
+        404,
+        json!({"error": "Instance missing", "code": "unknown_instance"}),
+    );
+    let legacy_404 = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": "wait-ask-1",
+                "choice": "answer",
+                "answered_by": "user",
+                "client_request_id": "cid-legacy-404"
+            }),
+        )
+        .await;
+    assert_eq!(
+        legacy_404.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        legacy_404.body
+    );
+    assert_eq!(
+        legacy_404.body["code"], "unknown_instance",
+        "{}",
+        legacy_404.body
+    );
 }

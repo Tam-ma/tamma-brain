@@ -455,6 +455,36 @@ impl Engine {
         Ok(c)
     }
 
+    /// Open a run token and verify its pool, seat, and device binding without
+    /// enforcing the idle expiry window. Callers MUST enforce
+    /// [`Self::check_resume_expiry`] for any request that is not served from the
+    /// idempotency cache.
+    pub fn open_bound_unchecked_expiry(
+        &self,
+        auth: &AuthContext,
+        sealed: &str,
+    ) -> CoreResult<RunClaims> {
+        let c = self.tokens.open_unchecked_expiry(sealed)?;
+        Self::check_binding(auth, &c)?;
+        Ok(c)
+    }
+
+    /// Enforce the stateless idle expiry window for a resume token opened with
+    /// [`Self::open_bound_unchecked_expiry`].
+    pub fn check_resume_expiry(c: &RunClaims, now_ms: u64, max_idle_ms: u64) -> CoreResult<()> {
+        if c.cell.is_none() && !c.is_terminal() {
+            let window = if max_idle_ms == 0 {
+                crate::store::DEFAULT_HIGH_WATER_TTL_MS
+            } else {
+                max_idle_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
+            };
+            if now_ms >= c.issued_at_ms.saturating_add(window) {
+                return Err(CoreError::RunTokenExpired);
+            }
+        }
+        Ok(())
+    }
+
     /// Open a run token for `respond`, `events`, or `cancel`.
     ///
     /// For stateless pack/Lite runs (`cell.is_none()`), non-terminal tokens
@@ -470,18 +500,8 @@ impl Engine {
         now_ms: u64,
         max_idle_ms: u64,
     ) -> CoreResult<RunClaims> {
-        let c = self.tokens.open_unchecked_expiry(sealed)?;
-        Self::check_binding(auth, &c)?;
-        if c.cell.is_none() && !c.is_terminal() {
-            let window = if max_idle_ms == 0 {
-                crate::store::DEFAULT_HIGH_WATER_TTL_MS
-            } else {
-                max_idle_ms.min(crate::store::DEFAULT_HIGH_WATER_TTL_MS)
-            };
-            if now_ms >= c.issued_at_ms.saturating_add(window) {
-                return Err(CoreError::RunTokenExpired);
-            }
-        }
+        let c = self.open_bound_unchecked_expiry(auth, sealed)?;
+        Self::check_resume_expiry(&c, now_ms, max_idle_ms)?;
         Ok(c)
     }
 
@@ -980,6 +1000,8 @@ impl Engine {
             question,
             options,
             action_key,
+            assumed: None,
+            assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
         };
         Ok(Advanced {
