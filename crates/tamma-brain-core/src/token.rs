@@ -29,15 +29,19 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// `total_steps` counter when `total_steps > u16::MAX`. v1, v2 and v3 tokens
 /// still decode so a rolling deploy does not strand in-flight runs.
 ///
-/// Tokens are sealed as v4 **only** when `total_steps > u16::MAX`, and as v3
-/// **only** when the v3 section is non-empty (a pack v2 run with a pending wait
-/// or recorded decisions). Everything else — every normal v1 run and every
-/// Elsa-cell token up to 65,535 steps — is still sealed as v2, so gateways from
-/// before this format remain able to read them during a rolling deploy.
 /// v5 appends a `u8` client-capability flag (`optional_max_turns`) after v4's
-/// `total_steps` when the client declared `optional_max_turns`. v1–v4 tokens
-/// decode with `optional_max_turns = false` so in-flight runs from older
-/// Desktop clients keep receiving the legacy wire `max_turns`.
+/// `total_steps`. v1–v4 tokens decode with `optional_max_turns = false` so
+/// in-flight runs from older Desktop clients keep receiving the legacy wire
+/// `max_turns`.
+///
+/// Tokens are sealed as v5 whenever the client declared `optional_max_turns`
+/// (any run, normal or not), as v4 when `total_steps > u16::MAX`, and as v3
+/// when the v3 section is non-empty (a pack v2 run with a pending wait or
+/// recorded decisions). Everything else is sealed as v2.
+///
+/// Gateways from before v5 reject v5 tokens, so deploy order matters: every
+/// gateway pod must run this version before any Desktop client sends the
+/// `optional_max_turns` capability.
 const PLAINTEXT_VERSION_V5: u8 = 5;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;

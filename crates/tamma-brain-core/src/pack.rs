@@ -22,7 +22,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tamma_brain_protocol::{
     admin::{PackBundle, PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
-    limits::{MAX_EXACT_CALLS, MAX_WORKFLOW_DEPTH},
+    limits::{MAX_EXACT_CALLS, MAX_PROVIDER_TURNS, MAX_WORKFLOW_DEPTH},
     DeliveryAction, DocumentKind, ExactCall, ModelTier, Role,
 };
 
@@ -782,7 +782,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
                 max_turns,
                 ..
             } => {
-                max_turns.map_or(true, |n| (1..=500).contains(&n))
+                max_turns.map_or(true, |n| (1..=MAX_PROVIDER_TURNS).contains(&n))
                     && allowed_tools.len() <= 64
                     && allowed_tools.iter().all(|t| valid_token(t))
             }

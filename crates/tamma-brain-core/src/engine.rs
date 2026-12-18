@@ -1512,12 +1512,11 @@ pub struct DirectiveParts<'a> {
     pub workflow_version: &'a str,
 }
 
-/// Wire fallback for older Desktop clients (and in-flight runs started before
-/// `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn` decoder
-/// Fallback turn limit materialized ONLY for legacy clients that did not
-/// declare the `optional_max_turns` capability when a stage has no specific
-/// historical budget. New clients declaring `optional_max_turns` receive
-/// `None` (field omitted on the wire).
+/// Fallback `max_turns` for older Desktop clients (and in-flight runs started
+/// before `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn`
+/// decoder requires the field, used when a stage has no specific historical
+/// budget. New clients declaring `optional_max_turns` receive `None` (field
+/// omitted on the wire).
 pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 
 /// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
@@ -1526,7 +1525,8 @@ pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 /// Generated directly from the pre-change Lite reference packs (`pack.json` / `pack-1.1.0.json`)
 /// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
 /// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
-/// `DesktopReviewSettle`). Only invoked when `!claims.optional_max_turns` and the backend
+/// `DesktopReviewSettle`). The Elsa rows were checked against Tam-ma/tamma at `50fce92c^`
+/// (the last commit before those policies dropped fixed turn limits). Only invoked when `!claims.optional_max_turns` and the backend
 /// emitted `max_turns: None`; new clients never receive these numbers.
 pub fn legacy_max_turns_for_call(
     workflow_id: &str,
