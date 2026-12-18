@@ -3180,6 +3180,197 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
 }
 
 #[tokio::test]
+async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-opt", "seat-opt", CellPool::Desktop)
+            .await;
+
+    // 1) Old Desktop client (omits `optional_max_turns` capability): Elsa cell returns
+    //    `max_turns: None`, gateway materializes legacy fallback on `start` AND `next_step`.
+    let old_start = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "capabilities": ["file_issue"],
+            }),
+        )
+        .await;
+    assert_eq!(old_start.status, StatusCode::OK, "{}", old_start.body);
+    assert_eq!(old_start.body["directive"]["stage_id"], "plan");
+    let old_calls = old_start.body["directive"]["exact_calls"]
+        .as_array()
+        .expect("exact_calls");
+    assert_eq!(
+        old_calls[0]["max_turns"].as_u64(),
+        Some(40),
+        "old client on synthetic workflow must receive default fallback (40): {}",
+        old_start.body
+    );
+    let mut old_cur = Cursor::from_start(&old_start);
+    let (kind, next) = old_cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["stage_id"], "implement");
+    assert_eq!(
+        next.body["decision"]["body"]["exact_calls"][0]["max_turns"].as_u64(),
+        Some(40),
+        "old client next_step must keep numeric fallback: {}",
+        next.body
+    );
+
+    // 1b) Capability header validation: reject >32-char capability AND reject non-header-negotiable
+    //     capabilities (`file_issue`, `acceptance`) so they are NEVER forwarded to Elsa cells.
+    let hits_before_bad = t.desktop[0].hit_count();
+    for bad_hdr in [
+        "unknown_capability_far_over_limit_of_32_characters",
+        "file_issue",
+        "acceptance",
+        "optional_max_turns,acceptance",
+    ] {
+        let bad = owner
+            .post_with_headers(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "single-issue-cycle",
+                    "issue": issue(),
+                }),
+                &[
+                    ("x-tamma-protocol-version", "v2"),
+                    ("x-tamma-client-capabilities", bad_hdr),
+                ],
+            )
+            .await;
+        assert_eq!(
+            bad.status,
+            StatusCode::BAD_REQUEST,
+            "bad capability header `{bad_hdr}` must be rejected with 400: {}",
+            bad.body
+        );
+    }
+    // R5-P2: Repeated `x-tamma-client-capabilities` headers must ALL be validated together under
+    // total size/token limits (e.g. `optional_max_turns` followed by `acceptance`, or >16 total
+    // tokens split across multiple headers, must return 400 and never reach the cell).
+    let repeated_bad = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+            }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", "optional_max_turns"),
+                ("x-tamma-client-capabilities", "acceptance"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        repeated_bad.status,
+        StatusCode::BAD_REQUEST,
+        "repeated capability headers with non-negotiable 2nd header must return 400: {}",
+        repeated_bad.body
+    );
+    let nine_valid = ["optional_max_turns"; 9].join(",");
+    let repeated_over_cap = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+            }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", nine_valid.as_str()),
+                ("x-tamma-client-capabilities", nine_valid.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        repeated_over_cap.status,
+        StatusCode::BAD_REQUEST,
+        "repeated capability headers exceeding total token cap must return 400: {}",
+        repeated_over_cap.body
+    );
+    assert_eq!(
+        t.desktop[0].hit_count(),
+        hits_before_bad,
+        "rejected capability headers must never reach any Elsa cell"
+    );
+
+    // 2) New Desktop client on plain v1 start (no `protocol_version` and no `capabilities` in body,
+    //    advertising `optional_max_turns` via `x-tamma-client-capabilities` header, exactly as
+    //    plain `run_start` / `run_from_chat` do): gateway omits `max_turns` on both `start` and
+    //    `next_step`.
+    let new_v1_start = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+            }),
+            &[
+                ("x-tamma-protocol-version", "v2"),
+                ("x-tamma-client-capabilities", "optional_max_turns"),
+            ],
+        )
+        .await;
+    assert_eq!(new_v1_start.status, StatusCode::OK, "{}", new_v1_start.body);
+    assert!(
+        new_v1_start.body["directive"]["exact_calls"][0]
+            .get("max_turns")
+            .is_none(),
+        "plain header-advertised new client must receive omitted max_turns: {}",
+        new_v1_start.body
+    );
+    let mut new_v1_cur = Cursor::from_start(&new_v1_start);
+    let (kind, next_v1) = new_v1_cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next_v1.body);
+    assert!(
+        next_v1.body["decision"]["body"]["exact_calls"][0]
+            .get("max_turns")
+            .is_none(),
+        "plain header-advertised new client next_step must omit max_turns: {}",
+        next_v1.body
+    );
+
+    // 3) New Desktop client on v2 (declares `optional_max_turns`): gateway omits `max_turns` on both
+    //    `start` and `next_step` (never silently re-imposing a turn limit).
+    let new_start = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "single-issue-cycle",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "capabilities": ["file_issue", "optional_max_turns"],
+            }),
+        )
+        .await;
+    assert_eq!(new_start.status, StatusCode::OK, "{}", new_start.body);
+    let new_calls = new_start.body["directive"]["exact_calls"]
+        .as_array()
+        .expect("exact_calls");
+    assert!(
+        new_calls[0].get("max_turns").is_none(),
+        "new client must receive omitted max_turns: {}",
+        new_start.body
+    );
+    let mut new_cur = Cursor::from_start(&new_start);
+    let (kind, next) = new_cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert!(
+        next.body["decision"]["body"]["exact_calls"][0]
+            .get("max_turns")
+            .is_none(),
+        "new client next_step must omit max_turns: {}",
+        next.body
+    );
+}
+
+#[tokio::test]
 async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
     use tamma_brain_protocol::v1::{
         internal::{InternalAwaitHuman, InternalCellDecision},

@@ -78,3 +78,34 @@ fn cell_pool_wire_and_error_codes() {
             .is_err()
     );
 }
+
+#[test]
+fn provider_turn_max_turns_is_optional() {
+    let omitted: ExactCall = serde_json::from_str(
+        r#"{"type":"provider_turn","role":"planner","tier":"balanced","allowed_tools":["read"]}"#,
+    )
+    .expect("omitted max_turns deserializes");
+    assert_eq!(
+        omitted,
+        ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: None,
+        }
+    );
+    let wire = serde_json::to_value(&omitted).expect("serialize");
+    assert!(
+        wire.get("max_turns").is_none(),
+        "None must be omitted: {wire}"
+    );
+
+    let explicit: ExactCall = serde_json::from_str(
+        r#"{"type":"provider_turn","role":"planner","tier":"balanced","allowed_tools":["read"],"max_turns":12}"#,
+    )
+    .expect("explicit max_turns deserializes");
+    assert_eq!(
+        serde_json::to_value(&explicit).expect("serialize")["max_turns"],
+        12
+    );
+}

@@ -145,8 +145,7 @@
                 "search",
                 "edit_file",
                 "run_tests"
-              ],
-              "max_turns": 60
+              ]
             },
             {
               "type": "git_action",
@@ -189,8 +188,7 @@
                 "read_file",
                 "run_tests",
                 "run_lint"
-              ],
-              "max_turns": 20
+              ]
             },
             {
               "type": "verify_gate",
@@ -256,8 +254,7 @@
               "allowed_tools": [
                 "read_file",
                 "search"
-              ],
-              "max_turns": 30
+              ]
             },
             {
               "type": "mcp_tool",

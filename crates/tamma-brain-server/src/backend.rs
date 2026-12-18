@@ -1373,6 +1373,7 @@ impl ElsaCellBackend {
                 }),
                 pending_wait: None,
                 user_decisions: Vec::new(),
+                optional_max_turns: parent.optional_max_turns,
             };
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
@@ -1508,6 +1509,9 @@ impl ElsaCellBackend {
             }),
             pending_wait: None,
             user_decisions: Vec::new(),
+            optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
+                req.capabilities.as_deref(),
+            ),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

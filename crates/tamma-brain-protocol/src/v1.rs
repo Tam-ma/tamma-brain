@@ -19,6 +19,12 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const PROTOCOL_VERSION_V2: &str = "v2";
 /// Optional request header allowing clients to negotiate protocol version (`v1` | `v2`).
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
+/// Optional comma-separated request header advertising client capabilities
+/// (e.g. `optional_max_turns`) on `POST /v1/workflows/start` and
+/// `POST /v1/lite/workflows/start`. Using a header keeps plain v1 start bodies
+/// compatible with strict v1-only servers while allowing new Desktop clients to
+/// advertise capabilities on every start (Full and Lite, including chat).
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -293,6 +299,87 @@ pub struct StartRunRequest {
     pub capabilities: Option<Vec<String>>,
 }
 
+/// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
+/// when `max_turns` is omitted or `null` (no turn limit). Clients that do not
+/// declare this capability (and in-flight runs started before it existed)
+/// receive a legacy integer `max_turns` fallback so older decoders do not fail
+/// with `missing field max_turns`.
+pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
+
+/// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].
+pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> bool {
+    capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
+}
+
+/// Capabilities accepted from [`CLIENT_CAPABILITIES_HEADER`].
+///
+/// Only transport-level compatibility capabilities that plain v1 start bodies cannot carry
+/// safely are accepted from the HTTP header; workflow feature capabilities such as `file_issue`
+/// or `acceptance` must come from the JSON start body.
+const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[CAPABILITY_OPTIONAL_MAX_TURNS];
+
+/// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
+const MAX_CAPABILITIES_HEADER_BYTES: usize =
+    limits::MAX_CAPABILITIES * (limits::MAX_CAPABILITY_CHARS + 2);
+
+/// Validate and merge comma-separated capability tokens from one [`CLIENT_CAPABILITIES_HEADER`]
+/// occurrence into `req.capabilities` (deduplicated), then enforce [`check_capabilities`].
+pub fn merge_header_capabilities(
+    req: &mut StartRunRequest,
+    header: Option<&str>,
+) -> Result<(), &'static str> {
+    merge_header_capabilities_all(req, header)
+}
+
+/// Validate and merge ALL occurrences of [`CLIENT_CAPABILITIES_HEADER`] together under shared
+/// total byte-length and token-count limits BEFORE allocating, rejecting any capability token
+/// not in [`HEADER_NEGOTIABLE_CAPABILITIES`] so repeated headers cannot bypass validation or
+/// smuggle arbitrary capabilities to cells.
+pub fn merge_header_capabilities_all<'a>(
+    req: &mut StartRunRequest,
+    headers: impl IntoIterator<Item = &'a str>,
+) -> Result<(), &'static str> {
+    check_capabilities(req)?;
+    let mut total_bytes = 0usize;
+    let mut header_tokens = 0usize;
+    let mut add_optional_max_turns = false;
+    for raw in headers {
+        total_bytes = total_bytes.saturating_add(raw.len());
+        if total_bytes > MAX_CAPABILITIES_HEADER_BYTES {
+            return Err("capability header too long");
+        }
+        for part in raw.split(',') {
+            let cap = part.trim();
+            if cap.is_empty() {
+                continue;
+            }
+            header_tokens += 1;
+            if header_tokens > limits::MAX_CAPABILITIES {
+                return Err("too many capabilities");
+            }
+            if cap.chars().count() > limits::MAX_CAPABILITY_CHARS {
+                return Err("capability too long");
+            }
+            if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
+                return Err("unsupported capability in x-tamma-client-capabilities header");
+            }
+            if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
+                add_optional_max_turns = true;
+            }
+        }
+    }
+    if add_optional_max_turns {
+        let caps = req.capabilities.get_or_insert_with(Vec::new);
+        if !caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS) {
+            if caps.len() >= limits::MAX_CAPABILITIES {
+                return Err("too many capabilities");
+            }
+            caps.push(CAPABILITY_OPTIONAL_MAX_TURNS.to_string());
+        }
+    }
+    check_capabilities(req)
+}
+
 /// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
 /// [`limits::MAX_CAPABILITY_CHARS`] characters.
 pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {
@@ -392,12 +479,13 @@ pub struct StepDirective {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExactCall {
     /// One model conversation as `role` on a `tier` model, restricted to the
-    /// listed tools and turn budget.
+    /// listed tools and optional turn budget.
     ProviderTurn {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
     },
     /// Run a verification gate; every listed check must be reported.
     VerifyGate {

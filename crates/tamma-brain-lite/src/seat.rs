@@ -36,8 +36,8 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, CancelRunRequest, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
     NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
     RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH,
+    LITE_START_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 use crate::{
@@ -543,6 +543,11 @@ impl<S: SeatStorage> SeatService<S> {
                 ));
             }
         }
+        tamma_brain_protocol::merge_header_capabilities_all(
+            &mut body,
+            req.headers_all(CLIENT_CAPABILITIES_HEADER),
+        )
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {

@@ -23,8 +23,8 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
     EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
-    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -564,6 +564,18 @@ async fn start_run(
             );
         }
     }
+    let mut cap_hdrs = Vec::new();
+    for v in headers.get_all(CLIENT_CAPABILITIES_HEADER) {
+        if cap_hdrs.len() >= tamma_brain_protocol::limits::MAX_CAPABILITIES {
+            return Err(CoreError::BadRequest("too many capability headers".into()).into());
+        }
+        let s = v
+            .to_str()
+            .map_err(|_| CoreError::BadRequest("invalid x-tamma-client-capabilities".into()))?;
+        cap_hdrs.push(s);
+    }
+    tamma_brain_protocol::merge_header_capabilities_all(&mut req, cap_hdrs)
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {

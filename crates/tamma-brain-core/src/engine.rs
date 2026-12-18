@@ -411,6 +411,9 @@ impl Engine {
             cell: None,
             pending_wait: None,
             user_decisions: Vec::new(),
+            optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
+                req.capabilities.as_deref(),
+            ),
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
@@ -1155,6 +1158,7 @@ impl Engine {
                 cell: None,
                 pending_wait: None,
                 user_decisions: Vec::new(),
+                optional_max_turns: parent.optional_max_turns,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -1508,9 +1512,98 @@ pub struct DirectiveParts<'a> {
     pub workflow_version: &'a str,
 }
 
+/// Wire fallback for older Desktop clients (and in-flight runs started before
+/// `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn` decoder
+/// Fallback turn limit materialized ONLY for legacy clients that did not
+/// declare the `optional_max_turns` capability when a stage has no specific
+/// historical budget. New clients declaring `optional_max_turns` receive
+/// `None` (field omitted on the wire).
+pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
+
+/// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
+/// Desktop clients that require an integer `max_turns` field on `ExactCall::ProviderTurn`.
+///
+/// Generated directly from the pre-change Lite reference packs (`pack.json` / `pack-1.1.0.json`)
+/// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
+/// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
+/// `DesktopReviewSettle`). Only invoked when `!claims.optional_max_turns` and the backend
+/// emitted `max_turns: None`; new clients never receive these numbers.
+pub fn legacy_max_turns_for_call(
+    workflow_id: &str,
+    stage_id: &str,
+    role: Role,
+    provider_call_index: usize,
+) -> u16 {
+    let wf = workflow_id.trim().to_ascii_lowercase();
+    let st = stage_id.trim().to_ascii_lowercase();
+    match (wf.as_str(), st.as_str()) {
+        // Lite reference packs (`pack.json` and `pack-1.1.0.json`)
+        ("issue-to-pr", "implement") => 60,
+        ("issue-to-pr", "verify") => 20,
+        ("issue-to-pr", "review") => 30,
+        ("issue-to-pr", "clarify" | "plan" | "repair") => 40,
+        ("bugfix-fast", "reproduce" | "fix" | "check") => 40,
+        ("parallel-feature", "plan" | "delegate" | "integrate") => 40,
+        ("subtask", "execute" | "check") => 40,
+        ("recursive-decompose", "assess" | "split" | "solve" | "merge") => 40,
+
+        // Full Brain: DesktopCyclePolicy (`desktop-issue-cycle`, `desktop-subtask`)
+        ("desktop-issue-cycle" | "desktop-subtask", "plan") => 24,
+        ("desktop-issue-cycle" | "desktop-subtask", "implement") => 60,
+        ("desktop-issue-cycle" | "desktop-subtask", "repair" | "sync") => 40,
+        ("desktop-issue-cycle" | "desktop-subtask", "review") => 24,
+        ("desktop-issue-cycle" | "desktop-subtask", "accept") => {
+            match (role, provider_call_index) {
+                (Role::Tester, 0) => 24,
+                (Role::Reviewer, _) => 12,
+                (_, 0) => 24,
+                _ => 12,
+            }
+        }
+
+        // Full Brain: DesktopCodingPolicy (`desktop-coding`)
+        ("desktop-coding", "design") => 24,
+        ("desktop-coding", "red") => 40,
+        ("desktop-coding", "green") => 60,
+        ("desktop-coding", "red_review") => 16,
+        ("desktop-coding", "refactor") => 40,
+        ("desktop-coding", "verify" | "self_review") => 24,
+
+        // Full Brain: DesktopDebugPolicy (`desktop-debug`)
+        ("desktop-debug", "intake" | "root_cause") => 12,
+        ("desktop-debug", "gather" | "instrument") => 32,
+        ("desktop-debug", "reproduce" | "experiment") => 40,
+        ("desktop-debug", "hypothesize" | "verify" | "review") => 24,
+        ("desktop-debug", "root_cause_review") => 16,
+        ("desktop-debug", "fix") => 60,
+
+        // Full Brain: DesktopRequirementsPolicy (`desktop-requirements`)
+        ("desktop-requirements", "assess" | "ask" | "incorporate") => 8,
+        ("desktop-requirements", "write") => 16,
+
+        // Full Brain: DesktopTriagePolicy (`desktop-triage`)
+        ("desktop-triage", "triage.context") => 24,
+        (
+            "desktop-triage",
+            "ambiguity.score" | "ambiguity.ask" | "ambiguity.fold" | "decision.ac",
+        ) => 8,
+        ("desktop-triage", "decision.draft") => 12,
+        ("desktop-triage", s) if s.starts_with("decision.review.") => 16,
+        ("desktop-triage", "split.decompose") => 16,
+
+        // Shared DesktopReviewSettle stages across any workflow
+        (_, "settle" | "settle_orchestrator") => 8,
+
+        // Any other workflow/stage defaults to the historical fallback (40).
+        _ => LEGACY_DEFAULT_MAX_TURNS,
+    }
+}
+
 /// The single path every directive takes to the client, whichever backend
-/// produced it: append the per-seat watermark, compute `directive_hash` and
-/// stamp the expiry from the sealed claims.
+/// produced it: append the per-seat watermark, materialize a wire-compatible
+/// `max_turns` ONLY for legacy clients that have not declared
+/// `optional_max_turns`, compute `directive_hash` and stamp the expiry from
+/// the sealed claims.
 pub fn finalize_directive(
     watermark: &Watermarker,
     claims: &RunClaims,
@@ -1529,11 +1622,40 @@ pub fn finalize_directive(
         pack_version,
         workflow_version,
     } = parts;
+    let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
+        exact_calls.to_vec()
+    } else {
+        let mut provider_call_idx = 0usize;
+        exact_calls
+            .iter()
+            .cloned()
+            .map(|call| match call {
+                tamma_brain_protocol::ExactCall::ProviderTurn {
+                    role,
+                    tier,
+                    allowed_tools,
+                    max_turns,
+                } => {
+                    let idx = provider_call_idx;
+                    provider_call_idx += 1;
+                    tamma_brain_protocol::ExactCall::ProviderTurn {
+                        role,
+                        tier,
+                        allowed_tools,
+                        max_turns: Some(max_turns.unwrap_or_else(|| {
+                            legacy_max_turns_for_call(&claims.workflow_id, stage_id, role, idx)
+                        })),
+                    }
+                }
+                other => other,
+            })
+            .collect()
+    };
     let (agreements, watermark_id) =
         watermark.embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
     brief.push('\n');
     brief.push_str(&agreements);
-    let exact = serde_json::to_vec(exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let exact = serde_json::to_vec(&exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
     let checks = acceptance_checks.join("\u{1f}");
     let directive_hash = hex::encode(sha256(&[
         step_id.as_bytes(),
@@ -1565,7 +1687,7 @@ pub fn finalize_directive(
         recommended_tier: tier,
         compiled_brief: brief,
         acceptance_checks: acceptance_checks.to_vec(),
-        exact_calls: exact_calls.to_vec(),
+        exact_calls,
         max_retries,
         directive_hash,
         expires_at_ms: claims.expires_at_ms,

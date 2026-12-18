@@ -281,11 +281,10 @@
       "description": "A typed, governed operation the client executes exactly as specified.",
       "oneOf": [
         {
-          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and turn budget.",
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn budget.",
           "type": "object",
           "required": [
             "allowed_tools",
-            "max_turns",
             "role",
             "tier",
             "type"
@@ -298,7 +297,10 @@
               }
             },
             "max_turns": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "uint16",
               "minimum": 0.0
             },

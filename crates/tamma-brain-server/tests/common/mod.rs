@@ -445,6 +445,27 @@ impl<'a> Client<'a> {
         self.raw_post(path, body, Some(proof)).await
     }
 
+    pub async fn post_with_headers(
+        &self,
+        path: &str,
+        body: Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Resp {
+        let proof = self.proof("POST", path);
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer))
+            .header("content-type", "application/json")
+            .header(DPOP_HEADER, proof);
+        for (k, v) in extra_headers {
+            b = b.header(*k, *v);
+        }
+        self.h
+            .send(b.body(Body::from(body.to_string())).expect("req"))
+            .await
+    }
+
     pub async fn raw_post(&self, path: &str, body: Value, proof: Option<String>) -> Resp {
         let mut b = Request::builder()
             .method(Method::POST)
