@@ -152,3 +152,110 @@ fn a_seat_erase_takes_the_alarm_and_still_wins() {
     assert_eq!(st.device_counts(), (0, 0));
     assert_eq!(t.alarm("tenant-x/seat-1"), None);
 }
+
+#[test]
+fn respond_replay_after_token_expiry_returns_cached_response() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-r", "seat-1");
+    assert_eq!(s.register().status, 201);
+
+    let started = s.start_v2("issue-to-pr");
+    assert_eq!(started.status, 200, "{}", started.body);
+    let mut tok = started.body["run_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let mut seq = started.body["directive"]["step_seq"].as_u64().expect("seq");
+    let mut stage = started.body["directive"]["stage_id"]
+        .as_str()
+        .expect("stage")
+        .to_string();
+    for kinds in [
+        &["plan"][..],
+        &["plan"][..],
+        &["patch"][..],
+        &["test_report"][..],
+        &["review"][..],
+    ] {
+        let r = s.post(
+            "/v1/workflows/next-step",
+            json!({
+                "run_token": tok,
+                "step_seq": seq,
+                "stage_id": stage,
+                "receipt": receipt(kinds),
+            }),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        tok = r.body["run_token"].as_str().expect("token").to_string();
+        seq = r.body["decision"]["body"]["step_seq"]
+            .as_u64()
+            .expect("seq");
+        stage = r.body["decision"]["body"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .to_string();
+    }
+    assert_eq!(stage, "push");
+
+    let wait_resp = s.post(
+        "/v1/workflows/next-step",
+        json!({
+            "run_token": tok,
+            "step_seq": seq,
+            "stage_id": stage,
+            "receipt": {
+                "status": "succeeded",
+                "documents": [],
+                "action_key": "push",
+                "action_outcome": "needs_approval"
+            },
+        }),
+    );
+    assert_eq!(wait_resp.status, 200, "{}", wait_resp.body);
+    assert_eq!(wait_resp.body["decision"]["kind"], "await_human");
+    let wait_tok = wait_resp.body["run_token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let wait_id = wait_resp.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_string();
+
+    // Advance to 10 seconds before the Lite idle token expiry window (RETENTION_MS = 48h).
+    t.advance(tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS - 10_000);
+    s.refresh(k);
+
+    let req_body = json!({
+        "run_token": wait_tok,
+        "wait_id": wait_id,
+        "choice": "approve",
+        "answered_by": "user",
+        "client_request_id": "lite-cid-before-expiry",
+    });
+    let first = s.post("/v1/workflows/respond", req_body.clone());
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.body["decision"]["kind"], "execute");
+
+    // Advance past token expiry while staying inside the 15-minute idempotency cache.
+    t.advance(30_000);
+    let replay = s.post("/v1/workflows/respond", req_body);
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.body, first.body);
+
+    // Non-matching request after expiry must fail with run_token_expired.
+    let miss = s.post(
+        "/v1/workflows/respond",
+        json!({
+            "run_token": wait_tok,
+            "wait_id": wait_id,
+            "choice": "deny",
+            "answered_by": "user",
+            "client_request_id": "lite-cid-before-expiry",
+        }),
+    );
+    assert_eq!(miss.status, 401, "{}", miss.body);
+    assert_eq!(miss.body["code"], "run_token_expired", "{}", miss.body);
+}

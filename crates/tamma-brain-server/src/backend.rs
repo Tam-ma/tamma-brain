@@ -485,6 +485,32 @@ struct CellErrorCodeBody {
     code: Option<String>,
 }
 
+impl CellErrorCodeBody {
+    /// Returns whichever of `code` or `error` is a valid identifier, preferring `code` so
+    /// free-text `error` messages never mask a structured `code`.
+    fn valid_code(self) -> Option<String> {
+        self.code
+            .filter(|c| is_valid_id(c))
+            .or_else(|| self.error.filter(|e| is_valid_id(e)))
+    }
+
+    /// Whether either `error` or `code` matches `expected`.
+    fn has_code(&self, expected: &str) -> bool {
+        self.error.as_deref() == Some(expected) || self.code.as_deref() == Some(expected)
+    }
+}
+
+async fn read_cell_error_body(resp: &mut reqwest::Response) -> Option<CellErrorCodeBody> {
+    let mut err_buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if err_buf.len() + chunk.len() > 4096 {
+            break;
+        }
+        err_buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<CellErrorCodeBody>(&err_buf).ok()
+}
+
 /// A `run_context` the cell echoed, or nothing if it is out of bounds.
 fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
     c.filter(RunContext::is_bounded)
@@ -501,6 +527,7 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
                 && o.label.chars().count() <= L::MAX_WAIT_OPTION_LABEL_CHARS
         })
         && w.action_key.as_deref().map_or(true, is_valid_id)
+        && w.assumption_reason.as_deref().map_or(true, is_valid_id)
         && w.reason_code.as_deref().map_or(true, is_valid_id)
         && w.questions.as_ref().map_or(true, |qs| {
             qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
@@ -616,6 +643,8 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
             if !valid_wait(&w) {
                 return None;
             }
+            let assumed = w.assumed.filter(|a| *a);
+            let assumption_reason = assumed.and(w.assumption_reason);
             Some(ActiveWait {
                 wait_id: w.wait_id,
                 stage_id: w.stage_id,
@@ -624,6 +653,9 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
                 question: sanitize_text(&w.question, L::MAX_QUESTION_CHARS),
                 options: wait_options(w.options),
                 questions: wait_questions(w.questions),
+                action_key: w.action_key,
+                assumed,
+                assumption_reason,
                 expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
             })
         }
@@ -723,23 +755,19 @@ impl ElsaCellBackend {
         let status = resp.status().as_u16();
         match status {
             200..=299 => {}
-            400 => return Err(CoreError::BadRequest("rejected by workflow cell".into())),
+            400 => {
+                let detail = read_cell_error_body(&mut resp)
+                    .await
+                    .and_then(CellErrorCodeBody::valid_code)
+                    .unwrap_or_else(|| "rejected by workflow cell".into());
+                return Err(CoreError::BadRequest(detail));
+            }
             404 => {
                 // Distinguish retention-pruned / missing instances (`unknown_instance`)
                 // from unknown workflow ids so clients can restart cleanly.
-                let mut err_buf = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if err_buf.len() + chunk.len() > 4096 {
-                        break;
-                    }
-                    err_buf.extend_from_slice(&chunk);
-                }
-                if serde_json::from_slice::<CellErrorCodeBody>(&err_buf)
-                    .ok()
-                    .is_some_and(|b| {
-                        b.error.as_deref() == Some("unknown_instance")
-                            || b.code.as_deref() == Some("unknown_instance")
-                    })
+                if read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code("unknown_instance"))
                 {
                     return Err(CoreError::UnknownInstance);
                 }
@@ -1152,6 +1180,8 @@ impl ElsaCellBackend {
                 let wire_expires_at_ms = wait_expiry(wait.expires_at_ms);
                 let stage = wait.stage_id.clone();
                 let options = wait_options(wait.options);
+                let assumed = wait.assumed.filter(|a| *a);
+                let assumption_reason = assumed.and(wait.assumption_reason);
                 let directive = AwaitHumanDirective {
                     questions: wait_questions(wait.questions),
                     wait_id: wait.wait_id,
@@ -1165,6 +1195,8 @@ impl ElsaCellBackend {
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
                     options,
                     action_key: wait.action_key,
+                    assumed,
+                    assumption_reason,
                     expires_at_ms: wire_expires_at_ms,
                 };
                 Ok(Advanced {

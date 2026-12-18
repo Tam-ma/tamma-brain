@@ -107,6 +107,24 @@
         "wait_id"
       ],
       "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assumed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "assumption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "expires_at_ms": {
           "type": [
             "integer",
