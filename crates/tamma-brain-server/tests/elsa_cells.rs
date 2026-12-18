@@ -3221,16 +3221,18 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         next.body
     );
 
-    // 1b) Capability header validation: reject >32-char capability AND reject non-header-negotiable
-    //     capabilities (`file_issue`, `acceptance`) so they are NEVER forwarded to Elsa cells.
-    let hits_before_bad = t.desktop[0].hit_count();
-    for bad_hdr in [
-        "unknown_capability_far_over_limit_of_32_characters",
-        "file_issue",
-        "acceptance",
-        "optional_max_turns,acceptance",
+    // 1b) Capability header: tokens the gateway does not negotiate over the header (unknown,
+    //     overlong, or body-only like `file_issue` / `acceptance`) are ignored, never 400, and
+    //     never forwarded to the cell. Only the shared size/count limits still reject.
+    for (hdr, omits) in [
+        ("unknown_capability_far_over_limit_of_32_characters", false),
+        ("file_issue", false),
+        ("acceptance", false),
+        ("some_future_capability", false),
+        ("optional_max_turns,acceptance", true),
     ] {
-        let bad = owner
+        let hits_before = t.desktop[0].hits_on(PATH_START).len();
+        let r = owner
             .post_with_headers(
                 "/v1/workflows/start",
                 json!({
@@ -3239,40 +3241,41 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
                 }),
                 &[
                     ("x-tamma-protocol-version", "v2"),
-                    ("x-tamma-client-capabilities", bad_hdr),
+                    ("x-tamma-client-capabilities", hdr),
                 ],
             )
             .await;
         assert_eq!(
-            bad.status,
-            StatusCode::BAD_REQUEST,
-            "bad capability header `{bad_hdr}` must be rejected with 400: {}",
-            bad.body
+            r.status,
+            StatusCode::OK,
+            "unknown header capability `{hdr}` must be ignored: {}",
+            r.body
         );
+        assert_eq!(
+            r.body["directive"]["exact_calls"][0]
+                .get("max_turns")
+                .is_none(),
+            omits,
+            "`{hdr}`: {}",
+            r.body
+        );
+        let starts = t.desktop[0].hits_on(PATH_START);
+        assert_eq!(starts.len(), hits_before + 1);
+        let forwarded = starts.last().expect("start hit").body.to_string();
+        for never in [
+            "acceptance",
+            "file_issue",
+            "some_future_capability",
+            "unknown_capability",
+        ] {
+            assert!(
+                !forwarded.contains(never),
+                "`{never}` from the header must not reach the cell: {forwarded}"
+            );
+        }
     }
-    // R5-P2: Repeated `x-tamma-client-capabilities` headers must ALL be validated together under
-    // total size/token limits (e.g. `optional_max_turns` followed by `acceptance`, or >16 total
-    // tokens split across multiple headers, must return 400 and never reach the cell).
-    let repeated_bad = owner
-        .post_with_headers(
-            "/v1/workflows/start",
-            json!({
-                "workflow_id": "single-issue-cycle",
-                "issue": issue(),
-            }),
-            &[
-                ("x-tamma-protocol-version", "v2"),
-                ("x-tamma-client-capabilities", "optional_max_turns"),
-                ("x-tamma-client-capabilities", "acceptance"),
-            ],
-        )
-        .await;
-    assert_eq!(
-        repeated_bad.status,
-        StatusCode::BAD_REQUEST,
-        "repeated capability headers with non-negotiable 2nd header must return 400: {}",
-        repeated_bad.body
-    );
+    // Repeated headers share one token budget: >16 known tokens across headers still 400.
+    let hits_before_bad = t.desktop[0].hit_count();
     let nine_valid = ["optional_max_turns"; 9].join(",");
     let repeated_over_cap = owner
         .post_with_headers(
@@ -3368,6 +3371,94 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
         "new client next_step must omit max_turns: {}",
         next.body
     );
+}
+
+fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::InternalCellDecision {
+    tamma_brain_protocol::internal::InternalCellDecision::Execute(
+        tamma_brain_protocol::internal::InternalStep {
+            stage_id: "implement".into(),
+            role: tamma_brain_protocol::Role::Implementer,
+            recommended_tier: tamma_brain_protocol::ModelTier::Balanced,
+            brief: "implement".into(),
+            acceptance_checks: vec![],
+            exact_calls: vec![tamma_brain_protocol::ExactCall::ProviderTurn {
+                role: tamma_brain_protocol::Role::Implementer,
+                tier: tamma_brain_protocol::ModelTier::Balanced,
+                allowed_tools: vec!["read".into()],
+                max_turns,
+            }],
+            max_retries: 1,
+        },
+    )
+}
+
+#[tokio::test]
+async fn elsa_cell_supplied_max_turns_survives_for_legacy_and_capable_clients() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-mt8", "seat-mt8", CellPool::Desktop)
+            .await;
+    for capabilities in [
+        json!(["file_issue"]),
+        json!(["file_issue", "optional_max_turns"]),
+    ] {
+        let start = owner
+            .post(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "single-issue-cycle",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                    "capabilities": capabilities,
+                }),
+            )
+            .await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let mut cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(step_with_turns(Some(8)));
+        let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "execute", "{}", next.body);
+        assert_eq!(
+            next.body["decision"]["body"]["exact_calls"][0]["max_turns"].as_u64(),
+            Some(8),
+            "cell-supplied max_turns must reach {capabilities} unchanged: {}",
+            next.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn elsa_cell_out_of_range_max_turns_is_rejected() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-mt0", "seat-mt0", CellPool::Desktop)
+            .await;
+    for bad in [0u16, 501] {
+        let start = owner
+            .post(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "single-issue-cycle",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                    "capabilities": ["optional_max_turns"],
+                }),
+            )
+            .await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(step_with_turns(Some(bad)));
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_GATEWAY,
+            "max_turns {bad} from a cell must be refused: {}",
+            next.body
+        );
+        assert_eq!(next.body["code"], "CELL.UPSTREAM_ERROR");
+    }
 }
 
 #[tokio::test]

@@ -109,3 +109,22 @@ fn provider_turn_max_turns_is_optional() {
         12
     );
 }
+
+#[test]
+fn provider_turn_null_max_turns_means_no_limit() {
+    let null: ExactCall = serde_json::from_str(
+        r#"{"type":"provider_turn","role":"planner","tier":"balanced","allowed_tools":["read"],"max_turns":null}"#,
+    )
+    .expect("null max_turns deserializes");
+    match &null {
+        ExactCall::ProviderTurn { max_turns, .. } => assert_eq!(*max_turns, None),
+        other => panic!("unexpected call {other:?}"),
+    }
+    assert!(
+        serde_json::to_value(&null)
+            .expect("serialize")
+            .get("max_turns")
+            .is_none(),
+        "null max_turns re-serializes as omitted"
+    );
+}

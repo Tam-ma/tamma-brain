@@ -57,11 +57,12 @@ use tamma_brain_protocol::{
         answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow, needs_run_context,
     },
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
-    Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, Finding,
-    HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
-    OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest, RunEventsResponse, RunOutcome,
-    RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective,
-    SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall,
+    Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
+    OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
+    RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -698,6 +699,13 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
             .iter()
             .all(|c| c.chars().count() <= MAX_CHECK_CHARS)
         && step.exact_calls.len() <= L::MAX_EXACT_CALLS
+        && step.exact_calls.iter().all(|c| match c {
+            // Same range as Lite packs: omitted means no limit, explicit is 1..=500.
+            ExactCall::ProviderTurn { max_turns, .. } => {
+                max_turns.map_or(true, |n| (1..=L::MAX_PROVIDER_TURNS).contains(&n))
+            }
+            _ => true,
+        })
         && step.max_retries <= MAX_STEP_RETRIES;
     if ok {
         Ok(())

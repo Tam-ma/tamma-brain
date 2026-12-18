@@ -179,53 +179,42 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         r_old.body
     );
 
-    // P2: Capability header must be bounded and restricted to header-negotiable capabilities
-    // on Lite too (overlong, >16 items, or non-header-negotiable tokens return 400).
-    let too_many_caps = vec!["optional_max_turns"; 17].join(",");
-    for bad_hdr in [
-        "unknown_capability_far_over_limit_of_32_characters",
-        "file_issue",
-        "acceptance",
-        "optional_max_turns,acceptance",
-        too_many_caps.as_str(),
+    // Header tokens Lite does not negotiate (unknown, overlong, body-only) are ignored, not 400.
+    for (hdr, omits) in [
+        ("unknown_capability_far_over_limit_of_32_characters", false),
+        ("file_issue", false),
+        ("acceptance", false),
+        ("optional_max_turns,acceptance", true),
     ] {
-        let mut bad_req = s.request(LITE_START_PATH, &plain_body);
-        bad_req
-            .headers
+        let mut req = s.request(LITE_START_PATH, &plain_body);
+        req.headers
             .push(("x-tamma-protocol-version".into(), "v2".into()));
-        bad_req.headers.push((
+        req.headers.push((
             tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
-            bad_hdr.into(),
+            hdr.into(),
         ));
-        let bad_resp = to_resp(t.send(bad_req));
+        let resp = to_resp(t.send(req));
+        assert_eq!(resp.status, 200, "Lite must ignore `{hdr}`: {}", resp.body);
         assert_eq!(
-            bad_resp.status, 400,
-            "Lite must reject bad capability header `{bad_hdr}` with 400: {}",
-            bad_resp.body
+            resp.body["directive"]["exact_calls"][0]
+                .get("max_turns")
+                .is_none(),
+            omits,
+            "`{hdr}`: {}",
+            resp.body
         );
     }
 
-    // R5-P2: Repeated `x-tamma-client-capabilities` headers on Lite must ALL be validated
-    // together (e.g. valid `optional_max_turns` then `acceptance`, or >16 tokens split across
-    // multiple headers, must return 400).
-    let mut rep_bad = s.request(LITE_START_PATH, &plain_body);
-    rep_bad
-        .headers
+    // More than 16 known tokens, in one header or across repeated headers, still return 400.
+    let too_many_caps = vec!["optional_max_turns"; 17].join(",");
+    let mut over = s.request(LITE_START_PATH, &plain_body);
+    over.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
-    rep_bad.headers.push((
+    over.headers.push((
         tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
-        "optional_max_turns".into(),
+        too_many_caps,
     ));
-    rep_bad.headers.push((
-        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
-        "acceptance".into(),
-    ));
-    let rep_bad_resp = to_resp(t.send(rep_bad));
-    assert_eq!(
-        rep_bad_resp.status, 400,
-        "Lite must reject repeated capability headers with disallowed 2nd header: {}",
-        rep_bad_resp.body
-    );
+    assert_eq!(to_resp(t.send(over)).status, 400);
 
     let nine_valid = ["optional_max_turns"; 9].join(",");
     let mut rep_over = s.request(LITE_START_PATH, &plain_body);

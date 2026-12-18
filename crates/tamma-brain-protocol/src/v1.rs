@@ -59,6 +59,9 @@ pub mod limits {
     pub const MAX_BODY_BYTES: usize = 256 * 1024;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
+    /// Upper bound of an explicit `ExactCall::ProviderTurn::max_turns`; the lower bound is 1.
+    /// Omitted (`None`) means no turn limit.
+    pub const MAX_PROVIDER_TURNS: u16 = 500;
     pub const MAX_WAIT_OPTIONS: usize = 8;
     pub const MAX_WAIT_OPTION_LABEL_CHARS: usize = 128;
     pub const MAX_QUESTION_CHARS: usize = 1_000;
@@ -331,10 +334,10 @@ pub fn merge_header_capabilities(
     merge_header_capabilities_all(req, header)
 }
 
-/// Validate and merge ALL occurrences of [`CLIENT_CAPABILITIES_HEADER`] together under shared
-/// total byte-length and token-count limits BEFORE allocating, rejecting any capability token
-/// not in [`HEADER_NEGOTIABLE_CAPABILITIES`] so repeated headers cannot bypass validation or
-/// smuggle arbitrary capabilities to cells.
+/// Validate and merge ALL occurrences of [`CLIENT_CAPABILITIES_HEADER`] together under a shared
+/// total byte-length limit BEFORE allocating. Tokens not in [`HEADER_NEGOTIABLE_CAPABILITIES`]
+/// are ignored (never forwarded to cells), so a newer client advertising a capability this
+/// gateway does not know still starts its run.
 pub fn merge_header_capabilities_all<'a>(
     req: &mut StartRunRequest,
     headers: impl IntoIterator<Item = &'a str>,
@@ -353,15 +356,12 @@ pub fn merge_header_capabilities_all<'a>(
             if cap.is_empty() {
                 continue;
             }
+            if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
+                continue;
+            }
             header_tokens += 1;
             if header_tokens > limits::MAX_CAPABILITIES {
                 return Err("too many capabilities");
-            }
-            if cap.chars().count() > limits::MAX_CAPABILITY_CHARS {
-                return Err("capability too long");
-            }
-            if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
-                return Err("unsupported capability in x-tamma-client-capabilities header");
             }
             if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
                 add_optional_max_turns = true;
