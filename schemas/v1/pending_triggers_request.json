@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PendingTriggersRequest",
+  "description": "Request body for `POST /v1/triggers/pending`.",
+  "type": "object",
+  "required": [
+    "device_id",
+    "project_ids"
+  ],
+  "properties": {
+    "device_id": {
+      "type": "string"
+    },
+    "project_ids": {
+      "description": "Opaque `project_id`s currently attached on this Desktop instance.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false
+}

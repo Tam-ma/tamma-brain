@@ -57,6 +57,7 @@ pub enum RepoOutcome {
     Declined,
     Applied,
     Skipped,
+    ProposalChanged,
     Committed,
     Pushed,
     NotRequested,
@@ -146,7 +147,7 @@ impl RepoStepId {
             Self::HygieneCheck => &[Clean, GapsFound, SecretStaged, SecretTracked, Failed],
             Self::Propose => &[Proposed, NothingToPropose],
             Self::Approve => &[NotNeeded, WaitingApproval, Approved, Declined],
-            Self::Apply => &[Applied, Skipped, Failed],
+            Self::Apply => &[Applied, Skipped, ProposalChanged, Failed],
             Self::Commit => &[Committed, Failed],
             Self::Push => &[Pushed, NotRequested, BlockedSecret, Failed],
             Self::Report => &[Reported],
@@ -331,6 +332,65 @@ pub fn check_step_receipt(
         || r.action_outcome.is_some()
     {
         return Err("repo workflow receipts carry no notes, documents or actions");
+    }
+    Ok(())
+}
+
+/// Map a `new-project` hygiene stage id to its underlying [`RepoStepId`].
+pub fn new_project_hygiene_step(stage_id: &str) -> Option<RepoStepId> {
+    match stage_id {
+        "hygiene_scan" => Some(RepoStepId::HygieneCheck),
+        "hygiene_propose" => Some(RepoStepId::Propose),
+        "hygiene_apply" => Some(RepoStepId::Apply),
+        _ => None,
+    }
+}
+
+/// Gateway check of nested `StepReceipt.hygiene` for `new-project` hygiene stages.
+///
+/// - Status-only failure exception (checked BEFORE nested extraction): on
+///   `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`,
+///   `hygiene_apply`), a `ReceiptStatus::Failed` receipt with `hygiene: None`
+///   and all top-level hygiene fields `None` is accepted so stages without a
+///   `Failed` outcome or with out-of-range counts can fail closed cleanly.
+/// - Otherwise `StepReceipt.hygiene` is allowed ONLY on `new-project` hygiene
+///   stages (and required on non-`Failed` receipts for those stages), with
+///   `h.workflow_id == RepoWorkflowId::RepoHygiene`, `h.step_id == mapped_step`,
+///   and `RepoWorkflowId::RepoHygiene.accepts(mapped_step, h.outcome)`.
+pub fn check_nested_hygiene(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
+    let has_top_level = r.outcome.is_some()
+        || r.counts.is_some()
+        || r.rules_added.is_some()
+        || r.files_untracked.is_some();
+    if workflow_id == crate::triage::NEW_PROJECT_WORKFLOW_ID {
+        if let Some(mapped_step) = new_project_hygiene_step(stage_id) {
+            if has_top_level {
+                return Err("hygiene receipt fields are only valid for repo workflows");
+            }
+            if r.status == crate::v1::ReceiptStatus::Failed && r.hygiene.is_none() {
+                return Ok(());
+            }
+            let Some(h) = &r.hygiene else {
+                return Err("nested hygiene receipt is required for new-project hygiene stages");
+            };
+            if h.workflow_id != RepoWorkflowId::RepoHygiene {
+                return Err("nested hygiene receipt must have workflow_id repo-hygiene");
+            }
+            if h.step_id != mapped_step {
+                return Err("nested hygiene receipt step_id does not match stage");
+            }
+            if !RepoWorkflowId::RepoHygiene.accepts(mapped_step, h.outcome) {
+                return Err("nested hygiene receipt outcome is not allowed for this step");
+            }
+            return Ok(());
+        }
+    }
+    if r.hygiene.is_some() {
+        return Err("nested hygiene receipt is only valid for new-project hygiene stages");
     }
     Ok(())
 }

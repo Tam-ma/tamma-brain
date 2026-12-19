@@ -73,15 +73,27 @@
       }
     },
     "Role": {
-      "description": "Agent role a step must be executed as.",
+      "description": "Agent role a step must be executed as.\n\nIncludes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) for signed reference packs and backward compatibility. Legacy aliases such as `\"security\"` deserialize to their canonical role (`pentester`). `\"triager\"` and unknown roles are rejected on active directives and receipts.",
       "type": "string",
       "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ]
     }
   }

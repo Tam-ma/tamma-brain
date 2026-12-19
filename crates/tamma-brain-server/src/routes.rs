@@ -20,11 +20,12 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
-    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
+    limits::MAX_BODY_BYTES, paths, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
+    EraseSeatResponse, EvaluateRequest, FireTriggerRequest, InterveneRequest, NextStepRequest,
+    OrcDecideRequest, PendingTriggersRequest, RegisterDeviceRequest, RespondRequest,
+    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest, TriggerDecision,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -65,6 +66,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/evaluate", post(evaluate))
         .route("/v1/workflows/active", post(active_runs))
         .route("/v1/workflows/cancel", post(cancel_run))
+        .route(paths::INTERVENE, post(intervene))
+        .route(paths::TRIGGERS_FIRE, post(fire_trigger))
+        .route(paths::TRIGGERS_PENDING, post(pending_triggers))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     // Account deletion waits for every Elsa cell (with `seat_busy` retries),
@@ -540,7 +544,7 @@ async fn start_run(
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
     {
-        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 && hdr != PROTOCOL_VERSION_V3 {
             return Err(
                 CoreError::BadRequest("unsupported x-tamma-protocol-version".into()).into(),
             );
@@ -558,11 +562,19 @@ async fn start_run(
         }
     }
     if let Some(v) = req.protocol_version.as_deref() {
-        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
-            return Err(
-                CoreError::BadRequest("protocol_version must be 'v1' or 'v2'".into()).into(),
-            );
+        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 && v != PROTOCOL_VERSION_V3 {
+            return Err(CoreError::BadRequest(
+                "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+            )
+            .into());
         }
+    }
+    // `client_facts` (strict `autonomy_dial` 0..=100, never clamped) is a 400
+    // on every backend, before any cell traffic.
+    if let Some(facts) = &req.client_facts {
+        facts
+            .validate()
+            .map_err(|m| CoreError::BadRequest(m.into()))?;
     }
     let mut cap_hdrs = Vec::new();
     for v in headers.get_all(CLIENT_CAPABILITIES_HEADER) {
@@ -637,12 +649,21 @@ async fn start_run(
             .record_events(run_events::on_start(&resp, now), now);
     }
     st.metrics.run_started(ctx.test_seat);
+    let (step_seq, stage_id, watermark_id) = match (&resp.directive, &resp.decision) {
+        (Some(d), _) => (
+            Some(d.step_seq),
+            Some(d.stage_id.clone()),
+            Some(d.watermark_id.clone()),
+        ),
+        (None, Some(Decision::AwaitHuman(w))) => (Some(w.step_seq), Some(w.stage_id.clone()), None),
+        _ => (None, None, None),
+    };
     st.audit(AuditEvent {
         test_seat: ctx.test_seat,
         run_id: Some(resp.run_id.clone()),
-        step_seq: Some(resp.directive.step_seq),
-        stage_id: Some(resp.directive.stage_id.clone()),
-        watermark_id: Some(resp.directive.watermark_id.clone()),
+        step_seq,
+        stage_id,
+        watermark_id,
         ..event(
             AuditKind::RunStarted,
             &ctx.tenant_id,
@@ -1054,7 +1075,7 @@ async fn cancel_run(
     };
     let advanced = st
         .backend
-        .cancel(&ctx, claims, now)
+        .cancel(&ctx, claims, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     let body = encode(&advanced.response)?;
@@ -1083,6 +1104,162 @@ async fn cancel_run(
         run_id: Some(run_id),
         step_seq: Some(step_seq),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, "cancel")
+    });
+    Ok(json_bytes(body, false))
+}
+
+async fn fire_trigger(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<FireTriggerRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    // Wire invariants (non-empty `client_request_id`, `pull_facts` iff
+    // `repo_pulled`, `autonomy_dial` in 0..=100) are a 400 on every backend.
+    req.validate()
+        .map_err(|m| CoreError::BadRequest(m.into()))?;
+    let decision = st
+        .backend
+        .fire_trigger(&ctx, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    let run_id = match &decision {
+        TriggerDecision::StartRun(s) => {
+            st.metrics.run_started(ctx.test_seat);
+            Some(s.run_id.clone())
+        }
+        TriggerDecision::AttachExisting { run_id, .. } => Some(run_id.clone()),
+        _ => None,
+    };
+    st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
+        run_id,
+        ..event(
+            AuditKind::TriggerFired,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "trigger_fired",
+        )
+    });
+    Ok(Json(decision).into_response())
+}
+
+async fn pending_triggers(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<PendingTriggersRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let resp = st
+        .backend
+        .pending_triggers(&ctx, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
+        ..event(
+            AuditKind::TriggersPolled,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "triggers_polled",
+        )
+    });
+    Ok(Json(resp).into_response())
+}
+
+async fn intervene(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<InterveneRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
+    if let Some(cid) = &req.client_request_id {
+        if cid.trim().is_empty() || cid.len() > 128 {
+            return Err(CoreError::BadRequest("invalid client_request_id".into()).into());
+        }
+    }
+    let fp = sha256(&[&encode(&req)?]);
+    let claims = match st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token) {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(
+                e,
+                CoreError::InvalidRunToken | CoreError::Forbidden(_) | CoreError::PoolMismatch
+            ) {
+                signal(&st, &seat, Signal::InvalidToken, now)?;
+            }
+            return Err(e.into());
+        }
+    };
+    let cid_idem = match &req.client_request_id {
+        Some(cid) => {
+            let scope_full = sha256(&[
+                ctx.tenant_id.as_bytes(),
+                b"\0",
+                ctx.seat_id.as_bytes(),
+                b"\0intervene\0",
+                claims.run_id.as_bytes(),
+                b"\0",
+                cid.as_bytes(),
+            ]);
+            let mut scope = [0u8; 16];
+            scope.copy_from_slice(&scope_full[..16]);
+            let key = IdemKey {
+                scope,
+                step_seq: 0,
+                op: Op::Intervene,
+            };
+            match st.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(body) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(body, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into());
+                }
+                IdemOutcome::Miss => Some(key),
+            }
+        }
+        None => None,
+    };
+    tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, st.backend.run_ttl_ms())?;
+    let run_id = claims.run_id.to_string();
+    let step_seq = claims.step_seq;
+    let resp = st
+        .backend
+        .intervene(&ctx, claims, &req, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    let body = encode(&resp)?;
+    if let Some(cid_key) = cid_idem {
+        match st.idem.store(cid_key, fp, body.clone(), now) {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "client_request_id reused with a different request",
+                )
+                .into());
+            }
+        }
+    }
+    st.audit(AuditEvent {
+        test_seat: ctx.test_seat,
+        run_id: Some(run_id),
+        step_seq: Some(step_seq),
+        ..event(
+            AuditKind::RunIntervened,
+            &ctx.tenant_id,
+            &ctx.seat_id,
+            now,
+            "intervene",
+        )
     });
     Ok(json_bytes(body, false))
 }

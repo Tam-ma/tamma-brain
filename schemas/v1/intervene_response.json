@@ -1,0 +1,1279 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InterveneResponse",
+  "description": "Response body for `POST /v1/workflows/intervene`.",
+  "type": "object",
+  "required": [
+    "decision",
+    "protocol_version",
+    "run_token"
+  ],
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/Decision"
+    },
+    "narration": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/NarrationCue"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "remaining_stages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/StageRef"
+      }
+    },
+    "run_token": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "AwaitHumanDirective": {
+      "description": "Non-terminal human wait directive with question, options and expiry.",
+      "type": "object",
+      "required": [
+        "expires_at_ms",
+        "kind",
+        "question",
+        "stage_id",
+        "step_seq",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "allow_auto_answer": {
+          "description": "Whether Brain allows Desktop's auto-answer path on this wait.",
+          "type": "boolean"
+        },
+        "answer_stays_local": {
+          "description": "When true, Desktop keeps free-text answers local and sends only `choice`.",
+          "type": "boolean"
+        },
+        "assumed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "assumption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "insistence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InsistenceContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "question": {
+          "type": "string"
+        },
+        "questions": {
+          "description": "Questions to answer in one go (`desktop-requirements`). The answer goes back in `respond.answer`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
+    "CheckSource": {
+      "description": "Provenance of a check requested by [`ExactCall::VerifyGate`].",
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "manifest_discovered",
+        "declared"
+      ]
+    },
+    "CheckSpec": {
+      "description": "Structured check specification on [`ExactCall::VerifyGate`].",
+      "type": "object",
+      "required": [
+        "check_id",
+        "required",
+        "source"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/CheckSource"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Decision": {
+      "description": "What the client must do next.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/StepDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/RunSummary"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "complete"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/EscalationDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "escalate"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/HaltReason"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "halt"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Start child sub-workflows. Each child advances through its own `next-step` calls; when they finish, send their completion receipts in `StepReceipt::child_summaries` to the parent at (`step_seq`, `stage_id`).",
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/SpawnSubWorkflows"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Non-terminal pause: the workflow is suspended on a durable bookmark waiting for the user's answer via `POST /v1/workflows/respond`.",
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/AwaitHumanDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
+    "EscalationDirective": {
+      "type": "object",
+      "required": [
+        "message",
+        "reason_code",
+        "stage_id"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn/time budgets.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/CheckSpec"
+              }
+            },
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a single atomic git action identified by key (e.g. `init_repo`, `create_worktree`, `sync`, `commit`, `push`, `open_pull_request`, `merge`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "allow_detached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "base_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed project/git/check/hygiene facts locally.",
+          "type": "object",
+          "required": [
+            "probes",
+            "type"
+          ],
+          "properties": {
+            "probes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ProjectProbeKind"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "project_probe"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute one repo-hygiene operation (`scan`, `propose`, `apply`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/HygieneOp"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hygiene_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed completion gate facts before Brain decides `Complete`.",
+          "type": "object",
+          "required": [
+            "checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "done_facts"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute a closed tracker action (e.g. `\"close_issue\"`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tracker_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HaltCode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The owning seat cancelled the run (`POST /v1/workflows/cancel`, v2+).",
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
+        }
+      ]
+    },
+    "HaltReason": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/HaltCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "remaining_stages": {
+          "description": "Stages left undone when the run halted/cancelled (v3).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StageRef"
+          }
+        }
+      }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "HygieneOp": {
+      "description": "Closed hygiene operations requested by [`ExactCall::HygieneAction`].",
+      "type": "string",
+      "enum": [
+        "scan",
+        "propose",
+        "apply"
+      ]
+    },
+    "ImportanceLevel": {
+      "description": "Importance level for narration cues and insistence prompts.",
+      "type": "string",
+      "enum": [
+        "normal",
+        "important",
+        "critical"
+      ]
+    },
+    "InsistenceContext": {
+      "description": "Brain-supplied risk/importance context shown on important waits.",
+      "type": "object",
+      "required": [
+        "level",
+        "risk_summary",
+        "why"
+      ],
+      "properties": {
+        "is_follow_up": {
+          "description": "True when this wait is Brain's follow-up insistence prompt after an earlier decline.",
+          "type": "boolean"
+        },
+        "level": {
+          "$ref": "#/definitions/ImportanceLevel"
+        },
+        "risk_summary": {
+          "description": "Concrete risk of skipping/declining.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Plain-English explanation of why this step matters.",
+          "type": "string"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "NarrationCue": {
+      "description": "Plain-English narration cue supplied by Brain for Desktop chat/status.",
+      "type": "object",
+      "required": [
+        "label",
+        "message"
+      ],
+      "properties": {
+        "importance": {
+          "default": "normal",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImportanceLevel"
+            }
+          ]
+        },
+        "label": {
+          "description": "Short plain-English label for UI/status (e.g. `\"Repository hygiene\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Plain-English message the Orchestrator narrates in chat.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Optional explanation of why this step matters (Important/Critical steps).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ProjectProbeKind": {
+      "description": "Closed probe kinds requested by [`ExactCall::ProjectProbe`].",
+      "type": "string",
+      "enum": [
+        "git_status",
+        "git_remote",
+        "project_type",
+        "agent_instructions",
+        "check_discovery",
+        "hygiene_scan"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nIncludes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) for signed reference packs and backward compatibility. Legacy aliases such as `\"security\"` deserialize to their canonical role (`pentester`). `\"triager\"` and unknown roles are rejected on active directives and receipts.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    },
+    "RunOutcome": {
+      "description": "Explicit terminal outcome of a completed workflow run.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "succeeded",
+            "escalated",
+            "halted",
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The change was verified, but all delivery actions (`push`, `open_pull_request`, `merge`) were denied so it remains on the local branch. Normal terminal finish, not a failure.",
+          "type": "string",
+          "enum": [
+            "not_delivered"
+          ]
+        }
+      ]
+    },
+    "RunSummary": {
+      "type": "object",
+      "required": [
+        "receipt_chain_hash",
+        "run_id",
+        "steps_executed"
+      ],
+      "properties": {
+        "assumed": {
+          "description": "`desktop-requirements`: written on stated assumptions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "assumption_reason": {
+          "description": "Reason code when `assumed == Some(true)` (v3).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coding": {
+          "description": "`desktop-coding`: the cell's coding result (counts, checklist ids and statuses, document hashes; never evidence text), as the cell sent it.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "document": {
+          "description": "`desktop-requirements`: digest of the requirements document (the document stays on the computer).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fix": {
+          "description": "`desktop-debug`: digest of the fix patch.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "narration": {
+          "description": "Optional Brain narration cue on completion (v3).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_workflow_id": {
+          "description": "`desktop-requirements`: the workflow the client starts next, with the same `run_context`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "Terminal outcome (`succeeded` or `not_delivered`, populated on v2 runs).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_run_id": {
+          "description": "Set for child runs; pass the final `run_token` as `completion_proof`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receipt_chain_hash": {
+          "description": "Hex SHA-256 receipt chain head, for client-side audit.",
+          "type": "string"
+        },
+        "regression_test": {
+          "description": "`desktop-debug`: digest of the regression test report (absent when the user went on without a reproduction).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "stage_id": {
+          "description": "`desktop-requirements`: the stage the run completed at.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps_executed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SpawnSubWorkflows": {
+      "type": "object",
+      "required": [
+        "await_all",
+        "children",
+        "stage_id",
+        "step_seq"
+      ],
+      "properties": {
+        "await_all": {
+          "description": "Whether every child must finish before fan-in.",
+          "type": "boolean"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SubWorkflowSpawn"
+          }
+        },
+        "stage_id": {
+          "description": "Parent stage awaiting fan-in.",
+          "type": "string"
+        },
+        "step_seq": {
+          "description": "Parent step sequence to report fan-in against.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "StageRef": {
+      "description": "Reference to a workflow stage (used in `remaining_stages` and `skipped_stage`).",
+      "type": "object",
+      "required": [
+        "label",
+        "stage_id"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "StepApprovalMode": {
+      "description": "Whether Brain authorizes direct execution or requires human approval.",
+      "oneOf": [
+        {
+          "description": "Brain authorizes direct execution without asking (zero local dial check in Full mode).",
+          "type": "string",
+          "enum": [
+            "auto"
+          ]
+        },
+        {
+          "description": "Brain requires human approval (emitted via `AwaitHuman` before execution).",
+          "type": "string",
+          "enum": [
+            "always_ask"
+          ]
+        }
+      ]
+    },
+    "StepApprovalPolicy": {
+      "description": "Per-step authorization policy attached by Brain.",
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "action_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mode": {
+          "$ref": "#/definitions/StepApprovalMode"
+        }
+      }
+    },
+    "StepDirective": {
+      "description": "A single, disposable, task-specific work order.",
+      "type": "object",
+      "required": [
+        "acceptance_checks",
+        "compiled_brief",
+        "directive_hash",
+        "expires_at_ms",
+        "max_retries",
+        "pack_version",
+        "recommended_tier",
+        "role",
+        "stage_id",
+        "step_id",
+        "step_seq",
+        "watermark_id",
+        "workflow_version"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approval_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compiled_brief": {
+          "description": "Compiled markdown brief for this step only.",
+          "type": "string"
+        },
+        "directive_hash": {
+          "description": "Hex SHA-256 over the directive's content fields.",
+          "type": "string"
+        },
+        "exact_calls": {
+          "description": "Exact governed operations the client must execute for this step.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_schema": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pack_version": {
+          "description": "Pinned pack version (`pack_id@version`).",
+          "type": "string"
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "recommended_tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "retry_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_vote": {
+          "description": "Explicit review-vote metadata (D15-2) so specialist roles extract `review_approved` votes.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_id": {
+          "type": "string"
+        },
+        "step_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "watermark_id": {
+          "description": "Opaque identifier; carries no client-meaningful information.",
+          "type": "string"
+        },
+        "workflow_version": {
+          "description": "Pinned workflow version.",
+          "type": "string"
+        }
+      }
+    },
+    "StepKind": {
+      "description": "High-level execution kind of a [`StepDirective`] so Desktop dispatches on structured metadata rather than `stage_id` strings.",
+      "type": "string",
+      "enum": [
+        "provider_turn",
+        "verify_gate",
+        "git_action",
+        "mcp_tool",
+        "project_probe",
+        "hygiene_action",
+        "done_facts",
+        "tracker_action",
+        "compose_instructions"
+      ]
+    },
+    "StepRetryPolicy": {
+      "description": "Per-step retry and turn-resume budget controlled by Brain.",
+      "type": "object",
+      "required": [
+        "backoff_base_ms",
+        "backoff_max_ms",
+        "max_retries",
+        "max_turn_resumes"
+      ],
+      "properties": {
+        "backoff_base_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "backoff_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "max_turn_resumes": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SubWorkflowSpawn": {
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "child_run_token",
+        "depth",
+        "directive",
+        "role",
+        "workflow_id"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "child_run_token": {
+          "description": "Pre-minted, encrypted run token for the child.",
+          "type": "string"
+        },
+        "depth": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "directive": {
+          "$ref": "#/definitions/StepDirective"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

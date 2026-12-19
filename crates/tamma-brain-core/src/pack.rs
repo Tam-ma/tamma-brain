@@ -534,7 +534,9 @@ fn compile_workflow(
         let delivery_actions: Vec<DeliveryAction> = exact_calls
             .iter()
             .filter_map(|c| match c {
-                ExactCall::GitAction { action_key } => DeliveryAction::from_action_key(action_key),
+                ExactCall::GitAction { action_key, .. } => {
+                    DeliveryAction::from_action_key(action_key)
+                }
                 _ => None,
             })
             .collect();
@@ -789,17 +791,30 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
             ExactCall::VerifyGate {
                 gate_id,
                 required_checks,
+                checks,
             } => {
                 valid_token(gate_id)
                     && required_checks.len() <= 32
                     && required_checks.iter().all(|t| valid_token(t))
+                    && checks.len() <= 32
+                    && checks.iter().all(|ck| valid_token(&ck.check_id))
             }
-            ExactCall::GitAction { action_key } => valid_token(action_key),
+            ExactCall::GitAction {
+                action_key,
+                base_ref,
+                ..
+            } => valid_token(action_key) && base_ref.as_deref().map_or(true, valid_token),
             ExactCall::McpTool {
                 server,
                 tool,
                 args_schema_ref,
             } => valid_token(server) && valid_token(tool) && valid_token(args_schema_ref),
+            ExactCall::ProjectProbe { probes } => probes.len() <= 16,
+            ExactCall::HygieneAction { .. } => true,
+            ExactCall::DoneFacts { checks } => {
+                checks.len() <= 32 && checks.iter().all(|c| valid_token(c))
+            }
+            ExactCall::TrackerAction { action } => valid_token(action),
         };
         if !ok {
             return Err("invalid exact call".into());
@@ -811,8 +826,22 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
 /// Conservative defaults when a stage does not author its exact calls.
 fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
     let tools: &[&str] = match s.role {
-        Role::Planner | Role::Reviewer => &["read_file", "search"],
-        Role::Implementer | Role::Repairer => &["read_file", "search", "edit_file", "run_tests"],
+        Role::Planner
+        | Role::Architect
+        | Role::Reviewer
+        | Role::Pentester
+        | Role::ProductOwner
+        | Role::UxDesigner
+        | Role::Researcher
+        | Role::ScrumMaster
+        | Role::Support => &["read_file", "search"],
+        Role::Implementer
+        | Role::Repairer
+        | Role::Developer
+        | Role::Devops
+        | Role::Sre
+        | Role::Dba
+        | Role::TechWriter => &["read_file", "search", "edit_file", "run_tests"],
         Role::Tester => &["read_file", "search", "run_tests", "run_lint"],
         Role::Orchestrator => &[],
     };
@@ -823,6 +852,7 @@ fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
             tier: s.tier,
             allowed_tools: tools.iter().map(|t| t.to_string()).collect(),
             max_turns: None,
+            timeout_ms: None,
         });
     }
     if s.kind == StageKind::Verify {
@@ -836,6 +866,7 @@ fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
         calls.push(ExactCall::VerifyGate {
             gate_id: s.stage_id.clone(),
             required_checks: checks,
+            checks: Vec::new(),
         });
     }
     calls

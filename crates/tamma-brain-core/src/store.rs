@@ -30,6 +30,7 @@ pub enum Op {
     NextStep,
     Respond,
     Cancel,
+    Intervene,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,8 +144,10 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         now_ms: u64,
     ) -> IdemOutcome {
         use dashmap::mapref::entry::Entry;
-        let step_advancing =
-            matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
+        let step_advancing = matches!(
+            key.op,
+            Op::NextStep | Op::Respond | Op::Cancel | Op::Intervene
+        ) && key.step_seq > 0;
         if !step_advancing {
             return match self.entries.entry(key) {
                 Entry::Occupied(mut e) => {
@@ -271,6 +274,9 @@ pub enum AuditKind {
     RunHalted,
     RunAwaitingHuman,
     RunResumed,
+    RunIntervened,
+    TriggerFired,
+    TriggersPolled,
     EventsQueried,
     Evaluated,
     OrcDecided,

@@ -17,7 +17,11 @@ pub const PROTOCOL_VERSION: &str = "v1";
 /// stages (`push`, `open_pull_request`, `merge`), `HaltCode::WaitExpired`,
 /// `RunOutcome::NotDelivered`, and `POST /v1/workflows/respond`.
 pub const PROTOCOL_VERSION_V2: &str = "v2";
-/// Optional request header allowing clients to negotiate protocol version (`v1` | `v2`).
+/// Protocol v3 enables Full-mode Brain-driven flows: resolved `workflow_id`,
+/// preflight `AwaitHuman` on start, narration cues, triggers API, mid-run
+/// intervention, and fact-reporting receipts.
+pub const PROTOCOL_VERSION_V3: &str = "v3";
+/// Optional request header allowing clients to negotiate protocol version (`v1` | `v2` | `v3`).
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 /// Optional comma-separated request header advertising client capabilities
 /// (e.g. `optional_max_turns`) on `POST /v1/workflows/start` and
@@ -43,6 +47,55 @@ pub const LITE_REGISTER_DEVICE_PATH: &str = "/v1/lite/devices/register";
 
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
+
+/// Public seat-facing route paths.
+pub mod paths {
+    pub const START: &str = "/v1/workflows/start";
+    pub const NEXT_STEP: &str = "/v1/workflows/next-step";
+    pub const RESPOND: &str = "/v1/workflows/respond";
+    pub const EVENTS: &str = "/v1/workflows/events";
+    pub const ACTIVE: &str = "/v1/workflows/active";
+    pub const CANCEL: &str = "/v1/workflows/cancel";
+    pub const EVALUATE: &str = "/v1/workflows/evaluate";
+    pub const ORC_DECIDE: &str = "/v1/orc/decide";
+    pub const REGISTER_DEVICE: &str = "/v1/devices/register";
+    pub const REVOKE_DEVICE: &str = "/v1/devices/revoke";
+    /// Full Brain only; forwarded to `/internal/brain/v1/triggers/fire`.
+    pub const TRIGGERS_FIRE: &str = "/v1/triggers/fire";
+    /// Full Brain only; forwarded to `/internal/brain/v1/triggers/pending`.
+    pub const TRIGGERS_PENDING: &str = "/v1/triggers/pending";
+    /// Full Brain only; forwarded to `/internal/brain/v1/workflows/intervene`.
+    pub const INTERVENE: &str = "/v1/workflows/intervene";
+}
+
+/// Client capability flags advertised on start / trigger requests.
+pub mod capabilities {
+    /// Master activation flag for Full-mode v3 Brain-driven flows.
+    pub const FULL_V3: &str = "full_v3";
+    pub const NARRATION: &str = "narration";
+    pub const INTERVENE: &str = "intervene";
+    pub const DONE_FACTS: &str = "done_facts";
+    pub const PROJECT_PROBE: &str = "project_probe";
+    pub const NEW_PROJECT: &str = "new_project";
+    pub const ACCEPTANCE: &str = "acceptance";
+    pub const FILE_ISSUE: &str = "file_issue";
+    pub const OPTIONAL_MAX_TURNS: &str = super::CAPABILITY_OPTIONAL_MAX_TURNS;
+}
+
+/// Allowlisted factual refusal reason codes reported on step receipts.
+pub mod receipt_reasons {
+    pub const VERIFY_GATE_PIN_BROKEN: &str = "verify_gate.pin_broken";
+    pub const VERIFY_GATE_CONFINEMENT_FAILED: &str = "verify_gate.confinement_failed";
+}
+
+/// Closed-vocabulary v3 run event kinds.
+pub mod event_kind {
+    pub const NARRATION: &str = "narration";
+    pub const INTERVENTION_APPLIED: &str = "intervention.applied";
+    pub const INSIST_ACKNOWLEDGED: &str = "insist.acknowledged";
+    pub const RUN_INTERRUPTED: &str = "run.interrupted";
+    pub const STEP_SKIPPED: &str = "step.skipped";
+}
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).
 pub mod limits {
@@ -98,6 +151,24 @@ pub mod limits {
     /// `capabilities` on a start request, and the length of each.
     pub const MAX_CAPABILITIES: usize = 16;
     pub const MAX_CAPABILITY_CHARS: usize = 32;
+    /// Inclusive upper bound of `autonomy_dial` (`0..=100`); `101..=255` is rejected, never clamped.
+    pub const MAX_AUTONOMY_DIAL: u8 = 100;
+    pub const MAX_OPEN_INTERRUPTIONS: usize = 32;
+    pub const MAX_SUPPORTED_TOOLS: usize = 64;
+    pub const MAX_REMAINING_STAGES: usize = 32;
+    pub const MAX_CHECK_SPECS: usize = 32;
+    pub const MAX_CHECK_RESULTS: usize = 32;
+    pub const MAX_DONE_CHECKS: usize = 32;
+    pub const MAX_PROBES: usize = 16;
+    pub const MAX_PROJECT_IDS: usize = 128;
+    pub const MAX_DUE_TRIGGERS: usize = 64;
+    pub const MAX_LANGUAGES: usize = 32;
+    pub const MAX_INSTRUCTION_KINDS: usize = 32;
+    pub const MAX_NARRATION_LABEL_CHARS: usize = 128;
+    pub const MAX_NARRATION_MESSAGE_CHARS: usize = 1_000;
+    pub const MAX_NARRATION_WHY_CHARS: usize = 1_000;
+    pub const MAX_INSISTENCE_CHARS: usize = 1_000;
+    pub const MAX_INTERVENTION_INSTRUCTION_CHARS: usize = 4_000;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -162,17 +233,101 @@ impl CellPool {
 }
 
 /// Agent role a step must be executed as.
+///
+/// Includes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles
+/// (`planner`, `implementer`, `repairer`) for signed reference packs and
+/// backward compatibility. Legacy aliases such as `"security"` deserialize to
+/// their canonical role (`pentester`). `"triager"` and unknown roles are
+/// rejected on active directives and receipts.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    // 15 canonical roles (D15-1).
+    #[serde(alias = "chat")]
+    Orchestrator,
+    #[serde(alias = "analyst")]
+    ProductOwner,
+    #[serde(alias = "debugger", alias = "senior_developer")]
+    Developer,
+    Devops,
+    Sre,
+    Tester,
+    Architect,
+    Reviewer,
+    #[serde(alias = "security")]
+    Pentester,
+    #[serde(alias = "writer")]
+    TechWriter,
+    UxDesigner,
+    Researcher,
+    Dba,
+    ScrumMaster,
+    Support,
+    // Legacy v1/v2 wire roles kept for signed reference packs & v1/v2 clients.
     Planner,
     Implementer,
-    Tester,
     Repairer,
-    Reviewer,
-    Orchestrator,
+}
+
+impl Role {
+    /// All 15 canonical roles (D15-1).
+    pub const CANONICAL_ROLES: [Role; 15] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+    ];
+
+    /// Map legacy v1/v2 wire roles to their canonical D15-1 role.
+    pub const fn canonical(self) -> Role {
+        match self {
+            Role::Planner => Role::Architect,
+            Role::Implementer | Role::Repairer => Role::Developer,
+            other => other,
+        }
+    }
+
+    /// Whether `self` is one of the 15 canonical D15-1 roles.
+    pub const fn is_canonical(self) -> bool {
+        !matches!(self, Role::Planner | Role::Implementer | Role::Repairer)
+    }
+
+    /// Canonical wire string spelling of `self`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Orchestrator => "orchestrator",
+            Role::ProductOwner => "product_owner",
+            Role::Developer => "developer",
+            Role::Devops => "devops",
+            Role::Sre => "sre",
+            Role::Tester => "tester",
+            Role::Architect => "architect",
+            Role::Reviewer => "reviewer",
+            Role::Pentester => "pentester",
+            Role::TechWriter => "tech_writer",
+            Role::UxDesigner => "ux_designer",
+            Role::Researcher => "researcher",
+            Role::Dba => "dba",
+            Role::ScrumMaster => "scrum_master",
+            Role::Support => "support",
+            Role::Planner => "planner",
+            Role::Implementer => "implementer",
+            Role::Repairer => "repairer",
+        }
+    }
 }
 
 /// Capability/cost tier for model selection.
@@ -273,9 +428,12 @@ pub struct EraseSeatResponse {
 // ---------------------------------------------------------------------------
 
 /// Start a run of a **server-side** playbook. Only `workflow_id` selects the
-/// workflow; user-authored workflow definitions are not accepted (unknown
-/// fields are rejected).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// workflow (`"auto"` lets Brain choose on v3); user-authored workflow
+/// definitions are not accepted (unknown fields are rejected).
+///
+/// Note: derives `PartialEq` (not `Eq`) because `client_facts` carries
+/// [`ProviderOffer`] whose [`ModelOffer`] holds `f32` cost weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StartRunRequest {
     pub workflow_id: String,
@@ -284,9 +442,9 @@ pub struct StartRunRequest {
     /// original response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
-    /// Optional protocol version negotiation (`"v1"` or `"v2"`). When omitted,
+    /// Optional protocol version negotiation (`"v1"`, `"v2"`, or `"v3"`). When omitted,
     /// defaults to `"v1"` (or `x-tamma-protocol-version` header if supplied)
-    /// so older v1 clients never receive `await_human` or v2 delivery stages.
+    /// so older v1 clients never receive `await_human` or v2/v3 features.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<String>,
     /// Where the run comes from on the client. Required by
@@ -295,11 +453,122 @@ pub struct StartRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
     /// What the client can do beyond its protocol version (Tamma #732),
-    /// e.g. `acceptance`: it runs the `accept` stage and reports
-    /// `acceptance` on its receipt. Passed to the cell as sent; the cell
+    /// e.g. `acceptance`, `full_v3`. Passed to the cell as sent; the cell
     /// ignores values it does not know. Bounded by [`check_capabilities`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// Closed client facts measured on Desktop for v3 Brain-driven decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_facts: Option<ClientStartFacts>,
+}
+
+/// Who initiated the workflow start on the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerKind {
+    Person,
+    Agent,
+    Unattended,
+}
+
+/// Reference to an open local interruption reported as a closed fact at start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenInterruptionRef {
+    pub workflow_id: String,
+    pub stage_id: String,
+    /// `"stopped"` | `"cancelled"` | `"skipped"`.
+    pub action: String,
+    pub occurred_at_ms: u64,
+}
+
+/// Closed client facts reported at run start or trigger fire.
+///
+/// Derives `PartialEq` (not `Eq`) because `provider_offers` contains float cost weights.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientStartFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_kind: Option<CallerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tutorial_completed: Option<bool>,
+    /// Current local autonomy dial (strictly `0..=100`), reported as fact.
+    /// Values `101..=255` MUST be rejected with HTTP 400 — NEVER silently clamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_dial: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_held_locally: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_char_len: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_settled_count: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_offers: Vec<ProviderOffer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_facts: Option<ProjectFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_facts: Option<ProjectCheckFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runs_on_project: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runs_total: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_interruptions: Vec<OpenInterruptionRef>,
+}
+
+/// Strictly validate an optional `autonomy_dial` value against `0..=100`.
+/// Rejects `101..=255` with an error; never clamps.
+pub fn check_autonomy_dial(dial: Option<u8>) -> Result<(), &'static str> {
+    if dial.is_some_and(|d| d > limits::MAX_AUTONOMY_DIAL) {
+        return Err("autonomy_dial must be in 0..=100");
+    }
+    Ok(())
+}
+
+impl ClientStartFacts {
+    /// Validate bounds and strict `autonomy_dial` (`0..=100`, never clamped).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        check_autonomy_dial(self.autonomy_dial)?;
+        if self.provider_offers.len() > limits::MAX_PROVIDERS
+            || self.provider_offers.iter().any(|p| {
+                p.provider.is_empty()
+                    || p.provider.len() > limits::MAX_ID_CHARS
+                    || p.models.len() > limits::MAX_MODELS_PER_PROVIDER
+                    || p.models.iter().any(|m| {
+                        m.model_id.is_empty()
+                            || m.model_id.len() > limits::MAX_ID_CHARS
+                            || m.cost_weight.is_some_and(|c| !c.is_finite() || c < 0.0)
+                    })
+            })
+        {
+            return Err("invalid provider_offers");
+        }
+        if self.supported_tools.len() > limits::MAX_SUPPORTED_TOOLS
+            || self
+                .supported_tools
+                .iter()
+                .any(|t| t.is_empty() || t.len() > limits::MAX_ID_CHARS)
+        {
+            return Err("invalid supported_tools");
+        }
+        if self.open_interruptions.len() > limits::MAX_OPEN_INTERRUPTIONS
+            || self.open_interruptions.iter().any(|i| {
+                i.workflow_id.is_empty()
+                    || i.workflow_id.len() > limits::MAX_ID_CHARS
+                    || i.stage_id.is_empty()
+                    || i.stage_id.len() > limits::MAX_ID_CHARS
+                    || !matches!(i.action.as_str(), "stopped" | "cancelled" | "skipped")
+            })
+        {
+            return Err("invalid open_interruptions");
+        }
+        if let Some(pf) = &self.project_facts {
+            pf.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
@@ -309,9 +578,19 @@ pub struct StartRunRequest {
 /// with `missing field max_turns`.
 pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
+/// Whether `capabilities` advertises `cap`.
+pub fn client_has_capability(capabilities: Option<&[String]>, cap: &str) -> bool {
+    capabilities.is_some_and(|caps| caps.iter().any(|c| c == cap))
+}
+
 /// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].
 pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> bool {
-    capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
+    client_has_capability(capabilities, CAPABILITY_OPTIONAL_MAX_TURNS)
+}
+
+/// Whether `capabilities` advertises [`capabilities::FULL_V3`].
+pub fn client_accepts_full_v3(capabilities: Option<&[String]>) -> bool {
+    client_has_capability(capabilities, capabilities::FULL_V3)
 }
 
 /// Capabilities accepted from [`CLIENT_CAPABILITIES_HEADER`].
@@ -382,8 +661,8 @@ pub fn merge_header_capabilities_all<'a>(
 
 /// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
 /// [`limits::MAX_CAPABILITY_CHARS`] characters.
-pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {
-    let Some(caps) = &req.capabilities else {
+pub fn check_capabilities_slice(caps: Option<&[String]>) -> Result<(), &'static str> {
+    let Some(caps) = caps else {
         return Ok(());
     };
     if caps.len() > limits::MAX_CAPABILITIES {
@@ -396,6 +675,12 @@ pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {
         return Err("capability too long");
     }
     Ok(())
+}
+
+/// `capabilities` within [`limits::MAX_CAPABILITIES`] items of at most
+/// [`limits::MAX_CAPABILITY_CHARS`] characters.
+pub fn check_capabilities(req: &StartRunRequest) -> Result<(), &'static str> {
+    check_capabilities_slice(req.capabilities.as_deref())
 }
 
 /// What started a run on the client.
@@ -436,16 +721,97 @@ impl RunContext {
 pub struct StartRunResponse {
     pub protocol_version: String,
     pub run_id: String,
+    /// Resolved concrete workflow ID (never `"auto"`). Sealed into `RunClaims`
+    /// and persisted by Desktop on v3 starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
     /// Pack version this run is pinned to (`pack_id@version`).
     pub pack_version: String,
     /// Workflow version this run is pinned to.
     pub workflow_version: String,
     /// Opaque, encrypted, authenticated cursor. Echo it back verbatim.
     pub run_token: String,
-    pub directive: StepDirective,
+    /// Populated on v1/v2 and on v3 when `decision` is `Execute`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<StepDirective>,
+    /// Populated on v3: allows `Execute`, preflight `AwaitHuman`, `Halt`, or `Complete` at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    /// Optional Brain narration cue for start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+}
+
+/// High-level execution kind of a [`StepDirective`] so Desktop dispatches on
+/// structured metadata rather than `stage_id` strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    ProviderTurn,
+    VerifyGate,
+    GitAction,
+    McpTool,
+    ProjectProbe,
+    HygieneAction,
+    DoneFacts,
+    TrackerAction,
+    ComposeInstructions,
+}
+
+/// Importance level for narration cues and insistence prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportanceLevel {
+    #[default]
+    Normal,
+    Important,
+    Critical,
+}
+
+/// Plain-English narration cue supplied by Brain for Desktop chat/status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NarrationCue {
+    /// Short plain-English label for UI/status (e.g. `"Repository hygiene"`).
+    pub label: String,
+    /// Plain-English message the Orchestrator narrates in chat.
+    pub message: String,
+    /// Optional explanation of why this step matters (Important/Critical steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub importance: ImportanceLevel,
+}
+
+/// Per-step retry and turn-resume budget controlled by Brain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StepRetryPolicy {
+    pub max_retries: u8,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
+    pub max_turn_resumes: u8,
+}
+
+/// Whether Brain authorizes direct execution or requires human approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepApprovalMode {
+    /// Brain authorizes direct execution without asking (zero local dial check in Full mode).
+    Auto,
+    /// Brain requires human approval (emitted via `AwaitHuman` before execution).
+    AlwaysAsk,
+}
+
+/// Per-step authorization policy attached by Brain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StepApprovalPolicy {
+    pub mode: StepApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_level: Option<u8>,
 }
 
 /// A single, disposable, task-specific work order.
@@ -472,6 +838,64 @@ pub struct StepDirective {
     pub expires_at_ms: u64,
     /// Opaque identifier; carries no client-meaningful information.
     pub watermark_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind: Option<StepKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<StepRetryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<StepApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<String>,
+    /// Explicit review-vote metadata (D15-2) so specialist roles extract `review_approved` votes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_vote: Option<bool>,
+}
+
+/// Provenance of a check requested by [`ExactCall::VerifyGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSource {
+    Confirmed,
+    ManifestDiscovered,
+    Declared,
+}
+
+/// Structured check specification on [`ExactCall::VerifyGate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckSpec {
+    pub check_id: String,
+    pub source: CheckSource,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Closed probe kinds requested by [`ExactCall::ProjectProbe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectProbeKind {
+    GitStatus,
+    GitRemote,
+    ProjectType,
+    AgentInstructions,
+    CheckDiscovery,
+    HygieneScan,
+}
+
+/// Closed hygiene operations requested by [`ExactCall::HygieneAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HygieneOp {
+    Scan,
+    Propose,
+    Apply,
 }
 
 /// A typed, governed operation the client executes exactly as specified.
@@ -479,22 +903,32 @@ pub struct StepDirective {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExactCall {
     /// One model conversation as `role` on a `tier` model, restricted to the
-    /// listed tools and optional turn budget.
+    /// listed tools and optional turn/time budgets.
     ProviderTurn {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_turns: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// Run a verification gate; every listed check must be reported.
     VerifyGate {
         gate_id: String,
         required_checks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<CheckSpec>,
     },
-    /// Perform a pre-approved git action identified by key (e.g. `commit`,
-    /// `open_pull_request`).
-    GitAction { action_key: String },
+    /// Perform a single atomic git action identified by key (e.g. `init_repo`,
+    /// `create_worktree`, `sync`, `commit`, `push`, `open_pull_request`, `merge`).
+    GitAction {
+        action_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_detached: Option<bool>,
+    },
     /// Invoke one MCP tool whose arguments must validate against the
     /// referenced schema.
     McpTool {
@@ -502,6 +936,14 @@ pub enum ExactCall {
         tool: String,
         args_schema_ref: String,
     },
+    /// Measure closed project/git/check/hygiene facts locally.
+    ProjectProbe { probes: Vec<ProjectProbeKind> },
+    /// Execute one repo-hygiene operation (`scan`, `propose`, `apply`).
+    HygieneAction { action: HygieneOp },
+    /// Measure closed completion gate facts before Brain decides `Complete`.
+    DoneFacts { checks: Vec<String> },
+    /// Execute a closed tracker action (e.g. `"close_issue"`).
+    TrackerAction { action: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -580,11 +1022,21 @@ impl DocumentKind {
     /// Canonical document kind emitted by a client role.
     pub const fn canonical_for_role(role: Role) -> Self {
         match role {
-            Role::Planner => DocumentKind::Plan,
-            Role::Implementer | Role::Repairer => DocumentKind::Patch,
+            Role::Planner
+            | Role::Architect
+            | Role::ProductOwner
+            | Role::UxDesigner
+            | Role::Researcher
+            | Role::ScrumMaster => DocumentKind::Plan,
+            Role::Implementer
+            | Role::Repairer
+            | Role::Developer
+            | Role::Devops
+            | Role::Sre
+            | Role::Dba => DocumentKind::Patch,
             Role::Tester => DocumentKind::TestReport,
-            Role::Reviewer => DocumentKind::Review,
-            Role::Orchestrator => DocumentKind::Summary,
+            Role::Reviewer | Role::Pentester => DocumentKind::Review,
+            Role::Orchestrator | Role::TechWriter | Role::Support => DocumentKind::Summary,
         }
     }
 
@@ -628,6 +1080,154 @@ pub struct DocumentSummary {
     pub summary: String,
 }
 
+/// Closed project shape measured locally during probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectType {
+    CodeSingle,
+    CodeMonorepo,
+    DocsOnly,
+    ConfigOnly,
+    Empty,
+    Unknown,
+}
+
+/// Closed project/git facts measured on Desktop (zero paths, filenames, or code).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_type: Option<ProjectType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_git_repo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_detached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_agent_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+impl ProjectFacts {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.instruction_kinds.len() > limits::MAX_INSTRUCTION_KINDS
+            || self
+                .instruction_kinds
+                .iter()
+                .any(|k| k.is_empty() || k.len() > limits::MAX_ID_CHARS)
+        {
+            return Err("invalid project_facts.instruction_kinds");
+        }
+        if self.languages.len() > limits::MAX_LANGUAGES
+            || self
+                .languages
+                .iter()
+                .any(|l| l.is_empty() || l.len() > limits::MAX_ID_CHARS)
+        {
+            return Err("invalid project_facts.languages");
+        }
+        Ok(())
+    }
+}
+
+/// Pure command-selection and pin-integrity facts (never commands or paths).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCheckFacts {
+    #[serde(default)]
+    pub has_confirmed_test: bool,
+    #[serde(default)]
+    pub test_candidate_count: u8,
+    #[serde(default)]
+    pub test_unambiguous: bool,
+    #[serde(default)]
+    pub test_pin_eligible: bool,
+    #[serde(default)]
+    pub has_confirmed_lint: bool,
+    #[serde(default)]
+    pub lint_candidate_count: u8,
+    #[serde(default)]
+    pub lint_unambiguous: bool,
+    #[serde(default)]
+    pub lint_pin_eligible: bool,
+    #[serde(default)]
+    pub pin_intact: bool,
+}
+
+/// Closed factual reviewer verdict parsed from the reviewer's reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Approved,
+    ChangesRequested,
+    NeedsDiscussion,
+    Rejected,
+    Unclear,
+}
+
+/// Closed status of one check executed inside [`ExactCall::VerifyGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcomeStatus {
+    Passed,
+    Failed,
+    TimedOut,
+    Skipped,
+    Missing,
+}
+
+/// Per-check factual outcome reported on a `StepReceipt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckResultFact {
+    pub check_id: String,
+    pub status: CheckOutcomeStatus,
+    pub duration_ms: u64,
+    pub timed_out: bool,
+}
+
+/// Closed status of one completion gate measured during [`ExactCall::DoneFacts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DoneGateStatus {
+    Passed,
+    Failed,
+    Skipped,
+    NotApplicable,
+}
+
+/// Per-gate factual outcome reported for [`ExactCall::DoneFacts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DoneCheckFact {
+    pub gate_id: String,
+    pub status: DoneGateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Closed pre-merge git/hygiene facts reported before delivery actions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreMergeFacts {
+    #[serde(default)]
+    pub checked_tree_matches: bool,
+    #[serde(default)]
+    pub secret_scan_clean: bool,
+    #[serde(default)]
+    pub base_current: bool,
+    #[serde(default)]
+    pub remote_exists: bool,
+    #[serde(default)]
+    pub head_detached: bool,
+}
+
 /// Compact outcome report for the step that was just executed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StepReceipt {
@@ -669,19 +1269,19 @@ pub struct StepReceipt {
     /// `sync` stage only: whether the sync changed the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
-    /// `desktop-requirements` stages only.
+    /// `desktop-requirements` stages only (or requirements phase of `desktop-work`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirements: Option<RequirementsReceipt>,
-    /// `desktop-debug` stages only. Passed to the cell as sent: the cell
-    /// keeps only its closed values, ids and counts and refuses the rest
-    /// (`400 invalid_receipt`). The gateway checks only the workflow and
-    /// the size.
+    /// `desktop-debug` stages only (or debug phase of `desktop-work`). Passed to
+    /// the cell as sent: the cell keeps only its closed values, ids and counts
+    /// and refuses the rest (`400 invalid_receipt`). The gateway checks only the
+    /// workflow/phase and the size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<serde_json::Map<String, serde_json::Value>>,
-    /// `desktop-coding` stages only (`checks`, `tests_written`,
-    /// `tests_failed`, `fail_reason`, `red_tests_sha256`,
-    /// `red_change_reason`). Passed to the cell as sent; the cell checks
-    /// the values (`400 invalid_receipt`).
+    /// `desktop-coding` stages only (or coding phase of `desktop-work`): `checks`,
+    /// `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`,
+    /// `red_change_reason`. Passed to the cell as sent; the cell checks the values
+    /// (`400 invalid_receipt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
     /// Review stages: the issues the review left open, as ids and closed
@@ -694,6 +1294,47 @@ pub struct StepReceipt {
     /// Passed to the cell as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AcceptanceCounts>,
+    /// Closed project facts measured by [`ExactCall::ProjectProbe`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_facts: Option<ProjectFacts>,
+    /// Closed check/pin facts measured by [`ExactCall::ProjectProbe`] or `VerifyGate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_facts: Option<ProjectCheckFacts>,
+    /// Per-check factual outcomes from [`ExactCall::VerifyGate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_results: Option<Vec<CheckResultFact>>,
+    /// Per-gate factual outcomes from [`ExactCall::DoneFacts`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_checks: Option<Vec<DoneCheckFact>>,
+    /// Closed pre-merge facts measured before delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premerge_facts: Option<PreMergeFacts>,
+    /// Nested hygiene receipt for `new-project` hygiene stages (`hygiene_scan`,
+    /// `hygiene_propose`, `hygiene_apply`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hygiene: Option<crate::repo_hygiene::RepoHygieneReceipt>,
+    /// Closed factual reviewer verdict parsed from the reviewer's reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_verdict: Option<ReviewVerdict>,
+    /// Tools requested by Brain that Desktop does not support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_tools: Option<Vec<String>>,
+    /// Whether the local execution was interrupted before completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+    /// Whether the local execution exceeded Brain's `timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    /// Number of execution attempts Desktop used within `retry_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts_used: Option<u8>,
+    /// Current user autonomy dial (`0..=100`) when reported mid-run.
+    /// Values `101..=255` MUST be rejected with HTTP 400 — NEVER clamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_dial: Option<u8>,
+    /// Actual AI-turn role admitted by Desktop's provider hub (`None` on bookkeeping steps; D15-1/D15-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_role: Option<Role>,
 }
 
 /// One issue a review left open. Each field is optional on the wire, as on
@@ -781,6 +1422,13 @@ pub struct NextStepRequest {
     pub receipt: StepReceipt,
 }
 
+/// Reference to a workflow stage (used in `remaining_stages` and `skipped_stage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageRef {
+    pub stage_id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NextStepResponse {
     pub protocol_version: String,
@@ -789,6 +1437,15 @@ pub struct NextStepResponse {
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// Remaining stages reported on v3 (e.g. after skip/cancel/intervene).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_stages: Vec<StageRef>,
+    /// Stage skipped by the preceding `/respond` or `/intervene` call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_stage: Option<StageRef>,
+    /// Optional Brain narration cue accompanying this response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
 }
 
 /// What the client must do next.
@@ -826,6 +1483,23 @@ pub struct WaitOption {
     pub label: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Brain-supplied risk/importance context shown on important waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InsistenceContext {
+    pub level: ImportanceLevel,
+    /// Plain-English explanation of why this step matters.
+    pub why: String,
+    /// Concrete risk of skipping/declining.
+    pub risk_summary: String,
+    /// True when this wait is Brain's follow-up insistence prompt after an earlier decline.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_follow_up: bool,
+}
+
 /// Non-terminal human wait directive with question, options and expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AwaitHumanDirective {
@@ -849,6 +1523,18 @@ pub struct AwaitHumanDirective {
     /// back in `respond.answer`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    /// Whether Brain allows Desktop's auto-answer path on this wait.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_auto_answer: bool,
+    /// When true, Desktop keeps free-text answers local and sends only `choice`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub answer_stays_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insistence: Option<InsistenceContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
 }
 
 /// One question of a wait, with its suggested answers.
@@ -1068,6 +1754,246 @@ pub struct ActiveRunsResponse {
 #[serde(deny_unknown_fields)]
 pub struct CancelRunRequest {
     pub run_token: String,
+    /// Checkout-local monotonic hygiene sequence captured when stopping a
+    /// `repo-hygiene` or `new-project` run (defense-in-depth against in-flight retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_hygiene_seq: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Triggers & mid-run intervention (Protocol v3, Full Brain only)
+// ---------------------------------------------------------------------------
+
+/// Event kind submitted to `POST /v1/triggers/fire`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    ProjectAdded,
+    ProjectOpened,
+    ProjectRemoved,
+    RepoPulled,
+    IssueQueued,
+    ManualProjectCheck,
+    QueuedWorkReady,
+}
+
+/// How Desktop observed incoming commits for [`TriggerKind::RepoPulled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullSource {
+    /// New commits arrived on the local branch while Desktop was running.
+    LivePull,
+    /// New commits arrived while Desktop was closed, detected on project open.
+    OnProjectOpen,
+}
+
+/// Closed, fact-only summary of incoming commits from a pull (zero OIDs, paths,
+/// filenames, or diffs). Required (`Some`) on [`FireTriggerRequest`] iff
+/// `trigger == TriggerKind::RepoPulled`, and forbidden (`None`) otherwise.
+///
+/// Intentionally does NOT derive `Default` so `source` is always explicit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PullFacts {
+    pub source: PullSource,
+    /// Number of incoming commits received on the local branch since last checked HEAD.
+    pub commits_received: u32,
+    /// Number of files added or modified across the incoming commit range.
+    pub files_changed: u32,
+    /// True when `.gitignore` or another ignore-config file changed in the range.
+    pub ignore_files_changed: bool,
+    /// True when any added/modified file matches secret or generated/local hygiene rules.
+    pub hygiene_relevant_files_changed: bool,
+    /// True when any newly tracked file was added in the incoming range.
+    pub tracked_files_added: bool,
+    /// Checkout-local monotonic counter incremented on each observed pull/HEAD advance.
+    pub hygiene_seq: u64,
+}
+
+/// Request body for `POST /v1/triggers/fire`.
+///
+/// Derives `PartialEq` (not `Eq`) because `client_facts` contains [`ProviderOffer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FireTriggerRequest {
+    pub trigger: TriggerKind,
+    pub run_context: RunContext,
+    /// Present when claiming a promoted queued item from `/v1/triggers/pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_fire_id: Option<String>,
+    /// Present when claiming promoted queued work (`TriggerKind::QueuedWorkReady`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    /// Required (`Some`) iff `trigger == TriggerKind::RepoPulled`; forbidden (`None`)
+    /// for every other `TriggerKind` (rejected with HTTP 400 on violation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_facts: Option<PullFacts>,
+    /// Required non-empty idempotency key (rejected with HTTP 400 if empty/missing).
+    pub client_request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_facts: Option<ClientStartFacts>,
+}
+
+impl FireTriggerRequest {
+    /// Enforce wire invariants for `POST /v1/triggers/fire`:
+    /// - `client_request_id` is non-empty and bounded;
+    /// - `pull_facts` is `Some` iff `trigger == TriggerKind::RepoPulled`;
+    /// - `run_context`, optional ids, `capabilities`, and `client_facts` (incl. `autonomy_dial` `0..=100`) are valid.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let id_ok = |s: &str| {
+            !s.trim().is_empty()
+                && s.len() <= limits::MAX_ID_CHARS
+                && !s.chars().any(char::is_control)
+        };
+        if !id_ok(&self.client_request_id) {
+            return Err("client_request_id is required and must be non-empty");
+        }
+        match (self.trigger, &self.pull_facts) {
+            (TriggerKind::RepoPulled, None) => {
+                return Err("pull_facts is required when trigger is repo_pulled");
+            }
+            (t, Some(_)) if t != TriggerKind::RepoPulled => {
+                return Err("pull_facts is only allowed when trigger is repo_pulled");
+            }
+            _ => {}
+        }
+        if !self.run_context.is_bounded() {
+            return Err("invalid run_context");
+        }
+        if self.trigger_fire_id.as_deref().is_some_and(|s| !id_ok(s)) {
+            return Err("invalid trigger_fire_id");
+        }
+        if self.queue_id.as_deref().is_some_and(|s| !id_ok(s)) {
+            return Err("invalid queue_id");
+        }
+        check_capabilities_slice(self.capabilities.as_deref())?;
+        if let Some(facts) = &self.client_facts {
+            facts.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Decision returned by `POST /v1/triggers/fire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "body", rename_all = "snake_case")]
+pub enum TriggerDecision {
+    /// Brain started a workflow (e.g. `new-project` or `repo-hygiene`).
+    StartRun(Box<StartRunResponse>),
+    /// An active run already exists for this `(seat, project, workflow)`.
+    AttachExisting {
+        run_id: String,
+        workflow_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narration: Option<NarrationCue>,
+    },
+    /// Accepted into Brain's server-side concurrency queue.
+    Queued {
+        queue_id: String,
+        workflow_id: String,
+        position: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narration: Option<NarrationCue>,
+    },
+    /// Deferred by Brain (e.g. pull coalescing / backoff window).
+    Deferred {
+        retry_after_ms: u64,
+        reason_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narration: Option<NarrationCue>,
+    },
+    /// Brain decided not to start (e.g. irrelevant pull or stopped interruption open).
+    NoOp {
+        reason_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        narration: Option<NarrationCue>,
+    },
+}
+
+/// Request body for `POST /v1/triggers/pending`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PendingTriggersRequest {
+    pub device_id: String,
+    /// Opaque `project_id`s currently attached on this Desktop instance.
+    pub project_ids: Vec<String>,
+}
+
+/// Kind of promoted trigger returned by `POST /v1/triggers/pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingTriggerKind {
+    QueuedWork,
+    /// Pending relevant pull(s) that arrived while an earlier hygiene/onboarding check was active.
+    PullHygieneFollowUp,
+}
+
+/// One promoted trigger ready for Desktop to claim via `POST /v1/triggers/fire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DueTrigger {
+    pub kind: PendingTriggerKind,
+    pub trigger_fire_id: String,
+    pub project_id: String,
+    pub workflow_id: String,
+    /// Present (`Some`) iff `kind == PendingTriggerKind::QueuedWork`; `None` for `PullHygieneFollowUp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    pub narration: NarrationCue,
+}
+
+/// Response body for `POST /v1/triggers/pending`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingTriggersResponse {
+    pub protocol_version: String,
+    pub due: Vec<DueTrigger>,
+    /// Brain-controlled interval before polling again.
+    pub next_poll_ms: u64,
+}
+
+/// Kind of mid-run user intervention sent to `POST /v1/workflows/intervene`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InterventionKind {
+    Steer,
+    SkipStep,
+    Replan,
+    SwitchFlow,
+}
+
+/// Request body for `POST /v1/workflows/intervene`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InterveneRequest {
+    pub run_token: String,
+    pub kind: InterventionKind,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+impl std::fmt::Debug for InterveneRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InterveneRequest")
+            .field("run_token", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("instruction", &"<redacted>")
+            .field("client_request_id", &self.client_request_id)
+            .finish()
+    }
+}
+
+/// Response body for `POST /v1/workflows/intervene`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InterveneResponse {
+    pub protocol_version: String,
+    pub run_token: String,
+    pub decision: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_stages: Vec<StageRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1143,6 +2069,12 @@ pub struct RunSummary {
     /// statuses, document hashes; never evidence text), as the cell sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Reason code when `assumed == Some(true)` (v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
+    /// Optional Brain narration cue on completion (v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1168,6 +2100,9 @@ pub enum HaltCode {
 pub struct HaltReason {
     pub code: HaltCode,
     pub message: String,
+    /// Stages left undone when the run halted/cancelled (v3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_stages: Vec<StageRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,10 +2526,11 @@ pub mod internal {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, DocumentSummary,
-        EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind, IssueContext,
-        ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier, StepReceipt, WaitOption,
-        WaitQuestion,
+        is_false, AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ClientStartFacts,
+        DocumentSummary, EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind,
+        InsistenceContext, InterventionKind, IssueContext, ModelTier, NarrationCue, ProviderOffer,
+        PullFacts, ResumeState, Role, RunContext, SeatTier, StageRef, StepApprovalPolicy, StepKind,
+        StepReceipt, StepRetryPolicy, TriggerKind, WaitOption, WaitQuestion,
     };
 
     /// Path prefix served by every Elsa cell.
@@ -1608,6 +2544,9 @@ pub mod internal {
     pub const PATH_ACTIVE: &str = "/internal/brain/v1/workflows/active";
     pub const PATH_CANCEL: &str = "/internal/brain/v1/workflows/cancel";
     pub const PATH_ERASE_SEAT: &str = "/internal/brain/v1/seats/erase";
+    pub const PATH_TRIGGERS_FIRE: &str = "/internal/brain/v1/triggers/fire";
+    pub const PATH_TRIGGERS_PENDING: &str = "/internal/brain/v1/triggers/pending";
+    pub const PATH_INTERVENE: &str = "/internal/brain/v1/workflows/intervene";
 
     /// Hex HMAC-SHA256 over the canonical signing string.
     pub const HEADER_SIG: &str = "x-tamma-brain-sig";
@@ -1628,14 +2567,16 @@ pub mod internal {
     }
 
     /// Start a workflow instance on the cell.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    ///
+    /// Derives `PartialEq` (not `Eq`) because `client_facts` carries `ProviderOffer`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellStartRequest {
         /// Gateway run id (opaque to the cell; for correlation only).
         pub run_id: String,
         pub caller: InternalCaller,
         pub workflow_id: String,
         pub issue: IssueContext,
-        /// Negotiated wire protocol version (`"v1"` or `"v2"`, omitted = `"v1"`).
+        /// Negotiated wire protocol version (`"v1"`, `"v2"`, or `"v3"`, omitted = `"v1"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub protocol_version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1643,6 +2584,9 @@ pub mod internal {
         /// The client's `capabilities`, as sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capabilities: Option<Vec<String>>,
+        /// Closed client facts measured on Desktop for v3 starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client_facts: Option<ClientStartFacts>,
     }
 
     /// Verified completion of a child instance, forwarded at fan-in.
@@ -1712,6 +2656,22 @@ pub mod internal {
         pub exact_calls: Vec<ExactCall>,
         #[serde(default)]
         pub max_retries: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub step_kind: Option<StepKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub narration: Option<NarrationCue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub poll_interval_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retry_policy: Option<StepRetryPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_policy: Option<StepApprovalPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub review_vote: Option<bool>,
     }
 
     /// A child instance started by the cell for a fan-out.
@@ -1722,10 +2682,6 @@ pub mod internal {
         pub workflow_id: String,
         pub role: Role,
         pub step: InternalStep,
-    }
-
-    fn is_false(b: &bool) -> bool {
-        !*b
     }
 
     /// Resume a human-wait bookmark or a client-suspended/interrupted run.
@@ -1785,6 +2741,16 @@ pub mod internal {
         pub expires_at_ms: Option<u64>,
         #[serde(default)]
         pub questions: Option<Vec<WaitQuestion>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub allow_auto_answer: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub answer_stays_local: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub insistence: Option<InsistenceContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub narration: Option<NarrationCue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub poll_interval_ms: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1806,7 +2772,7 @@ pub mod internal {
         AwaitHuman(InternalAwaitHuman),
     }
 
-    /// Response to `start` and `next-step`.
+    /// Response to `start`, `next-step`, `respond`, `cancel`, and `intervene`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellDirectiveResponse {
         /// Elsa workflow instance id (sealed into the run token; never shown
@@ -1814,6 +2780,9 @@ pub mod internal {
         pub elsa_instance_id: String,
         /// Opaque Elsa bookmark to resume from (sealed; never shown).
         pub bookmark_token: String,
+        /// Resolved concrete workflow ID returned on start (never `"auto"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow_id: Option<String>,
         /// Workflow definition version the instance runs (pinned).
         pub workflow_version: String,
         /// Deployment/package version of the cell's workflow set.
@@ -1821,9 +2790,15 @@ pub mod internal {
         pub decision: InternalCellDecision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub run_context: Option<RunContext>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub remaining_stages: Vec<StageRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skipped_stage: Option<StageRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub narration: Option<NarrationCue>,
     }
 
-    /// Body of a `complete` decision (`desktop-requirements`).
+    /// Body of a `complete` decision (`desktop-requirements`, `desktop-debug`, `desktop-coding`, v3).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCompleteBody {
         /// Absent on a triage body that only names `next_workflow_id`.
@@ -1844,6 +2819,10 @@ pub mod internal {
         /// `desktop-coding`: the coding result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assumption_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub narration: Option<NarrationCue>,
     }
 
     /// The caller's unfinished root runs on this cell.
@@ -1901,6 +2880,102 @@ pub mod internal {
         pub run_id: String,
         pub caller: InternalCaller,
         pub elsa_instance_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stopped_hygiene_seq: Option<u64>,
+    }
+
+    /// Forwarded trigger evaluation (`POST /internal/brain/v1/triggers/fire`).
+    ///
+    /// Derives `PartialEq` (not `Eq`) because `client_facts` carries `ProviderOffer`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellFireTriggerRequest {
+        /// Gateway-minted run id to correlate if Elsa decides `StartRun`.
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub device_id: String,
+        pub trigger: TriggerKind,
+        pub run_context: RunContext,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub trigger_fire_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub queue_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pull_facts: Option<PullFacts>,
+        pub client_request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client_facts: Option<ClientStartFacts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub protocol_version: Option<String>,
+    }
+
+    /// Cell response to `/internal/brain/v1/triggers/fire`. When the cell
+    /// decides `StartRun`, it returns an [`InternalCellDirectiveResponse`] so
+    /// the gateway seals `RunClaims` into the public `run_token`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
+    pub enum InternalCellTriggerDecision {
+        StartRun(Box<InternalCellDirectiveResponse>),
+        AttachExisting {
+            run_id: String,
+            workflow_id: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            narration: Option<NarrationCue>,
+        },
+        Queued {
+            queue_id: String,
+            workflow_id: String,
+            position: u16,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            narration: Option<NarrationCue>,
+        },
+        Deferred {
+            retry_after_ms: u64,
+            reason_code: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            narration: Option<NarrationCue>,
+        },
+        NoOp {
+            reason_code: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            narration: Option<NarrationCue>,
+        },
+    }
+
+    /// Forwarded pending trigger poll (`POST /internal/brain/v1/triggers/pending`).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellPendingTriggersRequest {
+        pub caller: InternalCaller,
+        pub device_id: String,
+        pub project_ids: Vec<String>,
+    }
+
+    /// Forwarded mid-run intervention (`POST /internal/brain/v1/workflows/intervene`).
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellInterveneRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
+        pub bookmark_token: String,
+        pub kind: InterventionKind,
+        pub instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client_request_id: Option<String>,
+    }
+
+    impl std::fmt::Debug for InternalCellInterveneRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("InternalCellInterveneRequest")
+                .field("run_id", &self.run_id)
+                .field("caller", &self.caller)
+                .field("elsa_instance_id", &self.elsa_instance_id)
+                .field("bookmark_token", &"<redacted>")
+                .field("kind", &self.kind)
+                .field("instruction", &"<redacted>")
+                .field("client_request_id", &self.client_request_id)
+                .finish()
+        }
     }
 
     /// Account deletion: the cell deletes every run (any status, with its

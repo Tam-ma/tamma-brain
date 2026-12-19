@@ -17,6 +17,14 @@
     },
     "run_id": {
       "type": "string"
+    },
+    "stopped_hygiene_seq": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
     }
   },
   "definitions": {

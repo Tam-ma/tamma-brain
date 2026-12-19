@@ -66,6 +66,19 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         files_untracked: None,
         triage: None,
         changed: None,
+        project_facts: None,
+        check_facts: None,
+        check_results: None,
+        done_checks: None,
+        premerge_facts: None,
+        hygiene: None,
+        review_verdict: None,
+        unsupported_tools: None,
+        interrupted: None,
+        timed_out: None,
+        attempts_used: None,
+        autonomy_dial: None,
+        executed_role: None,
     }
 }
 
@@ -103,6 +116,19 @@ fn failed() -> StepReceipt {
         files_untracked: None,
         triage: None,
         changed: None,
+        project_facts: None,
+        check_facts: None,
+        check_results: None,
+        done_checks: None,
+        premerge_facts: None,
+        hygiene: None,
+        review_verdict: None,
+        unsupported_tools: None,
+        interrupted: None,
+        timed_out: None,
+        attempts_used: None,
+        autonomy_dial: None,
+        executed_role: None,
     }
 }
 
@@ -131,6 +157,7 @@ fn start_with(
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: protocol_version.map(str::to_string),
+                client_facts: None,
             },
             NOW,
         )
@@ -138,8 +165,8 @@ fn start_with(
     (
         Run {
             sealed: resp.run_token.clone(),
-            seq: resp.directive.step_seq,
-            stage: resp.directive.stage_id.clone(),
+            seq: resp.directive.as_ref().expect("directive").step_seq,
+            stage: resp.directive.as_ref().expect("directive").stage_id.clone(),
         },
         resp,
     )
@@ -195,7 +222,10 @@ fn happy_path_through_all_stages() {
     // newest pack whose workflow supports v1, and completes there.
     let (mut run, resp) = start(&e, "issue-to-pr");
     assert_eq!(resp.protocol_version, "v1");
-    assert_eq!(resp.directive.stage_id, "clarify");
+    assert_eq!(
+        resp.directive.as_ref().expect("directive").stage_id,
+        "clarify"
+    );
     assert_eq!(resp.pack_version, "reference@1.0.0");
     assert_eq!(resp.workflow_version, "1.0.0");
     use DocumentKind::*;
@@ -341,7 +371,7 @@ fn out_of_order_and_binding_rejected() {
 fn brief_is_compiled_watermarked_and_leaks_nothing() {
     let e = engine();
     let (_, resp) = start(&e, "issue-to-pr");
-    let brief = &resp.directive.compiled_brief;
+    let brief = &resp.directive.as_ref().expect("directive").compiled_brief;
     assert!(!brief.contains("{{") && !brief.contains("}}"));
     for other_stage in ["plan", "implement", "verify", "repair", "review"] {
         assert!(
@@ -366,8 +396,14 @@ fn brief_is_compiled_watermarked_and_leaks_nothing() {
         (who.tenant_id.as_str(), who.seat_id.as_str()),
         ("tenant-a", "seat-1")
     );
-    assert_eq!(who.step_id, resp.directive.step_id);
-    assert_eq!(who.watermark_id, resp.directive.watermark_id);
+    assert_eq!(
+        who.step_id,
+        resp.directive.as_ref().expect("directive").step_id
+    );
+    assert_eq!(
+        who.watermark_id,
+        resp.directive.as_ref().expect("directive").watermark_id
+    );
 }
 
 #[test]
@@ -376,7 +412,11 @@ fn directives_carry_exact_calls() {
     let (mut run, resp) = start(&e, "issue-to-pr");
     // Synthesised default for an un-authored stage.
     assert!(matches!(
-        resp.directive.exact_calls.as_slice(),
+        resp.directive
+            .as_ref()
+            .expect("directive")
+            .exact_calls
+            .as_slice(),
         [ExactCall::ProviderTurn {
             role: Role::Planner,
             tier: ModelTier::Fast,
@@ -391,7 +431,7 @@ fn directives_carry_exact_calls() {
         Decision::Execute(x) => {
             assert_eq!(x.stage_id, "verify");
             assert!(x.exact_calls.iter().any(|c| matches!(c,
-                ExactCall::VerifyGate { gate_id, required_checks } if gate_id == "ci-equivalent" && required_checks == &["tests", "lint"])));
+                ExactCall::VerifyGate { gate_id, required_checks, .. } if gate_id == "ci-equivalent" && required_checks == &["tests", "lint"])));
         }
         other => panic!("{}", kind(&other)),
     }
@@ -634,6 +674,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            client_facts: None,
         },
         NOW,
     );
@@ -647,6 +688,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            client_facts: None,
         },
         NOW,
     );
@@ -938,7 +980,9 @@ fn issue_to_pr_at_push(e: &Engine) -> Run {
     assert_eq!(
         push.exact_calls,
         vec![ExactCall::GitAction {
-            action_key: "push".into()
+            action_key: "push".into(),
+            base_ref: None,
+            allow_detached: None,
         }]
     );
     run
@@ -1291,6 +1335,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
+                client_facts: None,
             },
             NOW,
         );
@@ -2232,14 +2277,20 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 },
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
+                client_facts: None,
                 run_context: None,
                 capabilities: Some(vec!["file_issue".into()]),
             },
             NOW,
         )
         .expect("old client start");
-    assert_eq!(old_start.directive.stage_id, "clarify");
-    let wire_old_start = serde_json::to_value(&old_start.directive.exact_calls).expect("ser");
+    assert_eq!(
+        old_start.directive.as_ref().expect("directive").stage_id,
+        "clarify"
+    );
+    let wire_old_start =
+        serde_json::to_value(&old_start.directive.as_ref().expect("directive").exact_calls)
+            .expect("ser");
     let decoded_old: Vec<StrictLegacyExactCall> =
         serde_json::from_value(wire_old_start).expect("old client strict decoder must succeed");
     assert!(
@@ -2259,8 +2310,13 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             old_claims,
             &NextStepRequest {
                 run_token: old_start.run_token.clone(),
-                step_seq: old_start.directive.step_seq,
-                stage_id: old_start.directive.stage_id.clone(),
+                step_seq: old_start.directive.as_ref().expect("directive").step_seq,
+                stage_id: old_start
+                    .directive
+                    .as_ref()
+                    .expect("directive")
+                    .stage_id
+                    .clone(),
                 receipt: ok(&[DocumentKind::Summary]),
             },
             NOW + 2,
@@ -2494,17 +2550,27 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                     tier: ModelTier::Balanced,
                     allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                     max_turns: None,
+                    timeout_ms: None,
                 },
                 tamma_brain_protocol::ExactCall::ProviderTurn {
                     role: Role::Reviewer,
                     tier: ModelTier::Frontier,
                     allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                     max_turns: None,
+                    timeout_ms: None,
                 },
             ],
             max_retries: 2,
             pack_version: "elsa@1.0.0",
             workflow_version: "desktop-issue-cycle@5",
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
+            output_schema: None,
+            review_vote: None,
         },
         NOW + 10,
     )
@@ -2517,12 +2583,14 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                 max_turns: Some(24),
+                timeout_ms: None,
             },
             tamma_brain_protocol::ExactCall::ProviderTurn {
                 role: Role::Reviewer,
                 tier: ModelTier::Frontier,
                 allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
                 max_turns: Some(12),
+                timeout_ms: None,
             },
         ]
     );
@@ -2541,6 +2609,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 },
                 client_request_id: None,
                 protocol_version: None,
+                client_facts: None,
                 run_context: None,
                 capabilities: Some(vec![
                     tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into()
@@ -2549,7 +2618,14 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             NOW,
         )
         .expect("new v1 client start");
-    let wire_new_v1 = serde_json::to_value(&new_v1_start.directive.exact_calls).expect("ser");
+    let wire_new_v1 = serde_json::to_value(
+        &new_v1_start
+            .directive
+            .as_ref()
+            .expect("directive")
+            .exact_calls,
+    )
+    .expect("ser");
     assert!(
         wire_new_v1
             .as_array()
@@ -2573,6 +2649,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 },
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
+                client_facts: None,
                 run_context: None,
                 capabilities: Some(vec![
                     "file_issue".into(),
@@ -2582,7 +2659,9 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             NOW,
         )
         .expect("new client start");
-    let wire_new_start = serde_json::to_value(&new_start.directive.exact_calls).expect("ser");
+    let wire_new_start =
+        serde_json::to_value(&new_start.directive.as_ref().expect("directive").exact_calls)
+            .expect("ser");
     assert!(
         wire_new_start
             .as_array()
@@ -2600,8 +2679,13 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             new_claims,
             &NextStepRequest {
                 run_token: new_start.run_token.clone(),
-                step_seq: new_start.directive.step_seq,
-                stage_id: new_start.directive.stage_id.clone(),
+                step_seq: new_start.directive.as_ref().expect("directive").step_seq,
+                stage_id: new_start
+                    .directive
+                    .as_ref()
+                    .expect("directive")
+                    .stage_id
+                    .clone(),
                 receipt: ok(&[DocumentKind::Plan]),
             },
             NOW + 2,
@@ -2618,5 +2702,129 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
             .iter()
             .all(|c| c.get("max_turns").is_none()),
         "new client next_step must stay unlimited: {wire_new_next}"
+    );
+}
+
+#[test]
+fn directive_hash_covers_every_v3_field() {
+    use tamma_brain_protocol::{
+        ImportanceLevel, NarrationCue, StepApprovalMode, StepApprovalPolicy, StepKind,
+        StepRetryPolicy,
+    };
+    let e = engine();
+    let (_, started) = start(&e, "bugfix-fast");
+    let claims = e
+        .open_bound(&auth(), &started.run_token, NOW + 1)
+        .expect("open claims");
+    let wm = crate::watermark::Watermarker::new(b"test-watermark-key-32-bytes-long!").expect("wm");
+    let calls = [ExactCall::ProviderTurn {
+        role: Role::Developer,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read".into()],
+        max_turns: Some(4),
+        timeout_ms: None,
+    }];
+    let base = || crate::engine::DirectiveParts {
+        step_id: "s-1".into(),
+        stage_id: "implement",
+        role: Role::Developer,
+        tier: ModelTier::Balanced,
+        brief: "do it".into(),
+        acceptance_checks: &[],
+        exact_calls: &calls,
+        max_retries: 1,
+        pack_version: "elsa@1.0.0",
+        workflow_version: "desktop-work@1",
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        output_schema: None,
+        review_vote: None,
+    };
+    let hash = |p: crate::engine::DirectiveParts<'_>| {
+        crate::engine::finalize_directive(&wm, &claims, p, NOW + 1)
+            .expect("finalize")
+            .directive_hash
+    };
+    let h0 = hash(base());
+    assert_eq!(h0, hash(base()), "hash is deterministic");
+    let variants: Vec<crate::engine::DirectiveParts<'_>> = vec![
+        crate::engine::DirectiveParts {
+            step_kind: Some(StepKind::ProviderTurn),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            narration: Some(NarrationCue {
+                label: "Fixing".into(),
+                message: "Working on the fix.".into(),
+                why: None,
+                importance: ImportanceLevel::Normal,
+            }),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            timeout_ms: Some(60_000),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            poll_interval_ms: Some(5_000),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            retry_policy: Some(StepRetryPolicy {
+                max_retries: 2,
+                backoff_base_ms: 100,
+                backoff_max_ms: 1_000,
+                max_turn_resumes: 1,
+            }),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            approval_policy: Some(StepApprovalPolicy {
+                mode: StepApprovalMode::AlwaysAsk,
+                action_id: Some("test.run".into()),
+                action_level: Some(30),
+            }),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            output_schema: Some("triage-vote.v1".into()),
+            ..base()
+        },
+        crate::engine::DirectiveParts {
+            review_vote: Some(true),
+            ..base()
+        },
+    ];
+    let mut seen = std::collections::HashSet::from([h0.clone()]);
+    for v in variants {
+        let h = hash(v);
+        assert!(seen.insert(h), "every v3 field changes directive_hash");
+    }
+    // The v3 fields reach the public directive as given.
+    let d = crate::engine::finalize_directive(
+        &wm,
+        &claims,
+        crate::engine::DirectiveParts {
+            step_kind: Some(StepKind::VerifyGate),
+            review_vote: Some(false),
+            approval_policy: Some(StepApprovalPolicy {
+                mode: StepApprovalMode::Auto,
+                action_id: None,
+                action_level: None,
+            }),
+            ..base()
+        },
+        NOW + 1,
+    )
+    .expect("finalize");
+    assert_eq!(d.step_kind, Some(StepKind::VerifyGate));
+    assert_eq!(d.review_vote, Some(false));
+    assert_eq!(
+        d.approval_policy.map(|p| p.mode),
+        Some(StepApprovalMode::Auto)
     );
 }

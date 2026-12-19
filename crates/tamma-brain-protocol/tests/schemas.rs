@@ -31,6 +31,7 @@ fn decision_wire_shape_is_tagged() {
     let d = Decision::Halt(HaltReason {
         code: HaltCode::RunExpired,
         message: "expired".into(),
+        remaining_stages: Vec::new(),
     });
     let v = serde_json::to_value(&d).expect("serialize");
     assert_eq!(v["kind"], "halt");
@@ -92,6 +93,7 @@ fn provider_turn_max_turns_is_optional() {
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: None,
+            timeout_ms: None,
         }
     );
     let wire = serde_json::to_value(&omitted).expect("serialize");

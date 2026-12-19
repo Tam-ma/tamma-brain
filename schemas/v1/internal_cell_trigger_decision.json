@@ -1,0 +1,1449 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellTriggerDecision",
+  "description": "Cell response to `/internal/brain/v1/triggers/fire`. When the cell decides `StartRun`, it returns an [`InternalCellDirectiveResponse`] so the gateway seals `RunClaims` into the public `run_token`.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "body",
+        "kind"
+      ],
+      "properties": {
+        "body": {
+          "$ref": "#/definitions/InternalCellDirectiveResponse"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "start_run"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "body",
+        "kind"
+      ],
+      "properties": {
+        "body": {
+          "type": "object",
+          "required": [
+            "run_id",
+            "workflow_id"
+          ],
+          "properties": {
+            "narration": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NarrationCue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "workflow_id": {
+              "type": "string"
+            }
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "attach_existing"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "body",
+        "kind"
+      ],
+      "properties": {
+        "body": {
+          "type": "object",
+          "required": [
+            "position",
+            "queue_id",
+            "workflow_id"
+          ],
+          "properties": {
+            "narration": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NarrationCue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "position": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "queue_id": {
+              "type": "string"
+            },
+            "workflow_id": {
+              "type": "string"
+            }
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "queued"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "body",
+        "kind"
+      ],
+      "properties": {
+        "body": {
+          "type": "object",
+          "required": [
+            "reason_code",
+            "retry_after_ms"
+          ],
+          "properties": {
+            "narration": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NarrationCue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason_code": {
+              "type": "string"
+            },
+            "retry_after_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "deferred"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "body",
+        "kind"
+      ],
+      "properties": {
+        "body": {
+          "type": "object",
+          "required": [
+            "reason_code"
+          ],
+          "properties": {
+            "narration": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/NarrationCue"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason_code": {
+              "type": "string"
+            }
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "no_op"
+          ]
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "CheckSource": {
+      "description": "Provenance of a check requested by [`ExactCall::VerifyGate`].",
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "manifest_discovered",
+        "declared"
+      ]
+    },
+    "CheckSpec": {
+      "description": "Structured check specification on [`ExactCall::VerifyGate`].",
+      "type": "object",
+      "required": [
+        "check_id",
+        "required",
+        "source"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/CheckSource"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "DocumentSummary": {
+      "description": "Digest of an artifact produced by a step. Never the artifact itself.",
+      "type": "object",
+      "required": [
+        "byte_len",
+        "kind",
+        "sha256"
+      ],
+      "properties": {
+        "byte_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "kind": {
+          "$ref": "#/definitions/DocumentKind"
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the artifact bytes.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Short natural-language summary (no source code required).",
+          "default": "",
+          "type": "string"
+        }
+      }
+    },
+    "EscalationDirective": {
+      "type": "object",
+      "required": [
+        "message",
+        "reason_code",
+        "stage_id"
+      ],
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn/time budgets.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/CheckSpec"
+              }
+            },
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a single atomic git action identified by key (e.g. `init_repo`, `create_worktree`, `sync`, `commit`, `push`, `open_pull_request`, `merge`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "allow_detached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "base_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed project/git/check/hygiene facts locally.",
+          "type": "object",
+          "required": [
+            "probes",
+            "type"
+          ],
+          "properties": {
+            "probes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ProjectProbeKind"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "project_probe"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute one repo-hygiene operation (`scan`, `propose`, `apply`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/HygieneOp"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hygiene_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed completion gate facts before Brain decides `Complete`.",
+          "type": "object",
+          "required": [
+            "checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "done_facts"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute a closed tracker action (e.g. `\"close_issue\"`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tracker_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HaltCode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "step_budget_exhausted",
+            "run_expired",
+            "policy_violation"
+          ]
+        },
+        {
+          "description": "A human wait or client suspension exceeded its bounded resume window (v2+).",
+          "type": "string",
+          "enum": [
+            "wait_expired"
+          ]
+        },
+        {
+          "description": "The owning seat cancelled the run (`POST /v1/workflows/cancel`, v2+).",
+          "type": "string",
+          "enum": [
+            "cancelled"
+          ]
+        }
+      ]
+    },
+    "HaltReason": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/HaltCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "remaining_stages": {
+          "description": "Stages left undone when the run halted/cancelled (v3).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StageRef"
+          }
+        }
+      }
+    },
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
+    "HygieneOp": {
+      "description": "Closed hygiene operations requested by [`ExactCall::HygieneAction`].",
+      "type": "string",
+      "enum": [
+        "scan",
+        "propose",
+        "apply"
+      ]
+    },
+    "ImportanceLevel": {
+      "description": "Importance level for narration cues and insistence prompts.",
+      "type": "string",
+      "enum": [
+        "normal",
+        "important",
+        "critical"
+      ]
+    },
+    "InsistenceContext": {
+      "description": "Brain-supplied risk/importance context shown on important waits.",
+      "type": "object",
+      "required": [
+        "level",
+        "risk_summary",
+        "why"
+      ],
+      "properties": {
+        "is_follow_up": {
+          "description": "True when this wait is Brain's follow-up insistence prompt after an earlier decline.",
+          "type": "boolean"
+        },
+        "level": {
+          "$ref": "#/definitions/ImportanceLevel"
+        },
+        "risk_summary": {
+          "description": "Concrete risk of skipping/declining.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Plain-English explanation of why this step matters.",
+          "type": "string"
+        }
+      }
+    },
+    "InternalAwaitHuman": {
+      "description": "Non-terminal human wait payload produced by an Elsa activity.",
+      "type": "object",
+      "required": [
+        "kind",
+        "question",
+        "stage_id",
+        "wait_id"
+      ],
+      "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "allow_auto_answer": {
+          "type": "boolean"
+        },
+        "answer_stays_local": {
+          "type": "boolean"
+        },
+        "assumed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "assumption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_ms": {
+          "description": "`None` (or `0`): the wait has no deadline of its own and lasts until the run deadline.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "insistence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InsistenceContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/definitions/HumanWaitKind"
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WaitOption"
+          }
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "question": {
+          "type": "string"
+        },
+        "questions": {
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "wait_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalCellDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalStep"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "execute"
+              ]
+            }
+          }
+        },
+        {
+          "description": "`desktop-requirements` sends a body; every other workflow sends none.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InternalCompleteBody"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "complete"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Verified change finished without delivery (all delivery actions denied).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "not_delivered"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/EscalationDirective"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "escalate"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/HaltReason"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "halt"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "type": "object",
+              "required": [
+                "await_all",
+                "children",
+                "stage_id"
+              ],
+              "properties": {
+                "await_all": {
+                  "type": "boolean"
+                },
+                "children": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/InternalChildSpawn"
+                  }
+                },
+                "stage_id": {
+                  "description": "Parent stage awaiting fan-in.",
+                  "type": "string"
+                }
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "spawn_sub_workflows"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "body",
+            "kind"
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/definitions/InternalAwaitHuman"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "await_human"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "InternalCellDirectiveResponse": {
+      "description": "Response to `start`, `next-step`, `respond`, `cancel`, and `intervene`.",
+      "type": "object",
+      "required": [
+        "bookmark_token",
+        "decision",
+        "elsa_instance_id",
+        "pack_version",
+        "workflow_version"
+      ],
+      "properties": {
+        "bookmark_token": {
+          "description": "Opaque Elsa bookmark to resume from (sealed; never shown).",
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/definitions/InternalCellDecision"
+        },
+        "elsa_instance_id": {
+          "description": "Elsa workflow instance id (sealed into the run token; never shown to clients).",
+          "type": "string"
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pack_version": {
+          "description": "Deployment/package version of the cell's workflow set.",
+          "type": "string"
+        },
+        "remaining_stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StageRef"
+          }
+        },
+        "run_context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skipped_stage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StageRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workflow_id": {
+          "description": "Resolved concrete workflow ID returned on start (never `\"auto\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow_version": {
+          "description": "Workflow definition version the instance runs (pinned).",
+          "type": "string"
+        }
+      }
+    },
+    "InternalChildSpawn": {
+      "description": "A child instance started by the cell for a fan-out.",
+      "type": "object",
+      "required": [
+        "bookmark_token",
+        "elsa_instance_id",
+        "role",
+        "step",
+        "workflow_id"
+      ],
+      "properties": {
+        "bookmark_token": {
+          "type": "string"
+        },
+        "elsa_instance_id": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "step": {
+          "$ref": "#/definitions/InternalStep"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InternalCompleteBody": {
+      "description": "Body of a `complete` decision (`desktop-requirements`, `desktop-debug`, `desktop-coding`, v3).",
+      "type": "object",
+      "properties": {
+        "assumed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "assumption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coding": {
+          "description": "`desktop-coding`: the coding result.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "document": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fix": {
+          "description": "`desktop-debug`: the fix patch.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_workflow_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "regression_test": {
+          "description": "`desktop-debug`: the regression test report.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stage_id": {
+          "description": "Absent on a triage body that only names `next_workflow_id`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "InternalStep": {
+      "description": "The raw content of one step as produced by an Elsa activity. The gateway derives `step_id`, appends the per-seat watermark, computes `directive_hash` and sets expiry before anything reaches the client.",
+      "type": "object",
+      "required": [
+        "brief",
+        "recommended_tier",
+        "role",
+        "stage_id"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "approval_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "brief": {
+          "description": "Compiled markdown brief (without working agreements).",
+          "type": "string"
+        },
+        "exact_calls": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "max_retries": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_schema": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "recommended_tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "retry_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_vote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "step_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "NarrationCue": {
+      "description": "Plain-English narration cue supplied by Brain for Desktop chat/status.",
+      "type": "object",
+      "required": [
+        "label",
+        "message"
+      ],
+      "properties": {
+        "importance": {
+          "default": "normal",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImportanceLevel"
+            }
+          ]
+        },
+        "label": {
+          "description": "Short plain-English label for UI/status (e.g. `\"Repository hygiene\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Plain-English message the Orchestrator narrates in chat.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Optional explanation of why this step matters (Important/Critical steps).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ProjectProbeKind": {
+      "description": "Closed probe kinds requested by [`ExactCall::ProjectProbe`].",
+      "type": "string",
+      "enum": [
+        "git_status",
+        "git_remote",
+        "project_type",
+        "agent_instructions",
+        "check_discovery",
+        "hygiene_scan"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nIncludes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) for signed reference packs and backward compatibility. Legacy aliases such as `\"security\"` deserialize to their canonical role (`pentester`). `\"triager\"` and unknown roles are rejected on active directives and receipts.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    },
+    "StageRef": {
+      "description": "Reference to a workflow stage (used in `remaining_stages` and `skipped_stage`).",
+      "type": "object",
+      "required": [
+        "label",
+        "stage_id"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "StepApprovalMode": {
+      "description": "Whether Brain authorizes direct execution or requires human approval.",
+      "oneOf": [
+        {
+          "description": "Brain authorizes direct execution without asking (zero local dial check in Full mode).",
+          "type": "string",
+          "enum": [
+            "auto"
+          ]
+        },
+        {
+          "description": "Brain requires human approval (emitted via `AwaitHuman` before execution).",
+          "type": "string",
+          "enum": [
+            "always_ask"
+          ]
+        }
+      ]
+    },
+    "StepApprovalPolicy": {
+      "description": "Per-step authorization policy attached by Brain.",
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "action_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mode": {
+          "$ref": "#/definitions/StepApprovalMode"
+        }
+      }
+    },
+    "StepKind": {
+      "description": "High-level execution kind of a [`StepDirective`] so Desktop dispatches on structured metadata rather than `stage_id` strings.",
+      "type": "string",
+      "enum": [
+        "provider_turn",
+        "verify_gate",
+        "git_action",
+        "mcp_tool",
+        "project_probe",
+        "hygiene_action",
+        "done_facts",
+        "tracker_action",
+        "compose_instructions"
+      ]
+    },
+    "StepRetryPolicy": {
+      "description": "Per-step retry and turn-resume budget controlled by Brain.",
+      "type": "object",
+      "required": [
+        "backoff_base_ms",
+        "backoff_max_ms",
+        "max_retries",
+        "max_turn_resumes"
+      ],
+      "properties": {
+        "backoff_base_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "backoff_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "max_turn_resumes": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      }
+    },
+    "WaitOption": {
+      "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitQuestion": {
+      "description": "One question of a wait, with its suggested answers.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

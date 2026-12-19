@@ -248,12 +248,24 @@ fn write_prior_summary(out: &mut String, prior: Option<&StepReceipt>) {
 
 fn role_label(r: Role) -> &'static str {
     match r {
+        Role::Orchestrator => "Orchestrator",
+        Role::ProductOwner => "Product Owner",
+        Role::Developer => "Developer",
+        Role::Devops => "DevOps",
+        Role::Sre => "SRE",
+        Role::Tester => "Tester",
+        Role::Architect => "Architect",
+        Role::Reviewer => "Reviewer",
+        Role::Pentester => "Pentester",
+        Role::TechWriter => "Tech Writer",
+        Role::UxDesigner => "UX Designer",
+        Role::Researcher => "Researcher",
+        Role::Dba => "DBA",
+        Role::ScrumMaster => "Scrum Master",
+        Role::Support => "Support",
         Role::Planner => "Planner",
         Role::Implementer => "Implementer",
-        Role::Tester => "Tester",
         Role::Repairer => "Repairer",
-        Role::Reviewer => "Reviewer",
-        Role::Orchestrator => "Orchestrator",
     }
 }
 

@@ -9,6 +9,15 @@
   "properties": {
     "run_token": {
       "type": "string"
+    },
+    "stopped_hygiene_seq": {
+      "description": "Checkout-local monotonic hygiene sequence captured when stopping a `repo-hygiene` or `new-project` run (defense-in-depth against in-flight retries).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
     }
   },
   "additionalProperties": false

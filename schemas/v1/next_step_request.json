@@ -79,6 +79,44 @@
         }
       ]
     },
+    "CheckOutcomeStatus": {
+      "description": "Closed status of one check executed inside [`ExactCall::VerifyGate`].",
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "timed_out",
+        "skipped",
+        "missing"
+      ]
+    },
+    "CheckResultFact": {
+      "description": "Per-check factual outcome reported on a `StepReceipt`.",
+      "type": "object",
+      "required": [
+        "check_id",
+        "duration_ms",
+        "status",
+        "timed_out"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status": {
+          "$ref": "#/definitions/CheckOutcomeStatus"
+        },
+        "timed_out": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "ChildOutcome": {
       "type": "string",
       "enum": [
@@ -147,6 +185,39 @@
         }
       }
     },
+    "DoneCheckFact": {
+      "description": "Per-gate factual outcome reported for [`ExactCall::DoneFacts`].",
+      "type": "object",
+      "required": [
+        "gate_id",
+        "status"
+      ],
+      "properties": {
+        "gate_id": {
+          "type": "string"
+        },
+        "reason_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/DoneGateStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DoneGateStatus": {
+      "description": "Closed status of one completion gate measured during [`ExactCall::DoneFacts`].",
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "skipped",
+        "not_applicable"
+      ]
+    },
     "HygieneCount": {
       "description": "A non-negative count no larger than [`MAX_HYGIENE_COUNT`].",
       "type": "integer",
@@ -175,6 +246,151 @@
       },
       "additionalProperties": false
     },
+    "PreMergeFacts": {
+      "description": "Closed pre-merge git/hygiene facts reported before delivery actions.",
+      "type": "object",
+      "properties": {
+        "base_current": {
+          "default": false,
+          "type": "boolean"
+        },
+        "checked_tree_matches": {
+          "default": false,
+          "type": "boolean"
+        },
+        "head_detached": {
+          "default": false,
+          "type": "boolean"
+        },
+        "remote_exists": {
+          "default": false,
+          "type": "boolean"
+        },
+        "secret_scan_clean": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectCheckFacts": {
+      "description": "Pure command-selection and pin-integrity facts (never commands or paths).",
+      "type": "object",
+      "properties": {
+        "has_confirmed_lint": {
+          "default": false,
+          "type": "boolean"
+        },
+        "has_confirmed_test": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "lint_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        },
+        "pin_intact": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "test_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectFacts": {
+      "description": "Closed project/git facts measured on Desktop (zero paths, filenames, or code).",
+      "type": "object",
+      "properties": {
+        "default_branch_present": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_agent_instructions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_remote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_detached": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "instruction_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_git_repo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "project_type": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectType": {
+      "description": "Closed project shape measured locally during probing.",
+      "type": "string",
+      "enum": [
+        "code_single",
+        "code_monorepo",
+        "docs_only",
+        "config_only",
+        "empty",
+        "unknown"
+      ]
+    },
     "ReceiptStatus": {
       "type": "string",
       "enum": [
@@ -183,6 +399,43 @@
         "needs_revision",
         "blocked"
       ]
+    },
+    "RepoHygieneReceipt": {
+      "description": "Wire form of [`RepoHygieneReceipt`], before the step/outcome check.",
+      "type": "object",
+      "required": [
+        "counts",
+        "files_untracked",
+        "outcome",
+        "rules_added",
+        "run_id",
+        "step_id",
+        "workflow_id"
+      ],
+      "properties": {
+        "counts": {
+          "$ref": "#/definitions/HygieneCounts"
+        },
+        "files_untracked": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "outcome": {
+          "$ref": "#/definitions/RepoOutcome"
+        },
+        "rules_added": {
+          "$ref": "#/definitions/HygieneCount"
+        },
+        "run_id": {
+          "$ref": "#/definitions/RepoRunId"
+        },
+        "step_id": {
+          "$ref": "#/definitions/RepoStepId"
+        },
+        "workflow_id": {
+          "$ref": "#/definitions/RepoWorkflowId"
+        }
+      },
+      "additionalProperties": false
     },
     "RepoOutcome": {
       "description": "Every step outcome and workflow outcome of both workflows.",
@@ -203,6 +456,7 @@
         "declined",
         "applied",
         "skipped",
+        "proposal-changed",
         "committed",
         "pushed",
         "not-requested",
@@ -211,6 +465,33 @@
         "fixed",
         "needs-you",
         "secret-tracked-rotate"
+      ]
+    },
+    "RepoRunId": {
+      "description": "Opaque run id: a canonical hyphenated UUID v7 (the Desktop `workflow_id`).",
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RepoStepId": {
+      "description": "Step ids of both workflows.",
+      "type": "string",
+      "enum": [
+        "stage",
+        "hygiene-check",
+        "approve",
+        "commit",
+        "push",
+        "report",
+        "propose",
+        "apply"
+      ]
+    },
+    "RepoWorkflowId": {
+      "description": "Workflow ids (both version `1`).",
+      "type": "string",
+      "enum": [
+        "git-commit-push",
+        "repo-hygiene"
       ]
     },
     "RequirementsReceipt": {
@@ -284,6 +565,41 @@
         }
       }
     },
+    "ReviewVerdict": {
+      "description": "Closed factual reviewer verdict parsed from the reviewer's reply.",
+      "type": "string",
+      "enum": [
+        "approved",
+        "changes_requested",
+        "needs_discussion",
+        "rejected",
+        "unclear"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nIncludes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) for signed reference packs and backward compatibility. Legacy aliases such as `\"security\"` deserialize to their canonical role (`pentester`). `\"triager\"` and unknown roles are rejected on active directives and receipts.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    },
     "StepReceipt": {
       "description": "Compact outcome report for the step that was just executed.",
       "type": "object",
@@ -320,12 +636,51 @@
             }
           ]
         },
+        "attempts_used": {
+          "description": "Number of execution attempts Desktop used within `retry_policy`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "autonomy_dial": {
+          "description": "Current user autonomy dial (`0..=100`) when reported mid-run. Values `101..=255` MUST be rejected with HTTP 400 — NEVER clamped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
         "changed": {
           "description": "`sync` stage only: whether the sync changed the branch.",
           "type": [
             "boolean",
             "null"
           ]
+        },
+        "check_facts": {
+          "description": "Closed check/pin facts measured by [`ExactCall::ProjectProbe`] or `VerifyGate`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectCheckFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check_results": {
+          "description": "Per-check factual outcomes from [`ExactCall::VerifyGate`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/CheckResultFact"
+          }
         },
         "child_summaries": {
           "description": "Fan-in: verified completion receipts of child sub-workflows spawned by the previous `spawn_sub_workflows` decision.",
@@ -335,7 +690,7 @@
           }
         },
         "coding": {
-          "description": "`desktop-coding` stages only (`checks`, `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`). Passed to the cell as sent; the cell checks the values (`400 invalid_receipt`).",
+          "description": "`desktop-coding` stages only (or coding phase of `desktop-work`): `checks`, `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`. Passed to the cell as sent; the cell checks the values (`400 invalid_receipt`).",
           "type": [
             "object",
             "null"
@@ -354,7 +709,7 @@
           ]
         },
         "debug": {
-          "description": "`desktop-debug` stages only. Passed to the cell as sent: the cell keeps only its closed values, ids and counts and refuses the rest (`400 invalid_receipt`). The gateway checks only the workflow and the size.",
+          "description": "`desktop-debug` stages only (or debug phase of `desktop-work`). Passed to the cell as sent: the cell keeps only its closed values, ids and counts and refuses the rest (`400 invalid_receipt`). The gateway checks only the workflow/phase and the size.",
           "type": [
             "object",
             "null"
@@ -368,6 +723,27 @@
             "$ref": "#/definitions/DocumentSummary"
           }
         },
+        "done_checks": {
+          "description": "Per-gate factual outcomes from [`ExactCall::DoneFacts`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/DoneCheckFact"
+          }
+        },
+        "executed_role": {
+          "description": "Actual AI-turn role admitted by Desktop's provider hub (`None` on bookkeeping steps; D15-1/D15-2).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Role"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "files_untracked": {
           "anyOf": [
             {
@@ -376,6 +752,24 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "hygiene": {
+          "description": "Nested hygiene receipt for `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`, `hygiene_apply`).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepoHygieneReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interrupted": {
+          "description": "Whether the local execution was interrupted before completion.",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "lint_passed": {
@@ -401,8 +795,30 @@
             }
           ]
         },
+        "premerge_facts": {
+          "description": "Closed pre-merge facts measured before delivery.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PreMergeFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_facts": {
+          "description": "Closed project facts measured by [`ExactCall::ProjectProbe`].",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "requirements": {
-          "description": "`desktop-requirements` stages only.",
+          "description": "`desktop-requirements` stages only (or requirements phase of `desktop-work`).",
           "anyOf": [
             {
               "$ref": "#/definitions/RequirementsReceipt"
@@ -428,6 +844,17 @@
             "$ref": "#/definitions/ReviewIssueRef"
           }
         },
+        "review_verdict": {
+          "description": "Closed factual reviewer verdict parsed from the reviewer's reply.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReviewVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "rules_added": {
           "anyOf": [
             {
@@ -447,6 +874,13 @@
             "null"
           ]
         },
+        "timed_out": {
+          "description": "Whether the local execution exceeded Brain's `timeout_ms`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "triage": {
           "description": "`desktop-triage` stages only: fixed label values (never issue text).",
           "anyOf": [
@@ -457,6 +891,16 @@
               "type": "null"
             }
           ]
+        },
+        "unsupported_tools": {
+          "description": "Tools requested by Brain that Desktop does not support.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       }
     },

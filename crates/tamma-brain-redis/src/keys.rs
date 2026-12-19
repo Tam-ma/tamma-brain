@@ -40,6 +40,7 @@ fn op_name(op: Op) -> &'static str {
         Op::NextStep => "next",
         Op::Respond => "respond",
         Op::Cancel => "cancel",
+        Op::Intervene => "intervene",
     }
 }
 

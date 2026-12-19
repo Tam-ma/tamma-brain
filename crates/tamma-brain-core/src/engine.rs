@@ -10,13 +10,14 @@
 use std::{collections::HashSet, sync::Arc};
 
 use tamma_brain_protocol::{
-    limits as L, ActionOutcome, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
-    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
-    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
-    RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
-    StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    check_autonomy_dial, limits as L, ActionOutcome, AutonomyLevel, AwaitHumanDirective,
+    BudgetHint, ChildOutcome, Decision, EscalationDirective, EvaluateKind, EvaluateRequest,
+    EvaluateResponse, Finding, GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext,
+    ModelTier, NarrationCue, NextStepRequest, NextStepResponse, OrcDecideRequest,
+    OrcDecideResponse, ProviderSelection, ReceiptStatus, RespondRequest, ReviewApproval, Role,
+    RunOutcome, RunSummary, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
+    StepApprovalPolicy, StepDirective, StepKind, StepReceipt, StepRetryPolicy, SubWorkflowSpawn,
+    WaitOption, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 use uuid::Uuid;
 
@@ -28,8 +29,8 @@ use crate::{
     },
     token::{
         CompactIssue, PendingWait, RunClaims, TokenCodec, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
-        FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
-        MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
+        FLAG_ESCALATED, FLAG_EXT_PERSISTENT_MASK, FLAG_HALTED, FLAG_NOT_DELIVERED,
+        FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_TOKEN_CHARS, MAX_TOKEN_USER_ENTRIES,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     watermark::Watermarker,
@@ -183,6 +184,35 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
             return Err(bad("invalid action_key"));
         }
     }
+    check_autonomy_dial(r.autonomy_dial).map_err(bad)?;
+    if let Some(pf) = &r.project_facts {
+        pf.validate().map_err(bad)?;
+    }
+    if let Some(results) = &r.check_results {
+        if results.len() > L::MAX_CHECK_RESULTS || results.iter().any(|c| !is_valid_id(&c.check_id))
+        {
+            return Err(bad("invalid check_results"));
+        }
+    }
+    if let Some(done) = &r.done_checks {
+        if done.len() > L::MAX_DONE_CHECKS
+            || done.iter().any(|d| {
+                !is_valid_id(&d.gate_id)
+                    || d.reason_code.as_deref().is_some_and(|rc| !is_valid_id(rc))
+            })
+        {
+            return Err(bad("invalid done_checks"));
+        }
+    }
+    if let Some(tools) = &r.unsupported_tools {
+        if tools.len() > L::MAX_SUPPORTED_TOOLS
+            || tools
+                .iter()
+                .any(|t| t.is_empty() || t.len() > L::MAX_ID_CHARS)
+        {
+            return Err(bad("invalid unsupported_tools"));
+        }
+    }
     Ok(())
 }
 
@@ -243,9 +273,10 @@ fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
     }
 }
 
-/// Replace the outcome/pause flags while keeping the negotiated protocol bit.
+/// Replace the outcome/pause flags while keeping the negotiated protocol bits.
 fn set_flags(c: &mut RunClaims, flags: u8) {
     c.flags = (c.flags & FLAG_PROTOCOL_V2) | flags;
+    c.flags_ext &= FLAG_EXT_PERSISTENT_MASK;
 }
 
 /// Classify a receipt against a (non fan-out) stage's requirements.
@@ -414,16 +445,20 @@ impl Engine {
             optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
                 req.capabilities.as_deref(),
             ),
+            flags_ext: 0,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
         Ok(StartRunResponse {
             run_context: None,
             protocol_version: claims.protocol_version().into(),
             run_id: run_id.to_string(),
+            workflow_id: None,
             pack_version: pack.version_tag.clone(),
             workflow_version: wf.version.clone(),
             run_token: self.tokens.seal(&claims)?,
-            directive,
+            directive: Some(directive),
+            decision: None,
+            narration: None,
         })
     }
 
@@ -932,6 +967,9 @@ impl Engine {
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::Execute(directive),
+                remaining_stages: Vec::new(),
+                skipped_stage: None,
+                narration: None,
             },
             next_stage_id: Some(stage_id),
             watermark_ids: vec![wm],
@@ -1006,6 +1044,11 @@ impl Engine {
             assumed: None,
             assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
+            allow_auto_answer: false,
+            answer_stays_local: false,
+            insistence: None,
+            narration: None,
+            poll_interval_ms: None,
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1013,6 +1056,9 @@ impl Engine {
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision: Decision::AwaitHuman(directive),
+                remaining_stages: Vec::new(),
+                skipped_stage: None,
+                narration: None,
             },
             next_stage_id: Some(stage_id),
             watermark_ids: Vec::new(),
@@ -1031,6 +1077,7 @@ impl Engine {
         a.response.decision = Decision::Halt(HaltReason {
             code,
             message: message.into(),
+            remaining_stages: Vec::new(),
         });
         Ok(a)
     }
@@ -1060,13 +1107,15 @@ impl Engine {
                 regression_test: None,
                 stage_id: None,
                 assumed: None,
+                assumption_reason: None,
+                narration: None,
                 document: None,
                 next_workflow_id: None,
                 run_id: next.run_id.to_string(),
                 parent_run_id: next.parent_run_id.map(|p| p.to_string()),
                 steps_executed: next.total_steps.max(next.step_seq.saturating_sub(1)),
                 receipt_chain_hash: hex::encode(next.prev_receipt_hash),
-                outcome: next.is_v2().then_some(if not_delivered {
+                outcome: next.is_v2_or_higher().then_some(if not_delivered {
                     RunOutcome::NotDelivered
                 } else {
                     RunOutcome::Succeeded
@@ -1090,6 +1139,7 @@ impl Engine {
             _ => Decision::Halt(HaltReason {
                 code: HaltCode::PolicyViolation,
                 message: "halted".into(),
+                remaining_stages: Vec::new(),
             }),
         };
         Ok(Advanced {
@@ -1098,6 +1148,9 @@ impl Engine {
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
                 decision,
+                remaining_stages: Vec::new(),
+                skipped_stage: None,
+                narration: None,
             },
             next_stage_id: None,
             watermark_ids: Vec::new(),
@@ -1159,6 +1212,7 @@ impl Engine {
                 pending_wait: None,
                 user_decisions: Vec::new(),
                 optional_max_turns: parent.optional_max_turns,
+                flags_ext: parent.flags_ext & FLAG_EXT_PERSISTENT_MASK,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -1186,6 +1240,9 @@ impl Engine {
                     await_all: stage.await_all,
                     children,
                 }),
+                remaining_stages: Vec::new(),
+                skipped_stage: None,
+                narration: None,
             },
             next_stage_id: Some(stage.stage_id.clone()),
             watermark_ids,
@@ -1269,6 +1326,14 @@ impl Engine {
                 max_retries: stage.max_retries,
                 pack_version: &pack.version_tag,
                 workflow_version: &wf.version,
+                step_kind: None,
+                narration: None,
+                timeout_ms: None,
+                poll_interval_ms: None,
+                retry_policy: None,
+                approval_policy: None,
+                output_schema: None,
+                review_vote: None,
             },
             now_ms,
         )
@@ -1510,6 +1575,14 @@ pub struct DirectiveParts<'a> {
     pub max_retries: u8,
     pub pack_version: &'a str,
     pub workflow_version: &'a str,
+    pub step_kind: Option<StepKind>,
+    pub narration: Option<NarrationCue>,
+    pub timeout_ms: Option<u64>,
+    pub poll_interval_ms: Option<u64>,
+    pub retry_policy: Option<StepRetryPolicy>,
+    pub approval_policy: Option<StepApprovalPolicy>,
+    pub output_schema: Option<String>,
+    pub review_vote: Option<bool>,
 }
 
 /// Fallback `max_turns` for older Desktop clients (and in-flight runs started
@@ -1621,6 +1694,14 @@ pub fn finalize_directive(
         max_retries,
         pack_version,
         workflow_version,
+        step_kind,
+        narration,
+        timeout_ms,
+        poll_interval_ms,
+        retry_policy,
+        approval_policy,
+        output_schema,
+        review_vote,
     } = parts;
     let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
         exact_calls.to_vec()
@@ -1635,6 +1716,7 @@ pub fn finalize_directive(
                     tier,
                     allowed_tools,
                     max_turns,
+                    timeout_ms,
                 } => {
                     let idx = provider_call_idx;
                     provider_call_idx += 1;
@@ -1645,6 +1727,7 @@ pub fn finalize_directive(
                         max_turns: Some(max_turns.unwrap_or_else(|| {
                             legacy_max_turns_for_call(&claims.workflow_id, stage_id, role, idx)
                         })),
+                        timeout_ms,
                     }
                 }
                 other => other,
@@ -1657,26 +1740,60 @@ pub fn finalize_directive(
     brief.push_str(&agreements);
     let exact = serde_json::to_vec(&exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
     let checks = acceptance_checks.join("\u{1f}");
-    let directive_hash = hex::encode(sha256(&[
+    let has_v3_fields = step_kind.is_some()
+        || narration.is_some()
+        || timeout_ms.is_some()
+        || poll_interval_ms.is_some()
+        || retry_policy.is_some()
+        || approval_policy.is_some()
+        || output_schema.is_some()
+        || review_vote.is_some();
+    let v3_meta = if has_v3_fields {
+        serde_json::to_vec(&(
+            step_kind,
+            &narration,
+            timeout_ms,
+            poll_interval_ms,
+            &retry_policy,
+            &approval_policy,
+            &output_schema,
+            review_vote,
+        ))
+        .map_err(|e| CoreError::Internal(e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let step_seq_bytes = claims.step_seq.to_le_bytes();
+    let max_retries_bytes = [max_retries];
+    let expires_bytes = claims.expires_at_ms.to_le_bytes();
+    let mut hash_parts: Vec<&[u8]> = vec![
         step_id.as_bytes(),
         b"\0",
-        &claims.step_seq.to_le_bytes(),
+        &step_seq_bytes,
         stage_id.as_bytes(),
         b"\0",
         pack_version.as_bytes(),
         b"\0",
         workflow_version.as_bytes(),
         b"\0",
-        format!("{role:?}{tier:?}").as_bytes(),
+    ];
+    let role_tier = format!("{role:?}{tier:?}");
+    hash_parts.extend_from_slice(&[
+        role_tier.as_bytes(),
         b"\0",
         brief.as_bytes(),
         b"\0",
         checks.as_bytes(),
         b"\0",
         &exact,
-        &[max_retries],
-        &claims.expires_at_ms.to_le_bytes(),
-    ]));
+        &max_retries_bytes,
+        &expires_bytes,
+    ]);
+    if has_v3_fields {
+        hash_parts.push(b"\0v3\0");
+        hash_parts.push(&v3_meta);
+    }
+    let directive_hash = hex::encode(sha256(&hash_parts));
     Ok(StepDirective {
         step_id,
         step_seq: claims.step_seq,
@@ -1692,6 +1809,14 @@ pub fn finalize_directive(
         directive_hash,
         expires_at_ms: claims.expires_at_ms,
         watermark_id,
+        step_kind,
+        narration,
+        timeout_ms,
+        poll_interval_ms,
+        retry_policy,
+        approval_policy,
+        output_schema,
+        review_vote,
     })
 }
 

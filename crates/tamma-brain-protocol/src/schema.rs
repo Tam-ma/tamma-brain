@@ -32,6 +32,18 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         ("active_runs_request", schema_for!(v1::ActiveRunsRequest)),
         ("active_runs_response", schema_for!(v1::ActiveRunsResponse)),
         ("cancel_run_request", schema_for!(v1::CancelRunRequest)),
+        ("fire_trigger_request", schema_for!(v1::FireTriggerRequest)),
+        ("trigger_decision", schema_for!(v1::TriggerDecision)),
+        (
+            "pending_triggers_request",
+            schema_for!(v1::PendingTriggersRequest),
+        ),
+        (
+            "pending_triggers_response",
+            schema_for!(v1::PendingTriggersResponse),
+        ),
+        ("intervene_request", schema_for!(v1::InterveneRequest)),
+        ("intervene_response", schema_for!(v1::InterveneResponse)),
         ("evaluate_request", schema_for!(v1::EvaluateRequest)),
         ("evaluate_response", schema_for!(v1::EvaluateResponse)),
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
@@ -155,6 +167,22 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         (
             "internal_cell_directive_response",
             schema_for!(v1::internal::InternalCellDirectiveResponse),
+        ),
+        (
+            "internal_cell_fire_trigger_request",
+            schema_for!(v1::internal::InternalCellFireTriggerRequest),
+        ),
+        (
+            "internal_cell_trigger_decision",
+            schema_for!(v1::internal::InternalCellTriggerDecision),
+        ),
+        (
+            "internal_cell_pending_triggers_request",
+            schema_for!(v1::internal::InternalCellPendingTriggersRequest),
+        ),
+        (
+            "internal_cell_intervene_request",
+            schema_for!(v1::internal::InternalCellInterveneRequest),
         ),
     ]
 }

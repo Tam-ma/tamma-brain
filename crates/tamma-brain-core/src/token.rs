@@ -30,18 +30,15 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// still decode so a rolling deploy does not strand in-flight runs.
 ///
 /// v5 appends a `u8` client-capability flag (`optional_max_turns`) after v4's
-/// `total_steps`. v1–v4 tokens decode with `optional_max_turns = false` so
-/// in-flight runs from older Desktop clients keep receiving the legacy wire
-/// `max_turns`.
+/// `total_steps`. v6 appends `flags_ext: u16` (`FLAG_EXT_PROTOCOL_V3`,
+/// `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL`, `FLAG_EXT_FULL_V3_CAP`) after v5's
+/// `optional_max_turns` so v1–v5 tokens decode seamlessly with `flags_ext = 0`.
 ///
-/// Tokens are sealed as v5 whenever the client declared `optional_max_turns`
-/// (any run, normal or not), as v4 when `total_steps > u16::MAX`, and as v3
-/// when the v3 section is non-empty (a pack v2 run with a pending wait or
-/// recorded decisions). Everything else is sealed as v2.
-///
-/// Gateways from before v5 reject v5 tokens, so deploy order matters: every
-/// gateway pod must run this version before any Desktop client sends the
-/// `optional_max_turns` capability.
+/// Tokens are sealed as v6 whenever `flags_ext != 0`, as v5 whenever
+/// `optional_max_turns` is set (and `flags_ext == 0`), as v4 when
+/// `total_steps > u16::MAX`, and as v3 when the v3 section is non-empty.
+/// Everything else is sealed as v2.
+const PLAINTEXT_VERSION_V6: u8 = 6;
 const PLAINTEXT_VERSION_V5: u8 = 5;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
@@ -67,6 +64,18 @@ pub const FLAG_PROTOCOL_V2: u8 = 0b0010_0000;
 pub const FLAG_NOT_DELIVERED: u8 = 0b0100_0000;
 /// Set with `FLAG_HALTED` when a human wait or suspension expired.
 pub const FLAG_WAIT_EXPIRED: u8 = 0b1000_0000;
+
+/// Extended flags (`RunClaims::flags_ext: u16`, sealed in v6 plaintext).
+/// Protocol v3 negotiated for this run.
+pub const FLAG_EXT_PROTOCOL_V3: u16 = 0x0001;
+/// Active `AwaitHuman` wait must keep raw answer text on Desktop (set when
+/// sealing `FLAG_AWAITING_HUMAN` with `answer_stays_local == true`, cleared
+/// when leaving the wait).
+pub const FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL: u16 = 0x0002;
+/// Client advertised `capabilities::FULL_V3` at run start.
+pub const FLAG_EXT_FULL_V3_CAP: u16 = 0x0004;
+/// Extended flags preserved across steps, waits, interventions, and children.
+pub const FLAG_EXT_PERSISTENT_MASK: u16 = FLAG_EXT_PROTOCOL_V3 | FLAG_EXT_FULL_V3_CAP;
 /// Maximum children a single fan-out may spawn.
 pub const MAX_PENDING_CHILDREN: usize = 8;
 /// Maximum human decisions retained in the compact run token.
@@ -153,6 +162,9 @@ pub struct RunClaims {
     /// and in-flight v1–v4 tokens so directives still materialize a legacy
     /// integer `max_turns` for strict older decoders.
     pub optional_max_turns: bool,
+    /// Extended flags (`FLAG_EXT_PROTOCOL_V3`, `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL`,
+    /// `FLAG_EXT_FULL_V3_CAP`). Defaults to `0` for decoded v1–v5 tokens.
+    pub flags_ext: u16,
 }
 
 impl RunClaims {
@@ -168,8 +180,26 @@ impl RunClaims {
         self.flags & FLAG_PROTOCOL_V2 != 0
     }
 
+    pub fn is_v3(&self) -> bool {
+        self.flags_ext & FLAG_EXT_PROTOCOL_V3 != 0
+    }
+
+    pub fn is_v2_or_higher(&self) -> bool {
+        self.is_v2() || self.is_v3()
+    }
+
+    pub fn wait_answer_stays_local(&self) -> bool {
+        self.flags_ext & FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL != 0
+    }
+
+    pub fn has_full_v3_cap(&self) -> bool {
+        self.flags_ext & FLAG_EXT_FULL_V3_CAP != 0
+    }
+
     pub fn protocol_version(&self) -> &'static str {
-        if self.is_v2() {
+        if self.is_v3() {
+            tamma_brain_protocol::PROTOCOL_VERSION_V3
+        } else if self.is_v2() {
             tamma_brain_protocol::PROTOCOL_VERSION_V2
         } else {
             tamma_brain_protocol::PROTOCOL_VERSION
@@ -452,9 +482,14 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         }
         None => w.u8(0),
     }
-    // v3/v4/v5 extensions, only when there is something to carry.
+    // v3/v4/v5/v6 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    if !needs_v4 && !c.optional_max_turns && c.pending_wait.is_none() && c.user_decisions.is_empty()
+    let needs_v6 = c.flags_ext != 0;
+    if !needs_v4
+        && !c.optional_max_turns
+        && !needs_v6
+        && c.pending_wait.is_none()
+        && c.user_decisions.is_empty()
     {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -491,14 +526,19 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     for d in c.user_decisions.iter().take(n) {
         w.str(d);
     }
-    if needs_v4 || c.optional_max_turns {
-        w.0[0] = if c.optional_max_turns {
+    if needs_v4 || c.optional_max_turns || needs_v6 {
+        w.0[0] = if needs_v6 {
+            PLAINTEXT_VERSION_V6
+        } else if c.optional_max_turns {
             PLAINTEXT_VERSION_V5
         } else {
             PLAINTEXT_VERSION_V4
         };
         w.u32(c.total_steps);
-        if c.optional_max_turns {
+        if needs_v6 {
+            w.u8(u8::from(c.optional_max_turns));
+            w.u16(c.flags_ext);
+        } else if c.optional_max_turns {
             w.u8(1);
         }
     }
@@ -510,7 +550,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V5
+        PLAINTEXT_VERSION_V6
+            | PLAINTEXT_VERSION_V5
             | PLAINTEXT_VERSION_V4
             | PLAINTEXT_VERSION
             | PLAINTEXT_VERSION_V2
@@ -636,11 +677,15 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         (pw, decisions)
     };
     let mut optional_max_turns = false;
+    let mut flags_ext = 0u16;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
     }
     if version >= PLAINTEXT_VERSION_V5 {
         optional_max_turns = r.u8()? != 0;
+    }
+    if version >= PLAINTEXT_VERSION_V6 {
+        flags_ext = r.u16()?;
     }
     if !r.0.is_empty() {
         return None;
@@ -678,6 +723,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         pending_wait,
         user_decisions,
         optional_max_turns,
+        flags_ext,
     })
 }
 
@@ -730,6 +776,7 @@ mod tests {
             }),
             user_decisions: vec!["push:approve".into()],
             optional_max_turns: false,
+            flags_ext: 0,
         }
     }
 
@@ -805,6 +852,81 @@ mod tests {
         let sealed = codec.seal(&c).expect("seal v4");
         let opened = codec.open(&sealed, 2_000).expect("open v4");
         assert_eq!(opened.total_steps, 70_123);
+    }
+
+    #[test]
+    fn v6_carries_flags_ext_and_older_versions_decode_with_zero() {
+        // A v3 run: flags_ext forces v6 even with nothing else to carry.
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        c.flags = FLAG_PROTOCOL_V2;
+        c.flags_ext = FLAG_EXT_PROTOCOL_V3 | FLAG_EXT_FULL_V3_CAP;
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION_V6);
+        let d = decode_claims(&b).expect("decode v6");
+        assert_eq!(d, c);
+        assert!(d.is_v3() && d.is_v2_or_higher() && d.has_full_v3_cap());
+        assert!(!d.wait_answer_stays_local());
+        assert_eq!(d.protocol_version(), "v3");
+
+        // An answer-stays-local wait with optional_max_turns and a big
+        // total_steps: every trailing field survives.
+        c.flags |= FLAG_AWAITING_HUMAN;
+        c.flags_ext |= FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL;
+        c.optional_max_turns = true;
+        c.total_steps = 70_123;
+        c.pending_wait = claims(1_000).pending_wait;
+        let b = encode_claims(&c);
+        assert_eq!(b[0], PLAINTEXT_VERSION_V6);
+        let d = decode_claims(&b).expect("decode v6 wait");
+        assert_eq!(d, c);
+        assert!(d.wait_answer_stays_local() && d.optional_max_turns);
+        assert_eq!(d.total_steps, 70_123);
+        let codec = TokenCodec::generate(1);
+        let opened = codec
+            .open(&codec.seal(&c).expect("seal v6"), 2_000)
+            .expect("open v6");
+        assert_eq!(opened, c);
+
+        // Truncated or extended v6 plaintext is refused.
+        assert!(decode_claims(&b[..b.len() - 1]).is_none());
+        let mut long = b.clone();
+        long.push(0);
+        assert!(decode_claims(&long).is_none());
+
+        // v2..v5 tokens still decode with flags_ext == 0.
+        let mut old = claims(1_000);
+        old.flags = FLAG_PROTOCOL_V2;
+        for (pending, total, omt, want) in [
+            (false, 1, false, PLAINTEXT_VERSION_V2),
+            (true, 1, false, PLAINTEXT_VERSION),
+            (false, 70_000, false, PLAINTEXT_VERSION_V4),
+            (false, 1, true, PLAINTEXT_VERSION_V5),
+        ] {
+            old.pending_wait = if pending {
+                claims(1_000).pending_wait
+            } else {
+                None
+            };
+            old.user_decisions.clear();
+            old.total_steps = total;
+            old.optional_max_turns = omt;
+            let b = encode_claims(&old);
+            assert_eq!(b[0], want);
+            let d = decode_claims(&b).expect("decode old");
+            assert_eq!(d.flags_ext, 0);
+            assert!(!d.is_v3());
+            assert!(d.is_v2_or_higher());
+            assert_eq!(d.protocol_version(), "v2");
+        }
+        old.flags = 0;
+        old.optional_max_turns = false;
+        old.total_steps = 1;
+        old.pending_wait = None;
+        let d = decode_claims(&encode_claims(&old)).expect("decode v1");
+        assert!(!d.is_v2_or_higher());
+        assert_eq!(d.protocol_version(), "v1");
     }
 
     #[test]

@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InterveneRequest",
+  "description": "Request body for `POST /v1/workflows/intervene`.",
+  "type": "object",
+  "required": [
+    "instruction",
+    "kind",
+    "run_token"
+  ],
+  "properties": {
+    "client_request_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "instruction": {
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/definitions/InterventionKind"
+    },
+    "run_token": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "InterventionKind": {
+      "description": "Kind of mid-run user intervention sent to `POST /v1/workflows/intervene`.",
+      "type": "string",
+      "enum": [
+        "steer",
+        "skip_step",
+        "replan",
+        "switch_flow"
+      ]
+    }
+  }
+}

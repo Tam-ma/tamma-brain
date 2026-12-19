@@ -48,17 +48,18 @@ use tamma_brain_protocol::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
         InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
-        InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
+        InternalCellEventsRequest, InternalCellFireTriggerRequest, InternalCellInterveneRequest,
+        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellPendingTriggersRequest,
         InternalCellRespondRequest, InternalCellStartRequest, InternalChildSpawn,
         InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
         HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
-        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START,
+        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_INTERVENE, PATH_NEXT_STEP,
+        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_TRIGGERS_FIRE, PATH_TRIGGERS_PENDING,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
     OrcDecideResponse, RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse,
-    WaitOption, WaitQuestion,
+    TriggerKind, WaitOption, WaitQuestion,
 };
 
 use super::{Clock, BASE_MS};
@@ -116,6 +117,20 @@ struct Inner {
     next_reply: Mutex<Option<InternalCellDecision>>,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
+    /// When set, the next `start` answers with `(decision, resolved workflow_id, extras)`.
+    start_reply: Mutex<Option<StartReply>>,
+    /// When set, the next `triggers/fire` answers with this raw JSON body.
+    trigger_reply: Mutex<Option<Value>>,
+    /// When set, the next `triggers/pending` answers with this raw JSON body.
+    pending_reply: Mutex<Option<Value>>,
+}
+
+/// A scripted `start` answer (v3 tests).
+#[derive(Clone, Default)]
+pub struct StartReply {
+    pub decision: Option<InternalCellDecision>,
+    pub workflow_id: Option<String>,
+    pub narration: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -143,6 +158,9 @@ impl MockCell {
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             busy: AtomicU32::new(0),
+            start_reply: Mutex::new(None),
+            trigger_reply: Mutex::new(None),
+            pending_reply: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -154,6 +172,9 @@ impl MockCell {
             .route(PATH_ACTIVE, post(active))
             .route(PATH_CANCEL, post(cancel))
             .route(PATH_ERASE_SEAT, post(erase_seat))
+            .route(PATH_TRIGGERS_FIRE, post(fire_trigger))
+            .route(PATH_TRIGGERS_PENDING, post(pending_triggers))
+            .route(PATH_INTERVENE, post(intervene))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -211,6 +232,21 @@ impl MockCell {
         *self.inner.next_reply.lock().expect("lock") = Some(decision);
     }
 
+    /// The next `start` answers with `reply` (v3 preflight / resolved id).
+    pub fn start_with(&self, reply: StartReply) {
+        *self.inner.start_reply.lock().expect("lock") = Some(reply);
+    }
+
+    /// The next `triggers/fire` answers with this raw body.
+    pub fn trigger_with(&self, body: Value) {
+        *self.inner.trigger_reply.lock().expect("lock") = Some(body);
+    }
+
+    /// The next `triggers/pending` answers with this raw body.
+    pub fn pending_with(&self, body: Value) {
+        *self.inner.pending_reply.lock().expect("lock") = Some(body);
+    }
+
     /// The next `n` seat erases answer `503 {"error":"seat_busy"}`.
     pub fn busy_next(&self, n: u32) {
         self.inner.busy.store(n, Ordering::Relaxed);
@@ -262,8 +298,17 @@ fn step(stage: &str, title: &str) -> InternalStep {
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: None,
+            timeout_ms: None,
         }],
         max_retries: 2,
+        approval_policy: None,
+        narration: None,
+        output_schema: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        review_vote: None,
+        step_kind: None,
+        timeout_ms: None,
     }
 }
 
@@ -477,6 +522,10 @@ fn respond_ctx(
         workflow_version: "2.3.0".into(),
         pack_version: "tamma-elsa@46".into(),
         decision,
+        narration: None,
+        remaining_stages: Vec::new(),
+        skipped_stage: None,
+        workflow_id: None,
     })
     .into_response()
 }
@@ -498,6 +547,9 @@ async fn start(
     }
     if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(reply) = inner.start_reply.lock().expect("lock").take() {
+        return scripted_start(inner, &req, reply);
     }
     let (id, bookmark) = new_instance(inner, &req.workflow_id, "plan");
     if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
@@ -621,6 +673,11 @@ async fn next(
                 assumed: None,
                 assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
+                allow_auto_answer: false,
+                answer_stays_local: false,
+                insistence: None,
+                narration: None,
+                poll_interval_ms: None,
             }),
         );
     }
@@ -651,6 +708,11 @@ async fn next(
                         text: "Which platforms?".into(),
                         options: vec!["macOS".into(), "Windows".into()],
                     }]),
+                    allow_auto_answer: false,
+                    answer_stays_local: false,
+                    insistence: None,
+                    narration: None,
+                    poll_interval_ms: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -678,6 +740,8 @@ async fn next(
                     }),
                     assumed: true,
                     next_workflow_id: Some("desktop-issue-cycle".into()),
+                    assumption_reason: None,
+                    narration: None,
                 })),
                 ctx,
             )
@@ -713,6 +777,11 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    allow_auto_answer: false,
+                    answer_stays_local: false,
+                    insistence: None,
+                    narration: None,
+                    poll_interval_ms: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -738,6 +807,8 @@ async fn next(
                     next_workflow_id: None,
                     fix: Some(doc(DocumentKind::Patch, 940)),
                     regression_test: Some(doc(DocumentKind::TestReport, 610)),
+                    assumption_reason: None,
+                    narration: None,
                 })),
                 ctx,
             )
@@ -755,6 +826,8 @@ async fn next(
                     next_workflow_id: Some("desktop-debug".into()),
                     fix: None,
                     regression_test: None,
+                    assumption_reason: None,
+                    narration: None,
                 })),
             )
         }
@@ -789,6 +862,11 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    allow_auto_answer: false,
+                    answer_stays_local: false,
+                    insistence: None,
+                    narration: None,
+                    poll_interval_ms: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -812,6 +890,8 @@ async fn next(
                     fix: None,
                     regression_test: None,
                     coding: coding.as_object().cloned(),
+                    assumption_reason: None,
+                    narration: None,
                 })),
                 ctx,
             )
@@ -1023,6 +1103,7 @@ async fn respond_wait(
                 InternalCellDecision::Halt(HaltReason {
                     code: HaltCode::WaitExpired,
                     message: format!("run {:?} window expired", rs),
+                    remaining_stages: Vec::new(),
                 }),
             );
         }
@@ -1246,6 +1327,7 @@ async fn cancel(
     let halted = InternalCellDecision::Halt(HaltReason {
         code: HaltCode::Cancelled,
         message: "cancelled by the user".into(),
+        remaining_stages: Vec::new(),
     });
     // Cancelling a parent halts its unfinished children too.
     for id in children.iter().chain([&req.elsa_instance_id]) {
@@ -1314,4 +1396,168 @@ async fn erase_seat(
         deleted: doomed.len() as u64,
     })
     .into_response()
+}
+
+/// A started instance answering with a scripted v3 start decision.
+fn scripted_start(inner: &Inner, req: &InternalCellStartRequest, reply: StartReply) -> Response {
+    let decision = reply
+        .decision
+        .unwrap_or_else(|| InternalCellDecision::Execute(step("plan", &req.issue.title)));
+    let wf = reply
+        .workflow_id
+        .clone()
+        .unwrap_or_else(|| req.workflow_id.clone());
+    let stage = match &decision {
+        InternalCellDecision::Execute(s) => s.stage_id.clone(),
+        InternalCellDecision::AwaitHuman(w) => w.stage_id.clone(),
+        _ => "done".into(),
+    };
+    let (id, bookmark) = new_instance(inner, &wf, &stage);
+    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+        i.root = Some((
+            req.run_id.clone(),
+            req.caller.tenant_id.clone(),
+            req.caller.seat_id.clone(),
+            req.run_context.clone(),
+        ));
+        if let InternalCellDecision::AwaitHuman(w) = &decision {
+            i.pending_wait = Some(w.wait_id.clone());
+            i.last_wait = Some(w.clone());
+        }
+    }
+    let mut body = serde_json::to_value(InternalCellDirectiveResponse {
+        run_context: req.run_context.clone(),
+        elsa_instance_id: id,
+        bookmark_token: bookmark,
+        workflow_version: "2.3.0".into(),
+        pack_version: "tamma-elsa@46".into(),
+        decision,
+        narration: None,
+        remaining_stages: Vec::new(),
+        skipped_stage: None,
+        workflow_id: reply.workflow_id,
+    })
+    .expect("ser");
+    if let Some(n) = reply.narration {
+        body["narration"] = n;
+    }
+    Json(body).into_response()
+}
+
+async fn fire_trigger(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellFireTriggerRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_TRIGGERS_FIRE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(body) = inner.trigger_reply.lock().expect("lock").take() {
+        return Json(body).into_response();
+    }
+    if req.trigger != TriggerKind::ProjectAdded {
+        return Json(json!({"kind": "no_op", "body": {"reason_code": "nothing_to_do"}}))
+            .into_response();
+    }
+    let (id, bookmark) = new_instance(&inner, "new-project", "plan");
+    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+        i.root = Some((
+            req.run_id.clone(),
+            req.caller.tenant_id.clone(),
+            req.caller.seat_id.clone(),
+            Some(req.run_context.clone()),
+        ));
+    }
+    let resp = InternalCellDirectiveResponse {
+        run_context: Some(req.run_context.clone()),
+        elsa_instance_id: id,
+        bookmark_token: bookmark,
+        workflow_version: "2.3.0".into(),
+        pack_version: "tamma-elsa@46".into(),
+        decision: InternalCellDecision::Execute(step("plan", "new project")),
+        narration: None,
+        remaining_stages: Vec::new(),
+        skipped_stage: None,
+        workflow_id: Some("new-project".into()),
+    };
+    Json(json!({"kind": "start_run", "body": resp})).into_response()
+}
+
+async fn pending_triggers(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellPendingTriggersRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_TRIGGERS_PENDING, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let body = inner
+        .pending_reply
+        .lock()
+        .expect("lock")
+        .take()
+        .unwrap_or_else(|| json!({"protocol_version": "v3", "due": [], "next_poll_ms": 30000}));
+    Json(body).into_response()
+}
+
+/// `intervene`: skips the current stage and moves to `implement`.
+async fn intervene(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellInterveneRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_INTERVENE, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(inst) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get(&req.elsa_instance_id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown_instance"})),
+        )
+            .into_response();
+    };
+    if inst.finished || inst.bookmark != req.bookmark_token {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let bm = advance_bookmark(&inner, &req.elsa_instance_id, "implement");
+    if let Some(i) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get_mut(&req.elsa_instance_id)
+    {
+        i.pending_wait = None;
+    }
+    let mut body = serde_json::to_value(InternalCellDirectiveResponse {
+        run_context: None,
+        elsa_instance_id: req.elsa_instance_id,
+        bookmark_token: bm,
+        workflow_version: "2.3.0".into(),
+        pack_version: "tamma-elsa@46".into(),
+        decision: InternalCellDecision::Execute(step("implement", "after intervention")),
+        narration: None,
+        remaining_stages: Vec::new(),
+        skipped_stage: None,
+        workflow_id: None,
+    })
+    .expect("ser");
+    body["skipped_stage"] = json!({"stage_id": inst.stage, "label": "Skipped stage"});
+    body["remaining_stages"] = json!([{"stage_id": "implement", "label": "Implement"}]);
+    body["narration"] = json!({"label": "Intervention", "message": "Skipping as asked."});
+    Json(body).into_response()
 }

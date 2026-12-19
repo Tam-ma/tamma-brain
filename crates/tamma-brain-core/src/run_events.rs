@@ -69,7 +69,18 @@ pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
 
 /// `run.started` and the first `stage.changed` of a new run.
 pub fn on_start(resp: &StartRunResponse, now_ms: u64) -> Vec<RunScopedEvent> {
-    let stage = resp.directive.stage_id.clone();
+    let Some(stage) = resp
+        .directive
+        .as_ref()
+        .map(|d| d.stage_id.clone())
+        .or_else(|| match &resp.decision {
+            Some(Decision::Execute(d)) => Some(d.stage_id.clone()),
+            Some(Decision::AwaitHuman(w)) => Some(w.stage_id.clone()),
+            _ => None,
+        })
+    else {
+        return vec![(resp.run_id.clone(), event("run.started", now_ms, |_| {}))];
+    };
     vec![
         (
             resp.run_id.clone(),

@@ -84,6 +84,7 @@
         "declined",
         "applied",
         "skipped",
+        "proposal-changed",
         "committed",
         "pushed",
         "not-requested",

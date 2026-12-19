@@ -13,10 +13,16 @@ use crate::v1::StepReceipt;
 /// Workflow id of the Desktop triage cell workflow.
 pub const DESKTOP_TRIAGE_WORKFLOW_ID: &str = "desktop-triage";
 
+/// Workflow id of the unified Full-mode v3 work workflow.
+pub const DESKTOP_WORK_WORKFLOW_ID: &str = "desktop-work";
+
+/// Workflow id of the Full-mode v3 project onboarding workflow.
+pub const NEW_PROJECT_WORKFLOW_ID: &str = "new-project";
+
 /// Stage id whose receipt may carry `changed`.
 pub const SYNC_STAGE_ID: &str = "sync";
 
-/// Every `desktop-triage` stage id.
+/// Every `desktop-triage` stage id (`decision.review.security` kept as legacy alias).
 pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "triage.mark",
     "triage.context",
@@ -27,6 +33,7 @@ pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "decision.draft",
     "decision.review.developer",
     "decision.review.tester",
+    "decision.review.pentester",
     "decision.review.security",
     "decision.review.devops",
     "split.decompose",
@@ -123,7 +130,11 @@ pub fn check_step_receipt(
             return Err("desktop-triage receipts carry no notes, documents or actions");
         }
     } else if r.triage.is_some() {
-        return Err("triage receipt fields are only valid for desktop-triage");
+        let allowed_in_work =
+            workflow_id == DESKTOP_WORK_WORKFLOW_ID && DESKTOP_TRIAGE_STAGES.contains(&stage_id);
+        if !allowed_in_work {
+            return Err("triage receipt fields are only valid for desktop-triage");
+        }
     }
     if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
         return Err("changed is only valid on the sync stage");
@@ -142,13 +153,56 @@ pub fn is_closed_vocabulary_workflow(workflow_id: &str) -> bool {
 /// Workflow whose receipts may carry `requirements` (Tamma #626).
 pub const DESKTOP_REQUIREMENTS_WORKFLOW_ID: &str = "desktop-requirements";
 
-/// `requirements` only on `desktop-requirements` runs, with bounded
-/// questions. The cell checks the rest.
+/// Whether `stage_id` belongs to the requirements phase inside `desktop-work`.
+pub fn is_requirements_phase_stage(stage_id: &str) -> bool {
+    matches!(stage_id, "assess" | "ask" | "incorporate" | "write")
+        || stage_id.starts_with("requirements.")
+}
+
+/// Whether `stage_id` belongs to the debug phase inside `desktop-work`.
+pub fn is_debug_phase_stage(stage_id: &str) -> bool {
+    matches!(
+        stage_id,
+        "intake"
+            | "gather"
+            | "reproduce"
+            | "hypothesize"
+            | "instrument"
+            | "experiment"
+            | "root_cause"
+            | "root_cause_review"
+            | "fix"
+            | "verify"
+            | "review"
+    ) || stage_id.starts_with("debug.")
+}
+
+/// Whether `stage_id` belongs to the coding phase inside `desktop-work`.
+pub fn is_coding_phase_stage(stage_id: &str) -> bool {
+    matches!(
+        stage_id,
+        "design" | "red" | "red_review" | "green" | "refactor" | "verify" | "self_review"
+    ) || stage_id.starts_with("coding.")
+}
+
+/// `requirements` only on `desktop-requirements` runs (or the requirements phase
+/// of `desktop-work`), with bounded questions. The cell checks the rest.
 pub fn check_requirements(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+    check_requirements_for_stage(workflow_id, "", r)
+}
+
+/// Phase-scoped variant of [`check_requirements`] for `desktop-work`.
+pub fn check_requirements_for_stage(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
     let Some(req) = &r.requirements else {
         return Ok(());
     };
-    if workflow_id != DESKTOP_REQUIREMENTS_WORKFLOW_ID {
+    let allowed = workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID
+        || (workflow_id == DESKTOP_WORK_WORKFLOW_ID && is_requirements_phase_stage(stage_id));
+    if !allowed {
         return Err("requirements are only valid for desktop-requirements");
     }
     if req.questions.as_ref().is_some_and(|qs| {
@@ -166,16 +220,23 @@ pub const DESKTOP_DEBUG_WORKFLOW_ID: &str = "desktop-debug";
 /// Stages whose `debug` receipt may set `instrumentation_added`. The cell
 /// applies that flag before it branches on the stage, so the gateway keeps
 /// it to its stages.
-pub const DEBUG_INSTRUMENT_STAGES: &[&str] = &["instrument", "experiment"];
+pub const DEBUG_INSTRUMENT_STAGES: &[&str] = &[
+    "instrument",
+    "experiment",
+    "debug.instrument",
+    "debug.experiment",
+];
 
-/// `debug` only on `desktop-debug` runs, bounded in size, and
-/// `instrumentation_added` only at its stages. The other values are the
-/// cell's to check.
+/// `debug` only on `desktop-debug` runs (or the debug phase of `desktop-work`),
+/// bounded in size, and `instrumentation_added` only at its stages. The other
+/// values are the cell's to check.
 pub fn check_debug(workflow_id: &str, stage_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
     let Some(debug) = &r.debug else {
         return Ok(());
     };
-    if workflow_id != DESKTOP_DEBUG_WORKFLOW_ID {
+    let allowed = workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
+        || (workflow_id == DESKTOP_WORK_WORKFLOW_ID && is_debug_phase_stage(stage_id));
+    if !allowed {
         return Err("debug is only valid for desktop-debug");
     }
     let len = serde_json::to_vec(debug).map_or(usize::MAX, |b| b.len());
@@ -200,13 +261,24 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
 /// root or as a child of `desktop-issue-cycle`.
 pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";
 
-/// `coding` only on `desktop-coding` runs, and bounded in size. Its values
-/// are the cell's to check.
+/// `coding` only on `desktop-coding` runs (or the coding phase of `desktop-work`),
+/// and bounded in size. Its values are the cell's to check.
 pub fn check_coding(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static str> {
+    check_coding_for_stage(workflow_id, "", r)
+}
+
+/// Phase-scoped variant of [`check_coding`] for `desktop-work`.
+pub fn check_coding_for_stage(
+    workflow_id: &str,
+    stage_id: &str,
+    r: &StepReceipt,
+) -> Result<(), &'static str> {
     let Some(coding) = &r.coding else {
         return Ok(());
     };
-    if workflow_id != DESKTOP_CODING_WORKFLOW_ID {
+    let allowed = workflow_id == DESKTOP_CODING_WORKFLOW_ID
+        || (workflow_id == DESKTOP_WORK_WORKFLOW_ID && is_coding_phase_stage(stage_id));
+    if !allowed {
         return Err("coding is only valid for desktop-coding");
     }
     let len = serde_json::to_vec(coding).map_or(usize::MAX, |b| b.len());
@@ -216,8 +288,15 @@ pub fn check_coding(workflow_id: &str, r: &StepReceipt) -> Result<(), &'static s
     Ok(())
 }
 
-/// Workflows that need protocol v2 and a `run_context` when started as a
-/// root (`start` only ever starts roots; children come from the cell).
+/// Workflows that require protocol v3 and the `full_v3` capability.
+pub fn requires_full_v3(workflow_id: &str) -> bool {
+    workflow_id == "auto"
+        || workflow_id == DESKTOP_WORK_WORKFLOW_ID
+        || workflow_id == NEW_PROJECT_WORKFLOW_ID
+}
+
+/// Workflows that need protocol v2 (or higher) and a `run_context` when started
+/// as a root (`start` only ever starts roots; children come from the cell).
 pub fn needs_run_context(workflow_id: &str) -> bool {
     workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID
         || workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
@@ -249,17 +328,20 @@ pub fn check_review_issues(r: &StepReceipt) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Every gateway receipt-field check: repo hygiene, triage and `changed`,
-/// then requirements, debug, coding and review issues.
+/// Every gateway receipt-field check: repo hygiene (standalone & nested),
+/// triage and `changed`, requirements, debug, coding, review issues, and
+/// strict `autonomy_dial` (`0..=100`).
 pub fn check_receipt_fields(
     workflow_id: &str,
     stage_id: &str,
     r: &StepReceipt,
 ) -> Result<(), &'static str> {
+    crate::v1::check_autonomy_dial(r.autonomy_dial)?;
     crate::repo_hygiene::check_step_receipt(workflow_id, stage_id, r)?;
+    crate::repo_hygiene::check_nested_hygiene(workflow_id, stage_id, r)?;
     check_step_receipt(workflow_id, stage_id, r)?;
-    check_requirements(workflow_id, r)?;
+    check_requirements_for_stage(workflow_id, stage_id, r)?;
     check_debug(workflow_id, stage_id, r)?;
-    check_coding(workflow_id, r)?;
+    check_coding_for_stage(workflow_id, stage_id, r)?;
     check_review_issues(r)
 }

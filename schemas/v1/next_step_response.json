@@ -11,8 +11,26 @@
     "decision": {
       "$ref": "#/definitions/Decision"
     },
+    "narration": {
+      "description": "Optional Brain narration cue accompanying this response.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/NarrationCue"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "protocol_version": {
       "type": "string"
+    },
+    "remaining_stages": {
+      "description": "Remaining stages reported on v3 (e.g. after skip/cancel/intervene).",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/StageRef"
+      }
     },
     "run_context": {
       "description": "The run's `run_context`, as the cell holds it.",
@@ -27,6 +45,17 @@
     },
     "run_token": {
       "type": "string"
+    },
+    "skipped_stage": {
+      "description": "Stage skipped by the preceding `/respond` or `/intervene` call.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/StageRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "definitions": {
@@ -48,6 +77,14 @@
             "null"
           ]
         },
+        "allow_auto_answer": {
+          "description": "Whether Brain allows Desktop's auto-answer path on this wait.",
+          "type": "boolean"
+        },
+        "answer_stays_local": {
+          "description": "When true, Desktop keeps free-text answers local and sends only `choice`.",
+          "type": "boolean"
+        },
         "assumed": {
           "type": [
             "boolean",
@@ -65,8 +102,28 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "insistence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InsistenceContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "kind": {
           "$ref": "#/definitions/HumanWaitKind"
+        },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "options": {
           "default": [],
@@ -74,6 +131,14 @@
           "items": {
             "$ref": "#/definitions/WaitOption"
           }
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "question": {
           "type": "string"
@@ -103,6 +168,44 @@
           "type": "string"
         }
       }
+    },
+    "CheckSource": {
+      "description": "Provenance of a check requested by [`ExactCall::VerifyGate`].",
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "manifest_discovered",
+        "declared"
+      ]
+    },
+    "CheckSpec": {
+      "description": "Structured check specification on [`ExactCall::VerifyGate`].",
+      "type": "object",
+      "required": [
+        "check_id",
+        "required",
+        "source"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/CheckSource"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
     },
     "Decision": {
       "description": "What the client must do next.",
@@ -281,7 +384,7 @@
       "description": "A typed, governed operation the client executes exactly as specified.",
       "oneOf": [
         {
-          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn budget.",
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn/time budgets.",
           "type": "object",
           "required": [
             "allowed_tools",
@@ -310,6 +413,14 @@
             "tier": {
               "$ref": "#/definitions/ModelTier"
             },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -328,6 +439,12 @@
             "type"
           ],
           "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/CheckSpec"
+              }
+            },
             "gate_id": {
               "type": "string"
             },
@@ -347,7 +464,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Perform a pre-approved git action identified by key (e.g. `commit`, `open_pull_request`).",
+          "description": "Perform a single atomic git action identified by key (e.g. `init_repo`, `create_worktree`, `sync`, `commit`, `push`, `open_pull_request`, `merge`).",
           "type": "object",
           "required": [
             "action_key",
@@ -356,6 +473,18 @@
           "properties": {
             "action_key": {
               "type": "string"
+            },
+            "allow_detached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "base_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "type": "string",
@@ -389,6 +518,92 @@
               "type": "string",
               "enum": [
                 "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed project/git/check/hygiene facts locally.",
+          "type": "object",
+          "required": [
+            "probes",
+            "type"
+          ],
+          "properties": {
+            "probes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ProjectProbeKind"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "project_probe"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute one repo-hygiene operation (`scan`, `propose`, `apply`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/HygieneOp"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hygiene_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Measure closed completion gate facts before Brain decides `Complete`.",
+          "type": "object",
+          "required": [
+            "checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "done_facts"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Execute a closed tracker action (e.g. `\"close_issue\"`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tracker_action"
               ]
             }
           },
@@ -434,6 +649,13 @@
         },
         "message": {
           "type": "string"
+        },
+        "remaining_stages": {
+          "description": "Stages left undone when the run halted/cancelled (v3).",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StageRef"
+          }
         }
       }
     },
@@ -447,6 +669,50 @@
         "escalation"
       ]
     },
+    "HygieneOp": {
+      "description": "Closed hygiene operations requested by [`ExactCall::HygieneAction`].",
+      "type": "string",
+      "enum": [
+        "scan",
+        "propose",
+        "apply"
+      ]
+    },
+    "ImportanceLevel": {
+      "description": "Importance level for narration cues and insistence prompts.",
+      "type": "string",
+      "enum": [
+        "normal",
+        "important",
+        "critical"
+      ]
+    },
+    "InsistenceContext": {
+      "description": "Brain-supplied risk/importance context shown on important waits.",
+      "type": "object",
+      "required": [
+        "level",
+        "risk_summary",
+        "why"
+      ],
+      "properties": {
+        "is_follow_up": {
+          "description": "True when this wait is Brain's follow-up insistence prompt after an earlier decline.",
+          "type": "boolean"
+        },
+        "level": {
+          "$ref": "#/definitions/ImportanceLevel"
+        },
+        "risk_summary": {
+          "description": "Concrete risk of skipping/declining.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Plain-English explanation of why this step matters.",
+          "type": "string"
+        }
+      }
+    },
     "ModelTier": {
       "description": "Capability/cost tier for model selection.",
       "type": "string",
@@ -456,16 +722,73 @@
         "frontier"
       ]
     },
-    "Role": {
-      "description": "Agent role a step must be executed as.",
+    "NarrationCue": {
+      "description": "Plain-English narration cue supplied by Brain for Desktop chat/status.",
+      "type": "object",
+      "required": [
+        "label",
+        "message"
+      ],
+      "properties": {
+        "importance": {
+          "default": "normal",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImportanceLevel"
+            }
+          ]
+        },
+        "label": {
+          "description": "Short plain-English label for UI/status (e.g. `\"Repository hygiene\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Plain-English message the Orchestrator narrates in chat.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Optional explanation of why this step matters (Important/Critical steps).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ProjectProbeKind": {
+      "description": "Closed probe kinds requested by [`ExactCall::ProjectProbe`].",
       "type": "string",
       "enum": [
+        "git_status",
+        "git_remote",
+        "project_type",
+        "agent_instructions",
+        "check_discovery",
+        "hygiene_scan"
+      ]
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nIncludes all 15 canonical roles (D15-1) plus the legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) for signed reference packs and backward compatibility. Legacy aliases such as `\"security\"` deserialize to their canonical role (`pentester`). `\"triager\"` and unknown roles are rejected on active directives and receipts.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ]
     },
     "RunContext": {
@@ -546,6 +869,13 @@
             "null"
           ]
         },
+        "assumption_reason": {
+          "description": "Reason code when `assumed == Some(true)` (v3).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "coding": {
           "description": "`desktop-coding`: the cell's coding result (counts, checklist ids and statuses, document hashes; never evidence text), as the cell sent it.",
           "type": [
@@ -570,6 +900,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "narration": {
+          "description": "Optional Brain narration cue on completion (v3).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
             },
             {
               "type": "null"
@@ -664,6 +1005,67 @@
         }
       }
     },
+    "StageRef": {
+      "description": "Reference to a workflow stage (used in `remaining_stages` and `skipped_stage`).",
+      "type": "object",
+      "required": [
+        "label",
+        "stage_id"
+      ],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "stage_id": {
+          "type": "string"
+        }
+      }
+    },
+    "StepApprovalMode": {
+      "description": "Whether Brain authorizes direct execution or requires human approval.",
+      "oneOf": [
+        {
+          "description": "Brain authorizes direct execution without asking (zero local dial check in Full mode).",
+          "type": "string",
+          "enum": [
+            "auto"
+          ]
+        },
+        {
+          "description": "Brain requires human approval (emitted via `AwaitHuman` before execution).",
+          "type": "string",
+          "enum": [
+            "always_ask"
+          ]
+        }
+      ]
+    },
+    "StepApprovalPolicy": {
+      "description": "Per-step authorization policy attached by Brain.",
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "action_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mode": {
+          "$ref": "#/definitions/StepApprovalMode"
+        }
+      }
+    },
     "StepDirective": {
       "description": "A single, disposable, task-specific work order.",
       "type": "object",
@@ -688,6 +1090,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "approval_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "compiled_brief": {
           "description": "Compiled markdown brief for this step only.",
@@ -715,12 +1127,53 @@
           "format": "uint8",
           "minimum": 0.0
         },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_schema": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pack_version": {
           "description": "Pinned pack version (`pack_id@version`).",
           "type": "string"
         },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
+        },
+        "retry_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_vote": {
+          "description": "Explicit review-vote metadata (D15-2) so specialist roles extract `review_approved` votes.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "role": {
           "$ref": "#/definitions/Role"
@@ -731,9 +1184,27 @@
         "step_id": {
           "type": "string"
         },
+        "step_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "step_seq": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 0.0
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
           "minimum": 0.0
         },
         "watermark_id": {
@@ -743,6 +1214,53 @@
         "workflow_version": {
           "description": "Pinned workflow version.",
           "type": "string"
+        }
+      }
+    },
+    "StepKind": {
+      "description": "High-level execution kind of a [`StepDirective`] so Desktop dispatches on structured metadata rather than `stage_id` strings.",
+      "type": "string",
+      "enum": [
+        "provider_turn",
+        "verify_gate",
+        "git_action",
+        "mcp_tool",
+        "project_probe",
+        "hygiene_action",
+        "done_facts",
+        "tracker_action",
+        "compose_instructions"
+      ]
+    },
+    "StepRetryPolicy": {
+      "description": "Per-step retry and turn-resume budget controlled by Brain.",
+      "type": "object",
+      "required": [
+        "backoff_base_ms",
+        "backoff_max_ms",
+        "max_retries",
+        "max_turn_resumes"
+      ],
+      "properties": {
+        "backoff_base_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "backoff_max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "max_turn_resumes": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
         }
       }
     },

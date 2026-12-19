@@ -1,0 +1,125 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PendingTriggersResponse",
+  "description": "Response body for `POST /v1/triggers/pending`.",
+  "type": "object",
+  "required": [
+    "due",
+    "next_poll_ms",
+    "protocol_version"
+  ],
+  "properties": {
+    "due": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DueTrigger"
+      }
+    },
+    "next_poll_ms": {
+      "description": "Brain-controlled interval before polling again.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "protocol_version": {
+      "type": "string"
+    }
+  },
+  "definitions": {
+    "DueTrigger": {
+      "description": "One promoted trigger ready for Desktop to claim via `POST /v1/triggers/fire`.",
+      "type": "object",
+      "required": [
+        "kind",
+        "narration",
+        "project_id",
+        "trigger_fire_id",
+        "workflow_id"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/PendingTriggerKind"
+        },
+        "narration": {
+          "$ref": "#/definitions/NarrationCue"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "queue_id": {
+          "description": "Present (`Some`) iff `kind == PendingTriggerKind::QueuedWork`; `None` for `PullHygieneFollowUp`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trigger_fire_id": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      }
+    },
+    "ImportanceLevel": {
+      "description": "Importance level for narration cues and insistence prompts.",
+      "type": "string",
+      "enum": [
+        "normal",
+        "important",
+        "critical"
+      ]
+    },
+    "NarrationCue": {
+      "description": "Plain-English narration cue supplied by Brain for Desktop chat/status.",
+      "type": "object",
+      "required": [
+        "label",
+        "message"
+      ],
+      "properties": {
+        "importance": {
+          "default": "normal",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImportanceLevel"
+            }
+          ]
+        },
+        "label": {
+          "description": "Short plain-English label for UI/status (e.g. `\"Repository hygiene\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Plain-English message the Orchestrator narrates in chat.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Optional explanation of why this step matters (Important/Critical steps).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PendingTriggerKind": {
+      "description": "Kind of promoted trigger returned by `POST /v1/triggers/pending`.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "queued_work"
+          ]
+        },
+        {
+          "description": "Pending relevant pull(s) that arrived while an earlier hygiene/onboarding check was active.",
+          "type": "string",
+          "enum": [
+            "pull_hygiene_follow_up"
+          ]
+        }
+      ]
+    }
+  }
+}

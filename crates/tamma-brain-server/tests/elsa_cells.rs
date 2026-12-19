@@ -15,7 +15,8 @@ use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
     internal::{
         InternalCellDecision, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
-        PATH_CANCEL, PATH_ERASE_SEAT, PATH_NEXT_STEP, PATH_RESPOND, PATH_START,
+        PATH_CANCEL, PATH_ERASE_SEAT, PATH_INTERVENE, PATH_NEXT_STEP, PATH_RESPOND, PATH_START,
+        PATH_TRIGGERS_FIRE,
     },
     CellPool, EscalationDirective, HaltCode, HaltReason, SeatTier,
 };
@@ -2492,6 +2493,7 @@ async fn child_runs_can_be_cancelled() {
             InternalCellDecision::Halt(HaltReason {
                 code: HaltCode::StepBudgetExhausted,
                 message: "budget".into(),
+                remaining_stages: Vec::new(),
             }),
             "halt",
             Some(("code", json!("step_budget_exhausted"))),
@@ -2552,6 +2554,14 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                 acceptance_checks: vec![],
                 exact_calls: vec![],
                 max_retries: 0,
+                approval_policy: None,
+                narration: None,
+                output_schema: None,
+                poll_interval_ms: None,
+                retry_policy: None,
+                review_vote: None,
+                step_kind: None,
+                timeout_ms: None,
             },
         ));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -2591,6 +2601,11 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             assumed: None,
             assumption_reason: None,
             expires_at_ms: Some(0),
+            allow_auto_answer: false,
+            answer_stays_local: false,
+            insistence: None,
+            narration: None,
+            poll_interval_ms: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -2637,6 +2652,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         cell.next_step_with(InternalCellDecision::Halt(HaltReason {
             code,
             message: "budget".into(),
+            remaining_stages: Vec::new(),
         }));
         let r = owner
             .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
@@ -3386,8 +3402,17 @@ fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::In
                 tier: tamma_brain_protocol::ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns,
+                timeout_ms: None,
             }],
             max_retries: 1,
+            approval_policy: None,
+            narration: None,
+            output_schema: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            review_vote: None,
+            step_kind: None,
+            timeout_ms: None,
         },
     )
 }
@@ -3512,6 +3537,11 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         assumption_reason: Some("round_cap".into()),
         expires_at_ms: Some(0),
         questions: None,
+        allow_auto_answer: false,
+        answer_stays_local: false,
+        insistence: None,
+        narration: None,
+        poll_interval_ms: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3569,6 +3599,11 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         assumption_reason: None,
         expires_at_ms: Some(0),
         questions: None,
+        allow_auto_answer: false,
+        answer_stays_local: false,
+        insistence: None,
+        narration: None,
+        poll_interval_ms: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -3623,6 +3658,11 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             assumption_reason: None,
             expires_at_ms: Some(0),
             questions: None,
+            allow_auto_answer: false,
+            answer_stays_local: false,
+            insistence: None,
+            narration: None,
+            poll_interval_ms: None,
         })
     };
 
@@ -3766,6 +3806,11 @@ async fn cell_400_error_code_passes_through_on_respond() {
         assumption_reason: None,
         expires_at_ms: Some(0),
         questions: None,
+        allow_auto_answer: false,
+        answer_stays_local: false,
+        insistence: None,
+        narration: None,
+        poll_interval_ms: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);
@@ -3884,4 +3929,539 @@ async fn cell_400_error_code_passes_through_on_respond() {
         "{}",
         legacy_404.body
     );
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v3 (D14-1) and canonical roles (D15-1 / D15-2)
+// ---------------------------------------------------------------------------
+
+fn v3_ctx() -> Value {
+    json!({"device_id": "dev-1", "thread_id": "thread-v3", "project_id": "proj-1", "origin": "chat"})
+}
+
+fn v3_start(workflow_id: &str) -> Value {
+    json!({"workflow_id": workflow_id, "issue": issue(), "protocol_version": "v3",
+        "capabilities": ["full_v3"], "run_context": v3_ctx()})
+}
+
+fn v3_wait(answer_stays_local: bool) -> tamma_brain_protocol::internal::InternalAwaitHuman {
+    use tamma_brain_protocol::{HumanWaitKind, ImportanceLevel, InsistenceContext, WaitOption};
+    tamma_brain_protocol::internal::InternalAwaitHuman {
+        wait_id: "wait-preflight-1".into(),
+        stage_id: "preflight".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: Some("test_command_missing".into()),
+        question: "Which command runs your tests?".into(),
+        options: vec![WaitOption {
+            id: "skip".into(),
+            label: "Skip tests".into(),
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: None,
+        questions: None,
+        allow_auto_answer: true,
+        answer_stays_local,
+        insistence: Some(InsistenceContext {
+            level: ImportanceLevel::Important,
+            why: "Tests prove the change works.".into(),
+            risk_summary: "Untested changes may break the app.".into(),
+            is_follow_up: false,
+        }),
+        narration: None,
+        poll_interval_ms: Some(2_000),
+    }
+}
+
+#[tokio::test]
+async fn v3_start_seals_resolved_workflow_and_keeps_v3_across_steps() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    // `auto` and v3-only roots need v3 + full_v3, refused before cell traffic.
+    let hits = cell.hit_count();
+    for body in [
+        json!({"workflow_id": "auto", "issue": issue(), "protocol_version": "v2", "run_context": v3_ctx()}),
+        json!({"workflow_id": "auto", "issue": issue(), "protocol_version": "v3", "run_context": v3_ctx()}),
+        json!({"workflow_id": "desktop-work", "issue": issue(), "protocol_version": "v3", "run_context": v3_ctx()}),
+        json!({"workflow_id": "new-project", "issue": issue(), "protocol_version": "v2",
+            "capabilities": ["full_v3"], "run_context": v3_ctx()}),
+        json!({"workflow_id": "plain", "issue": issue(), "protocol_version": "v4"}),
+    ] {
+        let r = owner.post("/v1/workflows/start", body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body} -> {}", r.body);
+    }
+    assert_eq!(cell.hit_count(), hits);
+
+    // `auto` resolves to the cell's workflow id, sealed and echoed.
+    cell.start_with(StartReply {
+        workflow_id: Some("desktop-work".into()),
+        narration: Some(json!({"label": "Starting", "message": "Let me look at this."})),
+        ..Default::default()
+    });
+    let started = owner.post("/v1/workflows/start", v3_start("auto")).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(started.body["protocol_version"], "v3");
+    assert_eq!(started.body["workflow_id"], "desktop-work");
+    assert_eq!(started.body["narration"]["label"], "Starting");
+    assert_eq!(started.body["decision"]["kind"], "execute");
+    assert_eq!(
+        started.body["decision"]["body"]["directive_hash"],
+        started.body["directive"]["directive_hash"]
+    );
+    assert_eq!(started.body["run_context"]["thread_id"], "thread-v3");
+    let fwd = cell.hits_on(PATH_START).pop().expect("start forwarded");
+    assert_eq!(fwd.body["protocol_version"], "v3");
+    assert_eq!(fwd.body["workflow_id"], "auto");
+    // The header negotiates v3 too.
+    let via_header = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-work", "issue": issue(),
+                "capabilities": ["full_v3"], "run_context": v3_ctx()}),
+            &[("x-tamma-protocol-version", "v3")],
+        )
+        .await;
+    assert_eq!(via_header.status, StatusCode::OK, "{}", via_header.body);
+    assert_eq!(via_header.body["protocol_version"], "v3");
+
+    // The next step stays v3 (flags_ext survives the re-seal), and the
+    // events view carries the resolved workflow's run.
+    let mut cur = Cursor::from_start(&started);
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v3");
+    let fwd = cell.hits_on(PATH_NEXT_STEP).pop().expect("next forwarded");
+    assert_eq!(fwd.body["stage_id"], "plan");
+
+    // A cell that does not resolve `auto`, or resolves it to `auto`, is a 502.
+    for wf in [None, Some("auto"), Some("bad id")] {
+        cell.start_with(StartReply {
+            workflow_id: wf.map(str::to_string),
+            ..Default::default()
+        });
+        let r = owner.post("/v1/workflows/start", v3_start("auto")).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{wf:?}: {}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn v3_preflight_await_human_on_start_and_answer_stays_local() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    cell.start_with(StartReply {
+        decision: Some(InternalCellDecision::AwaitHuman(v3_wait(true))),
+        workflow_id: Some("desktop-work".into()),
+        ..Default::default()
+    });
+    let started = owner.post("/v1/workflows/start", v3_start("auto")).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert!(started.body.get("directive").is_none(), "{}", started.body);
+    let wait = &started.body["decision"]["body"];
+    assert_eq!(started.body["decision"]["kind"], "await_human");
+    assert_eq!(wait["step_seq"], 1);
+    assert_eq!(wait["answer_stays_local"], true);
+    assert_eq!(wait["allow_auto_answer"], true);
+    assert_eq!(wait["insistence"]["level"], "important");
+    assert_eq!(wait["poll_interval_ms"], 2_000);
+
+    // The answer text never reaches the cell; the choice does.
+    let r = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": started.body["run_token"],
+                "wait_id": "wait-preflight-1", "choice": "skip",
+                "answer": "run `make secret-tests`"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v3");
+    let fwd = cell.hits_on(PATH_RESPOND).pop().expect("respond forwarded");
+    assert_eq!(fwd.body["choice"], "skip");
+    assert!(fwd.body.get("answer").is_none(), "{}", fwd.body);
+
+    // A wait without answer_stays_local forwards the answer.
+    cell.start_with(StartReply {
+        decision: Some(InternalCellDecision::AwaitHuman(v3_wait(false))),
+        workflow_id: Some("desktop-work".into()),
+        ..Default::default()
+    });
+    let started = owner.post("/v1/workflows/start", v3_start("auto")).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let r = owner
+        .post(
+            "/v1/workflows/respond",
+            json!({"run_token": started.body["run_token"],
+                "wait_id": "wait-preflight-1", "choice": "skip", "answer": "cargo test"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fwd = cell.hits_on(PATH_RESPOND).pop().expect("respond forwarded");
+    assert_eq!(fwd.body["answer"], "cargo test");
+
+    // v2 starts still require `execute`.
+    cell.start_with(StartReply {
+        decision: Some(InternalCellDecision::AwaitHuman(v3_wait(true))),
+        ..Default::default()
+    });
+    let r = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "plain", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+}
+
+#[tokio::test]
+async fn autonomy_dial_is_strictly_0_to_100_on_start_and_receipts() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+    for bad in [101, 255] {
+        let hits = cell.hit_count();
+        let mut body = v3_start("desktop-work");
+        body["client_facts"] = json!({"autonomy_dial": bad});
+        let r = owner.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+        assert_eq!(cell.hit_count(), hits, "refused before cell traffic");
+    }
+    for ok in [0, 100] {
+        let mut body = v3_start("desktop-work");
+        body["client_facts"] = json!({"autonomy_dial": ok, "caller_kind": "person"});
+        let r = owner.post("/v1/workflows/start", body).await;
+        assert_eq!(r.status, StatusCode::OK, "{ok}: {}", r.body);
+        let fwd = cell.hits_on(PATH_START).pop().expect("start forwarded");
+        assert_eq!(fwd.body["client_facts"]["autonomy_dial"], ok);
+    }
+    let started = owner
+        .post("/v1/workflows/start", v3_start("desktop-work"))
+        .await;
+    let cur = Cursor::from_start(&started);
+    for bad in [101, 255] {
+        let mut r = receipt(&["plan"]);
+        r["autonomy_dial"] = json!(bad);
+        let resp = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{bad}: {}", resp.body);
+    }
+    let mut r = receipt(&["plan"]);
+    r["autonomy_dial"] = json!(100);
+    r["executed_role"] = json!("developer");
+    let resp = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+        .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    let fwd = cell.hits_on(PATH_NEXT_STEP).pop().expect("next forwarded");
+    assert_eq!(fwd.body["receipt"]["autonomy_dial"], 100);
+    assert_eq!(fwd.body["receipt"]["executed_role"], "developer");
+}
+
+#[tokio::test]
+async fn triggers_fire_and_pending_pass_through_with_strict_validation() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+    let pull = json!({"source": "on_project_open", "commits_received": 2, "files_changed": 4,
+        "ignore_files_changed": true, "hygiene_relevant_files_changed": false,
+        "tracked_files_added": false, "hygiene_seq": 7});
+
+    let hits = cell.hit_count();
+    for bad in [
+        json!({"trigger": "project_added", "run_context": v3_ctx()}),
+        json!({"trigger": "project_added", "run_context": v3_ctx(), "client_request_id": ""}),
+        json!({"trigger": "repo_pulled", "run_context": v3_ctx(), "client_request_id": "c-1"}),
+        json!({"trigger": "project_added", "run_context": v3_ctx(), "client_request_id": "c-1",
+            "pull_facts": pull}),
+        json!({"trigger": "project_opened", "run_context": v3_ctx(), "client_request_id": "c-1",
+            "client_facts": {"autonomy_dial": 101}}),
+        json!({"trigger": "repo_pulled", "run_context": v3_ctx(), "client_request_id": "c-1",
+            "pull_facts": {"source": "live_pull"}}),
+    ] {
+        let r = owner.post("/v1/triggers/fire", bad.clone()).await;
+        assert!(
+            r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad} -> {} {}",
+            r.status,
+            r.body
+        );
+        assert_ne!(r.status, StatusCode::OK);
+    }
+    assert_eq!(cell.hit_count(), hits, "refused before cell traffic");
+
+    // repo_pulled with closed facts reaches the cell as sent.
+    let r = owner
+        .post(
+            "/v1/triggers/fire",
+            json!({"trigger": "repo_pulled", "run_context": v3_ctx(), "client_request_id": "c-2",
+                "pull_facts": pull}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["kind"], "no_op");
+    let fwd = cell
+        .hits_on(PATH_TRIGGERS_FIRE)
+        .pop()
+        .expect("fire forwarded");
+    assert_eq!(fwd.body["pull_facts"], pull);
+    assert_eq!(fwd.body["client_request_id"], "c-2");
+    assert_eq!(fwd.body["caller"]["seat_id"], "seat-1");
+
+    // project_added starts new-project: a usable v3 run token.
+    let r = owner
+        .post(
+            "/v1/triggers/fire",
+            json!({"trigger": "project_added", "run_context": v3_ctx(), "client_request_id": "c-3",
+                "capabilities": ["full_v3"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["kind"], "start_run");
+    let start = &r.body["body"];
+    assert_eq!(start["workflow_id"], "new-project");
+    assert_eq!(start["protocol_version"], "v3");
+    let mut cur = Cursor {
+        run_token: start["run_token"].clone(),
+        step_seq: start["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: start["directive"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .into(),
+    };
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["protocol_version"], "v3");
+
+    // Other decisions pass through; malformed ones are a 502.
+    cell.trigger_with(json!({"kind": "queued", "body": {"queue_id": "q-1",
+        "workflow_id": "desktop-issue-cycle", "position": 2}}));
+    let r = owner
+        .post(
+            "/v1/triggers/fire",
+            json!({"trigger": "issue_queued", "run_context": v3_ctx(), "client_request_id": "c-4"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["body"]["position"], 2);
+    cell.trigger_with(
+        json!({"kind": "deferred", "body": {"retry_after_ms": 5, "reason_code": "bad code!"}}),
+    );
+    let r = owner
+        .post(
+            "/v1/triggers/fire",
+            json!({"trigger": "project_opened", "run_context": v3_ctx(), "client_request_id": "c-5"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+
+    // pending: own device only; queue_id iff queued_work.
+    let r = owner
+        .post(
+            "/v1/triggers/pending",
+            json!({"device_id": "someone-else", "project_ids": ["proj-1"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let due = json!({"protocol_version": "v3", "next_poll_ms": 15000, "due": [
+        {"kind": "queued_work", "trigger_fire_id": "tf-1", "project_id": "proj-1",
+         "workflow_id": "desktop-issue-cycle", "queue_id": "q-1",
+         "narration": {"label": "Queued", "message": "Your issue is next."}},
+        {"kind": "pull_hygiene_follow_up", "trigger_fire_id": "tf-2", "project_id": "proj-1",
+         "workflow_id": "repo-hygiene",
+         "narration": {"label": "Hygiene", "message": "Checking the new commits."}}
+    ]});
+    cell.pending_with(due.clone());
+    let r = owner
+        .post(
+            "/v1/triggers/pending",
+            json!({"device_id": owner.device_id, "project_ids": ["proj-1"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["next_poll_ms"], 15000);
+    assert_eq!(r.body["due"][0]["queue_id"], "q-1");
+    assert!(r.body["due"][1].get("queue_id").is_none());
+    let mut bad = due.clone();
+    bad["due"][1]["queue_id"] = json!("q-2");
+    cell.pending_with(bad);
+    let r = owner
+        .post(
+            "/v1/triggers/pending",
+            json!({"device_id": owner.device_id, "project_ids": ["proj-1"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+}
+
+#[tokio::test]
+async fn intervene_and_cancel_hygiene_seq_pass_through() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+
+    // A v2 run cannot be intervened.
+    let v2 = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "plain", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(v2.status, StatusCode::OK, "{}", v2.body);
+    let r = owner
+        .post(
+            "/v1/workflows/intervene",
+            json!({"run_token": v2.body["run_token"], "kind": "steer", "instruction": "x"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    let started = owner
+        .post("/v1/workflows/start", v3_start("desktop-work"))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let body = json!({"run_token": started.body["run_token"], "kind": "skip_step",
+        "instruction": "skip planning, just fix it", "client_request_id": "iv-1"});
+    let r = owner.post("/v1/workflows/intervene", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["protocol_version"], "v3");
+    assert_eq!(r.body["decision"]["kind"], "execute");
+    assert_eq!(r.body["decision"]["body"]["stage_id"], "implement");
+    assert_eq!(r.body["remaining_stages"][0]["stage_id"], "implement");
+    assert_eq!(r.body["narration"]["label"], "Intervention");
+    let fwd = cell
+        .hits_on(PATH_INTERVENE)
+        .pop()
+        .expect("intervene forwarded");
+    assert_eq!(fwd.body["kind"], "skip_step");
+    assert_eq!(fwd.body["instruction"], "skip planning, just fix it");
+    // A transport retry replays the same answer without another cell call.
+    let n = cell.hits_on(PATH_INTERVENE).len();
+    let again = owner.post("/v1/workflows/intervene", body).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body, r.body);
+    assert_eq!(cell.hits_on(PATH_INTERVENE).len(), n);
+
+    // The new token keeps v3 and steps on; cancel forwards stopped_hygiene_seq.
+    let r = owner
+        .post(
+            "/v1/workflows/cancel",
+            json!({"run_token": r.body["run_token"], "stopped_hygiene_seq": 12}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fwd = cell.hits_on(PATH_CANCEL).pop().expect("cancel forwarded");
+    assert_eq!(fwd.body["stopped_hygiene_seq"], 12);
+}
+
+#[tokio::test]
+async fn v3_directive_fields_reach_v3_clients_and_never_pre_v3_clients() {
+    use tamma_brain_protocol::{
+        internal::InternalStep, ExactCall, ModelTier, NarrationCue, ProjectProbeKind, Role,
+        StepApprovalMode, StepApprovalPolicy, StepKind,
+    };
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-v3", "seat-1").await;
+    let cell = &t.desktop[0];
+    let step = |calls: Vec<ExactCall>| InternalStep {
+        stage_id: "decision.review.pentester".into(),
+        role: Role::Pentester,
+        recommended_tier: ModelTier::Balanced,
+        brief: "Review the triage decision for security impact.".into(),
+        acceptance_checks: vec![],
+        exact_calls: calls,
+        max_retries: 1,
+        step_kind: Some(StepKind::ProviderTurn),
+        narration: Some(NarrationCue {
+            label: "Security review".into(),
+            message: "A security specialist is checking this.".into(),
+            why: None,
+            importance: Default::default(),
+        }),
+        timeout_ms: Some(120_000),
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: Some(StepApprovalPolicy {
+            mode: StepApprovalMode::Auto,
+            action_id: None,
+            action_level: None,
+        }),
+        output_schema: Some("triage-vote.v1".into()),
+        review_vote: Some(true),
+    };
+    let turn = ExactCall::ProviderTurn {
+        role: Role::Pentester,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read".into()],
+        max_turns: Some(8),
+        timeout_ms: Some(60_000),
+    };
+
+    // v3: every field arrives.
+    let started = owner
+        .post("/v1/workflows/start", v3_start("desktop-work"))
+        .await;
+    let mut cur = Cursor::from_start(&started);
+    cell.next_step_with(InternalCellDecision::Execute(step(vec![turn.clone()])));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", r.body);
+    let d = &r.body["decision"]["body"];
+    assert_eq!(d["role"], "pentester");
+    assert_eq!(d["step_kind"], "provider_turn");
+    assert_eq!(d["narration"]["label"], "Security review");
+    assert_eq!(d["timeout_ms"], 120_000);
+    assert_eq!(d["approval_policy"]["mode"], "auto");
+    assert_eq!(d["review_vote"], true);
+    assert_eq!(d["output_schema"], "triage-vote.v1");
+    assert_eq!(d["exact_calls"][0]["timeout_ms"], 60_000);
+
+    // v2: v3-only fields are dropped; the vote metadata (D15-2) stays.
+    let started = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "plain", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let mut cur = Cursor::from_start(&started);
+    cell.next_step_with(InternalCellDecision::Execute(step(vec![turn.clone()])));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", r.body);
+    let d = &r.body["decision"]["body"];
+    for field in [
+        "step_kind",
+        "narration",
+        "timeout_ms",
+        "approval_policy",
+        "retry_policy",
+    ] {
+        assert!(d.get(field).is_none(), "{field} leaked to v2: {d}");
+    }
+    assert!(d["exact_calls"][0].get("timeout_ms").is_none(), "{d}");
+    assert_eq!(d["review_vote"], true);
+    assert_eq!(d["output_schema"], "triage-vote.v1");
+
+    // v2: a v3-only call kind is a contract violation.
+    let (_, r2) = {
+        let started = owner
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "plain", "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        let cur = Cursor::from_start(&started);
+        cell.next_step_with(InternalCellDecision::Execute(step(vec![
+            ExactCall::ProjectProbe {
+                probes: vec![ProjectProbeKind::GitStatus],
+            },
+        ])));
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        ((), r)
+    };
+    assert_eq!(r2.status, StatusCode::BAD_GATEWAY, "{}", r2.body);
 }

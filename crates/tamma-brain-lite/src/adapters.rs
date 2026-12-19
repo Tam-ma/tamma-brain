@@ -160,6 +160,7 @@ pub(crate) fn idem_key_string(key: &IdemKey) -> String {
         Op::NextStep => "next",
         Op::Respond => "respond",
         Op::Cancel => "cancel",
+        Op::Intervene => "intervene",
     };
     format!("{}:{op}:{}", hex::encode(key.scope), key.step_seq)
 }
@@ -200,8 +201,10 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
             body: body.to_vec(),
             stored_at_ms: now_ms,
         };
-        let step_advancing =
-            matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
+        let step_advancing = matches!(
+            key.op,
+            Op::NextStep | Op::Respond | Op::Cancel | Op::Intervene
+        ) && key.step_seq > 0;
         let committed = if step_advancing {
             let scope = hex::encode(key.scope);
             let target_hwm = if key.op == Op::Cancel {

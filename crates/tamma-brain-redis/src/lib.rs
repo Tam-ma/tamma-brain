@@ -277,7 +277,10 @@ impl IdempotencyStore for RedisIdempotencyStore {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
-        let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
+        let next = if matches!(
+            key.op,
+            Op::NextStep | Op::Respond | Op::Cancel | Op::Intervene
+        ) && key.step_seq > 0
         {
             "1"
         } else {

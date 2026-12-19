@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "InternalCellStartRequest",
-  "description": "Start a workflow instance on the cell.",
+  "description": "Start a workflow instance on the cell.\n\nDerives `PartialEq` (not `Eq`) because `client_facts` carries `ProviderOffer`.",
   "type": "object",
   "required": [
     "caller",
@@ -23,11 +23,22 @@
         "type": "string"
       }
     },
+    "client_facts": {
+      "description": "Closed client facts measured on Desktop for v3 starts.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ClientStartFacts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },
     "protocol_version": {
-      "description": "Negotiated wire protocol version (`\"v1\"` or `\"v2\"`, omitted = `\"v1\"`).",
+      "description": "Negotiated wire protocol version (`\"v1\"`, `\"v2\"`, or `\"v3\"`, omitted = `\"v1\"`).",
       "type": [
         "string",
         "null"
@@ -52,6 +63,15 @@
     }
   },
   "definitions": {
+    "CallerKind": {
+      "description": "Who initiated the workflow start on the client.",
+      "type": "string",
+      "enum": [
+        "person",
+        "agent",
+        "unattended"
+      ]
+    },
     "CellPool": {
       "description": "Which product surface a seat belongs to, and therefore which **disjoint** Elsa cell pool serves it. Carried in the verified seat token (`surface` claim; missing ⇒ `desktop`) and sealed into every run token, so a Desktop run can never be routed to a SaaS cell and vice versa.",
       "oneOf": [
@@ -70,6 +90,114 @@
           ]
         }
       ]
+    },
+    "ClientStartFacts": {
+      "description": "Closed client facts reported at run start or trigger fire.\n\nDerives `PartialEq` (not `Eq`) because `provider_offers` contains float cost weights.",
+      "type": "object",
+      "properties": {
+        "active_runs_on_project": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "active_runs_total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "autonomy_dial": {
+          "description": "Current local autonomy dial (strictly `0..=100`), reported as fact. Values `101..=255` MUST be rejected with HTTP 400 — NEVER silently clamped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "caller_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CallerKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chat_settled_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "check_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectCheckFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_interruptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OpenInterruptionRef"
+          }
+        },
+        "project_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider_offers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderOffer"
+          }
+        },
+        "request_char_len": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "request_held_locally": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supported_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tutorial_completed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "InternalCaller": {
       "description": "Verified caller identity forwarded to the cell.",
@@ -121,6 +249,206 @@
           "type": "string"
         },
         "title": {
+          "type": "string"
+        }
+      }
+    },
+    "ModelOffer": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "tier"
+      ],
+      "properties": {
+        "cost_weight": {
+          "description": "Relative cost weight; lower is cheaper.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "OpenInterruptionRef": {
+      "description": "Reference to an open local interruption reported as a closed fact at start.",
+      "type": "object",
+      "required": [
+        "action",
+        "occurred_at_ms",
+        "stage_id",
+        "workflow_id"
+      ],
+      "properties": {
+        "action": {
+          "description": "`\"stopped\"` | `\"cancelled\"` | `\"skipped\"`.",
+          "type": "string"
+        },
+        "occurred_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectCheckFacts": {
+      "description": "Pure command-selection and pin-integrity facts (never commands or paths).",
+      "type": "object",
+      "properties": {
+        "has_confirmed_lint": {
+          "default": false,
+          "type": "boolean"
+        },
+        "has_confirmed_test": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "lint_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        },
+        "pin_intact": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "test_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectFacts": {
+      "description": "Closed project/git facts measured on Desktop (zero paths, filenames, or code).",
+      "type": "object",
+      "properties": {
+        "default_branch_present": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_agent_instructions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_remote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_detached": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "instruction_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_git_repo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "project_type": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectType": {
+      "description": "Closed project shape measured locally during probing.",
+      "type": "string",
+      "enum": [
+        "code_single",
+        "code_monorepo",
+        "docs_only",
+        "config_only",
+        "empty",
+        "unknown"
+      ]
+    },
+    "ProviderOffer": {
+      "type": "object",
+      "required": [
+        "models",
+        "provider"
+      ],
+      "properties": {
+        "healthy": {
+          "default": true,
+          "type": "boolean"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelOffer"
+          }
+        },
+        "provider": {
           "type": "string"
         }
       }

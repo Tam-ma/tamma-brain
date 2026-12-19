@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "StartRunRequest",
-  "description": "Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow; user-authored workflow definitions are not accepted (unknown fields are rejected).",
+  "description": "Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow (`\"auto\"` lets Brain choose on v3); user-authored workflow definitions are not accepted (unknown fields are rejected).\n\nNote: derives `PartialEq` (not `Eq`) because `client_facts` carries [`ProviderOffer`] whose [`ModelOffer`] holds `f32` cost weights.",
   "type": "object",
   "required": [
     "issue",
@@ -9,7 +9,7 @@
   ],
   "properties": {
     "capabilities": {
-      "description": "What the client can do beyond its protocol version (Tamma #732), e.g. `acceptance`: it runs the `accept` stage and reports `acceptance` on its receipt. Passed to the cell as sent; the cell ignores values it does not know. Bounded by [`check_capabilities`].",
+      "description": "What the client can do beyond its protocol version (Tamma #732), e.g. `acceptance`, `full_v3`. Passed to the cell as sent; the cell ignores values it does not know. Bounded by [`check_capabilities`].",
       "type": [
         "array",
         "null"
@@ -17,6 +17,17 @@
       "items": {
         "type": "string"
       }
+    },
+    "client_facts": {
+      "description": "Closed client facts measured on Desktop for v3 Brain-driven decisions.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ClientStartFacts"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "client_request_id": {
       "description": "Optional client idempotency key; retries with the same key return the original response.",
@@ -29,7 +40,7 @@
       "$ref": "#/definitions/IssueContext"
     },
     "protocol_version": {
-      "description": "Optional protocol version negotiation (`\"v1\"` or `\"v2\"`). When omitted, defaults to `\"v1\"` (or `x-tamma-protocol-version` header if supplied) so older v1 clients never receive `await_human` or v2 delivery stages.",
+      "description": "Optional protocol version negotiation (`\"v1\"`, `\"v2\"`, or `\"v3\"`). When omitted, defaults to `\"v1\"` (or `x-tamma-protocol-version` header if supplied) so older v1 clients never receive `await_human` or v2/v3 features.",
       "type": [
         "string",
         "null"
@@ -52,6 +63,123 @@
   },
   "additionalProperties": false,
   "definitions": {
+    "CallerKind": {
+      "description": "Who initiated the workflow start on the client.",
+      "type": "string",
+      "enum": [
+        "person",
+        "agent",
+        "unattended"
+      ]
+    },
+    "ClientStartFacts": {
+      "description": "Closed client facts reported at run start or trigger fire.\n\nDerives `PartialEq` (not `Eq`) because `provider_offers` contains float cost weights.",
+      "type": "object",
+      "properties": {
+        "active_runs_on_project": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "active_runs_total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "autonomy_dial": {
+          "description": "Current local autonomy dial (strictly `0..=100`), reported as fact. Values `101..=255` MUST be rejected with HTTP 400 — NEVER silently clamped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "caller_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CallerKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chat_settled_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "check_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectCheckFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_interruptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OpenInterruptionRef"
+          }
+        },
+        "project_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider_offers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderOffer"
+          }
+        },
+        "request_char_len": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "request_held_locally": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supported_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tutorial_completed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "IssueContext": {
       "description": "Compact, client-supplied description of the work item.",
       "type": "object",
@@ -78,6 +206,206 @@
           "type": "string"
         },
         "title": {
+          "type": "string"
+        }
+      }
+    },
+    "ModelOffer": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "tier"
+      ],
+      "properties": {
+        "cost_weight": {
+          "description": "Relative cost weight; lower is cheaper.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "OpenInterruptionRef": {
+      "description": "Reference to an open local interruption reported as a closed fact at start.",
+      "type": "object",
+      "required": [
+        "action",
+        "occurred_at_ms",
+        "stage_id",
+        "workflow_id"
+      ],
+      "properties": {
+        "action": {
+          "description": "`\"stopped\"` | `\"cancelled\"` | `\"skipped\"`.",
+          "type": "string"
+        },
+        "occurred_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectCheckFacts": {
+      "description": "Pure command-selection and pin-integrity facts (never commands or paths).",
+      "type": "object",
+      "properties": {
+        "has_confirmed_lint": {
+          "default": false,
+          "type": "boolean"
+        },
+        "has_confirmed_test": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "lint_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        },
+        "pin_intact": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "test_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectFacts": {
+      "description": "Closed project/git facts measured on Desktop (zero paths, filenames, or code).",
+      "type": "object",
+      "properties": {
+        "default_branch_present": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_agent_instructions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_remote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_detached": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "instruction_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_git_repo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "project_type": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectType": {
+      "description": "Closed project shape measured locally during probing.",
+      "type": "string",
+      "enum": [
+        "code_single",
+        "code_monorepo",
+        "docs_only",
+        "config_only",
+        "empty",
+        "unknown"
+      ]
+    },
+    "ProviderOffer": {
+      "type": "object",
+      "required": [
+        "models",
+        "provider"
+      ],
+      "properties": {
+        "healthy": {
+          "default": true,
+          "type": "boolean"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelOffer"
+          }
+        },
+        "provider": {
           "type": "string"
         }
       }

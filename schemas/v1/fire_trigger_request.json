@@ -1,0 +1,510 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "FireTriggerRequest",
+  "description": "Request body for `POST /v1/triggers/fire`.\n\nDerives `PartialEq` (not `Eq`) because `client_facts` contains [`ProviderOffer`].",
+  "type": "object",
+  "required": [
+    "client_request_id",
+    "run_context",
+    "trigger"
+  ],
+  "properties": {
+    "capabilities": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "client_facts": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ClientStartFacts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "client_request_id": {
+      "description": "Required non-empty idempotency key (rejected with HTTP 400 if empty/missing).",
+      "type": "string"
+    },
+    "pull_facts": {
+      "description": "Required (`Some`) iff `trigger == TriggerKind::RepoPulled`; forbidden (`None`) for every other `TriggerKind` (rejected with HTTP 400 on violation).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PullFacts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "queue_id": {
+      "description": "Present when claiming promoted queued work (`TriggerKind::QueuedWorkReady`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_context": {
+      "$ref": "#/definitions/RunContext"
+    },
+    "trigger": {
+      "$ref": "#/definitions/TriggerKind"
+    },
+    "trigger_fire_id": {
+      "description": "Present when claiming a promoted queued item from `/v1/triggers/pending`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CallerKind": {
+      "description": "Who initiated the workflow start on the client.",
+      "type": "string",
+      "enum": [
+        "person",
+        "agent",
+        "unattended"
+      ]
+    },
+    "ClientStartFacts": {
+      "description": "Closed client facts reported at run start or trigger fire.\n\nDerives `PartialEq` (not `Eq`) because `provider_offers` contains float cost weights.",
+      "type": "object",
+      "properties": {
+        "active_runs_on_project": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "active_runs_total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "autonomy_dial": {
+          "description": "Current local autonomy dial (strictly `0..=100`), reported as fact. Values `101..=255` MUST be rejected with HTTP 400 — NEVER silently clamped.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "caller_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CallerKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "chat_settled_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "check_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectCheckFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_interruptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OpenInterruptionRef"
+          }
+        },
+        "project_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectFacts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider_offers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderOffer"
+          }
+        },
+        "request_char_len": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "request_held_locally": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supported_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tutorial_completed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ModelOffer": {
+      "type": "object",
+      "required": [
+        "model_id",
+        "tier"
+      ],
+      "properties": {
+        "cost_weight": {
+          "description": "Relative cost weight; lower is cheaper.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        }
+      }
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "OpenInterruptionRef": {
+      "description": "Reference to an open local interruption reported as a closed fact at start.",
+      "type": "object",
+      "required": [
+        "action",
+        "occurred_at_ms",
+        "stage_id",
+        "workflow_id"
+      ],
+      "properties": {
+        "action": {
+          "description": "`\"stopped\"` | `\"cancelled\"` | `\"skipped\"`.",
+          "type": "string"
+        },
+        "occurred_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectCheckFacts": {
+      "description": "Pure command-selection and pin-integrity facts (never commands or paths).",
+      "type": "object",
+      "properties": {
+        "has_confirmed_lint": {
+          "default": false,
+          "type": "boolean"
+        },
+        "has_confirmed_test": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "lint_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lint_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        },
+        "pin_intact": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_candidate_count": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "test_pin_eligible": {
+          "default": false,
+          "type": "boolean"
+        },
+        "test_unambiguous": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectFacts": {
+      "description": "Closed project/git facts measured on Desktop (zero paths, filenames, or code).",
+      "type": "object",
+      "properties": {
+        "default_branch_present": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_agent_instructions": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "has_remote": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "head_detached": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "instruction_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "is_git_repo": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "project_type": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProjectType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectType": {
+      "description": "Closed project shape measured locally during probing.",
+      "type": "string",
+      "enum": [
+        "code_single",
+        "code_monorepo",
+        "docs_only",
+        "config_only",
+        "empty",
+        "unknown"
+      ]
+    },
+    "ProviderOffer": {
+      "type": "object",
+      "required": [
+        "models",
+        "provider"
+      ],
+      "properties": {
+        "healthy": {
+          "default": true,
+          "type": "boolean"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelOffer"
+          }
+        },
+        "provider": {
+          "type": "string"
+        }
+      }
+    },
+    "PullFacts": {
+      "description": "Closed, fact-only summary of incoming commits from a pull (zero OIDs, paths, filenames, or diffs). Required (`Some`) on [`FireTriggerRequest`] iff `trigger == TriggerKind::RepoPulled`, and forbidden (`None`) otherwise.\n\nIntentionally does NOT derive `Default` so `source` is always explicit.",
+      "type": "object",
+      "required": [
+        "commits_received",
+        "files_changed",
+        "hygiene_relevant_files_changed",
+        "hygiene_seq",
+        "ignore_files_changed",
+        "source",
+        "tracked_files_added"
+      ],
+      "properties": {
+        "commits_received": {
+          "description": "Number of incoming commits received on the local branch since last checked HEAD.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "files_changed": {
+          "description": "Number of files added or modified across the incoming commit range.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "hygiene_relevant_files_changed": {
+          "description": "True when any added/modified file matches secret or generated/local hygiene rules.",
+          "type": "boolean"
+        },
+        "hygiene_seq": {
+          "description": "Checkout-local monotonic counter incremented on each observed pull/HEAD advance.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "ignore_files_changed": {
+          "description": "True when `.gitignore` or another ignore-config file changed in the range.",
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/PullSource"
+        },
+        "tracked_files_added": {
+          "description": "True when any newly tracked file was added in the incoming range.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PullSource": {
+      "description": "How Desktop observed incoming commits for [`TriggerKind::RepoPulled`].",
+      "oneOf": [
+        {
+          "description": "New commits arrived on the local branch while Desktop was running.",
+          "type": "string",
+          "enum": [
+            "live_pull"
+          ]
+        },
+        {
+          "description": "New commits arrived while Desktop was closed, detected on project open.",
+          "type": "string",
+          "enum": [
+            "on_project_open"
+          ]
+        }
+      ]
+    },
+    "RunContext": {
+      "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",
+      "type": "object",
+      "required": [
+        "device_id",
+        "origin",
+        "thread_id"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/RunOrigin"
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunOrigin": {
+      "description": "What started a run on the client.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "issue",
+        "connector"
+      ]
+    },
+    "TriggerKind": {
+      "description": "Event kind submitted to `POST /v1/triggers/fire`.",
+      "type": "string",
+      "enum": [
+        "project_added",
+        "project_opened",
+        "project_removed",
+        "repo_pulled",
+        "issue_queued",
+        "manual_project_check",
+        "queued_work_ready"
+      ]
+    }
+  }
+}
