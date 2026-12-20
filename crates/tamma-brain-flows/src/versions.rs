@@ -683,8 +683,15 @@ pub fn diff(old: &PackFile, new: &PackFile) -> Result<BTreeMap<String, Required>
 /// version anywhere in the pack's history by the bump the rollback needs;
 /// every spawn is pinned to a range its child's new version satisfies; and
 /// the pack's version takes the smallest bump [`check`] accepts. The result
-/// is checked before it is returned. Returns the new pack document.
-pub fn rollback(head: &[PackFile], pack_id: &str, to: &str, note: &str) -> Result<Value, String> {
+/// is checked before it is returned. Moved workflows declare the `requires`
+/// their content needs, given `releases`. Returns the new pack document.
+pub fn rollback(
+    head: &[PackFile],
+    pack_id: &str,
+    to: &str,
+    note: &str,
+    releases: &[crate::release::Release],
+) -> Result<Value, String> {
     let line: Vec<&PackFile> = head.iter().filter(|f| f.pack_id() == pack_id).collect();
     let target = line
         .iter()
@@ -736,6 +743,9 @@ pub fn rollback(head: &[PackFile], pack_id: &str, to: &str, note: &str) -> Resul
                     } else {
                         w["version"] = Value::String(hv.bump(need).to_string());
                         w["changelog"] = Value::String(note.clone());
+                        w["requires"] =
+                            serde_json::to_value(crate::requires::declaration(w, releases))
+                                .map_err(|e| e.to_string())?;
                     }
                 }
             }

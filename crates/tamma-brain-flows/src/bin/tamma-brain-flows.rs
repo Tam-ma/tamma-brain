@@ -10,7 +10,13 @@
 //!     bundle is byte-for-byte a source pack.
 //! tamma-brain-flows versions --base <git rev> [--json] [--root <dir>]
 //!     Check the version rules against a base revision: published versions
-//!     unchanged, semver, required bumps, changelogs, spawn ranges.
+//!     unchanged, semver, required bumps, changelogs, spawn ranges, requires,
+//!     and released gateway manifests unchanged.
+//! tamma-brain-flows release [--check] [--root <dir>]
+//!     Write deploy/lite/releases/<gateway version>.json: the engine, packs
+//!     and playbooks this gateway version ships. --check only compares.
+//! tamma-brain-flows storage --base <git rev> [--root <dir>]
+//!     Check the seat storage schema only adds to the base revision's.
 //! tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
 //!     Republish an old version's content as a new version (printed, or
 //!     written to packs/<id>/pack-<new>.json with --write).
@@ -20,15 +26,17 @@ use std::{path::PathBuf, process::ExitCode};
 
 use tamma_brain_flows::{
     bundle_changes, bundle_files, bundle_source_mismatches, export, git_bundle_files,
-    git_pack_files, shipped_packs, shipped_record, source_pack_files, stale_exports, validate,
-    versions, ShippedPack, SOURCE_PACKS_DIR,
+    git_files_under, git_pack_files, release, requires, shipped_packs, shipped_record,
+    source_pack_files, stale_exports, storage, validate, versions, ShippedPack, SOURCE_PACKS_DIR,
 };
 
 const USAGE: &str = "usage:
   tamma-brain-flows export [--check] [--root <dir>]
   tamma-brain-flows validate [--json] [--root <dir>] [<pack.json>...]
   tamma-brain-flows versions --base <git rev> [--json] [--root <dir>]
-  tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]";
+  tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
+  tamma-brain-flows release [--check] [--root <dir>]
+  tamma-brain-flows storage --base <git rev> [--root <dir>]";
 
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
@@ -108,6 +116,8 @@ fn main() -> ExitCode {
         "validate" => validate_cmd(&a),
         "versions" => versions_cmd(&a),
         "rollback" => rollback_cmd(&a),
+        "release" => release_cmd(&a),
+        "storage" => storage_cmd(&a),
         _ => usage(),
     }
 }
@@ -196,6 +206,15 @@ fn versions_cmd(a: &Args) -> ExitCode {
     };
     let mut findings = bundle_changes(&base_bundles, &head_bundles);
     findings.extend(versions::check(&base_files, &head, &shipped));
+    let released = git_files_under(&a.root, base, release::RELEASES_DIR, ".json")
+        .and_then(|b| Ok((b, release::files(&a.root)?, release::releases(&a.root)?)));
+    match released {
+        Ok((base_releases, head_releases, all)) => {
+            findings.extend(release::changes(&base_releases, &head_releases));
+            findings.extend(requires::check(&base_files, &head, &all));
+        }
+        Err(e) => return fail(e),
+    }
     if a.json {
         println!("{}", serde_json::to_string(&findings).unwrap_or_default());
     } else if findings.is_empty() {
@@ -232,7 +251,11 @@ fn rollback_cmd(a: &Args) -> ExitCode {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    let doc = match versions::rollback(&head, pack, to, note) {
+    let releases = match release::releases(&a.root) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let doc = match versions::rollback(&head, pack, to, note, &releases) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -259,5 +282,56 @@ fn rollback_cmd(a: &Args) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(format!("{}: {e}", path.display())),
+    }
+}
+
+fn release_cmd(a: &Args) -> ExitCode {
+    if !a.check {
+        return match release::write(&a.root) {
+            Ok(p) => {
+                println!("wrote {p}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
+    }
+    match release::is_current(&a.root) {
+        Ok(true) => {
+            println!("the release manifest is up to date");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => fail(
+            "the manifest for this gateway version is stale: run `cargo run -p tamma-brain-flows -- release` (and bump the workspace version first if this one is already on main)",
+        ),
+        Err(e) => fail(e),
+    }
+}
+
+fn storage_cmd(a: &Args) -> ExitCode {
+    let Some(base) = &a.base else {
+        return usage();
+    };
+    let path = storage::STORAGE_SCHEMA_PATH;
+    let check = || -> Result<Vec<String>, String> {
+        let old = git_files_under(&a.root, base, path, "")?;
+        // The base may be from before the schema was exported.
+        let old = old
+            .get(path)
+            .map_or(Ok(Vec::new()), |b| storage::statements(b))?;
+        let new = storage::statements(storage::export().as_bytes())?;
+        Ok(storage::not_additive(&old, &new))
+    };
+    match check() {
+        Ok(bad) if bad.is_empty() => {
+            println!("storage only adds to {base}");
+            ExitCode::SUCCESS
+        }
+        Ok(bad) => {
+            for b in bad {
+                println!("FAIL  {b}");
+            }
+            ExitCode::FAILURE
+        }
+        Err(e) => fail(e),
     }
 }

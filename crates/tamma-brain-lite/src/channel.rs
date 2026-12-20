@@ -310,26 +310,63 @@ pub struct LitePacks {
     pub seq: u64,
     pub active: String,
     pub retired: HashSet<String>,
+    /// Listed versions this gateway is too old to run, with the gateway each
+    /// needs (`>=X.Y.Z`).
+    pub unrunnable: BTreeMap<String, String>,
     pub engine: Engine,
 }
 
 impl LitePacks {
-    /// Build from a verified channel and its compiled packs (`packs[0]` is
-    /// the active one, as returned in [`Channel::loaded_versions`] order).
+    /// Build from a verified channel and what [`load_bundle`] returned for
+    /// each of [`Channel::loaded_versions`], in that order.
+    ///
+    /// A version that needs a newer gateway is kept as unrunnable: runs
+    /// pinned to it get `WORKFLOW.NEEDS_GATEWAY` and stay as they are until
+    /// an upgrade. If that is the active version, new runs start on the
+    /// newest listed version of the same pack this gateway can run. Any
+    /// other load error fails the channel.
     pub fn build(
         channel: &Channel,
-        mut packs: Vec<CompiledPack>,
+        loaded: Vec<CoreResult<CompiledPack>>,
         settings: &LiteSettings,
         now_ms: u64,
     ) -> CoreResult<Self> {
-        if packs.is_empty() || packs[0].version_tag != channel.active {
-            return Err(CoreError::Pack("active pack missing".into()));
+        let listed = channel.loaded_versions();
+        if loaded.len() != listed.len() {
+            return Err(CoreError::Pack("a listed pack is missing".into()));
         }
-        for p in &packs {
-            check_lite_pack(p)?;
+        let mut packs = Vec::new();
+        let mut unrunnable = BTreeMap::new();
+        for (tag, l) in listed.iter().zip(loaded) {
+            match l {
+                Ok(p) if p.version_tag == *tag => {
+                    check_lite_pack(&p)?;
+                    packs.push(p);
+                }
+                Err(CoreError::NeedsGateway {
+                    version_tag,
+                    gateway,
+                }) if version_tag == *tag => {
+                    unrunnable.insert(version_tag, gateway);
+                }
+                Ok(_) | Err(CoreError::NeedsGateway { .. }) => {
+                    return Err(CoreError::Pack(format!("{tag}: bundle is another version")));
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let active = packs.remove(0);
-        let registry = PlaybookRegistry::with_draining(active, packs, now_ms);
+        let (pack_id, _) =
+            split_tag(&channel.active).ok_or_else(|| CoreError::Pack("bad active tag".into()))?;
+        let newest = packs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.pack_id == pack_id)
+            .max_by_key(|(_, p)| tamma_brain_core::semver::Version::parse(&p.version))
+            .map(|(i, _)| i);
+        // The channel check keeps `active` the newest of its pack, so this is
+        // the active version unless it is unrunnable.
+        let active = newest.map(|i| packs.remove(i));
+        let registry = PlaybookRegistry::with_unrunnable(active, packs, unrunnable.clone(), now_ms);
         let engine = Engine::new(
             Arc::new(registry),
             settings.token_codec().map_err(CoreError::Internal)?,
@@ -339,6 +376,7 @@ impl LitePacks {
             seq: channel.seq,
             active: channel.active.clone(),
             retired: channel.retired.iter().cloned().collect(),
+            unrunnable,
             engine,
         })
     }
@@ -357,7 +395,7 @@ impl LitePacks {
         for v in ch.loaded_versions() {
             let bytes = bundle(&bundle_key(&v)?)
                 .ok_or_else(|| CoreError::Pack(format!("bundle for {v} not found")))?;
-            packs.push(load_bundle(&ch, &v, &bytes, &settings.pack_keys)?);
+            packs.push(load_bundle(&ch, &v, &bytes, &settings.pack_keys));
         }
         Self::build(&ch, packs, settings, now_ms)
     }

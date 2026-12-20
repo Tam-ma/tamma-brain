@@ -14,6 +14,13 @@
     "message": {
       "type": "string"
     },
+    "needs_gateway": {
+      "description": "Set with `WORKFLOW.NEEDS_GATEWAY`: the gateway needed, `>=X.Y.Z`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "request_id": {
       "type": [
         "string",
@@ -63,6 +70,13 @@
           "type": "string",
           "enum": [
             "WORKFLOW.VERSION_RETIRED"
+          ]
+        },
+        {
+          "description": "The run is pinned to a workflow version this gateway is too old to run. The run is unchanged and resumes after an upgrade. HTTP 503.",
+          "type": "string",
+          "enum": [
+            "WORKFLOW.NEEDS_GATEWAY"
           ]
         },
         {

@@ -1,0 +1,76 @@
+{
+  "schema": "tamma.lite-release.v1",
+  "gateway": "0.1.0",
+  "engine": 1,
+  "packs": [
+    {
+      "pack_id": "reference",
+      "version": "1.0.0",
+      "playbooks": [
+        {
+          "flow_id": "issue-to-pr",
+          "flow_version": "1.0.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        },
+        {
+          "flow_id": "bugfix-fast",
+          "flow_version": "1.0.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        },
+        {
+          "flow_id": "parallel-feature",
+          "flow_version": "1.0.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        },
+        {
+          "flow_id": "subtask",
+          "flow_version": "1.0.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        },
+        {
+          "flow_id": "recursive-decompose",
+          "flow_version": "1.0.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        }
+      ]
+    },
+    {
+      "pack_id": "reference",
+      "version": "1.1.0",
+      "playbooks": [
+        {
+          "flow_id": "issue-to-pr",
+          "flow_version": "1.1.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        },
+        {
+          "flow_id": "bugfix-fast",
+          "flow_version": "1.1.0",
+          "requires": {
+            "engine": ">=1",
+            "gateway": ">=0.1.0"
+          }
+        }
+      ]
+    }
+  ],
+  "note": "Recorded when release manifests were introduced. Several builds shipped as 0.1.0; this is what all of them have. The last ones also had engine 2 and reference@1.1.1, so anything newer than this manifest needs 0.2.0."
+}

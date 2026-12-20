@@ -30,10 +30,18 @@ use tamma_brain_protocol::{
 use crate::{
     catalog::floors as F,
     compiler::Template,
+    requires::RequiresDef,
     semver::Version,
     util::{b64d, ct_eq, is_valid_id, sha256},
     CoreError, CoreResult,
 };
+
+fn needs_gateway(version_tag: &str, gateway: &str) -> CoreError {
+    CoreError::NeedsGateway {
+        version_tag: version_tag.into(),
+        gateway: gateway.into(),
+    }
+}
 
 const NEWER_PUBLISHED: &str =
     "a newer version of this pack was published; publish the rollback as a new version";
@@ -97,6 +105,10 @@ pub struct WorkflowDef {
     /// version; `tamma-brain-flows versions` checks it). Engine 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
+    /// Minimum engine and gateway versions. Required for every version
+    /// published since engine 3; CI computes the lowest allowed values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<RequiresDef>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -409,6 +421,14 @@ impl CompiledPack {
     /// Parse and compile a pack. `files` resolves `template_file` references
     /// (only manifest-verified files are ever passed in).
     pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
+        // Before the strict parse: a newer pack may use fields this build
+        // does not know, and must be refused as too new, not as invalid.
+        if let Some(u) = crate::requires::unmet(json) {
+            return Err(CoreError::NeedsGateway {
+                version_tag: u.version_tag,
+                gateway: u.gateway,
+            });
+        }
         let doc: PackDocument =
             serde_json::from_str(json).map_err(|e| pack_err(format!("invalid pack json: {e}")))?;
         Self::compile_doc(doc, files)
@@ -503,6 +523,9 @@ fn compile_workflow(
     }
     if Version::parse(&wf.version).is_none() {
         return Err("workflow version must be major.minor.patch[-pre]".into());
+    }
+    if wf.requires.as_ref().is_some_and(|r| r.parse().is_none()) {
+        return Err("requires must be {\"engine\": \">=N\", \"gateway\": \">=X.Y.Z\"}".into());
     }
     if wf.stages.len() < F::MIN_STAGES || wf.stages.len() > F::MAX_STAGES {
         return Err(format!(
@@ -986,6 +1009,9 @@ struct RegistryState {
     /// Retired versions evicted from `entries` to bound memory. Their tags
     /// stay published: never reused, and never older-than-newest exempt.
     evicted: BTreeSet<String>,
+    /// Listed versions this gateway is too old to run, with the gateway each
+    /// needs (`>=X.Y.Z`). Runs pinned to them wait for an upgrade.
+    unrunnable: BTreeMap<String, String>,
 }
 
 impl RegistryState {
@@ -1051,7 +1077,7 @@ impl PlaybookRegistry {
                     canary_tenants: HashSet::new(),
                     published_at_ms: now_ms,
                 }],
-                evicted: BTreeSet::new(),
+                ..Default::default()
             }),
             writer: Mutex::new(()),
             max_entries: 16,
@@ -1061,9 +1087,22 @@ impl PlaybookRegistry {
     /// Build a registry with `active` as the active pack and `draining`
     /// packs retained in `Draining` state for in-flight runs.
     pub fn with_draining(active: CompiledPack, draining: Vec<CompiledPack>, now_ms: u64) -> Self {
+        Self::with_unrunnable(Some(active), draining, BTreeMap::new(), now_ms)
+    }
+
+    /// [`Self::with_draining`], plus the listed versions this gateway is too
+    /// old to run (`pack_id@version` to the gateway needed). `active` is
+    /// `None` when it can run none of them.
+    pub fn with_unrunnable(
+        active: Option<CompiledPack>,
+        draining: Vec<CompiledPack>,
+        unrunnable: BTreeMap<String, String>,
+        now_ms: u64,
+    ) -> Self {
+        let active_tag = active.as_ref().map(|a| a.version_tag.clone());
         let mut entries = Vec::with_capacity(draining.len() + 1);
         for p in draining {
-            if p.version_tag != active.version_tag {
+            if Some(&p.version_tag) != active_tag.as_ref() {
                 entries.push(PackEntry {
                     pack: Arc::new(p),
                     state: PackState::Draining,
@@ -1072,16 +1111,17 @@ impl PlaybookRegistry {
                 });
             }
         }
-        entries.push(PackEntry {
+        entries.extend(active.map(|active| PackEntry {
             pack: Arc::new(active),
             state: PackState::Active,
             canary_tenants: HashSet::new(),
             published_at_ms: now_ms,
-        });
+        }));
         Self {
             state: ArcSwap::from_pointee(RegistryState {
                 entries,
-                evicted: BTreeSet::new(),
+                unrunnable,
+                ..Default::default()
             }),
             writer: Mutex::new(()),
             max_entries: 16,
@@ -1199,6 +1239,11 @@ impl PlaybookRegistry {
             }
         }
 
+        if st.entries.is_empty() {
+            if let Some((tag, gateway)) = st.unrunnable.iter().next_back() {
+                return Err(needs_gateway(tag, gateway));
+            }
+        }
         Err(CoreError::NotFound("workflow".into()))
     }
 
@@ -1210,6 +1255,9 @@ impl PlaybookRegistry {
         workflow_version: &str,
     ) -> CoreResult<Resolved> {
         let st = self.state.load();
+        if let Some(gateway) = st.unrunnable.get(version_tag) {
+            return Err(needs_gateway(version_tag, gateway));
+        }
         let entry = st
             .find(version_tag)
             .ok_or_else(|| CoreError::NotFound("pinned workflow version unavailable".into()))?;

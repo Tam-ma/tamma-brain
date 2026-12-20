@@ -1334,6 +1334,10 @@ pub enum ErrorCode {
     /// The run is pinned to a workflow version that has been retired.
     #[serde(rename = "WORKFLOW.VERSION_RETIRED")]
     WorkflowVersionRetired,
+    /// The run is pinned to a workflow version this gateway is too old to
+    /// run. The run is unchanged and resumes after an upgrade. HTTP 503.
+    #[serde(rename = "WORKFLOW.NEEDS_GATEWAY")]
+    WorkflowNeedsGateway,
     /// The workflow needs a newer protocol than the client speaks (a v1
     /// client asking for a v2-only workflow). HTTP 426.
     #[serde(rename = "PROTOCOL.UPDATE_REQUIRED")]
@@ -1947,4 +1951,7 @@ pub struct BrainError {
     pub retry_after_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Set with `WORKFLOW.NEEDS_GATEWAY`: the gateway needed, `>=X.Y.Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_gateway: Option<String>,
 }

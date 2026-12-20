@@ -25,6 +25,7 @@ use ed25519_dalek::SigningKey;
 use tamma_brain_core::{
     pack::{parse_pubkeys, verify_wire_bundle, PackManifest, MANIFEST_FILE, SIGNATURE_FILE},
     util::{b64d, b64e},
+    CoreError,
 };
 use tamma_brain_lite::channel::{
     bundle_digest, bundle_key, load_bundle, sign_channel, verify_channel, Channel,
@@ -121,8 +122,13 @@ fn check(channel_file: &Path, root: &Path, pubkeys: &str, name: &str) -> Result<
     let ch = verify_channel(&read(channel_file)?, &keys, name).map_err(|e| e.to_string())?;
     for v in ch.loaded_versions() {
         let key = bundle_key(&v).map_err(|e| e.to_string())?;
-        load_bundle(&ch, &v, &read(&root.join(&key))?, &keys).map_err(|e| format!("{v}: {e}"))?;
-        println!("ok: {v} ({key})");
+        match load_bundle(&ch, &v, &read(&root.join(&key))?, &keys) {
+            Ok(_) => println!("ok: {v} ({key})"),
+            // Signature and digest are good, as the Worker sees it: a rolled
+            // back gateway still deploys, and these runs wait.
+            Err(e @ CoreError::NeedsGateway { .. }) => println!("waits: {v} ({key}): {e}"),
+            Err(e) => return Err(format!("{v}: {e}")),
+        }
     }
     println!("ok: channel {name} seq {} active {}", ch.seq, ch.active);
     Ok(())

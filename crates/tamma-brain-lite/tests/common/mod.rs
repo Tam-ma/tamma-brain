@@ -15,7 +15,7 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
-    pack::{sign_bundle, REFERENCE_PACK_1_1_JSON},
+    pack::{build_manifest, sign_bundle, sign_manifest, REFERENCE_PACK_1_1_JSON},
     util::{b64e, sha256},
 };
 use tamma_brain_lite::{
@@ -23,7 +23,9 @@ use tamma_brain_lite::{
     retention::{self, AlarmAction},
     Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
-use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
+use tamma_brain_protocol::{
+    admin::PackBundle, CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+};
 
 pub const ISSUER: &str = "tamma-desktop-id";
 pub const AUDIENCE: &str = "tamma-brain";
@@ -55,7 +57,7 @@ pub struct ClientKeys {
 pub struct Fixture {
     pub settings: LiteSettings,
     pub keys: ClientKeys,
-    pub r2: HashMap<String, Vec<u8>>,
+    pub r2: Mutex<HashMap<String, Vec<u8>>>,
     pub pack_signer: SigningKey,
 }
 
@@ -130,13 +132,48 @@ impl Fixture {
                 admin_token: Some(admin_token),
                 expected_pack: "reference@1.1.0".into(),
             },
-            r2,
+            r2: Mutex::new(r2),
             pack_signer,
         }
     }
 
+    /// Replace the channel: `packs` are `(tag, pack JSON)`, active first.
+    pub fn publish(&self, seq: u64, packs: &[(&str, String)]) {
+        let mut r2 = self.r2.lock().expect("lock");
+        let mut bundles = std::collections::BTreeMap::new();
+        for (tag, json) in packs {
+            // Not `sign_bundle`: it only signs packs this build can read.
+            let (id, version) = tag.split_once('@').expect("tag");
+            let files = [("pack.json".to_string(), json.as_bytes().to_vec())];
+            let manifest = serde_json::to_vec(&build_manifest(id, version, "pack.json", &files))
+                .expect("manifest");
+            let b = PackBundle {
+                signature: sign_manifest(&self.pack_signer, &manifest),
+                manifest: b64e(&manifest),
+                files: [("pack.json".to_string(), b64e(json.as_bytes()))].into(),
+            };
+            let bytes = serde_json::to_vec(&b).expect("json");
+            bundles.insert(tag.to_string(), bundle_digest(&bytes));
+            r2.insert(bundle_key(tag).expect("key"), bytes);
+        }
+        let channel = Channel {
+            format: 1,
+            channel: "lite".into(),
+            seq,
+            active: packs[0].0.into(),
+            draining: packs[1..].iter().map(|(t, _)| t.to_string()).collect(),
+            retired: vec![],
+            bundles,
+        };
+        let file = sign_channel(&self.pack_signer, &channel).expect("channel");
+        r2.insert(
+            channel_key("lite").expect("key"),
+            serde_json::to_vec(&file).expect("json"),
+        );
+    }
+
     pub fn packs(&self, now: u64) -> LitePacks {
-        let r2 = &self.r2;
+        let r2 = self.r2.lock().expect("lock");
         LitePacks::from_bytes(
             &r2[&channel_key("lite").expect("key")],
             "lite",

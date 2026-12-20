@@ -222,6 +222,10 @@ jobs:
           while IFS= read -r -u 3 f; do
             $WRANGLER r2 object put "$BUCKET/$f" --file "$f" --content-type application/json --remote </dev/null
           done 3< <(find packs -name bundle.json | sort)
+          # What this gateway version runs and ships (docs/FLOWS.md).
+          gateway=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' ../../../Cargo.toml | head -1)
+          $WRANGLER r2 object put "$BUCKET/releases/$gateway.json" --file "../releases/$gateway.json" \
+            --content-type application/json --remote </dev/null
           local_seq=$(seq_of channels/lite.json)
           remote_seq=0
           if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" \

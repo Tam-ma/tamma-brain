@@ -217,6 +217,7 @@ The org `CLOUDFLARE_API_TOKEN` needs **Workers KV Storage: Edit** on the account
 ```
 packs/<pack_id>/<version>/bundle.json   signed wire bundle, never overwritten
 channels/lite.json                       signed channel file
+releases/<gateway version>.json          engine, packs and playbooks of a release
 ```
 
 The channel file names the `active`, `draining` and `retired` versions, a `seq`
@@ -232,7 +233,18 @@ New runs pin the active version; runs on a retired version get
 names a pack serving protocol v1 is refused, so v1 clients always get "update
 required".
 
-Publishing:
+A listed version that needs a newer gateway (after a gateway rollback) does not
+fail the channel. Runs pinned to it get `503 WORKFLOW.NEEDS_GATEWAY` with
+`needs_gateway` (such as `>=0.3.0`), change nothing, and resume once the gateway
+is upgraded, as long as their token has not expired. New runs start on the newest
+listed version of the pack that this gateway can run. To roll back the gateway
+keep the current channel file: a lower `seq` is refused. Gateways before 0.2.0 do
+not have this behaviour and refuse the whole channel.
+
+Publishing: `scripts/sign-lite-pack.sh <version> <path-to-key>` runs every local
+step below and the check the deploy runs, and writes the bundle and the channel
+under `deploy/lite/r2/`. Commit them with the raised `MIN_CHANNEL_SEQ` in a PR; CI
+uploads and deploys. The steps it runs, and the uploads CI does:
 
 ```sh
 tamma-brain-packtool sign <pack-dir> <pack-key>

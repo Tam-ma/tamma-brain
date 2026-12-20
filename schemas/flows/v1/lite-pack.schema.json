@@ -349,6 +349,25 @@
       },
       "additionalProperties": false
     },
+    "RequiresDef": {
+      "description": "Minimum versions a playbook needs. CI works out the lowest allowed values from the features the playbook uses.",
+      "type": "object",
+      "required": [
+        "engine",
+        "gateway"
+      ],
+      "properties": {
+        "engine": {
+          "description": "Minimum engine version, `>=N`.",
+          "type": "string"
+        },
+        "gateway": {
+          "description": "Minimum gateway version, `>=major.minor.patch`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "Role": {
       "description": "Agent role a step must be executed as.",
       "type": "string",
@@ -626,6 +645,17 @@
           "type": "integer",
           "format": "uint8",
           "minimum": 0.0
+        },
+        "requires": {
+          "description": "Minimum engine and gateway versions. Required for every version published since engine 3; CI computes the lowest allowed values.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequiresDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "stages": {
           "type": "array",

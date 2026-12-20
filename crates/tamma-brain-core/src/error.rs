@@ -19,6 +19,14 @@ pub enum CoreError {
     EntitlementRequired,
     #[error("workflow version retired")]
     VersionRetired,
+    /// The pack version needs a newer gateway than this one (for example
+    /// after a gateway rollback). Nothing about the run changes; the same
+    /// request works once the gateway is upgraded. `gateway` is `>=X.Y.Z`.
+    #[error("{version_tag} needs gateway {}", gateway.replace(">=", "≥ "))]
+    NeedsGateway {
+        version_tag: String,
+        gateway: String,
+    },
     #[error("this workflow requires protocol_version v2; update the client")]
     UpdateRequired,
     #[error("not found: {0}")]
@@ -55,6 +63,9 @@ pub enum CoreError {
     Internal(String),
 }
 
+/// Retry hint while a run waits for a gateway upgrade.
+const NEEDS_GATEWAY_RETRY_MS: u64 = 5 * 60_000;
+
 impl CoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
@@ -63,6 +74,7 @@ impl CoreError {
             CoreError::Forbidden(_) => ErrorCode::Forbidden,
             CoreError::EntitlementRequired => ErrorCode::EntitlementTammaAiRequired,
             CoreError::VersionRetired => ErrorCode::WorkflowVersionRetired,
+            CoreError::NeedsGateway { .. } => ErrorCode::WorkflowNeedsGateway,
             CoreError::UpdateRequired => ErrorCode::ProtocolUpdateRequired,
             CoreError::NotFound(_) => ErrorCode::NotFound,
             CoreError::UnknownInstance => ErrorCode::UnknownInstance,
@@ -103,7 +115,7 @@ impl CoreError {
             CoreError::UnsupportedInPool => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) => 502,
-            CoreError::CellUnavailable { .. } => 503,
+            CoreError::CellUnavailable { .. } | CoreError::NeedsGateway { .. } => 503,
             CoreError::Pack(_) | CoreError::Internal(_) => 500,
         }
     }
@@ -122,9 +134,14 @@ impl CoreError {
             retry_after_ms: match self {
                 CoreError::RateLimited { retry_after_ms }
                 | CoreError::CellUnavailable { retry_after_ms } => Some(*retry_after_ms),
+                CoreError::NeedsGateway { .. } => Some(NEEDS_GATEWAY_RETRY_MS),
                 _ => None,
             },
             request_id,
+            needs_gateway: match self {
+                CoreError::NeedsGateway { gateway, .. } => Some(gateway.clone()),
+                _ => None,
+            },
         }
     }
 }
