@@ -112,14 +112,14 @@ pub fn unmet_by(pack_json: &str, engine: u32, gateway: &Version) -> Option<Unmet
 mod tests {
     use super::*;
     use crate::{
-        pack::{CompiledPack, PlaybookRegistry, REFERENCE_PACK_JSON},
+        pack::{CompiledPack, PlaybookRegistry, sample::LATEST},
         CoreError,
     };
 
     /// The newest reference pack as `version`, needing `gateway`, with a
     /// field this build does not know.
     fn future(version: &str, gateway: &str) -> String {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
         v["version"] = version.into();
         v["workflows"][0]["requires"] = serde_json::json!({"engine": ">=9999", "gateway": gateway});
         v["workflows"][0]["field_from_the_future"] = true.into();
@@ -157,14 +157,14 @@ mod tests {
                 version_tag,
                 gateway,
             } => {
-                assert_eq!(version_tag, "reference@9.0.0");
+                assert_eq!(version_tag, "sample@9.0.0");
                 assert_eq!(gateway, ">=9.1.0");
             }
             other => panic!("{other}"),
         }
         let wire = e.to_wire(None);
         assert_eq!(wire.needs_gateway.as_deref(), Some(">=9.1.0"));
-        assert_eq!(wire.message, "reference@9.0.0 needs gateway ≥ 9.1.0");
+        assert_eq!(wire.message, "sample@9.0.0 needs gateway ≥ 9.1.0");
         assert_eq!(
             serde_json::to_value(wire.code).expect("code"),
             "WORKFLOW.NEEDS_GATEWAY"
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn a_met_requirement_compiles_and_a_malformed_one_is_an_error() {
         let with = |r: serde_json::Value| {
-            let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+            let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
             v["workflows"][0]["requires"] = r;
             CompiledPack::compile(&v.to_string(), &|_| None)
         };
@@ -192,39 +192,39 @@ mod tests {
 
     #[test]
     fn pinned_runs_wait_for_the_gateway_and_new_runs_use_what_it_can_run() {
-        let needs = [("reference@9.0.0".to_string(), ">=9.1.0".to_string())];
-        let newest = CompiledPack::reference().expect("reference");
+        let needs = [("sample@9.0.0".to_string(), ">=9.1.0".to_string())];
+        let newest = sample::latest().expect("reference");
         let tag = newest.version_tag.clone();
         let reg =
             PlaybookRegistry::with_unrunnable(vec![newest], vec![], needs.clone().into(), None, 1);
         assert!(matches!(
-            reg.resolve_pinned("reference@9.0.0", "issue-to-pr", "9.0.0"),
+            reg.resolve_pinned("sample@9.0.0", "sample-main", "9.0.0"),
             Err(CoreError::NeedsGateway { gateway, .. }) if gateway == ">=9.1.0"
         ));
-        let (p, _) = reg.resolve_new("t", "issue-to-pr").expect("runnable");
+        let (p, _) = reg.resolve_new("t", "sample-main").expect("runnable");
         assert_eq!(p.version_tag, tag);
         // Nothing of the active pack runs here: a new run gets that pack's
         // need, whatever else is listed.
-        let mut other: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        let mut other: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
         other["pack_id"] = "acme".into();
         other["workflows"][0]["workflow_id"] = "acme-flow".into();
         let other = CompiledPack::compile(&other.to_string(), &|_| None).expect("acme");
         let needs = [
-            ("reference@10.0.0".to_string(), ">=9.2.0".to_string()),
-            ("reference@9.0.0".to_string(), ">=9.1.0".to_string()),
+            ("sample@10.0.0".to_string(), ">=9.2.0".to_string()),
+            ("sample@9.0.0".to_string(), ">=9.1.0".to_string()),
             ("zeta@1.0.0".to_string(), ">=99.0.0".to_string()),
         ];
         let reg = PlaybookRegistry::with_unrunnable(
             vec![],
             vec![other],
             needs.into(),
-            Some("reference@10.0.0".into()),
+            Some("sample@10.0.0".into()),
             1,
         );
         assert!(matches!(
-            reg.resolve_new("t", "issue-to-pr"),
+            reg.resolve_new("t", "sample-main"),
             Err(CoreError::NeedsGateway { version_tag, gateway })
-                if version_tag == "reference@10.0.0" && gateway == ">=9.2.0"
+                if version_tag == "sample@10.0.0" && gateway == ">=9.2.0"
         ));
         assert!(reg.can_start().is_err());
     }

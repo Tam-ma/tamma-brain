@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use tamma_brain_core::pack::{
-    REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_1_JSON, REFERENCE_PACK_1_1_JSON,
+    sample::V1_0_0, sample::V1_1_1, sample::V1_1_0,
 };
 
 use super::*;
@@ -13,13 +13,13 @@ fn file(json: &str) -> PackFile {
 }
 
 fn published() -> Vec<PackFile> {
-    vec![file(REFERENCE_PACK_1_0_JSON), file(REFERENCE_PACK_1_1_JSON)]
+    vec![file(sample::V1_0_0), file(sample::V1_1_0)]
 }
 
 /// 1.1.1 republished as `version`, with `f` applied to the first workflow
 /// (version set to `wf_version`, a fresh changelog).
 fn next(version: &str, wf_version: &str, f: impl FnOnce(&mut Value)) -> PackFile {
-    let mut p = file(REFERENCE_PACK_1_1_1_JSON);
+    let mut p = file(sample::V1_1_1);
     p.doc["version"] = json!(version);
     let w = &mut p.doc["workflows"][0];
     w["version"] = json!(wf_version);
@@ -38,7 +38,7 @@ fn codes(f: &[Finding]) -> Vec<&'static str> {
 
 fn head_with(extra: Vec<PackFile>) -> Vec<PackFile> {
     let mut h = published();
-    h.push(file(REFERENCE_PACK_1_1_1_JSON));
+    h.push(file(sample::V1_1_1));
     h.extend(extra);
     h
 }
@@ -149,7 +149,7 @@ fn a_change_needs_a_new_changelog_note() {
 
 #[test]
 fn an_unchanged_workflow_keeps_its_version() {
-    // Change only bugfix-fast; bump issue-to-pr anyway.
+    // Change only sample-quick; bump sample-main anyway.
     let mut p = next("1.1.2", "1.1.2", |_| {});
     p.doc["workflows"][1]["stages"][0]["title"] = json!("Reproduce it");
     p.doc["workflows"][1]["version"] = json!("1.1.2");
@@ -167,7 +167,7 @@ fn a_new_version_is_newer_than_every_published_one() {
 
 #[test]
 fn a_workflow_version_names_one_content() {
-    // A new pack reuses issue-to-pr@1.1.1 with different content.
+    // A new pack reuses sample-main@1.1.1 with different content.
     let mut p = next("1.1.2", "1.1.1", |w| w["title"] = json!("x"));
     p.doc["workflows"][0]["changelog"] = json!("x");
     let f = check(&base_with_1_1_1(), &head_with(vec![p]), &none());
@@ -222,7 +222,7 @@ fn a_spawn_in_a_new_version_pins_a_range() {
 }
 
 static REF_GATES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    let v: Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+    let v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
     v["workflows"][0]["gates"].clone()
 });
 
@@ -236,7 +236,7 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
     let head = head_with(vec![v2]);
     let doc = rollback(&head, "reference", "1.1.1", "clarify is back", &[]).expect("rollback");
     // Bringing `clarify` back moves the entry stage, a contract change, so
-    // issue-to-pr and the pack move a major; bugfix-fast is unchanged and
+    // sample-main and the pack move a major; sample-quick is unchanged and
     // keeps its version.
     assert_eq!(doc["version"], "3.0.0");
     assert_eq!(doc["workflows"][0]["version"], "3.0.0");
@@ -244,7 +244,7 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
     assert!(doc["workflows"][0]["changelog"]
         .as_str()
         .expect("note")
-        .starts_with("Rollback to reference@1.1.1"));
+        .starts_with("Rollback to sample@1.1.1"));
     let mut after = head.clone();
     after.push(PackFile {
         origin: "rollback".into(),
@@ -262,18 +262,18 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
 fn the_signed_bundle_is_the_record_of_a_published_version() {
     // The base drifted from what was signed (edited in place); the head
     // restores the signed content. That is allowed, and the drift is not.
-    let signed = file(REFERENCE_PACK_1_1_JSON);
+    let signed = file(sample::V1_1_0);
     let mut drifted = signed.clone();
     drifted.doc["workflows"][0]["title"] = json!("edited after signing");
-    let base = vec![file(REFERENCE_PACK_1_0_JSON), drifted.clone()];
+    let base = vec![file(sample::V1_0_0), drifted.clone()];
     let shipped: BTreeMap<String, Value> = [(signed.tag(), signed.doc.clone())].into();
-    let head = vec![file(REFERENCE_PACK_1_0_JSON), signed];
+    let head = vec![file(sample::V1_0_0), signed];
     assert!(check(&base, &head, &shipped).is_empty());
-    let head = vec![file(REFERENCE_PACK_1_0_JSON), drifted];
+    let head = vec![file(sample::V1_0_0), drifted];
     assert_eq!(codes(&check(&base, &head, &shipped)), ["mutated"]);
     // A shipped version missing from the head is removed, even if the base
     // never had it.
-    let head = vec![file(REFERENCE_PACK_1_0_JSON)];
+    let head = vec![file(sample::V1_0_0)];
     assert_eq!(codes(&check(&head, &head, &shipped)), ["removed"]);
 }
 
@@ -319,7 +319,7 @@ fn dropping_an_accepted_document_is_a_contract_change() {
 fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
     let compile =
         |doc: &Value| CompiledPack::compile(&doc.to_string(), &|_| None).expect("compile");
-    let mut halting = file(REFERENCE_PACK_1_1_1_JSON).doc;
+    let mut halting = file(sample::V1_1_1).doc;
     halting["workflows"][0]["stages"][0]["on_fail"] = json!("halt");
     // Move the halt to on_exhausted: the engine never follows a terminal
     // exhaustion route, so runs can no longer end halted.
@@ -327,7 +327,7 @@ fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
     moved["workflows"][0]["stages"][0]["on_fail"] = json!("retry");
     moved["workflows"][0]["stages"][0]["on_exhausted"] = json!("halt");
     let (a, b) = (compile(&halting), compile(&moved));
-    let (wa, wb) = (&a.workflows["issue-to-pr"], &b.workflows["issue-to-pr"]);
+    let (wa, wb) = (&a.workflows["sample-main"], &b.workflows["sample-main"]);
     let (ja, jb) = (&halting["workflows"][0], &moved["workflows"][0]);
     let (bump, why) = required_bump(wa, ja, wb, jb);
     assert_eq!(bump, Bump::Major, "{why:?}");
@@ -341,22 +341,22 @@ fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
 
 #[test]
 fn an_unchanged_pack_gets_no_new_version() {
-    let mut same = file(REFERENCE_PACK_1_1_1_JSON);
+    let mut same = file(sample::V1_1_1);
     same.doc["version"] = json!("1.1.2");
     let f = check(&base_with_1_1_1(), &head_with(vec![same]), &none());
     assert_eq!(codes(&f), ["needless-bump"], "{f:?}");
     assert!(f[0].workflow.is_none());
 }
 
-/// 1.1.1 plus `parallel-feature` (and its child `subtask`) brought back from
-/// 1.0.0, with `parallel-feature` at `wf_version` and a new title.
+/// 1.1.1 plus `sample-fanout` (and its child `subtask`) brought back from
+/// 1.0.0, with `sample-fanout` at `wf_version` and a new title.
 fn brought_back(wf_version: &str) -> PackFile {
-    let old = file(REFERENCE_PACK_1_0_JSON).doc;
-    let mut p = file(REFERENCE_PACK_1_1_1_JSON);
+    let old = file(sample::V1_0_0).doc;
+    let mut p = file(sample::V1_1_1);
     p.doc["version"] = json!("1.2.0");
-    for id in ["parallel-feature", "subtask"] {
+    for id in ["sample-fanout", "sample-part"] {
         let mut w = workflow_json(&old, id).expect(id).clone();
-        if id == "parallel-feature" {
+        if id == "sample-fanout" {
             w["version"] = json!(wf_version);
             w["title"] = json!("Parallel feature, again");
             w["changelog"] = json!("Brought back");
@@ -374,14 +374,14 @@ fn brought_back(wf_version: &str) -> PackFile {
 
 #[test]
 fn a_workflow_brought_back_continues_its_version_line() {
-    // parallel-feature was 1.0.0 in reference@1.0.0 and left in 1.1.0.
+    // sample-fanout was 1.0.0 in sample@1.0.0 and left in 1.1.0.
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![brought_back("0.9.0")]),
         &none(),
     );
     assert_eq!(codes(&f), ["bump-too-small"], "{f:?}");
-    assert_eq!(f[0].workflow.as_deref(), Some("parallel-feature"));
+    assert_eq!(f[0].workflow.as_deref(), Some("sample-fanout"));
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![brought_back("1.0.1")]),

@@ -4,7 +4,7 @@
 use std::{fs, path::Path, process::Command};
 
 use serde_json::{json, Value};
-use tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON;
+use tamma_brain_core::sample::V1_1_0;
 
 fn flows(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"))
@@ -35,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn pack(version: &str, edit: impl Fn(&mut Value)) -> String {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
     v["pack_id"] = json!("sample");
     v["version"] = json!(version);
     edit(&mut v);

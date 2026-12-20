@@ -147,7 +147,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use tamma_brain_core::{
         flow_store::build_store,
-        pack::{REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON},
+        pack::{sample::V1_0_0, sample::V1_1_0},
         util::b64e,
     };
 
@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn renamed(id: &str, version: &str) -> String {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
         v["pack_id"] = id.into();
         v["version"] = version.into();
         v.to_string()
@@ -217,7 +217,7 @@ mod tests {
         let (tmp, keys) = folder(&[("reference", "1.1.0", old), ("reference", "1.2.0", new)]);
         let e = check(tmp.path(), "staging", &keys).expect_err("1.1.0 is broken");
         assert!(
-            e.contains("reference@1.1.0: this build cannot load it"),
+            e.contains("sample@1.1.0: this build cannot load it"),
             "{e}"
         );
         assert!(!e.contains("private-text"), "{e}");
@@ -254,13 +254,13 @@ mod tests {
             (
                 "reference",
                 "1.0.0",
-                REFERENCE_PACK_1_0_JSON.as_bytes(),
+                sample::V1_0_0.as_bytes(),
                 BTreeMap::new(),
             ),
             (
                 "reference",
                 "1.1.0",
-                REFERENCE_PACK_1_1_JSON.as_bytes(),
+                sample::V1_1_0.as_bytes(),
                 BTreeMap::new(),
             ),
         ];
@@ -281,13 +281,13 @@ mod tests {
         assert!(c
             .notes
             .iter()
-            .any(|n| n.contains("reference@1.0.0 skipped")));
+            .any(|n| n.contains("sample@1.0.0 skipped")));
 
         check(tmp.path(), "production", &keys).expect_err("no such channel");
         check(tmp.path(), "staging", worker_keys()).expect_err("another key");
         // Any listed file counts, also one no new run starts on.
         put("flows/reference/1.0.0.json", b"{}");
         let e = check(tmp.path(), "staging", &keys).expect_err("changed");
-        assert!(e.contains("reference@1.0.0"), "{e}");
+        assert!(e.contains("sample@1.0.0"), "{e}");
     }
 }

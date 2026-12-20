@@ -17,6 +17,8 @@ pub mod limits;
 pub mod pack;
 pub mod requires;
 pub mod run_events;
+#[cfg(any(test, feature = "sample-packs"))]
+pub mod sample;
 pub mod semver;
 pub mod store;
 pub mod token;

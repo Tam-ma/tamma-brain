@@ -27,8 +27,8 @@ async fn a_test_seats_events_are_marked_and_a_customers_are_not() {
     let h = Harness::new();
     let bench = h.test_seat_client("tenant-bench", "seat-bench").await;
     let customer = h.client("tenant-a", "seat-1").await;
-    assert_eq!(bench.start("issue-to-pr").await.status, StatusCode::OK);
-    assert_eq!(customer.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(bench.start("sample-main").await.status, StatusCode::OK);
+    assert_eq!(customer.start("sample-main").await.status, StatusCode::OK);
 
     let events = audit_events(&h, 4).await;
     assert!(events.len() >= 4, "two registrations + two starts");
@@ -46,9 +46,9 @@ async fn analytics_count_a_test_seats_runs_apart_from_customers() {
     let h = Harness::new();
     let bench = h.test_seat_client("tenant-bench", "seat-bench").await;
     let customer = h.client("tenant-a", "seat-1").await;
-    assert_eq!(bench.start("issue-to-pr").await.status, StatusCode::OK);
-    assert_eq!(bench.start("issue-to-pr").await.status, StatusCode::OK);
-    assert_eq!(customer.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(bench.start("sample-main").await.status, StatusCode::OK);
+    assert_eq!(bench.start("sample-main").await.status, StatusCode::OK);
+    assert_eq!(customer.start("sample-main").await.status, StatusCode::OK);
 
     let resp = h.admin(Method::GET, "/v1/admin/analytics", None).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
@@ -70,9 +70,9 @@ async fn a_test_seat_hits_its_own_smaller_budget_and_a_customer_does_not() {
     let bench = h.test_seat_client("tenant-bench", "seat-bench").await;
     let customer = h.client("tenant-a", "seat-1").await;
 
-    assert_eq!(bench.start("issue-to-pr").await.status, StatusCode::OK);
-    assert_eq!(bench.start("issue-to-pr").await.status, StatusCode::OK);
-    let limited = bench.start("issue-to-pr").await;
+    assert_eq!(bench.start("sample-main").await.status, StatusCode::OK);
+    assert_eq!(bench.start("sample-main").await.status, StatusCode::OK);
+    let limited = bench.start("sample-main").await;
     assert_eq!(
         limited.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -81,7 +81,7 @@ async fn a_test_seat_hits_its_own_smaller_budget_and_a_customer_does_not() {
     );
 
     for _ in 0..5 {
-        assert_eq!(customer.start("issue-to-pr").await.status, StatusCode::OK);
+        assert_eq!(customer.start("sample-main").await.status, StatusCode::OK);
     }
 
     let resp = h.admin(Method::GET, "/v1/admin/analytics", None).await;

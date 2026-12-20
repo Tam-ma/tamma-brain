@@ -96,7 +96,7 @@ impl Default for Options {
                 ..AnomalyConfig::default()
             },
             backend: BackendChoice::Pack(Box::new(ServedPacks {
-                active: CompiledPack::reference().expect("reference pack"),
+                active: sample::latest().expect("reference pack"),
                 draining: CompiledPack::embedded("reference").expect("embedded")[1..].to_vec(),
             })),
             cells: Arc::new(CellDirectory::default()),

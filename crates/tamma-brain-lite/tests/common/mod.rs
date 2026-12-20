@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
     flow_store::build_store,
-    pack::REFERENCE_PACK_1_1_JSON,
+    sample::V1_1_0,
     semver::Version,
     util::{b64e, sha256},
     CoreError,
@@ -108,7 +108,7 @@ impl Fixture {
                 issuer: ISSUER.into(),
                 audience: AUDIENCE.into(),
                 admin_token: Some(admin_token),
-                expected_pack: "reference@1.1.0".into(),
+                expected_pack: "sample@1.1.0".into(),
             },
             r2: Mutex::default(),
             flow_signer,
@@ -116,7 +116,7 @@ impl Fixture {
         };
         f.publish(
             1,
-            &[("reference@1.1.0", REFERENCE_PACK_1_1_JSON.to_string())],
+            &[("sample@1.1.0", sample::V1_1_0.to_string())],
         );
         f
     }
@@ -693,9 +693,9 @@ pub fn event_kinds(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Drive a v2 issue-to-pr run to its first delivery stage (`push`).
+/// Drive a v2 sample-main run to its first delivery stage (`push`).
 pub fn at_push(s: &Seat<'_>, expected_pack: &str) -> Cursor {
-    let r = s.start_v2("issue-to-pr");
+    let r = s.start_v2("sample-main");
     assert_eq!(r.status, 200, "start: {}", r.body);
     assert_eq!(r.body["protocol_version"], "v2");
     let version = |tag: &str| {
@@ -740,7 +740,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     // -- v1 clients get "update required" ------------------------------------
     let r = a.post(
         "/v1/workflows/start",
-        json!({"workflow_id": "issue-to-pr", "issue": issue()}),
+        json!({"workflow_id": "sample-main", "issue": issue()}),
     );
     assert_eq!(r.status, 426, "v1 start: {}", r.body);
     assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED");
@@ -838,7 +838,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     done.push("denied actions → not_delivered");
 
     // -- start idempotency -----------------------------------------------------
-    let body = json!({"workflow_id": "bugfix-fast", "issue": issue(), "protocol_version": "v2", "client_request_id": "cid-1"});
+    let body = json!({"workflow_id": "sample-quick", "issue": issue(), "protocol_version": "v2", "client_request_id": "cid-1"});
     let s1 = b.post("/v1/workflows/start", body.clone());
     assert_eq!(s1.status, 200, "{}", s1.body);
     let s2 = b.post("/v1/workflows/start", body);
@@ -898,7 +898,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         );
         assert_eq!(r.status, 200, "admin revoke: {}", r.body);
         assert_eq!(r.body["revoked"], true);
-        assert_eq!(c.start_v2("issue-to-pr").status, 401);
+        assert_eq!(c.start_v2("sample-main").status, 401);
         done.push("admin revokes a seat's device");
 
         // Account deletion: the admin erases a seat; nothing can be enrolled.
@@ -923,7 +923,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         let r = erase(admin);
         assert_eq!(r.status, 200, "admin erase: {}", r.body);
         assert_eq!(r.body["erased"], true);
-        assert_eq!(e.start_v2("issue-to-pr").status, 401);
+        assert_eq!(e.start_v2("sample-main").status, 401);
         assert_eq!(e.other_device(k, "dev-e2").register().status, 403);
         done.push("admin erases a seat; no device can be enrolled");
     }

@@ -272,12 +272,12 @@ pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::{catalog::outcome_name, engine::classify, pack::REFERENCE_PACK_JSON};
+    use tamma_brain_core::{catalog::outcome_name, engine::classify, sample::LATEST};
 
     use super::*;
 
     fn pack() -> CompiledPack {
-        CompiledPack::compile(REFERENCE_PACK_JSON, &|_| None).expect("pack")
+        CompiledPack::compile(sample::LATEST, &|_| None).expect("pack")
     }
 
     fn named<'a>(p: &'a CompiledPack, stage: &str) -> &'a CompiledStage {
@@ -314,13 +314,13 @@ mod tests {
         let p = pack();
         let mut s = parse(json!({
             "verify": [{"outcome": "fail"}],
-            "issue-to-pr/verify": [{"outcome": "pass"}],
+            "sample-main/verify": [{"outcome": "pass"}],
             "push": [{"outcome": "fail"}, {"outcome": "exhausted"}, {"outcome": "denied"}]
         }))
         .expect("script");
         let mut next = |stage: &str, left: bool| {
-            let def = named(&p, &format!("issue-to-pr/{stage}"));
-            let got = match s.step("issue-to-pr", def) {
+            let def = named(&p, &format!("sample-main/{stage}"));
+            let got = match s.step("sample-main", def) {
                 Some(Answer::Receipt(r)) => outcome_name(&classify(def, &r, true)),
                 Some(_) => "cancel",
                 None => "-",

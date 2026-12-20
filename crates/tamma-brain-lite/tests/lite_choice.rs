@@ -15,7 +15,7 @@ fn register_on_lite(s: &Seat<'_>) -> Resp {
 }
 
 fn start_body() -> serde_json::Value {
-    json!({"workflow_id": "issue-to-pr", "issue": issue(), "protocol_version": "v2"})
+    json!({"workflow_id": "sample-main", "issue": issue(), "protocol_version": "v2"})
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     assert_eq!(register_on_lite(&s).status, 201);
 
     // Plain v1 body (no `protocol_version`, no `capabilities`) + headers as sent by Desktop:
-    let plain_body = json!({"workflow_id": "issue-to-pr", "issue": issue()});
+    let plain_body = json!({"workflow_id": "sample-main", "issue": issue()});
     let mut req = s.request(LITE_START_PATH, &plain_body);
     req.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
@@ -164,7 +164,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     );
 
     // Without the capability header or body capability, old Lite client (sending only v2 header)
-    // still gets exact pre-change Lite pack budget (issue-to-pr/clarify -> 40):
+    // still gets exact pre-change Lite pack budget (sample-main/clarify -> 40):
     let mut req_old = s.request(LITE_START_PATH, &plain_body);
     req_old
         .headers
@@ -175,7 +175,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     assert_eq!(
         r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
         Some(40),
-        "old Lite client on issue-to-pr/clarify must receive pre-change budget (40): {}",
+        "old Lite client on sample-main/clarify must receive pre-change budget (40): {}",
         r_old.body
     );
 

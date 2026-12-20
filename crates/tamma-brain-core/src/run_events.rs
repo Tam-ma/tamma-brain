@@ -317,7 +317,7 @@ mod flow_ref_tests {
 
     #[test]
     fn every_event_carries_the_flow_and_version_its_run_is_pinned_to() {
-        let reg = Arc::new(PlaybookRegistry::reference_default(1).expect("packs"));
+        let reg = Arc::new(sample::registry(1).expect("packs"));
         let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
         let auth = AuthContext {
             tenant_id: "t".into(),
@@ -330,7 +330,7 @@ mod flow_ref_tests {
         let req = StartRunRequest {
             capabilities: None,
             run_context: None,
-            workflow_id: "issue-to-pr".into(),
+            workflow_id: "sample-main".into(),
             issue: IssueContext {
                 title: "Fix the login timeout bug".into(),
                 summary: String::new(),
@@ -341,10 +341,10 @@ mod flow_ref_tests {
             protocol_version: Some("v2".into()),
         };
         let resp = e.start_run(&auth, &req, 1).expect("start");
-        let evs = on_start(&resp, "issue-to-pr", 1);
+        let evs = on_start(&resp, "sample-main", 1);
         assert_eq!(evs.len(), 2);
         for (_, ev) in &evs {
-            assert_eq!(ev.flow_id.as_deref(), Some("issue-to-pr"));
+            assert_eq!(ev.flow_id.as_deref(), Some("sample-main"));
             assert_eq!(
                 ev.flow_version.as_deref(),
                 Some(resp.workflow_version.as_str())
@@ -354,7 +354,7 @@ mod flow_ref_tests {
         // From a run's claims, for later events.
         let claims = e.open_bound(&auth, &resp.run_token, 2).expect("open");
         let flow = FlowRef::of(&claims);
-        assert_eq!(flow.flow_id, "issue-to-pr");
+        assert_eq!(flow.flow_id, "sample-main");
         assert_eq!(flow.flow_version, resp.workflow_version);
         assert_eq!(flow.pack_version, resp.pack_version);
         let adv = e.cancel(claims, 3).expect("cancel");
@@ -362,6 +362,6 @@ mod flow_ref_tests {
         assert!(!evs.is_empty());
         assert!(evs
             .iter()
-            .all(|(_, ev)| ev.flow_id.as_deref() == Some("issue-to-pr")));
+            .all(|(_, ev)| ev.flow_id.as_deref() == Some("sample-main")));
     }
 }

@@ -70,7 +70,7 @@ fn replayed_proofs_and_stale_tokens_are_refused_by_another_instance() {
     // The same DPoP proof sent to two different instances.
     let req = s.request(
         "/v1/workflows/start",
-        &json!({"workflow_id": "issue-to-pr", "issue": issue(), "protocol_version": "v2"}),
+        &json!({"workflow_id": "sample-main", "issue": issue(), "protocol_version": "v2"}),
     );
     let first = to_resp(t.send(req.clone()));
     assert_eq!(first.status, 200, "{}", first.body);
@@ -104,7 +104,7 @@ fn device_revocation_holds_across_restarts() {
         true
     );
     t.restart();
-    assert_eq!(s.start_v2("issue-to-pr").status, 401);
+    assert_eq!(s.start_v2("sample-main").status, 401);
     assert_eq!(s.register().status, 403);
     // The seat's next device still needs its own key-bound token, and the
     // device cap counts only active devices.
@@ -156,7 +156,7 @@ fn uncapped(fixture: Fixture) {
     // Well past the old free-tier cap of 10, spaced out so the per-minute
     // anomaly guard and the request rate limit are not what is tested.
     for _ in 0..15 {
-        assert_eq!(s.start_v2("bugfix-fast").status, 200);
+        assert_eq!(s.start_v2("sample-quick").status, 200);
         t.advance(10 * 60_000);
         s.refresh(k);
     }
@@ -173,18 +173,18 @@ fn daily_run_starts_are_capped_per_seat() {
     let k = &t.fixture.keys;
     let mut s = Seat::new(&t, k, "tenant-q", "seat-1");
     assert_eq!(s.register().status, 201);
-    assert_eq!(s.start_v2("bugfix-fast").status, 200);
+    assert_eq!(s.start_v2("sample-quick").status, 200);
     t.restart();
-    assert_eq!(s.start_v2("bugfix-fast").status, 200);
+    assert_eq!(s.start_v2("sample-quick").status, 200);
     t.restart();
     let r = to_resp(t.send(s.request(
         "/v1/workflows/start",
-        &json!({"workflow_id": "bugfix-fast", "issue": issue(), "protocol_version": "v2"}),
+        &json!({"workflow_id": "sample-quick", "issue": issue(), "protocol_version": "v2"}),
     )));
     assert_eq!(r.status, 429, "{}", r.body);
     assert!(r.body["retry_after_ms"].as_u64().expect("retry") > 5_000);
     // A new UTC day resets the count.
     t.advance(24 * 3_600_000);
     s.refresh(k);
-    assert_eq!(s.start_v2("bugfix-fast").status, 200);
+    assert_eq!(s.start_v2("sample-quick").status, 200);
 }

@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::BTreeMap};
 
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_core::pack::{REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON};
+use tamma_brain_core::pack::{sample::V1_0_0, sample::V1_1_0};
 use tamma_brain_lite::{
     packs::{now_or_never, Need, StoreReader},
     LiteSettings, MemSeatStorage, PackCache, SeatStorage,
@@ -17,7 +17,7 @@ const MINUTE: u64 = 60_000;
 
 /// 1.1.0's content as another pack or version.
 fn pack(id: &str, version: &str, edit: impl Fn(&mut Value)) -> (String, String) {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
     v["pack_id"] = json!(id);
     v["version"] = json!(version);
     for w in v["workflows"].as_array_mut().expect("workflows") {
@@ -110,7 +110,7 @@ fn version_1_1_0_is_the_live_one_byte_for_byte() {
     let bundle: Value = serde_json::from_str(bundle).expect("json");
     let live = bundle["files"]["pack.json"].as_str().expect("pack");
     let live = tamma_brain_core::util::b64d(live).expect("base64url");
-    assert_eq!(live, REFERENCE_PACK_1_1_JSON.as_bytes());
+    assert_eq!(live, sample::V1_1_0.as_bytes());
     // What `lite/reference/1.1.0.json` has in the index of the real store.
     assert_eq!(
         hex::encode(tamma_brain_core::util::sha256(&[&live])),
@@ -125,9 +125,9 @@ fn the_old_channels_seq_does_not_count() {
     let f = Fixture::new();
     let mut r = Reader::new(&f);
     assert!(r.seen.meta_put("channel_seq", "9"));
-    let old = r#"{"listed":{"reference@1.1.0":false}}"#;
+    let old = r#"{"listed":{"sample@1.1.0":false}}"#;
     assert!(r.seen.meta_put("channel_history", old));
-    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.1.0"]));
     assert_eq!(
         r.seen.meta_get("channel_seq").expect("read").as_deref(),
         Some("9")
@@ -141,28 +141,28 @@ fn runs_stay_on_their_version_when_a_new_one_is_published() {
     t.tick_ms = 0;
     let s = Seat::new(&t, &t.fixture.keys, "tenant-p", "seat-1");
     assert_eq!(s.register().status, 201);
-    let mut run = Cursor::from_start(&s.start_v2("issue-to-pr"));
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
 
     let old = pack("reference", "1.1.0", |_| {});
     publish(
         &t.fixture,
         2,
         &[
-            ("reference@1.1.0".into(), REFERENCE_PACK_1_1_JSON.into()),
+            ("sample@1.1.0".into(), sample::V1_1_0.into()),
             pack("reference", "1.2.0", |_| {}),
         ],
     );
     // Within the minute nothing is read again.
-    let r = s.start_v2("issue-to-pr");
+    let r = s.start_v2("sample-main");
     assert_eq!(r.body["pack_version"], old.0, "{}", r.body);
     t.advance(2 * MINUTE);
-    let r = s.start_v2("issue-to-pr");
-    assert_eq!(r.body["pack_version"], "reference@1.2.0", "{}", r.body);
+    let r = s.start_v2("sample-main");
+    assert_eq!(r.body["pack_version"], "sample@1.2.0", "{}", r.body);
     let (kind, r) = run.step(&s, receipt(&["plan"]));
     assert_eq!(kind, "execute", "{}", r.body);
     assert_eq!(
         r.body["decision"]["body"]["pack_version"],
-        "reference@1.1.0"
+        "sample@1.1.0"
     );
     // Also in a new instance, which has to find the version by the run.
     t.restart();
@@ -170,7 +170,7 @@ fn runs_stay_on_their_version_when_a_new_one_is_published() {
     assert_eq!(kind, "execute", "{}", r.body);
     assert_eq!(
         r.body["decision"]["body"]["pack_version"],
-        "reference@1.1.0"
+        "sample@1.1.0"
     );
 }
 
@@ -179,29 +179,29 @@ fn a_version_that_does_not_load_is_skipped() {
     let f = Fixture::new();
     let broken = |tag: &str| (tag.to_string(), "{\"workflows\": 3}".to_string());
     let v1 = (
-        "reference@1.0.0".to_string(),
-        REFERENCE_PACK_1_0_JSON.into(),
+        "sample@1.0.0".to_string(),
+        sample::V1_0_0.into(),
     );
     let good = (
-        "reference@1.1.0".to_string(),
-        REFERENCE_PACK_1_1_JSON.into(),
+        "sample@1.1.0".to_string(),
+        sample::V1_1_0.into(),
     );
     // Says it is another version.
     let named = (
-        "reference@1.3.0".to_string(),
-        REFERENCE_PACK_1_1_JSON.into(),
+        "sample@1.3.0".to_string(),
+        sample::V1_1_0.into(),
     );
     let mut r = Reader::new(&f);
-    publish(&f, 2, &[v1.clone(), good, broken("reference@1.2.0"), named]);
-    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
-    assert!(r.logged("reference@1.2.0 skipped") && r.logged("reference@1.3.0 skipped"));
+    publish(&f, 2, &[v1.clone(), good, broken("sample@1.2.0"), named]);
+    assert_eq!(r.runs(), some(&["sample@1.1.0"]));
+    assert!(r.logged("sample@1.2.0 skipped") && r.logged("sample@1.3.0 skipped"));
     // 1.0.0 serves protocol v1, which Lite never does.
     let mut r = Reader::new(&f);
     publish(&f, 3, &[v1]);
     assert_eq!(r.runs(), None);
     assert!(r.logged("v2 only"));
     // A run pinned to one is not asked to try again for ever.
-    assert!(r.get(&Need::Run("reference@1.0.0".into())));
+    assert!(r.get(&Need::Run("sample@1.0.0".into())));
     assert!(!r.logged("not loaded"));
 }
 
@@ -221,9 +221,9 @@ fn a_gateway_too_old_for_the_active_version_uses_an_older_one() {
             pack("reference", "2.0.0", needs(">=9999")),
         ],
     );
-    assert_eq!(Reader::new(&f).runs(), some(&["reference@1.2.0"]));
+    assert_eq!(Reader::new(&f).runs(), some(&["sample@1.2.0"]));
     *f.engine_cap.lock().expect("lock") = Some(2);
-    assert_eq!(Reader::new(&f).runs(), some(&["reference@1.1.0"]));
+    assert_eq!(Reader::new(&f).runs(), some(&["sample@1.1.0"]));
 }
 
 #[test]
@@ -243,8 +243,8 @@ fn every_pack_in_the_store_is_served() {
     let s = Seat::new(&t, &t.fixture.keys, "tenant-m", "seat-1");
     assert_eq!(s.register().status, 201);
     for (flow, tag) in [
-        ("issue-to-pr", "reference@1.1.0"),
-        ("acme-issue-to-pr", "acme@1.0.0"),
+        ("sample-main", "sample@1.1.0"),
+        ("acme-sample-main", "acme@1.0.0"),
     ] {
         let r = s.start_v2(flow);
         assert_eq!(r.body["pack_version"], tag, "{}", r.body);
@@ -269,18 +269,18 @@ fn a_bad_download_is_not_a_version_to_skip() {
         let mut r = Reader::new(&f);
         assert_eq!(r.runs(), None);
         // A run on another version does not need it.
-        assert!(r.get(&Need::Run("reference@1.1.0".into())));
-        assert!(!r.get(&Need::Run("reference@1.2.0".into())));
+        assert!(r.get(&Need::Run("sample@1.1.0".into())));
+        assert!(!r.get(&Need::Run("sample@1.2.0".into())));
         damage(&f, path, Some(new.1.as_bytes()));
-        assert_eq!(r.runs(), some(&["reference@1.2.0"]));
+        assert_eq!(r.runs(), some(&["sample@1.2.0"]));
     }
     // A seat that was serving goes on with what it had.
     let mut r = Reader::new(&f);
     r.runs().expect("1.2.0");
     publish(&f, 3, &[new, pack("reference", "1.3.0", |_| {})]);
     damage(&f, "flows/reference/1.3.0.json", None);
-    assert_eq!(r.runs(), some(&["reference@1.2.0"]));
-    assert!(r.logged("reference@1.3.0 not loaded"));
+    assert_eq!(r.runs(), some(&["sample@1.2.0"]));
+    assert!(r.logged("sample@1.3.0 not loaded"));
     publish(
         &f,
         3,
@@ -289,7 +289,7 @@ fn a_bad_download_is_not_a_version_to_skip() {
             pack("reference", "1.3.0", |_| {}),
         ],
     );
-    assert_eq!(r.runs(), some(&["reference@1.3.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.3.0"]));
 }
 
 /// One pack that cannot be read does not stop the others, and its workflows
@@ -311,12 +311,12 @@ fn a_bad_download_stops_only_its_own_pack() {
     t.tick_ms = 0;
     let s = Seat::new(&t, &t.fixture.keys, "tenant-d", "seat-1");
     assert_eq!(s.register().status, 201);
-    let r = s.start_v2("issue-to-pr");
-    assert_eq!(r.body["pack_version"], "reference@1.1.0", "{}", r.body);
-    assert_eq!(s.start_v2("acme-issue-to-pr").status, 503);
+    let r = s.start_v2("sample-main");
+    assert_eq!(r.body["pack_version"], "sample@1.1.0", "{}", r.body);
+    assert_eq!(s.start_v2("acme-sample-main").status, 503);
     *t.fixture.r2.lock().expect("lock") = good;
     t.advance(MINUTE);
-    let r = s.start_v2("acme-issue-to-pr");
+    let r = s.start_v2("acme-sample-main");
     assert_eq!(r.body["pack_version"], "acme@1.0.0", "{}", r.body);
     assert_eq!(s.start_v2("no-such-flow").status, 404);
 }
@@ -449,17 +449,17 @@ fn what_failed_is_not_read_again_at_once() {
 fn a_version_never_changes_for_a_seat() {
     let f = Fixture::new();
     let mut r = Reader::new(&f);
-    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.1.0"]));
     let mut other = pack("reference", "1.1.0", |_| {});
     other.1.push('\n');
     publish(&f, 2, &[other]);
-    let run = Need::Run("reference@1.1.0".into());
+    let run = Need::Run("sample@1.1.0".into());
     let mut r = r.evicted();
     assert_eq!(r.runs(), None);
     assert!(!r.get(&run));
     assert!(r.logged("lists another file than before"));
     // A seat that never had it takes what is there.
-    assert_eq!(Reader::new(&f).runs(), some(&["reference@1.1.0"]));
+    assert_eq!(Reader::new(&f).runs(), some(&["sample@1.1.0"]));
 }
 
 /// The compiler's messages can quote a pack, so they stay out of the log.
@@ -471,8 +471,8 @@ fn the_log_has_no_content() {
     });
     publish(&f, 2, &[pack("reference", "1.1.0", |_| {}), bad]);
     let mut r = Reader::new(&f);
-    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
-    assert!(r.logged("reference@1.2.0 skipped: it does not compile"));
+    assert_eq!(r.runs(), some(&["sample@1.1.0"]));
+    assert!(r.logged("sample@1.2.0 skipped: it does not compile"));
     assert!(!r.logged("private-text"));
 }
 
@@ -484,7 +484,7 @@ fn a_store_that_is_away_or_forged_changes_nothing() {
     let forged = {
         // Signed with another key, under the trusted one's name.
         let mut other = Fixture::new();
-        other.publish(7, &[("reference@1.1.0", REFERENCE_PACK_1_1_JSON.into())]);
+        other.publish(7, &[("sample@1.1.0", sample::V1_1_0.into())]);
         let r2 = other.r2.get_mut().expect("lock");
         r2.remove(&index).expect("index")
     };
@@ -508,14 +508,14 @@ fn a_store_that_is_away_or_forged_changes_nothing() {
         Some(&other_channel),
     ] {
         damage(&f, "index.json", bad);
-        assert_eq!(r.runs(), some(&["reference@1.1.0"]), "keeps the last good");
+        assert_eq!(r.runs(), some(&["sample@1.1.0"]), "keeps the last good");
         assert!(r.logged("flow index not refreshed"));
         // One that never read a good index starts nothing, and says nothing
         // it cannot vouch for. Its devices do not need the store.
         let mut fresh = Reader::new(&f);
         assert_eq!(fresh.runs(), None);
         assert_eq!(fresh.cache.status(), None);
-        assert!(!fresh.get(&Need::Run("reference@1.1.0".into())));
+        assert!(!fresh.get(&Need::Run("sample@1.1.0".into())));
         assert!(fresh.get(&Need::Nothing));
         assert_eq!(
             fresh.seen.meta_get("flow_index:lite:test").expect("read"),
@@ -523,7 +523,7 @@ fn a_store_that_is_away_or_forged_changes_nothing() {
         );
     }
     *f.r2.lock().expect("lock") = good;
-    assert_eq!(Reader::new(&f).runs(), some(&["reference@1.1.0"]));
+    assert_eq!(Reader::new(&f).runs(), some(&["sample@1.1.0"]));
 }
 
 #[test]
@@ -532,12 +532,12 @@ fn an_older_or_second_index_is_refused_even_after_an_eviction() {
     let old = f.r2.lock().expect("lock").clone();
     let mut r = Reader::new(&f);
     publish(&f, 5, &[pack("reference", "1.2.0", |_| {})]);
-    assert_eq!(r.runs(), some(&["reference@1.2.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.2.0"]));
     let put = |files: &BTreeMap<String, Vec<u8>>| {
         f.r2.lock().expect("lock").extend(files.clone());
     };
     put(&old);
-    assert_eq!(r.runs(), some(&["reference@1.2.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.2.0"]));
     let mut r = r.evicted();
     assert_eq!(r.runs(), None, "correctly signed, but older");
     assert!(r.logged("is older than 5"));
@@ -546,7 +546,7 @@ fn an_older_or_second_index_is_refused_even_after_an_eviction() {
     assert_eq!(r.runs(), None);
     assert!(r.logged("another index with seq 5"));
     publish(&f, 9, &[pack("reference", "1.3.0", |_| {})]);
-    assert_eq!(r.runs(), some(&["reference@1.3.0"]));
+    assert_eq!(r.runs(), some(&["sample@1.3.0"]));
 }
 
 #[test]
@@ -554,9 +554,9 @@ fn only_a_run_request_names_a_version_to_load() {
     let t = InProcess::new(Fixture::new(), 1);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-n", "seat-1");
     assert_eq!(s.register().status, 201);
-    let token = s.start_v2("issue-to-pr").body["run_token"].clone();
+    let token = s.start_v2("sample-main").body["run_token"].clone();
     let need = |path: &str, body: Value| Need::of(&s.request(path, &body), &t.fixture.settings);
-    let run = Need::Run("reference@1.1.0".into());
+    let run = Need::Run("sample@1.1.0".into());
     for path in ["next-step", "respond", "cancel", "evaluate"] {
         let path = format!("/v1/workflows/{path}");
         assert_eq!(need(&path, json!({"run_token": token})), run, "{path}");

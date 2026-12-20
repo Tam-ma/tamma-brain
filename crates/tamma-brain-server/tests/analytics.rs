@@ -86,7 +86,7 @@ async fn analytics_reports_live_counters_routes_packs_and_cells() {
 
     // Drive real traffic: register a device, start a workflow, advance a step, and trigger a 401.
     let c = h.client("tenant-alpha", "seat-1").await;
-    let start = c.start("issue-to-pr").await;
+    let start = c.start("sample-main").await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut cur = Cursor::from_start(&start);
     let (kind, _) = cur.step(&c, receipt(&["summary"])).await;
@@ -134,13 +134,13 @@ async fn analytics_reports_live_counters_routes_packs_and_cells() {
     assert!(snap.totals.status_4xx >= 1);
     assert_eq!(snap.totals.status_5xx, 0);
 
-    // Pack summary (`reference@1.1.1` active; 1.1.0 and 1.0.0 draining).
+    // Pack summary (`sample@1.1.1` active; 1.1.0 and 1.0.0 draining).
     assert_eq!(snap.packs.total, 3);
     assert_eq!(snap.packs.active, 1);
     assert_eq!(snap.packs.draining, 2);
     assert_eq!(
         snap.packs.active_version.as_deref(),
-        Some("reference@1.1.1")
+        Some("sample@1.1.1")
     );
 
     // Cell pool isolation summary.

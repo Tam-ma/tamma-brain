@@ -35,7 +35,7 @@ pub enum BackendChoice {
 pub struct ServedPacks {
     pub active: CompiledPack,
     /// Older packs kept in `draining` state for in-flight runs and v1 clients
-    /// (e.g. `reference@1.0.0` while `reference@1.1.0` is active).
+    /// (e.g. `sample@1.0.0` while `sample@1.1.0` is active).
     pub draining: Vec<CompiledPack>,
 }
 

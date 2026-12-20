@@ -5,14 +5,14 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON;
+use tamma_brain_core::sample::V1_1_0;
 
-const NEW: &str = "reference@2.0.0";
-const OLD: &str = "reference@1.1.0";
+const NEW: &str = "sample@2.0.0";
+const OLD: &str = "sample@1.1.0";
 
 /// 1.1.0's content as 2.0.0, needing `engine` and `gateway`.
 fn v2(engine: &str, gateway: &str) -> Value {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
     v["version"] = json!("2.0.0");
     for w in v["workflows"].as_array_mut().expect("workflows") {
         w["requires"] = json!({"engine": engine, "gateway": gateway});
@@ -44,18 +44,18 @@ fn refused(r: &Resp) {
     assert_eq!(r.status, 503, "{}", r.body);
     assert_eq!(r.body["code"], "WORKFLOW.NEEDS_GATEWAY");
     assert_eq!(r.body["needs_gateway"], ">=0.2.0");
-    assert_eq!(r.body["message"], "reference@2.0.0 needs gateway ≥ 0.2.0");
+    assert_eq!(r.body["message"], "sample@2.0.0 needs gateway ≥ 0.2.0");
 }
 
 #[test]
 fn a_pinned_run_waits_through_a_rollback_and_resumes_after_the_upgrade() {
     let t = deployment(&[
         (NEW, v2(">=3", ">=0.2.0").to_string()),
-        (OLD, REFERENCE_PACK_1_1_JSON.to_string()),
+        (OLD, sample::V1_1_0.to_string()),
     ]);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-rb", "seat-1");
     assert_eq!(s.register().status, 201);
-    let start = s.start_v2("issue-to-pr");
+    let start = s.start_v2("sample-main");
     assert_eq!(start.body["pack_version"], NEW, "{}", start.body);
     let mut run = Cursor::from_start(&start);
     let events = s.events(&run.run_token, 0).body["events"].clone();
@@ -75,7 +75,7 @@ fn a_pinned_run_waits_through_a_rollback_and_resumes_after_the_upgrade() {
     );
     assert_eq!(s.events(&run.run_token, 0).body["events"], events);
     // New runs start on the newest version this gateway can run.
-    let other = s.start_v2("issue-to-pr");
+    let other = s.start_v2("sample-main");
     assert_eq!(other.body["pack_version"], OLD, "{}", other.body);
 
     // Upgrade again: the same token and receipt go through, on the same version.
@@ -90,7 +90,7 @@ fn waiting_requests_leave_the_seats_budget_but_are_bounded() {
     let t = deployment(&[(NEW, v2(">=3", ">=0.2.0").to_string())]);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-rb", "seat-2");
     assert_eq!(s.register().status, 201);
-    let run = Cursor::from_start(&s.start_v2("issue-to-pr"));
+    let run = Cursor::from_start(&s.start_v2("sample-main"));
     set_engine(&t, Some(2));
     let next = || {
         let body = json!({
@@ -130,7 +130,7 @@ fn refused_starts_do_not_count_as_started_runs() {
     set_engine(&t, Some(2));
     // More starts in a minute than the anomaly limit allows.
     for _ in 0..45 {
-        refused(&s.start_v2("issue-to-pr"));
+        refused(&s.start_v2("sample-main"));
     }
 }
 
@@ -142,7 +142,7 @@ fn a_pack_this_build_cannot_read_says_what_it_needs() {
     let t = deployment(&[(NEW, v.to_string())]);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-rb", "seat-4");
     assert_eq!(s.register().status, 201);
-    let r = s.start_v2("issue-to-pr");
+    let r = s.start_v2("sample-main");
     assert_eq!(r.status, 503, "{}", r.body);
     assert_eq!(r.body["code"], "WORKFLOW.NEEDS_GATEWAY");
     assert_eq!(r.body["needs_gateway"], ">=9.1.0");

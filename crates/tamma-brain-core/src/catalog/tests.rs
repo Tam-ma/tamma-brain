@@ -312,8 +312,8 @@ fn the_catalog_describes_the_reference_packs() {
         .filter_map(|k| k["id"].as_str())
         .collect();
     for p in [
-        crate::pack::REFERENCE_PACK_1_0_JSON,
-        crate::pack::REFERENCE_PACK_1_1_JSON,
+        crate::sample::V1_0_0,
+        crate::sample::V1_1_0,
     ] {
         let doc: PackDocument = serde_json::from_str(p).expect("pack");
         for w in &doc.workflows {

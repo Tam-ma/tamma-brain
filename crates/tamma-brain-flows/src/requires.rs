@@ -201,7 +201,7 @@ pub fn check(base: &[PackFile], head: &[PackFile], releases: &[Release]) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::pack::{REFERENCE_PACK_1_1_1_JSON, REFERENCE_PACK_1_1_JSON};
+    use tamma_brain_core::pack::{sample::V1_1_1, sample::V1_1_0};
 
     use super::*;
 
@@ -245,9 +245,9 @@ mod tests {
     #[test]
     fn the_minimum_follows_the_features_used() {
         let wf = |j: &str| file(j).doc["workflows"][0].clone();
-        assert_eq!(min_engine(&wf(REFERENCE_PACK_1_1_JSON)), 1);
+        assert_eq!(min_engine(&wf(sample::V1_1_0)), 1);
         // 1.1.1 has a changelog (engine 2); no gateway was released on 2.
-        let w = wf(REFERENCE_PACK_1_1_1_JSON);
+        let w = wf(sample::V1_1_1);
         assert_eq!(minimum(&w, &releases()), (2, Version::new(0, 2, 0)));
         // Declaring requires is itself an engine 3 feature.
         assert_eq!(
@@ -261,10 +261,10 @@ mod tests {
 
     #[test]
     fn a_new_version_declares_enough_and_published_ones_are_left_alone() {
-        let base = vec![file(REFERENCE_PACK_1_1_1_JSON)];
+        let base = vec![file(sample::V1_1_1)];
         assert!(check(&base, &base, &releases()).is_empty());
         let with = |r: Option<Value>| {
-            let mut n = file(REFERENCE_PACK_1_1_1_JSON);
+            let mut n = file(sample::V1_1_1);
             n.doc["version"] = json!("1.1.2");
             n.doc["workflows"][0]["version"] = json!("1.1.2");
             if let Some(r) = r {

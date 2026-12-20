@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tamma_brain_core::{
     catalog::ENGINE_VERSION,
     now_ms,
-    pack::{CompiledPack, REFERENCE_PACK_JSON},
+    pack::{CompiledPack, sample::LATEST},
 };
 use tamma_brain_flows::run::{
     gateway::{Gateway, Keys, Seat},
@@ -149,13 +149,13 @@ fn go_for(
 
 fn script(stages: Value, waits: Value) -> Script {
     let f = json!({"schema": RECEIPTS_SCHEMA, "stages": stages, "waits": waits});
-    Script::parse(&f.to_string(), &compile(REFERENCE_PACK_JSON)).expect("script")
+    Script::parse(&f.to_string(), &compile(sample::LATEST)).expect("script")
 }
 
 fn sandbox(flow: &str, stages: Value, waits: Value) -> Outcome {
     let s = script(stages, waits);
     go(
-        REFERENCE_PACK_JSON,
+        sample::LATEST,
         flow,
         Mode::Sandbox,
         s,
@@ -165,7 +165,7 @@ fn sandbox(flow: &str, stages: Value, waits: Value) -> Outcome {
 
 fn dry(control: Control) -> Outcome {
     let s = Script::default();
-    go(REFERENCE_PACK_JSON, "issue-to-pr", Mode::DryRun, s, control)
+    go(sample::LATEST, "sample-main", Mode::DryRun, s, control)
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn a_dry_run_streams_the_whole_run_and_no_token() {
     );
     for l in &o.lines {
         assert_eq!(l["schema"], SCHEMA);
-        assert_eq!(l["flow_id"], "issue-to-pr");
+        assert_eq!(l["flow_id"], "sample-main");
         assert_eq!(l["flow_version"], "1.1.1");
         assert_eq!(l["engine"], ENGINE_VERSION);
     }
@@ -261,17 +261,17 @@ fn varied() -> Vec<(&'static str, Value, Value)> {
 #[test]
 fn a_replay_of_a_run_goes_the_same_way() {
     for (name, stages, waits) in varied() {
-        let first = sandbox("issue-to-pr", stages, waits);
+        let first = sandbox("sample-main", stages, waits);
         let first_end = first.end.as_ref().expect("end");
         let unused = &first.lines.last().expect("last")["unused_receipts"];
         assert_eq!(*unused, json!([]), "{name}");
         // From this runner's own output, and from the gateway's log alone.
         for text in [first.jsonl(), first.gateway_log()] {
             let rec = Recording::parse(&text).expect("recording");
-            assert_eq!(rec.pack_version.as_deref(), Some("reference@1.1.1"));
-            let s = rec.answers(&compile(REFERENCE_PACK_JSON)).script;
-            let pack = REFERENCE_PACK_JSON;
-            let again = go(pack, "issue-to-pr", Mode::Replay, s, Control::default());
+            assert_eq!(rec.pack_version.as_deref(), Some("sample@1.1.1"));
+            let s = rec.answers(&compile(sample::LATEST)).script;
+            let pack = sample::LATEST;
+            let again = go(pack, "sample-main", Mode::Replay, s, Control::default());
             let end = again.end.expect("end");
             assert_eq!(compare(&rec, &end.runs), [], "{name}");
             assert_eq!(end.outcome, first_end.outcome, "{name}");
@@ -282,11 +282,11 @@ fn a_replay_of_a_run_goes_the_same_way() {
 #[test]
 fn a_replay_on_an_edited_flow_reports_where_it_differs() {
     let first = sandbox(
-        "issue-to-pr",
+        "sample-main",
         json!({"verify": [{"outcome": "fail"}]}),
         json!({}),
     );
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
     let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
     let verify = stages.iter_mut().find(|s| s["stage_id"] == "verify");
     verify.expect("verify")["on_fail"] = json!({"goto": "implement"});
@@ -295,8 +295,8 @@ fn a_replay_on_an_edited_flow_reports_where_it_differs() {
     // Only the runner's own output says how each stage ended.
     for (text, outcomes) in [(first.jsonl(), true), (first.gateway_log(), false)] {
         let rec = Recording::parse(&text).expect("recording");
-        let s = rec.answers(&compile(REFERENCE_PACK_JSON)).script;
-        let again = go(&edited, "issue-to-pr", Mode::Replay, s, Control::default());
+        let s = rec.answers(&compile(sample::LATEST)).script;
+        let again = go(&edited, "sample-main", Mode::Replay, s, Control::default());
         let d = compare(&rec, &again.end.expect("end").runs);
         let said: Vec<_> = d
             .iter()
@@ -332,14 +332,14 @@ fn control(breaks: &str, step: bool, lines: &[&str]) -> Control {
 fn a_paused_run_shows_the_inputs_and_waits_for_its_orders() {
     let (tx, rx) = mpsc::channel();
     let c = Control {
-        breakpoints: stage_list("plan,issue-to-pr/push"),
+        breakpoints: stage_list("plan,sample-main/push"),
         step: false,
         input: Some(rx),
         ..Control::default()
     };
-    let pack = compile(REFERENCE_PACK_JSON);
+    let pack = compile(sample::LATEST);
     let keys = Keys::generate();
-    let gateway = InProcess::new(&keys, &pack, REFERENCE_PACK_JSON);
+    let gateway = InProcess::new(&keys, &pack, sample::LATEST);
     let mut seat = Seat::register(&gateway, &keys.seat).expect("seat");
     let mut seen = Vec::new();
     let mut before = Value::Null;
@@ -354,7 +354,7 @@ fn a_paused_run_shows_the_inputs_and_waits_for_its_orders() {
     let options = Options {
         mode: Mode::DryRun,
         pack: &pack,
-        workflow: "issue-to-pr",
+        workflow: "sample-main",
         issue: serde_json::from_value(json!({"title": "t", "summary": "s"})).expect("issue"),
         script: Script::default(),
         control: c,
@@ -404,8 +404,8 @@ fn a_run_that_does_not_end_is_stopped() {
     let always: Vec<Value> = (0..50).map(|_| json!({"outcome": "fail"})).collect();
     let s = script(json!({"plan": always}), json!({}));
     let o = go_for(
-        REFERENCE_PACK_JSON,
-        "issue-to-pr",
+        sample::LATEST,
+        "sample-main",
         Mode::Sandbox,
         s,
         Control::default(),
@@ -421,7 +421,7 @@ fn a_run_that_does_not_end_is_stopped() {
 
 /// `parent` plans, then runs `child` twice.
 fn fan_out_pack() -> String {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
     let mut child = v["workflows"][1].clone();
     child["workflow_id"] = "child".into();
     child["child_only"] = true.into();
@@ -499,7 +499,7 @@ fn replay(text: &str, flow: &str, recording: &str, recorded_on: &str) -> (Vec<St
 }
 
 fn edited(f: impl FnOnce(&mut Vec<Value>)) -> String {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
     f(v["workflows"][0]["stages"].as_array_mut().expect("stages"));
     v.to_string()
 }
@@ -518,8 +518,8 @@ fn a_failed_review_is_not_replayed_as_a_revision() {
         "waits": {"review": [{"choice": "retry"}]}
     });
     let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
-    let first = go(&text, "issue-to-pr", Mode::Sandbox, s, Control::default());
-    let (d, _) = replay(&text, "issue-to-pr", &first.gateway_log(), &text);
+    let first = go(&text, "sample-main", Mode::Sandbox, s, Control::default());
+    let (d, _) = replay(&text, "sample-main", &first.gateway_log(), &text);
     assert_eq!(d, [""; 0]);
 }
 
@@ -531,12 +531,12 @@ fn an_action_reported_by_a_failed_attempt_is_not_replayed_as_a_success() {
     // Tried again and passed; and tried again and cancelled.
     for then in ["pass", "cancel"] {
         let first = sandbox(
-            "issue-to-pr",
+            "sample-main",
             json!({"push": [failed, {"outcome": then}]}),
             json!({}),
         );
-        let pack = REFERENCE_PACK_JSON;
-        let (d, end) = replay(pack, "issue-to-pr", &first.gateway_log(), pack);
+        let pack = sample::LATEST;
+        let (d, end) = replay(pack, "sample-main", &first.gateway_log(), pack);
         assert_eq!(d, [""; 0], "{then}");
         assert_eq!(end.outcome, first.end.expect("end").outcome);
     }
@@ -545,13 +545,13 @@ fn an_action_reported_by_a_failed_attempt_is_not_replayed_as_a_success() {
 #[test]
 fn a_run_cancelled_while_it_waits_replays() {
     let first = sandbox(
-        "issue-to-pr",
+        "sample-main",
         json!({"plan": [{"outcome": "blocked"}]}),
         json!({"plan": [{"choice": "cancel"}]}),
     );
     for text in [first.jsonl(), first.gateway_log()] {
-        let pack = REFERENCE_PACK_JSON;
-        let (d, end) = replay(pack, "issue-to-pr", &text, pack);
+        let pack = sample::LATEST;
+        let (d, end) = replay(pack, "sample-main", &text, pack);
         assert_eq!(d, [""; 0]);
         assert_eq!(end.outcome, "halted");
     }
@@ -559,11 +559,11 @@ fn a_run_cancelled_while_it_waits_replays() {
 
 #[test]
 fn an_aborted_run_replays_as_far_as_it_went() {
-    let pack = REFERENCE_PACK_JSON;
+    let pack = sample::LATEST;
     for lines in [&["abort"][..], &[]] {
         let o = dry(control("plan", false, lines));
         assert_eq!(o.end.as_ref().expect_err("stopped"), &Stop::Aborted);
-        let (d, end) = replay(pack, "issue-to-pr", &o.jsonl(), pack);
+        let (d, end) = replay(pack, "sample-main", &o.jsonl(), pack);
         assert_eq!(d, [""; 0]);
         assert_eq!(end.outcome, "halted");
     }
@@ -576,8 +576,8 @@ fn an_aborted_run_replays_as_far_as_it_went() {
     assert_eq!(end.runs.len(), 2);
     // Stopped by the step limit.
     let s = Script::default();
-    let o = go_for(pack, "issue-to-pr", Mode::DryRun, s, Control::default(), 3);
-    let (d, _) = replay(pack, "issue-to-pr", &o.jsonl(), pack);
+    let o = go_for(pack, "sample-main", Mode::DryRun, s, Control::default(), 3);
+    let (d, _) = replay(pack, "sample-main", &o.jsonl(), pack);
     assert_eq!(d, [""; 0]);
 }
 
@@ -605,7 +605,7 @@ fn another_child_or_another_outcome_is_a_difference() {
         let clarify = stage_mut(s, "clarify");
         clarify["requires"] = json!({"documents": ["patch"]});
     });
-    let (d, _) = replay(&stricter, "issue-to-pr", &o.jsonl(), REFERENCE_PACK_JSON);
+    let (d, _) = replay(&stricter, "sample-main", &o.jsonl(), sample::LATEST);
     assert_eq!(d.len(), 1, "{d:?}");
     assert!(d[0].contains("fail"), "{d:?}");
 }
@@ -613,7 +613,7 @@ fn another_child_or_another_outcome_is_a_difference() {
 #[test]
 fn a_recording_without_flow_ids_replays_once_it_is_named() {
     let first = sandbox(
-        "issue-to-pr",
+        "sample-main",
         json!({"verify": [{"outcome": "fail"}]}),
         json!({}),
     );
@@ -624,10 +624,10 @@ fn a_recording_without_flow_ids_replays_once_it_is_named() {
         }
     }
     let mut rec = Recording::parse(&v.to_string()).expect("recording");
-    rec.name_flow("issue-to-pr");
-    let s = rec.answers(&compile(REFERENCE_PACK_JSON)).script;
-    let pack = REFERENCE_PACK_JSON;
-    let end = go(pack, "issue-to-pr", Mode::Replay, s, Control::default()).end;
+    rec.name_flow("sample-main");
+    let s = rec.answers(&compile(sample::LATEST)).script;
+    let pack = sample::LATEST;
+    let end = go(pack, "sample-main", Mode::Replay, s, Control::default()).end;
     assert_eq!(compare(&rec, &end.expect("end").runs), []);
 }
 
@@ -636,7 +636,7 @@ fn a_step_the_events_do_not_settle_is_named() {
     // Passing and failing lead the same way.
     let text = edited(|s| stage_mut(s, "plan")["on_fail"] = json!({"goto": "implement"}));
     let s = Script::default();
-    let o = go(&text, "issue-to-pr", Mode::DryRun, s, Control::default());
+    let o = go(&text, "sample-main", Mode::DryRun, s, Control::default());
     let rec = Recording::parse(&o.gateway_log()).expect("recording");
     let unsure = rec.answers(&compile(&text)).unsure;
     assert_eq!(unsure, [("plan".to_string(), 4)]);

@@ -6,12 +6,12 @@ use tamma_brain_protocol::{
 };
 
 use super::*;
-use crate::pack::{CompiledPack, REFERENCE_PACK_JSON};
+use crate::pack::{CompiledPack, sample::LATEST};
 
 const NOW: u64 = 1_800_000_000_000;
 
 fn engine() -> Engine {
-    let reg = Arc::new(PlaybookRegistry::reference_default(NOW).expect("pack"));
+    let reg = Arc::new(sample::registry(NOW).expect("pack"));
     Engine::new(reg, TokenCodec::generate(1), Watermarker::generate())
 }
 
@@ -191,12 +191,12 @@ fn stage_of(d: &Decision) -> &str {
 #[test]
 fn happy_path_through_all_stages() {
     let e = engine();
-    // A v1 client (no protocol_version) is pinned to reference@1.0.0, the
+    // A v1 client (no protocol_version) is pinned to sample@1.0.0, the
     // newest pack whose workflow supports v1, and completes there.
-    let (mut run, resp) = start(&e, "issue-to-pr");
+    let (mut run, resp) = start(&e, "sample-main");
     assert_eq!(resp.protocol_version, "v1");
     assert_eq!(resp.directive.stage_id, "clarify");
-    assert_eq!(resp.pack_version, "reference@1.0.0");
+    assert_eq!(resp.pack_version, "sample@1.0.0");
     assert_eq!(resp.workflow_version, "1.0.0");
     use DocumentKind::*;
     // Planner emits canonical Plan (and Summary alias also works on 1.0.0).
@@ -231,7 +231,7 @@ fn happy_path_through_all_stages() {
 #[test]
 fn repair_loop_and_review_revise_loop() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start(&e, "sample-main");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
     step(&e, &mut run, ok(&[Plan]));
@@ -252,7 +252,7 @@ fn repair_loop_and_review_revise_loop() {
 #[test]
 fn missing_requirements_retry_until_satisfied() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start(&e, "sample-main");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
     // plan without plan document: keeps retrying past legacy max_retries until satisfied.
@@ -276,7 +276,7 @@ fn missing_requirements_retry_until_satisfied() {
 #[test]
 fn repair_loops_continue_past_legacy_loop_budget() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start(&e, "sample-main");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
     step(&e, &mut run, ok(&[Plan]));
@@ -298,7 +298,7 @@ fn repair_loops_continue_past_legacy_loop_budget() {
 #[test]
 fn blocked_escalates_immediately() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start(&e, "sample-main");
     let mut r = ok(&[]);
     r.status = ReceiptStatus::Blocked;
     assert!(matches!(step(&e, &mut run, r), Decision::Escalate(x) if x.reason_code == "blocked"));
@@ -307,7 +307,7 @@ fn blocked_escalates_immediately() {
 #[test]
 fn out_of_order_and_binding_rejected() {
     let e = engine();
-    let (run, _) = start(&e, "issue-to-pr");
+    let (run, _) = start(&e, "sample-main");
     let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
     let mut req = NextStepRequest {
         run_token: run.sealed.clone(),
@@ -340,7 +340,7 @@ fn out_of_order_and_binding_rejected() {
 #[test]
 fn brief_is_compiled_watermarked_and_leaks_nothing() {
     let e = engine();
-    let (_, resp) = start(&e, "issue-to-pr");
+    let (_, resp) = start(&e, "sample-main");
     let brief = &resp.directive.compiled_brief;
     assert!(!brief.contains("{{") && !brief.contains("}}"));
     for other_stage in ["plan", "implement", "verify", "repair", "review"] {
@@ -373,7 +373,7 @@ fn brief_is_compiled_watermarked_and_leaks_nothing() {
 #[test]
 fn directives_carry_exact_calls() {
     let e = engine();
-    let (mut run, resp) = start(&e, "issue-to-pr");
+    let (mut run, resp) = start(&e, "sample-main");
     // Synthesised default for an un-authored stage.
     assert!(matches!(
         resp.directive.exact_calls.as_slice(),
@@ -432,7 +432,7 @@ fn finish_child(e: &Engine, spawn: &SubWorkflowSpawn, pass: bool) -> ChildRunSum
 }
 
 fn to_fanout(e: &Engine) -> (Run, SpawnSubWorkflows) {
-    let (mut run, _) = start(e, "parallel-feature");
+    let (mut run, _) = start(e, "sample-fanout");
     match step(e, &mut run, ok(&[DocumentKind::Plan])) {
         Decision::SpawnSubWorkflows(s) => (run, s),
         other => panic!("expected spawn: {}", kind(&other)),
@@ -448,8 +448,8 @@ fn parent_spawns_children_and_fans_in() {
     assert_eq!(spawn.children.len(), 2);
     for c in &spawn.children {
         assert_eq!(c.depth, 1);
-        assert_eq!(c.workflow_id, "subtask");
-        assert_eq!(c.directive.pack_version, "reference@1.0.0");
+        assert_eq!(c.workflow_id, "sample-part");
+        assert_eq!(c.directive.pack_version, "sample@1.0.0");
         assert!(c.directive.compiled_brief.contains("track"));
         let cc = e
             .open_bound(&auth(), &c.child_run_token, NOW)
@@ -552,7 +552,7 @@ fn forged_or_foreign_child_proofs_rejected() {
 #[test]
 fn recursion_respects_max_depth() {
     let e = engine();
-    let (mut run, _) = start(&e, "recursive-decompose");
+    let (mut run, _) = start(&e, "sample-nested");
     let mut depth = 0u8;
     loop {
         // assess → split
@@ -588,11 +588,11 @@ fn recursion_respects_max_depth() {
 fn depth_limit_without_redirect_halts() {
     // A pack whose recursive fan-out halts at the bound.
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_0_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_0_0).expect("json");
     let wfs = v["workflows"].as_array_mut().expect("arr");
     let rd = wfs
         .iter_mut()
-        .find(|w| w["workflow_id"] == "recursive-decompose")
+        .find(|w| w["workflow_id"] == "sample-nested")
         .expect("wf");
     rd["stages"][1]["on_depth_limit"] = "halt".into();
     rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "solve"});
@@ -602,7 +602,7 @@ fn depth_limit_without_redirect_halts() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (mut run, _) = start(&e, "recursive-decompose");
+    let (mut run, _) = start(&e, "sample-nested");
     loop {
         match step(&e, &mut run, ok(&[])) {
             Decision::SpawnSubWorkflows(s) => {
@@ -630,7 +630,7 @@ fn child_only_workflows_cannot_be_started() {
         &StartRunRequest {
             capabilities: None,
             run_context: None,
-            workflow_id: "subtask".into(),
+            workflow_id: "sample-part".into(),
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
@@ -656,7 +656,7 @@ fn child_only_workflows_cannot_be_started() {
 #[test]
 fn evaluate_scores_and_autonomy_dial() {
     let e = engine();
-    let (run, _) = start(&e, "issue-to-pr");
+    let (run, _) = start(&e, "sample-main");
     let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
     let mut req = EvaluateRequest {
         run_token: run.sealed.clone(),
@@ -720,7 +720,7 @@ fn evaluate_scores_and_autonomy_dial() {
 #[test]
 fn orc_selects_cross_provider_reviewer_and_escalates_on_retry() {
     let e = engine();
-    let (mut run, _) = start(&e, "issue-to-pr");
+    let (mut run, _) = start(&e, "sample-main");
     use DocumentKind::*;
     for r in [ok(&[Summary]), ok(&[Plan]), ok(&[Patch]), ok(&[TestReport])] {
         step(&e, &mut run, r);
@@ -783,7 +783,7 @@ fn orc_selects_cross_provider_reviewer_and_escalates_on_retry() {
     );
 
     // Retry escalates the tier for a fast stage.
-    let (mut run2, _) = start(&e, "issue-to-pr");
+    let (mut run2, _) = start(&e, "sample-main");
     let mut r = ok(&[]);
     r.status = ReceiptStatus::Failed;
     step(&e, &mut run2, r);
@@ -806,11 +806,11 @@ fn orc_selects_cross_provider_reviewer_and_escalates_on_retry() {
 #[test]
 fn in_flight_runs_stay_pinned_across_publish_and_retire() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Summary]));
 
-    let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
     v["version"] = "2.0.0".into();
     v["workflows"][0]["version"] = "2.0.0".into();
     let v2 = CompiledPack::compile(&v.to_string(), &|_| None).expect("v2");
@@ -821,17 +821,17 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
     // Old run continues on 1.1.1.
     match step(&e, &mut run, ok(&[Plan])) {
         Decision::Execute(d) => {
-            assert_eq!(d.pack_version, "reference@1.1.1");
+            assert_eq!(d.pack_version, "sample@1.1.1");
             assert_eq!(d.workflow_version, "1.1.1");
         }
         other => panic!("{}", kind(&other)),
     }
     // New v2 run gets v2.
-    let (_, resp) = start_with(&e, "issue-to-pr", Some("v2"));
-    assert_eq!(resp.pack_version, "reference@2.0.0");
+    let (_, resp) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(resp.pack_version, "sample@2.0.0");
     assert_eq!(resp.workflow_version, "2.0.0");
 
-    e.registry().retire("reference@1.1.1").expect("retire");
+    e.registry().retire("sample@1.1.1").expect("retire");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let req = NextStepRequest {
         run_token: run.sealed.clone(),
@@ -848,7 +848,7 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
 #[test]
 fn run_and_step_budgets_never_halt_unfinished_work() {
     let e = engine();
-    let (run, _) = start(&e, "issue-to-pr");
+    let (run, _) = start(&e, "sample-main");
     let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
     let req = NextStepRequest {
         run_token: run.sealed.clone(),
@@ -920,9 +920,9 @@ fn await_of(d: Decision) -> AwaitHumanDirective {
     }
 }
 
-/// Drive a v2 issue-to-pr run up to its first delivery stage (`push`).
+/// Drive a v2 sample-main run up to its first delivery stage (`push`).
 fn issue_to_pr_at_push(e: &Engine) -> Run {
-    let (mut run, resp) = start_with(e, "issue-to-pr", Some("v2"));
+    let (mut run, resp) = start_with(e, "sample-main", Some("v2"));
     assert_eq!(resp.protocol_version, "v2");
     let active = e.registry().active().expect("active");
     assert_eq!(resp.pack_version, active.version_tag);
@@ -1105,8 +1105,8 @@ fn delivery_denied_by_human_uses_the_fallback() {
 fn bugfix_fast_merges_first_and_falls_back_to_a_pull_request() {
     let e = engine();
     use DocumentKind::*;
-    let (mut run, resp) = start_with(&e, "bugfix-fast", Some("v2"));
-    assert_eq!(resp.pack_version, "reference@1.1.1");
+    let (mut run, resp) = start_with(&e, "sample-quick", Some("v2"));
+    assert_eq!(resp.pack_version, "sample@1.1.1");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "fix");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Patch]))), "check");
     assert_eq!(
@@ -1166,7 +1166,7 @@ fn delivery_receipts_are_checked() {
     );
 
     // action_outcome outside a deliver stage is rejected.
-    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run2, _) = start_with(&e, "sample-main", Some("v2"));
     let claims = e.open_bound(&auth(), &run2.sealed, NOW + 1).expect("open");
     let res = e.advance(
         claims,
@@ -1188,7 +1188,7 @@ fn delivery_receipts_are_checked() {
 #[test]
 fn v2_blocked_respond_resume_carries_guidance() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run, blocked));
@@ -1221,16 +1221,16 @@ fn v2_blocked_respond_resume_carries_guidance() {
 #[test]
 fn v1_runs_never_wait_and_resume_like_elsa() {
     let e = engine();
-    // A v1 client is pinned to reference@1.0.0 and gets a terminal escalate.
-    let (mut run, resp) = start(&e, "issue-to-pr");
+    // A v1 client is pinned to sample@1.0.0 and gets a terminal escalate.
+    let (mut run, resp) = start(&e, "sample-main");
     assert_eq!(resp.protocol_version, "v1");
-    assert_eq!(resp.pack_version, "reference@1.0.0");
+    assert_eq!(resp.pack_version, "sample@1.0.0");
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     assert_eq!(kind(&step(&e, &mut run, blocked)), "escalate");
 
     // There is never a wait to answer on v1.
-    let (mut run, _) = start(&e, "bugfix-fast");
+    let (mut run, _) = start(&e, "sample-quick");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     assert!(matches!(
         e.respond(
@@ -1264,7 +1264,7 @@ fn v1_runs_never_wait_and_resume_like_elsa() {
 #[test]
 fn resume_state_is_refused_while_waiting_for_children() {
     let e = engine();
-    let (mut run, _) = start(&e, "parallel-feature");
+    let (mut run, _) = start(&e, "sample-fanout");
     let spawn = match step(&e, &mut run, ok(&[DocumentKind::Plan])) {
         Decision::SpawnSubWorkflows(s) => s,
         other => panic!("expected spawn, got {}", kind(&other)),
@@ -1282,7 +1282,7 @@ fn resume_state_is_refused_while_waiting_for_children() {
 #[test]
 fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
     let e = engine();
-    for wf in ["parallel-feature", "recursive-decompose"] {
+    for wf in ["sample-fanout", "sample-nested"] {
         let r = e.start_run(
             &auth(),
             &StartRunRequest {
@@ -1297,14 +1297,14 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
         );
         assert!(matches!(r, Err(CoreError::NotFound(_))), "{wf} on v2");
         let (_, resp) = start(&e, wf);
-        assert_eq!(resp.pack_version, "reference@1.0.0", "{wf} on v1");
+        assert_eq!(resp.pack_version, "sample@1.0.0", "{wf} on v1");
     }
 }
 
 #[test]
 fn suspension_and_human_wait_continue_past_legacy_windows() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
 
     // Resume an interrupted run after 1 min.
     let mut req = respond_req(&run, None, None);
@@ -1325,7 +1325,7 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
 
     // A human wait has no deadline (`expires_at_ms == 0`) and stays answerable
     // past the old 30m wait TTL and 24h run TTL (up to HWM retention).
-    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run2, _) = start_with(&e, "sample-main", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run2, blocked));
@@ -1371,7 +1371,7 @@ fn suspension_and_human_wait_continue_past_legacy_windows() {
 #[test]
 fn missing_review_approved_waits_with_explicit_unknown_reason() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Plan]));
     step(&e, &mut run, ok(&[Plan]));
@@ -1414,7 +1414,7 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
     // Start a run while 1.0.0 is active, then publish 1.1.0; the 1.0.0 run
     // finishes cleanly even when Planner emits Plan for clarify!
     let reg = Arc::new(PlaybookRegistry::new(
-        CompiledPack::reference_1_0().expect("1.0"),
+        sample::v1_0_0().expect("1.0"),
         NOW,
     ));
     let e = Engine::new(
@@ -1422,12 +1422,12 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (mut run_1_0, resp_1_0) = start(&e, "issue-to-pr");
-    assert_eq!(resp_1_0.pack_version, "reference@1.0.0");
+    let (mut run_1_0, resp_1_0) = start(&e, "sample-main");
+    assert_eq!(resp_1_0.pack_version, "sample@1.0.0");
 
     // Publish 1.1.0 as active (1.0.0 becomes draining).
     reg.publish(
-        CompiledPack::reference().expect("1.1"),
+        sample::latest().expect("1.1"),
         false,
         vec![],
         NOW + 1,
@@ -1435,10 +1435,10 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
     .expect("publish 1.1");
 
     // New v2 run gets 1.1.0; new v1 run pins to 1.0.0.
-    let (_, resp_1_1) = start_with(&e, "issue-to-pr", Some("v2"));
-    assert_eq!(resp_1_1.pack_version, "reference@1.1.1");
-    let (_, resp_v1) = start(&e, "issue-to-pr");
-    assert_eq!(resp_v1.pack_version, "reference@1.0.0");
+    let (_, resp_1_1) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(resp_1_1.pack_version, "sample@1.1.1");
+    let (_, resp_v1) = start(&e, "sample-main");
+    assert_eq!(resp_v1.pack_version, "sample@1.0.0");
 
     // In-flight 1.0.0 run completes on 1.0.0; Plan alias satisfies clarify's summary requirement.
     use DocumentKind::*;
@@ -1460,8 +1460,8 @@ fn v1_missing_review_approved_keeps_retry_then_escalate() {
     // Desktop v0.1.x sends review_approved: None when no reviewer gave a
     // verdict. On v1 that stays a failed attempt (retried), not a human wait.
     let e = engine();
-    let (mut run, resp) = start(&e, "issue-to-pr");
-    assert_eq!(resp.pack_version, "reference@1.0.0");
+    let (mut run, resp) = start(&e, "sample-main");
+    assert_eq!(resp.pack_version, "sample@1.0.0");
     use DocumentKind::*;
     step(&e, &mut run, ok(&[Plan]));
     step(&e, &mut run, ok(&[Plan]));
@@ -1543,7 +1543,7 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
     assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
 
     // Non-deliver stages never offer it.
-    let (mut run2, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run2, _) = start_with(&e, "sample-main", Some("v2"));
     let mut blocked = ok(&[]);
     blocked.status = ReceiptStatus::Blocked;
     let wait = await_of(step(&e, &mut run2, blocked));
@@ -1553,12 +1553,12 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
 #[test]
 fn use_fallback_is_not_offered_when_the_denied_route_escalates() {
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
         .iter_mut()
-        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .find(|w| w["workflow_id"] == "sample-main")
         .expect("wf");
     let push = wf["stages"]
         .as_array_mut()
@@ -1616,12 +1616,12 @@ fn repeated_failed_open_pull_request_reaches_local_merge_fallback() {
 #[test]
 fn non_terminal_on_exhausted_goto_recovery_is_followed() {
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
         .iter_mut()
-        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .find(|w| w["workflow_id"] == "sample-main")
         .expect("wf");
     let implement = wf["stages"]
         .as_array_mut()
@@ -1637,7 +1637,7 @@ fn non_terminal_on_exhausted_goto_recovery_is_followed() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
@@ -1650,12 +1650,12 @@ fn non_terminal_on_exhausted_goto_recovery_is_followed() {
 #[test]
 fn max_retries_zero_with_on_exhausted_goto_follows_recovery_immediately() {
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
         .iter_mut()
-        .find(|w| w["workflow_id"] == "issue-to-pr")
+        .find(|w| w["workflow_id"] == "sample-main")
         .expect("wf");
     let implement = wf["stages"]
         .as_array_mut()
@@ -1672,7 +1672,7 @@ fn max_retries_zero_with_on_exhausted_goto_follows_recovery_immediately() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "plan");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Plan]))), "implement");
@@ -1737,7 +1737,7 @@ fn long_running_parent_and_child_proofs_never_expire() {
 #[test]
 fn step_seq_overflow_is_rejected_and_steps_executed_tracks_past_u16_max() {
     let e = engine();
-    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
     let mut claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
     claims.step_seq = u32::MAX;
     let req = NextStepRequest {
@@ -1774,7 +1774,7 @@ fn step_seq_overflow_is_rejected_and_steps_executed_tracks_past_u16_max() {
 #[test]
 fn explicit_cancel_halts_active_run_and_rejects_already_finished() {
     let e = engine();
-    let (run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
     let claims = e.open_bound(&auth(), &run.sealed, NOW).expect("open");
     let cancelled = e.cancel(claims, NOW + 1).expect("cancel");
     assert!(matches!(
@@ -1814,7 +1814,7 @@ fn step_at(e: &Engine, run: &mut Run, receipt: StepReceipt, now: u64) -> Decisio
 #[test]
 fn issue_to_pr_works_until_done_past_steps_loops_retries_and_time() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     let mut now = NOW;
     let mut advance_clock = || {
@@ -1900,7 +1900,7 @@ fn issue_to_pr_works_until_done_past_steps_loops_retries_and_time() {
 #[test]
 fn bugfix_fast_works_until_done_past_steps_loops_retries_and_time() {
     let e = engine();
-    let (mut run, _) = start_with(&e, "bugfix-fast", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-quick", Some("v2"));
     use DocumentKind::*;
     let mut now = NOW;
     let mut advance_clock = || {
@@ -1954,10 +1954,10 @@ fn bugfix_fast_works_until_done_past_steps_loops_retries_and_time() {
 
 #[test]
 fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
-    // Mirrors the already-signed production R2 reference@1.1.0 bundle, which
+    // Mirrors the already-signed production R2 sample@1.1.0 bundle, which
     // still carries finite numeric caps in its signed JSON.
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_1_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_1_0).expect("json");
     for wf in v["workflows"].as_array_mut().expect("wfs") {
         wf["limits"]["max_total_steps"] = 20.into();
         wf["limits"]["max_loops"] = 2.into();
@@ -1977,7 +1977,7 @@ fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
         Watermarker::generate(),
     );
 
-    let (mut run, _) = start_with(&e, "issue-to-pr", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
     use DocumentKind::*;
     let mut now = NOW;
     // Past 24h run_ttl_ms, 20 max_total_steps, 2 max_loops, and 1 max_retries.
@@ -2116,9 +2116,9 @@ fn failed_done_checks_at_delivery_go_back_to_repair() {
     );
     assert_eq!(stage_of(&step(&e, &mut run, premerge_failed())), "repair");
 
-    // bugfix-fast sends it back to `fix`, where its `check` stage sends a failure.
+    // sample-quick sends it back to `fix`, where its `check` stage sends a failure.
     use DocumentKind::*;
-    let (mut run, _) = start_with(&e, "bugfix-fast", Some("v2"));
+    let (mut run, _) = start_with(&e, "sample-quick", Some("v2"));
     step(&e, &mut run, ok(&[TestReport]));
     step(&e, &mut run, ok(&[Patch]));
     assert_eq!(
@@ -2137,7 +2137,7 @@ fn failed_done_checks_wait_for_the_person_once_the_loop_budget_is_spent() {
     let mut run = issue_to_pr_at_push(&e);
     let max_loops = e
         .registry()
-        .resolve_pinned("reference@1.1.1", "issue-to-pr", "1.1.1")
+        .resolve_pinned("sample@1.1.1", "sample-main", "1.1.1")
         .expect("pack")
         .1
         .limits
@@ -2224,7 +2224,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "issue-to-pr".into(),
+                workflow_id: "sample-main".into(),
                 issue: IssueContext {
                     title: "Old client".into(),
                     summary: "Check compat".into(),
@@ -2247,7 +2247,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
-        "old client on Lite issue-to-pr/clarify must receive pre-change budget (40)"
+        "old client on Lite sample-main/clarify must receive pre-change budget (40)"
     );
     // In-flight token from that old client advancing through `plan` (40) -> `implement` (60) ->
     // `verify` (20) -> `review` (30) receives every exact pre-change Lite pack budget:
@@ -2278,7 +2278,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old_plan
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
-        "old client on Lite issue-to-pr/plan must receive pre-change budget (40)"
+        "old client on Lite sample-main/plan must receive pre-change budget (40)"
     );
     let old_plan_claims = e
         .open_bound(&auth(), &old_next.response.run_token, NOW + 3)
@@ -2306,7 +2306,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old_impl
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 60, .. })),
-        "old client on Lite issue-to-pr/implement must receive pre-change budget (60)"
+        "old client on Lite sample-main/implement must receive pre-change budget (60)"
     );
     let old_impl_claims = e
         .open_bound(&auth(), &old_impl.response.run_token, NOW + 5)
@@ -2335,7 +2335,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 ..
             }
         )),
-        "old client on Lite issue-to-pr/verify must receive pre-change budget (20)"
+        "old client on Lite sample-main/verify must receive pre-change budget (20)"
     );
     let old_verify_claims = e
         .open_bound(&auth(), &old_verify.response.run_token, NOW + 7)
@@ -2364,31 +2364,31 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 ..
             }
         )),
-        "old client on Lite issue-to-pr/review must receive pre-change budget (30)"
+        "old client on Lite sample-main/review must receive pre-change budget (30)"
     );
 
     // Regression fixture covering every pre-change Lite pack stage and Full Brain cell directive
     // (including multi-call `desktop-issue-cycle/accept` tester=24 + reviewer=12).
     let expected_legacy: &[(&str, &str, Role, usize, u16)] = &[
         // Lite packs (pack.json & pack-1.1.0.json)
-        ("issue-to-pr", "clarify", Role::Planner, 0, 40),
-        ("issue-to-pr", "plan", Role::Planner, 0, 40),
-        ("issue-to-pr", "implement", Role::Implementer, 0, 60),
-        ("issue-to-pr", "verify", Role::Tester, 0, 20),
-        ("issue-to-pr", "repair", Role::Repairer, 0, 40),
-        ("issue-to-pr", "review", Role::Reviewer, 0, 30),
-        ("bugfix-fast", "reproduce", Role::Tester, 0, 40),
-        ("bugfix-fast", "fix", Role::Repairer, 0, 40),
-        ("bugfix-fast", "check", Role::Tester, 0, 40),
-        ("parallel-feature", "plan", Role::Planner, 0, 40),
-        ("parallel-feature", "delegate", Role::Orchestrator, 0, 40),
-        ("parallel-feature", "integrate", Role::Implementer, 0, 40),
-        ("subtask", "execute", Role::Implementer, 0, 40),
-        ("subtask", "check", Role::Tester, 0, 40),
-        ("recursive-decompose", "assess", Role::Planner, 0, 40),
-        ("recursive-decompose", "split", Role::Planner, 0, 40),
-        ("recursive-decompose", "solve", Role::Implementer, 0, 40),
-        ("recursive-decompose", "merge", Role::Implementer, 0, 40),
+        ("sample-main", "clarify", Role::Planner, 0, 40),
+        ("sample-main", "plan", Role::Planner, 0, 40),
+        ("sample-main", "implement", Role::Implementer, 0, 60),
+        ("sample-main", "verify", Role::Tester, 0, 20),
+        ("sample-main", "repair", Role::Repairer, 0, 40),
+        ("sample-main", "review", Role::Reviewer, 0, 30),
+        ("sample-quick", "reproduce", Role::Tester, 0, 40),
+        ("sample-quick", "fix", Role::Repairer, 0, 40),
+        ("sample-quick", "check", Role::Tester, 0, 40),
+        ("sample-fanout", "plan", Role::Planner, 0, 40),
+        ("sample-fanout", "delegate", Role::Orchestrator, 0, 40),
+        ("sample-fanout", "integrate", Role::Implementer, 0, 40),
+        ("sample-part", "execute", Role::Implementer, 0, 40),
+        ("sample-part", "check", Role::Tester, 0, 40),
+        ("sample-nested", "assess", Role::Planner, 0, 40),
+        ("sample-nested", "split", Role::Planner, 0, 40),
+        ("sample-nested", "solve", Role::Implementer, 0, 40),
+        ("sample-nested", "merge", Role::Implementer, 0, 40),
         // Full Brain: DesktopCyclePolicy
         ("desktop-issue-cycle", "plan", Role::Planner, 0, 24),
         ("desktop-issue-cycle", "implement", Role::Implementer, 0, 60),
@@ -2533,7 +2533,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "issue-to-pr".into(),
+                workflow_id: "sample-main".into(),
                 issue: IssueContext {
                     title: "New v1 client".into(),
                     summary: "No cap on plain v1 start".into(),
@@ -2565,7 +2565,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "issue-to-pr".into(),
+                workflow_id: "sample-main".into(),
                 issue: IssueContext {
                     title: "New client".into(),
                     summary: "No cap".into(),
@@ -2627,12 +2627,12 @@ fn fanout_events_name_each_child_by_its_own_flow() {
     // Parent and child at different workflow versions, so a child stamped
     // with its parent's flow would show.
     let mut v: serde_json::Value =
-        serde_json::from_str(crate::pack::REFERENCE_PACK_1_0_JSON).expect("json");
+        serde_json::from_str(crate::sample::V1_0_0).expect("json");
     v["version"] = "1.4.0".into();
     for w in v["workflows"].as_array_mut().expect("workflows") {
         match w["workflow_id"].as_str() {
-            Some("parallel-feature") => w["version"] = "1.2.0".into(),
-            Some("subtask") => w["version"] = "1.0.3".into(),
+            Some("sample-fanout") => w["version"] = "1.2.0".into(),
+            Some("sample-part") => w["version"] = "1.0.3".into(),
             _ => {}
         }
     }
@@ -2642,7 +2642,7 @@ fn fanout_events_name_each_child_by_its_own_flow() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (run, resp) = start(&e, "parallel-feature");
+    let (run, resp) = start(&e, "sample-fanout");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let flow = crate::run_events::FlowRef::of(&claims);
     let req = NextStepRequest {
@@ -2660,11 +2660,11 @@ fn fanout_events_name_each_child_by_its_own_flow() {
     let evs = crate::run_events::on_advance(&resp.run_id, &flow, &run.stage, &req, &adv, NOW + 1);
     let mut started = 0;
     for (run_id, ev) in &evs {
-        assert_eq!(ev.pack_version.as_deref(), Some("reference@1.4.0"));
+        assert_eq!(ev.pack_version.as_deref(), Some("sample@1.4.0"));
         if *run_id == resp.run_id {
             assert_eq!(
                 ev.flow_id.as_deref(),
-                Some("parallel-feature"),
+                Some("sample-fanout"),
                 "{}",
                 ev.kind
             );
@@ -2672,7 +2672,7 @@ fn fanout_events_name_each_child_by_its_own_flow() {
         } else {
             assert!(children.contains(run_id), "unknown run {run_id}");
             assert_eq!(ev.kind, "run.started");
-            assert_eq!(ev.flow_id.as_deref(), Some("subtask"));
+            assert_eq!(ev.flow_id.as_deref(), Some("sample-part"));
             assert_eq!(ev.flow_version.as_deref(), Some("1.0.3"));
             started += 1;
         }

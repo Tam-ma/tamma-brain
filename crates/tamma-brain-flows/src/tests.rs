@@ -36,7 +36,7 @@ fn every_shipped_pack_validates() {
 }
 
 fn pack_with(stage_patch: &str) -> ShippedPack {
-    let base = tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON;
+    let base = tamma_brain_core::sample::V1_1_0;
     let mut v: Value = serde_json::from_str(base).expect("json");
     let patch: Value = serde_json::from_str(stage_patch).expect("patch");
     for (k, val) in patch.as_object().expect("object") {
@@ -91,7 +91,7 @@ fn discovery_fails_when_the_pack_folders_are_missing() {
 
 #[test]
 fn the_schema_rejects_unknown_keys_in_enum_keyed_maps() {
-    let base = tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON;
+    let base = tamma_brain_core::sample::V1_1_0;
     let mut v: Value = serde_json::from_str(base).expect("json");
     v["orc"]["role_providers"]["astronaut"] = serde_json::json!(["x"]);
     let issues = validate(&ShippedPack::source("t", v.to_string()));
@@ -153,13 +153,13 @@ mod bundles {
 
     #[test]
     fn a_good_lite_bundle_passes() {
-        let p = bundle(tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON, &[]);
+        let p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
         assert!(validate(&p).is_empty(), "{:?}", validate(&p));
     }
 
     #[test]
     fn a_file_the_manifest_does_not_list_fails() {
-        let mut p = bundle(tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON, &[]);
+        let mut p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
         if let Some(b) = p.bundle.as_mut() {
             b.files.insert("extra.md".into(), b"hi".to_vec());
         }
@@ -172,7 +172,7 @@ mod bundles {
 
     #[test]
     fn a_manifest_naming_another_version_fails() {
-        let mut p = bundle(tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON, &[]);
+        let mut p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
         if let Some(b) = p.bundle.as_mut() {
             let mut m: Value = serde_json::from_slice(&b.manifest).expect("manifest");
             m["version"] = "9.9.9".into();
@@ -187,11 +187,11 @@ mod bundles {
 
     #[test]
     fn a_workflow_serving_protocol_v1_fails_in_a_lite_bundle() {
-        // reference@1.0.0 serves protocol v1; Lite refuses it.
-        let p = bundle(tamma_brain_core::pack::REFERENCE_PACK_1_0_JSON, &[]);
+        // sample@1.0.0 serves protocol v1; Lite refuses it.
+        let p = bundle(tamma_brain_core::sample::V1_0_0, &[]);
         assert!(compile_issue(&p).contains("v2 only"), "{:?}", validate(&p));
         // The same pack as a plain source file is fine.
-        let s = ShippedPack::source("src", tamma_brain_core::pack::REFERENCE_PACK_1_0_JSON);
+        let s = ShippedPack::source("src", tamma_brain_core::sample::V1_0_0);
         assert!(validate(&s).is_empty());
     }
 }
@@ -220,5 +220,5 @@ fn a_shipped_bundle_cannot_change_or_go() {
     );
     // The record is the base's bundles, by pack version.
     let record = shipped_record(&base).expect("record");
-    assert!(record.contains_key("reference@1.1.0"));
+    assert!(record.contains_key("sample@1.1.0"));
 }

@@ -43,7 +43,7 @@ async fn ops_endpoints() {
     );
 
     let c = h.client("tenant-a", "seat-1").await;
-    assert_eq!(c.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(c.start("sample-main").await.status, StatusCode::OK);
     let r = h.get("/v1/metrics").await;
     let text = String::from_utf8(r.raw).expect("utf8");
     assert!(
@@ -66,14 +66,14 @@ async fn ops_endpoints() {
 async fn full_lifecycle_with_repair_and_review_loops() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     assert_eq!(s.body["protocol_version"], "v1");
-    assert_eq!(s.body["pack_version"], "reference@1.0.0");
+    assert_eq!(s.body["pack_version"], "sample@1.0.0");
     assert_eq!(s.body["workflow_version"], "1.0.0");
     let d = &s.body["directive"];
     assert_eq!(d["stage_id"], "clarify");
-    assert_eq!(d["pack_version"], "reference@1.0.0");
+    assert_eq!(d["pack_version"], "sample@1.0.0");
     assert!(d["compiled_brief"]
         .as_str()
         .expect("brief")
@@ -133,7 +133,7 @@ async fn full_lifecycle_with_repair_and_review_loops() {
 async fn idempotent_replay_and_receipt_probing() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     let cur = Cursor::from_start(&s);
     let first = c
         .next(
@@ -198,7 +198,7 @@ async fn start_idempotency_by_client_request_id() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let body =
-        json!({"workflow_id": "issue-to-pr", "issue": issue(), "client_request_id": "req-123"});
+        json!({"workflow_id": "sample-main", "issue": issue(), "client_request_id": "req-123"});
     let a = c.post("/v1/workflows/start", body.clone()).await;
     let b = c.post("/v1/workflows/start", body).await;
     assert_eq!(a.status, StatusCode::OK);
@@ -206,7 +206,7 @@ async fn start_idempotency_by_client_request_id() {
     assert_eq!(a.body["run_id"], b.body["run_id"]);
     assert!(b.headers.contains_key(IDEMPOTENT_REPLAY_HEADER));
     let mut other =
-        json!({"workflow_id": "bugfix-fast", "issue": issue(), "client_request_id": "req-123"});
+        json!({"workflow_id": "sample-quick", "issue": issue(), "client_request_id": "req-123"});
     let r = c.post("/v1/workflows/start", other.take()).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 }
@@ -219,12 +219,12 @@ async fn only_server_side_playbooks_can_run() {
     let r = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id": "issue-to-pr", "issue": issue(), "stages": [{"stage_id": "pwn"}]}),
+            json!({"workflow_id": "sample-main", "issue": issue(), "stages": [{"stage_id": "pwn"}]}),
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     // Unknown workflow ids and child-only workflows are not startable.
-    for wf in ["my-custom-flow", "subtask"] {
+    for wf in ["my-custom-flow", "sample-part"] {
         let r = c.start(wf).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{wf}");
     }
@@ -234,7 +234,7 @@ async fn only_server_side_playbooks_can_run() {
 async fn parent_child_sub_workflows_over_http() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("parallel-feature").await;
+    let s = c.start("sample-fanout").await;
     let mut parent = Cursor::from_start(&s);
     let (k, r) = parent.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "spawn_sub_workflows", "{}", r.body);
@@ -246,7 +246,7 @@ async fn parent_child_sub_workflows_over_http() {
     let mut summaries = Vec::new();
     for ch in &children {
         assert_eq!(ch["depth"], 1);
-        assert_eq!(ch["directive"]["pack_version"], "reference@1.0.0");
+        assert_eq!(ch["directive"]["pack_version"], "sample@1.0.0");
         let mut cc = Cursor {
             run_token: ch["child_run_token"].clone(),
             step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
@@ -291,7 +291,7 @@ async fn parent_child_sub_workflows_over_http() {
 async fn recursive_depth_limit_over_http() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("recursive-decompose").await;
+    let s = c.start("sample-nested").await;
     let mut cur = Cursor::from_start(&s);
     let mut depth = 0;
     loop {
@@ -319,7 +319,7 @@ async fn recursive_depth_limit_over_http() {
 async fn evaluate_and_orc_endpoints() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     let cursor = s.body["run_token"].clone();
     let r = c
         .post(
@@ -372,7 +372,7 @@ async fn responses_are_compressed_when_requested() {
         .header("content-type", "application/json")
         .header("accept-encoding", "gzip")
         .body(Body::from(
-            json!({"workflow_id": "issue-to-pr", "issue": issue()}).to_string(),
+            json!({"workflow_id": "sample-main", "issue": issue()}).to_string(),
         ))
         .expect("req");
     let r = h.send(req).await;
@@ -387,7 +387,7 @@ async fn responses_are_compressed_when_requested() {
 async fn audit_is_write_behind_and_secret_free() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     let mut cur = Cursor::from_start(&s);
     cur.step(&c, receipt(&["summary"])).await;
     // Flusher runs every 250 ms.

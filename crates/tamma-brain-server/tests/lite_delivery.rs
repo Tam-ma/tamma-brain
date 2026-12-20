@@ -7,12 +7,12 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 
-/// Drive a v2 issue-to-pr run to its first delivery stage (`push`).
+/// Drive a v2 sample-main run to its first delivery stage (`push`).
 async fn at_push(c: &Client<'_>) -> Cursor {
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     assert_eq!(s.body["protocol_version"], "v2");
-    assert_eq!(s.body["pack_version"], "reference@1.1.1");
+    assert_eq!(s.body["pack_version"], "sample@1.1.1");
     let mut run = Cursor::from_start(&s);
     for kinds in [["plan"], ["plan"], ["patch"], ["test_report"]] {
         assert_eq!(run.step(c, receipt(&kinds)).await.0, "execute");
@@ -155,7 +155,7 @@ async fn denied_actions_fall_back_and_end_not_delivered() {
 async fn v1_clients_resume_like_elsa_and_never_wait() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     assert_eq!(s.body["protocol_version"], "v1");
     let mut run = Cursor::from_start(&s);
     // No wait to answer on v1.
@@ -183,7 +183,7 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
     use tamma_brain_core::store::RUN_DATA_RETENTION_MS;
     let h = Harness::new();
     let c = h.client("tenant-p", "seat-1").await;
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     // What the maintenance task calls each tick (every 30 s), with no run
     // started since: the run is gone 47 hours after its last event.
@@ -207,7 +207,7 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
 async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     let run = Cursor::from_start(&s);
 
@@ -266,7 +266,7 @@ async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
 
     // Racing `/cancel` against `/next-step` on the same `(run_id, step_seq)`:
     // at most one operation wins and NO events are written for the loser.
-    let s2 = c.start_v2("issue-to-pr").await;
+    let s2 = c.start_v2("sample-main").await;
     assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
     let run2 = Cursor::from_start(&s2);
     let (res_cancel, res_next) = tokio::join!(

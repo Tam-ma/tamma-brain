@@ -497,7 +497,7 @@ mod companion_tests {
     fn a_signed_pack_keeps_every_other_embedded_version_loadable() {
         // A restart on a signed reference pack keeps runs pinned to any
         // other published (embedded) version resolvable.
-        let signed = CompiledPack::reference().expect("reference");
+        let signed = sample::latest().expect("reference");
         let tags: Vec<String> = embedded_companions(&signed)
             .expect("companions")
             .into_iter()
@@ -510,11 +510,11 @@ mod companion_tests {
             .filter(|t| *t != signed.version_tag)
             .collect();
         assert_eq!(tags, all);
-        assert!(tags.contains(&"reference@1.1.0".to_string()));
-        assert!(tags.contains(&"reference@1.0.0".to_string()));
+        assert!(tags.contains(&"sample@1.1.0".to_string()));
+        assert!(tags.contains(&"sample@1.0.0".to_string()));
         // A pack id this binary does not embed has none.
         let mut v: serde_json::Value =
-            serde_json::from_str(tamma_brain_core::pack::REFERENCE_PACK_JSON).expect("json");
+            serde_json::from_str(tamma_brain_core::sample::LATEST).expect("json");
         v["pack_id"] = "acme-private".into();
         let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
         assert!(embedded_companions(&acme).expect("none").is_empty());

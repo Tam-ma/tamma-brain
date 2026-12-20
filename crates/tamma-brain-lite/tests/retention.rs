@@ -16,7 +16,7 @@ const H: u64 = 3_600_000;
 fn run_ids(s: &Seat<'_>, n: usize) -> Vec<String> {
     (0..n)
         .map(|_| {
-            let r = s.start_v2("issue-to-pr");
+            let r = s.start_v2("sample-main");
             assert_eq!(r.status, 200, "{}", r.body);
             r.body["run_id"].as_str().expect("run_id").to_string()
         })
@@ -63,7 +63,7 @@ fn an_idle_seat_loses_its_runs_by_alarm_within_48_hours() {
     // The binding and devices are untouched: the seat still works.
     let mut s = s;
     s.refresh(k);
-    assert_eq!(s.start_v2("issue-to-pr").status, 200);
+    assert_eq!(s.start_v2("sample-main").status, 200);
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn a_run_kept_active_is_still_deleted_seven_days_after_it_starts() {
         st.event_append(&run, &event(), seen);
         s.refresh(k);
         // A request keeps the alarm current, as the worker does.
-        let _ = s.start_v2("issue-to-pr");
+        let _ = s.start_v2("sample-main");
         t.fire_alarms();
         assert!(!st.events_after(&run, 0).is_empty());
     }
@@ -107,7 +107,7 @@ fn a_seat_erase_takes_the_alarm_and_still_wins() {
     // the erase would be due: the retention alarm is the earlier one.
     let r = s.post(
         "/v1/workflows/start",
-        json!({"workflow_id": "issue-to-pr", "issue": issue(), "protocol_version": "v2",
+        json!({"workflow_id": "sample-main", "issue": issue(), "protocol_version": "v2",
                "client_request_id": "cid-1"}),
     );
     assert_eq!(r.status, 200, "{}", r.body);
@@ -133,7 +133,7 @@ fn a_seat_erase_takes_the_alarm_and_still_wins() {
 
     // Requests during the grace period never move it, nor does the time
     // the retention alarm would have fired.
-    let _ = s.start_v2("issue-to-pr");
+    let _ = s.start_v2("sample-main");
     assert_eq!(t.alarm("tenant-x/seat-1"), Some(erase_alarm));
     t.advance(retention_alarm.saturating_sub(t.now()));
     t.fire_alarms();
@@ -160,7 +160,7 @@ fn respond_replay_after_token_expiry_returns_cached_response() {
     let mut s = Seat::new(&t, k, "tenant-r", "seat-1");
     assert_eq!(s.register().status, 201);
 
-    let started = s.start_v2("issue-to-pr");
+    let started = s.start_v2("sample-main");
     assert_eq!(started.status, 200, "{}", started.body);
     let mut tok = started.body["run_token"]
         .as_str()

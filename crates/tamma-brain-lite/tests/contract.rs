@@ -27,16 +27,16 @@ fn contract_in_process_across_many_instances() {
 /// active, so it must pass on the newest pack too.
 #[test]
 fn contract_passes_on_the_newest_pack() {
-    use tamma_brain_core::pack::{REFERENCE_PACK_1_1_1_JSON, REFERENCE_PACK_1_1_JSON};
+    use tamma_brain_core::pack::{sample::V1_1_1, sample::V1_1_0};
     let mut f = Fixture::new();
     f.publish(
         1,
         &[
-            ("reference@1.1.1", REFERENCE_PACK_1_1_1_JSON.to_string()),
-            ("reference@1.1.0", REFERENCE_PACK_1_1_JSON.to_string()),
+            ("sample@1.1.1", sample::V1_1_1.to_string()),
+            ("sample@1.1.0", sample::V1_1_0.to_string()),
         ],
     );
-    f.keys.expected_pack = "reference@1.1.1".into();
+    f.keys.expected_pack = "sample@1.1.1".into();
     let t = InProcess::new(f, 2);
     run_contract(&t, &t.fixture.keys);
 }
@@ -54,7 +54,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
 
     // 1. Explicit `/v1/workflows/cancel` stops an active in-flight Lite run
     //    outside any human wait, replays idempotently, and blocks pre-cancel tokens.
-    let start = s.start_v2("issue-to-pr");
+    let start = s.start_v2("sample-main");
     let run = Cursor::from_start(&start);
     let c1 = s.post("/v1/workflows/cancel", json!({"run_token": run.run_token}));
     assert_eq!(c1.status, 200, "{}", c1.body);
@@ -75,7 +75,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     // 2. Suspended run resumes past the old 1h step TTL and 24h run TTL
     //    (within the 48h HWM retention window), and pre-cancel tokens NEVER
     //    revive a cancelled run even after the 48h HWM record is evicted.
-    let start2 = s.start_v2("bugfix-fast");
+    let start2 = s.start_v2("sample-quick");
     let mut run2 = Cursor::from_start(&start2);
     t.advance(36 * 3_600_000);
     s.refresh(k);
@@ -186,7 +186,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
 /// LITE_CONTRACT_SEAT_KEY=<b64url seed>    test seat issuer key (32 bytes)
 /// LITE_CONTRACT_SEAT_KID=<kid>            its key id
 /// LITE_CONTRACT_ADMIN_TOKEN=<token>       optional
-/// LITE_CONTRACT_PACK=reference@1.1.0      new runs start on this version, or on a
+/// LITE_CONTRACT_PACK=sample@1.1.0      new runs start on this version, or on a
 ///                                         newer one published meanwhile
 /// ```
 fn http_keys() -> ClientKeys {
@@ -202,7 +202,7 @@ fn http_keys() -> ClientKeys {
         audience: std::env::var("LITE_CONTRACT_AUDIENCE").unwrap_or_else(|_| AUDIENCE.into()),
         admin_token: std::env::var("LITE_CONTRACT_ADMIN_TOKEN").ok(),
         expected_pack: std::env::var("LITE_CONTRACT_PACK")
-            .unwrap_or_else(|_| "reference@1.1.0".into()),
+            .unwrap_or_else(|_| "sample@1.1.0".into()),
     }
 }
 
@@ -303,7 +303,7 @@ fn router_over_http() {
         // not Hetzner accepts this admin token.
         assert_eq!(r.status, 200, "admin revoke via router: {}", r.body);
         assert_eq!(r.body["revoked"], true, "{}", r.body);
-        assert_eq!(c.start_v2("issue-to-pr").status, 401);
+        assert_eq!(c.start_v2("sample-main").status, 401);
         println!("PASS via router: admin revoke");
 
         // Account deletion through the router: both engines must erase (Hetzner
@@ -352,7 +352,7 @@ fn router_over_http() {
         assert_eq!(r.body["erased"], true, "{}", r.body);
         // Only the router says the erase is in the erasure log.
         assert_eq!(r.body["logged"], true, "{}", r.body);
-        assert_eq!(e.start_v2("issue-to-pr").status, 401);
+        assert_eq!(e.start_v2("sample-main").status, 401);
         assert_eq!(e.other_device(&keys, "dev-e2").register().status, 403);
         println!("PASS via router: admin erases a seat on both engines");
         // deploy-lite.yml checks that the router logged this erase (synthetic
@@ -382,7 +382,7 @@ fn router_over_http() {
     );
     let r = paid.post(
         tamma_brain_protocol::LITE_START_PATH,
-        serde_json::json!({"workflow_id": "issue-to-pr", "issue": common::issue(), "protocol_version": "v2"}),
+        serde_json::json!({"workflow_id": "sample-main", "issue": common::issue(), "protocol_version": "v2"}),
     );
     assert_eq!(r.status, 200, "paid seat choosing Lite (start): {}", r.body);
     let mut run = common::Cursor::from_start(&r);

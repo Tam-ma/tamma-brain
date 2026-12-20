@@ -29,8 +29,8 @@ fn runner(out: &Path, stop: &str) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", r#"umask 000; exec "$@""#, "sh"])
         .arg(env!("CARGO_BIN_EXE_tamma-brain-flows"))
-        .args(["run", "dry-run", "--definition", "reference@1.1.1"])
-        .args(["--workflow", "issue-to-pr", "--root", "../.."])
+        .args(["run", "dry-run", "--definition", "sample@1.1.1"])
+        .args(["--workflow", "sample-main", "--root", "../.."])
         .arg("--worker")
         .arg(out)
         .arg("--wrangler")
@@ -142,8 +142,8 @@ fn what_cannot_run_is_one_error_line_and_exit_code_2() {
         assert_eq!(out.status.code(), Some(2));
         String::from_utf8(out.stdout).expect("text")
     };
-    let pack = ["--definition", "reference@1.1.1"];
-    let flow = ["--workflow", "issue-to-pr"];
+    let pack = ["--definition", "sample@1.1.1"];
+    let flow = ["--workflow", "sample-main"];
     // 1.1.1 has a changelog, which came with engine 2.
     for (extra, says) in [
         (vec!["--engine", "1"], r#""needs_engine":">=2""#),
@@ -158,24 +158,24 @@ fn what_cannot_run_is_one_error_line_and_exit_code_2() {
         assert!(text.contains(says), "{text}");
     }
     let text = run(&pack);
-    assert!(text.contains("bugfix-fast, issue-to-pr"), "{text}");
-    let text = run(&["--definition", "reference@9.9.9"]);
+    assert!(text.contains("sample-quick, sample-main"), "{text}");
+    let text = run(&["--definition", "sample@9.9.9"]);
     assert!(text.contains("no such file or pack version"), "{text}");
     // Arguments that make no sense are an error line too.
-    let text = run(&["--definition", "reference@1.1.1", "--engine", "0"]);
+    let text = run(&["--definition", "sample@1.1.1", "--engine", "0"]);
     assert!(text.contains("RUNNER.USAGE"), "{text}");
 
     // A pack from the future is too new, not invalid, even with fields this
     // build cannot read.
     let tmp = tempfile::tempdir().expect("dir");
     let file = tmp.path().join("pack.json");
-    let pack = tamma_brain_core::pack::REFERENCE_PACK_JSON;
+    let pack = tamma_brain_core::sample::LATEST;
     let mut v: serde_json::Value = serde_json::from_str(pack).expect("json");
     v["workflows"][0]["requires"] = serde_json::json!({"engine": ">=40", "gateway": ">=9.0.0"});
     v["workflows"][0]["from_the_future"] = true.into();
     fs::write(&file, v.to_string()).expect("write");
     let file = file.display().to_string();
-    let text = run(&["--definition", &file, "--workflow", "issue-to-pr"]);
+    let text = run(&["--definition", &file, "--workflow", "sample-main"]);
     let v: serde_json::Value = serde_json::from_str(&text).expect("json");
     assert_eq!(v["code"], "WORKFLOW.NEEDS_GATEWAY");
     assert_eq!(v["needs_engine"], ">=40");
