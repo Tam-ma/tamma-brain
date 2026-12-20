@@ -27,6 +27,8 @@ use tamma_brain_core::{
 use tamma_brain_lite::packs::TARGET;
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, LITE_FLOWS_PATH};
 
+use super::{supervisor, Stop};
+
 /// Run with `npx`, at the version the deploy uses.
 pub const WRANGLER: &str = "npx --yes wrangler@4.169.1";
 const BUCKET: &str = "tamma-brain-lite-local";
@@ -178,33 +180,6 @@ pub struct Workerd {
 /// not print them.
 const SECRETS: &[&str] = &["TOKEN_KEYS", "WATERMARK_KEY", "ADMIN_TOKEN_SHA256"];
 
-/// Runs wrangler in its own process group until stdin closes, which happens
-/// when the runner ends, however it ends. It waits for a first line, which says
-/// the files are there, and stores the objects one at a time: two wranglers
-/// cannot open the same local R2. `stopped` appears if wrangler ends by itself.
-const SUPERVISOR: &str = r#"umask 077
-dir=$1; shift
-read -r _ || { rm -rf "$dir"; exit; }
-(
-  (
-    while read -r file target; do
-      "$@" r2 object put "$target" --file "$file" \
-        --local --persist-to state --config wrangler.json </dev/null || exit 1
-    done <objects
-    "$@" dev --ip 127.0.0.1 --port 0 --inspector-port 0 \
-      --local --persist-to state --config wrangler.json </dev/null
-  )
-  : >stopped
-) >wrangler.log 2>&1 &
-pid=$!
-trap '' TERM
-while read -r _; do :; done
-kill -TERM -$$ 2>/dev/null
-(sleep 5; rm -rf "$dir"; kill -KILL -$$) &
-wait "$pid"
-rm -rf "$dir"
-kill -KILL -$$"#;
-
 /// What wrangler gets of this process's environment. Everything else is left
 /// out, an account's credentials above all.
 fn keeps(name: &str) -> bool {
@@ -222,6 +197,23 @@ fn keeps(name: &str) -> bool {
                 | "NO_PROXY"
                 | "NODE_EXTRA_CA_CERTS"
         )
+        // Where Windows keeps itself; programs do not start without them.
+        || (cfg!(windows)
+            && matches!(
+                n.as_str(),
+                "SYSTEMROOT"
+                    | "SYSTEMDRIVE"
+                    | "WINDIR"
+                    | "COMSPEC"
+                    | "PATHEXT"
+                    | "TEMP"
+                    | "TMP"
+                    | "PROGRAMDATA"
+                    | "PROGRAMFILES"
+                    | "PROGRAMFILES(X86)"
+                    | "NUMBER_OF_PROCESSORS"
+                    | "PROCESSOR_ARCHITECTURE"
+            ))
 }
 
 /// `wrangler` with no way to an account: an empty home, where it finds no
@@ -229,19 +221,27 @@ fn keeps(name: &str) -> bool {
 fn offline(cmd: &mut Command, dir: &Path) {
     cmd.env_clear();
     cmd.envs(std::env::vars_os().filter(|(k, _)| keeps(&k.to_string_lossy())));
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for (name, file) in [("CACHE", ".npm"), ("USERCONFIG", ".npmrc")] {
-            let lower = format!("npm_config_{}", name.to_lowercase());
-            let set = [&lower, &format!("NPM_CONFIG_{name}")]
-                .iter()
-                .any(|n| std::env::var_os(n).is_some());
-            if !set {
-                cmd.env(lower, home.join(file));
-            }
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let own = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let cache = match var("LOCALAPPDATA").filter(|_| cfg!(windows)) {
+        Some(d) => Some(d.join("npm-cache")),
+        None => own.as_ref().map(|h| h.join(".npm")),
+    };
+    let config = own.map(|h| h.join(".npmrc"));
+    for (name, file) in [("cache", cache), ("userconfig", config)] {
+        let lower = format!("npm_config_{name}");
+        let set = var(&lower).or_else(|| var(&lower.to_uppercase()));
+        if let (None, Some(file)) = (set, file) {
+            cmd.env(lower, file);
         }
     }
-    cmd.current_dir(dir)
-        .env("HOME", dir.join("home"))
+    let home = dir.join("home");
+    if cfg!(windows) {
+        cmd.env("USERPROFILE", &home)
+            .env("APPDATA", home.join("Roaming"))
+            .env("LOCALAPPDATA", home.join("Local"));
+    }
+    cmd.env("HOME", home)
         .env("CI", "1")
         .env("NO_COLOR", "1")
         .env("WRANGLER_SEND_METRICS", "false")
@@ -279,12 +279,48 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const BUILD_WORKER: &str =
     "build the Worker first: (cd crates/tamma-brain-lite-worker && worker-build --release)";
 
+/// A resolved path without the `\\?\` Windows puts before it, which Node does
+/// not take.
+fn plain(p: PathBuf) -> PathBuf {
+    let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}").into(),
+        None => rest.into(),
+    }
+}
+
+/// `--wrangler` as words: split at spaces, except between double quotes.
+fn words(command: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    for c in command.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => out.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    match out.first() {
+        _ if quoted => Err("--wrangler has a quote that does not end".into()),
+        Some(w) if !w.is_empty() => Ok(out),
+        _ => Err("--wrangler is empty".into()),
+    }
+}
+
 /// The built Worker's entry file, if it is a build of this runner's version
 /// and, inside a checkout, not older than the source.
 fn built_worker(worker: &Path) -> Result<PathBuf, String> {
     let main = worker.join("index.js");
     let found = main.canonicalize();
     let main = found.map_err(|_| format!("{} not found; {BUILD_WORKER}", main.display()))?;
+    let main = plain(main);
     let about = fs::read(worker.join("package.json")).unwrap_or_default();
     let about: Value = serde_json::from_slice(&about).unwrap_or_default();
     let version = about["version"].as_str().unwrap_or("unknown");
@@ -304,7 +340,7 @@ fn built_worker(worker: &Path) -> Result<PathBuf, String> {
         let built = modified(&main).unwrap_or(SystemTime::UNIX_EPOCH);
         for c in ["core", "protocol", "lite", "lite-worker"] {
             let dir = crates.join(format!("tamma-brain-{c}"));
-            for part in ["Cargo.toml", "src", "packs"] {
+            for part in ["Cargo.toml", "src"] {
                 if newest(&dir.join(part)).is_some_and(|t| t > built) {
                     return Err(format!(
                         "the Worker in {} is older than its source (tamma-brain-{c}); {BUILD_WORKER}",
@@ -340,8 +376,28 @@ fn ready_on(log: &str) -> Option<String> {
 }
 
 impl Workerd {
-    /// `worker` is the built Worker (`worker-build --release`).
+    /// `worker` is the built Worker (`worker-build --release`). `stop` is asked
+    /// all the while whether to give up.
     pub fn start(
+        worker: &Path,
+        wrangler: &str,
+        vars: &Value,
+        objects: &[(String, Vec<u8>)],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Stop> {
+        let failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
+        let mut gateway = Self::spawn(worker, wrangler, vars, objects).map_err(failed)?;
+        let until = Instant::now() + START_TIMEOUT;
+        while !gateway.ready(until).map_err(failed)? {
+            if stop() {
+                return Err(Stop::Aborted);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(gateway)
+    }
+
+    fn spawn(
         worker: &Path,
         wrangler: &str,
         vars: &Value,
@@ -349,10 +405,7 @@ impl Workerd {
     ) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("local gateway: {e}");
         let main = built_worker(worker)?;
-        let words: Vec<&str> = wrangler.split_whitespace().collect();
-        if words.is_empty() {
-            return Err("--wrangler is empty".into());
-        }
+        let wrangler = words(wrangler)?;
         let mut private = tempfile::Builder::new();
         private.prefix("tamma-flow-runner-");
         #[cfg(unix)]
@@ -361,22 +414,18 @@ impl Workerd {
             private.permissions(fs::Permissions::from_mode(0o700));
         }
         let tmp = private.tempdir().map_err(io)?;
-        let dir: PathBuf = tmp.path().canonicalize().map_err(io)?;
+        let dir = plain(tmp.path().canonicalize().map_err(io)?);
 
         // The supervisor comes first: from here on it cleans up.
-        let mut c = Command::new("sh");
+        let mut c = supervisor::command(&dir, &wrangler).map_err(io)?;
         offline(&mut c, &dir);
-        c.args(["-c", SUPERVISOR, "sh"])
-            .arg(&dir)
-            .args(words)
-            .stdin(Stdio::piped())
+        // Not in `dir`: Windows does not delete a directory someone is in.
+        if let Some(parent) = dir.parent() {
+            c.current_dir(parent);
+        }
+        c.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            c.process_group(0);
-        }
         let child = c.spawn().map_err(io)?;
         let _ = tmp.keep();
         let mut gateway = Self {
@@ -392,7 +441,6 @@ impl Workerd {
                 .map_err(|e| e.to_string())?,
         };
         gateway.prepare(&main, vars, objects).map_err(io)?;
-        gateway.wait_ready()?;
         Ok(gateway)
     }
 
@@ -429,7 +477,7 @@ impl Workerd {
             write_private(&self.dir.join(&file), bytes)?;
             list.push_str(&format!("{file} {BUCKET}/{key}\n"));
         }
-        write_private(&self.dir.join("objects"), list.as_bytes())?;
+        write_private(&self.dir.join(supervisor::OBJECTS), list.as_bytes())?;
         write_private(&self.dir.join(".dev.vars"), secret.as_bytes())?;
         write_private(
             &self.dir.join("wrangler.json"),
@@ -438,7 +486,13 @@ impl Workerd {
         let mut home = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut home, 0o700);
-        home.create(self.dir.join("home"))?;
+        home.recursive(true);
+        // npx on Windows wants `Roaming/npm` to be there.
+        for d in ["home", "home/Local", "home/Roaming/npm"] {
+            if d == "home" || cfg!(windows) {
+                home.create(self.dir.join(d))?;
+            }
+        }
         match &mut self.child.stdin {
             Some(i) => i.write_all(b"go\n"),
             None => Ok(()),
@@ -449,7 +503,7 @@ impl Workerd {
     pub fn log(&self) -> String {
         // What the Worker logged takes a moment to arrive.
         std::thread::sleep(Duration::from_millis(500));
-        let text = fs::read(self.dir.join("wrangler.log")).unwrap_or_default();
+        let text = fs::read(self.dir.join(supervisor::LOG)).unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
         let lines: Vec<&str> = text.lines().collect();
         redact(
@@ -460,29 +514,27 @@ impl Workerd {
 
     /// The system gives wrangler its ports, as one picked here could be taken
     /// before wrangler gets to it. Wrangler says which it was given.
-    fn wait_ready(&mut self) -> Result<(), String> {
-        let until = Instant::now() + START_TIMEOUT;
-        loop {
-            let log = fs::read(self.dir.join("wrangler.log")).unwrap_or_default();
-            if let Some(base) = ready_on(&String::from_utf8_lossy(&log)) {
-                let url = format!("{base}/healthz");
-                if self.http.get(url).send().is_ok_and(|r| r.status() == 200) {
-                    let flows = self.http.get(format!("{base}{LITE_FLOWS_PATH}")).send();
-                    self.base = base;
-                    return match flows.map(|r| r.status()) {
-                        Ok(s) if s == 200 => Ok(()),
-                        _ => Err(format!(
-                            "the local gateway does not read the pack:\n{}",
-                            self.log()
-                        )),
-                    };
-                }
+    fn ready(&mut self, until: Instant) -> Result<bool, String> {
+        let log = fs::read(self.dir.join(supervisor::LOG)).unwrap_or_default();
+        if let Some(base) = ready_on(&String::from_utf8_lossy(&log)) {
+            let health = self.http.get(format!("{base}/healthz"));
+            let health = health.timeout(Duration::from_secs(5)).send();
+            if health.is_ok_and(|r| r.status() == 200) {
+                let flows = self.http.get(format!("{base}{LITE_FLOWS_PATH}")).send();
+                self.base = base;
+                return match flows.map(|r| r.status()) {
+                    Ok(s) if s == 200 => Ok(true),
+                    _ => Err(format!(
+                        "the local gateway does not read the pack:\n{}",
+                        self.log()
+                    )),
+                };
             }
-            if Instant::now() > until || self.dir.join("stopped").exists() {
-                return Err(format!("the local gateway did not start:\n{}", self.log()));
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
+        if Instant::now() > until || self.dir.join(supervisor::STOPPED).exists() {
+            return Err(format!("the local gateway did not start:\n{}", self.log()));
+        }
+        Ok(false)
     }
 }
 
@@ -531,6 +583,24 @@ mod tests {
         let log = format!("{log}1234\nGET /healthz 200 OK\n");
         assert_eq!(ready_on(&log).as_deref(), Some("http://127.0.0.1:51234"));
         assert_eq!(ready_on("Ready on http://127.0.0.1:99999\n"), None);
+    }
+
+    #[test]
+    fn paths_and_the_wrangler_command_can_be_windows_ones() {
+        let is = |a: &str, b: &str| assert_eq!(plain(a.into()), PathBuf::from(b));
+        is(r"\\?\C:\a b\index.js", r"C:\a b\index.js");
+        is(r"\\?\UNC\host\share\x", r"\\host\share\x");
+        is("/a/b", "/a/b");
+        let split = |s: &str| words(s).expect("words");
+        assert_eq!(split(" npx  --yes x "), ["npx", "--yes", "x"]);
+        let quoted = r#""C:\Program Files\node.exe" --dir="a b" """#;
+        assert_eq!(
+            split(quoted),
+            [r"C:\Program Files\node.exe", "--dir=a b", ""]
+        );
+        for bad in ["", "  ", r#""""#, r#"npx "a b"#] {
+            assert!(words(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

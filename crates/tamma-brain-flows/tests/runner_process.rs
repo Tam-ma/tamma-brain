@@ -1,42 +1,75 @@
 //! What the runner starts: only local wrangler commands, without account
-//! credentials, and nothing left behind when the runner is killed.
-#![cfg(unix)]
+//! credentials, and nothing left behind however the runner ends.
 
 use std::{
     fs,
-    path::Path,
-    process::{Command, Stdio},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tamma_brain_core::sample;
 
-/// Records how it was called, and hangs at the command that holds `$2`.
-const FAKE: &str = r#"out=$1 stop=$2; shift 2
-echo "$@" >> "$out/args"
-env | cut -d= -f1 >> "$out/env"
-find . -perm -040 -o -perm -004 -o -perm -020 -o -perm -002 >> "$out/open"
-pwd > "$out/cwd"
-cp .dev.vars "$out/secrets"
-case "$*" in *"$stop"*) echo $$ > "$out/pid.new"; mv "$out/pid.new" "$out/pid"; exec sleep 300;; esac
-if [ "$1" = dev ]; then cat .dev.vars; cut -c1-40 .dev.vars; echo "it broke" >&2; exit 1; fi
+/// Records how it was called, and hangs at the command that holds `stop`, with
+/// a process of its own that keeps writing, as workerd is to wrangler.
+const FAKE: &str = r#"
+const fs = require("fs");
+const [out, stop, ...args] = process.argv.slice(2);
+const note = (name, text) => fs.appendFileSync(`${out}/${name}`, text);
+const call = args.join(" ");
+note("args", call + "\n");
+note("env", Object.keys(process.env).join("\n") + "\n");
+const look = (dir) => {
+  for (const e of fs.readdirSync(dir)) {
+    const f = `${dir}/${e}`, s = fs.statSync(f);
+    if (process.platform !== "win32" && s.mode & 0o066) note("open", f + "\n");
+    if (s.isDirectory()) look(f);
+  }
+};
+look(".");
+fs.writeFileSync(`${out}/cwd`, process.cwd());
+fs.copyFileSync(".dev.vars", `${out}/secrets`);
+if (call.includes(stop)) {
+  const beat = `setInterval(() => require("fs").appendFileSync(process.argv[1], "."), 50)`;
+  require("child_process").spawn(process.execPath, ["-e", beat, `${out}/beats`], { stdio: "ignore" });
+  setInterval(() => {}, 1000);
+} else if (args[0] === "dev") {
+  const vars = fs.readFileSync(".dev.vars", "utf8");
+  console.log(vars + vars.split("\n").map((l) => l.slice(0, 40)).join("\n"));
+  console.error("it broke");
+  process.exitCode = 1;
+}
 "#;
+
+/// A directory whose name has a space, as many on Windows do.
+fn place() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("dir");
+    let out = tmp.path().join("a place");
+    fs::create_dir(&out).expect("dir");
+    (tmp, out)
+}
 
 /// The runner on the fake wrangler, which hangs at `stop`.
 fn runner(out: &Path, stop: &str) -> Command {
-    fs::write(out.join("fake.sh"), FAKE).expect("write");
+    fs::write(out.join("fake.js"), FAKE).expect("write");
     fs::write(out.join("index.js"), "").expect("write");
     let about = format!(r#"{{"version": "{}"}}"#, env!("CARGO_PKG_VERSION"));
     fs::write(out.join("package.json"), about).expect("write");
-    let mut c = Command::new("sh");
-    c.args(["-c", r#"umask 000; exec "$@""#, "sh"])
-        .arg(env!("CARGO_BIN_EXE_tamma-brain-flows"))
-        .args(["run", "dry-run", "--definition", "sample@1.1.1"])
+    let bin = env!("CARGO_BIN_EXE_tamma-brain-flows");
+    let mut c = if cfg!(unix) {
+        let mut c = Command::new("sh");
+        c.args(["-c", r#"umask 000; exec "$@""#, "sh", bin]);
+        c
+    } else {
+        Command::new(bin)
+    };
+    c.args(["run", "dry-run", "--definition", "sample@1.1.1"])
         .args(["--workflow", "sample-main"])
         .args(["--packs", "../tamma-brain-core/tests/sample-packs"])
         .arg("--worker")
         .arg(out)
         .arg("--wrangler")
-        .arg(format!("sh {0}/fake.sh {0} {stop}", out.display()))
+        .arg(format!(r#"node "{0}/fake.js" "{0}" {stop}"#, out.display()))
         .env("CLOUDFLARE_API_TOKEN", "secret")
         .env("WRANGLER_CF_AUTHORIZATION_TOKEN", "secret")
         .env("CF_API_TOKEN", "secret");
@@ -70,46 +103,78 @@ fn check_calls(out: &Path, count: usize) {
         assert!(l.contains(" --local") && !l.contains("--remote"), "{l}");
     }
     let env = read(out, "env");
-    for name in ["CLOUDFLARE", "CF_", "TOKEN"] {
-        assert!(!env.contains(name), "{env}");
+    for name in env.lines() {
+        let account = name.starts_with("CF_") || name.starts_with("CLOUDFLARE");
+        assert!(!account && !name.contains("TOKEN"), "{env}");
     }
     // Nothing anyone else could read, whatever the umask.
     assert_eq!(read(out, "open"), "");
 }
 
+/// Wait until the fake wrangler hangs at `stop`.
+fn start(c: &mut Command, out: &Path) -> Child {
+    let child = c.stdout(Stdio::null()).spawn().expect("runner");
+    until("wrangler did not start", || out.join("beats").exists());
+    child
+}
+
+/// Neither wrangler, nor what it started, nor the run's directory is left.
+fn check_gone(out: &Path) {
+    let beats = || fs::metadata(out.join("beats")).expect("beats").len();
+    until("what wrangler started outlived the runner", || {
+        let before = beats();
+        std::thread::sleep(Duration::from_millis(500));
+        beats() == before
+    });
+    let dir = read(out, "cwd");
+    until("the run's directory was left", || !Path::new(&dir).exists());
+}
+
 #[test]
 fn killing_the_runner_at_any_point_leaves_nothing_behind() {
     for (i, stop) in ["flows/", "index.json", "dev"].iter().enumerate() {
-        let tmp = tempfile::tempdir().expect("dir");
-        let out = tmp.path();
-        let mut runner = runner(out, stop)
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("runner");
-        until("wrangler did not start", || out.join("pid").exists());
+        let (_tmp, out) = place();
+        let mut runner = start(&mut runner(&out, stop), &out);
         runner.kill().expect("kill");
         runner.wait().expect("wait");
-        check_calls(out, i + 1);
+        check_calls(&out, i + 1);
+        check_gone(&out);
+    }
+}
 
-        let pid = read(out, "pid");
-        until("wrangler outlived the runner", || {
-            let alive = Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status();
-            !alive.expect("kill").success()
-        });
-        let dir = read(out, "cwd");
-        until("the run's directory was left", || {
-            !Path::new(dir.trim()).exists()
-        });
+/// The gateway can take a minute to start. A caller that ends then, or says
+/// `abort`, does not wait for it.
+#[test]
+fn the_control_input_counts_while_the_gateway_starts() {
+    for abort in [false, true] {
+        let (_tmp, out) = place();
+        let mut c = runner(&out, "dev");
+        let mut runner = start(c.arg("--control").stdin(Stdio::piped()), &out);
+        let mut input = runner.stdin.take();
+        if abort {
+            let i = input.as_mut().expect("stdin");
+            i.write_all(b"resume\nabort\n").expect("write");
+        } else {
+            input = None;
+        }
+        let end = Instant::now() + Duration::from_secs(20);
+        let code = loop {
+            if let Some(s) = runner.try_wait().expect("wait") {
+                break s.code();
+            }
+            assert!(Instant::now() < end, "it waited for the gateway");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(input);
+        assert_eq!(code, Some(3));
+        check_gone(&out);
     }
 }
 
 #[test]
 fn a_gateway_that_fails_says_why_without_its_secrets() {
-    let tmp = tempfile::tempdir().expect("dir");
-    let out = tmp.path();
+    let (_tmp, out) = place();
+    let out = out.as_path();
     let r = runner(out, "nothing").output().expect("run");
     assert_eq!(r.status.code(), Some(2));
     let text = String::from_utf8([r.stdout, r.stderr].concat()).expect("text");

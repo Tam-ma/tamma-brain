@@ -407,7 +407,7 @@ impl<'a> Inference<'a> {
         let name = reported
             .filter(|o| could.contains(o) || could.is_empty())
             .or(could.first().copied());
-        if name.map_or(true, |n| could != [n]) {
+        if name.is_none_or(|n| could != [n]) {
             self.out.unsure.push((stage.stage_id.clone(), seq));
         }
         let Some(name) = name else { return };

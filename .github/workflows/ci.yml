@@ -102,6 +102,43 @@ jobs:
           cd crates/tamma-brain-lite-worker && worker-build --release
       - name: Dry run, sandbox run and replays (docs/FLOW-RUNNER.md)
         run: scripts/test-flow-runner.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lite-worker
+          path: crates/tamma-brain-lite-worker/build
+          if-no-files-found: error
+          retention-days: 1
+
+  flow-runner-windows:
+    name: Lite flow runner on Windows
+    needs: flow-runner
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The same Worker build as on Linux: it has nothing of either system.
+      - uses: actions/download-artifact@v4
+        with:
+          name: lite-worker
+          path: lite worker
+      - name: cargo clippy
+        run: cargo clippy -p tamma-brain-flows --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test -p tamma-brain-flows
+      - name: Dry run, sandbox run and replays (docs/FLOW-RUNNER.md)
+        run: scripts/test-flow-runner.sh "lite worker"
 
   flow-store-env:
     name: Cell images and flow store settings

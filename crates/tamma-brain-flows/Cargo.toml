@@ -3,7 +3,8 @@ name = "tamma-brain-flows"
 description = "Lite playbook tooling: schema and catalog export, validation."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# `File::lock`.
+rust-version = "1.89"
 license.workspace = true
 publish.workspace = true
 
@@ -22,6 +23,12 @@ rand.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }
 tempfile.workspace = true
 jsonschema = { version = "0.33", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
 
 [dev-dependencies]
 tamma-brain-core = { workspace = true, features = ["sample-packs"] }

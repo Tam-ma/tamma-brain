@@ -8,7 +8,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{mpsc::Receiver, Arc},
+    sync::{
+        mpsc::{Receiver, TryRecvError},
+        Arc,
+    },
 };
 
 use serde::de::DeserializeOwned;
@@ -29,6 +32,7 @@ pub mod cli;
 pub mod gateway;
 pub mod replay;
 pub mod script;
+pub mod supervisor;
 
 use replay::RecordedRun;
 use script::{default_answer, receipt_for, Answer, Script, ABORT, CANCEL};
@@ -107,6 +111,23 @@ pub struct Control {
     pub input: Option<Receiver<String>>,
     /// Orders read but not yet carried out.
     pub queue: VecDeque<String>,
+}
+
+impl Control {
+    /// Before the run: keep the orders that came so far, and say whether there
+    /// is to be no run, because of an `abort` or because the input has closed.
+    pub fn ended(&mut self) -> bool {
+        let Some(input) = &self.input else {
+            return false;
+        };
+        loop {
+            match input.try_recv() {
+                Ok(line) if matches!(Command::parse(&line), Some(Command::Abort)) => return true,
+                Ok(line) => self.queue.push_back(line),
+                Err(e) => return e == TryRecvError::Disconnected,
+            }
+        }
+    }
 }
 
 enum Command {

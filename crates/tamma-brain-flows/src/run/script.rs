@@ -171,7 +171,7 @@ pub fn stages_named<'a>(pack: &'a CompiledPack, key: &str) -> Vec<&'a CompiledSt
     };
     pack.workflows
         .values()
-        .filter(|w| flow.map_or(true, |f| f == w.workflow_id))
+        .filter(|w| flow.is_none_or(|f| f == w.workflow_id))
         .flat_map(|w| &w.stages)
         .filter(|s| s.stage_id == stage)
         .collect()

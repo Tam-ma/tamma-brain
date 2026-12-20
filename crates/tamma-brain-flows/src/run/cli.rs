@@ -21,7 +21,7 @@ use super::{
     replay::{compare, Recording},
     run,
     script::{stages_named, Script},
-    stage_list, Control, Mode, Options, Stop, DEFAULT_MAX_STEPS,
+    stage_list, supervisor, Control, Mode, Options, Stop, DEFAULT_MAX_STEPS,
 };
 use crate::{folder_pack_files, release, requires};
 
@@ -232,6 +232,9 @@ fn print(v: &Value) -> Result<(), Stop> {
 
 /// Returns the exit code.
 pub fn main(args: &[String]) -> u8 {
+    if let Some(code) = supervisor::main(args) {
+        return code;
+    }
     let Some((mode, a)) = parse(args) else {
         eprintln!("{USAGE}");
         let mut v = envelope(None, ENGINE_VERSION);
@@ -273,6 +276,8 @@ pub fn main(args: &[String]) -> u8 {
 
 /// Run it; how many differences a replay found.
 fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
+    // From the beginning: the caller can end while the gateway starts.
+    let mut control = control(a);
     let root = a.root.clone().unwrap_or_else(|| ".".into());
     if engine > ENGINE_VERSION {
         return Err(usage(format!("this build has engine {ENGINE_VERSION}")));
@@ -328,9 +333,13 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let wrangler = a.wrangler.as_deref().unwrap_or(WRANGLER);
     let gateway_failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
     let vars = keys.vars((engine < ENGINE_VERSION).then_some(engine));
-    let gateway = Workerd::start(&worker, wrangler, &vars, &objects).map_err(gateway_failed)?;
+    let mut stop = || control.ended();
+    let gateway = Workerd::start(&worker, wrangler, &vars, &objects, &mut stop)?;
     let mut seat = Seat::register(&gateway, &keys.seat)
         .map_err(|e| gateway_failed(format!("{e}\n{}", gateway.log())))?;
+    if control.ended() {
+        return Err(Stop::Aborted);
+    }
 
     let options = Options {
         mode,
@@ -338,7 +347,7 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
         workflow: &workflow,
         issue,
         script,
-        control: control(a),
+        control,
         engine,
         max_steps: a.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
     };
