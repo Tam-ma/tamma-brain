@@ -8,10 +8,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        mpsc::{Receiver, TryRecvError},
-        Arc,
-    },
+    sync::{mpsc::Receiver, Arc},
 };
 
 use serde::de::DeserializeOwned;
@@ -113,21 +110,9 @@ pub struct Control {
     pub queue: VecDeque<String>,
 }
 
-impl Control {
-    /// Before the run: keep the orders that came so far, and say whether there
-    /// is to be no run, because of an `abort` or because the input has closed.
-    pub fn ended(&mut self) -> bool {
-        let Some(input) = &self.input else {
-            return false;
-        };
-        loop {
-            match input.try_recv() {
-                Ok(line) if matches!(Command::parse(&line), Some(Command::Abort)) => return true,
-                Ok(line) => self.queue.push_back(line),
-                Err(e) => return e == TryRecvError::Disconnected,
-            }
-        }
-    }
+/// Whether a control line says to stop.
+pub fn is_abort(line: &str) -> bool {
+    matches!(Command::parse(line), Some(Command::Abort))
 }
 
 enum Command {
@@ -516,7 +501,7 @@ impl Runner<'_> {
     }
 
     fn take_order(&mut self, line: String) -> Result<(), Stop> {
-        if matches!(Command::parse(&line), Some(Command::Abort)) {
+        if is_abort(&line) {
             return Err(Stop::Aborted);
         }
         self.control.queue.push_back(line);

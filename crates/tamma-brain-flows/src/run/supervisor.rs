@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// `run <SUPERVISE> <dir> <wrangler words>`; not for people.
+/// `run <SUPERVISE> <wrangler words>`; not for people.
 pub const SUPERVISE: &str = "local-supervisor";
 pub const COMMANDS: &str = "local-commands";
 /// What wrangler wrote.
@@ -25,11 +25,12 @@ pub const STOPPED: &str = "stopped";
 /// The objects to store, one `<file> <bucket>/<key>` per line.
 pub const OBJECTS: &str = "objects";
 
-/// Start the supervisor of `dir`. It does nothing until it gets a first line,
-/// which says the files are there.
-pub fn command(dir: &Path, wrangler: &[String]) -> std::io::Result<Command> {
+/// The supervisor of a new run.
+pub fn command(wrangler: &[String]) -> std::io::Result<Command> {
     let mut c = Command::new(std::env::current_exe()?);
-    c.args(["run", SUPERVISE]).arg(dir).args(wrangler);
+    c.args(["run", SUPERVISE]).args(wrangler);
+    // Windows does not delete a directory someone is in.
+    c.current_dir(std::env::temp_dir());
     apart(&mut c);
     Ok(c)
 }
@@ -48,20 +49,79 @@ fn apart(c: &mut Command) {
 /// Run as one of the two, if `args` say so.
 pub fn main(args: &[String]) -> Option<u8> {
     let (cmd, rest) = args.split_first()?;
-    match (cmd.as_str(), rest.split_first()) {
-        (SUPERVISE, Some((dir, wrangler))) => supervise(Path::new(dir), wrangler),
-        (COMMANDS, Some(_)) => commands(rest),
-        _ => return None,
+    match cmd.as_str() {
+        SUPERVISE => Some(u8::from(!supervise(rest))),
+        COMMANDS => {
+            commands(rest);
+            Some(0)
+        }
+        _ => None,
     }
-    Some(0)
 }
 
-fn supervise(dir: &Path, wrangler: &[String]) {
+/// A resolved path without the `\\?\` Windows puts before it, which Node does
+/// not take.
+pub fn plain(p: PathBuf) -> PathBuf {
+    let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}").into(),
+        None => rest.into(),
+    }
+}
+
+/// The run's directory, which only this process deletes.
+fn own_dir() -> std::io::Result<PathBuf> {
+    let mut b = tempfile::Builder::new();
+    b.prefix("tamma-flow-runner-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = plain(b.tempdir()?.keep().canonicalize()?);
+    // npx on Windows wants `npm` to be there.
+    for d in ["tmp", "home/Local", "home/Roaming/npm"] {
+        fs::create_dir_all(dir.join(d))?;
+    }
+    Ok(dir)
+}
+
+/// Everything wrangler keeps for itself goes into `dir`, and it finds nothing
+/// from outside: no sign-in and no npm settings.
+fn at_home(c: &mut Command, dir: &Path) {
+    let (home, tmp) = (dir.join("home"), dir.join("tmp"));
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        c.env(name, &tmp);
+    }
+    if cfg!(windows) {
+        c.env("USERPROFILE", &home)
+            .env("APPDATA", home.join("Roaming"))
+            .env("LOCALAPPDATA", home.join("Local"));
+    }
+    c.current_dir(dir)
+        .env("HOME", home)
+        .env("CI", "1")
+        .env("NO_COLOR", "1")
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("WRANGLER_HIDE_BANNER", "true")
+        .env("WRANGLER_LOG_PATH", dir.join("logs"));
+}
+
+/// Says the directory it made on stdout; the first line it gets back says that
+/// the files are there. Whether the directory was deleted.
+fn supervise(wrangler: &[String]) -> bool {
     #[cfg(unix)]
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let Ok(dir) = own_dir() else {
+        return false;
+    };
+    // If nobody reads it, stdin has ended too.
+    let _ = writeln!(std::io::stdout(), "{}", dir.display());
     let mut input = std::io::stdin().lock();
     let go = input.read_line(&mut String::new()).is_ok_and(|n| n > 0);
-    let group = go.then(|| Group::start(dir, wrangler));
+    let group = go.then(|| Group::start(&dir, wrangler));
     if let Some(Err(e)) = &group {
         let _ = fs::write(dir.join(LOG), format!("{e}\n"));
         let _ = fs::write(dir.join(STOPPED), "");
@@ -71,11 +131,18 @@ fn supervise(dir: &Path, wrangler: &[String]) {
     if let Some(Ok(g)) = group {
         g.end();
     }
-    // What was just ended can still be writing, or hold a file open.
-    let until = Instant::now() + Duration::from_secs(8);
-    while fs::remove_dir_all(dir).is_err() && dir.exists() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
+    // What was just ended can still be writing, and on Windows a virus scanner
+    // can hold a file for a while.
+    let until = Instant::now() + Duration::from_secs(600);
+    let mut pause = Duration::from_millis(20);
+    while fs::remove_dir_all(&dir).is_err() && dir.exists() {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(5));
     }
+    true
 }
 
 /// [`COMMANDS`] and everything started from it.
@@ -98,10 +165,10 @@ impl Group {
         let mut c = Command::new(std::env::current_exe().map_err(text)?);
         c.args(["run", COMMANDS])
             .args(wrangler)
-            .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(log.try_clone().map_err(text)?)
             .stderr(log);
+        at_home(&mut c, dir);
         #[cfg(unix)]
         apart(&mut c);
         let first = c.spawn().map_err(text)?;

@@ -6,11 +6,17 @@
 //! environment, so it finds no account to use.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -174,6 +180,8 @@ pub struct Workerd {
     secrets: Vec<String>,
     base: String,
     http: reqwest::blocking::Client,
+    stop: Arc<AtomicBool>,
+    starting: Cell<bool>,
 }
 
 /// The vars that are secrets: given to the Worker as secrets, so wrangler does
@@ -184,19 +192,26 @@ const SECRETS: &[&str] = &["TOKEN_KEYS", "WATERMARK_KEY", "ADMIN_TOKEN_SHA256"];
 /// out, an account's credentials above all.
 fn keeps(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    n.starts_with("NPM_CONFIG_")
-        || n.starts_with("LC_")
-        || matches!(
-            n.as_str(),
-            "PATH"
-                | "TMPDIR"
-                | "LANG"
-                | "TERM"
-                | "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "NO_PROXY"
-                | "NODE_EXTRA_CA_CERTS"
-        )
+    matches!(
+        n.as_str(),
+        "PATH"
+            | "TMPDIR"
+            | "LANG"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "TERM"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "NODE_EXTRA_CA_CERTS"
+            // Where npm gets packages. Not all it can be told: `node_options`
+            // would reach wrangler.
+            | "NPM_CONFIG_CACHE"
+            | "NPM_CONFIG_REGISTRY"
+            | "NPM_CONFIG_CAFILE"
+            | "NPM_CONFIG_OFFLINE"
+            | "NPM_CONFIG_PREFER_OFFLINE"
+    )
         // Where Windows keeps itself; programs do not start without them.
         || (cfg!(windows)
             && matches!(
@@ -216,37 +231,22 @@ fn keeps(name: &str) -> bool {
             ))
 }
 
-/// `wrangler` with no way to an account: an empty home, where it finds no
-/// sign-in. `npx` keeps its cache, so it can work offline.
-fn offline(cmd: &mut Command, dir: &Path) {
+/// Only what wrangler may see of this process's environment. The supervisor
+/// adds an empty home, where wrangler finds no sign-in and npm no settings.
+/// `npx` keeps its cache, so it can work offline.
+fn offline(cmd: &mut Command) {
     cmd.env_clear();
     cmd.envs(std::env::vars_os().filter(|(k, _)| keeps(&k.to_string_lossy())));
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let own = var(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let cache = match var("LOCALAPPDATA").filter(|_| cfg!(windows)) {
-        Some(d) => Some(d.join("npm-cache")),
-        None => own.as_ref().map(|h| h.join(".npm")),
+    if var("npm_config_cache").is_some() || var("NPM_CONFIG_CACHE").is_some() {
+        return;
+    }
+    let cache = if cfg!(windows) {
+        var("LOCALAPPDATA").map(|d| d.join("npm-cache"))
+    } else {
+        var("HOME").map(|d| d.join(".npm"))
     };
-    let config = own.map(|h| h.join(".npmrc"));
-    for (name, file) in [("cache", cache), ("userconfig", config)] {
-        let lower = format!("npm_config_{name}");
-        let set = var(&lower).or_else(|| var(&lower.to_uppercase()));
-        if let (None, Some(file)) = (set, file) {
-            cmd.env(lower, file);
-        }
-    }
-    let home = dir.join("home");
-    if cfg!(windows) {
-        cmd.env("USERPROFILE", &home)
-            .env("APPDATA", home.join("Roaming"))
-            .env("LOCALAPPDATA", home.join("Local"));
-    }
-    cmd.env("HOME", home)
-        .env("CI", "1")
-        .env("NO_COLOR", "1")
-        .env("WRANGLER_SEND_METRICS", "false")
-        .env("WRANGLER_HIDE_BANNER", "true")
-        .env("WRANGLER_LOG_PATH", dir.join("logs"));
+    cmd.envs(cache.map(|d| ("npm_config_cache", d)));
 }
 
 /// Take every secret, and any start of one that is long enough to matter, out
@@ -279,18 +279,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const BUILD_WORKER: &str =
     "build the Worker first: (cd crates/tamma-brain-lite-worker && worker-build --release)";
 
-/// A resolved path without the `\\?\` Windows puts before it, which Node does
-/// not take.
-fn plain(p: PathBuf) -> PathBuf {
-    let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
-        return p;
-    };
-    match rest.strip_prefix(r"UNC\") {
-        Some(share) => format!(r"\\{share}").into(),
-        None => rest.into(),
-    }
-}
-
 /// `--wrangler` as words: split at spaces, except between double quotes.
 fn words(command: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -320,7 +308,7 @@ fn built_worker(worker: &Path) -> Result<PathBuf, String> {
     let main = worker.join("index.js");
     let found = main.canonicalize();
     let main = found.map_err(|_| format!("{} not found; {BUILD_WORKER}", main.display()))?;
-    let main = plain(main);
+    let main = supervisor::plain(main);
     let about = fs::read(worker.join("package.json")).unwrap_or_default();
     let about: Value = serde_json::from_slice(&about).unwrap_or_default();
     let version = about["version"].as_str().unwrap_or("unknown");
@@ -376,25 +364,34 @@ fn ready_on(log: &str) -> Option<String> {
 }
 
 impl Workerd {
-    /// `worker` is the built Worker (`worker-build --release`). `stop` is asked
-    /// all the while whether to give up.
+    /// `worker` is the built Worker (`worker-build --release`). Once `stop` is
+    /// set, this gives up at once, and so does every request until
+    /// [`Self::started`].
     pub fn start(
         worker: &Path,
         wrangler: &str,
         vars: &Value,
         objects: &[(String, Vec<u8>)],
-        stop: &mut dyn FnMut() -> bool,
+        stop: Arc<AtomicBool>,
     ) -> Result<Self, Stop> {
         let failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
-        let mut gateway = Self::spawn(worker, wrangler, vars, objects).map_err(failed)?;
+        let mut gateway = Self::spawn(worker, wrangler, vars, objects, stop).map_err(failed)?;
         let until = Instant::now() + START_TIMEOUT;
-        while !gateway.ready(until).map_err(failed)? {
-            if stop() {
+        loop {
+            let ready = gateway.ready(until);
+            if gateway.stop.load(Ordering::SeqCst) {
                 return Err(Stop::Aborted);
+            }
+            if ready.map_err(failed)? {
+                return Ok(gateway);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(gateway)
+    }
+
+    /// The run begins: from here on it is the run that is stopped.
+    pub fn started(&self) {
+        self.starting.set(false);
     }
 
     fn spawn(
@@ -402,43 +399,41 @@ impl Workerd {
         wrangler: &str,
         vars: &Value,
         objects: &[(String, Vec<u8>)],
+        stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("local gateway: {e}");
         let main = built_worker(worker)?;
         let wrangler = words(wrangler)?;
-        let mut private = tempfile::Builder::new();
-        private.prefix("tamma-flow-runner-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            private.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let tmp = private.tempdir().map_err(io)?;
-        let dir = plain(tmp.path().canonicalize().map_err(io)?);
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
 
-        // The supervisor comes first: from here on it cleans up.
-        let mut c = supervisor::command(&dir, &wrangler).map_err(io)?;
-        offline(&mut c, &dir);
-        // Not in `dir`: Windows does not delete a directory someone is in.
-        if let Some(parent) = dir.parent() {
-            c.current_dir(parent);
-        }
+        // The supervisor makes the directory, so that there is none without
+        // someone to delete it.
+        let mut c = supervisor::command(&wrangler).map_err(io)?;
+        offline(&mut c);
         c.stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let child = c.spawn().map_err(io)?;
-        let _ = tmp.keep();
         let mut gateway = Self {
-            child,
-            dir,
+            child: c.spawn().map_err(io)?,
+            dir: PathBuf::new(),
             secrets: Vec::new(),
             base: String::new(),
-            http: reqwest::blocking::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| e.to_string())?,
+            http,
+            stop,
+            starting: Cell::new(true),
+        };
+        let mut line = String::new();
+        if let Some(out) = gateway.child.stdout.take() {
+            BufReader::new(out).read_line(&mut line).map_err(io)?;
+        }
+        gateway.dir = match line.strip_suffix('\n') {
+            Some(dir) if !dir.is_empty() => dir.into(),
+            _ => return Err("local gateway: no directory for the run".into()),
         };
         gateway.prepare(&main, vars, objects).map_err(io)?;
         Ok(gateway)
@@ -483,16 +478,6 @@ impl Workerd {
             &self.dir.join("wrangler.json"),
             config.to_string().as_bytes(),
         )?;
-        let mut home = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut home, 0o700);
-        home.recursive(true);
-        // npx on Windows wants `Roaming/npm` to be there.
-        for d in ["home", "home/Local", "home/Roaming/npm"] {
-            if d == "home" || cfg!(windows) {
-                home.create(self.dir.join(d))?;
-            }
-        }
         match &mut self.child.stdin {
             Some(i) => i.write_all(b"go\n"),
             None => Ok(()),
@@ -518,12 +503,12 @@ impl Workerd {
         let log = fs::read(self.dir.join(supervisor::LOG)).unwrap_or_default();
         if let Some(base) = ready_on(&String::from_utf8_lossy(&log)) {
             let health = self.http.get(format!("{base}/healthz"));
-            let health = health.timeout(Duration::from_secs(5)).send();
-            if health.is_ok_and(|r| r.status() == 200) {
-                let flows = self.http.get(format!("{base}{LITE_FLOWS_PATH}")).send();
+            let health = self.send(health);
+            if health.is_ok_and(|r| r.0 == 200) {
+                let flows = self.send(self.http.get(format!("{base}{LITE_FLOWS_PATH}")));
                 self.base = base;
-                return match flows.map(|r| r.status()) {
-                    Ok(s) if s == 200 => Ok(true),
+                return match flows {
+                    Ok((200, _)) => Ok(true),
                     _ => Err(format!(
                         "the local gateway does not read the pack:\n{}",
                         self.log()
@@ -535,6 +520,28 @@ impl Workerd {
             return Err(format!("the local gateway did not start:\n{}", self.log()));
         }
         Ok(false)
+    }
+
+    /// Status and body.
+    fn send(&self, r: reqwest::blocking::RequestBuilder) -> Result<(u16, Vec<u8>), String> {
+        let work = move || {
+            let r = r.send().map_err(|e| format!("local gateway: {e}"))?;
+            let status = r.status().as_u16();
+            let bytes = r.bytes().map_err(|e| format!("local gateway: {e}"))?;
+            Ok((status, bytes.to_vec()))
+        };
+        if !self.starting.get() {
+            return work();
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(work()));
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => return r,
+                Err(RecvTimeoutError::Timeout) if !self.stop.load(Ordering::SeqCst) => {}
+                Err(_) => return Err("local gateway: stopped".into()),
+            }
+        }
     }
 }
 
@@ -549,12 +556,7 @@ impl Gateway for Workerd {
         for (k, v) in headers {
             r = r.header(k, v);
         }
-        let r = r
-            .body(body.to_vec())
-            .send()
-            .map_err(|e| format!("local gateway: {e}"))?;
-        let status = r.status().as_u16();
-        let bytes = r.bytes().map_err(|e| format!("local gateway: {e}"))?;
+        let (status, bytes) = self.send(r.body(body.to_vec()))?;
         Ok((
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -566,9 +568,15 @@ impl Drop for Workerd {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
         let until = Instant::now() + Duration::from_secs(10);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
+        while Instant::now() < until {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(Some(s)) if s.success() => return,
+                _ => break,
+            }
         }
+        // It goes on trying without this process.
+        eprintln!("{} is not deleted yet", self.dir.display());
     }
 }
 
@@ -587,7 +595,7 @@ mod tests {
 
     #[test]
     fn paths_and_the_wrangler_command_can_be_windows_ones() {
-        let is = |a: &str, b: &str| assert_eq!(plain(a.into()), PathBuf::from(b));
+        let is = |a: &str, b: &str| assert_eq!(supervisor::plain(a.into()), PathBuf::from(b));
         is(r"\\?\C:\a b\index.js", r"C:\a b\index.js");
         is(r"\\?\UNC\host\share\x", r"\\host\share\x");
         is("/a/b", "/a/b");
@@ -624,6 +632,9 @@ mod tests {
             "XDG_CONFIG_HOME",
             "NODE_OPTIONS",
             "GITHUB_TOKEN",
+            "NPM_CONFIG_NODE_OPTIONS",
+            "npm_config_userconfig",
+            "NPM_CONFIG__AUTH",
         ] {
             assert!(!keeps(name), "{name}");
         }

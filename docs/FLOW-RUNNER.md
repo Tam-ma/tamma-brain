@@ -16,7 +16,8 @@ environment variables they need, so no Cloudflare login or token reaches them.
 The run's files are readable only by you, and its keys are taken out of error
 messages. Nothing is left behind when it ends, even when it is killed: a second
 process of this program waits for that, stops everything wrangler started and
-deletes the run's directory.
+deletes the run's directory. npm reads no `.npmrc` of yours; for another registry
+set `NPM_CONFIG_REGISTRY` (and `NPM_CONFIG_CAFILE`).
 `--wrangler` is a command you choose, and it is trusted: the runner cannot say
 what another program does.
 

@@ -11,7 +11,8 @@ use std::{
 use tamma_brain_core::sample;
 
 /// Records how it was called, and hangs at the command that holds `stop`, with
-/// a process of its own that keeps writing, as workerd is to wrangler.
+/// a process of its own, as workerd is to wrangler. At `serve:<path>` it serves,
+/// but never answers a request for that path.
 const FAKE: &str = r#"
 const fs = require("fs");
 const [out, stop, ...args] = process.argv.slice(2);
@@ -28,11 +29,21 @@ const look = (dir) => {
 };
 look(".");
 fs.writeFileSync(`${out}/cwd`, process.cwd());
+fs.writeFileSync(`${out}/tmp`, require("os").tmpdir());
 fs.copyFileSync(".dev.vars", `${out}/secrets`);
-if (call.includes(stop)) {
-  const beat = `setInterval(() => require("fs").appendFileSync(process.argv[1], "."), 50)`;
-  require("child_process").spawn(process.execPath, ["-e", beat, `${out}/beats`], { stdio: "ignore" });
+fs.writeFileSync(`${process.env.TMPDIR}/left`, "");
+const hang = () => {
+  const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  c.on("spawn", () => {
+    fs.writeFileSync(`${out}/pids.new`, `${process.pid} ${c.pid}`);
+    fs.renameSync(`${out}/pids.new`, `${out}/pids`);
+  });
   setInterval(() => {}, 1000);
+};
+if (call.includes(stop)) hang();
+else if (args[0] === "dev" && stop.startsWith("serve:")) {
+  const server = require("http").createServer((q, r) => (q.url === stop.slice(6) ? hang() : r.end("{}")));
+  server.listen(0, "127.0.0.1", () => console.log(`Ready on http://127.0.0.1:${server.address().port}`));
 } else if (args[0] === "dev") {
   const vars = fs.readFileSync(".dev.vars", "utf8");
   console.log(vars + vars.split("\n").map((l) => l.slice(0, 40)).join("\n"));
@@ -114,19 +125,26 @@ fn check_calls(out: &Path, count: usize) {
 /// Wait until the fake wrangler hangs at `stop`.
 fn start(c: &mut Command, out: &Path) -> Child {
     let child = c.stdout(Stdio::null()).spawn().expect("runner");
-    until("wrangler did not start", || out.join("beats").exists());
+    until("wrangler did not start", || out.join("pids").exists());
     child
 }
 
 /// Neither wrangler, nor what it started, nor the run's directory is left.
 fn check_gone(out: &Path) {
-    let beats = || fs::metadata(out.join("beats")).expect("beats").len();
-    until("what wrangler started outlived the runner", || {
-        let before = beats();
-        std::thread::sleep(Duration::from_millis(500));
-        beats() == before
-    });
+    let pids = read(out, "pids");
+    assert_eq!(pids.split(' ').count(), 2, "{pids}");
+    for pid in pids.split(' ') {
+        until("a process outlived the runner", || {
+            let alive = Command::new("node")
+                .args(["-e", "process.kill(+process.argv[1], 0)", pid])
+                .stderr(Stdio::null())
+                .status();
+            !alive.expect("node").success()
+        });
+    }
     let dir = read(out, "cwd");
+    // Where wrangler keeps its own temporary files is inside it.
+    assert!(read(out, "tmp").starts_with(&dir));
     until("the run's directory was left", || !Path::new(&dir).exists());
 }
 
@@ -146,9 +164,17 @@ fn killing_the_runner_at_any_point_leaves_nothing_behind() {
 /// `abort`, does not wait for it.
 #[test]
 fn the_control_input_counts_while_the_gateway_starts() {
-    for abort in [false, true] {
+    let register = "serve:/v1/devices/register";
+    for (abort, stop) in [
+        (false, "dev"),
+        (true, "dev"),
+        (true, "serve:/healthz"),
+        (true, "serve:/v1/lite/flows"),
+        (false, register),
+        (true, register),
+    ] {
         let (_tmp, out) = place();
-        let mut c = runner(&out, "dev");
+        let mut c = runner(&out, stop);
         let mut runner = start(c.arg("--control").stdin(Stdio::piped()), &out);
         let mut input = runner.stdin.take();
         if abort {
@@ -157,18 +183,30 @@ fn the_control_input_counts_while_the_gateway_starts() {
         } else {
             input = None;
         }
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + Duration::from_secs(10);
         let code = loop {
             if let Some(s) = runner.try_wait().expect("wait") {
                 break s.code();
             }
-            assert!(Instant::now() < end, "it waited for the gateway");
+            assert!(Instant::now() < end, "it waited for the gateway: {stop}");
             std::thread::sleep(Duration::from_millis(50));
         };
         drop(input);
         assert_eq!(code, Some(3));
         check_gone(&out);
     }
+}
+
+/// The supervisor deletes only the directory it made itself.
+#[test]
+fn the_supervisor_takes_no_directory() {
+    let (_tmp, out) = place();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"));
+    c.args(["run", "local-supervisor"]).arg(&out);
+    let said = c.stdin(Stdio::null()).output().expect("run");
+    let dir = String::from_utf8(said.stdout).expect("text");
+    assert!(said.status.success() && dir.contains("tamma-flow-runner-"));
+    assert!(out.exists() && !Path::new(dir.trim_end()).exists());
 }
 
 #[test]
