@@ -23,6 +23,29 @@ what another program does.
 
 ## Set up
 
+It runs on macOS, Linux and Windows. Node is needed for wrangler, which `npx`
+downloads once. After that it works offline.
+
+### Without this repository
+
+Each [release](https://github.com/Tam-ma/tamma-brain/releases) named
+`flow-runner-<commit>` has one archive per system: macOS (Apple silicon and
+Intel), Linux and Windows (both x64). Inside are the program, the Worker it
+starts, and `COMMIT`:
+
+```sh
+tar -xzf tamma-flow-runner-aarch64-apple-darwin.tar.gz
+cd tamma-flow-runner-aarch64-apple-darwin
+./tamma-brain-flows run dry-run --worker lite-worker --definition my-pack.json --workflow <id>
+```
+
+`SHA256SUMS` has the checksums, and `gh attestation verify <archive> --repo
+Tam-ma/tamma-brain` shows that this repository's CI built it. The programs are
+not signed for macOS or Windows. A new release is made when the runner or the
+Worker changes on `main`. Use the program and the Worker of the same archive.
+
+### From source
+
 ```sh
 cargo install worker-build --version 0.9.0 --locked
 rustup target add wasm32-unknown-unknown
@@ -30,8 +53,7 @@ rustup target add wasm32-unknown-unknown
 cargo build -p tamma-brain-flows
 ```
 
-Node is needed for wrangler, which `npx` downloads once. After that it works
-offline. macOS, Linux and Windows. Build the Worker again after changing the engine:
+Build the Worker again after changing the engine:
 a missing Worker, one of another version, or one older than the source beside it
 is refused with exit code 2.
 
