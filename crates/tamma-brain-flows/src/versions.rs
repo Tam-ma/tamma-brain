@@ -446,7 +446,7 @@ pub fn check(base: &[PackFile], head: &[PackFile]) -> Vec<Finding> {
             for w in new.file.doc["workflows"].as_array().into_iter().flatten() {
                 if w.get("changelog")
                     .and_then(Value::as_str)
-                    .map_or(true, str::is_empty)
+                    .is_none_or(str::is_empty)
                 {
                     out.push(finding(
                         "changelog-missing",
@@ -478,7 +478,7 @@ pub fn check(base: &[PackFile], head: &[PackFile]) -> Vec<Finding> {
                 if nj
                     .get("changelog")
                     .and_then(Value::as_str)
-                    .map_or(true, str::is_empty)
+                    .is_none_or(str::is_empty)
                 {
                     out.push(finding(
                         "changelog-missing",
@@ -514,7 +514,7 @@ pub fn check(base: &[PackFile], head: &[PackFile]) -> Vec<Finding> {
             if nj
                 .get("changelog")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
                 || nj.get("changelog") == oj.get("changelog")
             {
                 out.push(finding(

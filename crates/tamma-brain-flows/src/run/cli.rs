@@ -3,7 +3,10 @@
 use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
 };
 
 use serde_json::{json, Value};
@@ -18,10 +21,11 @@ use tamma_brain_protocol::IssueContext;
 use super::{
     envelope,
     gateway::{Keys, Seat, Workerd, WRANGLER},
+    is_abort,
     replay::{compare, Recording},
     run,
     script::{stages_named, Script},
-    stage_list, Control, Mode, Options, Stop, DEFAULT_MAX_STEPS,
+    stage_list, supervisor, Control, Mode, Options, Stop, DEFAULT_MAX_STEPS,
 };
 use crate::{folder_pack_files, release, requires};
 
@@ -202,8 +206,9 @@ fn issue(path: Option<&Path>) -> Result<IssueContext, Stop> {
 }
 
 /// Control lines from stdin; `None` when it is not asked for, so that a
-/// caller's stdin is left alone.
-fn control(a: &Args) -> Control {
+/// caller's stdin is left alone. `stop` is set by an `abort` or the end of
+/// stdin as soon as it is read.
+fn control(a: &Args, stop: &Arc<AtomicBool>) -> Control {
     let mut c = Control {
         breakpoints: a.breaks.iter().cloned().collect(),
         step: a.step,
@@ -211,12 +216,17 @@ fn control(a: &Args) -> Control {
     };
     if a.control || a.step || !a.breaks.is_empty() {
         let (tx, rx) = mpsc::channel();
+        let stop = stop.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if is_abort(&line) {
+                    stop.store(true, Ordering::SeqCst);
+                }
                 if !line.trim().is_empty() && tx.send(line).is_err() {
                     break;
                 }
             }
+            stop.store(true, Ordering::SeqCst);
         });
         c.input = Some(rx);
     }
@@ -232,6 +242,9 @@ fn print(v: &Value) -> Result<(), Stop> {
 
 /// Returns the exit code.
 pub fn main(args: &[String]) -> u8 {
+    if let Some(code) = supervisor::main(args) {
+        return code;
+    }
     let Some((mode, a)) = parse(args) else {
         eprintln!("{USAGE}");
         let mut v = envelope(None, ENGINE_VERSION);
@@ -273,6 +286,9 @@ pub fn main(args: &[String]) -> u8 {
 
 /// Run it; how many differences a replay found.
 fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
+    // From the beginning: the caller can end while the gateway starts.
+    let stop = Arc::new(AtomicBool::new(false));
+    let control = control(a, &stop);
     let root = a.root.clone().unwrap_or_else(|| ".".into());
     if engine > ENGINE_VERSION {
         return Err(usage(format!("this build has engine {ENGINE_VERSION}")));
@@ -328,9 +344,13 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let wrangler = a.wrangler.as_deref().unwrap_or(WRANGLER);
     let gateway_failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
     let vars = keys.vars((engine < ENGINE_VERSION).then_some(engine));
-    let gateway = Workerd::start(&worker, wrangler, &vars, &objects).map_err(gateway_failed)?;
-    let mut seat = Seat::register(&gateway, &keys.seat)
-        .map_err(|e| gateway_failed(format!("{e}\n{}", gateway.log())))?;
+    let gateway = Workerd::start(&worker, wrangler, &vars, &objects, stop.clone())?;
+    let seat = Seat::register(&gateway, &keys.seat);
+    if stop.load(Ordering::SeqCst) {
+        return Err(Stop::Aborted);
+    }
+    gateway.started();
+    let mut seat = seat.map_err(|e| gateway_failed(format!("{e}\n{}", gateway.log())))?;
 
     let options = Options {
         mode,
@@ -338,7 +358,7 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
         workflow: &workflow,
         issue,
         script,
-        control: control(a),
+        control,
         engine,
         max_steps: a.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
     };

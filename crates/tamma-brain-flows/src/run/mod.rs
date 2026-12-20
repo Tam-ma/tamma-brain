@@ -29,6 +29,7 @@ pub mod cli;
 pub mod gateway;
 pub mod replay;
 pub mod script;
+pub mod supervisor;
 
 use replay::RecordedRun;
 use script::{default_answer, receipt_for, Answer, Script, ABORT, CANCEL};
@@ -107,6 +108,11 @@ pub struct Control {
     pub input: Option<Receiver<String>>,
     /// Orders read but not yet carried out.
     pub queue: VecDeque<String>,
+}
+
+/// Whether a control line says to stop.
+pub fn is_abort(line: &str) -> bool {
+    matches!(Command::parse(line), Some(Command::Abort))
 }
 
 enum Command {
@@ -495,7 +501,7 @@ impl Runner<'_> {
     }
 
     fn take_order(&mut self, line: String) -> Result<(), Stop> {
-        if matches!(Command::parse(&line), Some(Command::Abort)) {
+        if is_abort(&line) {
             return Err(Stop::Aborted);
         }
         self.control.queue.push_back(line);

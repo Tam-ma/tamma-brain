@@ -2,19 +2,16 @@
 # Run the sample playbooks through `tamma-brain-flows run` on the real Lite Worker
 # in workerd, on this computer only (docs/FLOW-RUNNER.md).
 #
-#   scripts/test-flow-runner.sh
+#   scripts/test-flow-runner.sh [<the built Worker>]
 #
 # Needs the built Worker: (cd crates/tamma-brain-lite-worker && worker-build --release)
+# On Windows it runs in Git Bash.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+worker=${1:-crates/tamma-brain-lite-worker/build}
 cargo build -q -p tamma-brain-flows
 bin=${CARGO_TARGET_DIR:-target}/debug/tamma-brain-flows
-# The runs below start together. On an empty npm cache they would all install
-# wrangler at once, and one could start a binary another is still writing.
-wrangler=$(sed -n 's/^pub const WRANGLER: &str = "\(.*\)";$/\1/p' crates/tamma-brain-flows/src/run/gateway.rs)
-[ -n "$wrangler" ] || { echo "FAIL: no WRANGLER in gateway.rs" >&2; exit 1; }
-$wrangler --version >/dev/null </dev/null
 packs=crates/tamma-brain-core/tests/sample-packs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -22,9 +19,11 @@ die() { echo "FAIL: $*" >&2; exit 1; }
 # run <name> <expected exit code> <args...>
 run() {
   local name=$1 want=$2 got=0; shift 2
-  "$bin" run "$@" >"$tmp/$name.jsonl" </dev/null || got=$?
+  "$bin" run "$@" --worker "$worker" >"$tmp/$name.jsonl" || got=$?
   [ "$got" = "$want" ] || { tail -3 "$tmp/$name.jsonl"; die "$name: exit $got, not $want"; }
 }
+# The same, and leaves <name>.end, however it went.
+run_to_end() { local ok=0; (run "$@") || ok=1; : >"$tmp/$1.end"; return $ok; }
 # has <name> <jq condition on the array of lines>
 has() { jq -es "$2" "$tmp/$1.jsonl" >/dev/null || { tail -3 "$tmp/$1.jsonl"; die "$1: $2"; }; }
 
@@ -49,7 +48,10 @@ sandbox() {
   echo "ok: sandbox run"
 }
 aborted() {
-  run aborted 3 dry-run --packs "$packs" --definition sample@1.1.0 --workflow sample-quick --engine 1 --break mend
+  # The input closes once the run has paused, which aborts it.
+  : >"$tmp/aborted.jsonl"
+  until grep -q stage.paused "$tmp/aborted.jsonl" || [ -e "$tmp/aborted.end" ]; do sleep 0.2; done |
+    run_to_end aborted 3 dry-run --packs "$packs" --definition sample@1.1.0 --workflow sample-quick --engine 1 --break mend
   has aborted 'any(.[]; .type == "stage.paused" and .stage_id == "mend") and .[-1].reason_code == "cancelled"'
   has aborted 'all(.[]; .engine == 1)'
   echo "ok: an older engine, a breakpoint, and an abort"
