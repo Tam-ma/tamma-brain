@@ -723,6 +723,15 @@ async fn admin_cell_api_is_authenticated_and_validated() {
     // The cells have the flows, so the gateway has no packs.
     let packs = t.h.admin(Method::GET, "/v1/admin/packs", None).await;
     assert_eq!(packs.body["packs"], json!([]));
+    for (path, body) in [
+        ("publish", json!({})),
+        ("activate", json!({"pack_version": "reference@1.0.0"})),
+        ("retire", json!({"pack_version": "reference@1.0.0"})),
+    ] {
+        let path = format!("/v1/admin/packs/{path}");
+        let r = t.h.admin(Method::POST, &path, Some(body)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.body);
+    }
 }
 
 #[tokio::test]

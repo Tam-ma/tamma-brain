@@ -40,6 +40,18 @@ fn validation_failed(e: CoreError) -> ApiError {
     }
 }
 
+/// Only the pack engine runs packs. With Elsa cells a change here would
+/// look done and have no effect.
+fn runs_packs(st: &AppState) -> Result<(), ApiError> {
+    match st.backend.kind() {
+        BackendKind::Pack => Ok(()),
+        BackendKind::ElsaCells => Err(CoreError::Conflict(
+            "the Elsa cells have the flows; this gateway has no packs",
+        )
+        .into()),
+    }
+}
+
 pub async fn list(State(st): State<AppState>, _: Admin) -> Json<PackListResponse> {
     Json(st.engine.registry().list())
 }
@@ -49,6 +61,7 @@ pub async fn publish(
     _: Admin,
     WireJson(req): WireJson<PublishPackRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    runs_packs(&st)?;
     let pack = match &req.bundle {
         Some(bundle) => verify_wire_bundle(bundle, &st.pack_keys),
         None => match &st.pack_dir {
@@ -73,6 +86,7 @@ pub async fn activate(
     _: Admin,
     WireJson(req): WireJson<PackVersionRequest>,
 ) -> Result<Json<PackListResponse>, ApiError> {
+    runs_packs(&st)?;
     st.engine.registry().activate(&req.pack_version)?;
     tracing::info!(pack_version = %req.pack_version, "pack activated");
     Ok(Json(st.engine.registry().list()))
@@ -83,6 +97,7 @@ pub async fn retire(
     _: Admin,
     WireJson(req): WireJson<PackVersionRequest>,
 ) -> Result<Json<PackListResponse>, ApiError> {
+    runs_packs(&st)?;
     st.engine.registry().retire(&req.pack_version)?;
     tracing::info!(pack_version = %req.pack_version, "pack retired");
     Ok(Json(st.engine.registry().list()))
