@@ -420,6 +420,7 @@ pub fn bundle_source_mismatches(packs: &[ShippedPack]) -> Vec<(String, String)> 
 
 pub mod release;
 pub mod requires;
+pub mod run;
 pub mod storage;
 pub mod versions;
 
