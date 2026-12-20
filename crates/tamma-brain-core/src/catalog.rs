@@ -30,7 +30,7 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 1;
+pub const ENGINE_VERSION: u32 = 2;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -395,6 +395,10 @@ pub fn engine_features() -> Vec<(String, u32)> {
     for (name, _) in Var::ALL {
         f.push((format!("template_var:{name}"), 1));
     }
+    // Event shape: every pack-engine event names its flow and version.
+    for field in ["flow_id", "flow_version", "pack_version"] {
+        f.push((format!("event_field:{field}"), 2));
+    }
     for (ty, field, ver) in FIELD_VERSIONS {
         f.push((format!("field:{ty}.{field}"), *ver));
     }
@@ -418,6 +422,7 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("WorkflowDef", "limits", 1),
     ("WorkflowDef", "gates", 1),
     ("WorkflowDef", "stages", 1),
+    ("WorkflowDef", "changelog", 2),
     ("LimitsDef", "max_total_steps", 1),
     ("LimitsDef", "max_loops", 1),
     ("LimitsDef", "run_ttl_ms", 1),
@@ -458,6 +463,7 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("SpawnDef", "workflow_id", 1),
     ("SpawnDef", "role", 1),
     ("SpawnDef", "label", 1),
+    ("SpawnDef", "version", 2),
     ("OrcPolicyDef", "role_providers", 1),
     ("OrcPolicyDef", "cross_provider_review", 1),
     ("ExactCall.provider_turn", "role", 1),

@@ -29,9 +29,36 @@ pub const EVENT_KINDS: &[&str] = &[
 /// An event and the run id it is recorded under.
 pub type RunScopedEvent = (String, RunEvent);
 
+/// The flow version a run is pinned to; stamped on each of its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowRef {
+    pub flow_id: String,
+    pub flow_version: String,
+    pub pack_version: String,
+}
+
+impl FlowRef {
+    pub fn of(claims: &crate::token::RunClaims) -> Self {
+        Self {
+            flow_id: claims.workflow_id.clone(),
+            flow_version: claims.workflow_version.clone(),
+            pack_version: claims.pack_version.clone(),
+        }
+    }
+
+    fn stamp(&self, ev: &mut RunEvent) {
+        ev.flow_id = Some(self.flow_id.clone());
+        ev.flow_version = Some(self.flow_version.clone());
+        ev.pack_version = Some(self.pack_version.clone());
+    }
+}
+
 fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
     debug_assert!(EVENT_KINDS.contains(&kind), "unlisted event kind {kind}");
     let mut ev = RunEvent {
+        flow_id: None,
+        flow_version: None,
+        pack_version: None,
         acceptance: None,
         origin: None,
         seq: 0,
@@ -80,28 +107,47 @@ pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
     }
 }
 
-/// `run.started` and the first `stage.changed` of a new run.
-pub fn on_start(resp: &StartRunResponse, now_ms: u64) -> Vec<RunScopedEvent> {
+/// `run.started` and the first `stage.changed` of a new run of `flow_id`.
+pub fn on_start(resp: &StartRunResponse, flow_id: &str, now_ms: u64) -> Vec<RunScopedEvent> {
+    let flow = FlowRef {
+        flow_id: flow_id.to_string(),
+        flow_version: resp.workflow_version.clone(),
+        pack_version: resp.pack_version.clone(),
+    };
     let stage = resp.directive.stage_id.clone();
-    vec![
-        (
-            resp.run_id.clone(),
-            event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
-        ),
-        (
-            resp.run_id.clone(),
-            event("stage.changed", now_ms, |e| {
-                e.stage_id = Some(stage.clone());
-                e.to_stage = Some(stage);
-            }),
-        ),
-    ]
+    stamped(
+        &flow,
+        vec![
+            (
+                resp.run_id.clone(),
+                event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
+            ),
+            (
+                resp.run_id.clone(),
+                event("stage.changed", now_ms, |e| {
+                    e.stage_id = Some(stage.clone());
+                    e.to_stage = Some(stage);
+                }),
+            ),
+        ],
+    )
+}
+
+/// Stamp `flow` on the events of its own run; children carry their own.
+fn stamped(flow: &FlowRef, mut events: Vec<RunScopedEvent>) -> Vec<RunScopedEvent> {
+    for (_, ev) in &mut events {
+        if ev.flow_id.is_none() {
+            flow.stamp(ev);
+        }
+    }
+    events
 }
 
 /// Events for a successful `next-step`: the reported action outcome (deliver
 /// stages) and what the decision implies.
 pub fn on_advance(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     req: &NextStepRequest,
     adv: &Advanced,
@@ -119,13 +165,14 @@ pub fn on_advance(
         ));
     }
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 /// Events for a successful `respond`. `wait_id` is the wait that was pending
 /// before the call (if any).
 pub fn on_respond(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     wait_id: Option<String>,
     req: &RespondRequest,
@@ -152,19 +199,20 @@ pub fn on_respond(
         ));
     }
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 /// Events for a successful `cancel`.
 pub fn on_cancel(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     adv: &Advanced,
     now_ms: u64,
 ) -> Vec<RunScopedEvent> {
     let mut out = Vec::new();
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 fn stage_changed(out: &mut Vec<RunScopedEvent>, run_id: &str, from: &str, to: &str, now_ms: u64) {
@@ -206,6 +254,12 @@ fn decision_events(
                     ch.child_run_id.clone(),
                     event("run.started", now_ms, |e| {
                         e.stage_id = Some(ch.directive.stage_id.clone());
+                        FlowRef {
+                            flow_id: ch.workflow_id.clone(),
+                            flow_version: ch.directive.workflow_version.clone(),
+                            pack_version: ch.directive.pack_version.clone(),
+                        }
+                        .stamp(e);
                     }),
                 ));
             }
@@ -246,5 +300,68 @@ fn decision_events(
             };
             out.push(finished(outcome, None, Some(halt_code_str(h.code).into())));
         }
+    }
+}
+
+#[cfg(test)]
+mod flow_ref_tests {
+    use std::sync::Arc;
+
+    use tamma_brain_protocol::{IssueContext, StartRunRequest};
+
+    use super::*;
+    use crate::{
+        auth::AuthContext, engine::Engine, pack::PlaybookRegistry, token::TokenCodec,
+        watermark::Watermarker,
+    };
+
+    #[test]
+    fn every_event_carries_the_flow_and_version_its_run_is_pinned_to() {
+        let reg = Arc::new(PlaybookRegistry::reference_default(1).expect("packs"));
+        let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
+        let auth = AuthContext {
+            tenant_id: "t".into(),
+            seat_id: "s".into(),
+            device_id: "d".into(),
+            pool: tamma_brain_protocol::CellPool::Desktop,
+            seat_tier: tamma_brain_protocol::SeatTier::Pro,
+            test_seat: false,
+        };
+        let req = StartRunRequest {
+            capabilities: None,
+            run_context: None,
+            workflow_id: "issue-to-pr".into(),
+            issue: IssueContext {
+                title: "Fix the login timeout bug".into(),
+                summary: String::new(),
+                labels: vec![],
+                language: None,
+            },
+            client_request_id: None,
+            protocol_version: Some("v2".into()),
+        };
+        let resp = e.start_run(&auth, &req, 1).expect("start");
+        let evs = on_start(&resp, "issue-to-pr", 1);
+        assert_eq!(evs.len(), 2);
+        for (_, ev) in &evs {
+            assert_eq!(ev.flow_id.as_deref(), Some("issue-to-pr"));
+            assert_eq!(
+                ev.flow_version.as_deref(),
+                Some(resp.workflow_version.as_str())
+            );
+            assert_eq!(ev.pack_version.as_deref(), Some(resp.pack_version.as_str()));
+        }
+        // From a run's claims, for later events.
+        let claims = e.open_bound(&auth, &resp.run_token, 2).expect("open");
+        let flow = FlowRef::of(&claims);
+        assert_eq!(flow.flow_id, "issue-to-pr");
+        assert_eq!(flow.flow_version, resp.workflow_version);
+        assert_eq!(flow.pack_version, resp.pack_version);
+        let adv = e.cancel(claims, 3).expect("cancel");
+        let evs = on_cancel(&resp.run_id, &flow, "clarify", &adv, 3);
+        assert!(!evs.is_empty());
+        assert!(evs
+            .iter()
+            .all(|(_, ev)| ev.flow_id.as_deref() == Some("issue-to-pr")));
     }
 }

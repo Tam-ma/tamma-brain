@@ -441,6 +441,9 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
                 answered_by: None,
                 outcome: None,
                 reason_code: None,
+                flow_id: None,
+                flow_version: None,
+                pack_version: None,
             }],
         },
     );
@@ -595,6 +598,9 @@ async fn next(
                 answered_by: None,
                 outcome: None,
                 reason_code: None,
+                flow_id: None,
+                flow_version: None,
+                pack_version: None,
             });
         }
         return respond(
@@ -899,6 +905,9 @@ async fn next(
                     answered_by: None,
                     outcome: Some("succeeded".into()),
                     reason_code: None,
+                    flow_id: None,
+                    flow_version: None,
+                    pack_version: None,
                 });
             }
             respond(id, bm, InternalCellDecision::Complete(None))
@@ -1015,6 +1024,9 @@ async fn respond_wait(
                     answered_by: None,
                     outcome: Some("halted".into()),
                     reason_code: Some("wait_expired".into()),
+                    flow_id: None,
+                    flow_version: None,
+                    pack_version: None,
                 });
             }
             return respond(
@@ -1050,6 +1062,9 @@ async fn respond_wait(
                 answered_by: req.answered_by,
                 outcome: None,
                 reason_code: Some(format!("{rs:?}").to_lowercase()),
+                flow_id: None,
+                flow_version: None,
+                pack_version: None,
             });
         }
         return respond(
@@ -1089,6 +1104,9 @@ async fn respond_wait(
             answered_by: req.answered_by,
             outcome: None,
             reason_code: None,
+            flow_id: None,
+            flow_version: None,
+            pack_version: None,
         });
     }
     if choice == "deny" {

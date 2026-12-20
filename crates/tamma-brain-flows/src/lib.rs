@@ -144,9 +144,14 @@ fn is_json(p: &Path) -> bool {
 /// `tamma-brain-lite-tool check`, not here).
 fn bundle_pack(root: &Path, p: &Path) -> Result<ShippedPack, String> {
     let origin = rel(root, p);
+    let bytes = fs::read(p).map_err(|e| format!("{origin}: {e}"))?;
+    bundle_pack_bytes(&origin, &bytes)
+}
+
+/// The pack JSON inside signed bundle bytes (no signature check).
+pub fn bundle_pack_bytes(origin: &str, bytes: &[u8]) -> Result<ShippedPack, String> {
     let err = |m: &str| format!("{origin}: {m}");
-    let bytes = fs::read(p).map_err(|e| err(&e.to_string()))?;
-    let bundle: PackBundle = serde_json::from_slice(&bytes).map_err(|e| err(&e.to_string()))?;
+    let bundle: PackBundle = serde_json::from_slice(bytes).map_err(|e| err(&e.to_string()))?;
     let manifest_bytes = b64d(&bundle.manifest).ok_or_else(|| err("manifest is not base64url"))?;
     let manifest: PackManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| err(&format!("manifest: {e}")))?;
@@ -226,6 +231,178 @@ pub fn validate(pack: &ShippedPack) -> Vec<Issue> {
     }
     issues
 }
+
+/// Every source pack file in the working tree, parsed.
+pub fn source_pack_files(root: &Path) -> Result<Vec<versions::PackFile>, String> {
+    let mut out = Vec::new();
+    for p in shipped_packs(root)?
+        .into_iter()
+        .filter(|p| p.bundle.is_none())
+    {
+        let doc = serde_json::from_str(&p.json).map_err(|e| format!("{}: {e}", p.origin))?;
+        out.push(versions::PackFile {
+            origin: p.origin,
+            doc,
+        });
+    }
+    Ok(out)
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Every Lite bundle file at git revision `rev`, by repo-relative path.
+pub fn git_bundle_files(root: &Path, rev: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let list = git(
+        root,
+        &["ls-tree", "-r", "--name-only", rev, "--", LITE_BUNDLES_DIR],
+    )?;
+    let mut out = BTreeMap::new();
+    for path in String::from_utf8_lossy(&list).lines() {
+        if path.ends_with("/bundle.json") {
+            out.insert(
+                path.to_string(),
+                git(root, &["show", &format!("{rev}:{path}")])?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Every Lite bundle file in the working tree, by repo-relative path.
+pub fn bundle_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let dir = root.join(LITE_BUNDLES_DIR);
+    let mut out = BTreeMap::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+    let mut files = Vec::new();
+    walk(&dir, &mut files)?;
+    for p in files
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "bundle.json"))
+    {
+        out.insert(
+            rel(root, p),
+            fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        );
+    }
+    Ok(out)
+}
+
+/// The record of what shipped: the pack inside each bundle of the base
+/// revision, by `pack_id@version`. Bundles new on the head are not a record
+/// (they are checked against the source like any new version).
+pub fn shipped_record(
+    base_bundles: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut out = BTreeMap::new();
+    for (path, bytes) in base_bundles {
+        let p = bundle_pack_bytes(path, bytes)?;
+        let v: Value = serde_json::from_str(&p.json).map_err(|e| format!("{path}: {e}"))?;
+        let tag = format!(
+            "{}@{}",
+            v["pack_id"].as_str().unwrap_or_default(),
+            v["version"].as_str().unwrap_or_default()
+        );
+        out.insert(tag, v);
+    }
+    Ok(out)
+}
+
+/// A shipped bundle is immutable: every bundle of the base must be on the
+/// head byte for byte.
+pub fn bundle_changes(
+    base: &BTreeMap<String, Vec<u8>>,
+    head: &BTreeMap<String, Vec<u8>>,
+) -> Vec<versions::Finding> {
+    let mut out = Vec::new();
+    for (path, bytes) in base {
+        let (code, message) = match head.get(path) {
+            None => ("bundle-removed", "a shipped bundle was removed"),
+            Some(h) if h != bytes => ("bundle-mutated", "a shipped bundle was changed"),
+            Some(_) => continue,
+        };
+        out.push(versions::Finding {
+            code,
+            pack: path.clone(),
+            workflow: None,
+            message: format!("{message}; publish a change as a new version"),
+        });
+    }
+    out
+}
+
+/// Every source pack file at git revision `rev` of the repository at `root`.
+pub fn git_pack_files(root: &Path, rev: &str) -> Result<Vec<versions::PackFile>, String> {
+    let list = git(
+        root,
+        &["ls-tree", "-r", "--name-only", rev, "--", SOURCE_PACKS_DIR],
+    )?;
+    let mut out = Vec::new();
+    for path in String::from_utf8_lossy(&list).lines() {
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let body = git(root, &["show", &format!("{rev}:{path}")])?;
+        let doc = serde_json::from_slice(&body).map_err(|e| format!("{rev}:{path}: {e}"))?;
+        out.push(versions::PackFile {
+            origin: format!("{rev}:{path}"),
+            doc,
+        });
+    }
+    Ok(out)
+}
+
+/// Bundles whose pack is not byte-for-byte a source pack of the same
+/// version: a shipped version must have exactly one content.
+pub fn bundle_source_mismatches(packs: &[ShippedPack]) -> Vec<(String, String)> {
+    let tag = |json: &str| -> Option<String> {
+        let v: Value = serde_json::from_str(json).ok()?;
+        Some(format!(
+            "{}@{}",
+            v["pack_id"].as_str()?,
+            v["version"].as_str()?
+        ))
+    };
+    let sources: Vec<(Option<String>, &str)> = packs
+        .iter()
+        .filter(|p| p.bundle.is_none())
+        .map(|p| (tag(&p.json), p.json.as_str()))
+        .collect();
+    packs
+        .iter()
+        .filter(|p| p.bundle.is_some())
+        .filter_map(|b| {
+            let t = tag(&b.json)?;
+            let same = sources
+                .iter()
+                .any(|(st, json)| st.as_deref() == Some(t.as_str()) && *json == b.json);
+            (!same).then(|| {
+                (
+                    b.origin.clone(),
+                    format!("no source pack under {SOURCE_PACKS_DIR} is byte-for-byte {t}"),
+                )
+            })
+        })
+        .collect()
+}
+
+pub mod versions;
 
 #[cfg(test)]
 mod tests;

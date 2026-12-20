@@ -191,7 +191,7 @@ impl Harness {
             devices,
             device_bootstrap: BootstrapPolicy::AllowFirstDevice,
             initial_pack: CompiledPack::reference().expect("reference pack"),
-            draining_packs: vec![CompiledPack::reference_1_0().expect("reference 1.0.0 pack")],
+            draining_packs: CompiledPack::embedded("reference").expect("embedded")[1..].to_vec(),
             rate: opts.rate,
             test_seat_rate: opts.test_seat_rate,
             anomaly: opts.anomaly,

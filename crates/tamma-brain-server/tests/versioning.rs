@@ -44,9 +44,9 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
 
-    // (a) Start v2 run on active 1.1.0 and take a step.
+    // (a) Start v2 run on active 1.1.1 and take a step.
     let s1 = c.start_v2("issue-to-pr").await;
-    assert_eq!(s1.body["pack_version"], "reference@1.1.0");
+    assert_eq!(s1.body["pack_version"], "reference@1.1.1");
     let mut v1 = Cursor::from_start(&s1);
     v1.step(&c, receipt(&["plan"])).await;
 
@@ -58,7 +58,7 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(state_of(&r.body, "reference@2.0.0"), "active");
-    assert_eq!(state_of(&r.body, "reference@1.1.0"), "draining");
+    assert_eq!(state_of(&r.body, "reference@1.1.1"), "draining");
     assert_eq!(state_of(&r.body, "reference@1.0.0"), "draining");
 
     // (b) New v2 runs get v2.
@@ -70,7 +70,7 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
         .expect("brief")
         .contains("(2.0.0)"));
 
-    // The 1.1.0 run keeps going on its pinned (draining) version to completion.
+    // The 1.1.1 run keeps going on its pinned (draining) version to completion.
     for (rec, stage) in [
         (receipt(&["plan"]), "implement"),
         (receipt(&["patch"]), "verify"),
@@ -83,9 +83,9 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
         assert_eq!(r.body["decision"]["body"]["stage_id"], stage);
         assert_eq!(
             r.body["decision"]["body"]["pack_version"],
-            "reference@1.1.0"
+            "reference@1.1.1"
         );
-        assert_eq!(r.body["decision"]["body"]["workflow_version"], "1.1.0");
+        assert_eq!(r.body["decision"]["body"]["workflow_version"], "1.1.1");
     }
     let (k, r) = v1
         .step(&c, action_receipt("open_pull_request", "done"))
@@ -95,7 +95,7 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
 }
 
 #[tokio::test]
-async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
+async fn a_rollback_is_a_new_version_and_retire_rejects_stale_tokens() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let s1 = c.start_v2("issue-to-pr").await;
@@ -110,21 +110,33 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
     let s2 = c.start_v2("issue-to-pr").await;
     let mut v2 = Cursor::from_start(&s2);
 
-    // (c) Roll back: 1.1.0 active again, v2 draining; v2 in-flight still works.
+    // (c) Owner rule: activating an older version is refused; a rollback is
+    // published as a new version.
     let r = h
         .admin(
             Method::POST,
             "/v1/admin/packs/activate",
-            Some(json!({"pack_version": "reference@1.1.0"})),
+            Some(json!({"pack_version": "reference@1.1.1"})),
         )
         .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(state_of(&r.body, "reference@1.1.0"), "active");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(r.body["message"]
+        .as_str()
+        .expect("msg")
+        .contains("new version"));
+    let r = publish(
+        &h,
+        json!({"bundle": bundle(&h.pack_signer, pack_json("2.0.1", "2.0.1"))}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(state_of(&r.body, "reference@2.0.1"), "active");
     assert_eq!(state_of(&r.body, "reference@2.0.0"), "draining");
     assert_eq!(
         c.start_v2("issue-to-pr").await.body["pack_version"],
-        "reference@1.1.0"
+        "reference@2.0.1"
     );
+    // The 2.0.0 run finishes on 2.0.0.
     let (k, r) = v2.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "execute");
     assert_eq!(
@@ -137,27 +149,21 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
         .admin(
             Method::POST,
             "/v1/admin/packs/retire",
-            Some(json!({"pack_version": "reference@1.1.0"})),
+            Some(json!({"pack_version": "reference@2.0.1"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 
-    // (d) Promote v2, retire 1.1.0 → the stale 1.1.0 token is rejected.
-    h.admin(
-        Method::POST,
-        "/v1/admin/packs/activate",
-        Some(json!({"pack_version": "reference@2.0.0"})),
-    )
-    .await;
+    // (d) Retire 1.1.1 → the stale 1.1.1 token is rejected.
     let r = h
         .admin(
             Method::POST,
             "/v1/admin/packs/retire",
-            Some(json!({"pack_version": "reference@1.1.0"})),
+            Some(json!({"pack_version": "reference@1.1.1"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(state_of(&r.body, "reference@1.1.0"), "retired");
+    assert_eq!(state_of(&r.body, "reference@1.1.1"), "retired");
     let r = c
         .next(&v1.run_token, v1.step_seq, &v1.stage, receipt(&["plan"]))
         .await;
@@ -168,7 +174,7 @@ async fn rollback_to_v1_is_atomic_and_retire_rejects_stale_tokens() {
         .admin(
             Method::POST,
             "/v1/admin/packs/activate",
-            Some(json!({"pack_version": "reference@1.1.0"})),
+            Some(json!({"pack_version": "reference@1.1.1"})),
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
@@ -188,7 +194,7 @@ async fn canary_is_tenant_scoped() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     assert_eq!(state_of(&r.body, "reference@3.0.0-rc1"), "canary");
-    assert_eq!(state_of(&r.body, "reference@1.1.0"), "active");
+    assert_eq!(state_of(&r.body, "reference@1.1.1"), "active");
     let canary = h.client("tenant-canary", "seat-1").await;
     let normal = h.client("tenant-a", "seat-1").await;
     assert_eq!(
@@ -197,7 +203,7 @@ async fn canary_is_tenant_scoped() {
     );
     assert_eq!(
         normal.start_v2("issue-to-pr").await.body["pack_version"],
-        "reference@1.1.0"
+        "reference@1.1.1"
     );
 }
 
@@ -283,11 +289,11 @@ async fn invalid_or_tampered_packs_never_affect_live_traffic() {
     assert_eq!(k, "execute");
     assert_eq!(
         r.body["decision"]["body"]["pack_version"],
-        "reference@1.1.0"
+        "reference@1.1.1"
     );
     assert_eq!(
         c.start_v2("issue-to-pr").await.body["pack_version"],
-        "reference@1.1.0"
+        "reference@1.1.1"
     );
 }
 

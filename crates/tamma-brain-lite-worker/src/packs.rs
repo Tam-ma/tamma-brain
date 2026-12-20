@@ -12,7 +12,7 @@ use std::{
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::{
     channel::{
-        bundle_key, channel_key, check_seq, load_bundle, verify_channel, LitePacks,
+        bundle_key, channel_key, check_seq, load_bundle, verify_channel, ChannelHistory, LitePacks,
         MAX_BUNDLE_BYTES, MAX_CHANNEL_BYTES,
     },
     storage::SeatStorage,
@@ -107,6 +107,14 @@ impl PackCache {
                 return Ok(c.clone());
             }
         }
+        // An unreadable history must not let a channel move a pack backward
+        // or drop versions pinned runs still need.
+        let history: ChannelHistory = match store.meta_get(ChannelHistory::META_KEY) {
+            Ok(None) => ChannelHistory::default(),
+            Ok(Some(v)) => serde_json::from_str(&v).map_err(|_| "channel history unreadable")?,
+            Err(_) => return Err("channel history unreadable".into()),
+        };
+        history.check(&ch).map_err(|e| e.to_string())?;
         let mut packs = Vec::new();
         for v in ch.loaded_versions() {
             let k = bundle_key(&v).map_err(|e| e.to_string())?;
@@ -118,6 +126,13 @@ impl PackCache {
         let built = LitePacks::build(&ch, packs, settings, now).map_err(|e| e.to_string())?;
         // Record the high-water mark before serving the channel, so an older
         // one can never be loaded after it.
+        let next = history.after(&ch);
+        if next != history {
+            let v = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+            if !store.meta_put(ChannelHistory::META_KEY, &v) {
+                return Err("channel history not recorded".into());
+            }
+        }
         if ch.seq > seen && !store.meta_put("channel_seq", &ch.seq.to_string()) {
             return Err("channel seq not recorded".into());
         }

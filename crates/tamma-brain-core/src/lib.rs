@@ -15,6 +15,7 @@ pub mod github;
 pub mod limits;
 pub mod pack;
 pub mod run_events;
+pub mod semver;
 pub mod store;
 pub mod token;
 pub mod util;

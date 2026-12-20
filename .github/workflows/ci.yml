@@ -52,6 +52,12 @@ jobs:
         run: |
           cargo run -q -p tamma-brain-flows -- export --check
           cargo run -q -p tamma-brain-flows -- validate
+      - name: Playbook versions carry the required bump; published versions are unchanged
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git fetch -q --depth=1 origin "$BASE_SHA"
+          cargo run -q -p tamma-brain-flows -- versions --base "$BASE_SHA"
 
   wasm:
     name: wasm32 build (Lite Worker, router)

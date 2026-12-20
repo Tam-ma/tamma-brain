@@ -376,6 +376,13 @@
         "role": {
           "$ref": "#/definitions/Role"
         },
+        "version": {
+          "description": "Compatible range of the child's workflow version, such as `^1.2`. Children run from the parent's pack; the compiler checks that the child there satisfies the range. Required on newly published versions. Engine 2.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "workflow_id": {
           "type": "string"
         }
@@ -592,6 +599,13 @@
         "workflow_id"
       ],
       "properties": {
+        "changelog": {
+          "description": "What changed in this version (required on every newly published version; `tamma-brain-flows versions` checks it). Engine 2.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "child_only": {
           "description": "Child-only workflows can be spawned by a parent but never started directly.",
           "default": false,

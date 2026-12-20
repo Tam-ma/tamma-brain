@@ -12,7 +12,7 @@
 //! SHA-256 of every file.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Component, Path},
     sync::{Arc, Mutex},
 };
@@ -30,17 +30,25 @@ use tamma_brain_protocol::{
 use crate::{
     catalog::floors as F,
     compiler::Template,
+    semver::Version,
     util::{b64d, ct_eq, is_valid_id, sha256},
     CoreError, CoreResult,
 };
 
+const NEWER_PUBLISHED: &str =
+    "a newer version of this pack was published; publish the rollback as a new version";
+
 /// Embedded legacy reference pack (`reference@1.0.0`), retained in `draining`
 /// state for in-flight runs.
 pub const REFERENCE_PACK_1_0_JSON: &str = include_str!("../packs/reference/pack.json");
-/// Embedded active reference pack (`reference@1.1.0`).
+/// `reference@1.1.0` as published (signed and served by Lite).
 pub const REFERENCE_PACK_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.0.json");
-/// Current embedded reference pack (`reference@1.1.0`).
-pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_JSON;
+/// `reference@1.1.1`.
+pub const REFERENCE_PACK_1_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.1.json");
+/// Newest embedded reference pack.
+pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_1_JSON;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_packs.rs"));
 
 /// Default bounded resume window for human waits and suspended/interrupted runs (30 min).
 pub const DEFAULT_WAIT_TTL_MS: u64 = 30 * 60_000;
@@ -85,6 +93,10 @@ pub struct WorkflowDef {
     pub limits: LimitsDef,
     pub gates: GatesDef,
     pub stages: Vec<StageDef>,
+    /// What changed in this version (required on every newly published
+    /// version; `tamma-brain-flows versions` checks it). Engine 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -182,6 +194,12 @@ pub struct SpawnDef {
     pub role: Role,
     /// Short label appended to the child's issue title.
     pub label: String,
+    /// Compatible range of the child's workflow version, such as `^1.2`.
+    /// Children run from the parent's pack; the compiler checks that the
+    /// child there satisfies the range. Required on newly published
+    /// versions. Engine 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 fn default_min_protocol() -> u8 {
@@ -403,6 +421,9 @@ impl CompiledPack {
         if !is_valid_id(&doc.pack_id) || !is_valid_id(&doc.version) {
             return Err(pack_err("invalid pack_id or version"));
         }
+        if Version::parse(&doc.version).is_none() {
+            return Err(pack_err("pack version must be major.minor.patch[-pre]"));
+        }
         if doc.workflows.is_empty() {
             return Err(pack_err("pack has no workflows"));
         }
@@ -425,9 +446,46 @@ impl CompiledPack {
         })
     }
 
-    /// The active embedded reference pack (`reference@1.1.0`).
+    /// The newest embedded reference pack.
+    /// The newest embedded reference pack: the same selection
+    /// [`CompiledPack::embedded`] makes active.
     pub fn reference() -> CoreResult<Self> {
-        Self::compile(REFERENCE_PACK_1_1_JSON, &|_| None)
+        Ok(Self::embedded("reference")?.remove(0))
+    }
+
+    /// Every embedded pack version, compiled, newest first within a pack.
+    pub fn embedded_all() -> CoreResult<Vec<Self>> {
+        let mut packs = Vec::new();
+        for (path, json) in EMBEDDED_PACKS {
+            packs.push(
+                Self::compile(json, &|_| None)
+                    .map_err(|e| pack_err(format!("embedded {path}: {e}")))?,
+            );
+        }
+        packs.sort_by(|a, b| {
+            a.pack_id
+                .cmp(&b.pack_id)
+                .then_with(|| version_order(&b.version, &a.version))
+        });
+        Ok(packs)
+    }
+
+    /// Every embedded version of `pack_id`, newest first (published versions
+    /// stay loadable). Fails if any of them does not compile.
+    pub fn embedded(pack_id: &str) -> CoreResult<Vec<Self>> {
+        let mut packs = Vec::new();
+        for (path, json) in EMBEDDED_PACKS {
+            let p = Self::compile(json, &|_| None)
+                .map_err(|e| pack_err(format!("embedded {path}: {e}")))?;
+            if p.pack_id == pack_id {
+                packs.push(p);
+            }
+        }
+        packs.sort_by(|a, b| version_order(&b.version, &a.version));
+        if packs.is_empty() {
+            return Err(pack_err(format!("no embedded pack '{pack_id}'")));
+        }
+        Ok(packs)
     }
 
     /// The legacy embedded reference pack (`reference@1.0.0`), retained for in-flight runs.
@@ -442,6 +500,9 @@ fn compile_workflow(
 ) -> Result<CompiledWorkflow, String> {
     if !is_valid_id(&wf.workflow_id) || !is_valid_id(&wf.version) {
         return Err("invalid workflow_id or version".into());
+    }
+    if Version::parse(&wf.version).is_none() {
+        return Err("workflow version must be major.minor.patch[-pre]".into());
     }
     if wf.stages.len() < F::MIN_STAGES || wf.stages.len() > F::MAX_STAGES {
         return Err(format!(
@@ -543,6 +604,16 @@ fn compile_workflow(
                 .any(|sp| sp.label.is_empty() || sp.label.len() > F::MAX_SPAWN_LABEL_BYTES)
             {
                 return Err(format!("stage '{}': invalid spawn label", s.stage_id));
+            }
+            for sp in &s.spawn {
+                if let Some(r) = &sp.version {
+                    if crate::semver::Range::parse(r).is_none() {
+                        return Err(format!(
+                            "stage '{}': spawn '{}': invalid version range '{r}'",
+                            s.stage_id, sp.workflow_id
+                        ));
+                    }
+                }
             }
             if s.stage_id == wf.entry {
                 return Err("entry stage cannot be a fan-out".into());
@@ -742,6 +813,26 @@ fn validate_spawn_graph(workflows: &HashMap<String, Arc<CompiledWorkflow>>) -> C
             }
         }
     }
+    // Pinned ranges: the child in this pack must satisfy the caller's range.
+    for (id, wf) in workflows {
+        for st in &wf.stages {
+            for sp in &st.spawn {
+                let (Some(range), Some(child)) = (&sp.version, workflows.get(&sp.workflow_id))
+                else {
+                    continue;
+                };
+                let ok = crate::semver::Range::parse(range)
+                    .zip(crate::semver::Version::parse(&child.version))
+                    .is_some_and(|(r, v)| r.matches(&v));
+                if !ok {
+                    return Err(pack_err(format!(
+                        "workflow '{id}' stage '{}': spawns '{}' at {} but the pack has {}",
+                        st.stage_id, sp.workflow_id, range, child.version
+                    )));
+                }
+            }
+        }
+    }
     let reach = |from: &str| -> HashSet<&str> {
         let mut seen = HashSet::new();
         let mut q: VecDeque<&str> = edges.get(from).into_iter().flatten().copied().collect();
@@ -892,9 +983,26 @@ pub struct PackEntry {
 struct RegistryState {
     /// Ordered by publish time (oldest first).
     entries: Vec<PackEntry>,
+    /// Retired versions evicted from `entries` to bound memory. Their tags
+    /// stay published: never reused, and never older-than-newest exempt.
+    evicted: BTreeSet<String>,
 }
 
 impl RegistryState {
+    /// Whether a non-canary version of `pack_id` newer than `version` was
+    /// published (including evicted retired ones).
+    fn newer_published(&self, pack_id: &str, version: &str) -> bool {
+        let newer = |id: &str, v: &str| {
+            id == pack_id && version_order(v, version) == std::cmp::Ordering::Greater
+        };
+        self.entries
+            .iter()
+            .any(|e| e.state != PackState::Canary && newer(&e.pack.pack_id, &e.pack.version))
+            || self
+                .evicted
+                .iter()
+                .any(|t| t.split_once('@').is_some_and(|(id, v)| newer(id, v)))
+    }
     fn find(&self, version_tag: &str) -> Option<&PackEntry> {
         self.entries
             .iter()
@@ -943,6 +1051,7 @@ impl PlaybookRegistry {
                     canary_tenants: HashSet::new(),
                     published_at_ms: now_ms,
                 }],
+                evicted: BTreeSet::new(),
             }),
             writer: Mutex::new(()),
             max_entries: 16,
@@ -970,20 +1079,21 @@ impl PlaybookRegistry {
             published_at_ms: now_ms,
         });
         Self {
-            state: ArcSwap::from_pointee(RegistryState { entries }),
+            state: ArcSwap::from_pointee(RegistryState {
+                entries,
+                evicted: BTreeSet::new(),
+            }),
             writer: Mutex::new(()),
             max_entries: 16,
         }
     }
 
-    /// Embedded default registry: `reference@1.1.0` active, `reference@1.0.0`
-    /// draining so in-flight 1.0.0 runs complete cleanly.
+    /// Embedded default registry: the newest embedded `reference` version
+    /// active, every older one draining so runs pinned to them finish there.
     pub fn reference_default(now_ms: u64) -> CoreResult<Self> {
-        Ok(Self::with_draining(
-            CompiledPack::reference()?,
-            vec![CompiledPack::reference_1_0()?],
-            now_ms,
-        ))
+        let mut packs = CompiledPack::embedded("reference")?;
+        let active = packs.remove(0);
+        Ok(Self::with_draining(active, packs, now_ms))
     }
 
     fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
@@ -1134,12 +1244,15 @@ impl PlaybookRegistry {
         }
         let max = self.max_entries;
         self.mutate(|st| {
-            if st.find(&pack.version_tag).is_some() {
+            if st.find(&pack.version_tag).is_some() || st.evicted.contains(&pack.version_tag) {
                 return Err(CoreError::Conflict("pack version already published"));
             }
             let state = if keep_canary {
                 PackState::Canary
             } else {
+                if st.newer_published(&pack.pack_id, &pack.version) {
+                    return Err(CoreError::Conflict(NEWER_PUBLISHED));
+                }
                 st.demote_active();
                 PackState::Active
             };
@@ -1161,7 +1274,8 @@ impl PlaybookRegistry {
                     .position(|e| e.state == PackState::Retired)
                 {
                     Some(i) => {
-                        st.entries.remove(i);
+                        let gone = st.entries.remove(i);
+                        st.evicted.insert(gone.pack.version_tag.clone());
                     }
                     None => break,
                 }
@@ -1170,8 +1284,11 @@ impl PlaybookRegistry {
         })
     }
 
-    /// Promote a version to active (also used for rollback). The previous
-    /// active version starts draining. Retired versions cannot be revived.
+    /// Promote a version to active. The previous active version starts
+    /// draining. Retired versions cannot be revived, and a version older than
+    /// another published (non-canary) version of the same pack cannot be
+    /// activated: owner rule, a rollback is published as a new version
+    /// (`tamma-brain-flows rollback`), so version history only moves forward.
     pub fn activate(&self, version_tag: &str) -> CoreResult<()> {
         self.mutate(|st| {
             let target = st
@@ -1183,6 +1300,9 @@ impl PlaybookRegistry {
                     return Err(CoreError::Conflict("retired versions cannot be activated"))
                 }
                 PackState::Canary | PackState::Draining => {}
+            }
+            if st.newer_published(&target.pack.pack_id, &target.pack.version) {
+                return Err(CoreError::Conflict(NEWER_PUBLISHED));
             }
             st.demote_active();
             if let Some(e) = st.find_mut(version_tag) {
@@ -1487,8 +1607,11 @@ mod tests {
 
     #[test]
     fn reference_pack_compiles() {
-        let p = CompiledPack::reference().expect("reference 1.1.0 pack");
-        assert_eq!(p.version_tag, "reference@1.1.0");
+        let p = CompiledPack::reference().expect("reference pack");
+        // REFERENCE_PACK_JSON names the newest embedded file; adding a pack
+        // version means moving it.
+        let named = CompiledPack::compile(REFERENCE_PACK_JSON, &|_| None).expect("named");
+        assert_eq!(p.version_tag, named.version_tag);
         // Tamma AI Lite carries the core coding flows only; fan-out playbooks
         // (parallel-feature, recursive-decompose) are paid-only on Elsa.
         let mut ids: Vec<&str> = p.workflows.keys().map(String::as_str).collect();
@@ -1572,8 +1695,9 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
         .is_ok());
-        // Reference packs carry no fixed turn budgets (no turn limits from the start).
-        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON] {
+        // Reference packs carry no fixed turn budgets (no turn limits from the
+        // start), except 1.1.0 as it was signed and shipped (1.1.1 drops them).
+        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_1_JSON] {
             let compiled = CompiledPack::compile(pack_json, &|_| None).expect("compile");
             for wf in compiled.workflows.values() {
                 for stage in &wf.stages {
@@ -1749,6 +1873,43 @@ mod tests {
     }
 
     #[test]
+    fn an_older_version_cannot_be_published_straight_to_active() {
+        let reg = PlaybookRegistry::new(versioned("2.0.0"), 0);
+        assert!(matches!(
+            reg.publish(versioned("1.9.0"), false, vec![], 1),
+            Err(CoreError::Conflict(_))
+        ));
+        assert_eq!(
+            reg.resolve_new("t", "issue-to-pr")
+                .expect("t")
+                .0
+                .version_tag,
+            "reference@2.0.0"
+        );
+        // As a canary it may be published (and still never activated).
+        reg.publish(versioned("1.9.0"), true, vec!["t".into()], 2)
+            .expect("canary");
+        assert!(reg.activate("reference@1.9.0").is_err());
+    }
+
+    #[test]
+    fn an_evicted_retired_version_stays_published() {
+        let reg = PlaybookRegistry::new(versioned("1.0.0"), 0);
+        for i in 1..=20u64 {
+            reg.publish(versioned(&format!("1.{i}.0")), false, vec![], i)
+                .expect("publish");
+            reg.retire(&format!("reference@1.{}.0", i - 1))
+                .expect("retire");
+        }
+        // 1.0.0 was evicted from memory but its tag is still taken.
+        assert!(reg.state.load().find("reference@1.0.0").is_none());
+        match reg.publish(versioned("1.0.0"), true, vec!["t".into()], 99) {
+            Err(CoreError::Conflict(m)) => assert!(m.contains("already published"), "{m}"),
+            other => panic!("expected conflict, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
     fn registry_lifecycle_pin_drain_rollback_retire() {
         let reg = PlaybookRegistry::new(versioned("1.0.0"), 0);
         let (p1, w1) = reg.resolve_new("t", "issue-to-pr").expect("v1");
@@ -1793,19 +1954,27 @@ mod tests {
             "reference@2.0.0"
         );
 
-        // Rollback to v1.
-        reg.activate("reference@1.0.0").expect("rollback");
+        // Owner rule: activating an older version is refused; the rollback
+        // is published as a new version.
+        assert!(matches!(
+            reg.activate("reference@1.0.0"),
+            Err(CoreError::Conflict(_))
+        ));
+        reg.publish(versioned("2.0.1"), false, vec![], 4)
+            .expect("rollback as a new version");
         assert_eq!(
             reg.resolve_new("t", "issue-to-pr")
                 .expect("t")
                 .0
                 .version_tag,
-            "reference@1.0.0"
+            "reference@2.0.1"
         );
         assert!(
-            reg.retire("reference@1.0.0").is_err(),
+            reg.retire("reference@2.0.1").is_err(),
             "cannot retire active"
         );
+        // A newer canary does not block activating a version.
+        reg.activate("reference@2.0.1").expect("already active");
 
         // Retire v2 → pinned v2 runs rejected.
         reg.retire("reference@2.0.0").expect("retire");
@@ -1820,7 +1989,12 @@ mod tests {
         let states: Vec<_> = reg.list().packs.iter().map(|p| p.state).collect();
         assert_eq!(
             states,
-            vec![PackState::Active, PackState::Retired, PackState::Canary]
+            vec![
+                PackState::Draining,
+                PackState::Retired,
+                PackState::Canary,
+                PackState::Active
+            ]
         );
     }
 
@@ -1933,13 +2107,10 @@ mod tests {
 
 /// Order pack versions `MAJOR.MINOR.PATCH[-pre]` numerically; a pre-release
 /// ranks below its release. Unparseable parts compare as 0.
+/// SemVer precedence. Compiled packs always carry SemVer versions; anything
+/// else sorts below every valid version.
 fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
-    fn key(v: &str) -> (Vec<u64>, bool, &str) {
-        let (core, pre) = v.split_once('-').unwrap_or((v, ""));
-        let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
-        (nums, pre.is_empty(), pre)
-    }
-    key(a).cmp(&key(b))
+    Version::parse(a).cmp(&Version::parse(b))
 }
 
 #[cfg(test)]
@@ -1953,5 +2124,6 @@ mod version_order_tests {
         assert_eq!(version_order("2.0.0-rc1", "2.0.0"), Less);
         assert_eq!(version_order("1.0.0", "1.0.0"), Equal);
         assert_eq!(version_order("1.0.0", "0.9.9"), Greater);
+        assert_eq!(version_order("1.0.0-rc.10", "1.0.0-rc.2"), Greater);
     }
 }

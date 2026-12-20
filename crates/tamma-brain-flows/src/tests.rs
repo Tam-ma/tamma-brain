@@ -195,3 +195,30 @@ mod bundles {
         assert!(validate(&s).is_empty());
     }
 }
+
+#[test]
+fn a_shipped_bundle_cannot_change_or_go() {
+    let base = bundle_files(&repo_root()).expect("bundles");
+    assert!(!base.is_empty());
+    let (path, bytes) = base.iter().next().expect("one");
+    assert!(bundle_changes(&base, &base).is_empty());
+    let mut changed = base.clone();
+    let mut edited = bytes.clone();
+    edited.push(b'\n');
+    changed.insert(path.clone(), edited);
+    let f = bundle_changes(&base, &changed);
+    assert_eq!(
+        f.iter().map(|x| x.code).collect::<Vec<_>>(),
+        ["bundle-mutated"]
+    );
+    let mut gone = base.clone();
+    gone.remove(path);
+    let f = bundle_changes(&base, &gone);
+    assert_eq!(
+        f.iter().map(|x| x.code).collect::<Vec<_>>(),
+        ["bundle-removed"]
+    );
+    // The record is the base's bundles, by pack version.
+    let record = shipped_record(&base).expect("record");
+    assert!(record.contains_key("reference@1.1.0"));
+}

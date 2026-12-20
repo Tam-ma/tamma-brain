@@ -143,6 +143,19 @@ pub fn verify_channel(
     if c.retired.contains(&c.active) || c.draining.contains(&c.active) {
         return Err(err("active version listed twice"));
     }
+    // Owner rule: a rollback is published as a new version, so the active
+    // version is never older than another listed version of its pack.
+    let (id, active) =
+        split_tag(&c.active).ok_or_else(|| err("active version is not id@semver"))?;
+    for v in c.draining.iter().chain(&c.retired) {
+        let (vid, other) = split_tag(v).ok_or_else(|| err(&format!("{v} is not id@semver")))?;
+        if vid == id && other > active {
+            return Err(err(&format!(
+                "active {} is older than {v}; publish the rollback as a new version",
+                c.active
+            )));
+        }
+    }
     for v in c.loaded_versions() {
         let pinned = c.bundles.get(&v).map(String::as_str).unwrap_or("");
         if pinned.len() != 64 || hex::decode(pinned).is_err() {
@@ -150,6 +163,68 @@ pub fn verify_channel(
         }
     }
     Ok(c)
+}
+
+/// What a host has served from its channel, kept durably beside the
+/// channel's `seq` high-water mark: every version it has listed and whether
+/// it was retired. A newer channel must not move a pack backward or drop a
+/// version that runs may still be pinned to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelHistory {
+    /// `pack_id@version` -> `true` once the channel retired it.
+    pub listed: BTreeMap<String, bool>,
+}
+
+impl ChannelHistory {
+    /// Meta key the history is stored under.
+    pub const META_KEY: &'static str = "channel_history";
+
+    /// Refuse a channel that moves a pack's active version below a version
+    /// already listed, or that stops listing a version that was never
+    /// retired (runs pinned to it would lose their pack).
+    pub fn check(&self, ch: &Channel) -> CoreResult<()> {
+        let err = |m: String| CoreError::Pack(format!("channel history: {m}"));
+        let listed: HashSet<&String> = std::iter::once(&ch.active)
+            .chain(&ch.draining)
+            .chain(&ch.retired)
+            .collect();
+        let (id, active) =
+            split_tag(&ch.active).ok_or_else(|| err(format!("{} is not id@semver", ch.active)))?;
+        for (tag, retired) in &self.listed {
+            if !retired && !listed.contains(tag) {
+                return Err(err(format!(
+                    "{tag} was listed and never retired; retire it before dropping it"
+                )));
+            }
+            if let Some((tid, v)) = split_tag(tag) {
+                if tid == id && v > active {
+                    return Err(err(format!(
+                        "active {} is older than {tag}, served before; publish the rollback as a new version",
+                        ch.active
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The history after serving `ch`.
+    pub fn after(&self, ch: &Channel) -> Self {
+        let mut listed = self.listed.clone();
+        for t in std::iter::once(&ch.active).chain(&ch.draining) {
+            listed.entry(t.clone()).or_insert(false);
+        }
+        for t in &ch.retired {
+            listed.insert(t.clone(), true);
+        }
+        Self { listed }
+    }
+}
+
+/// `pack_id@version` with a SemVer version.
+pub fn split_tag(tag: &str) -> Option<(&str, tamma_brain_core::semver::Version)> {
+    let (id, ver) = tag.split_once('@')?;
+    Some((id, tamma_brain_core::semver::Version::parse(ver)?))
 }
 
 impl Channel {
@@ -309,6 +384,40 @@ mod tests {
     }
 
     #[test]
+    fn channel_history_keeps_versions_moving_forward() {
+        let mut c = ch();
+        c.active = "reference@2.0.0".into();
+        c.draining = vec!["reference@1.1.0".into()];
+        c.retired = vec![];
+        let h = ChannelHistory::default();
+        h.check(&c).expect("first channel");
+        let h = h.after(&c);
+        // A later channel that rolls back to 1.1.0 and drops 2.0.0 is refused
+        // on both counts.
+        let mut back = c.clone();
+        back.active = "reference@1.1.0".into();
+        back.draining = vec![];
+        let e = h.check(&back).expect_err("backward").to_string();
+        assert!(e.contains("never retired") || e.contains("older"), "{e}");
+        back.retired = vec!["reference@2.0.0".into()];
+        let e = h.check(&back).expect_err("still older").to_string();
+        assert!(e.contains("older than reference@2.0.0"), "{e}");
+        // Dropping a draining version without retiring it is refused...
+        let mut next = c.clone();
+        next.active = "reference@2.0.1".into();
+        next.draining = vec!["reference@2.0.0".into()];
+        let e = h.check(&next).expect_err("dropped").to_string();
+        assert!(e.contains("reference@1.1.0 was listed"), "{e}");
+        // ...retiring it first, then dropping it, is fine.
+        next.retired = vec!["reference@1.1.0".into()];
+        h.check(&next).expect("retired");
+        let h = h.after(&next);
+        assert_eq!(h.listed.get("reference@1.1.0"), Some(&true));
+        next.retired = vec![];
+        h.check(&next).expect("dropping a retired version");
+    }
+
+    #[test]
     fn channel_round_trips_and_rejects_tampering() {
         let k = key();
         let f = sign_channel(&k, &ch()).expect("sign");
@@ -331,6 +440,20 @@ mod tests {
         };
         let forged = serde_json::to_vec(&forged).expect("json");
         assert!(verify_channel(&forged, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn the_active_version_is_never_older_than_another_listed_one() {
+        let k = key();
+        let mut c = ch();
+        c.retired = vec!["reference@1.2.0".into()];
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        let e = verify_channel(&f, &[k.verifying_key()], "lite").expect_err("older active");
+        assert!(e.to_string().contains("new version"), "{e}");
+        // Another pack's versions do not count.
+        c.retired = vec!["other@9.0.0".into()];
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        assert!(verify_channel(&f, &[k.verifying_key()], "lite").is_ok());
     }
 
     #[test]
