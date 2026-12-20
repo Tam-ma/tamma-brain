@@ -85,7 +85,7 @@ fn unparseable_text_is_one_parse_issue() {
 
 #[test]
 fn discovery_fails_when_the_pack_folders_are_missing() {
-    let err = shipped_packs(Path::new("/nonexistent-tamma-flows-root")).unwrap_err();
+    let err = shipped_packs(Path::new("/nonexistent-tamma-flows-root")).expect_err("no packs");
     assert!(err.contains("tamma-brain-core/packs"), "{err}");
 }
 
