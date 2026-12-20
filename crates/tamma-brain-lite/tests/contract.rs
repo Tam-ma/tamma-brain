@@ -85,7 +85,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     }));
     assert_eq!(resumed.status, 200, "{}", resumed.body);
     assert_eq!(run2.apply(&resumed), "execute");
-    assert_eq!(run2.stage, "reproduce");
+    assert_eq!(run2.stage, "mend");
 
     // Advance past 48h HWM retention and fire retention alarms so HWM is
     // evicted; submitting the pre-cancel token from `run` (cancelled above)
@@ -186,10 +186,16 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
 /// LITE_CONTRACT_SEAT_KEY=<b64url seed>    test seat issuer key (32 bytes)
 /// LITE_CONTRACT_SEAT_KID=<kid>            its key id
 /// LITE_CONTRACT_ADMIN_TOKEN=<token>       optional
-/// LITE_CONTRACT_PACK=sample@1.1.0      new runs start on this version, or on a
+/// LITE_CONTRACT_PACK=reference@1.1.0      new runs start on this version, or on a
 ///                                         newer one published meanwhile
+/// LITE_CONTRACT_FLOWS=<id>,<id>           its flows to run: one that ends in a
+///                                         push, and any other one
 /// ```
 fn http_keys() -> ClientKeys {
+    // The live flows, not the sample: only their ids are known here.
+    let flows =
+        std::env::var("LITE_CONTRACT_FLOWS").unwrap_or_else(|_| "issue-to-pr,bugfix-fast".into());
+    let (main_flow, other_flow) = flows.split_once(',').expect("LITE_CONTRACT_FLOWS: two ids");
     let seed: [u8; 32] = std::env::var("LITE_CONTRACT_SEAT_KEY")
         .ok()
         .and_then(|s| b64d(s.trim()))
@@ -202,7 +208,9 @@ fn http_keys() -> ClientKeys {
         audience: std::env::var("LITE_CONTRACT_AUDIENCE").unwrap_or_else(|_| AUDIENCE.into()),
         admin_token: std::env::var("LITE_CONTRACT_ADMIN_TOKEN").ok(),
         expected_pack: std::env::var("LITE_CONTRACT_PACK")
-            .unwrap_or_else(|_| "sample@1.1.0".into()),
+            .unwrap_or_else(|_| "reference@1.1.0".into()),
+        main_flow: main_flow.into(),
+        other_flow: other_flow.into(),
     }
 }
 
@@ -303,7 +311,7 @@ fn router_over_http() {
         // not Hetzner accepts this admin token.
         assert_eq!(r.status, 200, "admin revoke via router: {}", r.body);
         assert_eq!(r.body["revoked"], true, "{}", r.body);
-        assert_eq!(c.start_v2("sample-main").status, 401);
+        assert_eq!(c.start_v2(&keys.main_flow).status, 401);
         println!("PASS via router: admin revoke");
 
         // Account deletion through the router: both engines must erase (Hetzner
@@ -352,7 +360,7 @@ fn router_over_http() {
         assert_eq!(r.body["erased"], true, "{}", r.body);
         // Only the router says the erase is in the erasure log.
         assert_eq!(r.body["logged"], true, "{}", r.body);
-        assert_eq!(e.start_v2("sample-main").status, 401);
+        assert_eq!(e.start_v2(&keys.main_flow).status, 401);
         assert_eq!(e.other_device(&keys, "dev-e2").register().status, 403);
         println!("PASS via router: admin erases a seat on both engines");
         // deploy-lite.yml checks that the router logged this erase (synthetic
@@ -382,7 +390,7 @@ fn router_over_http() {
     );
     let r = paid.post(
         tamma_brain_protocol::LITE_START_PATH,
-        serde_json::json!({"workflow_id": "sample-main", "issue": common::issue(), "protocol_version": "v2"}),
+        serde_json::json!({"workflow_id": keys.main_flow, "issue": common::issue(), "protocol_version": "v2"}),
     );
     assert_eq!(r.status, 200, "paid seat choosing Lite (start): {}", r.body);
     let mut run = common::Cursor::from_start(&r);

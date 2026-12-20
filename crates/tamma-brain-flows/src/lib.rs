@@ -227,7 +227,7 @@ pub fn folder_packs(dir: &Path) -> Result<Vec<PackText>, String> {
             continue;
         }
         for (name, path, kind) in entries(&path)? {
-            if from_file_manager(&name) {
+            if kind.is_file() && from_file_manager(&name) {
                 continue;
             }
             let origin = format!("{id}/{name}");
@@ -295,7 +295,9 @@ pub fn folder_pack_files(dir: &Path) -> Result<Vec<versions::PackFile>, String> 
 /// in; none when it had no packs there.
 pub fn git_folder_pack_files(dir: &Path, rev: &str) -> Result<Vec<versions::PackFile>, String> {
     let files = git_files_under(dir, rev, ".", ".json")?.into_iter();
+    let name = |p: &str| p.rsplit('/').next().unwrap_or_default().to_string();
     files
+        .filter(|(path, _)| !from_file_manager(&name(path)))
         .map(|(path, b)| parsed(format!("{rev}:{path}"), &b))
         .collect()
 }

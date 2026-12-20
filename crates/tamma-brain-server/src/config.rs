@@ -193,7 +193,9 @@ fn cell_key(name: &str) -> Result<Option<(CellServiceKey, [u8; 32])>, String> {
     }
 }
 
-/// The signed pack of the `pack` backend.
+/// The signed pack of the `pack` backend. Only this version is served: after a
+/// restart on another one, runs of the old version answer 404, so let them
+/// finish first. (The production gateways run their flows elsewhere.)
 fn served_packs(dir: Option<&Path>, keys: &[VerifyingKey]) -> Result<ServedPacks, String> {
     let dir = dir.ok_or("the pack backend needs a signed pack in TAMMA_BRAIN_PACK_DIR")?;
     let active = load_signed_pack_dir(dir, keys)

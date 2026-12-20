@@ -258,7 +258,7 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
     assert_eq!(r.body["code"], "invalid_run_token");
 
     // The token is opaque: no internal state is visible.
-    assert!(!sealed.contains("clarify") && !sealed.contains("sample-main"));
+    assert!(!sealed.contains("outline") && !sealed.contains("sample-main"));
 
     // Another seat (even in the same tenant) cannot use it.
     let other = h.client("tenant-a", "seat-2").await;
@@ -364,7 +364,7 @@ async fn anomaly_detector_blocks_token_fuzzing_and_dummy_runs() {
     let mut codes = Vec::new();
     for i in 0..6 {
         let bogus = json!(format!("v1.{}", b64e(&sha256(&[&[i as u8]]))));
-        let r = c.next(&bogus, 1, "clarify", receipt(&[])).await;
+        let r = c.next(&bogus, 1, "outline", receipt(&[])).await;
         codes.push(r.status);
     }
     assert_eq!(codes[0], StatusCode::UNAUTHORIZED);

@@ -356,7 +356,7 @@ mod flow_ref_tests {
         assert_eq!(flow.flow_version, resp.workflow_version);
         assert_eq!(flow.pack_version, resp.pack_version);
         let adv = e.cancel(claims, 3).expect("cancel");
-        let evs = on_cancel(&resp.run_id, &flow, "clarify", &adv, 3);
+        let evs = on_cancel(&resp.run_id, &flow, "outline", &adv, 3);
         assert!(!evs.is_empty());
         assert!(evs
             .iter()

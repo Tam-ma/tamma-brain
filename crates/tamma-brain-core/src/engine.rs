@@ -194,8 +194,7 @@ pub const PREMERGE_FAILED: &str = "git_action.premerge_failed";
 const DONE_CHECKS_FAILED: &str = "done_checks_failed";
 
 /// Where a deliver stage sends a change that failed its done checks: where the workflow's
-/// last verify stage before it sends a failed verification (`repair` in `issue-to-pr`, `fix`
-/// in `bugfix-fast`). `None` when no earlier verify stage routes a failure back by `goto`.
+/// last verify stage before it sends a failed verification. `None` when no earlier verify stage routes a failure back by `goto`.
 pub fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
     wf.stages
         .get(..stage_idx as usize)?
@@ -1523,6 +1522,10 @@ pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 /// `DesktopReviewSettle`). The Elsa rows were checked against Tam-ma/tamma at `50fce92c^`
 /// (the last commit before those policies dropped fixed turn limits). Only invoked when `!claims.optional_max_turns` and the backend
 /// emitted `max_turns: None`; new clients never receive these numbers.
+///
+/// The one place in this repository that still knows stages of live flows: released
+/// clients cannot read a step without the number, and the flows no longer carry it.
+/// It goes when those clients are no longer supported.
 pub fn legacy_max_turns_for_call(
     workflow_id: &str,
     stage_id: &str,

@@ -63,7 +63,7 @@ fn a_published_version_cannot_change_or_go() {
 
 #[test]
 fn a_wording_fix_needs_a_patch() {
-    let edit = |w: &mut Value| w["stages"][0]["template"] = json!("Restate the request.");
+    let edit = |w: &mut Value| w["stages"][0]["template"] = json!("Other text.");
     let ok = next("1.1.2", "1.1.2", edit);
     assert!(check(&base_with_1_1_1(), &head_with(vec![ok])).is_empty());
     let unbumped = next("1.1.2", "1.1.1", edit);
@@ -73,10 +73,10 @@ fn a_wording_fix_needs_a_patch() {
 
 #[test]
 fn removing_a_stage_needs_a_major_and_says_why() {
-    // Drop `clarify`: the entry moves to `plan`.
+    // Drop `outline`: the entry moves to `build`.
     let edit = |w: &mut Value| {
         w["stages"].as_array_mut().expect("stages").remove(0);
-        w["entry"] = json!("plan");
+        w["entry"] = json!("build");
     };
     let f = check(
         &base_with_1_1_1(),
@@ -85,7 +85,7 @@ fn removing_a_stage_needs_a_major_and_says_why() {
     let small: Vec<_> = f.iter().filter(|x| x.code == "bump-too-small").collect();
     assert_eq!(small.len(), 2, "workflow and pack: {f:?}");
     assert!(
-        small[0].message.contains("stage 'clarify' removed"),
+        small[0].message.contains("stage 'outline' removed"),
         "{f:?}"
     );
     assert!(small[0].message.contains("needs a major"), "{f:?}");
@@ -101,7 +101,7 @@ fn adding_a_stage_needs_a_minor() {
     let edit = |w: &mut Value| {
         let mut extra = w["stages"][0].clone();
         extra["stage_id"] = json!("double_check");
-        extra["on_pass"] = json!({"goto": "plan"});
+        extra["on_pass"] = json!({"goto": "build"});
         w["stages"].as_array_mut().expect("stages").push(extra);
         w["stages"][0]["on_pass"] = json!({"goto": "double_check"});
     };
@@ -210,14 +210,14 @@ static REF_GATES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
 
 #[test]
 fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
-    // Head has 2.0.0 (clarify removed); roll back to 1.1.1's content.
+    // Head has 2.0.0 (outline removed); roll back to 1.1.1's content.
     let v2 = next("2.0.0", "2.0.0", |w| {
         w["stages"].as_array_mut().expect("stages").remove(0);
-        w["entry"] = json!("plan");
+        w["entry"] = json!("build");
     });
     let head = head_with(vec![v2]);
-    let doc = rollback(&head, "sample", "1.1.1", "clarify is back", &[]).expect("rollback");
-    // Bringing `clarify` back moves the entry stage, a contract change, so
+    let doc = rollback(&head, "sample", "1.1.1", "outline is back", &[]).expect("rollback");
+    // Bringing `outline` back moves the entry stage, a contract change, so
     // sample-main and the pack move a major; sample-quick is unchanged and
     // keeps its version.
     assert_eq!(doc["version"], "3.0.0");

@@ -147,7 +147,7 @@ fn runs_stay_on_their_version_when_a_new_one_is_published() {
     assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.1.0");
     // Also in a new instance, which has to find the version by the run.
     t.restart();
-    let (kind, r) = run.step(&s, receipt(&["plan"]));
+    let (kind, r) = run.step(&s, receipt(&["patch"]));
     assert_eq!(kind, "execute", "{}", r.body);
     assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.1.0");
 }

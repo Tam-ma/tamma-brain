@@ -5,28 +5,24 @@
     "role_providers": {
       "planner": [
         "anthropic",
-        "openai",
-        "google"
+        "openai"
       ],
       "implementer": [
         "anthropic",
-        "openai",
-        "google"
+        "openai"
       ],
       "tester": [
-        "openai",
         "anthropic",
-        "google"
+        "openai"
       ],
       "repairer": [
         "anthropic",
-        "openai",
-        "google"
+        "openai"
       ],
       "reviewer": [
         "openai",
-        "google",
-        "anthropic"
+        "anthropic",
+        "google"
       ],
       "orchestrator": [
         "anthropic",
@@ -41,45 +37,45 @@
       "version": "1.1.0",
       "title": "Sample flow sample-main",
       "min_protocol": 2,
-      "entry": "clarify",
+      "entry": "outline",
       "limits": {
-        "max_total_steps": 40,
-        "max_loops": 4,
-        "run_ttl_ms": 86400000,
-        "step_ttl_ms": 7200000,
-        "wait_ttl_ms": 1800000,
-        "suspension_ttl_ms": 1800000
+        "max_total_steps": 24,
+        "max_loops": 5,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 5400000,
+        "wait_ttl_ms": 1200000,
+        "suspension_ttl_ms": 1200000
       },
       "gates": {
         "ambiguity": {
-          "pass_at": 0.7,
-          "revise_at": 0.4
+          "pass_at": 0.65,
+          "revise_at": 0.35
         },
         "plan": {
-          "pass_at": 0.7,
-          "revise_at": 0.4
+          "pass_at": 0.65,
+          "revise_at": 0.35
         },
         "gate": {
-          "pass_at": 0.8,
-          "revise_at": 0.5
+          "pass_at": 0.75,
+          "revise_at": 0.45
         },
         "autonomy": {
-          "guided": 0.8,
-          "autonomous": 0.7
+          "guided": 0.85,
+          "autonomous": 0.65
         }
       },
       "stages": [
         {
-          "stage_id": "clarify",
-          "title": "Sample step clarify",
+          "stage_id": "outline",
+          "title": "Sample step outline",
           "role": "planner",
           "tier": "fast",
           "kind": "work",
-          "template": "Sample text of the step clarify.\n\n{{issue.summary}}\n\n{{issue.labels}}\n\n{{issue.language}}",
+          "template": "Sample text of the step outline.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{issue.labels}}\n\n{{issue.language}}",
           "acceptance_checks": [
-            "Sample check of clarify"
+            "Sample check of outline"
           ],
-          "max_retries": 1,
+          "max_retries": 2,
           "requires": {
             "documents": [
               "plan"
@@ -91,42 +87,20 @@
             }
           },
           "on_pass": {
-            "goto": "plan"
+            "goto": "build"
           },
           "on_fail": "retry",
           "on_exhausted": "escalate"
         },
         {
-          "stage_id": "plan",
-          "title": "Sample step plan",
-          "role": "planner",
-          "tier": "balanced",
-          "kind": "work",
-          "template": "Sample text of the step plan.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{prior.summary}}",
-          "acceptance_checks": [
-            "Sample check of plan"
-          ],
-          "max_retries": 2,
-          "requires": {
-            "documents": [
-              "plan"
-            ]
-          },
-          "on_pass": {
-            "goto": "implement"
-          },
-          "on_fail": "retry",
-          "on_exhausted": "escalate"
-        },
-        {
-          "stage_id": "implement",
-          "title": "Sample step implement",
+          "stage_id": "build",
+          "title": "Sample step build",
           "role": "implementer",
           "tier": "balanced",
           "kind": "work",
-          "template": "Sample text of the step implement.\n\n{{issue.title}}\n\n{{prior.status}}\n\n{{prior.summary}}",
+          "template": "Sample text of the step build.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{attempt}}\n\n{{max_attempts}}",
           "acceptance_checks": [
-            "Sample check of implement"
+            "Sample check of build"
           ],
           "max_retries": 2,
           "requires": {
@@ -135,7 +109,7 @@
             ]
           },
           "on_pass": {
-            "goto": "verify"
+            "goto": "probe"
           },
           "on_fail": "retry",
           "on_exhausted": "escalate",
@@ -146,45 +120,36 @@
               "tier": "balanced",
               "allowed_tools": [
                 "read_file",
-                "search",
-                "edit_file",
-                "run_tests"
+                "edit_file"
               ],
-              "max_turns": 60
+              "max_turns": 50
             },
             {
               "type": "git_action",
               "action_key": "status"
-            },
-            {
-              "type": "git_action",
-              "action_key": "diff_stat"
             }
           ]
         },
         {
-          "stage_id": "verify",
-          "title": "Sample step verify",
+          "stage_id": "probe",
+          "title": "Sample step probe",
           "role": "tester",
           "tier": "fast",
           "kind": "verify",
-          "template": "Sample text of the step verify.\n\n{{issue.title}}",
+          "template": "Sample text of the step probe.\n\n{{issue.title}}",
           "acceptance_checks": [
-            "Sample check of verify"
+            "Sample check of probe"
           ],
           "max_retries": 0,
           "requires": {
             "tests_pass": true,
-            "lint_pass": true,
-            "documents": [
-              "test_report"
-            ]
+            "lint_pass": true
           },
           "on_pass": {
-            "goto": "review"
+            "goto": "look"
           },
           "on_fail": {
-            "goto": "repair"
+            "goto": "build"
           },
           "exact_calls": [
             {
@@ -192,15 +157,13 @@
               "role": "tester",
               "tier": "fast",
               "allowed_tools": [
-                "read_file",
-                "run_tests",
-                "run_lint"
+                "run_tests"
               ],
-              "max_turns": 20
+              "max_turns": 15
             },
             {
               "type": "verify_gate",
-              "gate_id": "ci-equivalent",
+              "gate_id": "sample-gate",
               "required_checks": [
                 "tests",
                 "lint"
@@ -209,36 +172,14 @@
           ]
         },
         {
-          "stage_id": "repair",
-          "title": "Sample step repair",
-          "role": "repairer",
-          "tier": "balanced",
-          "kind": "work",
-          "template": "Sample text of the step repair.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{attempt}}\n\n{{max_attempts}}",
-          "acceptance_checks": [
-            "Sample check of repair"
-          ],
-          "max_retries": 2,
-          "requires": {
-            "documents": [
-              "patch"
-            ]
-          },
-          "on_pass": {
-            "goto": "verify"
-          },
-          "on_fail": "retry",
-          "on_exhausted": "escalate"
-        },
-        {
-          "stage_id": "review",
-          "title": "Sample step review",
+          "stage_id": "look",
+          "title": "Sample step look",
           "role": "reviewer",
           "tier": "frontier",
           "kind": "review",
-          "template": "Sample text of the step review.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{prior.summary}}",
+          "template": "Sample text of the step look.\n\n{{issue.title}}\n\n{{prior.summary}}",
           "acceptance_checks": [
-            "Sample check of review"
+            "Sample check of look"
           ],
           "max_retries": 1,
           "requires": {
@@ -247,49 +188,44 @@
             ]
           },
           "on_pass": {
-            "goto": "push"
+            "goto": "send"
           },
           "on_fail": "retry",
-          "on_revise": {
-            "goto": "implement"
-          },
           "on_exhausted": "escalate",
+          "on_revise": {
+            "goto": "build"
+          },
           "exact_calls": [
             {
               "type": "provider_turn",
               "role": "reviewer",
               "tier": "frontier",
               "allowed_tools": [
-                "read_file",
-                "search"
+                "read_file"
               ],
-              "max_turns": 30
-            },
-            {
-              "type": "git_action",
-              "action_key": "diff_stat"
+              "max_turns": 25
             }
           ]
         },
         {
-          "stage_id": "push",
-          "title": "Sample step push",
+          "stage_id": "send",
+          "title": "Sample step send",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step push.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step send.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of push"
+            "Sample check of send"
           ],
           "max_retries": 1,
           "requires": {},
           "on_pass": {
-            "goto": "open_pr"
+            "goto": "propose"
           },
           "on_fail": "retry",
           "on_exhausted": "escalate",
           "on_denied": {
-            "goto": "merge_local"
+            "goto": "fold"
           },
           "exact_calls": [
             {
@@ -299,14 +235,14 @@
           ]
         },
         {
-          "stage_id": "open_pr",
-          "title": "Sample step open_pr",
+          "stage_id": "propose",
+          "title": "Sample step propose",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step open_pr.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step propose.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of open_pr"
+            "Sample check of propose"
           ],
           "max_retries": 1,
           "requires": {},
@@ -314,7 +250,7 @@
           "on_fail": "retry",
           "on_exhausted": "escalate",
           "on_denied": {
-            "goto": "merge_local"
+            "goto": "fold"
           },
           "exact_calls": [
             {
@@ -324,14 +260,14 @@
           ]
         },
         {
-          "stage_id": "merge_local",
-          "title": "Sample step merge_local",
+          "stage_id": "fold",
+          "title": "Sample step fold",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step merge_local.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step fold.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of merge_local"
+            "Sample check of fold"
           ],
           "max_retries": 1,
           "requires": {},
@@ -353,65 +289,43 @@
       "version": "1.1.0",
       "title": "Sample flow sample-quick",
       "min_protocol": 2,
-      "entry": "reproduce",
+      "entry": "mend",
       "limits": {
-        "max_total_steps": 20,
-        "max_loops": 3,
-        "run_ttl_ms": 43200000,
-        "step_ttl_ms": 3600000,
-        "wait_ttl_ms": 1800000,
-        "suspension_ttl_ms": 1800000
+        "max_total_steps": 10,
+        "max_loops": 4,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 2700000,
+        "wait_ttl_ms": 1200000,
+        "suspension_ttl_ms": 1200000
       },
       "gates": {
         "ambiguity": {
-          "pass_at": 0.7,
-          "revise_at": 0.4
+          "pass_at": 0.65,
+          "revise_at": 0.35
         },
         "plan": {
-          "pass_at": 0.7,
-          "revise_at": 0.4
+          "pass_at": 0.65,
+          "revise_at": 0.35
         },
         "gate": {
-          "pass_at": 0.8,
-          "revise_at": 0.5
+          "pass_at": 0.75,
+          "revise_at": 0.45
         },
         "autonomy": {
-          "guided": 0.8,
-          "autonomous": 0.7
+          "guided": 0.85,
+          "autonomous": 0.65
         }
       },
       "stages": [
         {
-          "stage_id": "reproduce",
-          "title": "Sample step reproduce",
-          "role": "tester",
-          "tier": "fast",
-          "kind": "work",
-          "template": "Sample text of the step reproduce.\n\n{{issue.title}}\n\n{{issue.summary}}",
-          "acceptance_checks": [
-            "Sample check of reproduce"
-          ],
-          "max_retries": 1,
-          "requires": {
-            "documents": [
-              "test_report"
-            ]
-          },
-          "on_pass": {
-            "goto": "fix"
-          },
-          "on_fail": "retry",
-          "on_exhausted": "escalate"
-        },
-        {
-          "stage_id": "fix",
-          "title": "Sample step fix",
+          "stage_id": "mend",
+          "title": "Sample step mend",
           "role": "implementer",
           "tier": "balanced",
           "kind": "work",
-          "template": "Sample text of the step fix.\n\n{{issue.title}}\n\n{{prior.summary}}",
+          "template": "Sample text of the step mend.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{prior.summary}}",
           "acceptance_checks": [
-            "Sample check of fix"
+            "Sample check of mend"
           ],
           "max_retries": 2,
           "requires": {
@@ -420,41 +334,41 @@
             ]
           },
           "on_pass": {
-            "goto": "check"
+            "goto": "recheck"
           },
           "on_fail": "retry",
           "on_exhausted": "escalate"
         },
         {
-          "stage_id": "check",
-          "title": "Sample step check",
+          "stage_id": "recheck",
+          "title": "Sample step recheck",
           "role": "tester",
           "tier": "fast",
           "kind": "verify",
-          "template": "Sample text of the step check.\n\n{{issue.title}}",
+          "template": "Sample text of the step recheck.\n\n{{issue.title}}",
           "acceptance_checks": [
-            "Sample check of check"
+            "Sample check of recheck"
           ],
           "max_retries": 0,
           "requires": {
             "tests_pass": true
           },
           "on_pass": {
-            "goto": "merge_local"
+            "goto": "fold"
           },
           "on_fail": {
-            "goto": "fix"
+            "goto": "mend"
           }
         },
         {
-          "stage_id": "merge_local",
-          "title": "Sample step merge_local",
+          "stage_id": "fold",
+          "title": "Sample step fold",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step merge_local.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step fold.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of merge_local"
+            "Sample check of fold"
           ],
           "max_retries": 1,
           "requires": {},
@@ -462,7 +376,7 @@
           "on_fail": "retry",
           "on_exhausted": "escalate",
           "on_denied": {
-            "goto": "push"
+            "goto": "send"
           },
           "exact_calls": [
             {
@@ -472,19 +386,19 @@
           ]
         },
         {
-          "stage_id": "push",
-          "title": "Sample step push",
+          "stage_id": "send",
+          "title": "Sample step send",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step push.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step send.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of push"
+            "Sample check of send"
           ],
           "max_retries": 1,
           "requires": {},
           "on_pass": {
-            "goto": "open_pr"
+            "goto": "propose"
           },
           "on_fail": "retry",
           "on_exhausted": "escalate",
@@ -497,14 +411,14 @@
           ]
         },
         {
-          "stage_id": "open_pr",
-          "title": "Sample step open_pr",
+          "stage_id": "propose",
+          "title": "Sample step propose",
           "role": "implementer",
           "tier": "fast",
           "kind": "deliver",
-          "template": "Sample text of the step open_pr.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{user.decisions}}",
+          "template": "Sample text of the step propose.\n\n{{issue.title}}\n\n{{user.decisions}}",
           "acceptance_checks": [
-            "Sample check of open_pr"
+            "Sample check of propose"
           ],
           "max_retries": 1,
           "requires": {},

@@ -171,7 +171,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     let r_old = to_resp(t.send(req_old));
     assert_eq!(r_old.status, 200, "{}", r_old.body);
-    assert_eq!(r_old.body["directive"]["stage_id"], "clarify");
+    assert_eq!(r_old.body["directive"]["stage_id"], "outline");
     assert_eq!(
         r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
         Some(40),

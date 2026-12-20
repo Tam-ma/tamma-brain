@@ -72,7 +72,7 @@ async fn full_lifecycle_with_repair_and_review_loops() {
     assert_eq!(s.body["pack_version"], "sample@1.0.0");
     assert_eq!(s.body["workflow_version"], "1.0.0");
     let d = &s.body["directive"];
-    assert_eq!(d["stage_id"], "clarify");
+    assert_eq!(d["stage_id"], "outline");
     assert_eq!(d["pack_version"], "sample@1.0.0");
     assert!(d["compiled_brief"]
         .as_str()
@@ -86,43 +86,41 @@ async fn full_lifecycle_with_repair_and_review_loops() {
         assert_eq!(r.body["decision"]["body"]["stage_id"], stage);
     };
     let (k, r) = cur.step(&c, receipt(&["summary"])).await;
-    expect(&k, &r, "plan");
-    let (k, r) = cur.step(&c, receipt(&["plan"])).await;
-    expect(&k, &r, "implement");
+    expect(&k, &r, "build");
     let (k, r) = cur.step(&c, receipt(&["patch"])).await;
-    expect(&k, &r, "verify");
+    expect(&k, &r, "probe");
     assert!(r.body["decision"]["body"]["exact_calls"]
         .as_array()
         .expect("calls")
         .iter()
         .any(|c| c["type"] == "verify_gate"));
     let (k, r) = cur.step(&c, failing()).await;
-    expect(&k, &r, "repair");
+    expect(&k, &r, "build");
     let (k, r) = cur.step(&c, receipt(&["patch"])).await;
-    expect(&k, &r, "verify");
+    expect(&k, &r, "probe");
     let (k, r) = cur.step(&c, receipt(&["test_report"])).await;
-    expect(&k, &r, "review");
+    expect(&k, &r, "look");
     let mut changes = receipt(&["review"]);
     changes["review_approved"] = json!(false);
     let (k, r) = cur.step(&c, changes).await;
-    expect(&k, &r, "implement");
+    expect(&k, &r, "build");
     for (rec, stage) in [
-        (receipt(&["patch"]), "verify"),
-        (receipt(&["test_report"]), "review"),
+        (receipt(&["patch"]), "probe"),
+        (receipt(&["test_report"]), "look"),
     ] {
         let (k, r) = cur.step(&c, rec).await;
         expect(&k, &r, stage);
     }
     let (k, r) = cur.step(&c, receipt(&["review"])).await;
     assert_eq!(k, "complete");
-    assert_eq!(r.body["decision"]["body"]["steps_executed"], 10);
+    assert_eq!(r.body["decision"]["body"]["steps_executed"], 9);
 
     // Finished runs cannot be advanced.
     let r = c
         .next(
             &cur.run_token,
             cur.step_seq + 1,
-            "review",
+            "look",
             receipt(&["review"]),
         )
         .await;
@@ -174,7 +172,7 @@ async fn idempotent_replay_and_receipt_probing() {
     // Advance once more, then try the stale step-1 cursor with a new receipt.
     let mut cur2 = Cursor::from_start(&s);
     cur2.apply(&first);
-    cur2.step(&c, receipt(&["plan"])).await;
+    cur2.step(&c, receipt(&["patch"])).await;
     let stale = c
         .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
         .await;
@@ -252,9 +250,7 @@ async fn parent_child_sub_workflows_over_http() {
             step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
             stage: ch["directive"]["stage_id"].as_str().expect("stage").into(),
         };
-        let (k, _) = cc.step(&c, receipt(&["patch"])).await;
-        assert_eq!(k, "execute");
-        let (k, r) = cc.step(&c, receipt(&["test_report"])).await;
+        let (k, r) = cc.step(&c, receipt(&["patch"])).await;
         assert_eq!(k, "complete");
         assert_eq!(
             r.body["decision"]["body"]["parent_run_id"],
@@ -279,8 +275,8 @@ async fn parent_child_sub_workflows_over_http() {
     fan_in["child_summaries"] = json!(summaries);
     let (k, r) = parent.step(&c, fan_in).await;
     assert_eq!(k, "execute");
-    assert_eq!(r.body["decision"]["body"]["stage_id"], "integrate");
-    let (k, _) = parent.step(&c, receipt(&["review"])).await;
+    assert_eq!(r.body["decision"]["body"]["stage_id"], "join");
+    let (k, _) = parent.step(&c, receipt(&["summary"])).await;
     assert_eq!(k, "complete");
 
     let metrics = String::from_utf8(h.get("/v1/metrics").await.raw).expect("utf8");
@@ -297,7 +293,7 @@ async fn recursive_depth_limit_over_http() {
     loop {
         let (k, r) = cur.step(&c, receipt(&[])).await;
         if k == "execute" {
-            assert_eq!(r.body["decision"]["body"]["stage_id"], "solve");
+            assert_eq!(r.body["decision"]["body"]["stage_id"], "direct");
             break;
         }
         assert_eq!(k, "spawn_sub_workflows");

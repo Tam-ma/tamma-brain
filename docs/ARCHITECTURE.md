@@ -78,7 +78,10 @@ tag survives reordering and whitespace changes and contains no invisible charact
 
 ## Packs & versioning
 
-* Authoring format: see [`FLOWS.md`](FLOWS.md); no pack is in this repository.
+* Authoring format: see [`FLOWS.md`](FLOWS.md). The packs are in the flows repository;
+  this one has only a made-up one for its tests.
+* The `pack` backend (local development) serves one signed pack. Let its runs finish
+  before a restart on another version: runs of the old one answer 404 after it.
 * Signed packs: `manifest.json` (`format`, `pack_id`, `version`, `entry`, file SHA-256s)
   + `manifest.sig` (Ed25519 over `"tamma-brain-pack-manifest:v1\n" ‖ manifest bytes`).
 * Validation before swap: signature → paths → digests → unlisted files → full compile
@@ -94,8 +97,7 @@ tag survives reordering and whitespace changes and contains no invisible charact
 ## Tamma AI Lite (pack backend)
 
 Lite is the free tier. It serves the packs of its flow store
-([`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)), protocol v2 only: `issue-to-pr` and
-`bugfix-fast` today.
+([`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)), protocol v2 only.
 
 * **Delivery is a set of requested actions, not a mode.** A `deliver` stage requests
   exactly one git action (`push`, `open_pull_request` or `merge`). The Desktop allows,
@@ -103,14 +105,13 @@ Lite is the free tier. It serves the packs of its flow store
   * `done` → `on_pass`.
   * `needs_approval` → an `await_human` wait (kind `action_approval`, options
     approve / deny / abort). Approve re-issues the stage; deny takes the denied route.
-  * `denied` → `on_denied`. Denial is not a failure. `issue-to-pr` pushes and opens a
-    PR, and falls back to a local merge. If that is denied too, the run completes with
+  * `denied` → `on_denied`. Denial is not a failure: a flow can, for example,
+    fall back to a local merge. If every action is denied, the run completes with
     outcome `not_delivered`. An allowed local merge counts as delivery.
   * A failed step whose `notes` is `git_action.premerge_failed` means the change failed
     the Desktop's done checks before the action, so nothing was delivered. It is routed
     like a failed verification: to the `on_fail` of the last `verify` stage before the
-    deliver stage (`repair` in `issue-to-pr`, `fix` in `bugfix-fast`), then on through
-    verify and review to delivery again. Each round is a backward loop; once the run's
+    deliver stage, then on from there to delivery again. Each round is a backward loop; once the run's
     loop count reaches `max_loops` the person gets an `await_human` wait (reason
     `done_checks_failed`, options repair / use_fallback / abort). Which checks failed
     never leaves the Desktop; it adds them to the repair turn and to the question it

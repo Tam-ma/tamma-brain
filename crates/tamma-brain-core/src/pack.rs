@@ -1733,31 +1733,31 @@ mod tests {
         assert!(mutate_lite(|wf| wf["min_protocol"] = 3.into()).is_err());
         // on_denied only belongs on deliver stages.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "review")["on_denied"] = "complete".into();
+            lite_stage(wf, "look")["on_denied"] = "complete".into();
         })
         .is_err());
         // A denied action never retries the same request.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["on_denied"] = "retry".into();
+            lite_stage(wf, "send")["on_denied"] = "retry".into();
         })
         .is_err());
         // Exactly one requested action per deliver stage.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+            lite_stage(wf, "send")["exact_calls"] = serde_json::json!([
                 {"type": "git_action", "action_key": "push"},
                 {"type": "git_action", "action_key": "merge"}
             ]);
         })
         .is_err());
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+            lite_stage(wf, "send")["exact_calls"] = serde_json::json!([
                 {"type": "git_action", "action_key": "force_push"}
             ]);
         })
         .is_err());
         // A push alone is not a delivery.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["on_pass"] = "complete".into();
+            lite_stage(wf, "send")["on_pass"] = "complete".into();
         })
         .is_err());
     }
@@ -1939,8 +1939,8 @@ mod tests {
                 .as_object_mut()
                 .expect("obj")
                 .remove("on_depth_limit");
-            // keep "solve" reachable
-            rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "solve"});
+            // keep "direct" reachable
+            rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "direct"});
         });
         let err = r.expect_err("must fail");
         assert!(matches!(err, CoreError::Pack(m) if m.contains("on_depth_limit")));

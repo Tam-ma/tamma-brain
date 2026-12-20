@@ -70,7 +70,13 @@ fn parse(args: &[String]) -> Option<(Mode, Args)> {
     let mut it = args.iter();
     let mode = Mode::parse(it.next()?)?;
     let mut a = Args::default();
+    let mut given = Vec::new();
     while let Some(x) = it.next() {
+        // Only breakpoints add up.
+        if x != "--break" && given.contains(&x) {
+            return None;
+        }
+        given.push(x);
         match x.as_str() {
             "--step" => a.step = true,
             "--control" => a.control = true,

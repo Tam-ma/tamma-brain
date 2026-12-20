@@ -56,6 +56,9 @@ pub struct ClientKeys {
     pub admin_token: Option<String>,
     /// `pack_id@version` new runs are expected to pin.
     pub expected_pack: String,
+    /// A flow that ends by pushing the change, and any other one.
+    pub main_flow: String,
+    pub other_flow: String,
 }
 
 /// Everything an in-process deployment needs, generated fresh.
@@ -109,6 +112,8 @@ impl Fixture {
                 audience: AUDIENCE.into(),
                 admin_token: Some(admin_token),
                 expected_pack: "sample@1.1.0".into(),
+                main_flow: "sample-main".into(),
+                other_flow: "sample-quick".into(),
             },
             r2: Mutex::default(),
             flow_signer,
@@ -645,6 +650,16 @@ pub struct Cursor {
     pub run_token: Value,
     pub step_seq: u64,
     pub stage: String,
+    /// What the step asks to be done with the change, if anything.
+    pub action: Option<String>,
+}
+
+fn action_of(directive: &Value) -> Option<String> {
+    let calls = directive["exact_calls"].as_array()?;
+    let [call] = calls.as_slice() else {
+        return None;
+    };
+    call["action_key"].as_str().map(String::from)
 }
 
 impl Cursor {
@@ -657,6 +672,7 @@ impl Cursor {
                 .as_str()
                 .expect("stage")
                 .into(),
+            action: action_of(&r.body["directive"]),
         }
     }
 
@@ -671,6 +687,7 @@ impl Cursor {
         if kind == "execute" {
             self.step_seq = body["step_seq"].as_u64().expect("seq");
             self.stage = body["stage_id"].as_str().expect("stage").into();
+            self.action = action_of(body);
         }
         kind
     }
@@ -690,24 +707,28 @@ pub fn event_kinds(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Drive a v2 sample-main run to its first delivery stage (`push`).
-pub fn at_push(s: &Seat<'_>, expected_pack: &str) -> Cursor {
-    let r = s.start_v2("sample-main");
+/// Drive a v2 run of the flow to the step that asks for the push. It follows
+/// the gateway and knows no step of the flow, so it also works on the live ones.
+pub fn at_push(s: &Seat<'_>, k: &ClientKeys) -> Cursor {
+    let r = s.start_v2(&k.main_flow);
     assert_eq!(r.status, 200, "start: {}", r.body);
     assert_eq!(r.body["protocol_version"], "v2");
     let version = |tag: &str| {
         let (id, v) = tag.split_once('@').expect("tag");
         (id.to_string(), Version::parse(v).expect("version"))
     };
-    let (got, want) = (r.body["pack_version"].as_str(), version(expected_pack));
+    let (got, want) = (r.body["pack_version"].as_str(), version(&k.expected_pack));
     let got = version(got.expect("pack_version"));
     assert!(got.0 == want.0 && got.1 >= want.1, "{got:?}, not {want:?}");
     let mut c = Cursor::from_start(&r);
-    for kinds in [["plan"], ["plan"], ["patch"], ["test_report"], ["review"]] {
-        assert_eq!(c.step(s, receipt(&kinds)).0, "execute");
+    for _ in 0..20 {
+        if c.action.as_deref() == Some("push") {
+            return c;
+        }
+        let all = receipt(&["plan", "patch", "test_report", "review"]);
+        assert_eq!(c.step(s, all).0, "execute");
     }
-    assert_eq!(c.stage, "push");
-    c
+    panic!("no push after 20 steps");
 }
 
 // ---------------------------------------------------------------------------
@@ -737,14 +758,14 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     // -- v1 clients get "update required" ------------------------------------
     let r = a.post(
         "/v1/workflows/start",
-        json!({"workflow_id": "sample-main", "issue": issue()}),
+        json!({"workflow_id": k.main_flow, "issue": issue()}),
     );
     assert_eq!(r.status, 426, "v1 start: {}", r.body);
     assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED");
     done.push("v1 start → 426 PROTOCOL.UPDATE_REQUIRED");
 
     // -- a full v2 run with a human wait ------------------------------------
-    let mut run = at_push(&a, &k.expected_pack);
+    let mut run = at_push(&a, k);
     let (kind, r) = run.step(&a, action_receipt("push", "needs_approval"));
     assert_eq!(kind, "await_human", "{}", r.body);
     let wait = r.body["decision"]["body"].clone();
@@ -760,7 +781,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         "choice": "approve", "answered_by": "user",
     }));
     assert_eq!(run.apply(&r), "execute");
-    assert_eq!(run.stage, "push");
+    assert_eq!(run.action.as_deref(), Some("push"));
     done.push("start → steps → await_human → respond");
 
     // Idempotent replay of the same receipt.
@@ -826,16 +847,16 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     done.push("seat isolation");
 
     // -- denied delivery ends not_delivered ----------------------------------
-    let mut run = at_push(&b, &k.expected_pack);
+    let mut run = at_push(&b, k);
     run.step(&b, action_receipt("push", "denied"));
-    assert_eq!(run.stage, "merge_local");
+    assert_eq!(run.action.as_deref(), Some("merge"));
     let (kind, r) = run.step(&b, action_receipt("merge", "denied"));
     assert_eq!(kind, "complete");
     assert_eq!(r.body["decision"]["body"]["outcome"], "not_delivered");
     done.push("denied actions → not_delivered");
 
     // -- start idempotency -----------------------------------------------------
-    let body = json!({"workflow_id": "sample-quick", "issue": issue(), "protocol_version": "v2", "client_request_id": "cid-1"});
+    let body = json!({"workflow_id": k.other_flow, "issue": issue(), "protocol_version": "v2", "client_request_id": "cid-1"});
     let s1 = b.post("/v1/workflows/start", body.clone());
     assert_eq!(s1.status, 200, "{}", s1.body);
     let s2 = b.post("/v1/workflows/start", body);
@@ -895,7 +916,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         );
         assert_eq!(r.status, 200, "admin revoke: {}", r.body);
         assert_eq!(r.body["revoked"], true);
-        assert_eq!(c.start_v2("sample-main").status, 401);
+        assert_eq!(c.start_v2(&k.main_flow).status, 401);
         done.push("admin revokes a seat's device");
 
         // Account deletion: the admin erases a seat; nothing can be enrolled.
@@ -920,7 +941,7 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
         let r = erase(admin);
         assert_eq!(r.status, 200, "admin erase: {}", r.body);
         assert_eq!(r.body["erased"], true);
-        assert_eq!(e.start_v2("sample-main").status, 401);
+        assert_eq!(e.start_v2(&k.main_flow).status, 401);
         assert_eq!(e.other_device(k, "dev-e2").register().status, 403);
         done.push("admin erases a seat; no device can be enrolled");
     }

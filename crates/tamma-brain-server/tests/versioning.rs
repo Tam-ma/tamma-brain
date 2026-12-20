@@ -10,13 +10,13 @@ use serde_json::{json, Value};
 use tamma_brain_core::pack::sign_bundle;
 use tamma_brain_core::sample;
 
-/// Reference pack re-versioned; `sample-main` gets workflow version `wf_version`
+/// The sample pack re-versioned; `sample-main` gets workflow version `wf_version`
 /// and a recognisable change to its first stage title.
 fn pack_json(version: &str, wf_version: &str) -> Vec<u8> {
     let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
     v["version"] = version.into();
     v["workflows"][0]["version"] = wf_version.into();
-    v["workflows"][0]["stages"][0]["title"] = format!("Clarify the request ({wf_version})").into();
+    v["workflows"][0]["stages"][0]["title"] = format!("Changed step ({wf_version})").into();
     serde_json::to_vec_pretty(&v).expect("json")
 }
 
@@ -73,11 +73,10 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
 
     // The 1.1.1 run keeps going on its pinned (draining) version to completion.
     for (rec, stage) in [
-        (receipt(&["plan"]), "implement"),
-        (receipt(&["patch"]), "verify"),
-        (receipt(&["test_report"]), "review"),
-        (receipt(&["review"]), "push"),
-        (action_receipt("push", "done"), "open_pr"),
+        (receipt(&["patch"]), "probe"),
+        (receipt(&["test_report"]), "look"),
+        (receipt(&["review"]), "send"),
+        (action_receipt("push", "done"), "propose"),
     ] {
         let (k, r) = v1.step(&c, rec).await;
         assert_eq!(k, "execute");
@@ -315,7 +314,8 @@ async fn children_are_pinned_to_the_parent_pack() {
             .expect("stage")
             .into(),
     };
-    let (_, r) = cc.step(&c, receipt(&["patch"])).await;
+    // Without its patch, the step is asked for again.
+    let (_, r) = cc.step(&c, receipt(&[])).await;
     assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.0.0");
 }
 
@@ -328,7 +328,7 @@ async fn v1_client_is_pinned_to_1_0_0_and_completes() {
     assert_eq!(s.body["protocol_version"], "v1");
     assert_eq!(s.body["pack_version"], "sample@1.0.0");
     let mut run = Cursor::from_start(&s);
-    for kinds in [["plan"], ["plan"], ["patch"], ["test_report"]] {
+    for kinds in [["plan"], ["patch"], ["test_report"]] {
         let (k, _) = run.step(&c, receipt(&kinds)).await;
         assert_eq!(k, "execute");
     }

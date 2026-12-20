@@ -173,7 +173,6 @@ fn respond_replay_after_token_expiry_returns_cached_response() {
         .to_string();
     for kinds in [
         &["plan"][..],
-        &["plan"][..],
         &["patch"][..],
         &["test_report"][..],
         &["review"][..],
@@ -197,7 +196,7 @@ fn respond_replay_after_token_expiry_returns_cached_response() {
             .expect("stage")
             .to_string();
     }
-    assert_eq!(stage, "push");
+    assert_eq!(stage, "send");
 
     let wait_resp = s.post(
         "/v1/workflows/next-step",

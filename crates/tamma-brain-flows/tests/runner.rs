@@ -165,15 +165,7 @@ fn a_dry_run_streams_the_whole_run_and_no_token() {
     assert_eq!(o.end.as_ref().expect("end").outcome, "succeeded");
     assert_eq!(
         o.stages(),
-        [
-            "clarify",
-            "plan",
-            "implement",
-            "verify",
-            "review",
-            "push",
-            "open_pr"
-        ]
+        ["outline", "build", "probe", "look", "send", "propose"]
     );
     for l in &o.lines {
         assert_eq!(l["schema"], SCHEMA);
@@ -192,7 +184,7 @@ fn a_dry_run_streams_the_whole_run_and_no_token() {
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
     let last = o.lines.last().expect("last");
     assert_eq!(last["type"], "run.finished");
-    assert_eq!(last["steps"], 7);
+    assert_eq!(last["steps"], 6);
     let text = o.jsonl();
     for field in ["run_token", "completion_proof", "authorization"] {
         assert!(!text.contains(field), "{field} in the output");
@@ -203,47 +195,47 @@ fn a_dry_run_streams_the_whole_run_and_no_token() {
 fn varied() -> Vec<(&'static str, Value, Value)> {
     vec![
         (
-            "repair loop, then approval denied",
-            json!({"verify": [{"outcome": "fail"}], "push": [{"outcome": "needs_approval"}]}),
-            json!({"push": [{"choice": "deny"}]}),
+            "sent back, then approval denied",
+            json!({"probe": [{"outcome": "fail"}], "send": [{"outcome": "needs_approval"}]}),
+            json!({"send": [{"choice": "deny"}]}),
         ),
         (
             "approved, then denied everywhere",
             json!({
-                "push": [{"outcome": "needs_approval"}],
-                "open_pr": [{"outcome": "denied"}],
-                "merge_local": [{"outcome": "denied"}]
+                "send": [{"outcome": "needs_approval"}],
+                "propose": [{"outcome": "denied"}],
+                "fold": [{"outcome": "denied"}]
             }),
-            json!({"push": [{"choice": "approve"}]}),
+            json!({"send": [{"choice": "approve"}]}),
         ),
         (
             "review revised, then unknown and approved",
-            json!({"review": [{"outcome": "revise"}, {"outcome": "review_approval_unknown"}]}),
-            json!({"review": [{"choice": "approve"}]}),
+            json!({"look": [{"outcome": "revise"}, {"outcome": "review_approval_unknown"}]}),
+            json!({"look": [{"choice": "approve"}]}),
         ),
         (
             "review unknown, changes requested",
-            json!({"review": [{"outcome": "review_approval_unknown"}]}),
-            json!({"review": [{"choice": "request_changes"}]}),
+            json!({"look": [{"outcome": "review_approval_unknown"}]}),
+            json!({"look": [{"choice": "request_changes"}]}),
         ),
         (
             "blocked, resumed",
-            json!({"plan": [{"outcome": "blocked"}]}),
-            json!({"plan": [{"choice": "resume"}]}),
+            json!({"outline": [{"outcome": "blocked"}]}),
+            json!({"outline": [{"choice": "resume"}]}),
         ),
         (
             "blocked, aborted",
-            json!({"plan": [{"outcome": "blocked"}]}),
-            json!({"plan": [{"choice": "abort"}]}),
+            json!({"outline": [{"outcome": "blocked"}]}),
+            json!({"outline": [{"choice": "abort"}]}),
         ),
         (
             "done checks failed at delivery",
-            json!({"push": [{"outcome": "checks_failed"}]}),
+            json!({"send": [{"outcome": "checks_failed"}]}),
             json!({}),
         ),
         (
             "cancelled",
-            json!({"implement": [{"outcome": "cancel"}]}),
+            json!({"build": [{"outcome": "cancel"}]}),
             json!({}),
         ),
     ]
@@ -274,14 +266,13 @@ fn a_replay_of_a_run_goes_the_same_way() {
 fn a_replay_on_an_edited_flow_reports_where_it_differs() {
     let first = sandbox(
         "sample-main",
-        json!({"verify": [{"outcome": "fail"}]}),
+        json!({"probe": [{"outcome": "fail"}]}),
         json!({}),
     );
     let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
     let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
-    let verify = stages.iter_mut().find(|s| s["stage_id"] == "verify");
-    verify.expect("verify")["on_fail"] = json!({"goto": "implement"});
-    stages.retain(|s| s["stage_id"] != "repair");
+    let probe = stages.iter_mut().find(|s| s["stage_id"] == "probe");
+    probe.expect("probe")["on_fail"] = json!({"goto": "outline"});
     let edited = v.to_string();
     // Only the runner's own output says how each stage ended.
     for (text, outcomes) in [(first.jsonl(), true), (first.gateway_log(), false)] {
@@ -294,12 +285,10 @@ fn a_replay_on_an_edited_flow_reports_where_it_differs() {
             .map(|x| (x.only_in, x.event["to_stage"].as_str().unwrap_or_default()))
             .collect();
         let mut want = vec![
-            ("recorded", "repair"),
-            ("recorded", ""),
-            ("recorded", "verify"),
-            ("replayed", "implement"),
+            ("recorded", "build"),
+            ("replayed", "outline"),
             ("replayed", ""),
-            ("replayed", "verify"),
+            ("replayed", "build"),
         ];
         want.retain(|(_, to)| outcomes || !to.is_empty());
         assert_eq!(said, want);
@@ -323,7 +312,7 @@ fn control(breaks: &str, step: bool, lines: &[&str]) -> Control {
 fn a_paused_run_shows_the_inputs_and_waits_for_its_orders() {
     let (tx, rx) = mpsc::channel();
     let c = Control {
-        breakpoints: stage_list("plan,sample-main/push"),
+        breakpoints: stage_list("outline,sample-main/send"),
         step: false,
         input: Some(rx),
         ..Control::default()
@@ -337,7 +326,7 @@ fn a_paused_run_shows_the_inputs_and_waits_for_its_orders() {
     // The orders sent at each pause.
     let mut orders = [
         &["nonsense", "step"][..],
-        &["breakpoints review", "resume"],
+        &["breakpoints look", "resume"],
         &["resume"],
     ]
     .into_iter();
@@ -371,10 +360,10 @@ fn a_paused_run_shows_the_inputs_and_waits_for_its_orders() {
     });
     assert!(end.is_ok());
     assert_eq!(rejected, 1);
-    // `push` is no longer a breakpoint once the list was replaced.
+    // `send` is no longer a breakpoint once the list was replaced.
     assert_eq!(
         seen,
-        ["plan breakpoint", "implement step", "review breakpoint"]
+        ["outline breakpoint", "build step", "look breakpoint"]
     );
 }
 
@@ -393,7 +382,7 @@ fn abort_or_a_closed_input_cancels_the_run() {
 #[test]
 fn a_run_that_does_not_end_is_stopped() {
     let always: Vec<Value> = (0..50).map(|_| json!({"outcome": "fail"})).collect();
-    let s = script(json!({"plan": always}), json!({}));
+    let s = script(json!({"outline": always}), json!({}));
     let o = go_for(
         sample::LATEST,
         "sample-main",
@@ -418,16 +407,16 @@ fn fan_out_pack() -> String {
     child["child_only"] = true.into();
     let mut parent = v["workflows"][1].clone();
     parent["workflow_id"] = "parent".into();
-    let mut plan = v["workflows"][0]["stages"][1].clone();
+    let mut plan = v["workflows"][0]["stages"][0].clone();
     plan["on_pass"] = json!({"goto": "fan"});
     let spawn =
         |label: &str| json!({"workflow_id": "child", "role": "implementer", "label": label});
     parent["stages"] = json!([plan, {
         "stage_id": "fan", "title": "Split", "role": "orchestrator", "tier": "fast",
-        "kind": "fanout", "max_retries": 0, "on_pass": "complete", "on_fail": {"goto": "plan"},
+        "kind": "fanout", "max_retries": 0, "on_pass": "complete", "on_fail": {"goto": "outline"},
         "spawn": [spawn("one"), spawn("two")]
     }]);
-    parent["entry"] = "plan".into();
+    parent["entry"] = "outline".into();
     v["workflows"] = json!([parent, child]);
     v.to_string()
 }
@@ -438,7 +427,7 @@ fn children_run_as_their_own_flows_and_replay_with_the_parent() {
     let f = json!({
         "schema": RECEIPTS_SCHEMA,
         // The first child is cancelled, so the parent plans and splits again.
-        "stages": {"child/fix": [{"outcome": "cancel"}]}
+        "stages": {"child/mend": [{"outcome": "cancel"}]}
     });
     let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
     let o = go(&text, "parent", Mode::Sandbox, s, Control::default());
@@ -469,7 +458,7 @@ fn children_run_as_their_own_flows_and_replay_with_the_parent() {
         "parent",
         Mode::DryRun,
         Script::default(),
-        control("child/fix", false, &[]),
+        control("child/mend", false, &[]),
     );
     assert_eq!(o.end.expect_err("stopped"), Stop::Aborted);
     let last = o.lines.last().expect("last");
@@ -502,11 +491,11 @@ fn stage_mut<'a>(stages: &'a mut [Value], id: &str) -> &'a mut Value {
 
 #[test]
 fn a_failed_review_is_not_replayed_as_a_revision() {
-    let text = edited(|s| stage_mut(s, "review")["on_fail"] = json!("escalate"));
+    let text = edited(|s| stage_mut(s, "look")["on_fail"] = json!("escalate"));
     let f = json!({
         "schema": RECEIPTS_SCHEMA,
-        "stages": {"review": [{"outcome": "fail"}]},
-        "waits": {"review": [{"choice": "retry"}]}
+        "stages": {"look": [{"outcome": "fail"}]},
+        "waits": {"look": [{"choice": "retry"}]}
     });
     let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
     let first = go(&text, "sample-main", Mode::Sandbox, s, Control::default());
@@ -523,7 +512,7 @@ fn an_action_reported_by_a_failed_attempt_is_not_replayed_as_a_success() {
     for then in ["pass", "cancel"] {
         let first = sandbox(
             "sample-main",
-            json!({"push": [failed, {"outcome": then}]}),
+            json!({"send": [failed, {"outcome": then}]}),
             json!({}),
         );
         let pack = sample::LATEST;
@@ -537,8 +526,8 @@ fn an_action_reported_by_a_failed_attempt_is_not_replayed_as_a_success() {
 fn a_run_cancelled_while_it_waits_replays() {
     let first = sandbox(
         "sample-main",
-        json!({"plan": [{"outcome": "blocked"}]}),
-        json!({"plan": [{"choice": "cancel"}]}),
+        json!({"outline": [{"outcome": "blocked"}]}),
+        json!({"outline": [{"choice": "cancel"}]}),
     );
     for text in [first.jsonl(), first.gateway_log()] {
         let pack = sample::LATEST;
@@ -552,7 +541,7 @@ fn a_run_cancelled_while_it_waits_replays() {
 fn an_aborted_run_replays_as_far_as_it_went() {
     let pack = sample::LATEST;
     for lines in [&["abort"][..], &[]] {
-        let o = dry(control("plan", false, lines));
+        let o = dry(control("outline", false, lines));
         assert_eq!(o.end.as_ref().expect_err("stopped"), &Stop::Aborted);
         let (d, end) = replay(pack, "sample-main", &o.jsonl(), pack);
         assert_eq!(d, [""; 0]);
@@ -560,7 +549,7 @@ fn an_aborted_run_replays_as_far_as_it_went() {
     }
     // While a child was running: the parent must not go on.
     let text = fan_out_pack();
-    let c = control("child/fix", false, &[]);
+    let c = control("child/mend", false, &[]);
     let o = go(&text, "parent", Mode::DryRun, Script::default(), c);
     let (d, end) = replay(&text, "parent", &o.jsonl(), &text);
     assert_eq!(d, [""; 0]);
@@ -593,8 +582,8 @@ fn another_child_or_another_outcome_is_a_difference() {
     // The same way through, but the first answer is no longer enough.
     let o = dry(Control::default());
     let stricter = edited(|s| {
-        let clarify = stage_mut(s, "clarify");
-        clarify["requires"] = json!({"documents": ["patch"]});
+        let first = stage_mut(s, "outline");
+        first["requires"] = json!({"documents": ["patch"]});
     });
     let (d, _) = replay(&stricter, "sample-main", &o.jsonl(), sample::LATEST);
     assert_eq!(d.len(), 1, "{d:?}");
@@ -605,7 +594,7 @@ fn another_child_or_another_outcome_is_a_difference() {
 fn a_recording_without_flow_ids_replays_once_it_is_named() {
     let first = sandbox(
         "sample-main",
-        json!({"verify": [{"outcome": "fail"}]}),
+        json!({"probe": [{"outcome": "fail"}]}),
         json!({}),
     );
     let mut v: Value = serde_json::from_str(&first.gateway_log()).expect("json");
@@ -625,12 +614,12 @@ fn a_recording_without_flow_ids_replays_once_it_is_named() {
 #[test]
 fn a_step_the_events_do_not_settle_is_named() {
     // Passing and failing lead the same way.
-    let text = edited(|s| stage_mut(s, "plan")["on_fail"] = json!({"goto": "implement"}));
+    let text = edited(|s| stage_mut(s, "outline")["on_fail"] = json!({"goto": "build"}));
     let s = Script::default();
     let o = go(&text, "sample-main", Mode::DryRun, s, Control::default());
     let rec = Recording::parse(&o.gateway_log()).expect("recording");
     let unsure = rec.answers(&compile(&text)).unsure;
-    assert_eq!(unsure, [("plan".to_string(), 4)]);
+    assert_eq!(unsure, [("outline".to_string(), 3)]);
 }
 
 #[test]
@@ -659,18 +648,18 @@ fn orders_sent_ahead_are_kept_for_the_pauses_they_end() {
             .collect();
         (p.into_iter().flatten().collect::<Vec<_>>(), o.end.is_ok())
     };
-    let c = control("clarify", false, &["resume"]);
-    assert_eq!(paused(c), (vec!["clarify".into()], true));
+    let c = control("outline", false, &["resume"]);
+    assert_eq!(paused(c), (vec!["outline".into()], true));
     let c = control(
-        "clarify",
+        "outline",
         false,
-        &["step", "breakpoints push", "resume", "resume"],
+        &["step", "breakpoints send", "resume", "resume"],
     );
-    let want = ["clarify", "plan", "push"].map(String::from).to_vec();
+    let want = ["outline", "build", "send"].map(String::from).to_vec();
     assert_eq!(paused(c), (want, true));
     let c = control("", false, &["pause", "resume"]);
-    assert_eq!(paused(c), (vec!["clarify".into()], true));
+    assert_eq!(paused(c), (vec!["outline".into()], true));
     // `abort` does not wait its turn.
-    let c = control("plan", false, &["resume", "abort"]);
+    let c = control("outline", false, &["resume", "abort"]);
     assert_eq!(paused(c), (vec![], false));
 }

@@ -198,6 +198,9 @@ fn nothing_in_a_pack_folder_is_passed_over() {
         let link = packs.join("sample/1.2.0.json");
         symlink(&outside, &link).expect("link");
         refused(&link);
+        let link = packs.join("sample/.DS_Store");
+        symlink(&outside, &link).expect("link");
+        refused(&link);
         let link = packs.join("linked");
         symlink(theirs.join("sample"), &link).expect("link");
         refused(&link);
@@ -213,13 +216,18 @@ fn nothing_in_a_pack_folder_is_passed_over() {
 
 #[test]
 fn what_finder_and_explorer_leave_is_not_in_the_way() {
-    let (_tmp, packs) = repository();
+    let (tmp, packs) = repository();
     let dir = packs.to_str().expect("path");
     for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._1.0.0.json"] {
         fs::write(packs.join("sample").join(name), [0u8, 159]).expect("write");
     }
     let (ok, text) = flows(&["validate", "--packs", dir]);
     assert!(ok, "{text}");
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
+    assert!(ok, "{text}");
+    // Also once they are committed.
+    git(tmp.path(), &["add", "-fA"]);
+    git(tmp.path(), &["commit", "-qm", "with leftovers"]);
     let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
     assert!(ok, "{text}");
     // Any other hidden file is still an error.
@@ -238,6 +246,9 @@ fn flags_that_would_be_ignored_are_refused() {
         &["validate", "--first"],
         &["release", "--check", "--packs", dir],
         &["store", "--packs", dir],
+        &["validate", "--packs", dir, "--base", "HEAD"],
+        &["versions", "--packs", dir, "--base", "HEAD", "--write"],
+        &["release", "--check", "extra"],
     ] {
         let (ok, text) = flows(args);
         assert!(!ok && text.contains("usage:"), "{args:?}: {text}");

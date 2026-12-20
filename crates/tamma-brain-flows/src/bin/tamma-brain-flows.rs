@@ -68,8 +68,22 @@ struct Args {
     list: bool,
     packs: Option<PathBuf>,
     first: bool,
-    root_given: bool,
     files: Vec<PathBuf>,
+    given: Vec<String>,
+}
+
+/// The flags each command uses. Any other is a mistake, not ignored.
+fn flags(cmd: &str) -> Option<&'static [&'static str]> {
+    Some(match cmd {
+        "export" => &["--check", "--root"],
+        "validate" => &["--json", "--packs"],
+        "versions" => &["--packs", "--base", "--first", "--json"],
+        "rollback" => &["--packs", "--pack", "--to", "--note", "--write"],
+        "release" => &["--check", "--base", "--root"],
+        "storage" => &["--base", "--root"],
+        "store" => &["--channel", "--keys", "--list"],
+        _ => return None,
+    })
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
@@ -78,14 +92,17 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
         ..Default::default()
     };
     while let Some(x) = it.next() {
+        if x.starts_with("--") {
+            if a.given.contains(&x) {
+                return None;
+            }
+            a.given.push(x.clone());
+        }
         match x.as_str() {
             "--check" => a.check = true,
             "--json" => a.json = true,
             "--write" => a.write = true,
-            "--root" => {
-                a.root = PathBuf::from(it.next()?);
-                a.root_given = true;
-            }
+            "--root" => a.root = PathBuf::from(it.next()?),
             "--base" => a.base = Some(it.next()?),
             "--pack" => a.pack = Some(it.next()?),
             "--to" => a.to = Some(it.next()?),
@@ -93,7 +110,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--channel" => a.channel = Some(it.next()?),
             "--keys" => a.keys = Some(PathBuf::from(it.next()?)),
             "--list" => a.list = true,
-            "--packs" if a.packs.is_none() => a.packs = Some(PathBuf::from(it.next()?)),
+            "--packs" => a.packs = Some(PathBuf::from(it.next()?)),
             "--first" => a.first = true,
             s if s.starts_with("--") => return None,
             _ => a.files.push(PathBuf::from(x)),
@@ -118,15 +135,17 @@ fn main() -> ExitCode {
     let Some(a) = parse(args) else {
         return usage();
     };
-    // Either way of naming packs, but not both; and no flag is ignored.
-    let takes_packs = matches!(cmd.as_str(), "validate" | "versions" | "rollback");
-    let files_instead = cmd == "validate" && !a.files.is_empty();
-    if takes_packs && (a.packs.is_some() == files_instead || a.root_given)
-        || a.packs.is_some() && (!takes_packs || !a.files.is_empty())
-    {
+    let Some(used) = flags(&cmd) else {
         return usage();
-    }
-    if a.first && cmd != "versions" {
+    };
+    let files_fit = match cmd.as_str() {
+        // Files or a folder of packs, not both.
+        "validate" => a.files.is_empty() == a.packs.is_some(),
+        "versions" | "rollback" => a.files.is_empty() && a.packs.is_some(),
+        "store" => a.files.len() == 1,
+        _ => a.files.is_empty(),
+    };
+    if !files_fit || a.given.iter().any(|f| !used.contains(&f.as_str())) {
         return usage();
     }
     match cmd.as_str() {

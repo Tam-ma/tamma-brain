@@ -30,27 +30,27 @@ has() { jq -es "$2" "$tmp/$1.jsonl" >/dev/null || { tail -3 "$tmp/$1.jsonl"; die
 
 cat >"$tmp/receipts.json" <<'JSON'
 {"schema": "tamma.flow-receipts.v1",
- "stages": {"verify": [{"outcome": "fail"}], "push": [{"outcome": "needs_approval"}]},
- "waits": {"push": [{"choice": "deny"}]}}
+ "stages": {"probe": [{"outcome": "fail"}], "send": [{"outcome": "needs_approval"}]},
+ "waits": {"send": [{"choice": "deny"}]}}
 JSON
 
 dry() {
   run dry 0 dry-run --packs "$packs" --definition sample@1.1.1 --workflow sample-main
   has dry '.[-1].type == "run.finished" and .[-1].outcome == "succeeded"'
-  has dry 'map(select(.type == "stage.started").stage_id) | index("push") != null'
+  has dry 'map(select(.type == "stage.started").stage_id) | index("send") != null'
   echo "ok: dry run"
 }
 sandbox() {
   run sandbox 0 sandbox --packs "$packs" --definition sample@1.1.1 --workflow sample-main --receipts "$tmp/receipts.json"
-  has sandbox 'map(select(.type == "stage.started").stage_id) | index("repair") != null and index("merge_local") != null'
+  has sandbox 'map(select(.type == "stage.started").stage_id) | index("fold") != null and (map(select(. == "build")) | length) == 2'
   has sandbox '.[-1].unused_receipts == []'
   # The gateway's own log of the run, for the replays.
   jq -cs 'map(select(.type == "engine.event").event)' "$tmp/sandbox.jsonl" >"$tmp/events.json"
   echo "ok: sandbox run"
 }
 aborted() {
-  run aborted 3 dry-run --packs "$packs" --definition sample@1.1.0 --workflow sample-quick --engine 1 --break fix
-  has aborted 'any(.[]; .type == "stage.paused" and .stage_id == "fix") and .[-1].reason_code == "cancelled"'
+  run aborted 3 dry-run --packs "$packs" --definition sample@1.1.0 --workflow sample-quick --engine 1 --break mend
+  has aborted 'any(.[]; .type == "stage.paused" and .stage_id == "mend") and .[-1].reason_code == "cancelled"'
   has aborted 'all(.[]; .engine == 1)'
   echo "ok: an older engine, a breakpoint, and an abort"
 }
@@ -60,11 +60,10 @@ replay() {
   echo "ok: replay on another version"
 }
 edited() {
-  jq '(.workflows[0].stages[] | select(.stage_id == "verify").on_fail) = {"goto": "implement"}
-      | .workflows[0].stages |= map(select(.stage_id != "repair"))' \
+  jq '(.workflows[0].stages[] | select(.stage_id == "probe").on_fail) = {"goto": "outline"}' \
     "$packs/sample/1.1.1.json" >"$tmp/edited.json"
   run edited 1 replay --events "$tmp/events.json" --packs "$packs" --definition "$tmp/edited.json"
-  has edited 'any(.[]; .type == "replay.difference" and .event.to_stage == "implement")'
+  has edited 'any(.[]; .type == "replay.difference" and .event.to_stage == "outline")'
   echo "ok: replay on an edited playbook reports the differences"
 }
 # Each run has its own gateway and directory, so they can go side by side.

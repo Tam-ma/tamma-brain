@@ -19,7 +19,7 @@ fn a_run_survives_restarts_and_instance_changes() {
     let s = Seat::new(&t, k, "tenant-s2", "seat-1");
     assert_eq!(s.register().status, 201);
 
-    let mut run = at_push(&s, &k.expected_pack);
+    let mut run = at_push(&s, k);
     t.restart();
     let (kind, r) = run.step(&s, action_receipt("push", "needs_approval"));
     assert_eq!(kind, "await_human", "{}", r.body);
@@ -86,7 +86,7 @@ fn replayed_proofs_and_stale_tokens_are_refused_by_another_instance() {
     let mut run = Cursor::from_start(&first);
     let old = run.clone();
     run.step(&s, receipt(&["plan"]));
-    run.step(&s, receipt(&["plan"]));
+    run.step(&s, receipt(&["patch"]));
     t.restart();
     let stale = s.next(&old, receipt(&["plan", "patch"]));
     assert_eq!(stale.status, 409, "{}", stale.body);
