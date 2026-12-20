@@ -45,6 +45,9 @@ pub struct LiteSettings {
     /// Lowest channel `seq` any seat accepts. Bumped with each publish so a
     /// seat that has never seen a channel cannot be served an older one.
     pub min_channel_seq: u64,
+    /// Act as an older engine: versions that need a newer one wait, as after
+    /// a gateway rollback. `None` is this build's engine.
+    pub engine_cap: Option<u32>,
 }
 
 impl std::fmt::Debug for LiteSettings {
@@ -102,6 +105,7 @@ impl LiteSettings {
     /// | `PACK_PUBKEYS` | base64url Ed25519 keys trusted for packs and the channel |
     /// | `RATE_PER_SECOND`, `RATE_BURST`, `MAX_DEVICES`, `DAILY_RUN_STARTS` | limits |
     /// | `MIN_CHANNEL_SEQ` | lowest channel `seq` accepted (required; ≥ 1) |
+    /// | `ENGINE_CAP` | act as this older engine version (optional; never raises it) |
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let req = |n: &str| {
             get(n)
@@ -181,6 +185,10 @@ impl LiteSettings {
                 .ok()
                 .filter(|n: &u64| *n >= 1)
                 .ok_or("MIN_CHANNEL_SEQ must be a positive integer")?,
+            engine_cap: get("ENGINE_CAP")
+                .map(|v| v.trim().parse().ok().filter(|n: &u32| *n >= 1))
+                .map(|v| v.ok_or("ENGINE_CAP must be a positive integer"))
+                .transpose()?,
         };
         // Fail at startup, not on the first request.
         s.token_codec()?;

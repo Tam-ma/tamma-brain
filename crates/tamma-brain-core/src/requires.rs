@@ -195,18 +195,35 @@ mod tests {
         let needs = [("reference@9.0.0".to_string(), ">=9.1.0".to_string())];
         let newest = CompiledPack::reference().expect("reference");
         let tag = newest.version_tag.clone();
-        let reg = PlaybookRegistry::with_unrunnable(Some(newest), vec![], needs.clone().into(), 1);
+        let reg = PlaybookRegistry::with_unrunnable(Ok(newest), vec![], needs.clone().into(), 1);
         assert!(matches!(
             reg.resolve_pinned("reference@9.0.0", "issue-to-pr", "9.0.0"),
             Err(CoreError::NeedsGateway { gateway, .. }) if gateway == ">=9.1.0"
         ));
         let (p, _) = reg.resolve_new("t", "issue-to-pr").expect("runnable");
         assert_eq!(p.version_tag, tag);
-        // Nothing runnable: a new run gets the same typed reason.
-        let reg = PlaybookRegistry::with_unrunnable(None, vec![], needs.into(), 1);
+        // Nothing of the active pack runs here: a new run gets that pack's
+        // need, whatever else is listed.
+        let mut other: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        other["pack_id"] = "acme".into();
+        other["workflows"][0]["workflow_id"] = "acme-flow".into();
+        let other = CompiledPack::compile(&other.to_string(), &|_| None).expect("acme");
+        let needs = [
+            ("reference@10.0.0".to_string(), ">=9.2.0".to_string()),
+            ("reference@9.0.0".to_string(), ">=9.1.0".to_string()),
+            ("zeta@1.0.0".to_string(), ">=99.0.0".to_string()),
+        ];
+        let reg = PlaybookRegistry::with_unrunnable(
+            Err("reference@10.0.0".into()),
+            vec![other],
+            needs.into(),
+            1,
+        );
         assert!(matches!(
             reg.resolve_new("t", "issue-to-pr"),
-            Err(CoreError::NeedsGateway { .. })
+            Err(CoreError::NeedsGateway { version_tag, gateway })
+                if version_tag == "reference@10.0.0" && gateway == ">=9.2.0"
         ));
+        assert!(reg.can_start().is_err());
     }
 }

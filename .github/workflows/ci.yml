@@ -60,6 +60,13 @@ jobs:
           git fetch -q --depth=1 origin "$BASE_SHA"
           cargo run -q -p tamma-brain-flows -- versions --base "$BASE_SHA"
           cargo run -q -p tamma-brain-flows -- storage --base "$BASE_SHA"
+          f=schemas/storage/v1/lite-sqlite.json
+          if [ -n "$(git ls-tree "$BASE_SHA" -- "$f")" ]; then
+            git show "$BASE_SHA:$f" > "$RUNNER_TEMP/base-sqlite.json"
+            python3 -I scripts/check-storage-upgrade.py "$f" "$RUNNER_TEMP/base-sqlite.json"
+          else
+            python3 -I scripts/check-storage-upgrade.py "$f"
+          fi
 
   wasm:
     name: wasm32 build (Lite Worker, router)

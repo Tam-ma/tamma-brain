@@ -67,6 +67,9 @@ pub struct SeatService<S: SeatStorage> {
     limiter: RateLimiter,
     /// Second, much smaller bucket that only owner-made test seats draw from.
     test_seat_limiter: RateLimiter,
+    /// Requests refused only because the gateway is too old: these do not
+    /// use the seat's own budget, up to this one.
+    waiting_limiter: RateLimiter,
     anomaly: AnomalyDetector,
     admin_token_sha256: Option<[u8; 32]>,
     daily_run_starts: u32,
@@ -146,6 +149,7 @@ impl<S: SeatStorage> SeatService<S> {
             idem: SeatIdempotency::new(store.clone(), IDEMPOTENCY_TTL_MS),
             limiter: RateLimiter::new(settings.rate),
             test_seat_limiter: RateLimiter::new(RateConfig::TEST_SEAT),
+            waiting_limiter: RateLimiter::new(settings.rate),
             anomaly: AnomalyDetector::new(settings.anomaly),
             admin_token_sha256: settings.admin_token_sha256,
             daily_run_starts: settings.daily_run_starts,
@@ -184,7 +188,22 @@ impl<S: SeatStorage> SeatService<S> {
             "/v1/orc/decide" => self.orc_decide(packs, req, now),
             _ => Err(CoreError::NotFound("route".into())),
         };
+        if let Err(CoreError::NeedsGateway { .. }) = &res {
+            self.refund_waiting(now);
+        }
         res.unwrap_or_else(LiteResponse::from)
+    }
+
+    /// A run waiting for a gateway upgrade is not the seat's doing, so its
+    /// refused (authenticated) requests leave the budget for the seat's other
+    /// runs. Past a budget of their own they count as usual.
+    fn refund_waiting(&self, now: u64) {
+        if let Ok(Some(seat)) = self.store.bound_seat() {
+            if self.waiting_limiter.check(&seat, now).is_ok() {
+                self.limiter.refund(&seat);
+                self.test_seat_limiter.refund(&seat);
+            }
+        }
     }
 
     /// Serve an admin seat erase ([`ERASE_PATH`]). It needs no packs, so the
@@ -488,6 +507,7 @@ impl<S: SeatStorage> SeatService<S> {
             .erase_seat(&body.tenant_id, &body.seat_id, now)?;
         self.limiter.forget(&key);
         self.test_seat_limiter.forget(&key);
+        self.waiting_limiter.forget(&key);
         self.anomaly.forget(&key);
         Ok(LiteResponse::json(
             200,
@@ -577,6 +597,8 @@ impl<S: SeatStorage> SeatService<S> {
                 retry_after_ms: next_day - now,
             });
         }
+        // Before the start counts toward the seat's anomaly limit.
+        packs.engine.registry().can_start()?;
         self.signal(&seat, Signal::RunStarted, now)?;
         let resp = packs.engine.start_run(&ctx, &body, now)?;
         let out = encode(&resp)?;

@@ -206,12 +206,14 @@ fn versions_cmd(a: &Args) -> ExitCode {
     };
     let mut findings = bundle_changes(&base_bundles, &head_bundles);
     findings.extend(versions::check(&base_files, &head, &shipped));
-    let released = git_files_under(&a.root, base, release::RELEASES_DIR, ".json")
-        .and_then(|b| Ok((b, release::files(&a.root)?, release::releases(&a.root)?)));
+    let released = git_files_under(&a.root, base, release::RELEASES_DIR, ".json").and_then(|b| {
+        let changes = release::changes(&b, &release::files(&a.root)?)?;
+        Ok((changes, release::trusted(&b)?))
+    });
     match released {
-        Ok((base_releases, head_releases, all)) => {
-            findings.extend(release::changes(&base_releases, &head_releases));
-            findings.extend(requires::check(&base_files, &head, &all));
+        Ok((changes, trusted)) => {
+            findings.extend(changes);
+            findings.extend(requires::check(&base_files, &head, &trusted));
         }
         Err(e) => return fail(e),
     }
@@ -314,12 +316,12 @@ fn storage_cmd(a: &Args) -> ExitCode {
     let path = storage::STORAGE_SCHEMA_PATH;
     let check = || -> Result<Vec<String>, String> {
         let old = git_files_under(&a.root, base, path, "")?;
-        // The base may be from before the schema was exported.
-        let old = old
-            .get(path)
-            .map_or(Ok(Vec::new()), |b| storage::statements(b))?;
         let new = storage::statements(storage::export().as_bytes())?;
-        Ok(storage::not_additive(&old, &new))
+        // A base from before the schema was exported has nothing to compare.
+        match old.get(path) {
+            Some(b) => Ok(storage::not_additive(&storage::statements(b)?, &new)),
+            None => Ok(Vec::new()),
+        }
     };
     match check() {
         Ok(bad) if bad.is_empty() => {

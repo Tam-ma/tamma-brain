@@ -1,20 +1,13 @@
 //! Storage changes stay additive, so a rolled-back gateway can read what a
 //! newer one wrote.
 
+use std::collections::BTreeSet;
+
 use serde_json::json;
 use tamma_brain_lite::sql_schema::SCHEMA;
 
 /// The exported seat storage schema, compared across revisions.
 pub const STORAGE_SCHEMA_PATH: &str = "schemas/storage/v1/lite-sqlite.json";
-
-/// Statements that only ever add and are safe to run on every start.
-const ADDITIVE: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS ",
-    "CREATE INDEX IF NOT EXISTS ",
-    "CREATE VIEW IF NOT EXISTS ",
-    "CREATE TRIGGER IF NOT EXISTS ",
-    "INSERT OR IGNORE INTO ",
-];
 
 pub fn export() -> String {
     let v = json!({
@@ -34,18 +27,59 @@ pub fn statements(text: &[u8]) -> Result<Vec<String>, String> {
         .map_err(|e| format!("{STORAGE_SCHEMA_PATH}: {e}"))
 }
 
-/// What in `head` is not an addition to `base`.
+/// What in `head` is not an addition to `base`: the base's statements stay
+/// first, in order, and what follows creates tables or indexes under new
+/// names, or fills a table that is itself new.
+///
+/// Anything else (a trigger, say) can change what an older gateway reads, so
+/// it needs a decision and a change here. `scripts/check-storage-upgrade.py`
+/// runs the statements on a real SQLite.
 pub fn not_additive(base: &[String], head: &[String]) -> Vec<String> {
-    let gone = base
-        .iter()
-        .filter(|s| !head.contains(s))
-        .map(|s| format!("changed or removed: {s}"));
-    let unsafe_new = head
-        .iter()
-        .filter(|s| !base.contains(s))
-        .filter(|s| !ADDITIVE.iter().any(|p| s.starts_with(p)))
-        .map(|s| format!("not an additive statement: {s}"));
-    gone.chain(unsafe_new).collect()
+    if !head.starts_with(base) {
+        return vec![
+            "the existing statements changed, moved or went; only add new ones at the end".into(),
+        ];
+    }
+    let mut names: BTreeSet<String> = base.iter().filter_map(|s| created(s)).collect();
+    let mut new_tables = BTreeSet::new();
+    let mut out = Vec::new();
+    for s in &head[base.len()..] {
+        let w = words(s);
+        let one = !s.contains(';') && !s.contains("--") && !s.contains("/*");
+        let create =
+            |kind: &str| w.starts_with(&["CREATE", kind, "IF", "NOT", "EXISTS"].map(String::from));
+        let ok = if create("TABLE") || create("INDEX") {
+            let fresh = created(s).is_some_and(|n| names.insert(n));
+            if create("TABLE") {
+                new_tables.extend(created(s));
+            }
+            fresh
+        } else if w.starts_with(&["INSERT", "OR", "IGNORE", "INTO"].map(String::from)) {
+            w.get(4).is_some_and(|t| new_tables.contains(t))
+        } else {
+            false
+        };
+        if !ok || !one {
+            out.push(format!("not an additive statement: {s}"));
+        }
+    }
+    out
+}
+
+/// Upper-case words, split at anything that is not part of a name.
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+/// The name a `CREATE <kind> IF NOT EXISTS <name>` statement creates.
+fn created(s: &str) -> Option<String> {
+    let w = words(s);
+    (w.first()? == "CREATE" && w.get(2)? == "IF")
+        .then(|| w.get(5).cloned())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -53,28 +87,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_additions_pass() {
+    fn only_additions_at_the_end_pass() {
         let base = statements(export().as_bytes()).expect("export");
-        assert!(!base.is_empty());
-        assert!(
-            not_additive(&[], &base).is_empty(),
-            "today's schema is additive"
+        let table = "CREATE TABLE IF NOT EXISTS extra (k TEXT PRIMARY KEY)";
+        let with = |add: &[&str]| {
+            let mut h = base.clone();
+            h.extend(add.iter().map(|s| s.to_string()));
+            not_additive(&base, &h).len()
+        };
+        assert_eq!(with(&[]), 0);
+        assert_eq!(with(&[table]), 0);
+        assert_eq!(
+            with(&["CREATE INDEX IF NOT EXISTS runs_at ON runs (at)"]),
+            0
         );
-        let mut more = base.clone();
-        more.push("CREATE TABLE IF NOT EXISTS extra (k TEXT PRIMARY KEY)".into());
-        assert!(not_additive(&base, &more).is_empty());
-        let mut edited = base.clone();
-        edited[0] = edited[0].replace("TEXT NOT NULL", "BLOB");
-        assert_eq!(not_additive(&base, &edited).len(), 1);
-        assert_eq!(not_additive(&base, &base[1..]).len(), 1);
+        assert_eq!(
+            with(&[
+                table,
+                "INSERT OR IGNORE INTO extra (k) SELECT run_id FROM runs"
+            ]),
+            0
+        );
         for bad in [
             "DROP TABLE runs",
             "ALTER TABLE runs RENAME TO r",
             "DELETE FROM runs",
+            // An upsert and a backfill into a table that already has rows.
+            "INSERT OR IGNORE INTO runs (run_id, n, at) VALUES ('a', 1, 1) ON CONFLICT (run_id) DO UPDATE SET n = 0",
+            "INSERT OR IGNORE INTO runs (run_id, n, at) VALUES ('a', 1, 1)",
+            "CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON runs BEGIN DELETE FROM meta; END",
+            "CREATE UNIQUE INDEX IF NOT EXISTS u ON runs (n)",
+            "CREATE TABLE IF NOT EXISTS extra (k TEXT); DROP TABLE runs",
+            // Silently does nothing: the table exists with other columns.
+            "CREATE TABLE IF NOT EXISTS runs (run_id TEXT, other TEXT)",
         ] {
-            let mut h = base.clone();
-            h.push(bad.into());
-            assert_eq!(not_additive(&base, &h).len(), 1, "{bad}");
+            assert_eq!(with(&[bad]), 1, "{bad}");
+        }
+        let mut moved = base.clone();
+        moved.swap(0, base.len() - 1);
+        let mut edited = base.clone();
+        edited[0] = edited[0].replace("TEXT NOT NULL", "BLOB");
+        for h in [&moved[..], &edited[..], &base[1..]] {
+            assert_eq!(not_additive(&base, h).len(), 1);
         }
     }
 }

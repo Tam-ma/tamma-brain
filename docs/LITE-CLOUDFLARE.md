@@ -235,8 +235,12 @@ required".
 
 A listed version that needs a newer gateway (after a gateway rollback) does not
 fail the channel. Runs pinned to it get `503 WORKFLOW.NEEDS_GATEWAY` with
-`needs_gateway` (such as `>=0.3.0`), change nothing, and resume once the gateway
-is upgraded, as long as their token has not expired. New runs start on the newest
+`needs_gateway` (such as `>=0.3.0`). That writes nothing to the run: its answers,
+step position and events stay as they were. Once the gateway is upgraded the same
+run token and receipt are accepted, as long as the token has not expired; each
+retry needs a fresh DPoP proof, as always (a refused request uses its proof up).
+Refused requests do not use the seat's rate budget, up to a second budget of the
+same size. The optional `ENGINE_CAP` var makes a gateway act as an older engine. New runs start on the newest
 listed version of the pack that this gateway can run. To roll back the gateway
 keep the current channel file: a lower `seq` is refused. Gateways before 0.2.0 do
 not have this behaviour and refuse the whole channel.

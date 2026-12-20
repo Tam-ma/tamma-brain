@@ -116,18 +116,22 @@ pub fn min_engine(wf: &Value) -> u32 {
         .unwrap_or(catalog::ENGINE_BASELINE)
 }
 
-/// The lowest `requires` a playbook with `wf`'s content may declare: the
-/// oldest engine with its features and the oldest released gateway with it.
-pub fn minimum(wf: &Value, releases: &[Release]) -> (u32, Version) {
-    let engine = min_engine(wf);
-    let gateway = releases
+/// The oldest released gateway with engine `engine` or newer.
+fn gateway_for(engine: u32, releases: &[Release]) -> Version {
+    releases
         .iter()
         .filter(|r| r.engine >= engine)
         .filter_map(|r| Version::parse(&r.gateway))
         .min()
         .or_else(|| Version::parse(GATEWAY_VERSION))
-        .unwrap_or(Version::new(0, 0, 0));
-    (engine, gateway)
+        .unwrap_or(Version::new(0, 0, 0))
+}
+
+/// The lowest `requires` a playbook with `wf`'s content may declare: the
+/// oldest engine with its features and the oldest released gateway with it.
+pub fn minimum(wf: &Value, releases: &[Release]) -> (u32, Version) {
+    let engine = min_engine(wf);
+    (engine, gateway_for(engine, releases))
 }
 
 /// [`minimum`] for a playbook that will carry the `requires` field itself.
@@ -163,8 +167,17 @@ pub fn check(base: &[PackFile], head: &[PackFile], releases: &[Release]) -> Vec<
         if published.contains(&tag) {
             continue;
         }
-        let need = declaration(&w, releases);
         let declared = serde_json::from_value::<RequiresDef>(w["requires"].clone()).ok();
+        let mut need = declaration(&w, releases);
+        // The gateway must have the engine that is declared, not only the one
+        // the features need, or a refusal would name a gateway too old.
+        if let (Some((e, _)), Some((ne, _))) =
+            (declared.as_ref().and_then(RequiresDef::parse), need.parse())
+        {
+            if e > ne {
+                need = RequiresDef::at_least(e, &gateway_for(e, releases));
+            }
+        }
         let (code, message) = match (declared.as_ref().and_then(RequiresDef::parse), need.parse()) {
             (None, _) => ("requires-missing", "a new version declares requires"),
             (Some((e, g)), Some((ne, ng))) if e < ne || g < ng => (
@@ -266,5 +279,7 @@ mod tests {
         assert_eq!(with(r(">=3", ">=0.1.0")), ["requires-too-low"]);
         assert!(with(r(">=3", ">=0.2.0")).is_empty());
         assert!(with(r(">=4", ">=0.3.0")).is_empty());
+        // Engine 4 came with gateway 0.3.0.
+        assert_eq!(with(r(">=4", ">=0.2.0")), ["requires-too-low"]);
     }
 }

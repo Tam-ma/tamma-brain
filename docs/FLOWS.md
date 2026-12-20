@@ -134,7 +134,9 @@ A playbook version declares the oldest engine and gateway that can run it:
 
 `versions --base` works out the minimum from the features the playbook uses
 (`engine.features` in the catalog) and the release manifests, and fails with
-`requires-missing` or `requires-too-low`. A higher value is allowed. Versions
+`requires-missing` or `requires-too-low`. A higher value is allowed, but the
+gateway must be one that has the declared engine. Only manifests already on the
+base, and this build's own, count. Versions
 published before the field keep their content; their minimum is worked out in
 the manifest. `rollback` fills the field in.
 
@@ -142,7 +144,8 @@ the manifest. `rollback` fills the field in.
 engine version, and every pack and playbook version in it, each with its
 `requires`. What Lite serves of them is its signed channel. A manifest on `main`
 is released and never changes (`release-mutated`, `release-removed`): a new
-engine or pack version comes with a new workspace version.
+engine or pack version comes with a new workspace version. A change can only add
+this build's manifest, newer than every released one (`release-unexpected`).
 
 ```sh
 cargo run -p tamma-brain-flows -- release [--check]
@@ -155,5 +158,7 @@ invalid. See `docs/LITE-CLOUDFLARE.md` for what Lite does with such a version.
 
 Storage changes only add, so a rolled-back gateway can read what a newer one
 wrote: `storage --base` compares `schemas/storage/v1/lite-sqlite.json` with the
-base and refuses edited or removed statements and anything but
-`CREATE ... IF NOT EXISTS` and `INSERT OR IGNORE`.
+base. The base's statements stay first, unchanged and in order. New ones create
+tables or (non-unique) indexes under new names, or `INSERT OR IGNORE` into a table
+that is itself new. `scripts/check-storage-upgrade.py` then runs the upgrade and a
+rollback on a real SQLite and checks that existing rows are unchanged.

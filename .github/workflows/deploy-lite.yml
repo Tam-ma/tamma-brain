@@ -195,10 +195,15 @@ jobs:
       - name: Check the signed channel and pack
         if: env.ROUTE == 'on'
         run: |
+          set -o pipefail
           pack_pubkeys=$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)
           [ -n "$pack_pubkeys" ]
           cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- \
-            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite
+            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite | tee check.log
+          # The live contract expects new runs on this version.
+          runs=$(sed -n 's/^runs: //p' check.log)
+          [[ "$runs" =~ ^[a-z0-9-]+@[0-9A-Za-z.-]+$ ]] || { echo "::error::no runnable pack version"; exit 1; }
+          echo "LITE_CONTRACT_PACK=$runs" >> "$GITHUB_ENV"
 
       - name: Ensure the R2 bucket and upload the pack, then the channel
         if: env.ROUTE == 'on'

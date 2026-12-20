@@ -90,6 +90,15 @@ pub fn releases(root: &Path) -> Result<Vec<Release>, String> {
     Ok(out)
 }
 
+/// The manifests `requires` is checked against: the base's, which cannot
+/// change, and this build. A manifest added by hand counts for nothing.
+pub fn trusted(base: &BTreeMap<String, Vec<u8>>) -> Result<Vec<Release>, String> {
+    let mut out = parse_all(base)?;
+    out.retain(|r| r.gateway != GATEWAY_VERSION);
+    out.push(Release::empty(GATEWAY_VERSION, ENGINE_VERSION));
+    Ok(out)
+}
+
 /// The manifest files in the working tree, by repo-relative path.
 pub fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     crate::files_under(root, RELEASES_DIR, ".json")
@@ -145,23 +154,53 @@ pub fn is_current(root: &Path) -> Result<bool, String> {
 }
 
 /// A released manifest never changes: what it lists is what that gateway
-/// version ships, so anything new needs a new gateway version.
-pub fn changes(base: &BTreeMap<String, Vec<u8>>, head: &BTreeMap<String, Vec<u8>>) -> Vec<Finding> {
-    base.iter()
-        .filter_map(|(path, bytes)| {
-            let code = match head.get(path) {
-                None => "release-removed",
-                Some(h) if h != bytes => "release-mutated",
-                Some(_) => return None,
-            };
-            Some(Finding {
-                code,
-                pack: path.clone(),
-                workflow: None,
-                message: "this gateway version is released; bump the workspace version, then run `tamma-brain-flows release`".into(),
-            })
-        })
-        .collect()
+/// version ships, so anything new needs a new gateway version. The only
+/// manifest a change may add is this build's, newer than every released one
+/// and with no older engine. (The first manifests, with none on the base, are
+/// taken as they are.)
+pub fn changes(
+    base: &BTreeMap<String, Vec<u8>>,
+    head: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<Finding>, String> {
+    let finding = |code, path: &str, message: &str| Finding {
+        code,
+        pack: path.to_string(),
+        workflow: None,
+        message: message.into(),
+    };
+    const RELEASED: &str = "this gateway version is released; bump the workspace version, then run `tamma-brain-flows release`";
+    let mut out = Vec::new();
+    for (p, bytes) in base {
+        match head.get(p) {
+            None => out.push(finding("release-removed", p, RELEASED)),
+            Some(h) if h != bytes => out.push(finding("release-mutated", p, RELEASED)),
+            Some(_) => {}
+        }
+    }
+    let released = parse_all(base)?;
+    let newest = released
+        .iter()
+        .filter_map(|r| Version::parse(&r.gateway))
+        .max();
+    let engine = released.iter().map(|r| r.engine).max();
+    for p in head.keys().filter(|p| !base.contains_key(*p)) {
+        let ok = match &newest {
+            None => true,
+            Some(n) => {
+                *p == path(GATEWAY_VERSION)
+                    && Version::parse(GATEWAY_VERSION).is_some_and(|v| v > *n)
+                    && engine <= Some(ENGINE_VERSION)
+            }
+        };
+        if !ok {
+            out.push(finding(
+                "release-unexpected",
+                p,
+                "only this build's manifest can be added, with a gateway version newer than every released one and no older engine",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -190,18 +229,53 @@ mod tests {
         );
     }
 
+    fn codes(
+        base: &BTreeMap<String, Vec<u8>>,
+        head: &BTreeMap<String, Vec<u8>>,
+    ) -> Vec<&'static str> {
+        let f = changes(base, head).expect("changes");
+        f.iter().map(|x| x.code).collect()
+    }
+
+    fn manifest(gateway: &str, engine: u32) -> (String, Vec<u8>) {
+        let r = Release::empty(gateway, engine);
+        (path(gateway), serde_json::to_vec(&r).expect("json"))
+    }
+
     #[test]
     fn a_released_manifest_cannot_change_or_go() {
-        let base = files(&root()).expect("files");
-        assert!(!base.is_empty());
-        assert!(changes(&base, &base).is_empty());
+        let base: BTreeMap<_, _> = [manifest("0.0.1", 1), manifest("0.0.2", 1)].into();
+        assert!(codes(&base, &base).is_empty());
+        assert!(codes(&BTreeMap::new(), &base).is_empty(), "the first ones");
         let mut head = base.clone();
-        head.insert(path("99.0.0"), b"{}".to_vec());
-        assert!(changes(&base, &head).is_empty(), "a new release is fine");
-        let (p, b) = base.iter().next().expect("one");
-        head.insert(p.clone(), [b.as_slice(), b" "].concat());
-        assert_eq!(changes(&base, &head)[0].code, "release-mutated");
-        head.remove(p);
-        assert_eq!(changes(&base, &head)[0].code, "release-removed");
+        let (p, b) = manifest("0.0.1", 9);
+        head.insert(p.clone(), b);
+        assert_eq!(codes(&base, &head), ["release-mutated"]);
+        head.remove(&p);
+        assert_eq!(codes(&base, &head), ["release-removed"]);
+    }
+
+    #[test]
+    fn only_this_builds_manifest_can_be_added() {
+        let base: BTreeMap<_, _> = [manifest("0.0.1", 1)].into();
+        let with = |base: &BTreeMap<_, _>, m: (String, Vec<u8>)| {
+            let mut head = base.clone();
+            head.insert(m.0, m.1);
+            codes(base, &head)
+        };
+        assert!(with(&base, manifest(GATEWAY_VERSION, ENGINE_VERSION)).is_empty());
+        // Claiming an old gateway had a newer engine would lower the minimum.
+        assert_eq!(with(&base, manifest("0.0.2", 99)), ["release-unexpected"]);
+        let t = trusted(&base).expect("trusted");
+        assert_eq!(
+            t.iter().map(|r| r.engine).collect::<Vec<_>>(),
+            [1, ENGINE_VERSION]
+        );
+        // Not newer than what is released, or with an older engine.
+        let newer: BTreeMap<_, _> = [manifest("99.0.0", 1)].into();
+        let this = || manifest(GATEWAY_VERSION, ENGINE_VERSION);
+        assert_eq!(with(&newer, this()), ["release-unexpected"]);
+        let ahead: BTreeMap<_, _> = [manifest("0.0.1", 9999)].into();
+        assert_eq!(with(&ahead, this()), ["release-unexpected"]);
     }
 }

@@ -132,6 +132,28 @@ struct MemRun {
     events: Vec<RunEvent>,
 }
 
+impl MemSeatStorage {
+    /// Everything stored about runs (answers, high-water marks, events and
+    /// counters), one line each, for tests to compare. Single-use device
+    /// proofs are left out.
+    pub fn run_state(&self) -> Vec<String> {
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = Vec::new();
+        out.extend(m.idem.keys().map(|k| format!("idem {k}")));
+        out.extend(m.hwm.iter().map(|(k, v)| format!("hwm {k} {v:?}")));
+        out.extend(m.run_last_seq.iter().map(|(k, v)| format!("seq {k} {v:?}")));
+        out.extend(m.meta.iter().map(|(k, v)| format!("meta {k} {v}")));
+        out.extend(m.runs.iter().map(|(k, r)| {
+            format!(
+                "run {k} {} {} {} {:?}",
+                r.started_ms, r.updated_ms, r.next_seq, r.events
+            )
+        }));
+        out.sort();
+        out
+    }
+}
+
 fn run_expiry(run: &MemRun, r: &Retention) -> u64 {
     run.updated_ms
         .saturating_add(r.run_idle_ms)

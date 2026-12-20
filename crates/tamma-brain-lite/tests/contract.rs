@@ -23,6 +23,24 @@ fn contract_in_process_across_many_instances() {
     run_contract(&t, &t.fixture.keys);
 }
 
+/// The deploy runs this contract against whatever the signed channel makes
+/// active, so it must pass on the newest pack too.
+#[test]
+fn contract_passes_on_the_newest_pack() {
+    use tamma_brain_core::pack::{REFERENCE_PACK_1_1_1_JSON, REFERENCE_PACK_1_1_JSON};
+    let mut f = Fixture::new();
+    f.publish(
+        1,
+        &[
+            ("reference@1.1.1", REFERENCE_PACK_1_1_1_JSON.to_string()),
+            ("reference@1.1.0", REFERENCE_PACK_1_1_JSON.to_string()),
+        ],
+    );
+    f.keys.expected_pack = "reference@1.1.1".into();
+    let t = InProcess::new(f, 2);
+    run_contract(&t, &t.fixture.keys);
+}
+
 #[test]
 fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
     use serde_json::json;

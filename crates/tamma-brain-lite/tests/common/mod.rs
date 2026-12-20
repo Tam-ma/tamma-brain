@@ -59,6 +59,8 @@ pub struct Fixture {
     pub keys: ClientKeys,
     pub r2: Mutex<HashMap<String, Vec<u8>>>,
     pub pack_signer: SigningKey,
+    /// Instances made from now on act as this older engine (a rollback).
+    pub engine_cap: Mutex<Option<u32>>,
 }
 
 impl Fixture {
@@ -134,6 +136,7 @@ impl Fixture {
             },
             r2: Mutex::new(r2),
             pack_signer,
+            engine_cap: Mutex::default(),
         }
     }
 
@@ -173,12 +176,14 @@ impl Fixture {
     }
 
     pub fn packs(&self, now: u64) -> LitePacks {
+        let mut settings = self.settings.clone();
+        settings.engine_cap = *self.engine_cap.lock().expect("lock");
         let r2 = self.r2.lock().expect("lock");
         LitePacks::from_bytes(
             &r2[&channel_key("lite").expect("key")],
             "lite",
             &|k| r2.get(k).cloned(),
-            &self.settings,
+            &settings,
             now,
         )
         .expect("packs")
@@ -250,6 +255,14 @@ impl InProcess {
             .entry(seat.to_string())
             .or_default()
             .clone()
+    }
+
+    /// What every seat has stored about its runs.
+    pub fn run_states(&self) -> Vec<Vec<String>> {
+        let all = self.storages.lock().expect("lock");
+        let mut out: Vec<_> = all.values().map(|s| s.run_state()).collect();
+        out.sort();
+        out
     }
 
     pub fn advance(&self, ms: u64) {

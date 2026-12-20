@@ -22,10 +22,22 @@ pack=${3:-reference}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version must be major.minor.patch"
 [[ $pack =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "bad pack id"
 [ -f "$2" ] && [ -r "$2" ] || die "cannot read the key file"
-key=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
-
-cd "$(dirname "$0")/.."
-case $key in "$PWD"/*) die "the key is inside the repository; move it out first" ;; esac
+# The real location: no link, and no letter case, hides a key kept in here.
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+key=$(python3 -I - "$2" "$repo" <<'PY'
+import os, sys
+key, repo = os.path.realpath(sys.argv[1]), sys.argv[2]
+d = os.path.dirname(key)
+while True:
+    if os.path.samefile(d, repo):
+        sys.exit(1)
+    if d == os.path.dirname(d):
+        break
+    d = os.path.dirname(d)
+print(key)
+PY
+) || die "the key is inside the repository; move it out first"
+cd "$repo"
 
 src=crates/tamma-brain-core/packs/$pack/pack-$version.json
 r2=deploy/lite/r2
@@ -33,6 +45,8 @@ bundle=packs/$pack/$version/bundle.json
 [ -f "$src" ] || die "$src not found"
 git ls-files --error-unmatch "$src" >/dev/null 2>&1 && git diff --quiet HEAD -- "$src" \
   || die "$src is not committed as it is now; sign only what was merged"
+[ -z "$(git status --porcelain --untracked-files=all --ignored -- "$r2")" ] \
+  || die "$r2 has uncommitted files; start from the merged state"
 [ ! -e "$r2/$bundle" ] || die "$r2/$bundle exists; a signed version never changes"
 pubkeys=${LITE_PACK_PUBKEYS:-$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)}
 [ -n "$pubkeys" ] || die "PACK_PUBKEYS not found in wrangler.toml"
@@ -43,10 +57,22 @@ litetool() { cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- "$@
 
 # Work on a copy; the real files change only at the end.
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+new_bundle= new_channel= bundle_placed= bundle_dir=
+cleanup() {
+  rm -rf "$tmp"
+  [ -z "$new_bundle" ] || rm -f "$new_bundle"
+  [ -z "$new_channel" ] || rm -f "$new_channel"
+  # Both files or neither.
+  [ -z "$bundle_placed" ] || rm -f "$r2/$bundle"
+  [ -z "$bundle_dir" ] || rmdir "$bundle_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 mkdir "$tmp/pack"
 cp "$src" "$tmp/pack/pack.json"
 cp -R "$r2" "$tmp/r2"
+echo "== check what is signed now"
+litetool check "$tmp/r2/channels/lite.json" "$tmp/r2" "$pubkeys" lite
 mkdir -p "$tmp/r2/$(dirname "$bundle")"
 
 echo "== sign $pack@$version"
@@ -70,10 +96,21 @@ mv "$tmp/lite.json" "$tmp/r2/channels/lite.json"
 echo "== check, as deploy-lite.yml does"
 litetool check "$tmp/r2/channels/lite.json" "$tmp/r2" "$pubkeys" lite
 
-mkdir -p "$r2/$(dirname "$bundle")"
-cp "$tmp/r2/$bundle" "$r2/$bundle"
-cp "$tmp/r2/channels/lite.json" "$r2/channels/lite.json"
 seq=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["seq"])' "$tmp/channel.json")
+
+# Each file appears whole (a rename), the channel last: it names the bundle.
+bundle_dir=$r2/$(dirname "$bundle")
+mkdir -p "$bundle_dir"
+new_bundle=$(mktemp "$bundle_dir/.new.XXXXXX")
+new_channel=$(mktemp "$r2/channels/.new.XXXXXX")
+cat "$tmp/r2/$bundle" >"$new_bundle"
+cat "$tmp/r2/channels/lite.json" >"$new_channel"
+chmod 644 "$new_bundle" "$new_channel"
+bundle_placed=1
+mv "$new_bundle" "$r2/$bundle"
+mv "$new_channel" "$r2/channels/lite.json"
+bundle_placed= bundle_dir=
+
 echo
 echo "Signed. Commit these two files in a PR:"
 echo "  $r2/$bundle"

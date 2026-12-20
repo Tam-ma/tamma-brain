@@ -70,6 +70,13 @@ impl RateLimiter {
         }
     }
 
+    /// Give back the token a request took (never above the capacity).
+    pub fn refund(&self, key: &str) {
+        if let Some(mut b) = self.buckets.get_mut(key) {
+            b.tokens = (b.tokens + 1.0).min(self.capacity);
+        }
+    }
+
     /// Forget a key's bucket (seat erasure).
     pub fn forget(&self, key: &str) {
         self.buckets.remove(key);

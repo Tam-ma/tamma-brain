@@ -14,7 +14,8 @@
 //!   pins the SHA-256 of every loaded bundle, read from `<bundle-dir>` laid out
 //!   as in R2, and checks each one first.
 //! * `check` verifies a signed channel and every bundle it names, laid out as
-//!   in R2 under `<bundle-dir>`, exactly as the Worker will.
+//!   in R2 under `<bundle-dir>`, exactly as the Worker will. Its last line,
+//!   `runs: <pack_id@version>`, is the version new runs start on.
 //!
 //! Publishing: upload new bundles first (`wrangler r2 object put`), then the
 //! channel file with a higher `seq`.
@@ -25,10 +26,9 @@ use ed25519_dalek::SigningKey;
 use tamma_brain_core::{
     pack::{parse_pubkeys, verify_wire_bundle, PackManifest, MANIFEST_FILE, SIGNATURE_FILE},
     util::{b64d, b64e},
-    CoreError,
 };
 use tamma_brain_lite::channel::{
-    bundle_digest, bundle_key, load_bundle, sign_channel, verify_channel, Channel,
+    bundle_digest, bundle_key, classify, load_bundle, sign_channel, verify_channel, Channel,
 };
 use tamma_brain_protocol::admin::PackBundle;
 
@@ -120,16 +120,24 @@ fn channel(key_file: &Path, doc: &Path, root: &Path) -> Result<(), String> {
 fn check(channel_file: &Path, root: &Path, pubkeys: &str, name: &str) -> Result<(), String> {
     let keys = parse_pubkeys(pubkeys).map_err(|e| e.to_string())?;
     let ch = verify_channel(&read(channel_file)?, &keys, name).map_err(|e| e.to_string())?;
+    let mut loaded = Vec::new();
     for v in ch.loaded_versions() {
         let key = bundle_key(&v).map_err(|e| e.to_string())?;
-        match load_bundle(&ch, &v, &read(&root.join(&key))?, &keys) {
-            Ok(_) => println!("ok: {v} ({key})"),
-            // Signature and digest are good, as the Worker sees it: a rolled
-            // back gateway still deploys, and these runs wait.
-            Err(e @ CoreError::NeedsGateway { .. }) => println!("waits: {v} ({key}): {e}"),
-            Err(e) => return Err(format!("{v}: {e}")),
+        loaded.push(load_bundle(&ch, &v, &read(&root.join(&key))?, &keys));
+    }
+    let c = classify(&ch, loaded, None).map_err(|e| e.to_string())?;
+    let active = c
+        .active
+        .ok_or_else(|| format!("no version of {}'s pack can run on this build", ch.active))?;
+    for v in ch.loaded_versions() {
+        match c.unrunnable.get(&v) {
+            // A rolled-back gateway still deploys; these runs wait.
+            Some(g) => println!("waits: {v} needs gateway {g}"),
+            None => println!("ok: {v}"),
         }
     }
     println!("ok: channel {name} seq {} active {}", ch.seq, ch.active);
+    // The deploy's live contract expects new runs on this version.
+    println!("runs: {}", active.version_tag);
     Ok(())
 }

@@ -378,6 +378,7 @@ pub struct CompiledWorkflow {
     pub child_only: bool,
     /// Lowest negotiated wire protocol (`1` | `2`) allowed to start this workflow.
     pub min_protocol: u8,
+    pub requires: Option<RequiresDef>,
     pub entry: u16,
     pub limits: LimitsDef,
     pub gates: GatesDef,
@@ -471,6 +472,22 @@ impl CompiledPack {
     /// [`CompiledPack::embedded`] makes active.
     pub fn reference() -> CoreResult<Self> {
         Ok(Self::embedded("reference")?.remove(0))
+    }
+
+    /// The gateway this pack needs (`>=X.Y.Z`) if a playbook in it declares an
+    /// engine above `engine_cap`.
+    pub fn needs_above(&self, engine_cap: Option<u32>) -> Option<String> {
+        let cap = engine_cap?;
+        let reqs: Vec<(u32, Version)> = self
+            .workflows
+            .values()
+            .filter_map(|w| w.requires.as_ref()?.parse())
+            .collect();
+        if reqs.iter().all(|(e, _)| *e <= cap) {
+            return None;
+        }
+        let gateway = reqs.into_iter().map(|(_, g)| g).max()?;
+        Some(format!(">={gateway}"))
     }
 
     /// Every embedded pack version, compiled, newest first within a pack.
@@ -798,6 +815,7 @@ fn compile_workflow(
         title: wf.title,
         child_only: wf.child_only,
         min_protocol: wf.min_protocol,
+        requires: wf.requires,
         entry,
         limits: wf.limits,
         gates: wf.gates,
@@ -1012,6 +1030,9 @@ struct RegistryState {
     /// Listed versions this gateway is too old to run, with the gateway each
     /// needs (`>=X.Y.Z`). Runs pinned to them wait for an upgrade.
     unrunnable: BTreeMap<String, String>,
+    /// The version new runs should start on when nothing in its pack's line
+    /// is runnable here (a key of `unrunnable`).
+    waiting: Option<String>,
 }
 
 impl RegistryState {
@@ -1087,18 +1108,22 @@ impl PlaybookRegistry {
     /// Build a registry with `active` as the active pack and `draining`
     /// packs retained in `Draining` state for in-flight runs.
     pub fn with_draining(active: CompiledPack, draining: Vec<CompiledPack>, now_ms: u64) -> Self {
-        Self::with_unrunnable(Some(active), draining, BTreeMap::new(), now_ms)
+        Self::with_unrunnable(Ok(active), draining, BTreeMap::new(), now_ms)
     }
 
     /// [`Self::with_draining`], plus the listed versions this gateway is too
-    /// old to run (`pack_id@version` to the gateway needed). `active` is
-    /// `None` when it can run none of them.
+    /// old to run (`pack_id@version` to the gateway needed). `active` is the
+    /// tag new runs wait for when no version of its pack can run here.
     pub fn with_unrunnable(
-        active: Option<CompiledPack>,
+        active: Result<CompiledPack, String>,
         draining: Vec<CompiledPack>,
         unrunnable: BTreeMap<String, String>,
         now_ms: u64,
     ) -> Self {
+        let (active, waiting) = match active {
+            Ok(a) => (Some(a), None),
+            Err(tag) => (None, Some(tag)),
+        };
         let active_tag = active.as_ref().map(|a| a.version_tag.clone());
         let mut entries = Vec::with_capacity(draining.len() + 1);
         for p in draining {
@@ -1121,6 +1146,7 @@ impl PlaybookRegistry {
             state: ArcSwap::from_pointee(RegistryState {
                 entries,
                 unrunnable,
+                waiting,
                 ..Default::default()
             }),
             writer: Mutex::new(()),
@@ -1239,12 +1265,21 @@ impl PlaybookRegistry {
             }
         }
 
-        if st.entries.is_empty() {
-            if let Some((tag, gateway)) = st.unrunnable.iter().next_back() {
-                return Err(needs_gateway(tag, gateway));
-            }
-        }
+        self.can_start()?;
         Err(CoreError::NotFound("workflow".into()))
+    }
+
+    /// Whether new runs can start here, or which gateway they wait for.
+    /// Callers check it before counting a start against the seat.
+    pub fn can_start(&self) -> CoreResult<()> {
+        let st = self.state.load();
+        match &st.waiting {
+            Some(tag) if !st.entries.iter().any(|e| e.state == PackState::Active) => {
+                let gateway = st.unrunnable.get(tag).map(String::as_str);
+                Err(needs_gateway(tag, gateway.unwrap_or_default()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Workflow for an in-flight run pinned to `(version_tag, workflow_version)`.
