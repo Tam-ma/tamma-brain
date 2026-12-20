@@ -127,6 +127,20 @@
             "null"
           ]
         },
+        "flow_id": {
+          "description": "The flow (playbook) the run executes: its workflow id. Pack-engine runs set it on every event; absent on events recorded before it existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flow_version": {
+          "description": "The flow version the run is pinned to (`major.minor.patch`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "from_stage": {
           "type": [
             "string",
@@ -148,6 +162,13 @@
           ]
         },
         "outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pack_version": {
+          "description": "The pack version the run is pinned to (`pack_id@version`).",
           "type": [
             "string",
             "null"
