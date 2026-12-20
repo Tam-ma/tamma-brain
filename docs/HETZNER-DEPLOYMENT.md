@@ -92,7 +92,7 @@ echo "Save ADMIN_BEARER in your password manager: $ADMIN_BEARER"
 umask 077
 cat > /opt/tamma-brain/.env <<EOF
 TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:0.1.0
-TAMMA_ELSA_SERVER_IMAGE=ghcr.io/tam-ma/tamma-elsa:latest
+TAMMA_ELSA_SERVER_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-65fa001
 TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080
 
 # Public key from tamma-desktop-web /.well-known/tamma-seat-keys.json
@@ -137,7 +137,7 @@ curl -fsS https://brain.tamma.dev/version
 
 ### Step 5 — Updates & backups
 
-* **Zero-fuss upgrades:**
+* **Zero-fuss upgrades** (by hand; the deploy workflow writes `.env` itself). First set `TAMMA_BRAIN_IMAGE` in `.env` to the version you want, and check that `TAMMA_ELSA_SERVER_IMAGE` is `ghcr.io/tam-ma/tamma-elsa:sha-65fa001`, not `:main` or `:latest`: later cell images need the flow store's key.
   ```sh
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel pull
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
