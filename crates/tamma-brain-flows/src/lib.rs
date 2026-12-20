@@ -279,7 +279,8 @@ pub fn git_files_under(
         if path.ends_with(suffix) {
             out.insert(
                 path.to_string(),
-                git(root, &["show", &format!("{rev}:{path}")])?,
+                // `./`: `root` may be a folder inside the repository.
+                git(root, &["show", &format!("{rev}:./{path}")])?,
             );
         }
     }
@@ -307,6 +308,51 @@ pub fn files_under(
         }
     }
     Ok(out)
+}
+
+/// Every pack in a plain folder, `<dir>/<pack id>/<version>.json`, as in
+/// Tam-ma/flows' `lite/`. Origins are relative to `dir`.
+pub fn folder_packs(dir: &Path) -> Result<Vec<ShippedPack>, String> {
+    if !dir.is_dir() {
+        return Err(format!("{}: no such folder", dir.display()));
+    }
+    let mut out = Vec::new();
+    for (path, bytes) in files_under(dir, "", ".json")? {
+        let json = String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8"))?;
+        out.push(ShippedPack::source(path, json));
+    }
+    if out.is_empty() {
+        return Err(format!("{}: no pack files", dir.display()));
+    }
+    Ok(out)
+}
+
+/// What is wrong with where a pack of such a folder is: a reader finds a
+/// version by its path.
+pub fn misplaced(origin: &str, doc: &Value) -> Option<String> {
+    let text = |k: &str| doc[k].as_str().unwrap_or_default();
+    let place = format!("{}/{}.json", text("pack_id"), text("version"));
+    (origin != place).then(|| format!("this pack belongs in {place}"))
+}
+
+/// The packs of [`folder_packs`], parsed.
+pub fn folder_pack_files(dir: &Path) -> Result<Vec<versions::PackFile>, String> {
+    let packs = folder_packs(dir)?.into_iter();
+    packs.map(|p| parsed(p.origin, p.json.as_bytes())).collect()
+}
+
+/// The packs of such a folder at git revision `rev` of the repository it is
+/// in; none when the folder was not there.
+pub fn git_folder_pack_files(dir: &Path, rev: &str) -> Result<Vec<versions::PackFile>, String> {
+    let files = git_files_under(dir, rev, ".", ".json")?.into_iter();
+    files
+        .map(|(path, b)| parsed(format!("{rev}:{path}"), &b))
+        .collect()
+}
+
+fn parsed(origin: String, bytes: &[u8]) -> Result<versions::PackFile, String> {
+    let doc = serde_json::from_slice(bytes).map_err(|e| format!("{origin}: {e}"))?;
+    Ok(versions::PackFile { origin, doc })
 }
 
 /// Every Lite bundle file at git revision `rev`, by repo-relative path.
