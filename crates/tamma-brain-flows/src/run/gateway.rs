@@ -8,7 +8,6 @@
 use std::{
     fs,
     io::Write,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime},
@@ -195,7 +194,7 @@ const SECRETS: &[&str] = &["TOKEN_KEYS", "WATERMARK_KEY", "ADMIN_TOKEN_SHA256"];
 /// the files are there, and stores the objects one at a time: two wranglers
 /// cannot open the same local R2. `stopped` appears if wrangler ends by itself.
 const SUPERVISOR: &str = r#"umask 077
-dir=$1 port=$2; shift 2
+dir=$1; shift
 read -r _ || { rm -rf "$dir"; exit; }
 (
   (
@@ -203,7 +202,7 @@ read -r _ || { rm -rf "$dir"; exit; }
       "$@" r2 object put "$target" --file "$file" \
         --local --persist-to state --config wrangler.json </dev/null || exit 1
     done <objects
-    "$@" dev --ip 127.0.0.1 --port "$port" \
+    "$@" dev --ip 127.0.0.1 --port 0 --inspector-port 0 \
       --local --persist-to state --config wrangler.json </dev/null
   )
   : >stopped
@@ -342,6 +341,15 @@ fn newest(p: &Path) -> Option<SystemTime> {
     files.filter_map(|f| newest(&f.path())).max()
 }
 
+/// The address in wrangler's `Ready on http://127.0.0.1:<port>`.
+fn ready_on(log: &str) -> Option<String> {
+    const READY: &str = "Ready on http://127.0.0.1:";
+    let (_, rest) = log.split_once(READY)?;
+    // Until the line has ended, the port may not be whole.
+    let port: u16 = rest.split_once('\n')?.0.trim().parse().ok()?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
 impl Workerd {
     /// `worker` is the built Worker (`worker-build --release`).
     pub fn start(
@@ -356,11 +364,6 @@ impl Workerd {
         if words.is_empty() {
             return Err("--wrangler is empty".into());
         }
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map_err(io)?
-            .port()
-            .to_string();
         let mut private = tempfile::Builder::new();
         private.prefix("tamma-flow-runner-");
         #[cfg(unix)]
@@ -376,7 +379,6 @@ impl Workerd {
         offline(&mut c, &dir);
         c.args(["-c", SUPERVISOR, "sh"])
             .arg(&dir)
-            .arg(&port)
             .args(words)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -392,7 +394,7 @@ impl Workerd {
             child,
             dir,
             secrets: Vec::new(),
-            base: format!("http://127.0.0.1:{port}"),
+            base: String::new(),
             http: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -467,12 +469,18 @@ impl Workerd {
         )
     }
 
-    fn wait_ready(&self) -> Result<(), String> {
+    /// The system gives wrangler its ports, as one picked here could be taken
+    /// before wrangler gets to it. Wrangler says which it was given.
+    fn wait_ready(&mut self) -> Result<(), String> {
         let until = Instant::now() + START_TIMEOUT;
         loop {
-            let url = format!("{}/healthz", self.base);
-            if self.http.get(url).send().is_ok_and(|r| r.status() == 200) {
-                return Ok(());
+            let log = fs::read(self.dir.join("wrangler.log")).unwrap_or_default();
+            if let Some(base) = ready_on(&String::from_utf8_lossy(&log)) {
+                let url = format!("{base}/healthz");
+                if self.http.get(url).send().is_ok_and(|r| r.status() == 200) {
+                    self.base = base;
+                    return Ok(());
+                }
             }
             if Instant::now() > until || self.dir.join("stopped").exists() {
                 return Err(format!("the local gateway did not start:\n{}", self.log()));
@@ -519,6 +527,15 @@ impl Drop for Workerd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_is_read_once_its_line_is_whole() {
+        let log = "Starting local server...\n[wrangler:info] Ready on http://127.0.0.1:5";
+        assert_eq!(ready_on(log), None);
+        let log = format!("{log}1234\nGET /healthz 200 OK\n");
+        assert_eq!(ready_on(&log).as_deref(), Some("http://127.0.0.1:51234"));
+        assert_eq!(ready_on("Ready on http://127.0.0.1:99999\n"), None);
+    }
 
     #[test]
     fn secrets_and_the_starts_of_them_are_hidden() {

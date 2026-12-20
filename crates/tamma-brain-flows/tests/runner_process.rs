@@ -53,14 +53,16 @@ fn read(dir: &Path, name: &str) -> String {
     fs::read_to_string(dir.join(name)).unwrap_or_default()
 }
 
-/// Every wrangler command so far was local, and saw no account.
+/// Every wrangler command so far was local, saw no account, and left its ports
+/// to the system: runs side by side would race for any other.
 fn check_calls(out: &Path, count: usize) {
     let args = read(out, "args");
     let lines: Vec<&str> = args.lines().collect();
     assert_eq!(lines.len(), count, "{args}");
     for l in &lines {
         assert!(
-            l.starts_with("r2 object put ") || l.starts_with("dev --ip 127.0.0.1 "),
+            l.starts_with("r2 object put ")
+                || l.starts_with("dev --ip 127.0.0.1 --port 0 --inspector-port 0 "),
             "{l}"
         );
         assert!(l.contains(" --local") && !l.contains("--remote"), "{l}");
