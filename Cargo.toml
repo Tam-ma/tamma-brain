@@ -8,6 +8,7 @@ members = [
     "crates/tamma-brain-lite",
     "crates/tamma-brain-lite-worker",
     "crates/tamma-brain-router",
+    "crates/tamma-brain-flows",
 ]
 
 [workspace.package]

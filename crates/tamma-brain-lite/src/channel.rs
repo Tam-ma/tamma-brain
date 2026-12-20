@@ -218,6 +218,18 @@ pub fn load_bundle(
     Ok(pack)
 }
 
+/// Lite is protocol v2 only: a v1 client must get "update required", never a
+/// run on an older pack. Every pack Lite loads must pass this.
+pub fn check_lite_pack(p: &CompiledPack) -> CoreResult<()> {
+    if let Some(w) = p.workflows.values().find(|w| w.supports_protocol(1)) {
+        return Err(CoreError::Pack(format!(
+            "{} serves {} to protocol v1; Lite packs must be v2 only",
+            p.version_tag, w.workflow_id
+        )));
+    }
+    Ok(())
+}
+
 /// The engine for one channel state.
 pub struct LitePacks {
     pub seq: u64,
@@ -238,15 +250,8 @@ impl LitePacks {
         if packs.is_empty() || packs[0].version_tag != channel.active {
             return Err(CoreError::Pack("active pack missing".into()));
         }
-        // Lite is protocol v2 only: a v1 client must get "update required",
-        // never a run on an older pack.
         for p in &packs {
-            if let Some(w) = p.workflows.values().find(|w| w.supports_protocol(1)) {
-                return Err(CoreError::Pack(format!(
-                    "{} serves {} to protocol v1; Lite packs must be v2 only",
-                    p.version_tag, w.workflow_id
-                )));
-            }
+            check_lite_pack(p)?;
         }
         let active = packs.remove(0);
         let registry = PlaybookRegistry::with_draining(active, packs, now_ms);

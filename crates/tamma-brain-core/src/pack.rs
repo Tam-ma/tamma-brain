@@ -19,6 +19,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use ed25519_dalek::{Signature, VerifyingKey};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tamma_brain_protocol::{
     admin::{PackBundle, PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
@@ -27,6 +28,7 @@ use tamma_brain_protocol::{
 };
 
 use crate::{
+    catalog::floors as F,
     compiler::Template,
     util::{b64d, ct_eq, is_valid_id, sha256},
     CoreError, CoreResult,
@@ -54,7 +56,7 @@ const MAX_PACK_FILES: usize = 256;
 // Authoring format
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PackDocument {
     pub pack_id: String,
@@ -64,7 +66,7 @@ pub struct PackDocument {
     pub orc: OrcPolicyDef,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDef {
     pub workflow_id: String,
@@ -85,7 +87,7 @@ pub struct WorkflowDef {
     pub stages: Vec<StageDef>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsDef {
     /// Maximum total steps; `0` means unbounded.
@@ -134,21 +136,21 @@ impl LimitsDef {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Band {
     pub pass_at: f32,
     pub revise_at: f32,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AutonomyDef {
     pub guided: f32,
     pub autonomous: f32,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GatesDef {
     pub ambiguity: Band,
@@ -157,7 +159,7 @@ pub struct GatesDef {
     pub autonomy: AutonomyDef,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StageKind {
     Work,
@@ -173,7 +175,7 @@ pub enum StageKind {
     Deliver,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnDef {
     pub workflow_id: String,
@@ -190,7 +192,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Requirements {
     #[serde(default)]
@@ -201,10 +203,11 @@ pub struct Requirements {
     pub documents: Vec<DocumentKind>,
     /// Stage-specific alias document kinds accepted for each required document kind.
     #[serde(default)]
+    #[schemars(schema_with = "document_alias_map_schema")]
     pub document_aliases: HashMap<DocumentKind, Vec<DocumentKind>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetDef {
     Goto(String),
@@ -214,7 +217,7 @@ pub enum TargetDef {
     Halt,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StageDef {
     pub stage_id: String,
@@ -258,15 +261,42 @@ pub struct StageDef {
     pub on_denied: Option<TargetDef>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OrcPolicyDef {
     /// Provider preference order per role.
     #[serde(default)]
+    #[schemars(schema_with = "role_map_schema")]
     pub role_providers: HashMap<Role, Vec<String>>,
     /// Prefer a different provider for review than the one that implemented.
     #[serde(default)]
     pub cross_provider_review: bool,
+}
+
+/// A JSON object keyed by `K`'s string values (`propertyNames`) whose values
+/// are `V`, so the schema rejects an unknown role or document kind as a key.
+fn enum_keyed_map<K: JsonSchema, V: JsonSchema>(
+    g: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{InstanceType, ObjectValidation, SchemaObject};
+    SchemaObject {
+        instance_type: Some(InstanceType::Object.into()),
+        object: Some(Box::new(ObjectValidation {
+            property_names: Some(Box::new(g.subschema_for::<K>())),
+            additional_properties: Some(Box::new(g.subschema_for::<V>())),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn role_map_schema(g: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    enum_keyed_map::<Role, Vec<String>>(g)
+}
+
+fn document_alias_map_schema(g: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    enum_keyed_map::<DocumentKind, Vec<DocumentKind>>(g)
 }
 
 // ---------------------------------------------------------------------------
@@ -413,10 +443,14 @@ fn compile_workflow(
     if !is_valid_id(&wf.workflow_id) || !is_valid_id(&wf.version) {
         return Err("invalid workflow_id or version".into());
     }
-    if wf.stages.is_empty() || wf.stages.len() > 64 {
-        return Err("workflow must have 1..=64 stages".into());
+    if wf.stages.len() < F::MIN_STAGES || wf.stages.len() > F::MAX_STAGES {
+        return Err(format!(
+            "workflow must have {}..={} stages",
+            F::MIN_STAGES,
+            F::MAX_STAGES
+        ));
     }
-    if !(1..=2).contains(&wf.min_protocol) {
+    if !(F::MIN_PROTOCOL..=F::MAX_PROTOCOL).contains(&wf.min_protocol) {
         return Err("min_protocol must be 1 or 2".into());
     }
     // Deliver stages emit v2-only decisions (`await_human`, `not_delivered`).
@@ -429,18 +463,18 @@ fn compile_workflow(
     // that rejects it. `0` for `max_total_steps`, `max_loops`, `run_ttl_ms`,
     // `wait_ttl_ms`, or `suspension_ttl_ms` means unbounded (work until done).
     let max_token_ttl = if l.run_ttl_ms == 0 {
-        crate::store::DEFAULT_HIGH_WATER_TTL_MS
+        F::MAX_TOKEN_TTL_MS
     } else {
         l.run_ttl_ms
     };
     if (l.run_ttl_ms != 0
-        && (l.run_ttl_ms < 60_000 || l.run_ttl_ms > crate::store::DEFAULT_HIGH_WATER_TTL_MS))
-        || l.step_ttl_ms < 10_000
+        && (l.run_ttl_ms < F::MIN_RUN_TTL_MS || l.run_ttl_ms > F::MAX_TOKEN_TTL_MS))
+        || l.step_ttl_ms < F::MIN_STEP_TTL_MS
         || l.step_ttl_ms > max_token_ttl
         || l.wait_ttl_ms
-            .is_some_and(|w| w != 0 && (w < 1_000 || w > max_token_ttl))
+            .is_some_and(|w| w != 0 && (w < F::MIN_WAIT_TTL_MS || w > max_token_ttl))
         || l.suspension_ttl_ms
-            .is_some_and(|s| s != 0 && (s < 1_000 || s > max_token_ttl))
+            .is_some_and(|s| s != 0 && (s < F::MIN_WAIT_TTL_MS || s > max_token_ttl))
     {
         return Err("invalid limits".into());
     }
@@ -496,15 +530,17 @@ fn compile_workflow(
             .map(|src| Template::parse(&src).map_err(|e| format!("stage '{}': {e}", s.stage_id)))
             .transpose()?;
         if s.kind == StageKind::Fanout {
-            if s.spawn.is_empty() || s.spawn.len() > crate::token::MAX_PENDING_CHILDREN {
+            if s.spawn.len() < F::MIN_SPAWN || s.spawn.len() > F::MAX_SPAWN {
                 return Err(format!(
-                    "stage '{}': fan-out must spawn 1..=8 children",
-                    s.stage_id
+                    "stage '{}': fan-out must spawn {}..={} children",
+                    s.stage_id,
+                    F::MIN_SPAWN,
+                    F::MAX_SPAWN
                 ));
             }
             if s.spawn
                 .iter()
-                .any(|sp| sp.label.is_empty() || sp.label.len() > 64)
+                .any(|sp| sp.label.is_empty() || sp.label.len() > F::MAX_SPAWN_LABEL_BYTES)
             {
                 return Err(format!("stage '{}': invalid spawn label", s.stage_id));
             }
@@ -581,8 +617,12 @@ fn compile_workflow(
                 s.stage_id
             ));
         }
-        if s.max_retries > 10 {
-            return Err(format!("stage '{}': max_retries > 10", s.stage_id));
+        if s.max_retries > F::MAX_RETRIES {
+            return Err(format!(
+                "stage '{}': max_retries > {}",
+                s.stage_id,
+                F::MAX_RETRIES
+            ));
         }
         let on_exhausted = match &s.on_exhausted {
             Some(t) => resolve(t)?,
@@ -766,9 +806,9 @@ fn validate_spawn_graph(workflows: &HashMap<String, Arc<CompiledWorkflow>>) -> C
 
 fn valid_token(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 128
+        && s.len() <= F::MAX_CALL_TOKEN_CHARS
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || F::CALL_TOKEN_EXTRA_CHARS.as_bytes().contains(&b))
 }
 
 fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
@@ -783,7 +823,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
                 ..
             } => {
                 max_turns.map_or(true, |n| (1..=MAX_PROVIDER_TURNS).contains(&n))
-                    && allowed_tools.len() <= 64
+                    && allowed_tools.len() <= F::MAX_ALLOWED_TOOLS
                     && allowed_tools.iter().all(|t| valid_token(t))
             }
             ExactCall::VerifyGate {
@@ -791,7 +831,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
                 required_checks,
             } => {
                 valid_token(gate_id)
-                    && required_checks.len() <= 32
+                    && required_checks.len() <= F::MAX_REQUIRED_CHECKS
                     && required_checks.iter().all(|t| valid_token(t))
             }
             ExactCall::GitAction { action_key } => valid_token(action_key),
@@ -810,12 +850,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
 
 /// Conservative defaults when a stage does not author its exact calls.
 fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
-    let tools: &[&str] = match s.role {
-        Role::Planner | Role::Reviewer => &["read_file", "search"],
-        Role::Implementer | Role::Repairer => &["read_file", "search", "edit_file", "run_tests"],
-        Role::Tester => &["read_file", "search", "run_tests", "run_lint"],
-        Role::Orchestrator => &[],
-    };
+    let tools = crate::catalog::default_tools(s.role);
     let mut calls = Vec::new();
     if s.kind != StageKind::Fanout {
         calls.push(ExactCall::ProviderTurn {
@@ -1282,6 +1317,18 @@ pub fn verify_bundle(
     {
         return Err(pack_err("manifest signature verification failed"));
     }
+    verify_bundle_contents(manifest_bytes, files)
+}
+
+/// Every check [`verify_bundle`] makes after the signature: manifest shape
+/// and paths, each file's SHA-256, no unlisted files, full compilation, and
+/// that the pack is the version the manifest names. Tools use it to check a
+/// bundle without its signing key; loading always goes through
+/// [`verify_bundle`].
+pub fn verify_bundle_contents(
+    manifest_bytes: &[u8],
+    files: &BTreeMap<String, Vec<u8>>,
+) -> CoreResult<CompiledPack> {
     let manifest: PackManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
     if manifest.format != 1 {

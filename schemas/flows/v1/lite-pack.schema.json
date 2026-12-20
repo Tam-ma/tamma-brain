@@ -1,0 +1,636 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://schemas.tamma.dev/flows/v1/lite-pack.schema.json",
+  "title": "Tamma AI Lite pack",
+  "description": "A pack of Lite playbooks (workflows), run by the Tamma brain gateway. Generated from the Rust types; do not edit.",
+  "type": "object",
+  "required": [
+    "pack_id",
+    "version",
+    "workflows"
+  ],
+  "properties": {
+    "orc": {
+      "default": {
+        "cross_provider_review": false,
+        "role_providers": {}
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/OrcPolicyDef"
+        }
+      ]
+    },
+    "pack_id": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "workflows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WorkflowDef"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AutonomyDef": {
+      "type": "object",
+      "required": [
+        "autonomous",
+        "guided"
+      ],
+      "properties": {
+        "autonomous": {
+          "type": "number",
+          "format": "float"
+        },
+        "guided": {
+          "type": "number",
+          "format": "float"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Band": {
+      "type": "object",
+      "required": [
+        "pass_at",
+        "revise_at"
+      ],
+      "properties": {
+        "pass_at": {
+          "type": "number",
+          "format": "float"
+        },
+        "revise_at": {
+          "type": "number",
+          "format": "float"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DocumentKind": {
+      "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
+      "type": "string",
+      "enum": [
+        "plan",
+        "patch",
+        "review",
+        "test_report",
+        "summary",
+        "other"
+      ]
+    },
+    "ExactCall": {
+      "description": "A typed, governed operation the client executes exactly as specified.",
+      "oneOf": [
+        {
+          "description": "One model conversation as `role` on a `tier` model, restricted to the listed tools and optional turn budget.",
+          "type": "object",
+          "required": [
+            "allowed_tools",
+            "role",
+            "tier",
+            "type"
+          ],
+          "properties": {
+            "allowed_tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_turns": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "role": {
+              "$ref": "#/definitions/Role"
+            },
+            "tier": {
+              "$ref": "#/definitions/ModelTier"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "provider_turn"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Run a verification gate; every listed check must be reported.",
+          "type": "object",
+          "required": [
+            "gate_id",
+            "required_checks",
+            "type"
+          ],
+          "properties": {
+            "gate_id": {
+              "type": "string"
+            },
+            "required_checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_gate"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Perform a pre-approved git action identified by key (e.g. `commit`, `open_pull_request`).",
+          "type": "object",
+          "required": [
+            "action_key",
+            "type"
+          ],
+          "properties": {
+            "action_key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "git_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Invoke one MCP tool whose arguments must validate against the referenced schema.",
+          "type": "object",
+          "required": [
+            "args_schema_ref",
+            "server",
+            "tool",
+            "type"
+          ],
+          "properties": {
+            "args_schema_ref": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "mcp_tool"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "GatesDef": {
+      "type": "object",
+      "required": [
+        "ambiguity",
+        "autonomy",
+        "gate",
+        "plan"
+      ],
+      "properties": {
+        "ambiguity": {
+          "$ref": "#/definitions/Band"
+        },
+        "autonomy": {
+          "$ref": "#/definitions/AutonomyDef"
+        },
+        "gate": {
+          "$ref": "#/definitions/Band"
+        },
+        "plan": {
+          "$ref": "#/definitions/Band"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LimitsDef": {
+      "type": "object",
+      "required": [
+        "max_loops",
+        "max_total_steps",
+        "run_ttl_ms",
+        "step_ttl_ms"
+      ],
+      "properties": {
+        "max_loops": {
+          "description": "Maximum backward loops; `0` means unbounded.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "max_total_steps": {
+          "description": "Maximum total steps; `0` means unbounded.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0.0
+        },
+        "run_ttl_ms": {
+          "description": "Total run lifetime in ms; `0` means unbounded (individual tokens remain capped at `DEFAULT_HIGH_WATER_TTL_MS`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "step_ttl_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "suspension_ttl_ms": {
+          "description": "Resume window in ms for `suspended` / `interrupted` runs. `None` or `Some(0)` means unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "wait_ttl_ms": {
+          "description": "Wait window in ms for `Decision::AwaitHuman`. `None` or `Some(0)` means unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ModelTier": {
+      "description": "Capability/cost tier for model selection.",
+      "type": "string",
+      "enum": [
+        "fast",
+        "balanced",
+        "frontier"
+      ]
+    },
+    "OrcPolicyDef": {
+      "type": "object",
+      "properties": {
+        "cross_provider_review": {
+          "description": "Prefer a different provider for review than the one that implemented.",
+          "default": false,
+          "type": "boolean"
+        },
+        "role_providers": {
+          "description": "Provider preference order per role.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "propertyNames": {
+            "$ref": "#/definitions/Role"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Requirements": {
+      "type": "object",
+      "properties": {
+        "document_aliases": {
+          "description": "Stage-specific alias document kinds accepted for each required document kind.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/DocumentKind"
+            }
+          },
+          "propertyNames": {
+            "$ref": "#/definitions/DocumentKind"
+          }
+        },
+        "documents": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DocumentKind"
+          }
+        },
+        "lint_pass": {
+          "default": false,
+          "type": "boolean"
+        },
+        "tests_pass": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.",
+      "type": "string",
+      "enum": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ]
+    },
+    "SpawnDef": {
+      "type": "object",
+      "required": [
+        "label",
+        "role",
+        "workflow_id"
+      ],
+      "properties": {
+        "label": {
+          "description": "Short label appended to the child's issue title.",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StageDef": {
+      "type": "object",
+      "required": [
+        "kind",
+        "max_retries",
+        "on_fail",
+        "on_pass",
+        "role",
+        "stage_id",
+        "tier",
+        "title"
+      ],
+      "properties": {
+        "acceptance_checks": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "await_all": {
+          "description": "Fan-out only: require every child before fan-in.",
+          "default": true,
+          "type": "boolean"
+        },
+        "exact_calls": {
+          "description": "Exact governed calls; synthesised from role/tier/kind when omitted.",
+          "default": null,
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ExactCall"
+          }
+        },
+        "kind": {
+          "$ref": "#/definitions/StageKind"
+        },
+        "max_retries": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "on_denied": {
+          "description": "Deliver only: where to go when no requested action delivered and none awaits approval (every action denied). Default: complete the run as `not_delivered`, leaving the verified change on its local branch.",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_depth_limit": {
+          "description": "Fan-out only: where to go when spawning would exceed the depth bound (default: halt with a policy violation).",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_exhausted": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_fail": {
+          "$ref": "#/definitions/TargetDef"
+        },
+        "on_pass": {
+          "$ref": "#/definitions/TargetDef"
+        },
+        "on_revise": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requires": {
+          "default": {
+            "document_aliases": {},
+            "documents": [],
+            "lint_pass": false,
+            "tests_pass": false
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Requirements"
+            }
+          ]
+        },
+        "role": {
+          "$ref": "#/definitions/Role"
+        },
+        "spawn": {
+          "description": "Fan-out only: children to spawn.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SpawnDef"
+          }
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "template": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "template_file": {
+          "description": "Template stored in a separate (manifest-verified) pack file.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "$ref": "#/definitions/ModelTier"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StageKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "work",
+            "verify",
+            "review"
+          ]
+        },
+        {
+          "description": "Spawns child sub-workflows and waits for their fan-in.",
+          "type": "string",
+          "enum": [
+            "fanout"
+          ]
+        },
+        {
+          "description": "Requests delivery actions (push / open PR / merge) via `git_action` exact calls. The Desktop gates each action against the user's automation level and reports a per-action outcome; the engine routes on `done` (delivered), `needs_approval` (human wait) or `denied` (`on_denied`). Protocol v2 only.",
+          "type": "string",
+          "enum": [
+            "deliver"
+          ]
+        }
+      ]
+    },
+    "TargetDef": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "complete",
+            "retry",
+            "escalate",
+            "halt"
+          ]
+        },
+        {
+          "type": "object",
+          "required": [
+            "goto"
+          ],
+          "properties": {
+            "goto": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WorkflowDef": {
+      "type": "object",
+      "required": [
+        "entry",
+        "gates",
+        "limits",
+        "stages",
+        "title",
+        "version",
+        "workflow_id"
+      ],
+      "properties": {
+        "child_only": {
+          "description": "Child-only workflows can be spawned by a parent but never started directly.",
+          "default": false,
+          "type": "boolean"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "gates": {
+          "$ref": "#/definitions/GatesDef"
+        },
+        "limits": {
+          "$ref": "#/definitions/LimitsDef"
+        },
+        "min_protocol": {
+          "description": "Lowest wire protocol a client must negotiate to start this workflow (`1` or `2`, default `1`). Workflows that use human waits or delivery stages set `2`; v1 clients are then pinned to an older compatible pack.",
+          "default": 1,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/StageDef"
+          }
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "description": "Workflow version, pinned into run tokens at start.",
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

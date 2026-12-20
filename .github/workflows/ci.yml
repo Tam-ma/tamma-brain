@@ -48,6 +48,10 @@ jobs:
         run: |
           cargo run -q -p tamma-brain-protocol --bin export-schemas
           git diff --exit-code -- schemas/
+      - name: Lite flow schema and catalog are current; every shipped pack validates
+        run: |
+          cargo run -q -p tamma-brain-flows -- export --check
+          cargo run -q -p tamma-brain-flows -- validate
 
   wasm:
     name: wasm32 build (Lite Worker, router)

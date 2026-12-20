@@ -32,19 +32,38 @@ pub enum Var {
 }
 
 impl Var {
+    /// Every variable and the name a template writes it as. The flow catalog
+    /// exports this table, so it is the single list of template inputs.
+    pub const ALL: &'static [(&'static str, Var)] = &[
+        ("issue.title", Var::IssueTitle),
+        ("issue.summary", Var::IssueSummary),
+        ("issue.labels", Var::IssueLabels),
+        ("issue.language", Var::IssueLanguage),
+        ("prior.status", Var::PriorStatus),
+        ("prior.summary", Var::PriorSummary),
+        ("attempt", Var::Attempt),
+        ("max_attempts", Var::MaxAttempts),
+        ("user.decisions", Var::UserDecisions),
+    ];
+
     fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "issue.title" => Var::IssueTitle,
-            "issue.summary" => Var::IssueSummary,
-            "issue.labels" => Var::IssueLabels,
-            "issue.language" => Var::IssueLanguage,
-            "prior.status" => Var::PriorStatus,
-            "prior.summary" => Var::PriorSummary,
-            "attempt" => Var::Attempt,
-            "max_attempts" => Var::MaxAttempts,
-            "user.decisions" => Var::UserDecisions,
-            _ => return None,
-        })
+        Self::ALL.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+
+    /// One-line description for the flow catalog. Exhaustive, so a new
+    /// variable cannot ship without one.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Var::IssueTitle => "The issue's title, one line.",
+            Var::IssueSummary => "The issue's description (or \"(no description provided)\").",
+            Var::IssueLabels => "The issue's labels, comma separated (or \"none\").",
+            Var::IssueLanguage => "The repository's primary language (or \"unspecified\").",
+            Var::PriorStatus => "Status of the previous attempt at this stage.",
+            Var::PriorSummary => "What the previous step reported.",
+            Var::Attempt => "1-based attempt number at this stage.",
+            Var::MaxAttempts => "Attempts this stage allows (or \"unlimited\").",
+            Var::UserDecisions => "Answers the person gave at earlier waits.",
+        }
     }
 }
 
