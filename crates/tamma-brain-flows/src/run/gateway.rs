@@ -6,6 +6,7 @@
 //! environment, so it finds no account to use.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -18,18 +19,19 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
+    flow_store::build_store,
     now_ms,
-    pack::sign_bundle,
     requires::GATEWAY_VERSION,
     util::b64e,
 };
-use tamma_brain_lite::channel::{bundle_digest, bundle_key, channel_key, sign_channel, Channel};
-use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
+use tamma_brain_lite::packs::TARGET;
+use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, LITE_FLOWS_PATH};
 
 /// Run with `npx`, at the version the deploy uses.
 pub const WRANGLER: &str = "npx --yes wrangler@4.169.1";
 const BUCKET: &str = "tamma-brain-lite-local";
-const CHANNEL: &str = "lite";
+const CHANNEL: &str = "local";
+const KEY_ID: &str = "local";
 const ISSUER: &str = "local";
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -64,12 +66,11 @@ impl Keys {
     /// The Worker's vars and secrets, for a run as engine `engine_cap`.
     pub fn vars(&self, engine_cap: Option<u32>) -> Value {
         let mut v = json!({
-            "CHANNEL": CHANNEL,
-            "MIN_CHANNEL_SEQ": "1",
+            "FLOW_CHANNEL": CHANNEL,
             "SEAT_ISSUER": ISSUER,
             "SEAT_AUDIENCE": ISSUER,
             "SEAT_PUBKEYS": format!("local:{}", b64e(self.seat.verifying_key().as_bytes())),
-            "PACK_PUBKEYS": b64e(self.pack.verifying_key().as_bytes()),
+            "FLOW_PUBKEYS": format!("{KEY_ID}:{}", b64e(self.pack.verifying_key().as_bytes())),
             "TOKEN_KEYS": format!("200:{}", b64e(&self.token)),
             "TOKEN_ACTIVE_KID": "200",
             "WATERMARK_KEY": b64e(&self.watermark),
@@ -85,27 +86,15 @@ impl Keys {
         v
     }
 
-    /// The R2 objects that make `pack_json` the active pack `tag`.
-    pub fn objects(&self, tag: &str, pack_json: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let err = |e: tamma_brain_core::CoreError| e.to_string();
-        let files = [("pack.json".to_string(), pack_json.as_bytes().to_vec())];
-        let bundle = sign_bundle(&self.pack, "pack.json", &files).map_err(err)?;
-        let bundle = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
-        let channel = Channel {
-            format: 1,
-            channel: CHANNEL.into(),
-            seq: 1,
-            active: tag.into(),
-            draining: vec![],
-            retired: vec![],
-            bundles: [(tag.to_string(), bundle_digest(&bundle))].into(),
-        };
-        let channel = sign_channel(&self.pack, &channel).map_err(err)?;
-        let channel = serde_json::to_vec(&channel).map_err(|e| e.to_string())?;
-        Ok(vec![
-            (bundle_key(tag).map_err(err)?, bundle),
-            (channel_key(CHANNEL).map_err(err)?, channel),
-        ])
+    /// The flow store that has `pack_json` as its only pack, `tag`. The local
+    /// Worker trusts this run's key alone, and no other Worker trusts it.
+    pub fn objects(&self, tag: &str, pack_json: &str) -> Vec<(String, Vec<u8>)> {
+        let (id, version) = tag.split_once('@').unwrap_or((tag, ""));
+        let flows = [(id, version, pack_json.as_bytes(), BTreeMap::new())];
+        build_store(TARGET, CHANNEL, 1, &flows, KEY_ID, &self.pack)
+            .into_iter()
+            .map(|(path, bytes)| (format!("{CHANNEL}/{path}"), bytes))
+            .collect()
     }
 }
 
@@ -431,7 +420,7 @@ impl Workerd {
             "workers_dev": false,
             "durable_objects": {"bindings": [{"name": "SEATS", "class_name": "SeatObject"}]},
             "migrations": [{"tag": "v1", "new_sqlite_classes": ["SeatObject"]}],
-            "r2_buckets": [{"binding": "PACKS", "bucket_name": BUCKET}],
+            "r2_buckets": [{"binding": "FLOWS", "bucket_name": BUCKET}],
             "vars": plain,
         });
         let mut list = String::new();
@@ -478,8 +467,15 @@ impl Workerd {
             if let Some(base) = ready_on(&String::from_utf8_lossy(&log)) {
                 let url = format!("{base}/healthz");
                 if self.http.get(url).send().is_ok_and(|r| r.status() == 200) {
+                    let flows = self.http.get(format!("{base}{LITE_FLOWS_PATH}")).send();
                     self.base = base;
-                    return Ok(());
+                    return match flows.map(|r| r.status()) {
+                        Ok(s) if s == 200 => Ok(()),
+                        _ => Err(format!(
+                            "the local gateway does not read the pack:\n{}",
+                            self.log()
+                        )),
+                    };
                 }
             }
             if Instant::now() > until || self.dir.join("stopped").exists() {

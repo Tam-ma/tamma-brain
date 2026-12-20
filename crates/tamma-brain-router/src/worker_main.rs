@@ -55,8 +55,10 @@ async fn to_lite(
     headers: &Headers,
     body: &[u8],
 ) -> Result<Response> {
+    // A GET cannot carry a body, not even an empty one.
+    let body = (method != Method::Get).then_some(body);
     env.service(LITE)?
-        .fetch_request(rebuild(url, method, headers, Some(body))?)
+        .fetch_request(rebuild(url, method, headers, body)?)
         .await
 }
 

@@ -19,7 +19,7 @@ use tamma_brain_core::{
     pack::{verify_bundle_contents, CompiledPack, PackManifest},
     util::b64d,
 };
-use tamma_brain_lite::channel::check_lite_pack;
+use tamma_brain_lite::packs::check_lite_pack;
 use tamma_brain_protocol::admin::PackBundle;
 
 /// Source packs, one file per published `pack_id@version`.
@@ -141,8 +141,7 @@ fn is_json(p: &Path) -> bool {
     p.extension().is_some_and(|e| e == "json")
 }
 
-/// The pack JSON inside a signed bundle file (signature is checked by
-/// `tamma-brain-lite-tool check`, not here).
+/// The pack JSON inside a signed bundle file (its signature is not checked).
 fn bundle_pack(root: &Path, p: &Path) -> Result<ShippedPack, String> {
     let origin = rel(root, p);
     let bytes = fs::read(p).map_err(|e| format!("{origin}: {e}"))?;
@@ -422,6 +421,7 @@ pub mod release;
 pub mod requires;
 pub mod run;
 pub mod storage;
+pub mod store;
 pub mod versions;
 
 #[cfg(test)]

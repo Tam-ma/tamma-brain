@@ -1,0 +1,7 @@
+{
+  "id": "sample-note",
+  "version": "1.0.0",
+  "requires": {"engine": ">=1"},
+  "title": "Sample: note",
+  "description": "Made up for testing a store reader. Not a real flow."
+}

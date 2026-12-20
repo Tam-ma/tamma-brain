@@ -40,7 +40,7 @@ The compiler and the catalog read the same constants and tables
 - the compiler accepts or refuses a value differently from the exported floor;
 - an authoring field, including each call's inputs, has no engine version.
 
-Bundles are checked as the Lite loader checks them, all but the signature:
+The signed bundle of the first Lite pack is checked too, all but its signature:
 manifest paths and digests, no unlisted files, the manifest's version, and
 Lite's rule that every workflow is protocol v2 only.
 
@@ -95,9 +95,9 @@ Desktop, Lite and Brain flows.
   the pack satisfies the range.
 - **A rollback is a new version.** Activating or publishing as active a
   version older than one already published is refused by the registry
-  (evicted retired versions included). A Lite host keeps the history of
-  what its channel listed: a newer channel may not make an older version
-  active or drop a version it never retired. Publish the old content again under a new version instead:
+  (evicted retired versions included). In the store Lite reads, the newest
+  version is always the active one and none is ever dropped (see
+  `LITE-CLOUDFLARE.md`). Publish the old content again under a new version instead:
 
   ```sh
   cargo run -p tamma-brain-flows -- rollback --pack reference --to 1.1.0 \
@@ -142,7 +142,7 @@ the manifest. `rollback` fills the field in.
 
 `deploy/lite/releases/<gateway version>.json` lists a release's gateway version,
 engine version, and every pack and playbook version in it, each with its
-`requires`. What Lite serves of them is its signed channel. A manifest on `main`
+`requires`. What Lite serves is in its flow store. A manifest on `main`
 is released and never changes (`release-mutated`, `release-removed`): a new
 engine or pack version comes with a new workspace version. A change can only add
 this build's manifest, newer than every released one (`release-unexpected`).

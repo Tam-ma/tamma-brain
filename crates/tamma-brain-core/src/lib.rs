@@ -11,6 +11,7 @@ pub mod cells;
 pub mod compiler;
 pub mod engine;
 pub mod error;
+pub mod flow_store;
 pub mod github;
 pub mod limits;
 pub mod pack;

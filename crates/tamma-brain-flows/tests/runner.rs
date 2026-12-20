@@ -2,7 +2,7 @@
 //! runs on the real Worker in workerd are in `scripts/test-flow-runner.sh`.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{mpsc, Arc},
 };
 
@@ -20,12 +20,15 @@ use tamma_brain_flows::run::{
     stage_list, Control, Finished, Mode, Options, Stop, SCHEMA,
 };
 use tamma_brain_lite::{
-    channel::channel_key, Front, LitePacks, LiteRequest, LiteSettings, MemSeatStorage, SeatService,
+    packs::{now_or_never, Need},
+    Front, LiteRequest, LiteSettings, MemSeatStorage, PackCache, SeatService,
 };
 
 struct InProcess {
     front: Front,
-    packs: LitePacks,
+    settings: LiteSettings,
+    store: BTreeMap<String, Vec<u8>>,
+    packs: PackCache,
     service: SeatService<MemSeatStorage>,
 }
 
@@ -34,15 +37,12 @@ impl InProcess {
         let vars = keys.vars(None);
         let get = |k: &str| vars[k].as_str().map(String::from);
         let settings = LiteSettings::from_env(&get).expect("settings");
-        let objects = keys.objects(&pack.version_tag, text).expect("objects");
-        let r2: HashMap<String, Vec<u8>> = objects.into_iter().collect();
-        let channel = &r2[&channel_key("lite").expect("key")];
-        let read = |k: &str| r2.get(k).cloned();
-        let packs = LitePacks::from_bytes(channel, "lite", &read, &settings, now_ms());
         Self {
             front: Front::new(&settings),
-            packs: packs.expect("packs"),
+            store: keys.objects(&pack.version_tag, text).into_iter().collect(),
+            packs: PackCache::default(),
             service: SeatService::new(Arc::new(MemSeatStorage::default()), &settings),
+            settings,
         }
     }
 }
@@ -61,7 +61,16 @@ impl Gateway for InProcess {
             body: body.to_vec(),
         };
         let r = match self.front.seat_for(&req, now_ms()) {
-            Ok(_) => self.service.handle(&self.packs, &req, now_ms()),
+            Ok(_) => {
+                let need = Need::of(&req, &self.settings);
+                let seen = self.service.storage().as_ref();
+                let log = |l: &str| eprintln!("{l}");
+                let packs =
+                    self.packs
+                        .get(&self.store, &self.settings, seen, &need, now_ms(), &log);
+                let packs = now_or_never(packs).expect("in memory");
+                self.service.handle(&packs.expect("packs"), &req, now_ms())
+            }
             Err(r) => r,
         };
         let v = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;

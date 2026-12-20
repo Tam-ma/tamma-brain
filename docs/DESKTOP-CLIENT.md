@@ -44,7 +44,8 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
 - **Rest of the run.** All later calls of a run (`next-step`, `respond`, `events`,
   `evaluate`, `orc/decide`) use the ordinary paths. The router sends them to the engine that
   sealed the `run_token`.
-- **Workflows.** Lite serves the signed pack in `deploy/lite/r2/` (today `reference@1.1.0`:
+- **Workflows.** Lite serves the packs of its flow store (`GET /v1/lite/flows` says which; today
+  `reference@1.1.0`:
   `issue-to-pr`, `bugfix-fast`). The full Brain serves the Elsa cell workflows
   (`desktop-issue-cycle`, `desktop-subtask`, `git-commit-push`, `repo-hygiene`,
   `desktop-triage`, and so on).
