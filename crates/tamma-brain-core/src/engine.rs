@@ -194,8 +194,7 @@ pub const PREMERGE_FAILED: &str = "git_action.premerge_failed";
 const DONE_CHECKS_FAILED: &str = "done_checks_failed";
 
 /// Where a deliver stage sends a change that failed its done checks: where the workflow's
-/// last verify stage before it sends a failed verification (`repair` in `issue-to-pr`, `fix`
-/// in `bugfix-fast`). `None` when no earlier verify stage routes a failure back by `goto`.
+/// last verify stage before it sends a failed verification. `None` when no earlier verify stage routes a failure back by `goto`.
 pub fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
     wf.stages
         .get(..stage_idx as usize)?
@@ -1517,12 +1516,16 @@ pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 /// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
 /// Desktop clients that require an integer `max_turns` field on `ExactCall::ProviderTurn`.
 ///
-/// Generated directly from the pre-change Lite reference packs (`pack.json` / `pack-1.1.0.json`)
+/// Generated directly from the pre-change Lite packs (`reference` 1.0.0 and 1.1.0)
 /// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
 /// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
 /// `DesktopReviewSettle`). The Elsa rows were checked against Tam-ma/tamma at `50fce92c^`
 /// (the last commit before those policies dropped fixed turn limits). Only invoked when `!claims.optional_max_turns` and the backend
 /// emitted `max_turns: None`; new clients never receive these numbers.
+///
+/// The one place in this repository that still knows stages of live flows: released
+/// clients cannot read a step without the number, and the flows no longer carry it.
+/// It goes when those clients are no longer supported.
 pub fn legacy_max_turns_for_call(
     workflow_id: &str,
     stage_id: &str,
@@ -1532,7 +1535,7 @@ pub fn legacy_max_turns_for_call(
     let wf = workflow_id.trim().to_ascii_lowercase();
     let st = stage_id.trim().to_ascii_lowercase();
     match (wf.as_str(), st.as_str()) {
-        // Lite reference packs (`pack.json` and `pack-1.1.0.json`)
+        // Lite packs (`reference` 1.0.0 and 1.1.0)
         ("issue-to-pr", "implement") => 60,
         ("issue-to-pr", "verify") => 20,
         ("issue-to-pr", "review") => 30,

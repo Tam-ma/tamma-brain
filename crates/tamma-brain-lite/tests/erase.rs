@@ -35,7 +35,7 @@ fn erase_clears_seat_state_and_keeps_tombstones() {
     assert_eq!(s.register().status, 201);
     let d2 = s.other_device(k, "dev-2");
     assert_eq!(d2.register().status, 201);
-    let start = s.start_v2("issue-to-pr");
+    let start = s.start_v2("sample-main");
     assert_eq!(start.status, 200, "{}", start.body);
     let run_id = start.body["run_id"].as_str().expect("run_id").to_string();
     let st = t.storage("tenant-e/seat-1");
@@ -65,7 +65,7 @@ fn erase_clears_seat_state_and_keeps_tombstones() {
 
     // A still-valid bearer gets nothing back, from any instance.
     t.restart();
-    assert_eq!(s.start_v2("issue-to-pr").status, 401);
+    assert_eq!(s.start_v2("sample-main").status, 401);
     assert_eq!(s.register().status, 403);
     // Not even a new device with its own key-bound bearer.
     let d3 = s.other_device(k, "dev-3");
@@ -98,7 +98,7 @@ fn erase_is_refused_to_a_seat_bearer_and_checks_ids() {
     let req = s.request(ERASE, &own);
     let r = to_resp(svc.handle(&t.fixture.packs(&req, t.now()), &req, t.now()));
     assert_eq!(r.status, 401, "{}", r.body);
-    assert_eq!(s.start_v2("issue-to-pr").status, 200, "nothing erased");
+    assert_eq!(s.start_v2("sample-main").status, 200, "nothing erased");
 
     for bad in [
         json!({"tenant_id": "tenant-n", "seat_id": "../seat-1"}),
@@ -124,7 +124,7 @@ fn erase_refuses_a_storage_bound_to_another_seat() {
     );
     let r = to_resp(svc.handle(&t.fixture.packs(&req, t.now()), &req, t.now()));
     assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(a.start_v2("issue-to-pr").status, 200, "seat-a untouched");
+    assert_eq!(a.start_v2("sample-main").status, 200, "seat-a untouched");
 }
 
 #[test]

@@ -725,8 +725,8 @@ async fn admin_cell_api_is_authenticated_and_validated() {
     assert_eq!(packs.body["packs"], json!([]));
     for (path, body) in [
         ("publish", json!({})),
-        ("activate", json!({"pack_version": "reference@1.0.0"})),
-        ("retire", json!({"pack_version": "reference@1.0.0"})),
+        ("activate", json!({"pack_version": "sample@1.0.0"})),
+        ("retire", json!({"pack_version": "sample@1.0.0"})),
     ] {
         let path = format!("/v1/admin/packs/{path}");
         let r = t.h.admin(Method::POST, &path, Some(body)).await;

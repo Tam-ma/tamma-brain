@@ -1,0 +1,437 @@
+{
+  "pack_id": "sample",
+  "version": "1.1.1",
+  "orc": {
+    "role_providers": {
+      "planner": [
+        "anthropic",
+        "openai"
+      ],
+      "implementer": [
+        "anthropic",
+        "openai"
+      ],
+      "tester": [
+        "anthropic",
+        "openai"
+      ],
+      "repairer": [
+        "anthropic",
+        "openai"
+      ],
+      "reviewer": [
+        "openai",
+        "anthropic",
+        "google"
+      ],
+      "orchestrator": [
+        "anthropic",
+        "openai"
+      ]
+    },
+    "cross_provider_review": true
+  },
+  "workflows": [
+    {
+      "workflow_id": "sample-main",
+      "version": "1.1.1",
+      "changelog": "Sample change.",
+      "title": "Sample flow sample-main",
+      "min_protocol": 2,
+      "entry": "outline",
+      "limits": {
+        "max_total_steps": 24,
+        "max_loops": 5,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 5400000,
+        "wait_ttl_ms": 1200000,
+        "suspension_ttl_ms": 1200000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "outline",
+          "title": "Sample step outline",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Sample text of the step outline.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{issue.labels}}\n\n{{issue.language}}",
+          "acceptance_checks": [
+            "Sample check of outline"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "plan"
+            ],
+            "document_aliases": {
+              "plan": [
+                "summary"
+              ]
+            }
+          },
+          "on_pass": {
+            "goto": "build"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "build",
+          "title": "Sample step build",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step build.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{attempt}}\n\n{{max_attempts}}",
+          "acceptance_checks": [
+            "Sample check of build"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "probe"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read_file",
+                "edit_file"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "status"
+            }
+          ]
+        },
+        {
+          "stage_id": "probe",
+          "title": "Sample step probe",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Sample text of the step probe.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of probe"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true,
+            "lint_pass": true
+          },
+          "on_pass": {
+            "goto": "look"
+          },
+          "on_fail": {
+            "goto": "build"
+          },
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "fast",
+              "allowed_tools": [
+                "run_tests"
+              ]
+            },
+            {
+              "type": "verify_gate",
+              "gate_id": "sample-gate",
+              "required_checks": [
+                "tests",
+                "lint"
+              ]
+            }
+          ]
+        },
+        {
+          "stage_id": "look",
+          "title": "Sample step look",
+          "role": "reviewer",
+          "tier": "frontier",
+          "kind": "review",
+          "template": "Sample text of the step look.\n\n{{issue.title}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Sample check of look"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "review"
+            ]
+          },
+          "on_pass": {
+            "goto": "send"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_revise": {
+            "goto": "build"
+          },
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read_file"
+              ]
+            }
+          ]
+        },
+        {
+          "stage_id": "send",
+          "title": "Sample step send",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step send.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of send"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": {
+            "goto": "propose"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": {
+            "goto": "fold"
+          },
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "push"
+            }
+          ]
+        },
+        {
+          "stage_id": "propose",
+          "title": "Sample step propose",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step propose.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of propose"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": {
+            "goto": "fold"
+          },
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "open_pull_request"
+            }
+          ]
+        },
+        {
+          "stage_id": "fold",
+          "title": "Sample step fold",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step fold.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of fold"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": "complete",
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "merge"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "workflow_id": "sample-quick",
+      "version": "1.1.0",
+      "title": "Sample flow sample-quick",
+      "min_protocol": 2,
+      "entry": "mend",
+      "limits": {
+        "max_total_steps": 10,
+        "max_loops": 4,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 2700000,
+        "wait_ttl_ms": 1200000,
+        "suspension_ttl_ms": 1200000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "mend",
+          "title": "Sample step mend",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step mend.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Sample check of mend"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "recheck"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "recheck",
+          "title": "Sample step recheck",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Sample text of the step recheck.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of recheck"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true
+          },
+          "on_pass": {
+            "goto": "fold"
+          },
+          "on_fail": {
+            "goto": "mend"
+          }
+        },
+        {
+          "stage_id": "fold",
+          "title": "Sample step fold",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step fold.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of fold"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": {
+            "goto": "send"
+          },
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "merge"
+            }
+          ]
+        },
+        {
+          "stage_id": "send",
+          "title": "Sample step send",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step send.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of send"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": {
+            "goto": "propose"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": "complete",
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "push"
+            }
+          ]
+        },
+        {
+          "stage_id": "propose",
+          "title": "Sample step propose",
+          "role": "implementer",
+          "tier": "fast",
+          "kind": "deliver",
+          "template": "Sample text of the step propose.\n\n{{issue.title}}\n\n{{user.decisions}}",
+          "acceptance_checks": [
+            "Sample check of propose"
+          ],
+          "max_retries": 1,
+          "requires": {},
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_denied": "complete",
+          "exact_calls": [
+            {
+              "type": "git_action",
+              "action_key": "open_pull_request"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

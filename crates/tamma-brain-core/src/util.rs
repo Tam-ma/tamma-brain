@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn ids() {
-        assert!(is_valid_id("issue-to-pr"));
+        assert!(is_valid_id("sample-main"));
         assert!(!is_valid_id("../etc"));
         assert!(!is_valid_id(""));
     }

@@ -13,7 +13,8 @@ use std::{
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use tamma_brain_core::{
-    pack::{sign_bundle, MANIFEST_FILE, REFERENCE_PACK_JSON, SIGNATURE_FILE},
+    pack::{sign_bundle, MANIFEST_FILE, SIGNATURE_FILE},
+    sample,
     util::{b64d, b64e},
 };
 
@@ -96,8 +97,9 @@ fn elsa_cells_need_no_packs() {
 }
 
 #[test]
-fn the_pack_backend_needs_a_signed_folder_outside_dev_mode() {
+fn the_pack_backend_needs_a_signed_folder() {
     assert_eq!(version(&[]), None);
+    assert_eq!(version(&[("TAMMA_BRAIN_DEV_MODE", "1")]), None);
     let missing = [("TAMMA_BRAIN_PACK_DIR", "/nonexistent")];
     assert_eq!(version(&missing), None);
 
@@ -110,7 +112,7 @@ fn the_pack_backend_needs_a_signed_folder_outside_dev_mode() {
         ("TAMMA_BRAIN_PACK_DIR", path),
         ("TAMMA_BRAIN_PACK_PUBKEYS", public.as_str()),
     ];
-    assert_eq!(version(&signed).expect("serves")["pack"], "reference@1.1.1");
+    assert_eq!(version(&signed).expect("serves")["pack"], "sample@1.1.1");
     // Signed by a key it does not trust.
     let other = b64e(SigningKey::from_bytes(&[6; 32]).verifying_key().as_bytes());
     let untrusted = [
@@ -120,20 +122,11 @@ fn the_pack_backend_needs_a_signed_folder_outside_dev_mode() {
     assert_eq!(version(&untrusted), None);
 }
 
-#[test]
-fn dev_mode_has_a_pack_without_a_folder() {
-    let v = version(&[("TAMMA_BRAIN_DEV_MODE", "1")]).expect("serves");
-    assert_eq!(v["pack"], "reference@1.1.1");
-}
-
 fn write_bundle(dir: &Path, signer: &SigningKey) {
-    let files = [(
-        "pack.json".to_string(),
-        REFERENCE_PACK_JSON.as_bytes().to_vec(),
-    )];
+    let files = [("pack.json".to_string(), sample::LATEST.as_bytes().to_vec())];
     let b = sign_bundle(signer, "pack.json", &files).expect("bundle");
     let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).expect("write");
     write(MANIFEST_FILE, &b64d(&b.manifest).expect("manifest"));
     write(SIGNATURE_FILE, b.signature.as_bytes());
-    write("pack.json", REFERENCE_PACK_JSON.as_bytes());
+    write("pack.json", sample::LATEST.as_bytes());
 }

@@ -19,6 +19,7 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 rand.workspace = true
 uuid.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }

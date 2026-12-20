@@ -1,14 +1,14 @@
 //! Playbook packs: definition format, compilation, registry and the signed
 //! external pack loader.
 //!
-//! A pack is authored as JSON (see `packs/reference/pack.json`) and compiled
+//! A pack is authored as JSON (see `tests/sample-packs/`) and compiled
 //! at load into immutable [`CompiledWorkflow`]s: stage transitions are resolved
 //! to indices, templates are pre-parsed, every reference and threshold is
 //! validated. Nothing is parsed on the request path.
 //!
-//! The in-repo reference pack is a realistic *example* for tests and local
-//! development. Production packs are mounted out-of-tree via
-//! `TAMMA_BRAIN_PACK_DIR` and must carry an Ed25519-signed manifest listing the
+//! No pack is built in. Lite reads its packs from the flow store
+//! ([`crate::flow_store`]). The gateway's pack backend loads one from
+//! `TAMMA_BRAIN_PACK_DIR`, which must carry an Ed25519-signed manifest listing the
 //! SHA-256 of every file.
 
 use std::{
@@ -45,18 +45,6 @@ fn needs_gateway(version_tag: &str, gateway: &str) -> CoreError {
 
 const NEWER_PUBLISHED: &str =
     "a newer version of this pack was published; publish the rollback as a new version";
-
-/// Embedded legacy reference pack (`reference@1.0.0`), retained in `draining`
-/// state for in-flight runs.
-pub const REFERENCE_PACK_1_0_JSON: &str = include_str!("../packs/reference/pack.json");
-/// `reference@1.1.0` as published (signed and served by Lite).
-pub const REFERENCE_PACK_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.0.json");
-/// `reference@1.1.1`.
-pub const REFERENCE_PACK_1_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.1.json");
-/// Newest embedded reference pack.
-pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_1_JSON;
-
-include!(concat!(env!("OUT_DIR"), "/embedded_packs.rs"));
 
 /// Default bounded resume window for human waits and suspended/interrupted runs (30 min).
 pub const DEFAULT_WAIT_TTL_MS: u64 = 30 * 60_000;
@@ -467,13 +455,6 @@ impl CompiledPack {
         })
     }
 
-    /// The newest embedded reference pack.
-    /// The newest embedded reference pack: the same selection
-    /// [`CompiledPack::embedded`] makes active.
-    pub fn reference() -> CoreResult<Self> {
-        Ok(Self::embedded("reference")?.remove(0))
-    }
-
     /// The gateway this pack needs (`>=X.Y.Z`) if a playbook in it declares an
     /// engine above `engine_cap`.
     pub fn needs_above(&self, engine_cap: Option<u32>) -> Option<String> {
@@ -488,46 +469,6 @@ impl CompiledPack {
         }
         let gateway = reqs.into_iter().map(|(_, g)| g).max()?;
         Some(format!(">={gateway}"))
-    }
-
-    /// Every embedded pack version, compiled, newest first within a pack.
-    pub fn embedded_all() -> CoreResult<Vec<Self>> {
-        let mut packs = Vec::new();
-        for (path, json) in EMBEDDED_PACKS {
-            packs.push(
-                Self::compile(json, &|_| None)
-                    .map_err(|e| pack_err(format!("embedded {path}: {e}")))?,
-            );
-        }
-        packs.sort_by(|a, b| {
-            a.pack_id
-                .cmp(&b.pack_id)
-                .then_with(|| version_order(&b.version, &a.version))
-        });
-        Ok(packs)
-    }
-
-    /// Every embedded version of `pack_id`, newest first (published versions
-    /// stay loadable). Fails if any of them does not compile.
-    pub fn embedded(pack_id: &str) -> CoreResult<Vec<Self>> {
-        let mut packs = Vec::new();
-        for (path, json) in EMBEDDED_PACKS {
-            let p = Self::compile(json, &|_| None)
-                .map_err(|e| pack_err(format!("embedded {path}: {e}")))?;
-            if p.pack_id == pack_id {
-                packs.push(p);
-            }
-        }
-        packs.sort_by(|a, b| version_order(&b.version, &a.version));
-        if packs.is_empty() {
-            return Err(pack_err(format!("no embedded pack '{pack_id}'")));
-        }
-        Ok(packs)
-    }
-
-    /// The legacy embedded reference pack (`reference@1.0.0`), retained for in-flight runs.
-    pub fn reference_1_0() -> CoreResult<Self> {
-        Self::compile(REFERENCE_PACK_1_0_JSON, &|_| None)
     }
 }
 
@@ -1156,14 +1097,6 @@ impl PlaybookRegistry {
         }
     }
 
-    /// Embedded default registry: the newest embedded `reference` version
-    /// active, every older one draining so runs pinned to them finish there.
-    pub fn reference_default(now_ms: u64) -> CoreResult<Self> {
-        let mut packs = CompiledPack::embedded("reference")?;
-        let active = packs.remove(0);
-        Ok(Self::with_draining(active, packs, now_ms))
-    }
-
     fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
         let _guard = self
             .writer
@@ -1193,9 +1126,9 @@ impl PlaybookRegistry {
     ///
     /// Protocol v1 clients (`protocol_version < 2`) cannot submit v2-only
     /// receipts such as per-action delivery outcomes. When the active pack's
-    /// workflow requires v2 (e.g. `reference@1.1.0`), new v1 runs are pinned to
+    /// workflow requires v2 (e.g. `sample@1.1.0`), new v1 runs are pinned to
     /// the newest non-retired v1-compatible pack in the registry (e.g.
-    /// `reference@1.0.0`).
+    /// `sample@1.0.0`).
     pub fn resolve_new_for_protocol(
         &self,
         tenant: &str,
@@ -1687,75 +1620,9 @@ pub fn sign_manifest(signer: &ed25519_dalek::SigningKey, manifest_bytes: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-
-    #[test]
-    fn reference_pack_compiles() {
-        let p = CompiledPack::reference().expect("reference pack");
-        // REFERENCE_PACK_JSON names the newest embedded file; adding a pack
-        // version means moving it.
-        let named = CompiledPack::compile(REFERENCE_PACK_JSON, &|_| None).expect("named");
-        assert_eq!(p.version_tag, named.version_tag);
-        // Tamma AI Lite carries the core coding flows only; fan-out playbooks
-        // (parallel-feature, recursive-decompose) are paid-only on Elsa.
-        let mut ids: Vec<&str> = p.workflows.keys().map(String::as_str).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["bugfix-fast", "issue-to-pr"]);
-        for wf in p.workflows.values() {
-            assert_eq!(wf.min_protocol, 2, "{} must be v2-only", wf.workflow_id);
-            assert!(
-                !wf.stages.iter().any(|s| s.kind == StageKind::Fanout),
-                "{} must not fan out",
-                wf.workflow_id
-            );
-            let delivers: Vec<_> = wf
-                .stages
-                .iter()
-                .filter(|s| s.kind == StageKind::Deliver)
-                .collect();
-            assert!(
-                !delivers.is_empty(),
-                "{} has no deliver stage",
-                wf.workflow_id
-            );
-            // No dead ends: every deliver stage requests one action and routes
-            // a denial somewhere other than retry.
-            for d in delivers {
-                assert!(d.delivery_action.is_some());
-                assert_ne!(d.on_denied, Target::Retry);
-            }
-        }
-        // issue-to-pr: push → open PR; a denial of either falls back to a
-        // local merge; a denied merge ends the run as `not_delivered`.
-        let itp = &p.workflows["issue-to-pr"];
-        let idx = |id: &str| {
-            itp.stages
-                .iter()
-                .position(|s| s.stage_id == id)
-                .expect("stage") as u16
-        };
-        let stage = |id: &str| &itp.stages[idx(id) as usize];
-        assert_eq!(stage("review").on_pass, Target::Goto(idx("push")));
-        assert_eq!(stage("push").delivery_action, Some(DeliveryAction::Push));
-        assert_eq!(stage("push").on_pass, Target::Goto(idx("open_pr")));
-        assert_eq!(stage("push").on_denied, Target::Goto(idx("merge_local")));
-        assert_eq!(
-            stage("open_pr").delivery_action,
-            Some(DeliveryAction::OpenPullRequest)
-        );
-        assert_eq!(stage("open_pr").on_pass, Target::Complete);
-        assert_eq!(stage("open_pr").on_denied, Target::Goto(idx("merge_local")));
-        assert_eq!(
-            stage("merge_local").delivery_action,
-            Some(DeliveryAction::Merge)
-        );
-        assert_eq!(stage("merge_local").on_denied, Target::Complete);
-
-        // Legacy 1.0.0 still compiles for in-flight runs.
-        let p1 = CompiledPack::reference_1_0().expect("reference 1.0.0 pack");
-        assert_eq!(p1.version_tag, "reference@1.0.0");
-    }
 
     #[test]
     fn fanout_validation() {
@@ -1764,14 +1631,14 @@ mod tests {
             let wfs = v["workflows"].as_array_mut().expect("arr");
             let pf = wfs
                 .iter_mut()
-                .find(|w| w["workflow_id"] == "parallel-feature")
+                .find(|w| w["workflow_id"] == "sample-fanout")
                 .expect("wf");
             pf["stages"][1]["spawn"][0]["workflow_id"] = "ghost".into();
         })
         .is_err());
         // Spawn settings on a non-fanout stage.
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["spawn"] =
-            serde_json::json!([{"workflow_id": "subtask", "role": "implementer", "label": "x"}]))
+            serde_json::json!([{"workflow_id": "sample-part", "role": "implementer", "label": "x"}]))
         .is_err());
         // Invalid exact call (explicit 0 is still rejected; omitted max_turns is valid).
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
@@ -1780,42 +1647,24 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
         .is_ok());
-        // Reference packs carry no fixed turn budgets (no turn limits from the
-        // start), except 1.1.0 as it was signed and shipped (1.1.1 drops them).
-        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_1_JSON] {
-            let compiled = CompiledPack::compile(pack_json, &|_| None).expect("compile");
-            for wf in compiled.workflows.values() {
-                for stage in &wf.stages {
-                    for call in &stage.exact_calls {
-                        if let ExactCall::ProviderTurn { max_turns, .. } = call {
-                            assert_eq!(
-                                *max_turns, None,
-                                "reference pack stage {} should not fix max_turns",
-                                stage.stage_id
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Mutate the 1.0.0 pack (it still carries the fan-out and recursion flows).
     fn mutate(f: impl FnOnce(&mut serde_json::Value)) -> CoreResult<CompiledPack> {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
         f(&mut v);
         CompiledPack::compile(&v.to_string(), &|_| None)
     }
 
-    /// Mutate the deliver stages of the Lite (1.1.0) `issue-to-pr` workflow.
+    /// Mutate the deliver stages of the Lite (1.1.0) `sample-main` workflow.
     fn mutate_lite(f: impl FnOnce(&mut serde_json::Value)) -> CoreResult<CompiledPack> {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
         let wf = v["workflows"]
             .as_array_mut()
             .expect("workflows")
             .iter_mut()
-            .find(|w| w["workflow_id"] == "issue-to-pr")
-            .expect("issue-to-pr");
+            .find(|w| w["workflow_id"] == "sample-main")
+            .expect("sample-main");
         f(wf);
         CompiledPack::compile(&v.to_string(), &|_| None)
     }
@@ -1833,50 +1682,47 @@ mod tests {
     fn v1_fallback_prefers_the_active_pack_line_over_other_pack_ids() {
         // A foreign pack with a "higher" version must not win: versions of
         // different pack ids are not comparable.
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
         v["pack_id"] = "acme".into();
         v["version"] = "9.0.0".into();
         let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
         let reg = PlaybookRegistry::with_draining(
-            CompiledPack::reference().expect("1.1"),
-            vec![CompiledPack::reference_1_0().expect("1.0"), acme],
+            sample::latest().expect("1.1"),
+            vec![sample::v1_0_0().expect("1.0"), acme],
             0,
         );
         let (p, _) = reg
-            .resolve_new_for_protocol("t", "issue-to-pr", 1)
+            .resolve_new_for_protocol("t", "sample-main", 1)
             .expect("v1");
-        assert_eq!(p.version_tag, "reference@1.0.0");
+        assert_eq!(p.version_tag, "sample@1.0.0");
     }
 
     #[test]
     fn v1_is_never_moved_onto_another_pack_id() {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_1_0_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
         v["pack_id"] = "acme".into();
         let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
-        let reg =
-            PlaybookRegistry::with_draining(CompiledPack::reference().expect("1.1"), vec![acme], 0);
+        let reg = PlaybookRegistry::with_draining(sample::latest().expect("1.1"), vec![acme], 0);
         assert!(matches!(
-            reg.resolve_new_for_protocol("t", "issue-to-pr", 1),
+            reg.resolve_new_for_protocol("t", "sample-main", 1),
             Err(CoreError::UpdateRequired)
         ));
     }
 
     #[test]
     fn v1_on_a_v2_only_registry_gets_update_required() {
-        let reg = PlaybookRegistry::new(CompiledPack::reference().expect("1.1"), 0);
+        let reg = PlaybookRegistry::new(sample::latest().expect("1.1"), 0);
         assert!(matches!(
-            reg.resolve_new_for_protocol("t", "issue-to-pr", 1),
+            reg.resolve_new_for_protocol("t", "sample-main", 1),
             Err(CoreError::UpdateRequired)
         ));
-        assert!(reg.resolve_new_for_protocol("t", "issue-to-pr", 2).is_ok());
+        assert!(reg.resolve_new_for_protocol("t", "sample-main", 2).is_ok());
     }
 
     #[test]
     fn lite_needs_a_v1_companion_but_1_0_does_not() {
-        assert!(CompiledPack::reference().expect("1.1").needs_v1_companion());
-        assert!(!CompiledPack::reference_1_0()
-            .expect("1.0")
-            .needs_v1_companion());
+        assert!(sample::latest().expect("1.1").needs_v1_companion());
+        assert!(!sample::v1_0_0().expect("1.0").needs_v1_companion());
     }
 
     #[test]
@@ -1887,31 +1733,31 @@ mod tests {
         assert!(mutate_lite(|wf| wf["min_protocol"] = 3.into()).is_err());
         // on_denied only belongs on deliver stages.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "review")["on_denied"] = "complete".into();
+            lite_stage(wf, "look")["on_denied"] = "complete".into();
         })
         .is_err());
         // A denied action never retries the same request.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["on_denied"] = "retry".into();
+            lite_stage(wf, "send")["on_denied"] = "retry".into();
         })
         .is_err());
         // Exactly one requested action per deliver stage.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+            lite_stage(wf, "send")["exact_calls"] = serde_json::json!([
                 {"type": "git_action", "action_key": "push"},
                 {"type": "git_action", "action_key": "merge"}
             ]);
         })
         .is_err());
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["exact_calls"] = serde_json::json!([
+            lite_stage(wf, "send")["exact_calls"] = serde_json::json!([
                 {"type": "git_action", "action_key": "force_push"}
             ]);
         })
         .is_err());
         // A push alone is not a delivery.
         assert!(mutate_lite(|wf| {
-            lite_stage(wf, "push")["on_pass"] = "complete".into();
+            lite_stage(wf, "send")["on_pass"] = "complete".into();
         })
         .is_err());
     }
@@ -1952,7 +1798,7 @@ mod tests {
     }
 
     fn versioned(version: &str) -> CompiledPack {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
         v["version"] = version.into();
         CompiledPack::compile(&v.to_string(), &|_| None).expect("compile")
     }
@@ -1965,16 +1811,16 @@ mod tests {
             Err(CoreError::Conflict(_))
         ));
         assert_eq!(
-            reg.resolve_new("t", "issue-to-pr")
+            reg.resolve_new("t", "sample-main")
                 .expect("t")
                 .0
                 .version_tag,
-            "reference@2.0.0"
+            "sample@2.0.0"
         );
         // As a canary it may be published (and still never activated).
         reg.publish(versioned("1.9.0"), true, vec!["t".into()], 2)
             .expect("canary");
-        assert!(reg.activate("reference@1.9.0").is_err());
+        assert!(reg.activate("sample@1.9.0").is_err());
     }
 
     #[test]
@@ -1983,11 +1829,11 @@ mod tests {
         for i in 1..=20u64 {
             reg.publish(versioned(&format!("1.{i}.0")), false, vec![], i)
                 .expect("publish");
-            reg.retire(&format!("reference@1.{}.0", i - 1))
+            reg.retire(&format!("sample@1.{}.0", i - 1))
                 .expect("retire");
         }
         // 1.0.0 was evicted from memory but its tag is still taken.
-        assert!(reg.state.load().find("reference@1.0.0").is_none());
+        assert!(reg.state.load().find("sample@1.0.0").is_none());
         match reg.publish(versioned("1.0.0"), true, vec!["t".into()], 99) {
             Err(CoreError::Conflict(m)) => assert!(m.contains("already published"), "{m}"),
             other => panic!("expected conflict, got {:?}", other.map(|_| ())),
@@ -1997,8 +1843,8 @@ mod tests {
     #[test]
     fn registry_lifecycle_pin_drain_rollback_retire() {
         let reg = PlaybookRegistry::new(versioned("1.0.0"), 0);
-        let (p1, w1) = reg.resolve_new("t", "issue-to-pr").expect("v1");
-        assert_eq!(p1.version_tag, "reference@1.0.0");
+        let (p1, w1) = reg.resolve_new("t", "sample-main").expect("v1");
+        assert_eq!(p1.version_tag, "sample@1.0.0");
 
         // Publish v2 → v1 drains, pinned lookups still work.
         assert_eq!(
@@ -2007,14 +1853,14 @@ mod tests {
             PackState::Active
         );
         assert_eq!(
-            reg.resolve_new("t", "issue-to-pr")
+            reg.resolve_new("t", "sample-main")
                 .expect("new")
                 .0
                 .version_tag,
-            "reference@2.0.0"
+            "sample@2.0.0"
         );
         assert!(reg
-            .resolve_pinned(&p1.version_tag, "issue-to-pr", &w1.version)
+            .resolve_pinned(&p1.version_tag, "sample-main", &w1.version)
             .is_ok());
         assert!(
             reg.publish(versioned("2.0.0"), false, vec![], 2).is_err(),
@@ -2025,50 +1871,47 @@ mod tests {
         reg.publish(versioned("3.0.0-rc1"), true, vec!["canary-co".into()], 3)
             .expect("canary");
         assert_eq!(
-            reg.resolve_new("canary-co", "issue-to-pr")
+            reg.resolve_new("canary-co", "sample-main")
                 .expect("c")
                 .0
                 .version_tag,
-            "reference@3.0.0-rc1"
+            "sample@3.0.0-rc1"
         );
         assert_eq!(
-            reg.resolve_new("t", "issue-to-pr")
+            reg.resolve_new("t", "sample-main")
                 .expect("t")
                 .0
                 .version_tag,
-            "reference@2.0.0"
+            "sample@2.0.0"
         );
 
         // Owner rule: activating an older version is refused; the rollback
         // is published as a new version.
         assert!(matches!(
-            reg.activate("reference@1.0.0"),
+            reg.activate("sample@1.0.0"),
             Err(CoreError::Conflict(_))
         ));
         reg.publish(versioned("2.0.1"), false, vec![], 4)
             .expect("rollback as a new version");
         assert_eq!(
-            reg.resolve_new("t", "issue-to-pr")
+            reg.resolve_new("t", "sample-main")
                 .expect("t")
                 .0
                 .version_tag,
-            "reference@2.0.1"
+            "sample@2.0.1"
         );
-        assert!(
-            reg.retire("reference@2.0.1").is_err(),
-            "cannot retire active"
-        );
+        assert!(reg.retire("sample@2.0.1").is_err(), "cannot retire active");
         // A newer canary does not block activating a version.
-        reg.activate("reference@2.0.1").expect("already active");
+        reg.activate("sample@2.0.1").expect("already active");
 
         // Retire v2 → pinned v2 runs rejected.
-        reg.retire("reference@2.0.0").expect("retire");
+        reg.retire("sample@2.0.0").expect("retire");
         assert!(matches!(
-            reg.resolve_pinned("reference@2.0.0", "issue-to-pr", &w1.version),
+            reg.resolve_pinned("sample@2.0.0", "sample-main", &w1.version),
             Err(CoreError::VersionRetired)
         ));
         assert!(
-            reg.activate("reference@2.0.0").is_err(),
+            reg.activate("sample@2.0.0").is_err(),
             "retired cannot be revived"
         );
         let states: Vec<_> = reg.list().packs.iter().map(|p| p.state).collect();
@@ -2090,21 +1933,21 @@ mod tests {
             let wfs = v["workflows"].as_array_mut().expect("arr");
             let rd = wfs
                 .iter_mut()
-                .find(|w| w["workflow_id"] == "recursive-decompose")
+                .find(|w| w["workflow_id"] == "sample-nested")
                 .expect("wf");
             rd["stages"][1]
                 .as_object_mut()
                 .expect("obj")
                 .remove("on_depth_limit");
-            // keep "solve" reachable
-            rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "solve"});
+            // keep "direct" reachable
+            rd["stages"][0]["on_fail"] = serde_json::json!({"goto": "direct"});
         });
         let err = r.expect_err("must fail");
         assert!(matches!(err, CoreError::Pack(m) if m.contains("on_depth_limit")));
     }
 
     fn write_signed_pack(dir: &Path, signer: &SigningKey) {
-        let mut v: serde_json::Value = serde_json::from_str(REFERENCE_PACK_JSON).expect("json");
+        let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
         v["pack_id"] = "acme-private".into();
         v["version"] = "2.0.0".into();
         // Move one template out to a separate file to exercise template_file.

@@ -1,7 +1,9 @@
 # Lite flows: schema, catalog and checks
 
-Lite's flows are the playbooks (`workflows`) in the packs under
-`crates/tamma-brain-core/packs/<pack_id>/`. The gateway compiles them at load;
+Lite's flows are the playbooks (`workflows`) in the packs of Tam-ma/flows
+(`lite/`). Its CI publishes them to the flow store, which Lite reads. There are
+none in this repository: its tests use a made-up pack
+(`crates/tamma-brain-core/tests/sample-packs`). The gateway compiles packs at load;
 Tamma Desktop executes the calls each stage asks for. This page is the contract
 for tools that edit and test them, such as the flow editor (Tam-ma/flow-editor).
 
@@ -40,22 +42,13 @@ The compiler and the catalog read the same constants and tables
 - the compiler accepts or refuses a value differently from the exported floor;
 - an authoring field, including each call's inputs, has no engine version.
 
-The signed bundle of the first Lite pack is checked too, all but its signature:
-manifest paths and digests, no unlisted files, the manifest's version, and
-Lite's rule that every workflow is protocol v2 only.
-
 ## Checking packs
 
-```sh
-cargo run -p tamma-brain-flows -- validate            # every shipped pack
-cargo run -p tamma-brain-flows -- validate a.json     # given files
-cargo run -p tamma-brain-flows -- validate --json     # machine-readable issues
-```
-
-For packs kept elsewhere, such as `lite/` in Tam-ma/flows, name the folder. It
+Name pack files, or a folder of them such as `lite/` in Tam-ma/flows. The folder
 holds `<pack id>/<version>.json`:
 
 ```sh
+tamma-brain-flows validate [--json] a.json b.json
 tamma-brain-flows validate --packs <flows>/lite [--json]
 tamma-brain-flows versions --packs <flows>/lite --base origin/main [--json]
 tamma-brain-flows rollback --packs <flows>/lite --pack <id> --to <version> --note <text> [--write]
@@ -65,14 +58,13 @@ They need no tamma-brain checkout: the schema, the engine's features and the
 gateway releases are built into the program. `--base` is a revision of the
 repository the folder is in. `validate` adds the code `path` for a file that is
 not where its id and version say; the other two fail on one. Files next to the pack
-folders are ignored, but a link, or anything in a pack folder that is not a
-`.json` file, is an error. `versions` fails when the base has no packs in that folder,
-since a renamed folder would lose its history; add `--first` for the first ones. The
-output is the same otherwise.
+folders are ignored, except that a `.json` file there is an error. So is a link, or anything in a pack folder that is not a
+`.json` file (except what Finder and Explorer leave there, such as
+`.DS_Store`). `versions` fails when the base has no packs in that folder,
+since a renamed folder would lose its history; add `--first` for the first ones.
 
-Each issue has a `code` (`parse`, `schema` or `compile`), a JSON `pointer`
-where known, and a `message`. "Shipped" means the source packs and the pack
-inside every signed Lite bundle under `deploy/lite/r2/packs/`.
+Each issue has a `code` (`parse`, `schema`, `compile` or `path`), a JSON `pointer`
+where known, and a `message`.
 
 ## Versions
 
@@ -99,12 +91,8 @@ Desktop, Lite and Brain flows.
   line. A changed workflow carries a new `changelog` note. A pack with no
   change gets no new version.
 - **Published versions are immutable.** Each pack version lives in its own
-  file (`packs/<id>/pack-<version>.json`) and is never edited or removed.
-  Where the base branch has a signed Lite bundle, that bundle is the
-  record: the source must match it, and the bundle itself never changes or
-  goes. Every embedded version stays loadable, so runs pinned to an older
-  version finish on it (the newest is active, the rest draining; a gateway
-  started on a signed pack drains every embedded version of that pack).
+  file (`<pack id>/<version>.json`) and is never edited or removed, so runs
+  pinned to an older version finish on it.
   Versions are SemVer (`major.minor.patch[-pre]`), checked by the compiler.
 - **Runs pin their version.** The run token pins `pack_id@version` and the
   workflow version; a run finishes on the version it started on.
@@ -118,7 +106,7 @@ Desktop, Lite and Brain flows.
   `LITE-CLOUDFLARE.md`). Publish the old content again under a new version instead:
 
   ```sh
-  cargo run -p tamma-brain-flows -- rollback --pack reference --to 1.1.0 \
+  tamma-brain-flows rollback --packs <flows>/lite --pack reference --to 1.1.0 \
       --note "Roll back the turn-budget change" [--write]
   ```
 
@@ -130,17 +118,9 @@ Desktop, Lite and Brain flows.
   and `pack_version` (engine 2). A child's `run.started` carries the
   child's own flow.
 
-```sh
-cargo run -p tamma-brain-flows -- versions --base origin/main [--json]
-```
-
-CI runs this against the pull request's base (or the previous `main` on a
-push). Finding codes: `removed`, `mutated`, `duplicate`,
+`versions` checks these rules, and the CI of Tam-ma/flows runs it. Finding codes: `removed`, `mutated`, `duplicate`,
 `workflow-version-reused`, `not-semver`, `compile`, `older-than-published`,
-`range-missing`, `changelog-missing`, `needless-bump`, `bump-too-small`,
-`bundle-removed`, `bundle-mutated`.
-`validate` also reports `bundle-source` when a source pack differs from its
-signed bundle.
+`range-missing`, `changelog-missing`, `needless-bump`, `bump-too-small`.
 
 ## Gateway requirements and releases
 
@@ -153,20 +133,18 @@ A playbook version declares the oldest engine and gateway that can run it:
 `versions --base` works out the minimum from the features the playbook uses
 (`engine.features` in the catalog) and the release manifests, and fails with
 `requires-missing` or `requires-too-low`. A higher value is allowed, but the
-gateway must be one that has the declared engine. Only manifests already on the
-base, and this build's own, count. Versions
-published before the field keep their content; their minimum is worked out in
-the manifest. `rollback` fills the field in.
+gateway must be one that has the declared engine. The manifests built into the
+program count. Versions published before the field keep their content. `rollback`
+fills the field in.
 
-`deploy/lite/releases/<gateway version>.json` lists a release's gateway version,
-engine version, and every pack and playbook version in it, each with its
-`requires`. What Lite serves is in its flow store. A manifest on `main`
-is released and never changes (`release-mutated`, `release-removed`): a new
-engine or pack version comes with a new workspace version. A change can only add
+`deploy/lite/releases/<gateway version>.json` says which engine a gateway version
+has. Up to 0.2.0 it also lists the packs that were built in; there are none since.
+A manifest on `main` is released and never changes (`release-mutated`,
+`release-removed`): a new engine comes with a new workspace version. A change can only add
 this build's manifest, newer than every released one (`release-unexpected`).
 
 ```sh
-cargo run -p tamma-brain-flows -- release [--check]
+cargo run -p tamma-brain-flows -- release [--check [--base origin/main]]
 cargo run -p tamma-brain-flows -- storage --base origin/main
 ```
 

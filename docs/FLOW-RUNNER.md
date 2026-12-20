@@ -35,7 +35,7 @@ is refused with exit code 2.
 ## Commands
 
 ```sh
-tamma-brain-flows run dry-run --definition reference@1.1.1 --workflow issue-to-pr
+tamma-brain-flows run dry-run --packs <flows>/lite --definition reference@1.1.1 --workflow issue-to-pr
 tamma-brain-flows run sandbox --definition my-pack.json --receipts receipts.json
 tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 ```
@@ -48,7 +48,8 @@ tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 
 | Option | Meaning |
 |---|---|
-| `--definition` | A pack file, or `pack_id@version` from the repository. For `replay` the default is the version the recording was pinned to |
+| `--definition` | A pack file, or `pack_id@version` from the `--packs` folder. For `replay` the default is the version the recording was pinned to |
+| `--packs <dir>` | A folder of `<pack id>/<version>.json`, such as `lite/` in Tam-ma/flows |
 | `--workflow` | The playbook. Needed when the pack has more than one that can start |
 | `--engine N` | Run as engine N. A pack that needs more is refused with the reason |
 | `--break <stage>`, `--step`, `--control` | Pause and control, see below |
@@ -56,7 +57,7 @@ tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 | `--max-steps N` | Cancel the run after N stages (500) |
 | `--worker <dir>` | The built Worker (`crates/tamma-brain-lite-worker/build`) |
 | `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces; trusted |
-| `--root <dir>` | The repository (`.`) |
+| `--root <dir>` | This repository, where the built Worker is (`.`) |
 
 `--engine N` checks what the pack declares and what its content uses, and the
 gateway gets `ENGINE_CAP`. It does not bring back how an older engine behaved.

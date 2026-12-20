@@ -58,7 +58,7 @@ async fn revoked_device_is_rejected_on_its_very_next_request() {
     let desktop = h.client("tenant-r", "seat-1").await;
     let laptop = second_device(&desktop, "dev-laptop").await;
     // Laptop works and has an in-flight run.
-    let run = laptop.start("issue-to-pr").await;
+    let run = laptop.start("sample-main").await;
     assert_eq!(run.status, StatusCode::OK);
     let cur = Cursor::from_start(&run);
 
@@ -69,7 +69,7 @@ async fn revoked_device_is_rejected_on_its_very_next_request() {
     assert_eq!(r.body["revoked"], true);
 
     // Immediately: no new requests, no resuming its runs, no revoking back.
-    let r = laptop.start("issue-to-pr").await;
+    let r = laptop.start("sample-main").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = laptop
         .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
@@ -83,7 +83,7 @@ async fn revoked_device_is_rejected_on_its_very_next_request() {
     assert_ne!(laptop.register().await.status, StatusCode::CREATED);
 
     // The remaining device is unaffected; repeat revocation is a no-op.
-    assert_eq!(desktop.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(desktop.start("sample-main").await.status, StatusCode::OK);
     let r = desktop
         .post(REVOKE, json!({"device_id": "dev-laptop"}))
         .await;
@@ -94,7 +94,7 @@ async fn revoked_device_is_rejected_on_its_very_next_request() {
         .await;
     assert_eq!(r.body["revoked"], true);
     assert_eq!(
-        desktop.start("issue-to-pr").await.status,
+        desktop.start("sample-main").await.status,
         StatusCode::UNAUTHORIZED
     );
 
@@ -143,7 +143,7 @@ async fn cross_seat_revocation_is_rejected() {
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.body["revoked"], false);
     }
-    assert_eq!(bob.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(bob.start("sample-main").await.status, StatusCode::OK);
     // Explicitly naming one's own seat is fine.
     let r = alice
         .post(
@@ -191,7 +191,7 @@ async fn revocation_requires_paid_seat_with_dpop_or_admin() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["revoked"], true);
     assert_eq!(
-        victim.start("issue-to-pr").await.status,
+        victim.start("sample-main").await.status,
         StatusCode::UNAUTHORIZED
     );
     // Losing the only device does not let a bearer thief bootstrap a new one.
@@ -215,7 +215,7 @@ async fn pack_backend_pins_pool_on_start() {
     let h = Harness::new();
     let desktop = h.client_on("tenant-p", "seat-1", CellPool::Desktop).await;
     let saas = desktop.on_surface(CellPool::Saas);
-    let r = desktop.start("issue-to-pr").await;
+    let r = desktop.start("sample-main").await;
     assert_eq!(r.status, StatusCode::OK);
     let mut cur = Cursor::from_start(&r);
     let x = saas
@@ -224,7 +224,7 @@ async fn pack_backend_pins_pool_on_start() {
     assert_eq!(x.status, StatusCode::FORBIDDEN);
     assert_eq!(x.body["code"], "CELL.POOL_MISMATCH");
     // Children inherit the pool: a SaaS run's children are SaaS-only.
-    let sr = saas.start("issue-to-pr").await;
+    let sr = saas.start("sample-main").await;
     assert_eq!(sr.status, StatusCode::OK);
     let sx = desktop
         .next(
@@ -247,7 +247,7 @@ async fn admin_erase_removes_every_device_and_none_can_come_back() {
     let desktop = h.client("tenant-e", "seat-1").await;
     let laptop = second_device(&desktop, "dev-laptop").await;
     let neighbour = h.client("tenant-e", "seat-2").await;
-    let run = laptop.start("issue-to-pr").await;
+    let run = laptop.start("sample-main").await;
     assert_eq!(run.status, StatusCode::OK);
     let cur = Cursor::from_start(&run);
 
@@ -266,7 +266,7 @@ async fn admin_erase_removes_every_device_and_none_can_come_back() {
     // Both devices are gone at once, and their runs cannot be resumed.
     for c in [&desktop, &laptop] {
         assert_eq!(
-            c.start("issue-to-pr").await.status,
+            c.start("sample-main").await.status,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -282,7 +282,7 @@ async fn admin_erase_removes_every_device_and_none_can_come_back() {
     let r = fresh.register().await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
     // Another seat of the same tenant is untouched.
-    assert_eq!(neighbour.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(neighbour.start("sample-main").await.status, StatusCode::OK);
 
     // Repeating, or erasing a seat never seen, is a success.
     for seat in ["seat-1", "seat-never"] {
@@ -351,7 +351,7 @@ async fn seat_erase_is_admin_only_and_validates_ids() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     let r = victim.raw_post(ERASE, body.clone(), None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(victim.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(victim.start("sample-main").await.status, StatusCode::OK);
 
     // Malformed ids are a 400; missing ids and unknown fields are refused
     // by the JSON extractor.
@@ -370,5 +370,5 @@ async fn seat_erase_is_admin_only_and_validates_ids() {
         let r = h.admin(Method::POST, ERASE, Some(bad.clone())).await;
         assert!(r.status.is_client_error(), "{bad}: {}", r.status);
     }
-    assert_eq!(victim.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(victim.start("sample-main").await.status, StatusCode::OK);
 }

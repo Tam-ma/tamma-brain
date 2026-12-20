@@ -1,0 +1,516 @@
+{
+  "pack_id": "sample",
+  "version": "1.0.0",
+  "orc": {
+    "role_providers": {
+      "planner": [
+        "anthropic",
+        "openai"
+      ],
+      "implementer": [
+        "anthropic",
+        "openai"
+      ],
+      "tester": [
+        "anthropic",
+        "openai"
+      ],
+      "repairer": [
+        "anthropic",
+        "openai"
+      ],
+      "reviewer": [
+        "openai",
+        "anthropic",
+        "google"
+      ],
+      "orchestrator": [
+        "anthropic",
+        "openai"
+      ]
+    },
+    "cross_provider_review": true
+  },
+  "workflows": [
+    {
+      "workflow_id": "sample-main",
+      "version": "1.0.0",
+      "title": "Sample flow sample-main",
+      "entry": "outline",
+      "limits": {
+        "max_total_steps": 24,
+        "max_loops": 5,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 5400000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "outline",
+          "title": "Sample step outline",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Sample text of the step outline.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{issue.labels}}\n\n{{issue.language}}",
+          "acceptance_checks": [
+            "Sample check of outline"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "summary"
+            ]
+          },
+          "on_pass": {
+            "goto": "build"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "build",
+          "title": "Sample step build",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step build.\n\n{{issue.title}}\n\n{{prior.summary}}\n\n{{attempt}}\n\n{{max_attempts}}",
+          "acceptance_checks": [
+            "Sample check of build"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "probe"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "implementer",
+              "tier": "balanced",
+              "allowed_tools": [
+                "read_file",
+                "edit_file"
+              ]
+            },
+            {
+              "type": "git_action",
+              "action_key": "status"
+            }
+          ]
+        },
+        {
+          "stage_id": "probe",
+          "title": "Sample step probe",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Sample text of the step probe.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of probe"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true,
+            "lint_pass": true
+          },
+          "on_pass": {
+            "goto": "look"
+          },
+          "on_fail": {
+            "goto": "build"
+          },
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "tester",
+              "tier": "fast",
+              "allowed_tools": [
+                "run_tests"
+              ]
+            },
+            {
+              "type": "verify_gate",
+              "gate_id": "sample-gate",
+              "required_checks": [
+                "tests",
+                "lint"
+              ]
+            }
+          ]
+        },
+        {
+          "stage_id": "look",
+          "title": "Sample step look",
+          "role": "reviewer",
+          "tier": "frontier",
+          "kind": "review",
+          "template": "Sample text of the step look.\n\n{{issue.title}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Sample check of look"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "review"
+            ]
+          },
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate",
+          "on_revise": {
+            "goto": "build"
+          },
+          "exact_calls": [
+            {
+              "type": "provider_turn",
+              "role": "reviewer",
+              "tier": "frontier",
+              "allowed_tools": [
+                "read_file"
+              ]
+            },
+            {
+              "type": "mcp_tool",
+              "server": "sample",
+              "tool": "sample_tool",
+              "args_schema_ref": "schemas/sample/args.json"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "workflow_id": "sample-quick",
+      "version": "1.0.0",
+      "title": "Sample flow sample-quick",
+      "entry": "mend",
+      "limits": {
+        "max_total_steps": 10,
+        "max_loops": 4,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 2700000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "mend",
+          "title": "Sample step mend",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step mend.\n\n{{issue.title}}\n\n{{issue.summary}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Sample check of mend"
+          ],
+          "max_retries": 2,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": {
+            "goto": "recheck"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "recheck",
+          "title": "Sample step recheck",
+          "role": "tester",
+          "tier": "fast",
+          "kind": "verify",
+          "template": "Sample text of the step recheck.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of recheck"
+          ],
+          "max_retries": 0,
+          "requires": {
+            "tests_pass": true
+          },
+          "on_pass": "complete",
+          "on_fail": {
+            "goto": "mend"
+          }
+        }
+      ]
+    },
+    {
+      "workflow_id": "sample-fanout",
+      "version": "1.0.0",
+      "title": "Sample flow sample-fanout",
+      "entry": "brief",
+      "limits": {
+        "max_total_steps": 12,
+        "max_loops": 2,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 5400000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "brief",
+          "title": "Sample step brief",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Sample text of the step brief.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of brief"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "plan"
+            ]
+          },
+          "on_pass": {
+            "goto": "hand_out"
+          },
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        },
+        {
+          "stage_id": "hand_out",
+          "title": "Sample step hand_out",
+          "role": "orchestrator",
+          "tier": "balanced",
+          "kind": "fanout",
+          "max_retries": 0,
+          "await_all": true,
+          "spawn": [
+            {
+              "workflow_id": "sample-part",
+              "role": "implementer",
+              "label": "sample part 1"
+            },
+            {
+              "workflow_id": "sample-part",
+              "role": "tester",
+              "label": "sample part 2"
+            }
+          ],
+          "on_pass": {
+            "goto": "join"
+          },
+          "on_fail": "escalate",
+          "on_depth_limit": "escalate"
+        },
+        {
+          "stage_id": "join",
+          "title": "Sample step join",
+          "role": "planner",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step join.\n\n{{issue.title}}\n\n{{prior.summary}}",
+          "acceptance_checks": [
+            "Sample check of join"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "summary"
+            ]
+          },
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        }
+      ]
+    },
+    {
+      "workflow_id": "sample-part",
+      "version": "1.0.0",
+      "child_only": true,
+      "title": "Sample flow sample-part",
+      "entry": "piece",
+      "limits": {
+        "max_total_steps": 6,
+        "max_loops": 1,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 2700000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "piece",
+          "title": "Sample step piece",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step piece.\n\n{{issue.title}}\n\n{{issue.summary}}",
+          "acceptance_checks": [
+            "Sample check of piece"
+          ],
+          "max_retries": 1,
+          "requires": {
+            "documents": [
+              "patch"
+            ]
+          },
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        }
+      ]
+    },
+    {
+      "workflow_id": "sample-nested",
+      "version": "1.0.0",
+      "title": "Sample flow sample-nested",
+      "entry": "peek",
+      "limits": {
+        "max_total_steps": 8,
+        "max_loops": 1,
+        "run_ttl_ms": 72000000,
+        "step_ttl_ms": 5400000
+      },
+      "gates": {
+        "ambiguity": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "plan": {
+          "pass_at": 0.65,
+          "revise_at": 0.35
+        },
+        "gate": {
+          "pass_at": 0.75,
+          "revise_at": 0.45
+        },
+        "autonomy": {
+          "guided": 0.85,
+          "autonomous": 0.65
+        }
+      },
+      "stages": [
+        {
+          "stage_id": "peek",
+          "title": "Sample step peek",
+          "role": "planner",
+          "tier": "fast",
+          "kind": "work",
+          "template": "Sample text of the step peek.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of peek"
+          ],
+          "max_retries": 0,
+          "on_pass": {
+            "goto": "deeper"
+          },
+          "on_fail": "escalate"
+        },
+        {
+          "stage_id": "deeper",
+          "title": "Sample step deeper",
+          "role": "orchestrator",
+          "tier": "balanced",
+          "kind": "fanout",
+          "max_retries": 0,
+          "await_all": true,
+          "spawn": [
+            {
+              "workflow_id": "sample-nested",
+              "role": "planner",
+              "label": "sample part 1"
+            }
+          ],
+          "on_pass": "complete",
+          "on_fail": "escalate",
+          "on_depth_limit": {
+            "goto": "direct"
+          }
+        },
+        {
+          "stage_id": "direct",
+          "title": "Sample step direct",
+          "role": "implementer",
+          "tier": "balanced",
+          "kind": "work",
+          "template": "Sample text of the step direct.\n\n{{issue.title}}",
+          "acceptance_checks": [
+            "Sample check of direct"
+          ],
+          "max_retries": 1,
+          "on_pass": "complete",
+          "on_fail": "retry",
+          "on_exhausted": "escalate"
+        }
+      ]
+    }
+  ]
+}

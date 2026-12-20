@@ -64,7 +64,7 @@ async fn bearer_and_dpop_are_required_and_bound() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let path = "/v1/workflows/start";
-    let body = json!({"workflow_id": "issue-to-pr", "issue": issue()});
+    let body = json!({"workflow_id": "sample-main", "issue": issue()});
 
     // No bearer.
     let r = h
@@ -197,7 +197,7 @@ async fn stolen_bearer_cannot_enrol_a_new_device_without_authorization() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     // So the stolen bearer is useless for workflow calls.
     assert_eq!(
-        attacker.start("issue-to-pr").await.status,
+        attacker.start("sample-main").await.status,
         StatusCode::UNAUTHORIZED
     );
 
@@ -235,14 +235,14 @@ async fn stolen_bearer_cannot_enrol_a_new_device_without_authorization() {
         .body(axum::body::Body::from(body.to_string()))
         .expect("req");
     assert_eq!(h.send(req).await.status, StatusCode::CREATED);
-    assert_eq!(laptop.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(laptop.start("sample-main").await.status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     let cur = Cursor::from_start(&s);
     let sealed = cur.run_token.as_str().expect("token").to_string();
 
@@ -258,7 +258,7 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
     assert_eq!(r.body["code"], "invalid_run_token");
 
     // The token is opaque: no internal state is visible.
-    assert!(!sealed.contains("clarify") && !sealed.contains("issue-to-pr"));
+    assert!(!sealed.contains("outline") && !sealed.contains("sample-main"));
 
     // Another seat (even in the same tenant) cannot use it.
     let other = h.client("tenant-a", "seat-2").await;
@@ -272,7 +272,7 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Expired after the step TTL (2 h in the reference pack).
+    // Expired after the step TTL (2 h in the sample pack).
     h.advance(2 * 3600 * 1000 + 1);
     let fresh = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
     let mut c2 = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);
@@ -299,7 +299,7 @@ async fn body_limit_is_enforced() {
     let r = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id": "issue-to-pr", "issue": {"title": huge}}),
+            json!({"workflow_id": "sample-main", "issue": {"title": huge}}),
         )
         .await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -308,7 +308,7 @@ async fn body_limit_is_enforced() {
     let r = c
         .post(
             "/v1/workflows/start",
-            json!({"workflow_id": "issue-to-pr", "issue": {"title": "x".repeat(300)}}),
+            json!({"workflow_id": "sample-main", "issue": {"title": "x".repeat(300)}}),
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
@@ -326,7 +326,7 @@ async fn rate_limit_returns_429_with_retry_after() {
     let c = h.client("tenant-a", "seat-1").await; // consumes 1
     let mut limited = None;
     for _ in 0..10 {
-        let r = c.start("issue-to-pr").await;
+        let r = c.start("sample-main").await;
         if r.status == StatusCode::TOO_MANY_REQUESTS {
             limited = Some(r);
             break;
@@ -338,7 +338,7 @@ async fn rate_limit_returns_429_with_retry_after() {
     assert!(r.headers.contains_key("retry-after"));
     // Other seats are unaffected.
     let other = h.client("tenant-a", "seat-2").await;
-    assert_eq!(other.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(other.start("sample-main").await.status, StatusCode::OK);
     // Refill.
     h.advance(5_000);
     let fresh = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
@@ -346,7 +346,7 @@ async fn rate_limit_returns_429_with_retry_after() {
     c2.bearer = fresh;
     c2.device = c.device.clone();
     c2.device_id = c.device_id.clone();
-    assert_eq!(c2.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(c2.start("sample-main").await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -364,13 +364,13 @@ async fn anomaly_detector_blocks_token_fuzzing_and_dummy_runs() {
     let mut codes = Vec::new();
     for i in 0..6 {
         let bogus = json!(format!("v1.{}", b64e(&sha256(&[&[i as u8]]))));
-        let r = c.next(&bogus, 1, "clarify", receipt(&[])).await;
+        let r = c.next(&bogus, 1, "outline", receipt(&[])).await;
         codes.push(r.status);
     }
     assert_eq!(codes[0], StatusCode::UNAUTHORIZED);
     assert!(codes.contains(&StatusCode::TOO_MANY_REQUESTS));
     // While blocked, even valid requests are refused.
-    let r = c.start("issue-to-pr").await;
+    let r = c.start("sample-main").await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(r.headers.contains_key("retry-after"));
 
@@ -378,7 +378,7 @@ async fn anomaly_detector_blocks_token_fuzzing_and_dummy_runs() {
     let d = h.client("tenant-a", "seat-2").await;
     let mut statuses = Vec::new();
     for _ in 0..6 {
-        statuses.push(d.start("issue-to-pr").await.status);
+        statuses.push(d.start("sample-main").await.status);
     }
     assert_eq!(statuses[..4], [StatusCode::OK; 4]);
     assert_eq!(statuses[4], StatusCode::TOO_MANY_REQUESTS);
@@ -413,5 +413,5 @@ async fn admin_api_requires_admin_credential() {
         .as_array()
         .expect("packs")
         .iter()
-        .any(|p| p["pack_version"] == "reference@1.1.1" && p["state"] == "active"));
+        .any(|p| p["pack_version"] == "sample@1.1.1" && p["state"] == "active"));
 }

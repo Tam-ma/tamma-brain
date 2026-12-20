@@ -2,9 +2,9 @@
 //! another repository, run as the program itself.
 
 use std::{fs, path::Path, process::Command};
+use tamma_brain_core::sample;
 
 use serde_json::{json, Value};
-use tamma_brain_core::pack::REFERENCE_PACK_1_1_JSON;
 
 fn flows(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"))
@@ -35,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn pack(version: &str, edit: impl Fn(&mut Value)) -> String {
-    let mut v: Value = serde_json::from_str(REFERENCE_PACK_1_1_JSON).expect("json");
+    let mut v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
     v["pack_id"] = json!("sample");
     v["version"] = json!(version);
     edit(&mut v);
@@ -198,6 +198,9 @@ fn nothing_in_a_pack_folder_is_passed_over() {
         let link = packs.join("sample/1.2.0.json");
         symlink(&outside, &link).expect("link");
         refused(&link);
+        let link = packs.join("sample/.DS_Store");
+        symlink(&outside, &link).expect("link");
+        refused(&link);
         let link = packs.join("linked");
         symlink(theirs.join("sample"), &link).expect("link");
         refused(&link);
@@ -212,6 +215,27 @@ fn nothing_in_a_pack_folder_is_passed_over() {
 }
 
 #[test]
+fn what_finder_and_explorer_leave_is_not_in_the_way() {
+    let (tmp, packs) = repository();
+    let dir = packs.to_str().expect("path");
+    for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._1.0.0.json"] {
+        fs::write(packs.join("sample").join(name), [0u8, 159]).expect("write");
+    }
+    let (ok, text) = flows(&["validate", "--packs", dir]);
+    assert!(ok, "{text}");
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
+    assert!(ok, "{text}");
+    // Also once they are committed.
+    git(tmp.path(), &["add", "-fA"]);
+    git(tmp.path(), &["commit", "-qm", "with leftovers"]);
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
+    assert!(ok, "{text}");
+    // Any other hidden file is still an error.
+    fs::write(packs.join("sample/.1.2.0.json.swp"), "").expect("write");
+    assert!(!flows(&["validate", "--packs", dir]).0);
+}
+
+#[test]
 fn flags_that_would_be_ignored_are_refused() {
     let (_tmp, packs) = repository();
     let dir = packs.to_str().expect("path");
@@ -222,6 +246,9 @@ fn flags_that_would_be_ignored_are_refused() {
         &["validate", "--first"],
         &["release", "--check", "--packs", dir],
         &["store", "--packs", dir],
+        &["validate", "--packs", dir, "--base", "HEAD"],
+        &["versions", "--packs", dir, "--base", "HEAD", "--write"],
+        &["release", "--check", "extra"],
     ] {
         let (ok, text) = flows(args);
         assert!(!ok && text.contains("usage:"), "{args:?}: {text}");

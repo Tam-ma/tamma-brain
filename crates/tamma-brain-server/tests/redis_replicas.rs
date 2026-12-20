@@ -87,14 +87,14 @@ async fn replicas_share_devices_replay_and_idempotency() {
     // Registered on A, usable on B.
     let ca = ha.client("tenant-r", "seat-1").await;
     let cb = via(&ca, &hb);
-    let start = cb.start("issue-to-pr").await;
+    let start = cb.start("sample-main").await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut cur = Cursor::from_start(&start);
 
     // A DPoP proof accepted by A is a replay on B.
     let path = "/v1/workflows/start";
     let proof = ca.proof("POST", path);
-    let body = json!({"workflow_id": "issue-to-pr", "issue": issue()});
+    let body = json!({"workflow_id": "sample-main", "issue": issue()});
     let first = ca.raw_post(path, body.clone(), Some(proof.clone())).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
     let replayed = cb.raw_post(path, body, Some(proof)).await;
@@ -123,7 +123,7 @@ async fn replicas_share_devices_replay_and_idempotency() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["revoked"], true);
-    let r = ca.start("issue-to-pr").await;
+    let r = ca.start("sample-main").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     // And it cannot be re-enrolled on either replica.
     let r = ca.register().await;
@@ -141,13 +141,13 @@ async fn redis_outage_fails_closed_and_flips_readiness() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.body["redis_ok"], false);
     // Device lookups fail closed: no request is served without Redis.
-    let r = c.start("issue-to-pr").await;
+    let r = c.start("sample-main").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
 
     m.set_failing(false);
     let r = ha.get("/readyz").await;
     assert_eq!(r.status, StatusCode::OK);
-    let r = c.start("issue-to-pr").await;
+    let r = c.start("sample-main").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
@@ -165,12 +165,12 @@ async fn seat_erase_on_one_replica_takes_effect_on_all_and_retries_on_outage() {
         .await;
     assert!(r.status.is_server_error(), "{}: {}", r.status, r.body);
     m.set_failing(false);
-    assert_eq!(ca.start("issue-to-pr").await.status, StatusCode::OK);
+    assert_eq!(ca.start("sample-main").await.status, StatusCode::OK);
 
     let r = hb.admin(Method::POST, "/v1/seats/erase", Some(body)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["erased"], true);
-    let r = ca.start("issue-to-pr").await;
+    let r = ca.start("sample-main").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     assert!(ca.register().await.status.is_client_error());
     // No active-device hash is left for the seat; its tombstones expire.

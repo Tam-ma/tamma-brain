@@ -691,9 +691,9 @@ mod tests {
             tenant_id: "t1".into(),
             seat_id: "s1".into(),
             device_id: "d1".into(),
-            workflow_id: "issue-to-pr".into(),
+            workflow_id: "sample-main".into(),
             workflow_version: "1.0.0".into(),
-            pack_version: "reference@1.0.0".into(),
+            pack_version: "sample@1.0.0".into(),
             stage_idx: 2,
             step_seq: 3,
             retry_count: 1,
@@ -823,7 +823,7 @@ mod tests {
         let a = codec.seal(&c).expect("seal");
         let b = codec.seal(&c).expect("seal");
         assert!(a != b, "nonce must randomise output");
-        assert!(!a.contains("issue-to-pr") && !a.contains("Fix"));
+        assert!(!a.contains("sample-main") && !a.contains("Fix"));
     }
 
     #[test]

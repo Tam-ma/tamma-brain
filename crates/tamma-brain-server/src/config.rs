@@ -3,13 +3,13 @@
 //! | Variable | Meaning |
 //! |---|---|
 //! | `TAMMA_BRAIN_ADDR` | Listen address (default `0.0.0.0:8080`) |
-//! | `TAMMA_BRAIN_DEV_MODE` | `1` generates ephemeral token/watermark keys and allows the reference pack |
+//! | `TAMMA_BRAIN_DEV_MODE` | `1` generates ephemeral token/watermark keys |
 //! | `TAMMA_BRAIN_SEAT_ISSUER` / `TAMMA_BRAIN_SEAT_AUDIENCE` | Expected seat JWT `iss` / `aud` |
 //! | `TAMMA_BRAIN_SEAT_PUBKEYS` | `kid:base64url,...` Ed25519 seat issuer keys (required) |
 //! | `TAMMA_BRAIN_TOKEN_KEYS` | `kid:base64url,...` 32-byte run-token keys |
 //! | `TAMMA_BRAIN_TOKEN_ACTIVE_KID` | Key id used for sealing |
 //! | `TAMMA_BRAIN_WATERMARK_KEY` | base64url, ≥ 32 bytes |
-//! | `TAMMA_BRAIN_PACK_DIR` | Signed pack directory of the `pack` backend (required outside dev mode; `elsa_cells` ignores it: cells have their own flows) |
+//! | `TAMMA_BRAIN_PACK_DIR` | Signed pack directory of the `pack` backend (required; `elsa_cells` ignores it: cells have their own flows) |
 //! | `TAMMA_BRAIN_PACK_PUBKEYS` | Comma-separated base64url Ed25519 pack signing keys |
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
 //! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
@@ -54,7 +54,7 @@ use tamma_brain_core::{
     },
     cells::{CellDirectory, CellServiceKey},
     limits::{AnomalyConfig, RateConfig},
-    pack::{load_signed_pack_dir, parse_pubkeys, CompiledPack},
+    pack::{load_signed_pack_dir, parse_pubkeys},
     store::{IdempotencyStore, InMemoryIdempotencyStore, TracingAuditBackend},
     token::TokenCodec,
     util::b64d,
@@ -193,43 +193,23 @@ fn cell_key(name: &str) -> Result<Option<(CellServiceKey, [u8; 32])>, String> {
     }
 }
 
-/// The packs of the `pack` backend.
-///
-/// The embedded reference packs run the newest version (v2-only Lite flows)
-/// with every older one draining, so v1 clients (on 1.0.0) and runs pinned to
-/// older versions keep working. A signed `reference` pack with v2-only
-/// workflows gets the same v1 companion. Any other pack id has no public v1
-/// counterpart: its v2-only workflows answer v1 clients with "update
-/// required", which is logged here.
-fn served_packs(
-    dev: bool,
-    dir: Option<&Path>,
-    keys: &[VerifyingKey],
-) -> Result<ServedPacks, String> {
-    let Some(dir) = dir else {
-        if !dev {
-            return Err("TAMMA_BRAIN_PACK_DIR is required outside dev mode".into());
-        }
-        let mut packs = CompiledPack::embedded("reference").map_err(|e| e.to_string())?;
-        let active = packs.remove(0);
-        return Ok(ServedPacks {
-            active,
-            draining: packs,
-        });
-    };
+/// The signed pack of the `pack` backend. Only this version is served: after a
+/// restart on another one, runs of the old version answer 404, so let them
+/// finish first. (The production gateways run their flows elsewhere.)
+fn served_packs(dir: Option<&Path>, keys: &[VerifyingKey]) -> Result<ServedPacks, String> {
+    let dir = dir.ok_or("the pack backend needs a signed pack in TAMMA_BRAIN_PACK_DIR")?;
     let active = load_signed_pack_dir(dir, keys)
         .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
-    // Published versions stay loadable: every embedded version of the same
-    // pack drains beside the signed one, so runs pinned before a restart or
-    // upgrade finish on their version.
-    let draining = embedded_companions(&active)?;
-    if active.needs_v1_companion() && !draining.iter().any(|p| !p.needs_v1_companion()) {
+    if active.needs_v1_companion() {
         tracing::warn!(
             pack = %active.version_tag,
-            "pack has v2-only workflows and no v1 companion; v1 clients get 'update required' for them"
+            "pack has v2-only workflows; v1 clients get 'update required' for them"
         );
     }
-    Ok(ServedPacks { active, draining })
+    Ok(ServedPacks {
+        active,
+        draining: Vec::new(),
+    })
 }
 
 fn backend_from_env(
@@ -240,7 +220,7 @@ fn backend_from_env(
 ) -> Result<BackendChoice, String> {
     match var("TAMMA_BRAIN_BACKEND").as_deref() {
         None | Some("pack") => Ok(BackendChoice::Pack(Box::new(served_packs(
-            dev, pack_dir, pack_keys,
+            pack_dir, pack_keys,
         )?))),
         Some("elsa_cells") => {
             let desktop = cell_key("TAMMA_BRAIN_CELL_KEY_DESKTOP")?;
@@ -476,47 +456,5 @@ impl ServerConfig {
             shared_stores,
             cell_sync_every,
         })
-    }
-}
-
-/// Every embedded version of `pack`'s pack id except `pack` itself (none for
-/// a pack id this binary does not embed), newest first.
-pub(crate) fn embedded_companions(pack: &CompiledPack) -> Result<Vec<CompiledPack>, String> {
-    Ok(CompiledPack::embedded_all()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|p| p.pack_id == pack.pack_id && p.version_tag != pack.version_tag)
-        .collect())
-}
-
-#[cfg(test)]
-mod companion_tests {
-    use super::*;
-
-    #[test]
-    fn a_signed_pack_keeps_every_other_embedded_version_loadable() {
-        // A restart on a signed reference pack keeps runs pinned to any
-        // other published (embedded) version resolvable.
-        let signed = CompiledPack::reference().expect("reference");
-        let tags: Vec<String> = embedded_companions(&signed)
-            .expect("companions")
-            .into_iter()
-            .map(|p| p.version_tag)
-            .collect();
-        let all: Vec<String> = CompiledPack::embedded("reference")
-            .expect("embedded")
-            .into_iter()
-            .map(|p| p.version_tag)
-            .filter(|t| *t != signed.version_tag)
-            .collect();
-        assert_eq!(tags, all);
-        assert!(tags.contains(&"reference@1.1.0".to_string()));
-        assert!(tags.contains(&"reference@1.0.0".to_string()));
-        // A pack id this binary does not embed has none.
-        let mut v: serde_json::Value =
-            serde_json::from_str(tamma_brain_core::pack::REFERENCE_PACK_JSON).expect("json");
-        v["pack_id"] = "acme-private".into();
-        let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
-        assert!(embedded_companions(&acme).expect("none").is_empty());
     }
 }

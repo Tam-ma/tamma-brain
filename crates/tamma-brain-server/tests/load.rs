@@ -63,7 +63,7 @@ async fn timed(router: &Router, req: Request<Body>) -> (Duration, StatusCode, Va
 
 /// One start + next-step flow; returns both latencies.
 async fn flow(router: Router, seat: std::sync::Arc<Seat>, now_ms: u64) -> [Duration; 2] {
-    let start_body = json!({"workflow_id": "issue-to-pr", "issue": issue()});
+    let start_body = json!({"workflow_id": "sample-main", "issue": issue()});
     let (t1, s1, b1) = timed(
         &router,
         request(&seat, "/v1/workflows/start", &start_body, now_ms),

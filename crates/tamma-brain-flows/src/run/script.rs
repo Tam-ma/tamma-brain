@@ -272,12 +272,13 @@ pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::{catalog::outcome_name, engine::classify, pack::REFERENCE_PACK_JSON};
+    use tamma_brain_core::sample;
+    use tamma_brain_core::{catalog::outcome_name, engine::classify};
 
     use super::*;
 
     fn pack() -> CompiledPack {
-        CompiledPack::compile(REFERENCE_PACK_JSON, &|_| None).expect("pack")
+        CompiledPack::compile(sample::LATEST, &|_| None).expect("pack")
     }
 
     fn named<'a>(p: &'a CompiledPack, stage: &str) -> &'a CompiledStage {
@@ -313,14 +314,14 @@ mod tests {
     fn entries_are_used_in_order_and_a_playbooks_own_come_first() {
         let p = pack();
         let mut s = parse(json!({
-            "verify": [{"outcome": "fail"}],
-            "issue-to-pr/verify": [{"outcome": "pass"}],
-            "push": [{"outcome": "fail"}, {"outcome": "exhausted"}, {"outcome": "denied"}]
+            "probe": [{"outcome": "fail"}],
+            "sample-main/probe": [{"outcome": "pass"}],
+            "send": [{"outcome": "fail"}, {"outcome": "exhausted"}, {"outcome": "denied"}]
         }))
         .expect("script");
         let mut next = |stage: &str, left: bool| {
-            let def = named(&p, &format!("issue-to-pr/{stage}"));
-            let got = match s.step("issue-to-pr", def) {
+            let def = named(&p, &format!("sample-main/{stage}"));
+            let got = match s.step("sample-main", def) {
                 Some(Answer::Receipt(r)) => outcome_name(&classify(def, &r, true)),
                 Some(_) => "cancel",
                 None => "-",
@@ -330,10 +331,10 @@ mod tests {
             }
             got
         };
-        let verify = [(); 3].map(|()| next("verify", true));
+        let verify = [(); 3].map(|()| next("probe", true));
         assert_eq!(verify, ["pass", "fail", "-"]);
         // `exhausted` fails for as long as the stage is tried again.
-        let push = [false, false, false, true, true].map(|left| next("push", left));
+        let push = [false, false, false, true, true].map(|left| next("send", left));
         assert_eq!(push, ["fail", "fail", "fail", "fail", "denied"]);
         assert_eq!(s.unused(), []);
     }
@@ -342,23 +343,26 @@ mod tests {
     fn mistakes_in_a_receipts_file_are_refused() {
         for (bad, why) in [
             (json!({"nope": []}), "no stage nope"),
-            (json!({"plan": [{"outcome": "denied"}]}), "cannot have"),
-            (json!({"plan": [{"outcome": "nonsense"}]}), "cannot have"),
-            // These never use their retries up: `plan` goes on trying, and
-            // `verify` goes to `repair` at once.
-            (json!({"plan": [{"outcome": "exhausted"}]}), "cannot have"),
-            (json!({"verify": [{"outcome": "exhausted"}]}), "cannot have"),
-            (json!({"push": [{"outcome": "revise"}]}), "cannot have"),
+            (json!({"outline": [{"outcome": "denied"}]}), "cannot have"),
+            (json!({"outline": [{"outcome": "nonsense"}]}), "cannot have"),
+            // These never use their retries up: `outline` goes on trying, and
+            // `probe` goes to `build` at once.
             (
-                json!({"verify": [{"receipt": {"status": "succeeded", "test_passed": true}}]}),
+                json!({"outline": [{"outcome": "exhausted"}]}),
+                "cannot have",
+            ),
+            (json!({"probe": [{"outcome": "exhausted"}]}), "cannot have"),
+            (json!({"send": [{"outcome": "revise"}]}), "cannot have"),
+            (
+                json!({"probe": [{"receipt": {"status": "succeeded", "test_passed": true}}]}),
                 "unknown field test_passed",
             ),
             (
-                json!({"verify": [{"receipt": {"status": "succeeded", "test_passed": null}}]}),
+                json!({"probe": [{"receipt": {"status": "succeeded", "test_passed": null}}]}),
                 "unknown field test_passed",
             ),
             (
-                json!({"plan": [{"receipt": {"status": "succeeded", "documents": [
+                json!({"outline": [{"receipt": {"status": "succeeded", "documents": [
                     {"kind": "plan", "sha256": "0".repeat(64), "byte_length": 1}
                 ]}}]}),
                 "byte_len",
@@ -373,7 +377,7 @@ mod tests {
         ] {
             Script::parse(&f.to_string(), &pack()).expect_err("refused");
         }
-        let ok = json!({"verify": [{"receipt": {
+        let ok = json!({"probe": [{"receipt": {
             "status": "succeeded", "documents": [], "tests_passed": true,
             "notes": null, "child_summaries": []
         }}]});

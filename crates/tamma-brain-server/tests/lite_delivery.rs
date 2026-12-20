@@ -7,19 +7,19 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 
-/// Drive a v2 issue-to-pr run to its first delivery stage (`push`).
+/// Drive a v2 sample-main run to its first delivery stage (`send`).
 async fn at_push(c: &Client<'_>) -> Cursor {
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     assert_eq!(s.body["protocol_version"], "v2");
-    assert_eq!(s.body["pack_version"], "reference@1.1.1");
+    assert_eq!(s.body["pack_version"], "sample@1.1.1");
     let mut run = Cursor::from_start(&s);
-    for kinds in [["plan"], ["plan"], ["patch"], ["test_report"]] {
+    for kinds in [["plan"], ["patch"], ["test_report"]] {
         assert_eq!(run.step(c, receipt(&kinds)).await.0, "execute");
     }
     let (k, r) = run.step(c, receipt(&["review"])).await;
     assert_eq!(k, "execute");
-    assert_eq!(run.stage, "push");
+    assert_eq!(run.stage, "send");
     assert_eq!(
         r.body["decision"]["body"]["exact_calls"],
         json!([{"type": "git_action", "action_key": "push"}])
@@ -79,7 +79,7 @@ async fn needs_approval_waits_then_respond_resumes_and_events_record_it() {
         }))
         .await;
     assert_eq!(run.apply(&r), "execute");
-    assert_eq!(run.stage, "push");
+    assert_eq!(run.stage, "send");
 
     run.step(&c, action_receipt("push", "done")).await;
     let (k, r) = run
@@ -131,7 +131,7 @@ async fn denied_actions_fall_back_and_end_not_delivered() {
     run.step(&c, action_receipt("push", "done")).await;
     run.step(&c, action_receipt("open_pull_request", "denied"))
         .await;
-    assert_eq!(run.stage, "merge_local");
+    assert_eq!(run.stage, "fold");
     let (k, r) = run.step(&c, action_receipt("merge", "done")).await;
     assert_eq!(k, "complete");
     assert_eq!(r.body["decision"]["body"]["outcome"], "succeeded");
@@ -139,7 +139,7 @@ async fn denied_actions_fall_back_and_end_not_delivered() {
     // Everything denied → a clear not_delivered finish.
     let mut run = at_push(&c).await;
     run.step(&c, action_receipt("push", "denied")).await;
-    assert_eq!(run.stage, "merge_local");
+    assert_eq!(run.stage, "fold");
     let (k, r) = run.step(&c, action_receipt("merge", "denied")).await;
     assert_eq!(k, "complete");
     assert_eq!(r.body["decision"]["body"]["outcome"], "not_delivered");
@@ -155,7 +155,7 @@ async fn denied_actions_fall_back_and_end_not_delivered() {
 async fn v1_clients_resume_like_elsa_and_never_wait() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("issue-to-pr").await;
+    let s = c.start("sample-main").await;
     assert_eq!(s.body["protocol_version"], "v1");
     let mut run = Cursor::from_start(&s);
     // No wait to answer on v1.
@@ -183,7 +183,7 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
     use tamma_brain_core::store::RUN_DATA_RETENTION_MS;
     let h = Harness::new();
     let c = h.client("tenant-p", "seat-1").await;
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     // What the maintenance task calls each tick (every 30 s), with no run
     // started since: the run is gone 47 hours after its last event.
@@ -207,7 +207,7 @@ async fn idle_maintenance_purges_run_events_within_48_hours() {
 async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start_v2("issue-to-pr").await;
+    let s = c.start_v2("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     let run = Cursor::from_start(&s);
 
@@ -266,7 +266,7 @@ async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
 
     // Racing `/cancel` against `/next-step` on the same `(run_id, step_seq)`:
     // at most one operation wins and NO events are written for the loser.
-    let s2 = c.start_v2("issue-to-pr").await;
+    let s2 = c.start_v2("sample-main").await;
     assert_eq!(s2.status, StatusCode::OK, "{}", s2.body);
     let run2 = Cursor::from_start(&s2);
     let (res_cancel, res_next) = tokio::join!(
@@ -316,10 +316,10 @@ async fn pack_backend_supports_explicit_cancel_and_blocks_stale_resume() {
 }
 
 /// A Desktop whose done checks fail on the change before the push reports
-/// `git_action.premerge_failed`. The run goes back to `repair` (not a retry of the push, not
-/// a wait for the person), then verify → review → push again.
+/// `git_action.premerge_failed`. The run goes back to `build` (not a retry of the push, not
+/// a wait for the person), then through the flow again.
 #[tokio::test]
-async fn failed_done_checks_at_delivery_go_back_to_repair() {
+async fn failed_done_checks_at_delivery_go_back_to_build() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let mut run = at_push(&c).await;
@@ -330,11 +330,11 @@ async fn failed_done_checks_at_delivery_go_back_to_repair() {
     });
     let (k, r) = run.step(&c, failed).await;
     assert_eq!(k, "execute", "{}", r.body);
-    assert_eq!(run.stage, "repair", "{}", r.body);
+    assert_eq!(run.stage, "build", "{}", r.body);
     for kinds in [["patch"], ["test_report"], ["review"]] {
         assert_eq!(run.step(&c, receipt(&kinds)).await.0, "execute");
     }
-    assert_eq!(run.stage, "push");
+    assert_eq!(run.stage, "send");
 }
 
 #[tokio::test]

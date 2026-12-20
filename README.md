@@ -7,7 +7,7 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 - **Split-Brain IP Protection:** The workflow catalog, stage graphs, branching/repair loops, scoring rubrics, and Orc playbooks live server-side. Clients receive **one compiled, task-specific ephemeral step directive at a time** — never raw reusable templates or full workflow graphs.
 - **Horizontally Stateless & Sub-15ms Hot Path:** XChaCha20-Poly1305-sealed `run_token`s carry the compact stage cursor + seat/device binding with zero sticky sessions. Deterministic transitions and brief compilation execute in memory; audit telemetry flushes asynchronously.
 - **Authenticated & Abuse-Resistant:** Per-seat EdDSA JWT + device-bound Ed25519 DPoP proof, Tamma AI entitlement gate, O(1) token-bucket + sliding-window anomaly limits, receipt idempotency, and per-seat invisible directive watermarking.
-- **Pluggable, Versioned Playbook Packs:** Ships a clean reference pack for open development/testing and loads external **signed** production packs via `TAMMA_BRAIN_PACK_DIR` or the admin publish API, with pin-on-start versioning, canaries, drain, rollback and retire.
+- **Pluggable, Versioned Playbook Packs:** Has no packs built in. Lite reads them from a signed flow store; the gateway's pack backend loads external **signed** packs via `TAMMA_BRAIN_PACK_DIR` or the admin publish API, with pin-on-start versioning, canaries, drain, rollback and retire.
 
 - **Multi-Replica Shared Stores:** Set `TAMMA_BRAIN_REDIS_URL` and the DPoP replay store, idempotency cache, per-run high-water marks, device registry and tenant → cell pins move to Redis (atomic Lua scripts, rustls TLS, fail-closed), so any number of gateway replicas can run behind a load balancer.
 
@@ -71,12 +71,18 @@ cargo run -p tamma-brain-protocol --bin export-schemas   # regenerate schemas/v1
 ./scripts/no-secrets-guard.sh
 ```
 
-Run locally (dev mode generates ephemeral token/watermark keys and serves the reference pack):
+Run locally on the tests' sample pack (dev mode generates ephemeral token/watermark keys):
 
 ```sh
+mkdir -p packs/private/sample
+cp crates/tamma-brain-core/tests/sample-packs/sample/1.1.1.json packs/private/sample/pack.json
+cargo run -p tamma-brain-server --bin tamma-brain-packtool -- keygen packs/private/key
+cargo run -p tamma-brain-server --bin tamma-brain-packtool -- sign packs/private/sample packs/private/key
+TAMMA_BRAIN_PACK_DIR=packs/private/sample \
+TAMMA_BRAIN_PACK_PUBKEYS="$(cat packs/private/key.pub)" \
 TAMMA_BRAIN_DEV_MODE=1 \
 TAMMA_BRAIN_SEAT_PUBKEYS="dev:<base64url ed25519 public key>" \
-cargo run -p tamma-brain-server
+cargo run -p tamma-brain-server --bin tamma-brain-server
 ```
 
 Configuration variables are documented in `crates/tamma-brain-server/src/config.rs`.
