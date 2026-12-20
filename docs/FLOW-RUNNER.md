@@ -29,8 +29,9 @@ once. After that it works offline.
 
 ### Without this repository
 
-Every commit on `main` has a release, `flow-runner-<the commit's first 7 hex
-digits>`:
+Every commit that reaches `main` has a release, `flow-runner-<the commit's
+first 7 hex digits>`. Earlier ones, from 7aa3167 on, get one when this
+repository's workflow is dispatched with the commit.
 
 ```
 https://github.com/Tam-ma/tamma-brain/releases/download/flow-runner-<commit>/tamma-flow-runner-<target>.tar.gz
@@ -49,9 +50,7 @@ cd tamma-flow-runner-aarch64-apple-darwin
 ```
 
 Check each archive against `SHA256SUMS`, which the release notes repeat. A
-release made after its commit, with `workflow_dispatch`, has only the systems
-that commit ran on (Windows came with #61), and its notes say which are
-missing. Releases made when the commit reached `main` are also attested:
+commit from before #61 has no Windows build. Releases made when the commit reached `main` are also attested:
 `gh attestation verify <archive> --repo Tam-ma/tamma-brain` shows that this
 repository's CI built them. The programs are not signed for macOS or Windows.
 Use the program and the Worker of the same archive.

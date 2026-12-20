@@ -8,8 +8,9 @@ name: Release flow runner
 # so a program that knows the commit knows the release.
 #
 # * push to main       → release of that commit, on all four systems
-# * workflow_dispatch  → release of an earlier commit on main (`commit`), with
-#                        the systems it builds and runs on; nothing if it has one
+# * workflow_dispatch  → release of an earlier commit on main (`commit`, all 40
+#                        hex), from 7aa3167 on; nothing if it has one. Commits
+#                        before #61 have no Windows build.
 # * pull requests that change the runner, the Worker or this file → build and
 #   try out, nothing published
 
@@ -29,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "A commit on main (7 to 40 hex)"
+        description: "A commit on main, from 7aa3167 on (all 40 hex)"
         required: true
         type: string
 
@@ -58,6 +59,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
+      optional: ${{ steps.plan.outputs.optional }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -69,23 +71,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           INPUT: ${{ inputs.commit }}
+          BEFORE: ${{ github.event.before }}
+          # The first commit with the sample pack the try-out runs, and the
+          # first with Windows support (#61).
+          FIRST: 7aa3167d1602016300df7537161775b5bb80e12f
+          WINDOWS: 4409421295a01d6192e8a7f9f7d5056323d149c6
         run: |
           set -euo pipefail
           sha=$GITHUB_SHA
           if [ "$EVENT" = workflow_dispatch ]; then
-            [[ "$INPUT" =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::not a commit: $INPUT"; exit 1; }
+            # All 40: the same commit is then in the same concurrency group
+            # as its push.
+            [[ "$INPUT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a full commit id: $INPUT"; exit 1; }
             sha=$(git rev-parse --verify --quiet "$INPUT^{commit}") ||
               { echo "::error::no commit $INPUT"; exit 1; }
             git merge-base --is-ancestor "$sha" origin/main ||
               { echo "::error::$sha is not on main"; exit 1; }
+            git merge-base --is-ancestor "$FIRST" "$sha" ||
+              { echo "::error::$sha is older than ${FIRST:0:7}, the first commit this can release"; exit 1; }
+          elif [ "$EVENT" = push ] && [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$BEFORE" =~ ^0+$ ]]; then
+            # One commit a push (a squash merge) is the rule; name any other.
+            for c in $(git rev-list "$BEFORE..$sha^" 2>/dev/null || true); do
+              echo "::warning::$c came in the same push and has no release; dispatch this workflow with it"
+            done
+          fi
+          optional=""
+          if ! git merge-base --is-ancestor "$WINDOWS" "$sha"; then
+            optional=x86_64-pc-windows-msvc
           fi
           tag="flow-runner-${sha:0:7}"
           build=true
-          if [ "$EVENT" != pull_request ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$EVENT" != pull_request ] && have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json targetCommitish -q .targetCommitish 2>/dev/null); then
+            # Seven hex can be shared: the release must be this commit's.
+            [ "$have" = "$sha" ] || { echo "::error::$tag is the release of $have"; exit 1; }
             build=false
             echo "$tag exists"
           fi
-          printf 'sha=%s\ntag=%s\nbuild=%s\n' "$sha" "$tag" "$build" >>"$GITHUB_OUTPUT"
+          printf 'sha=%s\ntag=%s\nbuild=%s\noptional=%s\n' "$sha" "$tag" "$build" "$optional" >>"$GITHUB_OUTPUT"
 
   worker:
     name: Build the Lite Worker
@@ -112,14 +135,13 @@ jobs:
           name: lite-worker
           path: crates/tamma-brain-lite-worker/build
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   runner:
     name: ${{ matrix.target }}
     needs: [plan, worker]
-    # An earlier commit may predate a system (Windows came with #61); its
-    # release then has the others. New commits must pass on all four.
-    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    # A commit before #61 has no Windows support: its release has the others.
+    continue-on-error: ${{ needs.plan.outputs.optional != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -174,7 +196,7 @@ jobs:
           name: archive-${{ matrix.target }}
           path: dist
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
       # From the archive and outside the checkout, as its users have it.
       - name: Run a playbook with what was packed
         run: |
@@ -195,7 +217,7 @@ jobs:
           name: ran-${{ matrix.target }}
           path: ran
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   publish:
     name: Publish
@@ -221,7 +243,7 @@ jobs:
       - name: Checksums
         id: files
         env:
-          EVENT: ${{ github.event_name }}
+          OPTIONAL: ${{ needs.plan.outputs.optional }}
         run: |
           set -euo pipefail
           cd dist
@@ -230,10 +252,9 @@ jobs:
             f="tamma-flow-runner-$t.tar.gz"
             if [ -f "$f" ] && [ -f "../ran/$t" ]; then files+=("$f"); else missing+=("$t"); rm -f "$f"; fi
           done
-          if [ "${#files[@]}" = 0 ] || { [ "$EVENT" = push ] && [ "${#missing[@]}" != 0 ]; }; then
-            echo "::error::missing: ${missing[*]}"
-            exit 1
-          fi
+          for t in "${missing[@]}"; do
+            [ "$t" = "$OPTIONAL" ] || { echo "::error::$t did not build or run"; exit 1; }
+          done
           sha256sum "${files[@]}" | tee SHA256SUMS
           ls
           printf 'missing=%s\n' "${missing[*]}" >>"$GITHUB_OUTPUT"
@@ -258,7 +279,7 @@ jobs:
             echo "The flow runner and the Lite Worker of tamma-brain $SHA, for running Lite playbooks on one computer. See [docs/FLOW-RUNNER.md](https://github.com/$GITHUB_REPOSITORY/blob/$SHA/docs/FLOW-RUNNER.md)."
             echo
             if [ -n "$MISSING" ]; then
-              echo "Not built for this commit, which predates them: $MISSING."
+              echo "No build for $MISSING: this commit is older than its support (#61)."
               echo
             fi
             if [ "$EVENT" = push ]; then
