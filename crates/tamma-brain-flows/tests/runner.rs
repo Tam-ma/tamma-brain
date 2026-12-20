@@ -194,8 +194,8 @@ fn a_dry_run_streams_the_whole_run_and_no_token() {
     assert_eq!(last["type"], "run.finished");
     assert_eq!(last["steps"], 7);
     let text = o.jsonl();
-    for secret in ["run_token", "completion_proof", "authorization"] {
-        assert!(!text.contains(secret), "{secret} in the output");
+    for field in ["run_token", "completion_proof", "authorization"] {
+        assert!(!text.contains(field), "{field} in the output");
     }
 }
 
