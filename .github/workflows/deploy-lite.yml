@@ -327,7 +327,7 @@ jobs:
         if: env.ROUTE == 'on'
         run: |
           set -euo pipefail
-          for i in $(seq 1 24); do
+          for _ in $(seq 1 24); do
             got=$(curl -fsS --max-time 10 "$HOST/v1/lite/flows" || true)
             if jq -e --argjson seq "$FLOWS_SEQ" '.seq >= $seq and .packs.reference != null' <<<"$got" >/dev/null 2>&1; then
               echo "$got"; exit 0
