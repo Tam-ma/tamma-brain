@@ -4,10 +4,10 @@ name: Release flow runner
 # (docs/FLOW-RUNNER.md): per system one archive with `tamma-brain-flows` and the
 # Lite Worker it starts, built from the same commit.
 #
-# * CI passed on main      → release `flow-runner-<short commit>`, if the runner
-#                            or the Worker changed since the last one
-# * workflow_dispatch      → the same for main's latest commit, changed or not
-# * pull requests touching this file → build and try out, nothing published
+# * CI passed on main's latest commit → release `flow-runner-<short commit>`, if
+#   the runner or the Worker changed since the last one
+# * pull requests that change either, or this file → build and try out, nothing
+#   published
 
 on:
   workflow_run:
@@ -17,12 +17,24 @@ on:
   pull_request:
     paths:
       - .github/workflows/release-flow-runner.yml
-  workflow_dispatch:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/tamma-brain-core/**
+      - crates/tamma-brain-protocol/**
+      - crates/tamma-brain-lite/**
+      - crates/tamma-brain-lite-worker/**
+      - crates/tamma-brain-flows/**
 
 permissions: {}
 
+# A new run takes the place of a waiting one, so a run that releases nothing
+# (CI failed, or a pull request's) must not wait in the same line.
 concurrency:
-  group: release-flow-runner-${{ github.event_name }}-${{ github.ref }}
+  group: >-
+    release-flow-runner-${{
+      github.event_name == 'pull_request' && github.ref ||
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -31,24 +43,25 @@ env:
 jobs:
   plan:
     name: What to release
+    # Only main's latest commit: the attestation names the commit this run
+    # started on, and what an older one changed is released with the latest.
     if: >-
       github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
+      last: ${{ steps.plan.outputs.last }}
       build: ${{ steps.plan.outputs.build }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Compare with the last release
@@ -58,7 +71,6 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          sha=$(git rev-parse HEAD)
           tag="flow-runner-$(git rev-parse --short=7 HEAD)"
           last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
             --jq '[.[].tagName | select(startswith("flow-runner-"))][0] // ""')
@@ -67,12 +79,12 @@ jobs:
             build=false # released already, or a later commit was
           elif [ "$EVENT" = workflow_run ] && [ -n "$last" ] &&
             git diff --quiet "refs/tags/$last" HEAD -- Cargo.toml Cargo.lock schemas deploy/lite \
-              crates/tamma-brain-{core,protocol,lite,lite-worker,flows} \
+              crates/tamma-brain-{core,protocol,lite,lite-worker,flows} ':(exclude)crates/*/tests' \
               .github/workflows/release-flow-runner.yml; then
             build=false
           fi
           echo "last release: ${last:-none}; this one: $tag; build: $build"
-          printf 'sha=%s\ntag=%s\nbuild=%s\n' "$sha" "$tag" "$build" >>"$GITHUB_OUTPUT"
+          printf 'tag=%s\nlast=%s\nbuild=%s\n' "$tag" "$last" "$build" >>"$GITHUB_OUTPUT"
 
   worker:
     name: Build the Lite Worker
@@ -85,7 +97,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -126,7 +137,6 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -141,7 +151,7 @@ jobs:
           path: ${{ env.NAME }}/lite-worker
       - name: Pack
         env:
-          SHA: ${{ needs.plan.outputs.sha }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           exe=tamma-brain-flows
@@ -150,6 +160,14 @@ jobs:
           printf '%s\n' "$SHA" >"$NAME/COMMIT"
           mkdir dist
           tar -czf "dist/$NAME.tar.gz" "$NAME"
+      # Before anything is tried out: that runs npm packages, which must not be
+      # able to change what is released.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
       # From the archive and outside the checkout, as its users have it.
       - name: Run a playbook with what was packed
         run: |
@@ -163,12 +181,6 @@ jobs:
           "$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker" \
             --definition "$pack" --workflow sample-main >run.jsonl || { tail -3 run.jsonl; exit 1; }
           tail -1 run.jsonl | jq -e '.type == "run.finished" and .outcome == "succeeded"'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: archive-${{ matrix.target }}
-          path: dist
-          if-no-files-found: error
-          retention-days: 1
 
   publish:
     name: Publish
@@ -186,9 +198,22 @@ jobs:
           pattern: archive-*
           path: dist
           merge-multiple: true
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum ./*.tar.gz | sed 's, \./, ,' | tee SHA256SUMS
+      # For re-runs: files are kept for a day, and a later commit may be out.
+      - name: Check that every file is here and nothing newer is released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST: ${{ needs.plan.outputs.last }}
+        run: |
+          set -euo pipefail
+          now=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+            --jq '[.[].tagName | select(startswith("flow-runner-"))][0] // ""')
+          [ "$now" = "$LAST" ] || { echo "::error::$now was released meanwhile"; exit 1; }
+          cd dist
+          files=()
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            files+=("tamma-flow-runner-$t.tar.gz")
+          done
+          sha256sum "${files[@]}" | tee SHA256SUMS
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: dist/*.tar.gz
@@ -197,7 +222,7 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.plan.outputs.sha }}
+          SHA: ${{ github.sha }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \

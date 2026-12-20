@@ -23,8 +23,9 @@ what another program does.
 
 ## Set up
 
-It runs on macOS, Linux and Windows. Node is needed for wrangler, which `npx`
-downloads once. After that it works offline.
+It runs on macOS 13.5 and Windows 11 or later, and on Linux with glibc 2.35 or
+later (Ubuntu 22.04). wrangler needs Node 22.12 or later, and `npx` downloads it
+once. After that it works offline.
 
 ### Without this repository
 
