@@ -1,5 +1,6 @@
-//! Concurrency latency gate: deterministic `start` + `next-step` round trips
-//! must stay well under 15 ms p99 with 200 concurrent in-process flows.
+//! Concurrency latency gate: `start` + `next-step` round trips with 200
+//! concurrent flows. Each one includes a signed call to a stand-in cell over
+//! loopback HTTP, so this catches a lock or a queue, not a slow millisecond.
 
 mod common;
 
@@ -19,7 +20,7 @@ use tower::ServiceExt;
 
 const FLOWS: usize = 200;
 const SEATS: usize = 20;
-const P99_BUDGET: Duration = Duration::from_millis(15);
+const P99_BUDGET: Duration = Duration::from_millis(100);
 
 struct Seat {
     bearer: String,
@@ -92,7 +93,7 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn start_and_next_step_p99_under_15ms_at_200_concurrent() {
+async fn start_and_next_step_p99_at_200_concurrent() {
     let h = Harness::new();
     let mut seats = Vec::with_capacity(SEATS);
     for i in 0..SEATS {

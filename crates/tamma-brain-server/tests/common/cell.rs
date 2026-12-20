@@ -30,6 +30,7 @@ use std::{
         atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
 
 use axum::http::StatusCode;
@@ -42,8 +43,9 @@ use axum::{
     Extension, Json, Router,
 };
 use serde_json::{json, Value};
-use tamma_brain_core::cells::{CellServiceKey, SignedRequest};
+use tamma_brain_core::cells::{CellDirectory, CellServiceKey, SignedRequest};
 use tamma_brain_protocol::{
+    admin::AdminRegisterCellRequest,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
@@ -60,6 +62,8 @@ use tamma_brain_protocol::{
     OrcDecideResponse, RequirementsVerdict, Role, RunContext, RunEvent, RunEventsResponse,
     WaitOption, WaitQuestion,
 };
+
+use tamma_brain_server::backend::{build_cell_http_client, ElsaCellSettings};
 
 use super::{Clock, BASE_MS};
 
@@ -118,6 +122,40 @@ struct Inner {
     busy: AtomicU32,
 }
 
+/// One stand-in cell in each pool, for tests of the gateway itself.
+#[derive(Clone)]
+pub struct Pools {
+    pub desktop: MockCell,
+    pub saas: MockCell,
+    keys: [Vec<u8>; 2],
+}
+
+impl Pools {
+    pub fn start() -> Self {
+        let keys = [CellServiceKey::generate().1, CellServiceKey::generate().1];
+        Self {
+            desktop: MockCell::spawn("stand-in-desktop", CellPool::Desktop, &keys[0]),
+            saas: MockCell::spawn("stand-in-saas", CellPool::Saas, &keys[1]),
+            keys,
+        }
+    }
+
+    pub fn join(&self, cells: &CellDirectory) {
+        for c in [&self.desktop, &self.saas] {
+            cells.seed_cell(&c.registration()).expect("cell");
+        }
+    }
+
+    pub fn settings(&self) -> ElsaCellSettings {
+        let second = Duration::from_secs(1);
+        let http = build_cell_http_client(second, 3 * second, true).expect("http");
+        let mut s = ElsaCellSettings::new(http);
+        s.desktop_key = CellServiceKey::new(&self.keys[0]);
+        s.saas_key = CellServiceKey::new(&self.keys[1]);
+        s
+    }
+}
+
 #[derive(Clone)]
 pub struct MockCell {
     inner: Arc<Inner>,
@@ -128,7 +166,7 @@ pub struct MockCell {
 
 impl MockCell {
     /// Start a mock cell on `127.0.0.1:<ephemeral>` with the pool's key material.
-    pub async fn spawn(cell_id: &str, pool: CellPool, key_material: &[u8]) -> Self {
+    pub fn spawn(cell_id: &str, pool: CellPool, key_material: &[u8]) -> Self {
         let inner = Arc::new(Inner {
             pool,
             cell_id: cell_id.to_string(),
@@ -157,10 +195,11 @@ impl MockCell {
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("bind");
+        let listener =
+            std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
+        let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -169,6 +208,17 @@ impl MockCell {
             cell_id: cell_id.to_string(),
             pool,
             base_url: format!("http://{addr}"),
+        }
+    }
+
+    pub fn registration(&self) -> AdminRegisterCellRequest {
+        AdminRegisterCellRequest {
+            cell_id: self.cell_id.clone(),
+            pool: self.pool,
+            base_url: self.base_url.clone(),
+            region: "test-1".into(),
+            weight: 100,
+            max_tenants: 0,
         }
     }
 

@@ -24,10 +24,12 @@ fn redis_stores(url: &str) -> RedisStores {
 /// Two replicas of one deployment: same keys, separate Redis pools.
 fn replicas(m: &MockRedis) -> (Harness, Harness) {
     let id = ReplicaIdentity::generate();
+    let pools = cell::Pools::start();
     let mk = || {
         Harness::with(Options {
             replica: Some(id.clone()),
             redis: Some(redis_stores(&m.url())),
+            pools: Some(pools.clone()),
             ..Options::default()
         })
     };
@@ -35,9 +37,11 @@ fn replicas(m: &MockRedis) -> (Harness, Harness) {
 }
 
 /// Two replicas whose cell directories share the Redis cell registry, exactly
-/// as `ServerConfig::from_env` wires them with `TAMMA_BRAIN_REDIS_URL`.
+/// as `ServerConfig::from_env` wires them with `TAMMA_BRAIN_REDIS_URL`. No
+/// cell is registered yet.
 fn cell_replicas(m: &MockRedis) -> (Harness, Harness) {
     let id = ReplicaIdentity::generate();
+    let pools = cell::Pools::start();
     let mk = || {
         let redis = redis_stores(&m.url());
         let cells = Arc::new(CellDirectory::with_registry(
@@ -49,6 +53,7 @@ fn cell_replicas(m: &MockRedis) -> (Harness, Harness) {
             replica: Some(id.clone()),
             redis: Some(redis),
             cells,
+            cell_settings: Some(pools.settings()),
             ..Options::default()
         })
     };

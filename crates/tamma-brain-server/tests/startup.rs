@@ -1,10 +1,8 @@
-//! The real program, started from its environment: which packs each backend
-//! needs.
+//! The real program, started from its environment.
 
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -12,11 +10,7 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
-use tamma_brain_core::{
-    pack::{sign_bundle, MANIFEST_FILE, SIGNATURE_FILE},
-    sample,
-    util::{b64d, b64e},
-};
+use tamma_brain_core::util::b64e;
 
 struct Server(Child, SocketAddr);
 
@@ -81,52 +75,16 @@ fn version(env: &[(&str, &str)]) -> Option<Value> {
 }
 
 #[test]
-fn elsa_cells_need_no_packs() {
+fn it_serves_elsa_cells_and_nothing_else() {
     let cell_key = key(4);
-    let elsa = [
-        ("TAMMA_BRAIN_BACKEND", "elsa_cells"),
-        ("TAMMA_BRAIN_CELL_KEY_DESKTOP", cell_key.as_str()),
-    ];
-    let v = version(&elsa).expect("serves");
+    let cells = [("TAMMA_BRAIN_CELL_KEY_DESKTOP", cell_key.as_str())];
+    let v = version(&cells).expect("serves");
     assert_eq!(v["backend"], "elsa_cells");
-    assert_eq!(v["pack"], Value::Null);
-    // A pack folder is ignored, even one that is not there.
-    let mut with_dir = elsa.to_vec();
-    with_dir.push(("TAMMA_BRAIN_PACK_DIR", "/nonexistent"));
-    assert_eq!(version(&with_dir).expect("serves")["pack"], Value::Null);
-}
-
-#[test]
-fn the_pack_backend_needs_a_signed_folder() {
+    // Deployments that still name the backend keep working.
+    let named = [cells[0], ("TAMMA_BRAIN_BACKEND", "elsa_cells")];
+    assert!(version(&named).is_some());
+    let gone = [cells[0], ("TAMMA_BRAIN_BACKEND", "pack")];
+    assert_eq!(version(&gone), None);
+    // A gateway that could reach no cell does not start.
     assert_eq!(version(&[]), None);
-    assert_eq!(version(&[("TAMMA_BRAIN_DEV_MODE", "1")]), None);
-    let missing = [("TAMMA_BRAIN_PACK_DIR", "/nonexistent")];
-    assert_eq!(version(&missing), None);
-
-    let dir = tempfile::tempdir().expect("dir");
-    let signer = SigningKey::from_bytes(&[5; 32]);
-    write_bundle(dir.path(), &signer);
-    let path = dir.path().to_str().expect("path");
-    let public = b64e(signer.verifying_key().as_bytes());
-    let signed = [
-        ("TAMMA_BRAIN_PACK_DIR", path),
-        ("TAMMA_BRAIN_PACK_PUBKEYS", public.as_str()),
-    ];
-    assert_eq!(version(&signed).expect("serves")["pack"], "sample@1.1.1");
-    // Signed by a key it does not trust.
-    let other = b64e(SigningKey::from_bytes(&[6; 32]).verifying_key().as_bytes());
-    let untrusted = [
-        ("TAMMA_BRAIN_PACK_DIR", path),
-        ("TAMMA_BRAIN_PACK_PUBKEYS", other.as_str()),
-    ];
-    assert_eq!(version(&untrusted), None);
-}
-
-fn write_bundle(dir: &Path, signer: &SigningKey) {
-    let files = [("pack.json".to_string(), sample::LATEST.as_bytes().to_vec())];
-    let b = sign_bundle(signer, "pack.json", &files).expect("bundle");
-    let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).expect("write");
-    write(MANIFEST_FILE, &b64d(&b.manifest).expect("manifest"));
-    write(SIGNATURE_FILE, b.signature.as_bytes());
-    write("pack.json", sample::LATEST.as_bytes());
 }

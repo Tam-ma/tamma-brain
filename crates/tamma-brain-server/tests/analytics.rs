@@ -41,45 +41,15 @@ async fn analytics_requires_admin_bearer() {
 }
 
 #[tokio::test]
-async fn analytics_reports_live_counters_routes_packs_and_cells() {
+async fn analytics_reports_live_counters_routes_and_cells() {
     let h = Harness::new();
 
-    // Register one desktop cell and one saas cell, then drain the saas cell.
-    let reg_d = h
-        .admin(
-            Method::POST,
-            "/v1/admin/cells/register",
-            Some(json!({
-                "cell_id": "cell-desktop-1",
-                "pool": "desktop",
-                "base_url": "http://127.0.0.1:19101",
-                "region": "eu-central",
-                "weight": 100
-            })),
-        )
-        .await;
-    assert_eq!(reg_d.status, StatusCode::CREATED, "{}", reg_d.body);
-
-    let reg_s = h
-        .admin(
-            Method::POST,
-            "/v1/admin/cells/register",
-            Some(json!({
-                "cell_id": "cell-saas-1",
-                "pool": "saas",
-                "base_url": "http://127.0.0.1:19102",
-                "region": "eu-central",
-                "weight": 100
-            })),
-        )
-        .await;
-    assert_eq!(reg_s.status, StatusCode::CREATED, "{}", reg_s.body);
-
+    // One cell in each pool; drain the SaaS one.
     let drain_s = h
         .admin(
             Method::POST,
             "/v1/admin/cells/drain",
-            Some(json!({ "cell_id": "cell-saas-1" })),
+            Some(json!({ "cell_id": "stand-in-saas" })),
         )
         .await;
     assert_eq!(drain_s.status, StatusCode::OK, "{}", drain_s.body);
@@ -122,23 +92,21 @@ async fn analytics_reports_live_counters_routes_packs_and_cells() {
 
     let snap: AdminAnalyticsResponse =
         serde_json::from_value(resp.body.clone()).expect("valid AdminAnalyticsResponse");
-    assert_eq!(snap.backend, "pack");
+    assert_eq!(snap.backend, "elsa_cells");
     assert!(snap.audit_healthy);
     assert!(snap.generated_at_ms >= BASE_MS);
 
     // Workload & security totals.
     assert_eq!(snap.totals.runs_started, 1);
     assert_eq!(snap.totals.devices_revoked, 1);
-    assert!(snap.totals.requests_total >= 7);
-    assert!(snap.totals.status_2xx >= 6);
+    assert!(snap.totals.requests_total >= 5);
+    assert!(snap.totals.status_2xx >= 4);
     assert!(snap.totals.status_4xx >= 1);
     assert_eq!(snap.totals.status_5xx, 0);
 
-    // Pack summary (`sample@1.1.1` active; 1.1.0 and 1.0.0 draining).
-    assert_eq!(snap.packs.total, 3);
-    assert_eq!(snap.packs.active, 1);
-    assert_eq!(snap.packs.draining, 2);
-    assert_eq!(snap.packs.active_version.as_deref(), Some("sample@1.1.1"));
+    // The cells have the flows.
+    assert_eq!(snap.packs.total, 0);
+    assert_eq!(snap.packs.active_version, None);
 
     // Cell pool isolation summary.
     assert_eq!(snap.cells.total, 2);

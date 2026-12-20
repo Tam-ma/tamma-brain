@@ -211,7 +211,7 @@ async fn revocation_requires_paid_seat_with_dpop_or_admin() {
 }
 
 #[tokio::test]
-async fn pack_backend_pins_pool_on_start() {
+async fn a_run_is_pinned_to_its_pool_on_start() {
     let h = Harness::new();
     let desktop = h.client_on("tenant-p", "seat-1", CellPool::Desktop).await;
     let saas = desktop.on_surface(CellPool::Saas);

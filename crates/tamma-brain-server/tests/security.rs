@@ -409,9 +409,6 @@ async fn admin_api_requires_admin_credential() {
         .admin(axum::http::Method::GET, "/v1/admin/packs", None)
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body["packs"]
-        .as_array()
-        .expect("packs")
-        .iter()
-        .any(|p| p["pack_version"] == "sample@1.1.1" && p["state"] == "active"));
+    // The cells have the flows. The admin site still asks for this list.
+    assert_eq!(r.body["packs"], json!([]));
 }

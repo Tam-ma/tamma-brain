@@ -24,8 +24,7 @@ async fn ops_endpoints() {
         r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
-    assert_eq!(r.body["backend"], "pack");
-    assert!(r.body["pack"].is_string(), "{}", r.body);
+    assert_eq!(r.body["backend"], "elsa_cells");
     assert!(r.body["elsa_image"].is_null());
     let mut fields: Vec<&String> = r.body.as_object().expect("object").keys().collect();
     fields.sort();
@@ -36,7 +35,6 @@ async fn ops_endpoints() {
             "brain_image",
             "commit",
             "elsa_image",
-            "pack",
             "service",
             "version"
         ]
@@ -63,66 +61,23 @@ async fn ops_endpoints() {
 }
 
 #[tokio::test]
-async fn full_lifecycle_with_repair_and_review_loops() {
+async fn a_run_goes_from_start_to_complete_and_no_further() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
     let s = c.start("sample-main").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     assert_eq!(s.body["protocol_version"], "v1");
-    assert_eq!(s.body["pack_version"], "sample@1.0.0");
-    assert_eq!(s.body["workflow_version"], "1.0.0");
     let d = &s.body["directive"];
-    assert_eq!(d["stage_id"], "outline");
-    assert_eq!(d["pack_version"], "sample@1.0.0");
-    assert!(d["compiled_brief"]
-        .as_str()
-        .expect("brief")
-        .contains("## Working agreements"));
-    assert_eq!(d["exact_calls"][0]["type"], "provider_turn");
+    assert_eq!(d["pack_version"], s.body["pack_version"]);
+    assert!(d["compiled_brief"].is_string());
     let mut cur = Cursor::from_start(&s);
-
-    let expect = |k: &str, r: &Resp, stage: &str| {
-        assert_eq!(k, "execute", "{}", r.body);
-        assert_eq!(r.body["decision"]["body"]["stage_id"], stage);
-    };
-    let (k, r) = cur.step(&c, receipt(&["summary"])).await;
-    expect(&k, &r, "build");
-    let (k, r) = cur.step(&c, receipt(&["patch"])).await;
-    expect(&k, &r, "probe");
-    assert!(r.body["decision"]["body"]["exact_calls"]
-        .as_array()
-        .expect("calls")
-        .iter()
-        .any(|c| c["type"] == "verify_gate"));
-    let (k, r) = cur.step(&c, failing()).await;
-    expect(&k, &r, "build");
-    let (k, r) = cur.step(&c, receipt(&["patch"])).await;
-    expect(&k, &r, "probe");
-    let (k, r) = cur.step(&c, receipt(&["test_report"])).await;
-    expect(&k, &r, "look");
-    let mut changes = receipt(&["review"]);
-    changes["review_approved"] = json!(false);
-    let (k, r) = cur.step(&c, changes).await;
-    expect(&k, &r, "build");
-    for (rec, stage) in [
-        (receipt(&["patch"]), "probe"),
-        (receipt(&["test_report"]), "look"),
-    ] {
-        let (k, r) = cur.step(&c, rec).await;
-        expect(&k, &r, stage);
-    }
-    let (k, r) = cur.step(&c, receipt(&["review"])).await;
-    assert_eq!(k, "complete");
-    assert_eq!(r.body["decision"]["body"]["steps_executed"], 9);
-
-    // Finished runs cannot be advanced.
+    assert_eq!(cur.stage, "plan");
+    assert_eq!(cur.step(&c, receipt(&["plan"])).await.0, "execute");
+    assert_eq!(cur.stage, "implement");
+    assert_eq!(cur.step(&c, receipt(&["patch"])).await.0, "complete");
+    let seq = cur.step_seq + 1;
     let r = c
-        .next(
-            &cur.run_token,
-            cur.step_seq + 1,
-            "look",
-            receipt(&["review"]),
-        )
+        .next(&cur.run_token, seq, "implement", receipt(&["patch"]))
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 }
@@ -188,7 +143,6 @@ async fn idempotent_replay_and_receipt_probing() {
         )
         .await;
     assert_eq!(ooo.status, StatusCode::CONFLICT);
-    assert_eq!(ooo.body["code"], "stale_step");
 }
 
 #[tokio::test]
@@ -221,18 +175,16 @@ async fn only_server_side_playbooks_can_run() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    // Unknown workflow ids and child-only workflows are not startable.
-    for wf in ["my-custom-flow", "sample-part"] {
-        let r = c.start(wf).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{wf}");
-    }
+    // The cell decides which flows there are.
+    let r = c.start("unknown-workflow").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn parent_child_sub_workflows_over_http() {
     let h = Harness::new();
     let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("sample-fanout").await;
+    let s = c.start("fanout-review").await;
     let mut parent = Cursor::from_start(&s);
     let (k, r) = parent.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "spawn_sub_workflows", "{}", r.body);
@@ -244,7 +196,7 @@ async fn parent_child_sub_workflows_over_http() {
     let mut summaries = Vec::new();
     for ch in &children {
         assert_eq!(ch["depth"], 1);
-        assert_eq!(ch["directive"]["pack_version"], "sample@1.0.0");
+        assert_eq!(ch["directive"]["pack_version"], s.body["pack_version"]);
         let mut cc = Cursor {
             run_token: ch["child_run_token"].clone(),
             step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
@@ -273,42 +225,10 @@ async fn parent_child_sub_workflows_over_http() {
 
     let mut fan_in = receipt(&[]);
     fan_in["child_summaries"] = json!(summaries);
-    let (k, r) = parent.step(&c, fan_in).await;
-    assert_eq!(k, "execute");
-    assert_eq!(r.body["decision"]["body"]["stage_id"], "join");
-    let (k, _) = parent.step(&c, receipt(&["summary"])).await;
-    assert_eq!(k, "complete");
+    assert_eq!(parent.step(&c, fan_in).await.0, "complete");
 
     let metrics = String::from_utf8(h.get("/v1/metrics").await.raw).expect("utf8");
     assert!(metrics.contains("tamma_brain_children_spawned_total 2"));
-}
-
-#[tokio::test]
-async fn recursive_depth_limit_over_http() {
-    let h = Harness::new();
-    let c = h.client("tenant-a", "seat-1").await;
-    let s = c.start("sample-nested").await;
-    let mut cur = Cursor::from_start(&s);
-    let mut depth = 0;
-    loop {
-        let (k, r) = cur.step(&c, receipt(&[])).await;
-        if k == "execute" {
-            assert_eq!(r.body["decision"]["body"]["stage_id"], "direct");
-            break;
-        }
-        assert_eq!(k, "spawn_sub_workflows");
-        let ch = &r.body["decision"]["body"]["children"][0];
-        depth = ch["depth"].as_u64().expect("depth");
-        cur = Cursor {
-            run_token: ch["child_run_token"].clone(),
-            step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
-            stage: ch["directive"]["stage_id"].as_str().expect("stage").into(),
-        };
-    }
-    assert_eq!(
-        depth,
-        u64::from(tamma_brain_protocol::limits::MAX_WORKFLOW_DEPTH)
-    );
 }
 
 #[tokio::test]
@@ -331,15 +251,6 @@ async fn evaluate_and_orc_endpoints() {
 
     let r = c
         .post(
-            "/v1/workflows/evaluate",
-            json!({"run_token": cursor, "kind": "ambiguity", "autonomy": "supervised"}),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["proceed_autonomously"], false);
-
-    let r = c
-        .post(
             "/v1/orc/decide",
             json!({"run_token": cursor, "providers": [
                 {"provider": "anthropic", "models": [{"model_id": "m-fast", "tier": "fast"}, {"model_id": "m-big", "tier": "frontier"}]},
@@ -348,10 +259,8 @@ async fn evaluate_and_orc_endpoints() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["role"], "planner");
-    assert_eq!(r.body["tier"], "fast");
-    assert_eq!(r.body["selection"]["provider"], "anthropic");
-    assert_eq!(r.body["selection"]["model_id"], "m-fast");
+    assert_eq!(r.body["role"], "implementer");
+    assert_eq!(r.body["tier"], "balanced");
 }
 
 #[tokio::test]
