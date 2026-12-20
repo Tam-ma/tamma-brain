@@ -41,7 +41,10 @@ const BUCKET: &str = "tamma-brain-lite-local";
 const CHANNEL: &str = "local";
 const KEY_ID: &str = "local";
 const ISSUER: &str = "local";
+/// From when wrangler is installed.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// `npx` downloads wrangler once, and runs side by side wait for each other.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Where requests go: path, headers and body in, status and body out.
 pub trait Gateway {
@@ -376,8 +379,13 @@ impl Workerd {
     ) -> Result<Self, Stop> {
         let failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
         let mut gateway = Self::spawn(worker, wrangler, vars, objects, stop).map_err(failed)?;
-        let until = Instant::now() + START_TIMEOUT;
+        let mut until = Instant::now() + INSTALL_TIMEOUT;
+        let mut installed = false;
         loop {
+            if !installed && gateway.dir.join(supervisor::INSTALLED).exists() {
+                installed = true;
+                until = Instant::now() + START_TIMEOUT;
+            }
             let ready = gateway.ready(until);
             if gateway.stop.load(Ordering::SeqCst) {
                 return Err(Stop::Aborted);

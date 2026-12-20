@@ -152,8 +152,8 @@ the order they came: `resume` and `step` each end one pause, also one that has n
 begun yet. Only `abort` goes ahead of the others; it takes effect at the next
 stage. If stdin closes during a pause, the run is aborted.
 
-They are read from the beginning. Until the run starts, which can take more than a
-minute, `abort` or the end of stdin stops everything with exit code 3 and no
+They are read from the beginning. Until the run starts, which can take minutes the
+first time (`npx` downloads wrangler), `abort` or the end of stdin stops everything with exit code 3 and no
 output, whatever was sent before. So keep stdin open for as long as you want the
 run: `echo resume |` is too short.
 

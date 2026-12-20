@@ -22,6 +22,8 @@ pub const COMMANDS: &str = "local-commands";
 pub const LOG: &str = "wrangler.log";
 /// Appears if wrangler ends by itself.
 pub const STOPPED: &str = "stopped";
+/// Appears once wrangler has run, so it is installed.
+pub const INSTALLED: &str = "installed";
 /// The objects to store, one `<file> <bucket>/<key>` per line.
 pub const OBJECTS: &str = "objects";
 
@@ -240,7 +242,7 @@ fn store_and_serve(wrangler: &[String]) -> Result<(), String> {
         if !status.success() {
             return Err(format!("wrangler r2 object put: {status}"));
         }
-        // Installed by now.
+        fs::write(INSTALLED, "").map_err(|e| e.to_string())?;
         first = None;
     }
     drop(first);
