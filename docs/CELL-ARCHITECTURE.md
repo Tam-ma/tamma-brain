@@ -276,7 +276,8 @@ Configuration: `TAMMA_BRAIN_BACKEND=elsa_cells`, `TAMMA_BRAIN_CELLS_DESKTOP`,
 `TAMMA_BRAIN_CELL_TIMEOUT_MS`, `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS`,
 `TAMMA_BRAIN_CELL_H2C`. See `deploy/docker-compose.cells.yml` for a reference topology.
 With `elsa_cells` the gateway has no packs: the cells have the flows, and
-`TAMMA_BRAIN_PACK_DIR` is ignored.
+`TAMMA_BRAIN_PACK_DIR` is ignored. Publishing, activating or retiring a pack
+through the admin API answers 409.
 The default `TAMMA_BRAIN_BACKEND=pack` keeps the in-process pack engine. Pool pinning
 and `CELL.POOL_MISMATCH` apply to that backend too.
 
