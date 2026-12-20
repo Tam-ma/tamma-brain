@@ -78,7 +78,7 @@ x-logging: &logging
 
 x-cell: &cell
   logging: *logging
-  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:main}
+  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]

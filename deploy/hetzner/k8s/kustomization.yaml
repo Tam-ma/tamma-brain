@@ -28,4 +28,4 @@ images:
     newTag: "0.1.0"
   - name: tamma-elsa-server
     newName: ghcr.io/tam-ma/tamma-elsa
-    newTag: "latest"
+    newTag: "sha-65fa001"

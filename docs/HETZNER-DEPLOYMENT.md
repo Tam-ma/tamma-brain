@@ -92,7 +92,7 @@ echo "Save ADMIN_BEARER in your password manager: $ADMIN_BEARER"
 umask 077
 cat > /opt/tamma-brain/.env <<EOF
 TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:0.1.0
-TAMMA_ELSA_SERVER_IMAGE=ghcr.io/tam-ma/tamma-elsa:latest
+TAMMA_ELSA_SERVER_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-65fa001
 TAMMA_BRAIN_HOST_BIND=127.0.0.1:8080
 
 # Public key from tamma-desktop-web /.well-known/tamma-seat-keys.json

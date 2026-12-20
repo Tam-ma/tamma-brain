@@ -26,9 +26,9 @@ on:
         default: "latest"
         type: string
       elsa_image_tag:
-        description: "tamma-elsa image tag on ghcr.io/tam-ma/tamma-elsa"
+        description: "tamma-elsa image tag on ghcr.io/tam-ma/tamma-elsa (later ones than sha-65fa001 need the flow store's key)"
         required: true
-        default: "main"
+        default: "sha-65fa001"
         type: string
       backend:
         description: "Workflow backend (elsa_cells for full stack, pack for gateway+redis only)"
@@ -95,7 +95,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           INPUT_BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
-          INPUT_ELSA_TAG: ${{ inputs.elsa_image_tag || 'main' }}
+          # Fixed: the last cell image with its flows built in. Later ones read
+          # them from the flow store and need its key, which is not set yet.
+          INPUT_ELSA_TAG: ${{ inputs.elsa_image_tag || 'sha-65fa001' }}
           INPUT_BACKEND: ${{ inputs.backend || '' }}
           BOOTSTRAP_HOST: ${{ inputs.bootstrap_host || false }}
           DEFAULT_BACKEND: ${{ vars.TAMMA_BRAIN_BACKEND || 'elsa_cells' }}
