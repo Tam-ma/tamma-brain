@@ -720,6 +720,9 @@ async fn admin_cell_api_is_authenticated_and_validated() {
         StatusCode::OK,
         "ready with active cells"
     );
+    // The cells have the flows, so the gateway has no packs.
+    let packs = t.h.admin(Method::GET, "/v1/admin/packs", None).await;
+    assert_eq!(packs.body["packs"], json!([]));
 }
 
 #[tokio::test]
