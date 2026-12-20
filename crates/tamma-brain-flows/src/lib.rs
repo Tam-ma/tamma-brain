@@ -227,6 +227,9 @@ pub fn folder_packs(dir: &Path) -> Result<Vec<PackText>, String> {
             continue;
         }
         for (name, path, kind) in entries(&path)? {
+            if from_file_manager(&name) {
+                continue;
+            }
             let origin = format!("{id}/{name}");
             if !kind.is_file() || !name.ends_with(".json") {
                 return Err(format!("{origin}: not a <version>.json file"));
@@ -239,6 +242,14 @@ pub fn folder_packs(dir: &Path) -> Result<Vec<PackText>, String> {
         return Err(format!("{}: no pack files", dir.display()));
     }
     Ok(out)
+}
+
+/// What Finder and Explorer leave in any folder that was opened.
+fn from_file_manager(name: &str) -> bool {
+    name.starts_with("._")
+        || [".DS_Store", "Thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// What is in a real folder, by name.

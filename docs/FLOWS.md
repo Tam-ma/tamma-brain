@@ -59,7 +59,8 @@ gateway releases are built into the program. `--base` is a revision of the
 repository the folder is in. `validate` adds the code `path` for a file that is
 not where its id and version say; the other two fail on one. Files next to the pack
 folders are ignored, but a link, or anything in a pack folder that is not a
-`.json` file, is an error. `versions` fails when the base has no packs in that folder,
+`.json` file, is an error (except what Finder and Explorer leave there, such as
+`.DS_Store`). `versions` fails when the base has no packs in that folder,
 since a renamed folder would lose its history; add `--first` for the first ones.
 
 Each issue has a `code` (`parse`, `schema`, `compile` or `path`), a JSON `pointer`
