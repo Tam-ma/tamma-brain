@@ -19,8 +19,9 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use tamma_brain_flows::{
-    bundle_source_mismatches, export, git_pack_files, shipped_packs, source_pack_files,
-    stale_exports, validate, versions, ShippedPack, SOURCE_PACKS_DIR,
+    bundle_changes, bundle_files, bundle_source_mismatches, export, git_bundle_files,
+    git_pack_files, shipped_packs, shipped_record, source_pack_files, stale_exports, validate,
+    versions, ShippedPack, SOURCE_PACKS_DIR,
 };
 
 const USAGE: &str = "usage:
@@ -182,27 +183,19 @@ fn versions_cmd(a: &Args) -> ExitCode {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    // The pack inside each signed bundle is the record of what shipped.
-    let mut shipped = std::collections::BTreeMap::new();
-    match shipped_packs(&a.root) {
-        Ok(packs) => {
-            for p in packs.iter().filter(|p| p.bundle.is_some()) {
-                match serde_json::from_str::<serde_json::Value>(&p.json) {
-                    Ok(v) => {
-                        let tag = format!(
-                            "{}@{}",
-                            v["pack_id"].as_str().unwrap_or_default(),
-                            v["version"].as_str().unwrap_or_default()
-                        );
-                        shipped.insert(tag, v);
-                    }
-                    Err(e) => return fail(format!("{}: {e}", p.origin)),
-                }
-            }
-        }
+    // The pack inside each bundle the base shipped is the record of what was
+    // published; those bundles stay byte for byte.
+    let (base_bundles, head_bundles) =
+        match (git_bundle_files(&a.root, base), bundle_files(&a.root)) {
+            (Ok(b), Ok(h)) => (b, h),
+            (Err(e), _) | (_, Err(e)) => return fail(e),
+        };
+    let shipped = match shipped_record(&base_bundles) {
+        Ok(s) => s,
         Err(e) => return fail(e),
-    }
-    let findings = versions::check(&base_files, &head, &shipped);
+    };
+    let mut findings = bundle_changes(&base_bundles, &head_bundles);
+    findings.extend(versions::check(&base_files, &head, &shipped));
     if a.json {
         println!("{}", serde_json::to_string(&findings).unwrap_or_default());
     } else if findings.is_empty() {

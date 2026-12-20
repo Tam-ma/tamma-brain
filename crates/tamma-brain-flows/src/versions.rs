@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 use tamma_brain_core::{
-    pack::{CompiledPack, CompiledStage, CompiledWorkflow, PackDocument, StageKind, Target},
+    pack::{CompiledPack, CompiledStage, CompiledWorkflow, StageKind, Target},
     semver::{Bump, Version},
 };
 
@@ -65,12 +65,14 @@ fn bump_name(b: Bump) -> &'static str {
     b.as_str()
 }
 
-/// How a run of a workflow can end, read from its routes.
+/// How a run of a workflow can end, read from the routes the engine takes.
+/// `on_exhausted` never ends a run: the engine follows it only when it is a
+/// goto, or an escalation on a v2 deliver stage (which escalates anyway).
 fn ends(wf: &CompiledWorkflow) -> BTreeSet<&'static str> {
     // Any stage can be blocked, which escalates.
     let mut out = BTreeSet::from(["escalated"]);
     for st in &wf.stages {
-        let mut targets = vec![st.on_pass, st.on_fail, st.on_exhausted];
+        let mut targets = vec![st.on_pass, st.on_fail];
         targets.extend(st.on_revise);
         if st.kind == StageKind::Fanout {
             targets.push(st.on_depth_limit);
@@ -123,6 +125,42 @@ fn calls(st: &CompiledStage) -> BTreeSet<String> {
     out
 }
 
+fn requirements(st: &CompiledStage) -> BTreeSet<String> {
+    let r = &st.requires;
+    let mut out: BTreeSet<String> = r
+        .documents
+        .iter()
+        .map(|d| format!("document {}", json_name(d)))
+        .collect();
+    if r.tests_pass {
+        out.insert("tests_pass".into());
+    }
+    if r.lint_pass {
+        out.insert("lint_pass".into());
+    }
+    out
+}
+
+/// Alternative document kinds accepted for a required one (`kind<-alias`).
+fn accepted(st: &CompiledStage) -> BTreeSet<String> {
+    st.requires
+        .document_aliases
+        .iter()
+        .flat_map(|(k, aliases)| {
+            aliases
+                .iter()
+                .map(move |a| format!("{} in place of {}", json_name(a), json_name(k)))
+        })
+        .collect()
+}
+
+fn json_name<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
 fn spawns(wf: &CompiledWorkflow) -> BTreeSet<String> {
     wf.stages
         .iter()
@@ -173,6 +211,23 @@ pub fn required_bump(
         let (ca, cb) = (calls(a), calls(b));
         for c in cb.difference(&ca) {
             minor.push(format!("stage '{id}' adds {c}"));
+        }
+        // Receipt requirements: what a succeeded receipt must show. A
+        // tighter rule fails receipts that passed before (major); a looser
+        // one accepts more (minor).
+        let (ra, rb) = (requirements(a), requirements(b));
+        for r in rb.difference(&ra) {
+            major.push(format!("stage '{id}' now requires {r}"));
+        }
+        for r in ra.difference(&rb) {
+            minor.push(format!("stage '{id}' no longer requires {r}"));
+        }
+        let (aa, ab) = (accepted(a), accepted(b));
+        for d in aa.difference(&ab) {
+            major.push(format!("stage '{id}' no longer accepts {d}"));
+        }
+        for d in ab.difference(&aa) {
+            minor.push(format!("stage '{id}' now accepts {d}"));
         }
     }
     for id in ni.keys().filter(|id| !oi.contains_key(*id)) {
@@ -427,9 +482,14 @@ pub fn check(
             let nj = workflow_json(&new.file.doc, id)
                 .cloned()
                 .unwrap_or(Value::Null);
-            let Some(owf) = pp.workflows.get(id) else {
+            if !pp.workflows.contains_key(id) {
                 pack_need = pack_need.max(Bump::Minor);
                 pack_reasons.push(format!("workflow '{id}' added"));
+            }
+            // Compare with the workflow's newest earlier version anywhere in
+            // this pack's history, not only the previous pack: a workflow
+            // dropped and brought back keeps its version line.
+            let Some((hist, owf)) = newest_earlier(&head_loaded, new.file.pack_id(), nv, id) else {
                 if nj
                     .get("changelog")
                     .and_then(Value::as_str)
@@ -444,7 +504,7 @@ pub fn check(
                 }
                 continue;
             };
-            let oj = workflow_json(&prev.file.doc, id)
+            let oj = workflow_json(&hist.file.doc, id)
                 .cloned()
                 .unwrap_or(Value::Null);
             let (need, reasons) = required_bump(owf, &oj, nwf, &nj);
@@ -457,7 +517,7 @@ pub fn check(
                         Some(id),
                         format!(
                             "unchanged since {}; keep version {}",
-                            prev.file.tag(),
+                            hist.file.tag(),
                             owf.version
                         ),
                     ));
@@ -511,6 +571,18 @@ pub fn check(
             pack_need = Bump::Patch;
             pack_reasons.push("pack settings changed".into());
         }
+        if pack_need == Bump::None {
+            out.push(finding(
+                "needless-bump",
+                &tag,
+                None,
+                format!(
+                    "nothing changed since {}; publish no new version",
+                    prev.file.tag()
+                ),
+            ));
+            continue;
+        }
         match nv.bump_from(pv) {
             Some(got) if got >= pack_need => {}
             got => out.push(finding(
@@ -529,6 +601,26 @@ pub fn check(
         }
     }
     out
+}
+
+/// The newest version of workflow `id` in a pack of this line older than
+/// `before`, with the pack it is in (ties go to the newer pack).
+fn newest_earlier<'a>(
+    loaded: &'a [Loaded<'a>],
+    pack_id: &str,
+    before: &Version,
+    id: &str,
+) -> Option<(&'a Loaded<'a>, &'a CompiledWorkflow)> {
+    loaded
+        .iter()
+        .filter(|l| l.file.pack_id() == pack_id)
+        .filter(|l| l.version.as_ref().is_some_and(|v| v < before))
+        .filter_map(|l| Some((l, &**l.pack.as_ref()?.workflows.get(id)?)))
+        .max_by(|(la, a), (lb, b)| {
+            Version::parse(&a.version)
+                .cmp(&Version::parse(&b.version))
+                .then_with(|| la.version.cmp(&lb.version))
+        })
 }
 
 fn content_pack(doc: &Value) -> Value {
@@ -588,8 +680,10 @@ pub fn diff(old: &PackFile, new: &PackFile) -> Result<BTreeMap<String, Required>
 
 /// Republish the content of `pack_id@to` as a new version: owner rule, a
 /// rollback is a new version. Each workflow's version moves from its newest
-/// published version by the bump the rollback needs, and the pack's by the
-/// largest of those. Returns the new pack document.
+/// version anywhere in the pack's history by the bump the rollback needs;
+/// every spawn is pinned to a range its child's new version satisfies; and
+/// the pack's version takes the smallest bump [`check`] accepts. The result
+/// is checked before it is returned. Returns the new pack document.
 pub fn rollback(head: &[PackFile], pack_id: &str, to: &str, note: &str) -> Result<Value, String> {
     let line: Vec<&PackFile> = head.iter().filter(|f| f.pack_id() == pack_id).collect();
     let target = line
@@ -604,46 +698,103 @@ pub fn rollback(head: &[PackFile], pack_id: &str, to: &str, note: &str) -> Resul
     if newest.1.version() == to {
         return Err(format!("{pack_id}@{to} is already the newest version"));
     }
-    let per_wf = diff(newest.1, target)?;
-    let newest_doc: PackDocument = serde_json::from_value(newest.1.doc.clone())
-        .map_err(|e| format!("{}: {e}", newest.1.origin))?;
+    let loaded: Vec<Loaded> = line.iter().map(|f| load(f)).collect();
+    let beyond = newest.0.bump(Bump::Major);
+    let note = format!("Rollback to {pack_id}@{to}: {note}");
+
+    // Workflow versions from history; spawn ranges follow the children's new
+    // versions, which can change a parent's content, so repeat until stable.
     let mut doc = target.doc.clone();
-    let mut pack_bump = Bump::Patch;
-    let ws = doc["workflows"]
-        .as_array_mut()
-        .ok_or("pack has no workflows")?;
-    for w in ws.iter_mut() {
-        let id = s(&w["workflow_id"]).to_string();
-        let need = match per_wf.get(&id).map(|r| r.bump) {
-            Some("major") => Bump::Major,
-            Some("minor") => Bump::Minor,
-            Some("patch") => Bump::Patch,
-            _ => Bump::None,
+    for _ in 0..8 {
+        let before = doc.clone();
+        let candidate = PackFile {
+            origin: "rollback".into(),
+            doc: doc.clone(),
         };
-        let current = newest_doc
-            .workflows
+        let compiled = CompiledPack::compile(&candidate.doc.to_string(), &|_| None)
+            .map_err(|e| format!("{pack_id}@{to}: {e}"))?;
+        let ws = doc["workflows"]
+            .as_array_mut()
+            .ok_or("pack has no workflows")?;
+        for w in ws.iter_mut() {
+            let id = s(&w["workflow_id"]).to_string();
+            let nwf = compiled.workflows.get(&id).ok_or("workflow vanished")?;
+            match newest_earlier(&loaded, pack_id, &beyond, &id) {
+                None => {
+                    // Never published before: keep its version, note it.
+                    w["changelog"] = Value::String(note.clone());
+                }
+                Some((hist, owf)) => {
+                    let oj = workflow_json(&hist.file.doc, &id)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let (need, _) = required_bump(owf, &oj, nwf, w);
+                    let hv = Version::parse(&owf.version).ok_or("workflow version not semver")?;
+                    if need == Bump::None {
+                        // Unchanged since its newest version: keep it exactly.
+                        *w = oj;
+                    } else {
+                        w["version"] = Value::String(hv.bump(need).to_string());
+                        w["changelog"] = Value::String(note.clone());
+                    }
+                }
+            }
+        }
+        let versions: BTreeMap<String, String> = ws
             .iter()
-            .find(|cw| cw.workflow_id == id)
-            .and_then(|cw| Version::parse(&cw.version));
-        let version = match (&current, need) {
-            (Some(c), Bump::None) => c.clone(),
-            (Some(c), b) => c.bump(b),
-            (None, _) => Version::parse(s(&w["version"])).ok_or("workflow version not semver")?,
-        };
-        pack_bump = pack_bump.max(need);
-        w["version"] = Value::String(version.to_string());
-        if need != Bump::None || current.is_none() {
-            w["changelog"] = Value::String(format!("Rollback to {pack_id}@{to}: {note}"));
-        } else if let Some(cw) = workflow_json(&newest.1.doc, &id) {
-            // Unchanged since the newest version: keep it exactly.
-            *w = cw.clone();
+            .map(|w| {
+                (
+                    s(&w["workflow_id"]).to_string(),
+                    s(&w["version"]).to_string(),
+                )
+            })
+            .collect();
+        for w in ws.iter_mut() {
+            // `get_mut`, not `[..]`: indexing would insert nulls.
+            let stages = w.get_mut("stages").and_then(Value::as_array_mut);
+            for st in stages.into_iter().flatten() {
+                let spawn = st.get_mut("spawn").and_then(Value::as_array_mut);
+                for sp in spawn.into_iter().flatten() {
+                    let Some(child) = versions.get(s(&sp["workflow_id"])) else {
+                        continue;
+                    };
+                    let cv = Version::parse(child).ok_or("child version not semver")?;
+                    let ok = sp["version"]
+                        .as_str()
+                        .and_then(tamma_brain_core::semver::Range::parse)
+                        .is_some_and(|r| r.matches(&cv));
+                    if !ok {
+                        sp["version"] = Value::String(format!("^{cv}"));
+                    }
+                }
+            }
+        }
+        if doc == before {
+            break;
         }
     }
-    if per_wf.values().any(|r| r.reasons == ["removed"]) {
-        pack_bump = Bump::Major;
+    // The pack version: the smallest bump the check accepts.
+    let mut last = Vec::new();
+    for b in [Bump::Patch, Bump::Minor, Bump::Major] {
+        doc["version"] = Value::String(newest.0.bump(b).to_string());
+        let mut after: Vec<PackFile> = head.to_vec();
+        after.push(PackFile {
+            origin: "rollback".into(),
+            doc: doc.clone(),
+        });
+        let findings = check(head, &after, &BTreeMap::new());
+        if findings.is_empty() {
+            return Ok(doc);
+        }
+        last = findings;
     }
-    doc["version"] = Value::String(newest.0.bump(pack_bump).to_string());
-    Ok(doc)
+    Err(format!(
+        "the rollback would break the version rules: {}",
+        last.iter()
+            .map(|f| format!("[{}] {}", f.code, f.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ))
 }
 
 #[cfg(test)]

@@ -276,3 +276,137 @@ fn the_signed_bundle_is_the_record_of_a_published_version() {
     let head = vec![file(REFERENCE_PACK_1_0_JSON)];
     assert_eq!(codes(&check(&head, &head, &shipped)), ["removed"]);
 }
+
+fn reqs(w: &mut Value) -> &mut Value {
+    &mut w["stages"][0]["requires"]
+}
+
+#[test]
+fn a_tighter_receipt_rule_is_a_contract_change() {
+    // clarify now also needs passing tests: receipts that passed now fail.
+    let edit = |w: &mut Value| reqs(w)["tests_pass"] = json!(true);
+    let minor = next("1.2.0", "1.2.0", edit);
+    let f = check(&base_with_1_1_1(), &head_with(vec![minor]), &none());
+    assert_eq!(codes(&f), ["bump-too-small", "bump-too-small"], "{f:?}");
+    assert!(f[0].message.contains("now requires tests_pass"), "{f:?}");
+    let major = next("2.0.0", "2.0.0", edit);
+    assert!(check(&base_with_1_1_1(), &head_with(vec![major]), &none()).is_empty());
+}
+
+#[test]
+fn dropping_an_accepted_document_is_a_contract_change() {
+    // clarify accepted a summary in place of a plan; no longer.
+    let edit = |w: &mut Value| {
+        reqs(w)
+            .as_object_mut()
+            .expect("requires")
+            .remove("document_aliases");
+    };
+    let f = check(
+        &base_with_1_1_1(),
+        &head_with(vec![next("1.1.2", "1.1.2", edit)]),
+        &none(),
+    );
+    assert!(
+        f.iter().any(|x| x
+            .message
+            .contains("no longer accepts summary in place of plan")),
+        "{f:?}"
+    );
+}
+
+#[test]
+fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
+    let compile =
+        |doc: &Value| CompiledPack::compile(&doc.to_string(), &|_| None).expect("compile");
+    let mut halting = file(REFERENCE_PACK_1_1_1_JSON).doc;
+    halting["workflows"][0]["stages"][0]["on_fail"] = json!("halt");
+    // Move the halt to on_exhausted: the engine never follows a terminal
+    // exhaustion route, so runs can no longer end halted.
+    let mut moved = halting.clone();
+    moved["workflows"][0]["stages"][0]["on_fail"] = json!("retry");
+    moved["workflows"][0]["stages"][0]["on_exhausted"] = json!("halt");
+    let (a, b) = (compile(&halting), compile(&moved));
+    let (wa, wb) = (&a.workflows["issue-to-pr"], &b.workflows["issue-to-pr"]);
+    let (ja, jb) = (&halting["workflows"][0], &moved["workflows"][0]);
+    let (bump, why) = required_bump(wa, ja, wb, jb);
+    assert_eq!(bump, Bump::Major, "{why:?}");
+    assert!(
+        why.iter().any(|r| r == "a run can no longer end halted"),
+        "{why:?}"
+    );
+    let (bump, why) = required_bump(wb, jb, wa, ja);
+    assert_eq!(bump, Bump::Minor, "{why:?}");
+}
+
+#[test]
+fn an_unchanged_pack_gets_no_new_version() {
+    let mut same = file(REFERENCE_PACK_1_1_1_JSON);
+    same.doc["version"] = json!("1.1.2");
+    let f = check(&base_with_1_1_1(), &head_with(vec![same]), &none());
+    assert_eq!(codes(&f), ["needless-bump"], "{f:?}");
+    assert!(f[0].workflow.is_none());
+}
+
+/// 1.1.1 plus `parallel-feature` (and its child `subtask`) brought back from
+/// 1.0.0, with `parallel-feature` at `wf_version` and a new title.
+fn brought_back(wf_version: &str) -> PackFile {
+    let old = file(REFERENCE_PACK_1_0_JSON).doc;
+    let mut p = file(REFERENCE_PACK_1_1_1_JSON);
+    p.doc["version"] = json!("1.2.0");
+    for id in ["parallel-feature", "subtask"] {
+        let mut w = workflow_json(&old, id).expect(id).clone();
+        if id == "parallel-feature" {
+            w["version"] = json!(wf_version);
+            w["title"] = json!("Parallel feature, again");
+            w["changelog"] = json!("Brought back");
+            for sp in w["stages"][1]["spawn"].as_array_mut().expect("spawn") {
+                sp["version"] = json!("^1.0");
+            }
+        }
+        p.doc["workflows"]
+            .as_array_mut()
+            .expect("workflows")
+            .push(w);
+    }
+    p
+}
+
+#[test]
+fn a_workflow_brought_back_continues_its_version_line() {
+    // parallel-feature was 1.0.0 in reference@1.0.0 and left in 1.1.0.
+    let f = check(
+        &base_with_1_1_1(),
+        &head_with(vec![brought_back("0.9.0")]),
+        &none(),
+    );
+    assert_eq!(codes(&f), ["bump-too-small"], "{f:?}");
+    assert_eq!(f[0].workflow.as_deref(), Some("parallel-feature"));
+    let f = check(
+        &base_with_1_1_1(),
+        &head_with(vec![brought_back("1.0.1")]),
+        &none(),
+    );
+    assert!(f.is_empty(), "{f:?}");
+}
+
+#[test]
+fn a_rollback_to_a_version_without_ranges_pins_them() {
+    let head = head_with(vec![]);
+    let doc = rollback(&head, "reference", "1.0.0", "back to 1.0").expect("rollback");
+    for w in doc["workflows"].as_array().expect("workflows") {
+        for st in w["stages"].as_array().expect("stages") {
+            for sp in st["spawn"].as_array().into_iter().flatten() {
+                let r = sp["version"].as_str().expect("range");
+                assert!(r.starts_with('^'), "{r}");
+            }
+        }
+    }
+    let mut after = head.clone();
+    after.push(PackFile {
+        origin: "rollback".into(),
+        doc,
+    });
+    let f = check(&head, &after, &none());
+    assert!(f.is_empty(), "{f:?}");
+}

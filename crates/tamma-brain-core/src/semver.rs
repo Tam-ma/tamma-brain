@@ -16,19 +16,15 @@ pub struct Version {
 }
 
 impl Version {
-    /// Parse `major.minor.patch` with an optional `-pre` tag of ASCII
-    /// letters, digits, `.` and `-`. No leading zeros, no build metadata.
+    /// Parse `major.minor.patch` with an optional SemVer `-pre` tag: one or
+    /// more `.`-separated identifiers of ASCII letters, digits and `-`, none
+    /// empty, numeric ones without leading zeros. No build metadata.
     pub fn parse(s: &str) -> Option<Self> {
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => (c, p),
             None => (s, ""),
         };
-        if s.contains('-')
-            && (pre.is_empty()
-                || !pre
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
-        {
+        if s.contains('-') && (pre.is_empty() || !pre.split('.').all(valid_pre_ident)) {
             return None;
         }
         let mut it = core.split('.');
@@ -80,6 +76,38 @@ impl Version {
     }
 }
 
+fn valid_pre_ident(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && (!id.bytes().all(|b| b.is_ascii_digit()) || num(id).is_some())
+}
+
+/// SemVer pre-release precedence: identifier by identifier, numeric ones
+/// numerically and below alphanumeric ones, a shorter list first when it is
+/// a prefix of the other.
+fn cmp_pre(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let o = match (num(x), num(y)) {
+                    (Some(nx), Some(ny)) => nx.cmp(&ny),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => x.cmp(y),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+        }
+    }
+}
+
 fn num(s: &str) -> Option<u64> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
     {
@@ -96,7 +124,7 @@ impl Ord for Version {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&o.pre),
+                (false, false) => cmp_pre(&self.pre, &o.pre),
             })
     }
 }
@@ -228,8 +256,21 @@ mod tests {
     fn parses_release_and_prerelease_versions_only() {
         assert_eq!(v("1.2.3"), Version::new(1, 2, 3));
         assert_eq!(v("3.0.0-rc1").pre, "rc1");
+        assert_eq!(v("3.0.0-rc.1-x").pre, "rc.1-x");
         for bad in [
-            "1.2", "1.2.3.4", "01.2.3", "1.2.x", "", "1.2.3-", "v1.2.3", "1.2.3+b",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.2.x",
+            "",
+            "1.2.3-",
+            "v1.2.3",
+            "1.2.3+b",
+            "1.0.0-rc..1",
+            "1.0.0-rc.",
+            "1.0.0-.rc",
+            "1.0.0-rc.01",
+            "1.0.0-r_c",
         ] {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
@@ -238,6 +279,11 @@ mod tests {
     #[test]
     fn orders_prereleases_before_their_release() {
         assert!(v("2.0.0-rc1") < v("2.0.0"));
+        // SemVer precedence: numeric identifiers compare numerically.
+        assert!(v("1.0.0-rc.2") < v("1.0.0-rc.10"));
+        assert!(v("1.0.0-alpha") < v("1.0.0-alpha.1"));
+        assert!(v("1.0.0-alpha.1") < v("1.0.0-alpha.beta"));
+        assert!(v("1.0.0-1") < v("1.0.0-alpha"));
         assert!(v("1.10.0") > v("1.9.9"));
     }
 

@@ -312,17 +312,16 @@ impl ServerConfig {
             Some(dir) => {
                 let pack = load_signed_pack_dir(dir, &pack_keys)
                     .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
-                let draining = if !pack.needs_v1_companion() {
-                    Vec::new()
-                } else if pack.pack_id == "reference" {
-                    vec![CompiledPack::reference_1_0().map_err(|e| e.to_string())?]
-                } else {
+                // Published versions stay loadable: every embedded version
+                // of the same pack drains beside the signed one, so runs
+                // pinned before a restart or upgrade finish on their version.
+                let draining = embedded_companions(&pack)?;
+                if pack.needs_v1_companion() && !draining.iter().any(|p| !p.needs_v1_companion()) {
                     tracing::warn!(
                         pack = %pack.version_tag,
                         "pack has v2-only workflows and no v1 companion; v1 clients get 'update required' for them"
                     );
-                    Vec::new()
-                };
+                }
                 (pack, draining)
             }
             None if dev || is_elsa_cells => {
@@ -457,5 +456,47 @@ impl ServerConfig {
             shared_stores,
             cell_sync_every,
         })
+    }
+}
+
+/// Every embedded version of `pack`'s pack id except `pack` itself (none for
+/// a pack id this binary does not embed), newest first.
+pub(crate) fn embedded_companions(pack: &CompiledPack) -> Result<Vec<CompiledPack>, String> {
+    Ok(CompiledPack::embedded_all()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|p| p.pack_id == pack.pack_id && p.version_tag != pack.version_tag)
+        .collect())
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_pack_keeps_every_other_embedded_version_loadable() {
+        // A restart on a signed reference pack keeps runs pinned to any
+        // other published (embedded) version resolvable.
+        let signed = CompiledPack::reference().expect("reference");
+        let tags: Vec<String> = embedded_companions(&signed)
+            .expect("companions")
+            .into_iter()
+            .map(|p| p.version_tag)
+            .collect();
+        let all: Vec<String> = CompiledPack::embedded("reference")
+            .expect("embedded")
+            .into_iter()
+            .map(|p| p.version_tag)
+            .filter(|t| *t != signed.version_tag)
+            .collect();
+        assert_eq!(tags, all);
+        assert!(tags.contains(&"reference@1.1.0".to_string()));
+        assert!(tags.contains(&"reference@1.0.0".to_string()));
+        // A pack id this binary does not embed has none.
+        let mut v: serde_json::Value =
+            serde_json::from_str(tamma_brain_core::pack::REFERENCE_PACK_JSON).expect("json");
+        v["pack_id"] = "acme-private".into();
+        let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
+        assert!(embedded_companions(&acme).expect("none").is_empty());
     }
 }

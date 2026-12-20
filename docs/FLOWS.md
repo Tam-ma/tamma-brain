@@ -67,34 +67,47 @@ Desktop, Lite and Brain flows.
   needs:
   - major: a stage removed, a stage's kind or role changed, the entry stage
     changed, `min_protocol` raised, `child_only` set, a way the run could
-    end removed, a child playbook no longer spawned;
+    end removed, a child playbook no longer spawned, a stricter receipt
+    rule (a new required document, `tests_pass` or `lint_pass`), an
+    accepted alternative document dropped;
   - minor: a stage added, a stage calling a new action, `min_protocol`
-    lowered, `child_only` cleared, a new way to end, a new child spawned;
+    lowered, `child_only` cleared, a new way to end, a new child spawned, a
+    looser receipt rule;
   - patch: any other change to behaviour or wording.
 
-  A changed workflow carries a new `changelog` note. A pack with no changed
-  workflow keeps its version.
+  "Ways to end" follow the engine's routing: `on_exhausted` never ends a
+  run. A workflow is compared with its newest earlier version anywhere in
+  the pack's history, so one dropped and brought back continues its version
+  line. A changed workflow carries a new `changelog` note. A pack with no
+  change gets no new version.
 - **Published versions are immutable.** Each pack version lives in its own
   file (`packs/<id>/pack-<version>.json`) and is never edited or removed.
-  Where a signed Lite bundle exists, the bundle is the record: the source
-  must match it. Every embedded version stays loadable, so runs pinned to
-  an older version finish on it (the newest is active, the rest draining).
+  Where the base branch has a signed Lite bundle, that bundle is the
+  record: the source must match it, and the bundle itself never changes or
+  goes. Every embedded version stays loadable, so runs pinned to an older
+  version finish on it (the newest is active, the rest draining; a gateway
+  started on a signed pack drains every embedded version of that pack).
+  Versions are SemVer (`major.minor.patch[-pre]`), checked by the compiler.
 - **Runs pin their version.** The run token pins `pack_id@version` and the
   workflow version; a run finishes on the version it started on.
 - **Calls pin a range.** In a new pack version every `spawn` names `version: "^1.2"` (also `~1.2`,
   `=1.2.3`, `1.2.3`). The compiler checks the syntax and that the child in
   the pack satisfies the range.
-- **A rollback is a new version.** Activating an older version than one
-  already published is refused (the registry and the Lite channel both
-  check it). Publish the old content again under a new version instead:
+- **A rollback is a new version.** Activating or publishing as active a
+  version older than one already published is refused by the registry
+  (evicted retired versions included). A Lite host keeps the history of
+  what its channel listed: a newer channel may not make an older version
+  active or drop a version it never retired. Publish the old content again under a new version instead:
 
   ```sh
   cargo run -p tamma-brain-flows -- rollback --pack reference --to 1.1.0 \
       --note "Roll back the turn-budget change" [--write]
   ```
 
-  It moves each changed workflow from its newest published version by the
-  bump the rollback needs, and the pack by the largest of those.
+  It moves each changed workflow from its newest version in the pack's
+  history by the bump the rollback needs, pins every spawn to a range its
+  child's new version satisfies, takes the smallest pack bump the check
+  accepts, and refuses output that breaks a rule.
 - **Events carry the flow.** Run events include `flow_id`, `flow_version`
   and `pack_version` (engine 2). A child's `run.started` carries the
   child's own flow.
@@ -106,6 +119,7 @@ cargo run -p tamma-brain-flows -- versions --base origin/main [--json]
 CI runs this against the pull request's base (or the previous `main` on a
 push). Finding codes: `removed`, `mutated`, `duplicate`,
 `workflow-version-reused`, `not-semver`, `compile`, `older-than-published`,
-`range-missing`, `changelog-missing`, `needless-bump`, `bump-too-small`.
+`range-missing`, `changelog-missing`, `needless-bump`, `bump-too-small`,
+`bundle-removed`, `bundle-mutated`.
 `validate` also reports `bundle-source` when a source pack differs from its
 signed bundle.

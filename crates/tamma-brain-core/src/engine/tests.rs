@@ -2621,3 +2621,61 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         "new client next_step must stay unlimited: {wire_new_next}"
     );
 }
+
+#[test]
+fn fanout_events_name_each_child_by_its_own_flow() {
+    // Parent and child at different workflow versions, so a child stamped
+    // with its parent's flow would show.
+    let mut v: serde_json::Value =
+        serde_json::from_str(crate::pack::REFERENCE_PACK_1_0_JSON).expect("json");
+    v["version"] = "1.4.0".into();
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        match w["workflow_id"].as_str() {
+            Some("parallel-feature") => w["version"] = "1.2.0".into(),
+            Some("subtask") => w["version"] = "1.0.3".into(),
+            _ => {}
+        }
+    }
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (run, resp) = start(&e, "parallel-feature");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let flow = crate::run_events::FlowRef::of(&claims);
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: ok(&[DocumentKind::Plan]),
+    };
+    let adv = e.advance(claims, &req, NOW + 1).expect("advance");
+    let Decision::SpawnSubWorkflows(sp) = &adv.response.decision else {
+        panic!("expected spawn: {}", kind(&adv.response.decision));
+    };
+    let children: Vec<String> = sp.children.iter().map(|c| c.child_run_id.clone()).collect();
+    assert_eq!(children.len(), 2);
+    let evs = crate::run_events::on_advance(&resp.run_id, &flow, &run.stage, &req, &adv, NOW + 1);
+    let mut started = 0;
+    for (run_id, ev) in &evs {
+        assert_eq!(ev.pack_version.as_deref(), Some("reference@1.4.0"));
+        if *run_id == resp.run_id {
+            assert_eq!(
+                ev.flow_id.as_deref(),
+                Some("parallel-feature"),
+                "{}",
+                ev.kind
+            );
+            assert_eq!(ev.flow_version.as_deref(), Some("1.2.0"));
+        } else {
+            assert!(children.contains(run_id), "unknown run {run_id}");
+            assert_eq!(ev.kind, "run.started");
+            assert_eq!(ev.flow_id.as_deref(), Some("subtask"));
+            assert_eq!(ev.flow_version.as_deref(), Some("1.0.3"));
+            started += 1;
+        }
+    }
+    assert_eq!(started, 2);
+}
