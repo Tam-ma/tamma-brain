@@ -960,6 +960,16 @@ pub struct RunEvent {
     /// never accepted. Passed through as the cell sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<String>,
+    /// The flow (playbook) the run executes: its workflow id. Pack-engine
+    /// runs set it on every event; absent on events recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    /// The flow version the run is pinned to (`major.minor.patch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_version: Option<String>,
+    /// The pack version the run is pinned to (`pack_id@version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_version: Option<String>,
 }
 
 /// Query run/stage events for a run owned by the authenticated seat.

@@ -596,7 +596,7 @@ impl<S: SeatStorage> SeatService<S> {
                 IdemOutcome::Conflict => return Err(STORAGE_UNAVAILABLE),
             }
         }
-        self.record(run_events::on_start(&resp, now), now);
+        self.record(run_events::on_start(&resp, &body.workflow_id, now), now);
         Ok(LiteResponse::json_bytes(200, out))
     }
 
@@ -632,6 +632,7 @@ impl<S: SeatStorage> SeatService<S> {
         Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
+        let flow = run_events::FlowRef::of(&claims);
         let advanced = match packs.engine.advance(claims, &body, now) {
             Ok(a) => a,
             Err(e) => {
@@ -652,7 +653,7 @@ impl<S: SeatStorage> SeatService<S> {
             }
         }
         self.record(
-            run_events::on_advance(&run_id, &from, &body, &advanced, now),
+            run_events::on_advance(&run_id, &flow, &from, &body, &advanced, now),
             now,
         );
         Ok(LiteResponse::json_bytes(200, out))
@@ -742,6 +743,7 @@ impl<S: SeatStorage> SeatService<S> {
         Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
+        let flow = run_events::FlowRef::of(&claims);
         let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
         let advanced = match packs.engine.respond(claims, &body, now) {
             Ok(a) => a,
@@ -767,7 +769,7 @@ impl<S: SeatStorage> SeatService<S> {
             let _ = self.idem.store(k, fp, shared, now);
         }
         self.record(
-            run_events::on_respond(&run_id, &from, wait_id, &body, &advanced, now),
+            run_events::on_respond(&run_id, &flow, &from, wait_id, &body, &advanced, now),
             now,
         );
         Ok(LiteResponse::json_bytes(200, out))
@@ -807,6 +809,7 @@ impl<S: SeatStorage> SeatService<S> {
         Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
+        let flow = run_events::FlowRef::of(&claims);
         let advanced = packs.engine.cancel(claims, now)?;
         let out = encode(&advanced.response)?;
         match self.idem.store(key, fp, Arc::from(out.clone()), now) {
@@ -814,7 +817,7 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
             IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
         }
-        self.record(run_events::on_cancel(&run_id, &from, &advanced, now), now);
+        self.record(run_events::on_cancel(&run_id, &flow, &from, &advanced, now), now);
         Ok(LiteResponse::json_bytes(200, out))
     }
 

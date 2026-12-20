@@ -29,9 +29,36 @@ pub const EVENT_KINDS: &[&str] = &[
 /// An event and the run id it is recorded under.
 pub type RunScopedEvent = (String, RunEvent);
 
+/// The flow version a run is pinned to; stamped on each of its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowRef {
+    pub flow_id: String,
+    pub flow_version: String,
+    pub pack_version: String,
+}
+
+impl FlowRef {
+    pub fn of(claims: &crate::token::RunClaims) -> Self {
+        Self {
+            flow_id: claims.workflow_id.clone(),
+            flow_version: claims.workflow_version.clone(),
+            pack_version: claims.pack_version.clone(),
+        }
+    }
+
+    fn stamp(&self, ev: &mut RunEvent) {
+        ev.flow_id = Some(self.flow_id.clone());
+        ev.flow_version = Some(self.flow_version.clone());
+        ev.pack_version = Some(self.pack_version.clone());
+    }
+}
+
 fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
     debug_assert!(EVENT_KINDS.contains(&kind), "unlisted event kind {kind}");
     let mut ev = RunEvent {
+        flow_id: None,
+        flow_version: None,
+        pack_version: None,
         acceptance: None,
         origin: None,
         seq: 0,
@@ -80,10 +107,15 @@ pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
     }
 }
 
-/// `run.started` and the first `stage.changed` of a new run.
-pub fn on_start(resp: &StartRunResponse, now_ms: u64) -> Vec<RunScopedEvent> {
+/// `run.started` and the first `stage.changed` of a new run of `flow_id`.
+pub fn on_start(resp: &StartRunResponse, flow_id: &str, now_ms: u64) -> Vec<RunScopedEvent> {
+    let flow = FlowRef {
+        flow_id: flow_id.to_string(),
+        flow_version: resp.workflow_version.clone(),
+        pack_version: resp.pack_version.clone(),
+    };
     let stage = resp.directive.stage_id.clone();
-    vec![
+    stamped(&flow, vec![
         (
             resp.run_id.clone(),
             event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
@@ -95,13 +127,24 @@ pub fn on_start(resp: &StartRunResponse, now_ms: u64) -> Vec<RunScopedEvent> {
                 e.to_stage = Some(stage);
             }),
         ),
-    ]
+    ])
+}
+
+/// Stamp `flow` on the events of its own run; children carry their own.
+fn stamped(flow: &FlowRef, mut events: Vec<RunScopedEvent>) -> Vec<RunScopedEvent> {
+    for (_, ev) in &mut events {
+        if ev.flow_id.is_none() {
+            flow.stamp(ev);
+        }
+    }
+    events
 }
 
 /// Events for a successful `next-step`: the reported action outcome (deliver
 /// stages) and what the decision implies.
 pub fn on_advance(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     req: &NextStepRequest,
     adv: &Advanced,
@@ -119,13 +162,14 @@ pub fn on_advance(
         ));
     }
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 /// Events for a successful `respond`. `wait_id` is the wait that was pending
 /// before the call (if any).
 pub fn on_respond(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     wait_id: Option<String>,
     req: &RespondRequest,
@@ -152,19 +196,20 @@ pub fn on_respond(
         ));
     }
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 /// Events for a successful `cancel`.
 pub fn on_cancel(
     run_id: &str,
+    flow: &FlowRef,
     from_stage: &str,
     adv: &Advanced,
     now_ms: u64,
 ) -> Vec<RunScopedEvent> {
     let mut out = Vec::new();
     decision_events(&mut out, run_id, from_stage, adv, now_ms);
-    out
+    stamped(flow, out)
 }
 
 fn stage_changed(out: &mut Vec<RunScopedEvent>, run_id: &str, from: &str, to: &str, now_ms: u64) {
@@ -206,6 +251,12 @@ fn decision_events(
                     ch.child_run_id.clone(),
                     event("run.started", now_ms, |e| {
                         e.stage_id = Some(ch.directive.stage_id.clone());
+                        FlowRef {
+                            flow_id: ch.workflow_id.clone(),
+                            flow_version: ch.directive.workflow_version.clone(),
+                            pack_version: ch.directive.pack_version.clone(),
+                        }
+                        .stamp(e);
                     }),
                 ));
             }

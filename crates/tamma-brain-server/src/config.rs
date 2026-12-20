@@ -302,9 +302,9 @@ impl ServerConfig {
             None => Vec::new(),
         };
         let pack_dir = var("TAMMA_BRAIN_PACK_DIR").map(PathBuf::from);
-        // The embedded reference pack runs `reference@1.1.0` (v2-only Lite
-        // flows) with `reference@1.0.0` draining, so v1 clients and in-flight
-        // 1.0.0 runs keep working. A signed `reference` pack with v2-only
+        // The embedded reference packs run the newest version (v2-only Lite
+        // flows) with every older one draining, so v1 clients (on 1.0.0) and
+        // runs pinned to older versions keep working. A signed `reference` pack with v2-only
         // workflows gets the same v1 companion. Any other pack id has no public
         // v1 counterpart: its v2-only workflows answer v1 clients with
         // "update required", which is logged here.
@@ -325,10 +325,11 @@ impl ServerConfig {
                 };
                 (pack, draining)
             }
-            None if dev || is_elsa_cells => (
-                CompiledPack::reference().map_err(|e| e.to_string())?,
-                vec![CompiledPack::reference_1_0().map_err(|e| e.to_string())?],
-            ),
+            None if dev || is_elsa_cells => {
+                let mut packs = CompiledPack::embedded("reference").map_err(|e| e.to_string())?;
+                let active = packs.remove(0);
+                (active, packs)
+            }
             None => return Err("TAMMA_BRAIN_PACK_DIR is required outside dev mode".into()),
         };
 

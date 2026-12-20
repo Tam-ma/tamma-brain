@@ -634,7 +634,7 @@ async fn start_run(
     }
     if st.backend.kind() == BackendKind::Pack {
         st.backend
-            .record_events(run_events::on_start(&resp, now), now);
+            .record_events(run_events::on_start(&resp, &req.workflow_id, now), now);
     }
     st.metrics.run_started(ctx.test_seat);
     st.audit(AuditEvent {
@@ -702,6 +702,7 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
+    let flow = run_events::FlowRef::of(&claims);
     let from = if st.backend.kind() == BackendKind::Pack {
         st.engine.stage_id_of(&claims)
     } else {
@@ -730,7 +731,7 @@ async fn next_step(
     }
     if st.backend.kind() == BackendKind::Pack {
         st.backend.record_events(
-            run_events::on_advance(&run_id, &from, &req, &advanced, now),
+            run_events::on_advance(&run_id, &flow, &from, &req, &advanced, now),
             now,
         );
     }
@@ -858,6 +859,7 @@ async fn respond(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
+    let flow = run_events::FlowRef::of(&claims);
     let (from, wait_id) = if st.backend.kind() == BackendKind::Pack {
         (
             st.engine.stage_id_of(&claims),
@@ -892,7 +894,7 @@ async fn respond(
     }
     if st.backend.kind() == BackendKind::Pack {
         st.backend.record_events(
-            run_events::on_respond(&run_id, &from, wait_id, &req, &advanced, now),
+            run_events::on_respond(&run_id, &flow, &from, wait_id, &req, &advanced, now),
             now,
         );
     }
@@ -1047,6 +1049,7 @@ async fn cancel_run(
     } else {
         None
     };
+    let flow = run_events::FlowRef::of(&claims);
     let from = if st.backend.kind() == BackendKind::Pack {
         st.engine.stage_id_of(&claims)
     } else {
@@ -1069,7 +1072,7 @@ async fn cancel_run(
     }
     if st.backend.kind() == BackendKind::Pack {
         st.backend
-            .record_events(run_events::on_cancel(&run_id, &from, &advanced, now), now);
+            .record_events(run_events::on_cancel(&run_id, &flow, &from, &advanced, now), now);
     }
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.

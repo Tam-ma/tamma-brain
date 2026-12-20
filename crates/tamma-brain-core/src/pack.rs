@@ -37,10 +37,14 @@ use crate::{
 /// Embedded legacy reference pack (`reference@1.0.0`), retained in `draining`
 /// state for in-flight runs.
 pub const REFERENCE_PACK_1_0_JSON: &str = include_str!("../packs/reference/pack.json");
-/// Embedded active reference pack (`reference@1.1.0`).
+/// `reference@1.1.0` as published (signed and served by Lite).
 pub const REFERENCE_PACK_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.0.json");
-/// Current embedded reference pack (`reference@1.1.0`).
-pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_JSON;
+/// `reference@1.1.1`.
+pub const REFERENCE_PACK_1_1_1_JSON: &str = include_str!("../packs/reference/pack-1.1.1.json");
+/// Newest embedded reference pack.
+pub const REFERENCE_PACK_JSON: &str = REFERENCE_PACK_1_1_1_JSON;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_packs.rs"));
 
 /// Default bounded resume window for human waits and suspended/interrupted runs (30 min).
 pub const DEFAULT_WAIT_TTL_MS: u64 = 30 * 60_000;
@@ -85,6 +89,10 @@ pub struct WorkflowDef {
     pub limits: LimitsDef,
     pub gates: GatesDef,
     pub stages: Vec<StageDef>,
+    /// What changed in this version (required on every newly published
+    /// version; `tamma-brain-flows versions` checks it). Engine 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
@@ -182,6 +190,12 @@ pub struct SpawnDef {
     pub role: Role,
     /// Short label appended to the child's issue title.
     pub label: String,
+    /// Compatible range of the child's workflow version, such as `^1.2`.
+    /// Children run from the parent's pack; the compiler checks that the
+    /// child there satisfies the range. Required on newly published
+    /// versions. Engine 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 fn default_min_protocol() -> u8 {
@@ -397,9 +411,27 @@ impl CompiledPack {
         })
     }
 
-    /// The active embedded reference pack (`reference@1.1.0`).
+    /// The newest embedded reference pack.
     pub fn reference() -> CoreResult<Self> {
-        Self::compile(REFERENCE_PACK_1_1_JSON, &|_| None)
+        Self::compile(REFERENCE_PACK_JSON, &|_| None)
+    }
+
+    /// Every embedded version of `pack_id`, newest first (published versions
+    /// stay loadable). Fails if any of them does not compile.
+    pub fn embedded(pack_id: &str) -> CoreResult<Vec<Self>> {
+        let mut packs = Vec::new();
+        for (path, json) in EMBEDDED_PACKS {
+            let p = Self::compile(json, &|_| None)
+                .map_err(|e| pack_err(format!("embedded {path}: {e}")))?;
+            if p.pack_id == pack_id {
+                packs.push(p);
+            }
+        }
+        packs.sort_by(|a, b| version_order(&b.version, &a.version));
+        if packs.is_empty() {
+            return Err(pack_err(format!("no embedded pack '{pack_id}'")));
+        }
+        Ok(packs)
     }
 
     /// The legacy embedded reference pack (`reference@1.0.0`), retained for in-flight runs.
@@ -515,6 +547,16 @@ fn compile_workflow(
                 .any(|sp| sp.label.is_empty() || sp.label.len() > F::MAX_SPAWN_LABEL_CHARS)
             {
                 return Err(format!("stage '{}': invalid spawn label", s.stage_id));
+            }
+            for sp in &s.spawn {
+                if let Some(r) = &sp.version {
+                    if crate::semver::Range::parse(r).is_none() {
+                        return Err(format!(
+                            "stage '{}': spawn '{}': invalid version range '{r}'",
+                            s.stage_id, sp.workflow_id
+                        ));
+                    }
+                }
             }
             if s.stage_id == wf.entry {
                 return Err("entry stage cannot be a fan-out".into());
@@ -711,6 +753,26 @@ fn validate_spawn_graph(workflows: &HashMap<String, Arc<CompiledWorkflow>>) -> C
                 return Err(pack_err(format!(
                     "workflow '{id}': spawns unknown workflow '{o}'"
                 )));
+            }
+        }
+    }
+    // Pinned ranges: the child in this pack must satisfy the caller's range.
+    for (id, wf) in workflows {
+        for st in &wf.stages {
+            for sp in &st.spawn {
+                let (Some(range), Some(child)) = (&sp.version, workflows.get(&sp.workflow_id))
+                else {
+                    continue;
+                };
+                let ok = crate::semver::Range::parse(range)
+                    .zip(crate::semver::Version::parse(&child.version))
+                    .is_some_and(|(r, v)| r.matches(&v));
+                if !ok {
+                    return Err(pack_err(format!(
+                        "workflow '{id}' stage '{}': spawns '{}' at {} but the pack has {}",
+                        st.stage_id, sp.workflow_id, range, child.version
+                    )));
+                }
             }
         }
     }
@@ -948,14 +1010,12 @@ impl PlaybookRegistry {
         }
     }
 
-    /// Embedded default registry: `reference@1.1.0` active, `reference@1.0.0`
-    /// draining so in-flight 1.0.0 runs complete cleanly.
+    /// Embedded default registry: the newest embedded `reference` version
+    /// active, every older one draining so runs pinned to them finish there.
     pub fn reference_default(now_ms: u64) -> CoreResult<Self> {
-        Ok(Self::with_draining(
-            CompiledPack::reference()?,
-            vec![CompiledPack::reference_1_0()?],
-            now_ms,
-        ))
+        let mut packs = CompiledPack::embedded("reference")?;
+        let active = packs.remove(0);
+        Ok(Self::with_draining(active, packs, now_ms))
     }
 
     fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
@@ -1142,8 +1202,11 @@ impl PlaybookRegistry {
         })
     }
 
-    /// Promote a version to active (also used for rollback). The previous
-    /// active version starts draining. Retired versions cannot be revived.
+    /// Promote a version to active. The previous active version starts
+    /// draining. Retired versions cannot be revived, and a version older than
+    /// another published (non-canary) version of the same pack cannot be
+    /// activated: owner rule, a rollback is published as a new version
+    /// (`tamma-brain-flows rollback`), so version history only moves forward.
     pub fn activate(&self, version_tag: &str) -> CoreResult<()> {
         self.mutate(|st| {
             let target = st
@@ -1155,6 +1218,17 @@ impl PlaybookRegistry {
                     return Err(CoreError::Conflict("retired versions cannot be activated"))
                 }
                 PackState::Canary | PackState::Draining => {}
+            }
+            let newer = st.entries.iter().any(|e| {
+                e.pack.pack_id == target.pack.pack_id
+                    && e.state != PackState::Canary
+                    && version_order(&e.pack.version, &target.pack.version)
+                        == std::cmp::Ordering::Greater
+            });
+            if newer {
+                return Err(CoreError::Conflict(
+                    "a newer version of this pack was published; publish the rollback as a new version",
+                ));
             }
             st.demote_active();
             if let Some(e) = st.find_mut(version_tag) {
