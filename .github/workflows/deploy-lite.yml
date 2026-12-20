@@ -215,7 +215,9 @@ jobs:
           pack=$(jq -er '"reference@" + .packs.reference' store.json)
           [[ "$pack" =~ ^[a-z0-9-]+@[0-9A-Za-z.-]+$ ]] || { echo "::error::no runnable pack version"; exit 1; }
           echo "LITE_CONTRACT_PACK=$pack" >> "$GITHUB_ENV"
-          echo "FLOWS_SEQ=$(jq -er .seq store.json)" >> "$GITHUB_ENV"
+          seq=$(jq -er .seq store.json)
+          [[ "$seq" =~ ^[0-9]{1,15}$ ]] || { echo "::error::the store's seq is not a number"; exit 1; }
+          echo "FLOWS_SEQ=$seq" >> "$GITHUB_ENV"
 
       - name: Generate the contract seat key
         if: env.ROUTE == 'on'
