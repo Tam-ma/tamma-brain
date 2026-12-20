@@ -510,14 +510,6 @@ impl<'a> Client<'a> {
         self.post("/v1/workflows/respond", body).await
     }
 
-    pub async fn events(&self, run_token: &Value, after_seq: u64) -> Resp {
-        self.post(
-            "/v1/workflows/events",
-            json!({"run_token": run_token, "after_seq": after_seq}),
-        )
-        .await
-    }
-
     pub async fn next(&self, cursor: &Value, step_seq: u64, stage: &str, receipt: Value) -> Resp {
         self.post(
             "/v1/workflows/next-step",

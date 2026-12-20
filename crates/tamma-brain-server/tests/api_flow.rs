@@ -5,7 +5,8 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 use serde_json::json;
-use tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER;
+use tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS;
+use tamma_brain_protocol::{SeatTier, IDEMPOTENT_REPLAY_HEADER};
 
 #[tokio::test]
 async fn ops_endpoints() {
@@ -124,14 +125,8 @@ async fn idempotent_replay_and_receipt_probing() {
         .await;
     assert_eq!(probe.status, StatusCode::CONFLICT);
 
-    // Advance once more, then try the stale step-1 cursor with a new receipt.
     let mut cur2 = Cursor::from_start(&s);
-    cur2.apply(&first);
-    cur2.step(&c, receipt(&["patch"])).await;
-    let stale = c
-        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
-        .await;
-    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(cur2.apply(&first), "execute");
 
     // Out-of-order step_seq with a valid cursor.
     let ooo = c
@@ -143,6 +138,48 @@ async fn idempotent_replay_and_receipt_probing() {
         )
         .await;
     assert_eq!(ooo.status, StatusCode::CONFLICT);
+    assert_eq!(ooo.body["code"], "stale_step");
+
+    // Advance once more, then try the stale step-1 cursor with a new receipt.
+    cur2.step(&c, receipt(&["patch"])).await;
+    let stale = c
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_wait_is_answered_once_however_late() {
+    let h = Harness::new();
+    let mut c = h.client("tenant-a", "seat-1").await;
+    let s = c.start_v2("sample-main").await;
+    let mut run = Cursor::from_start(&s);
+    let (kind, r) = run.step(&c, action_receipt("push", "needs_approval")).await;
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let answer = |choice: &str| {
+        json!({
+            "run_token": run.run_token,
+            "wait_id": r.body["decision"]["body"]["wait_id"],
+            "choice": choice,
+            "answered_by": "user",
+            "client_request_id": "cid-late",
+        })
+    };
+
+    // The gateway sets no deadline for a person; a cell may.
+    h.advance(DEFAULT_HIGH_WATER_TTL_MS + 1);
+    c.bearer = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
+    let first = c.respond(answer("approve")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["decision"]["kind"], "execute");
+
+    h.advance(30_000);
+    let replay = c.respond(answer("approve")).await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+    assert!(replay.raw == first.raw, "replay must be byte-identical");
+
+    let other = c.respond(answer("deny")).await;
+    assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
 }
 
 #[tokio::test]

@@ -86,10 +86,8 @@ tag survives reordering and whitespace changes and contains no invisible charact
   (targets, reachability, child references, recursion bound, exact calls, templates).
 * New runs start on the `active` version. Older ones are `draining`: they serve only the
   runs pinned to them. Versions are immutable.
-* Each workflow declares `min_protocol` (1 or 2, default 1). A client is only started
-  on a workflow it supports. When the active pack's copy needs v2, a v1 client falls back
-  to the newest draining pack whose copy supports v1; otherwise start fails with
-  "update required".
+* Each workflow declares `min_protocol` (1 or 2, default 1). Lite only loads packs whose
+  workflows all need v2, so a v1 client's start fails with "update required".
 
 ## Tamma AI Lite
 
