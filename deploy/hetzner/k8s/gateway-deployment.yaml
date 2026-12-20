@@ -5,7 +5,7 @@
 # Required out-of-band Secret `tamma-edge/gateway-secrets` (see
 # docs/HETZNER-DEPLOYMENT.md §4): TAMMA_BRAIN_SEAT_PUBKEYS,
 # TAMMA_BRAIN_TOKEN_KEYS, TAMMA_BRAIN_WATERMARK_KEY,
-# TAMMA_BRAIN_ADMIN_TOKEN_SHA256, TAMMA_BRAIN_PACK_PUBKEYS,
+# TAMMA_BRAIN_ADMIN_TOKEN_SHA256,
 # TAMMA_BRAIN_CELL_KEY_DESKTOP, TAMMA_BRAIN_CELL_KEY_SAAS,
 # TAMMA_BRAIN_REDIS_URL.
 apiVersion: apps/v1
@@ -64,8 +64,6 @@ spec:
               value: elsa_cells
             - name: TAMMA_BRAIN_TOKEN_ACTIVE_KID
               value: "1"
-            - name: TAMMA_BRAIN_PACK_DIR
-              value: /packs
             - name: TAMMA_BRAIN_DEVICE_BOOTSTRAP
               value: cnf
             # Cell ids are the StatefulSet pod names. With Redis these only
@@ -122,14 +120,6 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-          volumeMounts:
-            - name: packs
-              mountPath: /packs
-              readOnly: true
-      volumes:
-        - name: packs
-          configMap:
-            name: tamma-packs
 ---
 # NodePort 30080 is the Hetzner Load Balancer's target port (tofu/main.tf).
 apiVersion: v1

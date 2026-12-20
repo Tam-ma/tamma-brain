@@ -9,7 +9,7 @@
 //! | `TAMMA_BRAIN_TOKEN_KEYS` | `kid:base64url,...` 32-byte run-token keys |
 //! | `TAMMA_BRAIN_TOKEN_ACTIVE_KID` | Key id used for sealing |
 //! | `TAMMA_BRAIN_WATERMARK_KEY` | base64url, ≥ 32 bytes |
-//! | `TAMMA_BRAIN_PACK_DIR` | Signed external pack directory (required outside dev mode) |
+//! | `TAMMA_BRAIN_PACK_DIR` | Signed pack directory of the `pack` backend (required outside dev mode; `elsa_cells` ignores it: cells have their own flows) |
 //! | `TAMMA_BRAIN_PACK_PUBKEYS` | Comma-separated base64url Ed25519 pack signing keys |
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
 //! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
@@ -37,7 +37,14 @@
 //! Redis does not answer `PING`, and `/readyz` reports `redis_ok`. Without it
 //! the in-memory defaults are used, which are only correct for one replica.
 
-use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
@@ -59,7 +66,7 @@ use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
-    state::{system_clock, BackendChoice, BrainSettings, ReadinessCheck},
+    state::{system_clock, BackendChoice, BrainSettings, ReadinessCheck, ServedPacks},
 };
 
 /// Cached idempotent responses live this long.
@@ -186,9 +193,55 @@ fn cell_key(name: &str) -> Result<Option<(CellServiceKey, [u8; 32])>, String> {
     }
 }
 
-fn backend_from_env(dev: bool, cells: &CellDirectory) -> Result<BackendChoice, String> {
+/// The packs of the `pack` backend.
+///
+/// The embedded reference packs run the newest version (v2-only Lite flows)
+/// with every older one draining, so v1 clients (on 1.0.0) and runs pinned to
+/// older versions keep working. A signed `reference` pack with v2-only
+/// workflows gets the same v1 companion. Any other pack id has no public v1
+/// counterpart: its v2-only workflows answer v1 clients with "update
+/// required", which is logged here.
+fn served_packs(
+    dev: bool,
+    dir: Option<&Path>,
+    keys: &[VerifyingKey],
+) -> Result<ServedPacks, String> {
+    let Some(dir) = dir else {
+        if !dev {
+            return Err("TAMMA_BRAIN_PACK_DIR is required outside dev mode".into());
+        }
+        let mut packs = CompiledPack::embedded("reference").map_err(|e| e.to_string())?;
+        let active = packs.remove(0);
+        return Ok(ServedPacks {
+            active,
+            draining: packs,
+        });
+    };
+    let active = load_signed_pack_dir(dir, keys)
+        .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
+    // Published versions stay loadable: every embedded version of the same
+    // pack drains beside the signed one, so runs pinned before a restart or
+    // upgrade finish on their version.
+    let draining = embedded_companions(&active)?;
+    if active.needs_v1_companion() && !draining.iter().any(|p| !p.needs_v1_companion()) {
+        tracing::warn!(
+            pack = %active.version_tag,
+            "pack has v2-only workflows and no v1 companion; v1 clients get 'update required' for them"
+        );
+    }
+    Ok(ServedPacks { active, draining })
+}
+
+fn backend_from_env(
+    dev: bool,
+    cells: &CellDirectory,
+    pack_dir: Option<&Path>,
+    pack_keys: &[VerifyingKey],
+) -> Result<BackendChoice, String> {
     match var("TAMMA_BRAIN_BACKEND").as_deref() {
-        None | Some("pack") => Ok(BackendChoice::Pack),
+        None | Some("pack") => Ok(BackendChoice::Pack(Box::new(served_packs(
+            dev, pack_dir, pack_keys,
+        )?))),
         Some("elsa_cells") => {
             let desktop = cell_key("TAMMA_BRAIN_CELL_KEY_DESKTOP")?;
             let saas = cell_key("TAMMA_BRAIN_CELL_KEY_SAAS")?;
@@ -296,42 +349,11 @@ impl ServerConfig {
             None => return Err("TAMMA_BRAIN_WATERMARK_KEY is required outside dev mode".into()),
         };
 
-        let is_elsa_cells = var("TAMMA_BRAIN_BACKEND").as_deref() == Some("elsa_cells");
         let pack_keys = match var("TAMMA_BRAIN_PACK_PUBKEYS") {
             Some(list) => parse_pubkeys(&list).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
         let pack_dir = var("TAMMA_BRAIN_PACK_DIR").map(PathBuf::from);
-        // The embedded reference packs run the newest version (v2-only Lite
-        // flows) with every older one draining, so v1 clients (on 1.0.0) and
-        // runs pinned to older versions keep working. A signed `reference` pack with v2-only
-        // workflows gets the same v1 companion. Any other pack id has no public
-        // v1 counterpart: its v2-only workflows answer v1 clients with
-        // "update required", which is logged here.
-        let (initial_pack, draining_packs) = match &pack_dir {
-            Some(dir) => {
-                let pack = load_signed_pack_dir(dir, &pack_keys)
-                    .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
-                // Published versions stay loadable: every embedded version
-                // of the same pack drains beside the signed one, so runs
-                // pinned before a restart or upgrade finish on their version.
-                let draining = embedded_companions(&pack)?;
-                if pack.needs_v1_companion() && !draining.iter().any(|p| !p.needs_v1_companion()) {
-                    tracing::warn!(
-                        pack = %pack.version_tag,
-                        "pack has v2-only workflows and no v1 companion; v1 clients get 'update required' for them"
-                    );
-                }
-                (pack, draining)
-            }
-            None if dev || is_elsa_cells => {
-                let mut packs = CompiledPack::embedded("reference").map_err(|e| e.to_string())?;
-                let active = packs.remove(0);
-                (active, packs)
-            }
-            None => return Err("TAMMA_BRAIN_PACK_DIR is required outside dev mode".into()),
-        };
-
         let admin_token_sha256 =
             match var("TAMMA_BRAIN_ADMIN_TOKEN_SHA256") {
                 Some(h) => {
@@ -397,7 +419,7 @@ impl ServerConfig {
             }
             None => None,
         };
-        let backend = backend_from_env(dev, &cells)?;
+        let backend = backend_from_env(dev, &cells, pack_dir.as_deref(), &pack_keys)?;
 
         // Shared Redis stores when configured; otherwise per-process
         // defaults, correct only for a single replica.
@@ -437,8 +459,6 @@ impl ServerConfig {
                 seats,
                 devices,
                 device_bootstrap,
-                initial_pack,
-                draining_packs,
                 rate,
                 test_seat_rate,
                 anomaly: AnomalyConfig::default(),

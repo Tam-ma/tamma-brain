@@ -25,9 +25,18 @@ use crate::{
 /// Which workflow backend serves decisions.
 pub enum BackendChoice {
     /// In-process pack engine (default).
-    Pack,
-    /// Signed forwarding to pool-isolated .NET Elsa cells.
+    Pack(Box<ServedPacks>),
+    /// Signed forwarding to pool-isolated .NET Elsa cells. They have their
+    /// own flows, so the gateway has no packs.
     ElsaCells(Box<ElsaCellSettings>),
+}
+
+/// The packs the pack engine starts with.
+pub struct ServedPacks {
+    pub active: CompiledPack,
+    /// Older packs kept in `draining` state for in-flight runs and v1 clients
+    /// (e.g. `reference@1.0.0` while `reference@1.1.0` is active).
+    pub draining: Vec<CompiledPack>,
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -58,10 +67,6 @@ pub struct BrainSettings {
     pub devices: Arc<dyn DeviceRegistry>,
     /// How a seat's first device may enrol (`RequireCnf` in production).
     pub device_bootstrap: BootstrapPolicy,
-    pub initial_pack: CompiledPack,
-    /// Older packs kept in `draining` state for in-flight runs and v1 clients
-    /// (e.g. `reference@1.0.0` while `reference@1.1.0` is active).
-    pub draining_packs: Vec<CompiledPack>,
     pub rate: RateConfig,
     /// The stricter extra budget of an owner-made test seat
     /// ([`RateConfig::TEST_SEAT`] by default).
@@ -135,20 +140,23 @@ impl AppState {
     /// Build the state and spawn the audit flusher (requires a Tokio runtime).
     pub fn new(s: BrainSettings) -> (Self, tokio::task::JoinHandle<()>) {
         let now = (s.clock)();
-        let registry = Arc::new(PlaybookRegistry::with_draining(
-            s.initial_pack,
-            s.draining_packs,
-            now,
-        ));
+        let (packs, cells) = match s.backend {
+            BackendChoice::Pack(p) => (Some(*p), None),
+            BackendChoice::ElsaCells(c) => (None, Some(*c)),
+        };
+        let registry = Arc::new(match packs {
+            Some(p) => PlaybookRegistry::with_draining(p.active, p.draining, now),
+            None => PlaybookRegistry::empty(),
+        });
         let (audit, handle) =
             WriteBehindAuditor::spawn(s.audit_backend, 65_536, 512, Duration::from_millis(250));
         let engine = Arc::new(Engine::new(registry, s.tokens, s.watermark));
-        let backend: Arc<dyn WorkflowBackend> = match s.backend {
-            BackendChoice::Pack => Arc::new(PackEngineBackend::new(engine.clone())),
-            BackendChoice::ElsaCells(settings) => Arc::new(ElsaCellBackend::new(
+        let backend: Arc<dyn WorkflowBackend> = match cells {
+            None => Arc::new(PackEngineBackend::new(engine.clone())),
+            Some(settings) => Arc::new(ElsaCellBackend::new(
                 engine.clone(),
                 s.cells.clone(),
-                *settings,
+                settings,
             )),
         };
         let inner = Inner {

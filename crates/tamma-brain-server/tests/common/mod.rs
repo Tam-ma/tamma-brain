@@ -36,7 +36,7 @@ use tamma_brain_core::{
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
 use tamma_brain_server::{
     build_router,
-    state::{BackendChoice, ReadinessCheck},
+    state::{BackendChoice, ReadinessCheck, ServedPacks},
     AppState, BrainSettings,
 };
 use tower::ServiceExt;
@@ -95,7 +95,10 @@ impl Default for Options {
                 max_run_starts: 100_000,
                 ..AnomalyConfig::default()
             },
-            backend: BackendChoice::Pack,
+            backend: BackendChoice::Pack(Box::new(ServedPacks {
+                active: CompiledPack::reference().expect("reference pack"),
+                draining: CompiledPack::embedded("reference").expect("embedded")[1..].to_vec(),
+            })),
             cells: Arc::new(CellDirectory::default()),
             replica: None,
             redis: None,
@@ -190,8 +193,6 @@ impl Harness {
             seats: SeatVerifier::new("tamma-id", "tamma-brain", keys),
             devices,
             device_bootstrap: BootstrapPolicy::AllowFirstDevice,
-            initial_pack: CompiledPack::reference().expect("reference pack"),
-            draining_packs: CompiledPack::embedded("reference").expect("embedded")[1..].to_vec(),
             rate: opts.rate,
             test_seat_rate: opts.test_seat_rate,
             anomaly: opts.anomaly,

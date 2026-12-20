@@ -141,7 +141,7 @@ EOF
 
 ```sh
 cd /opt/tamma-brain
-mkdir -p packs build-info   # build-info: image digests for /version; place signed production pack here, or leave empty for reference pack in dev
+mkdir -p packs build-info   # build-info: image digests for /version; packs: only for TAMMA_BRAIN_BACKEND=pack
 docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
 docker compose -f docker-compose.cells.yml ps
 ```
@@ -395,7 +395,7 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
    cp terraform.tfvars.example prod.auto.tfvars  # git-ignored
    tofu init && tofu apply
    ```
-3. Create namespaces (`deploy/hetzner/k8s/namespace.yaml`), out-of-band Secrets (`redis-auth`, `gateway-secrets`, `postgres-desktop-auth`, `desktop-cell-secrets`, `postgres-saas-auth`, `saas-cell-secrets`, `tamma-packs` ConfigMap), then apply:
+3. Create namespaces (`deploy/hetzner/k8s/namespace.yaml`), out-of-band Secrets (`redis-auth`, `gateway-secrets`, `postgres-desktop-auth`, `desktop-cell-secrets`, `postgres-saas-auth`, `saas-cell-secrets`), then apply:
    ```sh
    kubectl apply -k deploy/hetzner/k8s
    kubectl -n tamma-edge rollout status deploy/gateway

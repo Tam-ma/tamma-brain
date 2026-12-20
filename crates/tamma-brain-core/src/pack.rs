@@ -1105,6 +1105,11 @@ impl PlaybookRegistry {
         }
     }
 
+    /// No packs: for a gateway whose cells run the workflows.
+    pub fn empty() -> Self {
+        Self::with_unrunnable(Vec::new(), Vec::new(), BTreeMap::new(), None, 0)
+    }
+
     /// Build a registry with `active` as the active pack and `draining`
     /// packs retained in `Draining` state for in-flight runs.
     pub fn with_draining(active: CompiledPack, draining: Vec<CompiledPack>, now_ms: u64) -> Self {
