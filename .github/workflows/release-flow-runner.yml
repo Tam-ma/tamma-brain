@@ -104,8 +104,14 @@ jobs:
             {"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
             {"os":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
           skipped=""
-          if ! git merge-base --is-ancestor "$WINDOWS" "$sha"; then
-            skipped=x86_64-pc-windows-msvc
+          if [ "$EVENT" = workflow_dispatch ]; then
+            rc=0
+            git merge-base --is-ancestor "$WINDOWS" "$sha" || rc=$?
+            case $rc in
+              0) ;;
+              1) skipped=x86_64-pc-windows-msvc ;;
+              *) echo "::error::cannot tell whether $sha has Windows support"; exit 1 ;;
+            esac
           fi
           matrix=$(jq -c --arg s "$skipped" 'map(select(.target != $s))' <<<"$systems")
           targets=$(jq -r 'map(.target) | join(" ")' <<<"$matrix")
@@ -216,6 +222,12 @@ jobs:
           "$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker" \
             --definition "$pack" --workflow sample-main >run.jsonl || { tail -3 run.jsonl; exit 1; }
           tail -1 run.jsonl | jq -e '.type == "run.finished" and .outcome == "succeeded"'
+      # A failed run may leave programs behind, which would hold the clean-up
+      # after the job until its time limit.
+      - name: Stop what the try-out left
+        if: always() && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: taskkill //F //T //IM workerd.exe || true
       # Published only with this mark: an archive that did not run is not.
       - name: Mark the archive as tried out
         run: mkdir ran && echo ok >"ran/${{ matrix.target }}"
