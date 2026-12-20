@@ -7,7 +7,8 @@ use axum::http::{Method, StatusCode};
 use common::*;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
-use tamma_brain_core::pack::{sign_bundle, sample::V1_0_0, sample::LATEST};
+use tamma_brain_core::pack::sign_bundle;
+use tamma_brain_core::sample;
 
 /// Reference pack re-versioned; `sample-main` gets workflow version `wf_version`
 /// and a recognisable change to its first stage title.
@@ -81,10 +82,7 @@ async fn in_flight_v1_completes_after_v2_publish_and_new_runs_get_v2() {
         let (k, r) = v1.step(&c, rec).await;
         assert_eq!(k, "execute");
         assert_eq!(r.body["decision"]["body"]["stage_id"], stage);
-        assert_eq!(
-            r.body["decision"]["body"]["pack_version"],
-            "sample@1.1.1"
-        );
+        assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.1.1");
         assert_eq!(r.body["decision"]["body"]["workflow_version"], "1.1.1");
     }
     let (k, r) = v1
@@ -139,10 +137,7 @@ async fn a_rollback_is_a_new_version_and_retire_rejects_stale_tokens() {
     // The 2.0.0 run finishes on 2.0.0.
     let (k, r) = v2.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "execute");
-    assert_eq!(
-        r.body["decision"]["body"]["pack_version"],
-        "sample@2.0.0"
-    );
+    assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@2.0.0");
 
     // Active versions cannot be retired.
     let r = h
@@ -287,10 +282,7 @@ async fn invalid_or_tampered_packs_never_affect_live_traffic() {
     assert_eq!(before, after);
     let (k, r) = live.step(&c, receipt(&["plan"])).await;
     assert_eq!(k, "execute");
-    assert_eq!(
-        r.body["decision"]["body"]["pack_version"],
-        "sample@1.1.1"
-    );
+    assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.1.1");
     assert_eq!(
         c.start_v2("sample-main").await.body["pack_version"],
         "sample@1.1.1"
@@ -324,10 +316,7 @@ async fn children_are_pinned_to_the_parent_pack() {
             .into(),
     };
     let (_, r) = cc.step(&c, receipt(&["patch"])).await;
-    assert_eq!(
-        r.body["decision"]["body"]["pack_version"],
-        "sample@1.0.0"
-    );
+    assert_eq!(r.body["decision"]["body"]["pack_version"], "sample@1.0.0");
 }
 
 #[tokio::test]

@@ -201,7 +201,7 @@ pub fn check(base: &[PackFile], head: &[PackFile], releases: &[Release]) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::pack::{sample::V1_1_1, sample::V1_1_0};
+    use tamma_brain_core::sample::{V1_0_0, V1_1_0, V1_1_1};
 
     use super::*;
 
@@ -219,15 +219,15 @@ mod tests {
     }
 
     #[test]
-    fn every_feature_the_shipped_packs_use_is_in_the_catalog() {
+    fn every_feature_the_sample_packs_use_is_in_the_catalog() {
         let known: BTreeMap<String, u32> = catalog::engine_features().into_iter().collect();
         let mut kinds = BTreeSet::new();
-        for (path, json) in tamma_brain_core::pack::EMBEDDED_PACKS {
+        for json in [V1_0_0, V1_1_0, V1_1_1] {
             let doc: Value = serde_json::from_str(json).expect("json");
             for w in doc["workflows"].as_array().expect("workflows") {
                 for f in features(w) {
                     // 1.0.0's plain git actions are not delivery actions.
-                    assert!(known.contains_key(&f), "{path}: {f}");
+                    assert!(known.contains_key(&f), "{f}");
                     kinds.insert(f.split(':').next().unwrap_or_default().to_string());
                 }
             }
@@ -245,9 +245,9 @@ mod tests {
     #[test]
     fn the_minimum_follows_the_features_used() {
         let wf = |j: &str| file(j).doc["workflows"][0].clone();
-        assert_eq!(min_engine(&wf(sample::V1_1_0)), 1);
+        assert_eq!(min_engine(&wf(V1_1_0)), 1);
         // 1.1.1 has a changelog (engine 2); no gateway was released on 2.
-        let w = wf(sample::V1_1_1);
+        let w = wf(V1_1_1);
         assert_eq!(minimum(&w, &releases()), (2, Version::new(0, 2, 0)));
         // Declaring requires is itself an engine 3 feature.
         assert_eq!(
@@ -261,10 +261,10 @@ mod tests {
 
     #[test]
     fn a_new_version_declares_enough_and_published_ones_are_left_alone() {
-        let base = vec![file(sample::V1_1_1)];
+        let base = vec![file(V1_1_1)];
         assert!(check(&base, &base, &releases()).is_empty());
         let with = |r: Option<Value>| {
-            let mut n = file(sample::V1_1_1);
+            let mut n = file(V1_1_1);
             n.doc["version"] = json!("1.1.2");
             n.doc["workflows"][0]["version"] = json!("1.1.2");
             if let Some(r) = r {

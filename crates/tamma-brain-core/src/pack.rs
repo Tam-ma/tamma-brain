@@ -1,14 +1,14 @@
 //! Playbook packs: definition format, compilation, registry and the signed
 //! external pack loader.
 //!
-//! A pack is authored as JSON (see `packs/reference/pack.json`) and compiled
+//! A pack is authored as JSON (see `tests/sample-packs/`) and compiled
 //! at load into immutable [`CompiledWorkflow`]s: stage transitions are resolved
 //! to indices, templates are pre-parsed, every reference and threshold is
 //! validated. Nothing is parsed on the request path.
 //!
-//! The in-repo reference pack is a realistic *example* for tests and local
-//! development. Production packs are mounted out-of-tree via
-//! `TAMMA_BRAIN_PACK_DIR` and must carry an Ed25519-signed manifest listing the
+//! No pack is built in. Lite reads its packs from the flow store
+//! ([`crate::flow_store`]). The gateway's pack backend loads one from
+//! `TAMMA_BRAIN_PACK_DIR`, which must carry an Ed25519-signed manifest listing the
 //! SHA-256 of every file.
 
 use std::{
@@ -455,13 +455,6 @@ impl CompiledPack {
         })
     }
 
-    /// The newest embedded reference pack.
-    /// The newest embedded reference pack: the same selection
-    /// [`CompiledPack::embedded`] makes active.
-    pub fn reference() -> CoreResult<Self> {
-        Ok(Self::embedded("reference")?.remove(0))
-    }
-
     /// The gateway this pack needs (`>=X.Y.Z`) if a playbook in it declares an
     /// engine above `engine_cap`.
     pub fn needs_above(&self, engine_cap: Option<u32>) -> Option<String> {
@@ -476,46 +469,6 @@ impl CompiledPack {
         }
         let gateway = reqs.into_iter().map(|(_, g)| g).max()?;
         Some(format!(">={gateway}"))
-    }
-
-    /// Every embedded pack version, compiled, newest first within a pack.
-    pub fn embedded_all() -> CoreResult<Vec<Self>> {
-        let mut packs = Vec::new();
-        for (path, json) in EMBEDDED_PACKS {
-            packs.push(
-                Self::compile(json, &|_| None)
-                    .map_err(|e| pack_err(format!("embedded {path}: {e}")))?,
-            );
-        }
-        packs.sort_by(|a, b| {
-            a.pack_id
-                .cmp(&b.pack_id)
-                .then_with(|| version_order(&b.version, &a.version))
-        });
-        Ok(packs)
-    }
-
-    /// Every embedded version of `pack_id`, newest first (published versions
-    /// stay loadable). Fails if any of them does not compile.
-    pub fn embedded(pack_id: &str) -> CoreResult<Vec<Self>> {
-        let mut packs = Vec::new();
-        for (path, json) in EMBEDDED_PACKS {
-            let p = Self::compile(json, &|_| None)
-                .map_err(|e| pack_err(format!("embedded {path}: {e}")))?;
-            if p.pack_id == pack_id {
-                packs.push(p);
-            }
-        }
-        packs.sort_by(|a, b| version_order(&b.version, &a.version));
-        if packs.is_empty() {
-            return Err(pack_err(format!("no embedded pack '{pack_id}'")));
-        }
-        Ok(packs)
-    }
-
-    /// The legacy embedded reference pack (`sample@1.0.0`), retained for in-flight runs.
-    pub fn reference_1_0() -> CoreResult<Self> {
-        Self::compile(sample::V1_0_0, &|_| None)
     }
 }
 
@@ -1144,14 +1097,6 @@ impl PlaybookRegistry {
         }
     }
 
-    /// Embedded default registry: the newest embedded `reference` version
-    /// active, every older one draining so runs pinned to them finish there.
-    pub fn reference_default(now_ms: u64) -> CoreResult<Self> {
-        let mut packs = CompiledPack::embedded("reference")?;
-        let active = packs.remove(0);
-        Ok(Self::with_draining(active, packs, now_ms))
-    }
-
     fn mutate<T>(&self, f: impl FnOnce(&mut RegistryState) -> CoreResult<T>) -> CoreResult<T> {
         let _guard = self
             .writer
@@ -1675,75 +1620,9 @@ pub fn sign_manifest(signer: &ed25519_dalek::SigningKey, manifest_bytes: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-
-    #[test]
-    fn reference_pack_compiles() {
-        let p = sample::latest().expect("reference pack");
-        // sample::LATEST names the newest embedded file; adding a pack
-        // version means moving it.
-        let named = CompiledPack::compile(sample::LATEST, &|_| None).expect("named");
-        assert_eq!(p.version_tag, named.version_tag);
-        // Tamma AI Lite carries the core coding flows only; fan-out playbooks
-        // (sample-fanout, sample-nested) are paid-only on Elsa.
-        let mut ids: Vec<&str> = p.workflows.keys().map(String::as_str).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["sample-quick", "sample-main"]);
-        for wf in p.workflows.values() {
-            assert_eq!(wf.min_protocol, 2, "{} must be v2-only", wf.workflow_id);
-            assert!(
-                !wf.stages.iter().any(|s| s.kind == StageKind::Fanout),
-                "{} must not fan out",
-                wf.workflow_id
-            );
-            let delivers: Vec<_> = wf
-                .stages
-                .iter()
-                .filter(|s| s.kind == StageKind::Deliver)
-                .collect();
-            assert!(
-                !delivers.is_empty(),
-                "{} has no deliver stage",
-                wf.workflow_id
-            );
-            // No dead ends: every deliver stage requests one action and routes
-            // a denial somewhere other than retry.
-            for d in delivers {
-                assert!(d.delivery_action.is_some());
-                assert_ne!(d.on_denied, Target::Retry);
-            }
-        }
-        // sample-main: push → open PR; a denial of either falls back to a
-        // local merge; a denied merge ends the run as `not_delivered`.
-        let itp = &p.workflows["sample-main"];
-        let idx = |id: &str| {
-            itp.stages
-                .iter()
-                .position(|s| s.stage_id == id)
-                .expect("stage") as u16
-        };
-        let stage = |id: &str| &itp.stages[idx(id) as usize];
-        assert_eq!(stage("review").on_pass, Target::Goto(idx("push")));
-        assert_eq!(stage("push").delivery_action, Some(DeliveryAction::Push));
-        assert_eq!(stage("push").on_pass, Target::Goto(idx("open_pr")));
-        assert_eq!(stage("push").on_denied, Target::Goto(idx("merge_local")));
-        assert_eq!(
-            stage("open_pr").delivery_action,
-            Some(DeliveryAction::OpenPullRequest)
-        );
-        assert_eq!(stage("open_pr").on_pass, Target::Complete);
-        assert_eq!(stage("open_pr").on_denied, Target::Goto(idx("merge_local")));
-        assert_eq!(
-            stage("merge_local").delivery_action,
-            Some(DeliveryAction::Merge)
-        );
-        assert_eq!(stage("merge_local").on_denied, Target::Complete);
-
-        // Legacy 1.0.0 still compiles for in-flight runs.
-        let p1 = sample::v1_0_0().expect("reference 1.0.0 pack");
-        assert_eq!(p1.version_tag, "sample@1.0.0");
-    }
 
     #[test]
     fn fanout_validation() {
@@ -1768,24 +1647,6 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
         .is_ok());
-        // Reference packs carry no fixed turn budgets (no turn limits from the
-        // start), except 1.1.0 as it was signed and shipped (1.1.1 drops them).
-        for pack_json in [sample::V1_0_0, sample::V1_1_1] {
-            let compiled = CompiledPack::compile(pack_json, &|_| None).expect("compile");
-            for wf in compiled.workflows.values() {
-                for stage in &wf.stages {
-                    for call in &stage.exact_calls {
-                        if let ExactCall::ProviderTurn { max_turns, .. } = call {
-                            assert_eq!(
-                                *max_turns, None,
-                                "reference pack stage {} should not fix max_turns",
-                                stage.stage_id
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Mutate the 1.0.0 pack (it still carries the fan-out and recursion flows).
@@ -1841,8 +1702,7 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
         v["pack_id"] = "acme".into();
         let acme = CompiledPack::compile(&v.to_string(), &|_| None).expect("acme");
-        let reg =
-            PlaybookRegistry::with_draining(sample::latest().expect("1.1"), vec![acme], 0);
+        let reg = PlaybookRegistry::with_draining(sample::latest().expect("1.1"), vec![acme], 0);
         assert!(matches!(
             reg.resolve_new_for_protocol("t", "sample-main", 1),
             Err(CoreError::UpdateRequired)
@@ -1862,9 +1722,7 @@ mod tests {
     #[test]
     fn lite_needs_a_v1_companion_but_1_0_does_not() {
         assert!(sample::latest().expect("1.1").needs_v1_companion());
-        assert!(!sample::v1_0_0()
-            .expect("1.0")
-            .needs_v1_companion());
+        assert!(!sample::v1_0_0().expect("1.0").needs_v1_companion());
     }
 
     #[test]
@@ -2042,10 +1900,7 @@ mod tests {
                 .version_tag,
             "sample@2.0.1"
         );
-        assert!(
-            reg.retire("sample@2.0.1").is_err(),
-            "cannot retire active"
-        );
+        assert!(reg.retire("sample@2.0.1").is_err(), "cannot retire active");
         // A newer canary does not block activating a version.
         reg.activate("sample@2.0.1").expect("already active");
 

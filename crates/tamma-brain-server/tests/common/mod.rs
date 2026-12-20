@@ -11,6 +11,7 @@ use std::{
         Arc,
     },
 };
+use tamma_brain_core::sample;
 
 use axum::{
     body::{to_bytes, Body},
@@ -27,7 +28,6 @@ use tamma_brain_core::{
     },
     cells::CellDirectory,
     limits::{AnomalyConfig, RateConfig},
-    pack::CompiledPack,
     store::{IdempotencyStore, InMemoryAuditBackend, InMemoryIdempotencyStore},
     token::TokenCodec,
     util::{b64e, sha256},
@@ -96,8 +96,8 @@ impl Default for Options {
                 ..AnomalyConfig::default()
             },
             backend: BackendChoice::Pack(Box::new(ServedPacks {
-                active: sample::latest().expect("reference pack"),
-                draining: CompiledPack::embedded("reference").expect("embedded")[1..].to_vec(),
+                active: sample::latest().expect("sample pack"),
+                draining: sample::all().expect("packs")[1..].to_vec(),
             })),
             cells: Arc::new(CellDirectory::default()),
             replica: None,

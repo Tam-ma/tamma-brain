@@ -8,6 +8,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use tamma_brain_core::sample;
 
 /// Records how it was called, and hangs at the command that holds `$2`.
 const FAKE: &str = r#"out=$1 stop=$2; shift 2
@@ -30,7 +31,8 @@ fn runner(out: &Path, stop: &str) -> Command {
     c.args(["-c", r#"umask 000; exec "$@""#, "sh"])
         .arg(env!("CARGO_BIN_EXE_tamma-brain-flows"))
         .args(["run", "dry-run", "--definition", "sample@1.1.1"])
-        .args(["--workflow", "sample-main", "--root", "../.."])
+        .args(["--workflow", "sample-main"])
+        .args(["--packs", "../tamma-brain-core/tests/sample-packs"])
         .arg("--worker")
         .arg(out)
         .arg("--wrangler")
@@ -135,7 +137,8 @@ fn a_gateway_that_fails_says_why_without_its_secrets() {
 fn what_cannot_run_is_one_error_line_and_exit_code_2() {
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"))
-            .args(["run", "dry-run", "--root", "../.."])
+            .args(["run", "dry-run"])
+            .args(["--packs", "../tamma-brain-core/tests/sample-packs"])
             .args(args)
             .output()
             .expect("run");
@@ -158,7 +161,7 @@ fn what_cannot_run_is_one_error_line_and_exit_code_2() {
         assert!(text.contains(says), "{text}");
     }
     let text = run(&pack);
-    assert!(text.contains("sample-quick, sample-main"), "{text}");
+    assert!(text.contains("sample-main, sample-quick"), "{text}");
     let text = run(&["--definition", "sample@9.9.9"]);
     assert!(text.contains("no such file or pack version"), "{text}");
     // Arguments that make no sense are an error line too.
@@ -169,7 +172,7 @@ fn what_cannot_run_is_one_error_line_and_exit_code_2() {
     // build cannot read.
     let tmp = tempfile::tempdir().expect("dir");
     let file = tmp.path().join("pack.json");
-    let pack = tamma_brain_core::sample::LATEST;
+    let pack = sample::LATEST;
     let mut v: serde_json::Value = serde_json::from_str(pack).expect("json");
     v["workflows"][0]["requires"] = serde_json::json!({"engine": ">=40", "gateway": ">=9.0.0"});
     v["workflows"][0]["from_the_future"] = true.into();

@@ -2,9 +2,9 @@
 //! another repository, run as the program itself.
 
 use std::{fs, path::Path, process::Command};
+use tamma_brain_core::sample;
 
 use serde_json::{json, Value};
-use tamma_brain_core::sample::V1_1_0;
 
 fn flows(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"))

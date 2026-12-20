@@ -138,10 +138,7 @@ async fn analytics_reports_live_counters_routes_packs_and_cells() {
     assert_eq!(snap.packs.total, 3);
     assert_eq!(snap.packs.active, 1);
     assert_eq!(snap.packs.draining, 2);
-    assert_eq!(
-        snap.packs.active_version.as_deref(),
-        Some("sample@1.1.1")
-    );
+    assert_eq!(snap.packs.active_version.as_deref(), Some("sample@1.1.1"));
 
     // Cell pool isolation summary.
     assert_eq!(snap.cells.total, 2);

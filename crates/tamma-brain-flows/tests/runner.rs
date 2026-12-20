@@ -5,13 +5,10 @@ use std::{
     collections::BTreeMap,
     sync::{mpsc, Arc},
 };
+use tamma_brain_core::sample;
 
 use serde_json::{json, Value};
-use tamma_brain_core::{
-    catalog::ENGINE_VERSION,
-    now_ms,
-    pack::{CompiledPack, sample::LATEST},
-};
+use tamma_brain_core::{catalog::ENGINE_VERSION, now_ms, pack::CompiledPack};
 use tamma_brain_flows::run::{
     gateway::{Gateway, Keys, Seat},
     replay::{compare, Recording},
@@ -154,13 +151,7 @@ fn script(stages: Value, waits: Value) -> Script {
 
 fn sandbox(flow: &str, stages: Value, waits: Value) -> Outcome {
     let s = script(stages, waits);
-    go(
-        sample::LATEST,
-        flow,
-        Mode::Sandbox,
-        s,
-        Control::default(),
-    )
+    go(sample::LATEST, flow, Mode::Sandbox, s, Control::default())
 }
 
 fn dry(control: Control) -> Outcome {

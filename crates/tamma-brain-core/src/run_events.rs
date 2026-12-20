@@ -305,15 +305,13 @@ fn decision_events(
 
 #[cfg(test)]
 mod flow_ref_tests {
+    use crate::sample;
     use std::sync::Arc;
 
     use tamma_brain_protocol::{IssueContext, StartRunRequest};
 
     use super::*;
-    use crate::{
-        auth::AuthContext, engine::Engine, pack::PlaybookRegistry, token::TokenCodec,
-        watermark::Watermarker,
-    };
+    use crate::{auth::AuthContext, engine::Engine, token::TokenCodec, watermark::Watermarker};
 
     #[test]
     fn every_event_carries_the_flow_and_version_its_run_is_pinned_to() {

@@ -145,11 +145,8 @@ pub fn check(dir: &Path, channel: &str, keys: &str) -> Result<Checked, String> {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
-    use tamma_brain_core::{
-        flow_store::build_store,
-        pack::{sample::V1_0_0, sample::V1_1_0},
-        util::b64e,
-    };
+    use tamma_brain_core::sample;
+    use tamma_brain_core::{flow_store::build_store, util::b64e};
 
     use super::*;
 
@@ -213,13 +210,10 @@ mod tests {
     #[test]
     fn an_older_version_that_stopped_loading_fails() {
         let old = r#"{"pack_id": "private-text"}"#.to_string();
-        let new = renamed("reference", "1.2.0");
-        let (tmp, keys) = folder(&[("reference", "1.1.0", old), ("reference", "1.2.0", new)]);
+        let new = renamed("sample", "1.2.0");
+        let (tmp, keys) = folder(&[("sample", "1.1.0", old), ("sample", "1.2.0", new)]);
         let e = check(tmp.path(), "staging", &keys).expect_err("1.1.0 is broken");
-        assert!(
-            e.contains("sample@1.1.0: this build cannot load it"),
-            "{e}"
-        );
+        assert!(e.contains("sample@1.1.0: this build cannot load it"), "{e}");
         assert!(!e.contains("private-text"), "{e}");
     }
 
@@ -252,13 +246,13 @@ mod tests {
         let keys = format!("k:{}", b64e(key.verifying_key().as_bytes()));
         let flows = [
             (
-                "reference",
+                "sample",
                 "1.0.0",
                 sample::V1_0_0.as_bytes(),
                 BTreeMap::new(),
             ),
             (
-                "reference",
+                "sample",
                 "1.1.0",
                 sample::V1_1_0.as_bytes(),
                 BTreeMap::new(),
@@ -275,18 +269,15 @@ mod tests {
         }
         let c = check(tmp.path(), "staging", &keys).expect("good");
         assert_eq!(
-            (c.status.seq, c.status.packs["reference"].as_str()),
+            (c.status.seq, c.status.packs["sample"].as_str()),
             (4, "1.1.0")
         );
-        assert!(c
-            .notes
-            .iter()
-            .any(|n| n.contains("sample@1.0.0 skipped")));
+        assert!(c.notes.iter().any(|n| n.contains("sample@1.0.0 skipped")));
 
         check(tmp.path(), "production", &keys).expect_err("no such channel");
         check(tmp.path(), "staging", worker_keys()).expect_err("another key");
         // Any listed file counts, also one no new run starts on.
-        put("flows/reference/1.0.0.json", b"{}");
+        put("flows/sample/1.0.0.json", b"{}");
         let e = check(tmp.path(), "staging", &keys).expect_err("changed");
         assert!(e.contains("sample@1.0.0"), "{e}");
     }

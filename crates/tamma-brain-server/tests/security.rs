@@ -272,7 +272,7 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Expired after the step TTL (2 h in the reference pack).
+    // Expired after the step TTL (2 h in the sample pack).
     h.advance(2 * 3600 * 1000 + 1);
     let fresh = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
     let mut c2 = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);

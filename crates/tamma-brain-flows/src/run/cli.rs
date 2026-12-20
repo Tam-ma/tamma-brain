@@ -23,7 +23,7 @@ use super::{
     script::{stages_named, Script},
     stage_list, Control, Mode, Options, Stop, DEFAULT_MAX_STEPS,
 };
-use crate::{release, requires, source_pack_files};
+use crate::{folder_pack_files, release, requires};
 
 pub const USAGE: &str = "usage:
   tamma-brain-flows run dry-run --definition <pack.json | pack_id@version> [--workflow <id>] [options]
@@ -38,7 +38,8 @@ options:
   --max-steps <N>         stop after N steps (default 500)
   --worker <dir>          the built Lite Worker (default crates/tamma-brain-lite-worker/build)
   --wrangler <command>    default: npx --yes wrangler@4.169.1
-  --root <dir>            the repository (default .)";
+  --packs <dir>           where <pack_id@version> is looked up: <dir>/<pack id>/<version>.json
+  --root <dir>            this repository, for the built Worker (default .)";
 
 /// The recording and the replay differ.
 pub const EXIT_DIFFERENT: u8 = 1;
@@ -61,6 +62,7 @@ struct Args {
     max_steps: Option<u32>,
     worker: Option<PathBuf>,
     wrangler: Option<String>,
+    packs: Option<PathBuf>,
     root: Option<PathBuf>,
 }
 
@@ -85,6 +87,7 @@ fn parse(args: &[String]) -> Option<(Mode, Args)> {
                     "--max-steps" => a.max_steps = Some(v.parse().ok()?),
                     "--worker" => a.worker = Some(v.into()),
                     "--wrangler" => a.wrangler = Some(v),
+                    "--packs" => a.packs = Some(v.into()),
                     "--root" => a.root = Some(v.into()),
                     _ => return None,
                 }
@@ -106,19 +109,28 @@ fn read(p: &Path) -> Result<String, Stop> {
     std::fs::read_to_string(p).map_err(|e| usage(format!("{}: {e}", p.display())))
 }
 
-/// A pack file, or a version in the repository (`pack_id@version`).
+/// A pack file, or a version in the folder `packs` (`pack_id@version`).
 /// What it needs is checked before the rest: a pack for a newer engine may
 /// hold fields this one cannot read.
-fn definition(root: &Path, spec: &str, engine: u32) -> Result<(String, CompiledPack), Stop> {
+fn definition(
+    packs: Option<&Path>,
+    spec: &str,
+    engine: u32,
+) -> Result<(String, CompiledPack), Stop> {
     let text = if Path::new(spec).is_file() {
         read(Path::new(spec))?
     } else {
-        let packs = source_pack_files(root).map_err(usage)?;
+        let dir = packs.ok_or_else(|| {
+            usage(format!(
+                "{spec}: no such file; for a version, name its folder with --packs"
+            ))
+        })?;
+        let packs = folder_pack_files(dir).map_err(usage)?;
         let found = packs.iter().find(|p| p.tag() == spec);
         let p = found.ok_or_else(|| usage(format!("{spec}: no such file or pack version")))?;
         p.doc.to_string()
     };
-    let (min_engine, min_gateway) = needs(root, &text)?;
+    let (min_engine, min_gateway) = needs(&text)?;
     if min_engine > engine || Version::parse(GATEWAY_VERSION).is_some_and(|v| min_gateway > v) {
         return Err(Stop::NeedsGateway {
             tag: spec.into(),
@@ -154,9 +166,9 @@ fn workflow(pack: &CompiledPack, named: Option<&str>) -> Result<String, Stop> {
 
 /// What the pack needs: the highest of what its playbooks declare and what
 /// their content uses. One pack is served or refused as a whole.
-fn needs(root: &Path, text: &str) -> Result<(u32, Version), Stop> {
+fn needs(text: &str) -> Result<(u32, Version), Stop> {
     let doc: Value = serde_json::from_str(text).map_err(|e| usage(e.to_string()))?;
-    let releases = release::releases(root).map_err(usage)?;
+    let releases = release::built_in().map_err(usage)?;
     let mut out = (1, Version::new(0, 0, 0));
     for w in doc["workflows"].as_array().into_iter().flatten() {
         let (e, g) = requires::minimum(w, &releases);
@@ -266,7 +278,7 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let recorded_tag = recording.as_ref().and_then(|r| r.pack_version.clone());
     let spec = a.definition.clone().or_else(|| recorded_tag.clone());
     let spec = spec.ok_or_else(|| usage("the recording names no version; pass --definition"))?;
-    let (text, pack) = definition(&root, &spec, engine)?;
+    let (text, pack) = definition(a.packs.as_deref(), &spec, engine)?;
     let recorded_flow = recording.as_ref().map(|r| r.runs[0].flow_id.clone());
     let named = a
         .workflow
@@ -289,9 +301,10 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let script = match (&a.receipts, &recording) {
         (Some(p), _) => Script::parse(&read(p)?, &pack).map_err(usage)?,
         (None, Some(rec)) => {
-            // Read the events with the version they were recorded on, if the
-            // repository has it.
-            let own = recorded_tag.and_then(|t| definition(&root, &t, ENGINE_VERSION).ok());
+            // Read the events with the version they were recorded on, if it is
+            // in the folder.
+            let own =
+                recorded_tag.and_then(|t| definition(a.packs.as_deref(), &t, ENGINE_VERSION).ok());
             let answers = rec.answers(own.as_ref().map_or(&pack, |(_, p)| p));
             unsure = answers.unsure;
             answers.script

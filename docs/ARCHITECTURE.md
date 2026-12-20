@@ -78,7 +78,7 @@ tag survives reordering and whitespace changes and contains no invisible charact
 
 ## Packs & versioning
 
-* Authoring format: `crates/tamma-brain-core/packs/reference/pack.json` (example only).
+* Authoring format: see [`FLOWS.md`](FLOWS.md); no pack is in this repository.
 * Signed packs: `manifest.json` (`format`, `pack_id`, `version`, `entry`, file SHA-256s)
   + `manifest.sig` (Ed25519 over `"tamma-brain-pack-manifest:v1\n" ‖ manifest bytes`).
 * Validation before swap: signature → paths → digests → unlisted files → full compile
@@ -93,9 +93,9 @@ tag survives reordering and whitespace changes and contains no invisible charact
 
 ## Tamma AI Lite (pack backend)
 
-Lite is the free tier. It serves the public reference pack: `reference@1.1.0` is active
-and carries only `issue-to-pr` and `bugfix-fast`, both `min_protocol: 2`.
-`reference@1.0.0` stays loaded as draining so v1 clients keep working on it.
+Lite is the free tier. It serves the packs of its flow store
+([`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)), protocol v2 only: `issue-to-pr` and
+`bugfix-fast` today.
 
 * **Delivery is a set of requested actions, not a mode.** A `deliver` stage requests
   exactly one git action (`push`, `open_pull_request` or `merge`). The Desktop allows,

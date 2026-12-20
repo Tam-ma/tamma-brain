@@ -1,6 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
+use tamma_brain_core::sample;
 
 use super::*;
 
@@ -18,31 +19,21 @@ fn checked_in_schema_and_catalog_are_current() {
 }
 
 #[test]
-fn every_shipped_pack_validates() {
-    let packs = shipped_packs(&repo_root()).expect("packs");
-    let origins: Vec<&str> = packs.iter().map(|p| p.origin.as_str()).collect();
-    assert!(
-        origins.iter().any(|o| o.ends_with("pack-1.1.0.json")),
-        "{origins:?}"
-    );
-    assert!(
-        origins.iter().any(|o| o.contains("bundle.json#")),
-        "{origins:?}"
-    );
-    for p in &packs {
-        let issues = validate(p);
-        assert!(issues.is_empty(), "{}: {issues:?}", p.origin);
+fn the_sample_packs_validate() {
+    for json in [sample::V1_0_0, sample::V1_1_0, sample::V1_1_1] {
+        let issues = validate(&PackText::new("sample", json));
+        assert!(issues.is_empty(), "{issues:?}");
     }
 }
 
-fn pack_with(stage_patch: &str) -> ShippedPack {
-    let base = tamma_brain_core::sample::V1_1_0;
+fn pack_with(stage_patch: &str) -> PackText {
+    let base = sample::V1_1_0;
     let mut v: Value = serde_json::from_str(base).expect("json");
     let patch: Value = serde_json::from_str(stage_patch).expect("patch");
     for (k, val) in patch.as_object().expect("object") {
         v["workflows"][0]["stages"][0][k] = val.clone();
     }
-    ShippedPack::source("test", v.to_string())
+    PackText::new("test", v.to_string())
 }
 
 #[test]
@@ -78,23 +69,17 @@ fn compile_errors_the_schema_cannot_see_are_reported() {
 
 #[test]
 fn unparseable_text_is_one_parse_issue() {
-    let issues = validate(&ShippedPack::source("x", "{"));
+    let issues = validate(&PackText::new("x", "{"));
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].code, "parse");
 }
 
 #[test]
-fn discovery_fails_when_the_pack_folders_are_missing() {
-    let err = shipped_packs(Path::new("/nonexistent-tamma-flows-root")).expect_err("no packs");
-    assert!(err.contains("tamma-brain-core/packs"), "{err}");
-}
-
-#[test]
 fn the_schema_rejects_unknown_keys_in_enum_keyed_maps() {
-    let base = tamma_brain_core::sample::V1_1_0;
+    let base = sample::V1_1_0;
     let mut v: Value = serde_json::from_str(base).expect("json");
     v["orc"]["role_providers"]["astronaut"] = serde_json::json!(["x"]);
-    let issues = validate(&ShippedPack::source("t", v.to_string()));
+    let issues = validate(&PackText::new("t", v.to_string()));
     assert!(
         issues
             .iter()
@@ -110,115 +95,4 @@ fn the_schema_rejects_unknown_keys_in_enum_keyed_maps() {
                 .starts_with("/workflows/0/stages/0/requires/document_aliases")),
         "{issues:?}"
     );
-}
-
-mod bundles {
-    use std::collections::BTreeMap;
-
-    use ed25519_dalek::SigningKey;
-    use serde_json::Value;
-    use tamma_brain_core::{pack::sign_bundle, util::b64d};
-
-    use super::super::*;
-
-    fn bundle(pack: &str, extra: &[(&str, &str)]) -> ShippedPack {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
-        let mut files = vec![("pack.json".to_string(), pack.as_bytes().to_vec())];
-        files.extend(
-            extra
-                .iter()
-                .map(|(p, b)| (p.to_string(), b.as_bytes().to_vec())),
-        );
-        let b = sign_bundle(&key, "pack.json", &files).expect("bundle");
-        let manifest = b64d(&b.manifest).expect("manifest");
-        let files: BTreeMap<String, Vec<u8>> = b
-            .files
-            .iter()
-            .map(|(k, v)| (k.clone(), b64d(v).expect("file")))
-            .collect();
-        ShippedPack {
-            origin: "bundle".into(),
-            json: pack.into(),
-            bundle: Some(BundleParts { manifest, files }),
-        }
-    }
-
-    fn compile_issue(p: &ShippedPack) -> String {
-        validate(p)
-            .into_iter()
-            .find(|i| i.code == "compile")
-            .map(|i| i.message)
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn a_good_lite_bundle_passes() {
-        let p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
-        assert!(validate(&p).is_empty(), "{:?}", validate(&p));
-    }
-
-    #[test]
-    fn a_file_the_manifest_does_not_list_fails() {
-        let mut p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
-        if let Some(b) = p.bundle.as_mut() {
-            b.files.insert("extra.md".into(), b"hi".to_vec());
-        }
-        assert!(
-            compile_issue(&p).contains("not listed"),
-            "{:?}",
-            validate(&p)
-        );
-    }
-
-    #[test]
-    fn a_manifest_naming_another_version_fails() {
-        let mut p = bundle(tamma_brain_core::sample::V1_1_0, &[]);
-        if let Some(b) = p.bundle.as_mut() {
-            let mut m: Value = serde_json::from_slice(&b.manifest).expect("manifest");
-            m["version"] = "9.9.9".into();
-            b.manifest = serde_json::to_vec(&m).expect("json");
-        }
-        assert!(
-            compile_issue(&p).contains("does not match"),
-            "{:?}",
-            validate(&p)
-        );
-    }
-
-    #[test]
-    fn a_workflow_serving_protocol_v1_fails_in_a_lite_bundle() {
-        // sample@1.0.0 serves protocol v1; Lite refuses it.
-        let p = bundle(tamma_brain_core::sample::V1_0_0, &[]);
-        assert!(compile_issue(&p).contains("v2 only"), "{:?}", validate(&p));
-        // The same pack as a plain source file is fine.
-        let s = ShippedPack::source("src", tamma_brain_core::sample::V1_0_0);
-        assert!(validate(&s).is_empty());
-    }
-}
-
-#[test]
-fn a_shipped_bundle_cannot_change_or_go() {
-    let base = bundle_files(&repo_root()).expect("bundles");
-    assert!(!base.is_empty());
-    let (path, bytes) = base.iter().next().expect("one");
-    assert!(bundle_changes(&base, &base).is_empty());
-    let mut changed = base.clone();
-    let mut edited = bytes.clone();
-    edited.push(b'\n');
-    changed.insert(path.clone(), edited);
-    let f = bundle_changes(&base, &changed);
-    assert_eq!(
-        f.iter().map(|x| x.code).collect::<Vec<_>>(),
-        ["bundle-mutated"]
-    );
-    let mut gone = base.clone();
-    gone.remove(path);
-    let f = bundle_changes(&base, &gone);
-    assert_eq!(
-        f.iter().map(|x| x.code).collect::<Vec<_>>(),
-        ["bundle-removed"]
-    );
-    // The record is the base's bundles, by pack version.
-    let record = shipped_record(&base).expect("record");
-    assert!(record.contains_key("sample@1.1.0"));
 }

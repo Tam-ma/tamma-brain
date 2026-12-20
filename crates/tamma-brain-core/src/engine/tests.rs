@@ -1,3 +1,4 @@
+use crate::sample;
 use std::sync::Arc;
 
 use tamma_brain_protocol::{
@@ -6,7 +7,7 @@ use tamma_brain_protocol::{
 };
 
 use super::*;
-use crate::pack::{CompiledPack, sample::LATEST};
+use crate::pack::CompiledPack;
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -450,7 +451,7 @@ fn parent_spawns_children_and_fans_in() {
         assert_eq!(c.depth, 1);
         assert_eq!(c.workflow_id, "sample-part");
         assert_eq!(c.directive.pack_version, "sample@1.0.0");
-        assert!(c.directive.compiled_brief.contains("track"));
+        assert!(c.directive.compiled_brief.contains("sample part"));
         let cc = e
             .open_bound(&auth(), &c.child_run_token, NOW)
             .expect("child");
@@ -587,8 +588,7 @@ fn recursion_respects_max_depth() {
 #[test]
 fn depth_limit_without_redirect_halts() {
     // A pack whose recursive fan-out halts at the bound.
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_0_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
     let wfs = v["workflows"].as_array_mut().expect("arr");
     let rd = wfs
         .iter_mut()
@@ -1413,10 +1413,7 @@ fn missing_review_approved_waits_with_explicit_unknown_reason() {
 fn in_flight_reference_1_0_completes_while_1_1_is_active() {
     // Start a run while 1.0.0 is active, then publish 1.1.0; the 1.0.0 run
     // finishes cleanly even when Planner emits Plan for clarify!
-    let reg = Arc::new(PlaybookRegistry::new(
-        sample::v1_0_0().expect("1.0"),
-        NOW,
-    ));
+    let reg = Arc::new(PlaybookRegistry::new(sample::v1_0_0().expect("1.0"), NOW));
     let e = Engine::new(
         reg.clone(),
         TokenCodec::generate(1),
@@ -1426,13 +1423,8 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
     assert_eq!(resp_1_0.pack_version, "sample@1.0.0");
 
     // Publish 1.1.0 as active (1.0.0 becomes draining).
-    reg.publish(
-        sample::latest().expect("1.1"),
-        false,
-        vec![],
-        NOW + 1,
-    )
-    .expect("publish 1.1");
+    reg.publish(sample::latest().expect("1.1"), false, vec![], NOW + 1)
+        .expect("publish 1.1");
 
     // New v2 run gets 1.1.0; new v1 run pins to 1.0.0.
     let (_, resp_1_1) = start_with(&e, "sample-main", Some("v2"));
@@ -1552,8 +1544,7 @@ fn failing_delivery_offers_the_fallback_and_ends_not_delivered() {
 
 #[test]
 fn use_fallback_is_not_offered_when_the_denied_route_escalates() {
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_1_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
@@ -1615,8 +1606,7 @@ fn repeated_failed_open_pull_request_reaches_local_merge_fallback() {
 
 #[test]
 fn non_terminal_on_exhausted_goto_recovery_is_followed() {
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_1_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
@@ -1649,8 +1639,7 @@ fn non_terminal_on_exhausted_goto_recovery_is_followed() {
 
 #[test]
 fn max_retries_zero_with_on_exhausted_goto_follows_recovery_immediately() {
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_1_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
     let wf = v["workflows"]
         .as_array_mut()
         .expect("wfs")
@@ -1956,8 +1945,7 @@ fn bugfix_fast_works_until_done_past_steps_loops_retries_and_time() {
 fn legacy_signed_1_1_0_pack_limits_still_work_until_done_and_cancel_cleanly() {
     // Mirrors the already-signed production R2 sample@1.1.0 bundle, which
     // still carries finite numeric caps in its signed JSON.
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_1_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_1_0).expect("json");
     for wf in v["workflows"].as_array_mut().expect("wfs") {
         wf["limits"]["max_total_steps"] = 20.into();
         wf["limits"]["max_loops"] = 2.into();
@@ -2218,13 +2206,27 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         McpTool {},
     }
 
-    let e = engine();
+    // The budgets old clients still get are kept by workflow id.
+    let live_id = |json: &str| {
+        let json = json.replace("\"sample-main\"", "\"issue-to-pr\"");
+        CompiledPack::compile(&json, &|_| None).expect("pack")
+    };
+    let old = vec![live_id(sample::V1_0_0)];
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::with_draining(
+            live_id(sample::LATEST),
+            old,
+            NOW,
+        )),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
     // 1) Old client (no `optional_max_turns` capability) on v2 Lite pack:
     let old_start = e
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "sample-main".into(),
+                workflow_id: "issue-to-pr".into(),
                 issue: IssueContext {
                     title: "Old client".into(),
                     summary: "Check compat".into(),
@@ -2247,7 +2249,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
-        "old client on Lite sample-main/clarify must receive pre-change budget (40)"
+        "old client on Lite issue-to-pr/clarify must receive pre-change budget (40)"
     );
     // In-flight token from that old client advancing through `plan` (40) -> `implement` (60) ->
     // `verify` (20) -> `review` (30) receives every exact pre-change Lite pack budget:
@@ -2278,7 +2280,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old_plan
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 40, .. })),
-        "old client on Lite sample-main/plan must receive pre-change budget (40)"
+        "old client on Lite issue-to-pr/plan must receive pre-change budget (40)"
     );
     let old_plan_claims = e
         .open_bound(&auth(), &old_next.response.run_token, NOW + 3)
@@ -2306,7 +2308,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         decoded_old_impl
             .iter()
             .any(|c| matches!(c, StrictLegacyExactCall::ProviderTurn { max_turns: 60, .. })),
-        "old client on Lite sample-main/implement must receive pre-change budget (60)"
+        "old client on Lite issue-to-pr/implement must receive pre-change budget (60)"
     );
     let old_impl_claims = e
         .open_bound(&auth(), &old_impl.response.run_token, NOW + 5)
@@ -2335,7 +2337,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 ..
             }
         )),
-        "old client on Lite sample-main/verify must receive pre-change budget (20)"
+        "old client on Lite issue-to-pr/verify must receive pre-change budget (20)"
     );
     let old_verify_claims = e
         .open_bound(&auth(), &old_verify.response.run_token, NOW + 7)
@@ -2364,22 +2366,22 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
                 ..
             }
         )),
-        "old client on Lite sample-main/review must receive pre-change budget (30)"
+        "old client on Lite issue-to-pr/review must receive pre-change budget (30)"
     );
 
     // Regression fixture covering every pre-change Lite pack stage and Full Brain cell directive
     // (including multi-call `desktop-issue-cycle/accept` tester=24 + reviewer=12).
     let expected_legacy: &[(&str, &str, Role, usize, u16)] = &[
         // Lite packs (pack.json & pack-1.1.0.json)
-        ("sample-main", "clarify", Role::Planner, 0, 40),
-        ("sample-main", "plan", Role::Planner, 0, 40),
-        ("sample-main", "implement", Role::Implementer, 0, 60),
-        ("sample-main", "verify", Role::Tester, 0, 20),
-        ("sample-main", "repair", Role::Repairer, 0, 40),
-        ("sample-main", "review", Role::Reviewer, 0, 30),
-        ("sample-quick", "reproduce", Role::Tester, 0, 40),
-        ("sample-quick", "fix", Role::Repairer, 0, 40),
-        ("sample-quick", "check", Role::Tester, 0, 40),
+        ("issue-to-pr", "clarify", Role::Planner, 0, 40),
+        ("issue-to-pr", "plan", Role::Planner, 0, 40),
+        ("issue-to-pr", "implement", Role::Implementer, 0, 60),
+        ("issue-to-pr", "verify", Role::Tester, 0, 20),
+        ("issue-to-pr", "repair", Role::Repairer, 0, 40),
+        ("issue-to-pr", "review", Role::Reviewer, 0, 30),
+        ("bugfix-fast", "reproduce", Role::Tester, 0, 40),
+        ("bugfix-fast", "fix", Role::Repairer, 0, 40),
+        ("bugfix-fast", "check", Role::Tester, 0, 40),
         ("sample-fanout", "plan", Role::Planner, 0, 40),
         ("sample-fanout", "delegate", Role::Orchestrator, 0, 40),
         ("sample-fanout", "integrate", Role::Implementer, 0, 40),
@@ -2533,7 +2535,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "sample-main".into(),
+                workflow_id: "issue-to-pr".into(),
                 issue: IssueContext {
                     title: "New v1 client".into(),
                     summary: "No cap on plain v1 start".into(),
@@ -2565,7 +2567,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
         .start_run(
             &auth(),
             &StartRunRequest {
-                workflow_id: "sample-main".into(),
+                workflow_id: "issue-to-pr".into(),
                 issue: IssueContext {
                     title: "New client".into(),
                     summary: "No cap".into(),
@@ -2626,8 +2628,7 @@ fn mixed_version_optional_max_turns_preserves_old_clients_and_in_flight_runs() {
 fn fanout_events_name_each_child_by_its_own_flow() {
     // Parent and child at different workflow versions, so a child stamped
     // with its parent's flow would show.
-    let mut v: serde_json::Value =
-        serde_json::from_str(crate::sample::V1_0_0).expect("json");
+    let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
     v["version"] = "1.4.0".into();
     for w in v["workflows"].as_array_mut().expect("workflows") {
         match w["workflow_id"].as_str() {
@@ -2662,12 +2663,7 @@ fn fanout_events_name_each_child_by_its_own_flow() {
     for (run_id, ev) in &evs {
         assert_eq!(ev.pack_version.as_deref(), Some("sample@1.4.0"));
         if *run_id == resp.run_id {
-            assert_eq!(
-                ev.flow_id.as_deref(),
-                Some("sample-fanout"),
-                "{}",
-                ev.kind
-            );
+            assert_eq!(ev.flow_id.as_deref(), Some("sample-fanout"), "{}", ev.kind);
             assert_eq!(ev.flow_version.as_deref(), Some("1.2.0"));
         } else {
             assert!(children.contains(run_id), "unknown run {run_id}");

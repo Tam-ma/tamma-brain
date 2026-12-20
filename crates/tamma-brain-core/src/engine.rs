@@ -1517,7 +1517,7 @@ pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
 /// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
 /// Desktop clients that require an integer `max_turns` field on `ExactCall::ProviderTurn`.
 ///
-/// Generated directly from the pre-change Lite reference packs (`pack.json` / `pack-1.1.0.json`)
+/// Generated directly from the pre-change Lite packs (`reference` 1.0.0 and 1.1.0)
 /// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
 /// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
 /// `DesktopReviewSettle`). The Elsa rows were checked against Tam-ma/tamma at `50fce92c^`
@@ -1532,7 +1532,7 @@ pub fn legacy_max_turns_for_call(
     let wf = workflow_id.trim().to_ascii_lowercase();
     let st = stage_id.trim().to_ascii_lowercase();
     match (wf.as_str(), st.as_str()) {
-        // Lite reference packs (`pack.json` and `pack-1.1.0.json`)
+        // Lite packs (`reference` 1.0.0 and 1.1.0)
         ("issue-to-pr", "implement") => 60,
         ("issue-to-pr", "verify") => 20,
         ("issue-to-pr", "review") => 30,

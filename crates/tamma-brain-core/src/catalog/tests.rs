@@ -1,3 +1,4 @@
+use crate::sample;
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
@@ -311,10 +312,7 @@ fn the_catalog_describes_the_reference_packs() {
         .iter()
         .filter_map(|k| k["id"].as_str())
         .collect();
-    for p in [
-        crate::sample::V1_0_0,
-        crate::sample::V1_1_0,
-    ] {
+    for p in [sample::V1_0_0, sample::V1_1_0] {
         let doc: PackDocument = serde_json::from_str(p).expect("pack");
         for w in &doc.workflows {
             for s in &w.stages {

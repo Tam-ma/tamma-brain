@@ -298,14 +298,7 @@ fn workflow_json<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
 }
 
 /// Check `head` against `base` (both every pack file of their tree).
-/// `shipped` holds the pack inside each signed bundle, by `pack_id@version`:
-/// where one exists it is the record of what was published, so the head
-/// must match it even if the base had drifted from it.
-pub fn check(
-    base: &[PackFile],
-    head: &[PackFile],
-    shipped: &BTreeMap<String, Value>,
-) -> Vec<Finding> {
+pub fn check(base: &[PackFile], head: &[PackFile]) -> Vec<Finding> {
     let mut out = Vec::new();
     let finding = |code, pack: &str, workflow: Option<&str>, message: String| Finding {
         code,
@@ -317,15 +310,7 @@ pub fn check(
     // Published versions are immutable and stay.
     let base_tags: BTreeMap<String, &PackFile> = base.iter().map(|f| (f.tag(), f)).collect();
     let head_tags: BTreeMap<String, &PackFile> = head.iter().map(|f| (f.tag(), f)).collect();
-    let published: BTreeSet<&String> = base_tags.keys().chain(shipped.keys()).collect();
-    for tag in published {
-        let record = shipped
-            .get(tag)
-            .map(|v| (v, "the signed bundle"))
-            .or_else(|| base_tags.get(tag).map(|b| (&b.doc, "the base branch")));
-        let Some((record, from)) = record else {
-            continue;
-        };
+    for (tag, published) in &base_tags {
         match head_tags.get(tag) {
             None => out.push(finding(
                 "removed",
@@ -333,12 +318,12 @@ pub fn check(
                 None,
                 "published version removed; published versions stay loadable".into(),
             )),
-            Some(h) if h.doc != *record => out.push(finding(
+            Some(h) if h.doc != published.doc => out.push(finding(
                 "mutated",
                 tag,
                 None,
                 format!(
-                    "{} differs from {from}; publish a change as a new version",
+                    "{} differs from the base branch; publish a change as a new version",
                     h.origin
                 ),
             )),
@@ -792,7 +777,7 @@ pub fn rollback(
             origin: "rollback".into(),
             doc: doc.clone(),
         });
-        let findings = check(head, &after, &BTreeMap::new());
+        let findings = check(head, &after);
         if findings.is_empty() {
             return Ok(doc);
         }

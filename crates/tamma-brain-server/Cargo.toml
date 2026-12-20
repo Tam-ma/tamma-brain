@@ -36,6 +36,7 @@ uuid.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 # Test-only RSA key generation and JWT verification for the fake GitHub.
 rsa = { version = "0.9", features = ["sha2"] }
 tamma-brain-redis = { workspace = true, features = ["mock"] }

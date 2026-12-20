@@ -272,7 +272,8 @@ pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::{catalog::outcome_name, engine::classify, sample::LATEST};
+    use tamma_brain_core::sample;
+    use tamma_brain_core::{catalog::outcome_name, engine::classify};
 
     use super::*;
 

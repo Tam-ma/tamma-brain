@@ -35,6 +35,8 @@ default = ["runtime"]
 # Tokio-backed pieces (the write-behind audit pipeline). Off for the
 # Cloudflare Worker build (wasm32), which has no tokio runtime.
 runtime = ["dep:tokio"]
+# The made-up packs of `sample`. Only for tests: dev-dependencies turn it on.
+sample-packs = []
 
 # wasm32 (Cloudflare Workers): randomness comes from the JS crypto API.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

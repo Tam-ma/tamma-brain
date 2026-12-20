@@ -7,11 +7,11 @@ use crate::{
 };
 
 /// `sample@1.0.0`: serves protocol v1, and has the flows with sub-flows.
-pub const V1_0_0: &str = include_str!("../tests/sample-packs/1.0.0.json");
+pub const V1_0_0: &str = include_str!("../tests/sample-packs/sample/1.0.0.json");
 /// `sample@1.1.0`: v2 only, with delivery steps and fixed turn budgets.
-pub const V1_1_0: &str = include_str!("../tests/sample-packs/1.1.0.json");
+pub const V1_1_0: &str = include_str!("../tests/sample-packs/sample/1.1.0.json");
 /// `sample@1.1.1`: 1.1.0 without the budgets.
-pub const V1_1_1: &str = include_str!("../tests/sample-packs/1.1.1.json");
+pub const V1_1_1: &str = include_str!("../tests/sample-packs/sample/1.1.1.json");
 /// The newest version.
 pub const LATEST: &str = V1_1_1;
 

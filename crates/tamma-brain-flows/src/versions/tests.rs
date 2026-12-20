@@ -1,7 +1,5 @@
 use serde_json::{json, Value};
-use tamma_brain_core::pack::{
-    sample::V1_0_0, sample::V1_1_1, sample::V1_1_0,
-};
+use tamma_brain_core::sample::{V1_0_0, V1_1_0, V1_1_1};
 
 use super::*;
 
@@ -13,13 +11,13 @@ fn file(json: &str) -> PackFile {
 }
 
 fn published() -> Vec<PackFile> {
-    vec![file(sample::V1_0_0), file(sample::V1_1_0)]
+    vec![file(V1_0_0), file(V1_1_0)]
 }
 
 /// 1.1.1 republished as `version`, with `f` applied to the first workflow
 /// (version set to `wf_version`, a fresh changelog).
 fn next(version: &str, wf_version: &str, f: impl FnOnce(&mut Value)) -> PackFile {
-    let mut p = file(sample::V1_1_1);
+    let mut p = file(V1_1_1);
     p.doc["version"] = json!(version);
     let w = &mut p.doc["workflows"][0];
     w["version"] = json!(wf_version);
@@ -28,17 +26,13 @@ fn next(version: &str, wf_version: &str, f: impl FnOnce(&mut Value)) -> PackFile
     p
 }
 
-fn none() -> BTreeMap<String, Value> {
-    BTreeMap::new()
-}
-
 fn codes(f: &[Finding]) -> Vec<&'static str> {
     f.iter().map(|x| x.code).collect()
 }
 
 fn head_with(extra: Vec<PackFile>) -> Vec<PackFile> {
     let mut h = published();
-    h.push(file(sample::V1_1_1));
+    h.push(file(V1_1_1));
     h.extend(extra);
     h
 }
@@ -48,38 +42,32 @@ fn base_with_1_1_1() -> Vec<PackFile> {
 }
 
 #[test]
-fn the_shipped_1_1_1_is_a_valid_patch_on_1_1_0() {
-    let f = check(&published(), &head_with(vec![]), &none());
+fn version_1_1_1_is_a_valid_patch_on_1_1_0() {
+    let f = check(&published(), &head_with(vec![]));
     assert!(f.is_empty(), "{f:?}");
 }
 
 #[test]
 fn nothing_new_is_clean() {
-    assert!(check(&base_with_1_1_1(), &base_with_1_1_1(), &none()).is_empty());
+    assert!(check(&base_with_1_1_1(), &base_with_1_1_1()).is_empty());
 }
 
 #[test]
 fn a_published_version_cannot_change_or_go() {
     let mut head = base_with_1_1_1();
     head[1].doc["workflows"][0]["title"] = json!("edited in place");
-    assert_eq!(
-        codes(&check(&base_with_1_1_1(), &head, &none())),
-        ["mutated"]
-    );
+    assert_eq!(codes(&check(&base_with_1_1_1(), &head)), ["mutated"]);
     let head: Vec<PackFile> = base_with_1_1_1().into_iter().skip(1).collect();
-    assert_eq!(
-        codes(&check(&base_with_1_1_1(), &head, &none())),
-        ["removed"]
-    );
+    assert_eq!(codes(&check(&base_with_1_1_1(), &head)), ["removed"]);
 }
 
 #[test]
 fn a_wording_fix_needs_a_patch() {
     let edit = |w: &mut Value| w["stages"][0]["template"] = json!("Restate the request.");
     let ok = next("1.1.2", "1.1.2", edit);
-    assert!(check(&base_with_1_1_1(), &head_with(vec![ok]), &none()).is_empty());
+    assert!(check(&base_with_1_1_1(), &head_with(vec![ok])).is_empty());
     let unbumped = next("1.1.2", "1.1.1", edit);
-    let f = check(&base_with_1_1_1(), &head_with(vec![unbumped]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![unbumped]));
     assert!(codes(&f).contains(&"bump-too-small"), "{f:?}");
 }
 
@@ -93,7 +81,6 @@ fn removing_a_stage_needs_a_major_and_says_why() {
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![next("1.2.0", "1.2.0", edit)]),
-        &none(),
     );
     let small: Vec<_> = f.iter().filter(|x| x.code == "bump-too-small").collect();
     assert_eq!(small.len(), 2, "workflow and pack: {f:?}");
@@ -105,7 +92,6 @@ fn removing_a_stage_needs_a_major_and_says_why() {
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![next("2.0.0", "2.0.0", edit)]),
-        &none(),
     );
     assert!(f.is_empty(), "{f:?}");
 }
@@ -122,14 +108,12 @@ fn adding_a_stage_needs_a_minor() {
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![next("1.1.2", "1.1.2", edit)]),
-        &none(),
     );
     assert!(f.iter().any(|x| x.code == "bump-too-small"
         && x.message.contains("stage 'double_check' added")), "{f:?}");
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![next("1.2.0", "1.2.0", edit)]),
-        &none(),
     );
     assert!(f.is_empty(), "{f:?}");
 }
@@ -143,7 +127,7 @@ fn a_change_needs_a_new_changelog_note() {
         .as_object_mut()
         .expect("wf")
         .remove("changelog");
-    let f = check(&base_with_1_1_1(), &head_with(vec![p]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![p]));
     assert_eq!(codes(&f), ["changelog-missing"]);
 }
 
@@ -154,14 +138,14 @@ fn an_unchanged_workflow_keeps_its_version() {
     p.doc["workflows"][1]["stages"][0]["title"] = json!("Reproduce it");
     p.doc["workflows"][1]["version"] = json!("1.1.2");
     p.doc["workflows"][1]["changelog"] = json!("retitle");
-    let f = check(&base_with_1_1_1(), &head_with(vec![p]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![p]));
     assert_eq!(codes(&f), ["needless-bump"], "{f:?}");
 }
 
 #[test]
 fn a_new_version_is_newer_than_every_published_one() {
     let p = next("1.0.5", "1.1.2", |w| w["title"] = json!("x"));
-    let f = check(&base_with_1_1_1(), &head_with(vec![p]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![p]));
     assert!(codes(&f).contains(&"older-than-published"), "{f:?}");
 }
 
@@ -170,16 +154,14 @@ fn a_workflow_version_names_one_content() {
     // A new pack reuses sample-main@1.1.1 with different content.
     let mut p = next("1.1.2", "1.1.1", |w| w["title"] = json!("x"));
     p.doc["workflows"][0]["changelog"] = json!("x");
-    let f = check(&base_with_1_1_1(), &head_with(vec![p]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![p]));
     assert!(codes(&f).contains(&"workflow-version-reused"), "{f:?}");
 }
 
 #[test]
 fn versions_must_be_semver() {
     let p = next("1.2", "1.1.2", |w| w["title"] = json!("x"));
-    assert!(
-        codes(&check(&base_with_1_1_1(), &head_with(vec![p]), &none())).contains(&"not-semver")
-    );
+    assert!(codes(&check(&base_with_1_1_1(), &head_with(vec![p]))).contains(&"not-semver"));
 }
 
 #[test]
@@ -213,16 +195,16 @@ fn a_spawn_in_a_new_version_pins_a_range() {
             doc: json!({"pack_id": "fan", "version": "1.0.0", "workflows": [child, parent]}),
         }
     };
-    let f = check(&[], &[pack(None)], &none());
+    let f = check(&[], &[pack(None)]);
     assert_eq!(codes(&f), ["range-missing"], "{f:?}");
-    assert!(check(&[], &[pack(Some("^1.0"))], &none()).is_empty());
+    assert!(check(&[], &[pack(Some("^1.0"))]).is_empty());
     // A range the child does not satisfy does not compile at all.
-    let f = check(&[], &[pack(Some("^2.0"))], &none());
+    let f = check(&[], &[pack(Some("^2.0"))]);
     assert_eq!(codes(&f), ["compile"], "{f:?}");
 }
 
 static REF_GATES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    let v: Value = serde_json::from_str(sample::V1_1_0).expect("json");
+    let v: Value = serde_json::from_str(V1_1_0).expect("json");
     v["workflows"][0]["gates"].clone()
 });
 
@@ -234,7 +216,7 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
         w["entry"] = json!("plan");
     });
     let head = head_with(vec![v2]);
-    let doc = rollback(&head, "reference", "1.1.1", "clarify is back", &[]).expect("rollback");
+    let doc = rollback(&head, "sample", "1.1.1", "clarify is back", &[]).expect("rollback");
     // Bringing `clarify` back moves the entry stage, a contract change, so
     // sample-main and the pack move a major; sample-quick is unchanged and
     // keeps its version.
@@ -250,31 +232,12 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
         origin: "rollback".into(),
         doc,
     });
-    let f = check(&head, &after, &none());
+    let f = check(&head, &after);
     assert!(f.is_empty(), "{f:?}");
     assert!(
-        rollback(&after, "reference", "3.0.0", "x", &[]).is_err(),
+        rollback(&after, "sample", "3.0.0", "x", &[]).is_err(),
         "already newest"
     );
-}
-
-#[test]
-fn the_signed_bundle_is_the_record_of_a_published_version() {
-    // The base drifted from what was signed (edited in place); the head
-    // restores the signed content. That is allowed, and the drift is not.
-    let signed = file(sample::V1_1_0);
-    let mut drifted = signed.clone();
-    drifted.doc["workflows"][0]["title"] = json!("edited after signing");
-    let base = vec![file(sample::V1_0_0), drifted.clone()];
-    let shipped: BTreeMap<String, Value> = [(signed.tag(), signed.doc.clone())].into();
-    let head = vec![file(sample::V1_0_0), signed];
-    assert!(check(&base, &head, &shipped).is_empty());
-    let head = vec![file(sample::V1_0_0), drifted];
-    assert_eq!(codes(&check(&base, &head, &shipped)), ["mutated"]);
-    // A shipped version missing from the head is removed, even if the base
-    // never had it.
-    let head = vec![file(sample::V1_0_0)];
-    assert_eq!(codes(&check(&head, &head, &shipped)), ["removed"]);
 }
 
 fn reqs(w: &mut Value) -> &mut Value {
@@ -286,11 +249,11 @@ fn a_tighter_receipt_rule_is_a_contract_change() {
     // clarify now also needs passing tests: receipts that passed now fail.
     let edit = |w: &mut Value| reqs(w)["tests_pass"] = json!(true);
     let minor = next("1.2.0", "1.2.0", edit);
-    let f = check(&base_with_1_1_1(), &head_with(vec![minor]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![minor]));
     assert_eq!(codes(&f), ["bump-too-small", "bump-too-small"], "{f:?}");
     assert!(f[0].message.contains("now requires tests_pass"), "{f:?}");
     let major = next("2.0.0", "2.0.0", edit);
-    assert!(check(&base_with_1_1_1(), &head_with(vec![major]), &none()).is_empty());
+    assert!(check(&base_with_1_1_1(), &head_with(vec![major])).is_empty());
 }
 
 #[test]
@@ -305,7 +268,6 @@ fn dropping_an_accepted_document_is_a_contract_change() {
     let f = check(
         &base_with_1_1_1(),
         &head_with(vec![next("1.1.2", "1.1.2", edit)]),
-        &none(),
     );
     assert!(
         f.iter().any(|x| x
@@ -319,7 +281,7 @@ fn dropping_an_accepted_document_is_a_contract_change() {
 fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
     let compile =
         |doc: &Value| CompiledPack::compile(&doc.to_string(), &|_| None).expect("compile");
-    let mut halting = file(sample::V1_1_1).doc;
+    let mut halting = file(V1_1_1).doc;
     halting["workflows"][0]["stages"][0]["on_fail"] = json!("halt");
     // Move the halt to on_exhausted: the engine never follows a terminal
     // exhaustion route, so runs can no longer end halted.
@@ -341,18 +303,18 @@ fn an_exhaustion_route_the_engine_never_takes_is_not_a_way_to_end() {
 
 #[test]
 fn an_unchanged_pack_gets_no_new_version() {
-    let mut same = file(sample::V1_1_1);
+    let mut same = file(V1_1_1);
     same.doc["version"] = json!("1.1.2");
-    let f = check(&base_with_1_1_1(), &head_with(vec![same]), &none());
+    let f = check(&base_with_1_1_1(), &head_with(vec![same]));
     assert_eq!(codes(&f), ["needless-bump"], "{f:?}");
     assert!(f[0].workflow.is_none());
 }
 
-/// 1.1.1 plus `sample-fanout` (and its child `subtask`) brought back from
+/// 1.1.1 plus `sample-fanout` (and its child `sample-part`) brought back from
 /// 1.0.0, with `sample-fanout` at `wf_version` and a new title.
 fn brought_back(wf_version: &str) -> PackFile {
-    let old = file(sample::V1_0_0).doc;
-    let mut p = file(sample::V1_1_1);
+    let old = file(V1_0_0).doc;
+    let mut p = file(V1_1_1);
     p.doc["version"] = json!("1.2.0");
     for id in ["sample-fanout", "sample-part"] {
         let mut w = workflow_json(&old, id).expect(id).clone();
@@ -375,25 +337,17 @@ fn brought_back(wf_version: &str) -> PackFile {
 #[test]
 fn a_workflow_brought_back_continues_its_version_line() {
     // sample-fanout was 1.0.0 in sample@1.0.0 and left in 1.1.0.
-    let f = check(
-        &base_with_1_1_1(),
-        &head_with(vec![brought_back("0.9.0")]),
-        &none(),
-    );
+    let f = check(&base_with_1_1_1(), &head_with(vec![brought_back("0.9.0")]));
     assert_eq!(codes(&f), ["bump-too-small"], "{f:?}");
     assert_eq!(f[0].workflow.as_deref(), Some("sample-fanout"));
-    let f = check(
-        &base_with_1_1_1(),
-        &head_with(vec![brought_back("1.0.1")]),
-        &none(),
-    );
+    let f = check(&base_with_1_1_1(), &head_with(vec![brought_back("1.0.1")]));
     assert!(f.is_empty(), "{f:?}");
 }
 
 #[test]
 fn a_rollback_to_a_version_without_ranges_pins_them() {
     let head = head_with(vec![]);
-    let doc = rollback(&head, "reference", "1.0.0", "back to 1.0", &[]).expect("rollback");
+    let doc = rollback(&head, "sample", "1.0.0", "back to 1.0", &[]).expect("rollback");
     for w in doc["workflows"].as_array().expect("workflows") {
         for st in w["stages"].as_array().expect("stages") {
             for sp in st["spawn"].as_array().into_iter().flatten() {
@@ -407,6 +361,6 @@ fn a_rollback_to_a_version_without_ranges_pins_them() {
         origin: "rollback".into(),
         doc,
     });
-    let f = check(&head, &after, &none());
+    let f = check(&head, &after);
     assert!(f.is_empty(), "{f:?}");
 }

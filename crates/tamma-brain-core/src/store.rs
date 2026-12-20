@@ -78,7 +78,7 @@ pub struct InMemoryIdempotencyStore {
 }
 
 /// Default high-water retention: longer than any run token can live
-/// (`run_ttl_ms` is validated per pack; reference packs use ≤ 24 h).
+/// (`run_ttl_ms` is validated per pack; Lite's use ≤ 24 h).
 pub const DEFAULT_HIGH_WATER_TTL_MS: u64 = 48 * 3_600_000;
 
 /// Run data (run events, and on Lite the run rows) is deleted this long after

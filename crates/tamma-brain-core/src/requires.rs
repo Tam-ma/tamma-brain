@@ -111,12 +111,13 @@ pub fn unmet_by(pack_json: &str, engine: u32, gateway: &Version) -> Option<Unmet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample;
     use crate::{
-        pack::{CompiledPack, PlaybookRegistry, sample::LATEST},
+        pack::{CompiledPack, PlaybookRegistry},
         CoreError,
     };
 
-    /// The newest reference pack as `version`, needing `gateway`, with a
+    /// The newest sample pack as `version`, needing `gateway`, with a
     /// field this build does not know.
     fn future(version: &str, gateway: &str) -> String {
         let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
@@ -193,7 +194,7 @@ mod tests {
     #[test]
     fn pinned_runs_wait_for_the_gateway_and_new_runs_use_what_it_can_run() {
         let needs = [("sample@9.0.0".to_string(), ">=9.1.0".to_string())];
-        let newest = sample::latest().expect("reference");
+        let newest = sample::latest().expect("sample");
         let tag = newest.version_tag.clone();
         let reg =
             PlaybookRegistry::with_unrunnable(vec![newest], vec![], needs.clone().into(), None, 1);

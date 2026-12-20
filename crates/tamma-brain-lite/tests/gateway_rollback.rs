@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_core::sample::V1_1_0;
+use tamma_brain_core::sample;
 
 const NEW: &str = "sample@2.0.0";
 const OLD: &str = "sample@1.1.0";

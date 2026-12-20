@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
     },
 };
+use tamma_brain_core::sample;
 
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
@@ -17,7 +18,6 @@ use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
     flow_store::build_store,
-    sample::V1_1_0,
     semver::Version,
     util::{b64e, sha256},
     CoreError,
@@ -114,10 +114,7 @@ impl Fixture {
             flow_signer,
             engine_cap: Mutex::default(),
         };
-        f.publish(
-            1,
-            &[("sample@1.1.0", sample::V1_1_0.to_string())],
-        );
+        f.publish(1, &[("sample@1.1.0", sample::V1_1_0.to_string())]);
         f
     }
 

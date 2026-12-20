@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use ed25519_dalek::SigningKey;
+use tamma_brain_core::sample;
 use tamma_brain_core::util::b64d;
 use tamma_brain_protocol::SeatTier;
 
@@ -27,7 +28,6 @@ fn contract_in_process_across_many_instances() {
 /// active, so it must pass on the newest pack too.
 #[test]
 fn contract_passes_on_the_newest_pack() {
-    use tamma_brain_core::pack::{sample::V1_1_1, sample::V1_1_0};
     let mut f = Fixture::new();
     f.publish(
         1,

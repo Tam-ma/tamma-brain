@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run shipped playbooks through `tamma-brain-flows run` on the real Lite Worker
+# Run the sample playbooks through `tamma-brain-flows run` on the real Lite Worker
 # in workerd, on this computer only (docs/FLOW-RUNNER.md).
 #
 #   scripts/test-flow-runner.sh
@@ -15,6 +15,7 @@ bin=${CARGO_TARGET_DIR:-target}/debug/tamma-brain-flows
 wrangler=$(sed -n 's/^pub const WRANGLER: &str = "\(.*\)";$/\1/p' crates/tamma-brain-flows/src/run/gateway.rs)
 [ -n "$wrangler" ] || { echo "FAIL: no WRANGLER in gateway.rs" >&2; exit 1; }
 $wrangler --version >/dev/null </dev/null
+packs=crates/tamma-brain-core/tests/sample-packs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 die() { echo "FAIL: $*" >&2; exit 1; }
@@ -34,13 +35,13 @@ cat >"$tmp/receipts.json" <<'JSON'
 JSON
 
 dry() {
-  run dry 0 dry-run --definition reference@1.1.1 --workflow issue-to-pr
+  run dry 0 dry-run --packs "$packs" --definition sample@1.1.1 --workflow sample-main
   has dry '.[-1].type == "run.finished" and .[-1].outcome == "succeeded"'
   has dry 'map(select(.type == "stage.started").stage_id) | index("push") != null'
   echo "ok: dry run"
 }
 sandbox() {
-  run sandbox 0 sandbox --definition reference@1.1.1 --workflow issue-to-pr --receipts "$tmp/receipts.json"
+  run sandbox 0 sandbox --packs "$packs" --definition sample@1.1.1 --workflow sample-main --receipts "$tmp/receipts.json"
   has sandbox 'map(select(.type == "stage.started").stage_id) | index("repair") != null and index("merge_local") != null'
   has sandbox '.[-1].unused_receipts == []'
   # The gateway's own log of the run, for the replays.
@@ -48,21 +49,21 @@ sandbox() {
   echo "ok: sandbox run"
 }
 aborted() {
-  run aborted 3 dry-run --definition reference@1.1.0 --workflow bugfix-fast --engine 1 --break fix
+  run aborted 3 dry-run --packs "$packs" --definition sample@1.1.0 --workflow sample-quick --engine 1 --break fix
   has aborted 'any(.[]; .type == "stage.paused" and .stage_id == "fix") and .[-1].reason_code == "cancelled"'
   has aborted 'all(.[]; .engine == 1)'
   echo "ok: an older engine, a breakpoint, and an abort"
 }
 replay() {
-  run replay 0 replay --events "$tmp/events.json" --definition reference@1.1.0
+  run replay 0 replay --events "$tmp/events.json" --packs "$packs" --definition sample@1.1.0
   has replay '.[-1].type == "replay.finished" and .[-1].differences == 0 and .[-1].flow_version == "1.1.0"'
   echo "ok: replay on another version"
 }
 edited() {
   jq '(.workflows[0].stages[] | select(.stage_id == "verify").on_fail) = {"goto": "implement"}
       | .workflows[0].stages |= map(select(.stage_id != "repair"))' \
-    crates/tamma-brain-core/packs/reference/pack-1.1.1.json >"$tmp/edited.json"
-  run edited 1 replay --events "$tmp/events.json" --definition "$tmp/edited.json"
+    "$packs/sample/1.1.1.json" >"$tmp/edited.json"
+  run edited 1 replay --events "$tmp/events.json" --packs "$packs" --definition "$tmp/edited.json"
   has edited 'any(.[]; .type == "replay.difference" and .event.to_stage == "implement")'
   echo "ok: replay on an edited playbook reports the differences"
 }
