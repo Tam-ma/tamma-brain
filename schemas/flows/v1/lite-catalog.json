@@ -211,6 +211,16 @@
       "field:AutonomyDef.guided": 1,
       "field:Band.pass_at": 1,
       "field:Band.revise_at": 1,
+      "field:ExactCall.git_action.action_key": 1,
+      "field:ExactCall.mcp_tool.args_schema_ref": 1,
+      "field:ExactCall.mcp_tool.server": 1,
+      "field:ExactCall.mcp_tool.tool": 1,
+      "field:ExactCall.provider_turn.allowed_tools": 1,
+      "field:ExactCall.provider_turn.max_turns": 1,
+      "field:ExactCall.provider_turn.role": 1,
+      "field:ExactCall.provider_turn.tier": 1,
+      "field:ExactCall.verify_gate.gate_id": 1,
+      "field:ExactCall.verify_gate.required_checks": 1,
       "field:GatesDef.ambiguity": 1,
       "field:GatesDef.autonomy": 1,
       "field:GatesDef.gate": 1,
@@ -283,6 +293,10 @@
       "template_var:user.decisions": 1
     }
   },
+  "engine_halt_codes": [
+    "policy_violation",
+    "cancelled"
+  ],
   "event_kinds": [
     "run.started",
     "stage.changed",
@@ -294,9 +308,24 @@
   ],
   "floors": [
     {
+      "min_items": 1,
+      "path": "workflows"
+    },
+    {
       "max_items": 64,
       "min_items": 1,
       "path": "workflows[].stages"
+    },
+    {
+      "min_chars": 1,
+      "note": "Exactly one of template / template_file, except fan-out stages, which have neither.",
+      "path": "workflows[].stages[].template"
+    },
+    {
+      "max": 0,
+      "min": 0,
+      "note": "Fan-out stages cannot retry; nor can they be the entry stage.",
+      "path": "workflows[].stages[kind=fanout].max_retries"
     },
     {
       "max": 2,
@@ -333,14 +362,12 @@
     {
       "max": 65535,
       "min": 0,
-      "path": "workflows[].limits.max_total_steps",
-      "zero": "unbounded"
+      "path": "workflows[].limits.max_total_steps"
     },
     {
       "max": 255,
       "min": 0,
-      "path": "workflows[].limits.max_loops",
-      "zero": "unbounded"
+      "path": "workflows[].limits.max_loops"
     },
     {
       "max": 1.0,
@@ -370,8 +397,8 @@
       "path": "workflows[].stages[].spawn"
     },
     {
-      "max_chars": 64,
-      "min_chars": 1,
+      "max_bytes": 64,
+      "min_bytes": 1,
       "path": "workflows[].stages[].spawn[].label"
     },
     {
@@ -401,6 +428,7 @@
       "chars": "A-Z a-z 0-9 -_.:/#",
       "max_chars": 128,
       "min_chars": 1,
+      "note": "Tool names, gate and check ids, action keys, MCP server, tool and schema refs.",
       "path": "exact_calls[*] names"
     },
     {
@@ -411,13 +439,45 @@
     }
   ],
   "format": 1,
-  "generated_by": "cargo run -p tamma-brain-core --bin tamma-brain-flows -- export",
+  "generated_by": "cargo run -p tamma-brain-flows -- export",
   "halt_codes": [
     "step_budget_exhausted",
     "run_expired",
     "policy_violation",
     "wait_expired",
     "cancelled"
+  ],
+  "limits": [
+    {
+      "effect": "Checked at load; not enforced (runs work until done).",
+      "enforced": false,
+      "field": "max_total_steps"
+    },
+    {
+      "effect": "Repair rounds after a deliver stage's done checks fail; 0 allows none.",
+      "enforced": true,
+      "field": "max_loops"
+    },
+    {
+      "effect": "Checked at load; caps step_ttl_ms, wait_ttl_ms and suspension_ttl_ms. 0 = unbounded.",
+      "enforced": false,
+      "field": "run_ttl_ms"
+    },
+    {
+      "effect": "How long a step's token stays valid (the client resumes an expired step with respond).",
+      "enforced": true,
+      "field": "step_ttl_ms"
+    },
+    {
+      "effect": "Checked at load; human waits are bounded by the token's idle window.",
+      "enforced": false,
+      "field": "wait_ttl_ms"
+    },
+    {
+      "effect": "Checked at load; suspended runs are bounded by the token's idle window.",
+      "enforced": false,
+      "field": "suspension_ttl_ms"
+    }
   ],
   "pack_schema": "schemas/flows/v1/lite-pack.schema.json",
   "roles": [
@@ -508,7 +568,7 @@
           "outcome": "blocked"
         },
         {
-          "meaning": "Retries used up (default escalate).",
+          "meaning": "Retries used up. Applies only when on_exhausted is a goto, or on a protocol-2 deliver stage whose on_exhausted is escalate and on_denied is not; otherwise a retrying stage keeps retrying (runs work until done).",
           "outcome": "exhausted",
           "route": "on_exhausted"
         }
@@ -541,7 +601,7 @@
           "outcome": "blocked"
         },
         {
-          "meaning": "Retries used up (default escalate).",
+          "meaning": "Retries used up. Applies only when on_exhausted is a goto, or on a protocol-2 deliver stage whose on_exhausted is escalate and on_denied is not; otherwise a retrying stage keeps retrying (runs work until done).",
           "outcome": "exhausted",
           "route": "on_exhausted"
         }
@@ -574,7 +634,7 @@
           "outcome": "blocked"
         },
         {
-          "meaning": "Retries used up (default escalate).",
+          "meaning": "Retries used up. Applies only when on_exhausted is a goto, or on a protocol-2 deliver stage whose on_exhausted is escalate and on_denied is not; otherwise a retrying stage keeps retrying (runs work until done).",
           "outcome": "exhausted",
           "route": "on_exhausted"
         },
@@ -641,11 +701,11 @@
         },
         {
           "fixed": "repair",
-          "meaning": "The change failed its done checks before the action; back to the repair stage while the loop budget lasts, then escalate.",
+          "meaning": "The change failed its done checks before the action (receipt notes git_action.premerge_failed). It goes where the nearest earlier verify stage's on_fail goto points while the run's loop count is below limits.max_loops (0 allows no repair round), then escalates. With no such verify stage it follows on_fail.",
           "outcome": "checks_failed"
         },
         {
-          "meaning": "Retries used up (default escalate).",
+          "meaning": "Retries used up. Applies only when on_exhausted is a goto, or on a protocol-2 deliver stage whose on_exhausted is escalate and on_denied is not; otherwise a retrying stage keeps retrying (runs work until done).",
           "outcome": "exhausted",
           "route": "on_exhausted"
         }
@@ -667,7 +727,7 @@
       "id": "retry"
     },
     {
-      "description": "Stop and hand the run to the person.",
+      "description": "Hand the run to the person: protocol 2 pauses for an answer (await_human); protocol 1 ends the run escalated.",
       "id": "escalate"
     },
     {

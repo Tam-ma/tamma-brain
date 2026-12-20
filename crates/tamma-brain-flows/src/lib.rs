@@ -16,9 +16,10 @@ use serde::Serialize;
 use serde_json::Value;
 use tamma_brain_core::{
     catalog::{self, CATALOG_PATH, PACK_SCHEMA_PATH},
-    pack::{CompiledPack, PackManifest},
+    pack::{verify_bundle_contents, CompiledPack, PackManifest},
     util::b64d,
 };
+use tamma_brain_lite::channel::check_lite_pack;
 use tamma_brain_protocol::admin::PackBundle;
 
 /// Source packs, one file per published `pack_id@version`.
@@ -65,8 +66,26 @@ pub struct ShippedPack {
     pub origin: String,
     /// The pack JSON text.
     pub json: String,
-    /// Other files of a bundle (`template_file` targets), by path.
-    pub files: BTreeMap<String, String>,
+    /// Set for a signed Lite bundle: checked as the Lite loader checks it.
+    pub bundle: Option<BundleParts>,
+}
+
+/// The parts of a signed bundle the loader checks after the signature.
+#[derive(Debug, Clone)]
+pub struct BundleParts {
+    pub manifest: Vec<u8>,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl ShippedPack {
+    /// A pack file given by path, outside any bundle.
+    pub fn source(origin: impl Into<String>, json: impl Into<String>) -> Self {
+        Self {
+            origin: origin.into(),
+            json: json.into(),
+            bundle: None,
+        }
+    }
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -76,17 +95,21 @@ fn rel(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut entries = Vec::new();
+    for e in rd {
+        entries.push(e.map_err(|e| format!("{}: {e}", dir.display()))?.path());
+    }
     entries.sort();
     for p in entries {
         if p.is_dir() {
-            walk(&p, out);
+            walk(&p, out)?;
         } else {
             out.push(p);
         }
     }
+    Ok(())
 }
 
 /// Every pack the repository ships: the source packs and the pack inside
@@ -94,17 +117,16 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 pub fn shipped_packs(root: &Path) -> Result<Vec<ShippedPack>, String> {
     let mut out = Vec::new();
     let mut files = Vec::new();
-    walk(&root.join(SOURCE_PACKS_DIR), &mut files);
+    walk(&root.join(SOURCE_PACKS_DIR), &mut files)?;
     for p in files.iter().filter(|p| is_json(p)) {
         let json = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        out.push(ShippedPack {
-            origin: rel(root, p),
-            json,
-            files: BTreeMap::new(),
-        });
+        out.push(ShippedPack::source(rel(root, p), json));
+    }
+    if out.is_empty() {
+        return Err(format!("no pack files under {SOURCE_PACKS_DIR}"));
     }
     let mut bundles = Vec::new();
-    walk(&root.join(LITE_BUNDLES_DIR), &mut bundles);
+    walk(&root.join(LITE_BUNDLES_DIR), &mut bundles)?;
     for p in bundles
         .iter()
         .filter(|p| p.file_name().is_some_and(|n| n == "bundle.json"))
@@ -125,22 +147,25 @@ fn bundle_pack(root: &Path, p: &Path) -> Result<ShippedPack, String> {
     let err = |m: &str| format!("{origin}: {m}");
     let bytes = fs::read(p).map_err(|e| err(&e.to_string()))?;
     let bundle: PackBundle = serde_json::from_slice(&bytes).map_err(|e| err(&e.to_string()))?;
-    let manifest = b64d(&bundle.manifest).ok_or_else(|| err("manifest is not base64url"))?;
+    let manifest_bytes = b64d(&bundle.manifest).ok_or_else(|| err("manifest is not base64url"))?;
     let manifest: PackManifest =
-        serde_json::from_slice(&manifest).map_err(|e| err(&format!("manifest: {e}")))?;
+        serde_json::from_slice(&manifest_bytes).map_err(|e| err(&format!("manifest: {e}")))?;
     let mut files = BTreeMap::new();
     for (path, body) in &bundle.files {
         let raw = b64d(body).ok_or_else(|| err(&format!("{path} is not base64url")))?;
-        let text = String::from_utf8(raw).map_err(|_| err(&format!("{path} is not UTF-8")))?;
-        files.insert(path.clone(), text);
+        files.insert(path.clone(), raw);
     }
     let json = files
-        .remove(&manifest.entry)
+        .get(&manifest.entry)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
         .ok_or_else(|| err(&format!("entry {} missing", manifest.entry)))?;
     Ok(ShippedPack {
         origin: format!("{origin}#{}", manifest.entry),
         json,
-        files,
+        bundle: Some(BundleParts {
+            manifest: manifest_bytes,
+            files,
+        }),
     })
 }
 
@@ -185,7 +210,14 @@ pub fn validate(pack: &ShippedPack) -> Vec<Issue> {
             message: format!("the pack schema does not compile: {e}"),
         }),
     }
-    if let Err(e) = CompiledPack::compile(&pack.json, &|f| pack.files.get(f).cloned()) {
+    let compiled = match &pack.bundle {
+        // As the Lite loader checks it (all but the signature), and Lite's
+        // own rule that every workflow is protocol v2 only.
+        Some(b) => verify_bundle_contents(&b.manifest, &b.files)
+            .and_then(|p| check_lite_pack(&p).map(|()| p)),
+        None => CompiledPack::compile(&pack.json, &|_| None),
+    };
+    if let Err(e) = compiled {
         issues.push(Issue {
             code: "compile",
             pointer: String::new(),

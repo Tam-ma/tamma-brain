@@ -74,6 +74,16 @@ fn every_schema_field_has_an_engine_version() {
             }
         }
     }
+    // Call inputs live in the tagged ExactCall alternatives.
+    for (ty, inputs) in call_schemas() {
+        for k in inputs["properties"]
+            .as_object()
+            .expect("call properties")
+            .keys()
+        {
+            in_schema.insert(format!("ExactCall.{ty}.{k}"));
+        }
+    }
     let listed: BTreeSet<String> = FIELD_VERSIONS
         .iter()
         .map(|(t, f, _)| format!("{t}.{f}"))
@@ -265,50 +275,6 @@ fn compiles(stage_extra: Value, limits: Value) -> bool {
 }
 
 #[test]
-fn the_compiler_enforces_the_exported_floors() {
-    use floors::*;
-    assert!(compiles(json!({"max_retries": MAX_RETRIES}), limits()));
-    assert!(!compiles(json!({"max_retries": MAX_RETRIES + 1}), limits()));
-
-    let mut l = limits();
-    l["step_ttl_ms"] = json!(MIN_STEP_TTL_MS);
-    assert!(compiles(json!({}), l.clone()));
-    l["step_ttl_ms"] = json!(MIN_STEP_TTL_MS - 1);
-    assert!(!compiles(json!({}), l));
-
-    let mut l = limits();
-    l["run_ttl_ms"] = json!(MIN_RUN_TTL_MS - 1);
-    assert!(!compiles(json!({}), l.clone()));
-    l["run_ttl_ms"] = json!(MAX_TOKEN_TTL_MS + 1);
-    assert!(!compiles(json!({}), l.clone()));
-    l["run_ttl_ms"] = json!(0);
-    assert!(compiles(json!({}), l));
-
-    let mut l = limits();
-    l["wait_ttl_ms"] = json!(MIN_WAIT_TTL_MS - 1);
-    assert!(!compiles(json!({}), l.clone()));
-    l["wait_ttl_ms"] = json!(MIN_WAIT_TTL_MS);
-    assert!(compiles(json!({}), l));
-
-    let tools: Vec<String> = (0..=MAX_ALLOWED_TOOLS).map(|i| format!("t{i}")).collect();
-    let call = |tools: &[String]| {
-        json!({"exact_calls": [{"type": "provider_turn", "role": "implementer", "tier": "fast",
-            "allowed_tools": tools}]})
-    };
-    assert!(compiles(call(&tools[..MAX_ALLOWED_TOOLS]), limits()));
-    assert!(!compiles(call(&tools), limits()));
-    let long = "a".repeat(MAX_CALL_TOKEN_CHARS + 1);
-    assert!(!compiles(call(&[long]), limits()));
-    let turns = |n: u16| {
-        json!({"exact_calls": [{"type": "provider_turn", "role": "implementer", "tier": "fast",
-            "allowed_tools": [], "max_turns": n}]})
-    };
-    assert!(compiles(turns(MAX_PROVIDER_TURNS), limits()));
-    assert!(!compiles(turns(MAX_PROVIDER_TURNS + 1), limits()));
-    assert!(!compiles(turns(0), limits()));
-}
-
-#[test]
 fn default_calls_use_the_catalog_tools() {
     let pack = CompiledPack::compile(&one_stage_pack(stage(json!({})), limits()), &|_| None)
         .expect("compile");
@@ -359,4 +325,390 @@ fn the_catalog_describes_the_reference_packs() {
     // Every call input schema stands alone (no dangling refs).
     let text = c["actions"].to_string();
     assert!(!text.contains("$ref"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Routing, driven through the real engine from the serialized catalog.
+// ---------------------------------------------------------------------------
+
+mod routing {
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+    use tamma_brain_protocol::{
+        Decision, IssueContext, NextStepRequest, StartRunRequest, StepReceipt,
+    };
+
+    use super::{catalog, gates, outcome};
+    use crate::{
+        auth::AuthContext,
+        engine::Engine,
+        pack::{CompiledPack, PlaybookRegistry},
+        token::TokenCodec,
+        watermark::Watermarker,
+    };
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn auth() -> AuthContext {
+        AuthContext {
+            tenant_id: "tenant-a".into(),
+            seat_id: "seat-1".into(),
+            device_id: "dev-1".into(),
+            pool: tamma_brain_protocol::CellPool::Desktop,
+            seat_tier: tamma_brain_protocol::SeatTier::Pro,
+            test_seat: false,
+        }
+    }
+
+    fn marker(id: &str) -> Value {
+        json!({"stage_id": id, "title": id, "role": "implementer", "tier": "fast", "kind": "work",
+               "template": "x", "max_retries": 0, "on_pass": "complete", "on_fail": "halt"})
+    }
+
+    /// Stage `s` of `kind` first (the entry), with every route field it may
+    /// carry pointing at its own marker stage `m_<field>`.
+    fn pack(kind: &str, routes: &[&str], extra: Value) -> String {
+        let mut s = json!({"stage_id": "s", "title": "s", "role": "implementer", "tier": "fast",
+            "kind": kind, "template": "x", "max_retries": 1});
+        if kind == "deliver" {
+            s["exact_calls"] = json!([{"type": "git_action", "action_key": "merge"}]);
+        }
+        let mut stages = vec![];
+        for r in routes {
+            s[*r] = json!({"goto": format!("m_{r}")});
+            stages.push(marker(&format!("m_{r}")));
+        }
+        for (k, v) in extra.as_object().expect("object") {
+            s[k] = v.clone();
+        }
+        stages.insert(0, s);
+        json!({"pack_id": "t", "version": "1.0.0", "workflows": [{
+            "workflow_id": "w", "version": "1.0.0", "title": "w", "entry": "s", "min_protocol": 2,
+            "limits": {"max_total_steps": 0, "max_loops": 2, "run_ttl_ms": 0, "step_ttl_ms": 60000},
+            "gates": gates(), "stages": stages}]})
+        .to_string()
+    }
+
+    struct Run {
+        e: Engine,
+        token: String,
+        seq: u32,
+        stage: String,
+    }
+
+    impl Run {
+        fn start(pack_json: &str) -> Self {
+            let pack = CompiledPack::compile(pack_json, &|_| None).expect("compile");
+            let reg = Arc::new(PlaybookRegistry::new(pack, NOW));
+            let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
+            let r = e
+                .start_run(
+                    &auth(),
+                    &StartRunRequest {
+                        capabilities: None,
+                        run_context: None,
+                        workflow_id: "w".into(),
+                        issue: IssueContext {
+                            title: "Fix the login timeout bug".into(),
+                            summary: "Users are logged out after a minute.".into(),
+                            labels: vec![],
+                            language: None,
+                        },
+                        client_request_id: None,
+                        protocol_version: Some("v2".into()),
+                    },
+                    NOW,
+                )
+                .expect("start");
+            Self {
+                e,
+                token: r.run_token,
+                seq: r.directive.step_seq,
+                stage: r.directive.stage_id,
+            }
+        }
+
+        /// Submit `r`; the next stage id, or the decision kind when none.
+        fn step(&mut self, r: StepReceipt) -> String {
+            let claims = self
+                .e
+                .open_bound(&auth(), &self.token, NOW + 1)
+                .expect("open");
+            let req = NextStepRequest {
+                run_token: self.token.clone(),
+                step_seq: self.seq,
+                stage_id: self.stage.clone(),
+                receipt: r,
+            };
+            let out = self.e.advance(claims, &req, NOW + 1).expect("advance");
+            self.token = out.response.run_token.clone();
+            match out.response.decision {
+                Decision::Execute(d) => {
+                    self.seq = d.step_seq;
+                    self.stage = d.stage_id.clone();
+                    d.stage_id
+                }
+                Decision::AwaitHuman(_) => "await_human".into(),
+                Decision::Complete(_) => "complete".into(),
+                Decision::Escalate(_) => "escalate".into(),
+                Decision::Halt(_) => "halt".into(),
+                Decision::SpawnSubWorkflows(_) => "spawn".into(),
+            }
+        }
+    }
+
+    fn receipt(v: Value) -> StepReceipt {
+        let mut base = json!({"status": "succeeded", "documents": [], "tests_passed": true,
+            "lint_passed": true, "review_approved": true});
+        for (k, x) in v.as_object().expect("object") {
+            base[k] = x.clone();
+        }
+        serde_json::from_value(base).expect("receipt")
+    }
+
+    /// A receipt the engine classifies as `outcome` at a stage of `kind`.
+    fn receipt_for(kind: &str, outcome: &str) -> Option<StepReceipt> {
+        let deliver = kind == "deliver";
+        Some(match outcome {
+            outcome::PASS if deliver => {
+                receipt(json!({"action_key": "merge", "action_outcome": "done"}))
+            }
+            outcome::PASS => receipt(json!({})),
+            outcome::FAIL => receipt(json!({"status": "failed"})),
+            outcome::REVISE => receipt(json!({"status": "needs_revision"})),
+            outcome::BLOCKED => receipt(json!({"status": "blocked"})),
+            outcome::REVIEW_APPROVAL_UNKNOWN => receipt(json!({"review_approved": null})),
+            outcome::DENIED => receipt(json!({"action_key": "merge", "action_outcome": "denied"})),
+            outcome::NEEDS_APPROVAL => {
+                receipt(json!({"action_key": "merge", "action_outcome": "needs_approval"}))
+            }
+            _ => return None,
+        })
+    }
+
+    fn catalog_outcomes(kind: &str) -> Vec<Value> {
+        catalog()["stage_kinds"]
+            .as_array()
+            .expect("kinds")
+            .iter()
+            .find(|k| k["id"] == kind)
+            .expect("kind")["outcomes"]
+            .as_array()
+            .expect("outcomes")
+            .clone()
+    }
+
+    fn route_fields(kind: &str) -> Vec<String> {
+        catalog_outcomes(kind)
+            .iter()
+            .filter_map(|o| o["route"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn each_routed_outcome_follows_the_field_the_catalog_names() {
+        let mut checked = 0;
+        for kind in ["work", "verify", "review", "deliver"] {
+            let fields = route_fields(kind);
+            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            for o in catalog_outcomes(kind) {
+                let (Some(name), Some(field)) = (o["outcome"].as_str(), o["route"].as_str()) else {
+                    continue;
+                };
+                if name == outcome::EXHAUSTED {
+                    continue; // below
+                }
+                let r = receipt_for(kind, name).unwrap_or_else(|| panic!("no receipt for {name}"));
+                let mut run = Run::start(&pack(kind, &refs, json!({})));
+                assert_eq!(run.step(r), format!("m_{field}"), "{kind}/{name}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 10, "only {checked} routes checked");
+    }
+
+    #[test]
+    fn each_fixed_outcome_goes_where_the_catalog_says() {
+        for kind in ["work", "verify", "review", "deliver"] {
+            let fields = route_fields(kind);
+            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            for o in catalog_outcomes(kind) {
+                let (Some(name), Some(fixed)) = (o["outcome"].as_str(), o["fixed"].as_str()) else {
+                    continue;
+                };
+                let Some(r) = receipt_for(kind, name) else {
+                    continue; // checks_failed: below
+                };
+                let mut run = Run::start(&pack(kind, &refs, json!({})));
+                // Protocol 2: escalate pauses for the person.
+                let want = if fixed == "escalate" {
+                    "await_human"
+                } else {
+                    fixed
+                };
+                assert_eq!(run.step(r), want, "{kind}/{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustion_follows_on_exhausted_only_for_a_goto() {
+        let mut run = Run::start(&pack(
+            "work",
+            &["on_pass", "on_exhausted"],
+            json!({"on_fail": "retry"}),
+        ));
+        let fail = || receipt(json!({"status": "failed"}));
+        assert_eq!(run.step(fail()), "s", "first failure retries");
+        assert_eq!(run.step(fail()), "m_on_exhausted", "max_retries 1 used up");
+
+        // on_exhausted escalate on a work stage: retries never run out.
+        let mut run = Run::start(&pack(
+            "work",
+            &["on_pass"],
+            json!({"on_fail": "retry", "on_exhausted": "escalate"}),
+        ));
+        for _ in 0..5 {
+            assert_eq!(run.step(fail()), "s");
+        }
+    }
+
+    #[test]
+    fn checks_failed_goes_to_the_verify_stages_repair_within_max_loops() {
+        let mut v: Value =
+            serde_json::from_str(&pack("deliver", &["on_pass"], json!({}))).expect("json");
+        // verify (entry) -> deliver; verify's on_fail goes to `repair`.
+        let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
+        stages.insert(
+            0,
+            json!({"stage_id": "verify", "title": "v", "role": "tester", "tier": "fast",
+                   "kind": "verify", "template": "x", "max_retries": 0,
+                   "on_pass": {"goto": "s"}, "on_fail": {"goto": "repair"}}),
+        );
+        let mut repair = super::routing::marker("repair");
+        repair["on_pass"] = json!({"goto": "verify"});
+        stages.push(repair);
+        stages[1]["on_fail"] = json!("halt");
+        v["workflows"][0]["entry"] = json!("verify");
+        let premerge =
+            || receipt(json!({"status": "failed", "notes": crate::engine::PREMERGE_FAILED}));
+        let mut run = Run::start(&v.to_string());
+        assert_eq!(run.step(receipt(json!({}))), "s");
+        assert_eq!(run.step(premerge()), "repair", "loop 1 of 2");
+
+        // max_loops 0: no repair round, the person decides.
+        v["workflows"][0]["limits"]["max_loops"] = json!(0);
+        let mut run = Run::start(&v.to_string());
+        assert_eq!(run.step(receipt(json!({}))), "s");
+        assert_eq!(run.step(premerge()), "await_human");
+
+        // No earlier verify stage: on_fail.
+        let mut run = Run::start(&pack("deliver", &["on_pass", "on_fail"], json!({})));
+        assert_eq!(run.step(premerge()), "m_on_fail");
+    }
+}
+
+#[test]
+fn the_compiler_enforces_the_floor_values_the_catalog_exports() {
+    let c = catalog();
+    let floor = |path: &str, key: &str| -> u64 {
+        c["floors"]
+            .as_array()
+            .expect("floors")
+            .iter()
+            .find(|f| f["path"] == path)
+            .and_then(|f| f[key].as_u64())
+            .unwrap_or_else(|| panic!("{path}.{key}"))
+    };
+    let retries = floor("workflows[].stages[].max_retries", "max");
+    assert!(compiles(json!({"max_retries": retries}), limits()));
+    assert!(!compiles(json!({"max_retries": retries + 1}), limits()));
+
+    let step = floor("workflows[].limits.step_ttl_ms", "min");
+    let mut l = limits();
+    l["step_ttl_ms"] = json!(step);
+    assert!(compiles(json!({}), l.clone()));
+    l["step_ttl_ms"] = json!(step - 1);
+    assert!(!compiles(json!({}), l));
+
+    for (field, path) in [
+        ("run_ttl_ms", "workflows[].limits.run_ttl_ms"),
+        ("wait_ttl_ms", "workflows[].limits.wait_ttl_ms"),
+        ("suspension_ttl_ms", "workflows[].limits.suspension_ttl_ms"),
+    ] {
+        let (lo, hi) = (floor(path, "min"), floor(path, "max"));
+        let mut l = limits();
+        l["run_ttl_ms"] = json!(0);
+        l[field] = json!(lo);
+        assert!(compiles(json!({}), l.clone()), "{field} = min");
+        l[field] = json!(lo - 1);
+        assert!(!compiles(json!({}), l.clone()), "{field} < min");
+        l[field] = json!(hi);
+        // step_ttl_ms must stay within run_ttl_ms when that is the field.
+        if field == "run_ttl_ms" {
+            l["step_ttl_ms"] = json!(60_000);
+        }
+        assert!(compiles(json!({}), l.clone()), "{field} = max");
+        l[field] = json!(hi + 1);
+        assert!(!compiles(json!({}), l), "{field} > max");
+    }
+
+    let turns = floor("exact_calls[provider_turn].max_turns", "max");
+    let call = |n: u64| {
+        json!({"exact_calls": [{"type": "provider_turn", "role": "implementer", "tier": "fast",
+            "allowed_tools": [], "max_turns": n}]})
+    };
+    assert!(compiles(call(turns), limits()));
+    assert!(!compiles(call(turns + 1), limits()));
+
+    let tools = floor("exact_calls[provider_turn].allowed_tools", "max_items") as usize;
+    let names: Vec<String> = (0..=tools).map(|i| format!("t{i}")).collect();
+    let with = |t: &[String]| {
+        json!({"exact_calls": [{"type": "provider_turn", "role": "implementer", "tier": "fast",
+            "allowed_tools": t}]})
+    };
+    assert!(compiles(with(&names[..tools]), limits()));
+    assert!(!compiles(with(&names), limits()));
+
+    let chars = floor("exact_calls[*] names", "max_chars") as usize;
+    assert!(compiles(with(&["a".repeat(chars)]), limits()));
+    assert!(!compiles(with(&["a".repeat(chars + 1)]), limits()));
+
+    let stages = floor("workflows[].stages", "max_items") as usize;
+    let many = |n: usize| -> bool {
+        let mut list = vec![stage(json!({"on_pass": {"goto": "s1"}}))];
+        for i in 1..n {
+            let mut s = stage(json!({}));
+            s["stage_id"] = json!(format!("s{i}"));
+            if i + 1 < n {
+                s["on_pass"] = json!({"goto": format!("s{}", i + 1)});
+            }
+            list.push(s);
+        }
+        let v = json!({"pack_id": "t", "version": "1.0.0", "workflows": [{"workflow_id": "w",
+            "version": "1.0.0", "title": "w", "entry": "s", "limits": limits(), "gates": gates(),
+            "stages": list}]});
+        CompiledPack::compile(&v.to_string(), &|_| None).is_ok()
+    };
+    assert!(many(stages));
+    assert!(!many(stages + 1));
+
+    let label = floor("workflows[].stages[].spawn[].label", "max_bytes") as usize;
+    let fan = |label: &str| -> bool {
+        let v = json!({"pack_id": "t", "version": "1.0.0", "workflows": [
+            {"workflow_id": "c", "version": "1.0.0", "title": "c", "entry": "s", "child_only": true,
+             "limits": limits(), "gates": gates(), "stages": [stage(json!({}))]},
+            {"workflow_id": "w", "version": "1.0.0", "title": "w", "entry": "s",
+             "limits": limits(), "gates": gates(), "stages": [
+                stage(json!({"on_pass": {"goto": "f"}})),
+                {"stage_id": "f", "title": "f", "role": "orchestrator", "tier": "fast",
+                 "kind": "fanout", "max_retries": 0, "on_pass": "complete", "on_fail": "halt",
+                 "spawn": [{"workflow_id": "c", "role": "implementer", "label": label}]}]}]});
+        CompiledPack::compile(&v.to_string(), &|_| None).is_ok()
+    };
+    assert!(fan(&"a".repeat(label)));
+    assert!(!fan(&"a".repeat(label + 1)));
+    // Bytes, not characters: 33 two-byte characters are 66 bytes.
+    assert!(!fan(&"é".repeat(label / 2 + 1)));
 }
