@@ -398,7 +398,14 @@ jobs:
           if [ "$BACKEND" = "pack" ]; then
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
           else
-            if ! docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 240; then
+            # A cell that reads the store is unhealthy until it has flows. If its
+            # first read fails it asks again every minute, so keep waiting.
+            SECONDS=0
+            until docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 240; do
+              if [ "${#FLOWS_ON[@]}" -gt 0 ] && [ "$SECONDS" -lt 240 ]; then
+                sleep 10
+                continue
+              fi
               docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
               # A cell without flows answers 503 and says why.
               for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
@@ -408,7 +415,7 @@ jobs:
               done
               echo "::error::Not every service became healthy. To go back, set the pool's previous image tag and deploy."
               exit 1
-            fi
+            done
           fi
 
           for pool in "${FLOWS_OFF[@]}"; do

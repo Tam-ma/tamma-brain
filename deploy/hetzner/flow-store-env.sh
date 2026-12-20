@@ -47,6 +47,8 @@ for pool in DESKTOP SAAS; do
     "FLOWS_${pool}_S3_HOST=$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com"
     "FLOWS_${pool}_S3_ACCESS_KEY_ID=$FLOWS_STORE_ACCESS_KEY_ID"
     "FLOWS_${pool}_S3_SECRET_ACCESS_KEY=$FLOWS_STORE_SECRET_ACCESS_KEY"
+    # A cell without flows asks the store again only after this long.
+    "FLOWS_${pool}_REFRESH_MINUTES=1"
   )
 done
 printf '%s\n' "${out[@]}"

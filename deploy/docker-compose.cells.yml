@@ -103,12 +103,6 @@ x-cell: &cell
   tmpfs: [/tmp, /app/App_Data:mode=1777]
   healthcheck:
     test: ["CMD", "curl", "--http2-prior-knowledge", "-fsS", "http://localhost:8080/internal/brain/v1/health"]
-    # 503 until the cell has flows, which from the store takes a first read.
-    # Failures before start_period ends do not count.
-    interval: 10s
-    timeout: 5s
-    retries: 6
-    start_period: 150s
   environment: &cell-env
     ASPNETCORE_URLS: http://0.0.0.0:8080
     # h2c so the gateway can use HTTP/2 prior knowledge on the internal hop.
@@ -117,7 +111,6 @@ x-cell: &cell
     TAMMA_BRAIN_CELL_MAX_SKEW_SECONDS: "30"
     TAMMA_BRAIN_FLOWS_S3_BUCKET: ${FLOWS_S3_BUCKET:-tamma-flows-brain}
     TAMMA_BRAIN_FLOWS_CHANNEL: ${FLOWS_CHANNEL:-production}
-    TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_REFRESH_MINUTES:-5}
 
 # Lets one pool's cells reach the flow store and nothing else. On the pool's
 # `store-*` network it answers to the store's host name and passes the TLS connection on
@@ -304,6 +297,7 @@ services:
       TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_DESKTOP_S3_HOST:+https://${FLOWS_DESKTOP_S3_HOST}}
       TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_DESKTOP_S3_ACCESS_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_DESKTOP_S3_SECRET_ACCESS_KEY:-}
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_DESKTOP_REFRESH_MINUTES:-5}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
@@ -325,6 +319,7 @@ services:
       TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_DESKTOP_S3_HOST:+https://${FLOWS_DESKTOP_S3_HOST}}
       TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_DESKTOP_S3_ACCESS_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_DESKTOP_S3_SECRET_ACCESS_KEY:-}
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_DESKTOP_REFRESH_MINUTES:-5}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
@@ -373,6 +368,7 @@ services:
       TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_SAAS_S3_HOST:+https://${FLOWS_SAAS_S3_HOST}}
       TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_SAAS_S3_ACCESS_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_SAAS_S3_SECRET_ACCESS_KEY:-}
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_SAAS_REFRESH_MINUTES:-5}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
@@ -394,6 +390,7 @@ services:
       TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_SAAS_S3_HOST:+https://${FLOWS_SAAS_S3_HOST}}
       TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_SAAS_S3_ACCESS_KEY_ID:-}
       TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_SAAS_S3_SECRET_ACCESS_KEY:-}
+      TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_SAAS_REFRESH_MINUTES:-5}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}

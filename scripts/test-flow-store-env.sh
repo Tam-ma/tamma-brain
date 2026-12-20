@@ -33,7 +33,8 @@ saas_store="TAMMA_ELSA_DESKTOP_IMAGE=$image:$old
 TAMMA_ELSA_SAAS_IMAGE=$image:$new
 FLOWS_SAAS_S3_HOST=$HOST
 FLOWS_SAAS_S3_ACCESS_KEY_ID=testid
-FLOWS_SAAS_S3_SECRET_ACCESS_KEY=testvalue"
+FLOWS_SAAS_S3_SECRET_ACCESS_KEY=testvalue
+FLOWS_SAAS_REFRESH_MINUTES=1"
 creds=(CLOUDFLARE_ACCOUNT_ID="$ACCOUNT" FLOWS_STORE_ACCESS_KEY_ID=testid FLOWS_STORE_SECRET_ACCESS_KEY=testvalue)
 
 mapping; expect "$built_in" "nothing set"
@@ -78,6 +79,7 @@ for pool, source in want.items():
         assert cell["image"] == f"ghcr.io/tam-ma/tamma-elsa:{source}", (pool, n, cell["image"])
         on = source != "sha-65fa001"
         keys = [env[f"TAMMA_BRAIN_FLOWS_S3_{k}"] for k in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY")]
+        assert env["TAMMA_BRAIN_FLOWS_REFRESH_MINUTES"] == ("1" if on else "5"), (pool, n, "refresh")
         assert keys == (["testid", "testvalue"] if on else ["", ""]), (pool, n, "credential")
         # A cell has no way out of its own.
         assert all(networks[name].get("internal") for name in cell["networks"]), (pool, n, "network")
@@ -97,8 +99,12 @@ holders = {name for name, s in services.items() if "testvalue" in json.dumps(s)}
 assert holders == {f"{p}-cell-{n}" for p, s in want.items() if s != "sha-65fa001" for n in (1, 2)}, holders
 PY
 }
+# Compose restarts a service when its hash changes.
+hashes() { "${compose[@]}" --profile "*" config --hash '*' | grep "^$1-cell-" | sort; }
 mapping; render; check desktop="$old" saas="$old"
+before="$(hashes desktop)"; [ "$(wc -l <<<"$before")" -eq 2 ] || fail "no hashes"
 mapping ELSA_TAG_SAAS="$new" "${creds[@]}"; render; check desktop="$old" saas="$new"
+[ "$(hashes desktop)" = "$before" ] || fail "moving SaaS restarts the Desktop cells"
 mapping ELSA_TAG_DESKTOP="$new" ELSA_TAG_SAAS="$new" "${creds[@]}"; render; check desktop="$new" saas="$new"
 echo "flow store mapping: ok"
 
@@ -107,11 +113,19 @@ echo "flow store mapping: ok"
 cat > "$work/r2.py" <<'PY'
 import base64, hashlib, hmac, http.server, json, os, re, sys
 work = sys.argv[1]
-def envelope(target):
-    p = {"schema": "tamma.flow-index.v1", "target": target, "channel": "production",
-         "seq": 7, "commit": "a" * 40, "flows": {"sample": {}}}
-    payload = base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=")
-    return json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": payload, "signatures": []})
+FILE = b'{"made": "up"}'
+def envelope(target, mode):
+    def version(v): return {"path": f"flows/sample/{v}.json", "sha256": hashlib.sha256(FILE).hexdigest(),
+                            "size": len(FILE), "requires": {"engine": ">=1"}}
+    p = {"schema": "tamma.flow-index.v1", "target": target, "channel": "production", "seq": 7, "commit": "a" * 40,
+         "flows": {"sample": {"active": "1.1.0", "versions": {v: version(v) for v in ("1.0.0", "1.1.0")}}}}
+    e = {"schema": "tamma.signed-flow-index.v1", "signatures": [{"key_id": "test", "sig": "A" * 86}]}
+    if mode == "payload": p["schema"] = "tamma.flow-index.v2"
+    if mode == "no-versions": p["flows"]["sample"] = {}
+    if mode == "unsigned": e["signatures"] = []
+    if mode == "huge": e["pad"] = "x" * 1024 * 1024
+    e["payload"] = base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=")
+    return json.dumps(e)
 def h(k, m): return hmac.new(k, m.encode(), hashlib.sha256).digest()
 class R2(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -131,12 +145,18 @@ class R2(http.server.BaseHTTPRequestHandler):
         mode = open(f"{work}/mode").read().strip()
         bucket = self.path.split("/")[1]
         target = {"tamma-flows-brain": "brain", "tamma-flows-lite": "lite"}[bucket]
-        assert self.path == f"/{bucket}/production/index.json"
-        code, body = 200, envelope("lite" if mode == "other" else target)
-        if not self.signed() or (target == "lite" and mode != "wide"): code, body = 403, "no"
+        name = self.path.removeprefix(f"/{bucket}/production/")
+        if name == "index.json": code, body = 200, envelope("lite" if mode == "other" else target, mode)
+        elif name == "flows/sample/1.0.0.json" and mode == "lost": code, body = 404, "none"
+        elif name == "flows/sample/1.1.0.json" and mode == "changed": code, body = 200, FILE.decode().upper()
+        else: code, body = 200, FILE.decode()
+        if not self.signed() or (target == "lite" and mode not in ("wide", "busy")): code, body = 403, "no"
+        elif target == "lite" and mode == "busy": code = 503
         elif mode == "empty": code, body = 404, "none"
         elif mode == "junk": body = "<html>"
-        self.send_response(code); self.end_headers(); self.wfile.write(body.encode())
+        self.send_response(code)
+        if code == 503: self.send_header("Retry-After", "60")
+        self.end_headers(); self.wfile.write(body.encode())
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), R2)
 open(f"{work}/port.new", "w").write(str(s.server_port)); os.rename(f"{work}/port.new", f"{work}/port")
 s.serve_forever()
@@ -149,9 +169,11 @@ key_check() {
     bash deploy/hetzner/check-flow-store.sh > "$work/out" 2> "$work/err"
 }
 key_check || fail "a good key: $(cat "$work/err")"
-grep -q "index 7, commit aaaaaaa, 1 flows" "$work/out" || fail "a good key: $(cat "$work/out")"
+grep -q "index 7, commit aaaaaaa, 1 flows, 2 files" "$work/out" || fail "a good key: $(cat "$work/out")"
 if grep -q warning "$work/out"; then fail "warned about a key for one bucket"; fi
 echo wide > "$work/mode"; key_check; grep -q "^::warning.*tamma-flows-lite" "$work/out" || fail "no warning about a wider key"
+# The question about the other bucket never holds a deploy up.
+echo busy > "$work/mode"; SECONDS=0; key_check || fail "a busy Lite bucket"; [ "$SECONDS" -lt 15 ] || fail "waited for the Lite bucket"
 # no MODE WHAT [NAME=VALUE]: refused, with WHAT in the error and no value.
 no() {
   echo "$1" > "$work/mode"; local what="$2"; shift 2
@@ -163,7 +185,9 @@ no ok "refused the key" FLOWS_STORE_ACCESS_KEY_ID=testidX
 no ok "FLOWS_STORE_ACCESS_KEY_ID" FLOWS_STORE_ACCESS_KEY_ID=
 no empty "has no production/index.json"
 no junk "not a signed flow index"
-no other "not a signed flow index"
+for mode in other payload no-versions unsigned huge; do no "$mode" "not a signed flow index"; done
+no lost "Not every file"
+no changed "Not every file"
 kill "$stub"; wait "$stub" 2>/dev/null || true
 no ok "did not answer"
 echo "flow store key check: ok"
