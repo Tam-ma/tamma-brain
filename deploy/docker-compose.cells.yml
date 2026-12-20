@@ -41,6 +41,16 @@
 #   CLOUDFLARE_STUDIO_DESKTOP_TUNNEL_TOKEN=<desktop admin tunnel token>
 #   CLOUDFLARE_STUDIO_SAAS_TUNNEL_TOKEN=<saas admin tunnel token>
 #
+# Cell images after sha-65fa001 have no flows built in and read the flow store
+# (docs/HETZNER-DEPLOYMENT.md). For each pool on such an image, start its
+# forwarder too (`--profile flows-desktop`, `flows-saas`) and set:
+#
+#   TAMMA_ELSA_DESKTOP_IMAGE=ghcr.io/tam-ma/tamma-elsa:sha-<commit>
+#   FLOWS_DESKTOP_S3_HOST=<account id>.r2.cloudflarestorage.com
+#   FLOWS_DESKTOP_S3_ACCESS_KEY_ID=<read-only key>
+#   FLOWS_DESKTOP_S3_SECRET_ACCESS_KEY=<its secret>
+#   (for SaaS: TAMMA_ELSA_SAAS_IMAGE and FLOWS_SAAS_*)
+#
 # `tamma-elsa` is the .NET Tamma.ElsaServer image published from Tam-ma/tamma.
 
 name: tamma-cells
@@ -56,6 +66,15 @@ networks:
   db-desktop:
     internal: true
   db-saas:
+    internal: true
+  # The only way out for a pool that reads the flow store: joined by that
+  # pool's `flow-store-*` forwarder, never by a cell.
+  flows-desktop: {}
+  flows-saas: {}
+  # A pool's cells and its forwarder, and nothing else.
+  store-desktop:
+    internal: true
+  store-saas:
     internal: true
   # Gateway ↔ Redis only.
   state:
@@ -78,7 +97,6 @@ x-logging: &logging
 
 x-cell: &cell
   logging: *logging
-  image: ${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}
   restart: unless-stopped
   read_only: true
   security_opt: ["no-new-privileges:true"]
@@ -91,6 +109,61 @@ x-cell: &cell
     Kestrel__EndpointDefaults__Protocols: Http2
     TAMMA_BRAIN_CELL_ENABLED: "true"
     TAMMA_BRAIN_CELL_MAX_SKEW_SECONDS: "30"
+    TAMMA_BRAIN_FLOWS_S3_BUCKET: ${FLOWS_S3_BUCKET:-tamma-flows-brain}
+    TAMMA_BRAIN_FLOWS_CHANNEL: ${FLOWS_CHANNEL:-production}
+    TAMMA_BRAIN_FLOWS_REFRESH_MINUTES: ${FLOWS_REFRESH_MINUTES:-5}
+
+# Lets one pool's cells reach the flow store and nothing else. On the pool's
+# `store-*` network it answers to the store's host name and passes the TLS connection on
+# unopened, so the cell still checks the store's certificate. It asks public
+# DNS, because Docker's would return its own address for that name.
+x-flow-store: &flow-store
+  logging: *logging
+  image: haproxy:3.2-alpine
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:mode=1777"]
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/"]
+    interval: 2s
+    timeout: 3s
+    retries: 15
+  command:
+    - sh
+    - -c
+    - |
+      cat > /tmp/haproxy.cfg <<CFG
+      global
+        maxconn 64
+        log stdout format raw local0
+      defaults
+        mode tcp
+        log global
+        timeout connect 5s
+        timeout client 60s
+        timeout server 60s
+      resolvers public
+        nameserver one 1.1.1.1:53
+        nameserver two 9.9.9.9:53
+        accepted_payload_size 4096
+      # Healthy once the store's name is resolved.
+      frontend health
+        mode http
+        bind 127.0.0.1:8081
+        monitor-uri /
+        monitor fail if { nbsrv(store) lt 1 }
+      frontend cells
+        bind :443
+        tcp-request inspect-delay 5s
+        tcp-request content accept if { req.ssl_sni -i $$STORE_HOST }
+        tcp-request content reject
+        default_backend store
+      backend store
+        server store $$STORE_HOST:443 resolvers public resolve-prefer ipv4 init-addr none
+      CFG
+      exec haproxy -W -db -f /tmp/haproxy.cfg
 
 services:
   gateway:
@@ -216,11 +289,15 @@ services:
   # ------------------------------------------------------------------ Desktop pool
   desktop-cell-1:
     <<: *cell
-    networks: [cells-desktop, db-desktop]
+    image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
+    networks: [cells-desktop, db-desktop, store-desktop]
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-1
       CELL_POOL: desktop
+      TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_DESKTOP_S3_HOST:+https://${FLOWS_DESKTOP_S3_HOST}}
+      TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_DESKTOP_S3_ACCESS_KEY_ID:-}
+      TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_DESKTOP_S3_SECRET_ACCESS_KEY:-}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
@@ -233,11 +310,15 @@ services:
 
   desktop-cell-2:
     <<: *cell
-    networks: [cells-desktop, db-desktop]
+    image: ${TAMMA_ELSA_DESKTOP_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
+    networks: [cells-desktop, db-desktop, store-desktop]
     environment:
       <<: *cell-env
       CELL_ID: desktop-cell-2
       CELL_POOL: desktop
+      TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_DESKTOP_S3_HOST:+https://${FLOWS_DESKTOP_S3_HOST}}
+      TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_DESKTOP_S3_ACCESS_KEY_ID:-}
+      TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_DESKTOP_S3_SECRET_ACCESS_KEY:-}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_DESKTOP:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_DESKTOP_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_DESKTOP_ADMIN_PASSWORD:?set in .env}
@@ -247,6 +328,16 @@ services:
     depends_on:
       elsa-desktop-db:
         condition: service_healthy
+
+  flow-store-desktop:
+    <<: *flow-store
+    profiles: [flows-desktop]
+    environment:
+      STORE_HOST: ${FLOWS_DESKTOP_S3_HOST:-flow-store.invalid}
+    networks:
+      store-desktop:
+        aliases: ["${FLOWS_DESKTOP_S3_HOST:-flow-store.invalid}"]
+      flows-desktop: {}
 
   elsa-desktop-db:
     logging: *logging
@@ -267,11 +358,15 @@ services:
   # --------------------------------------------------------------------- SaaS pool
   saas-cell-1:
     <<: *cell
-    networks: [cells-saas, db-saas]
+    image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
+    networks: [cells-saas, db-saas, store-saas]
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-1
       CELL_POOL: saas
+      TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_SAAS_S3_HOST:+https://${FLOWS_SAAS_S3_HOST}}
+      TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_SAAS_S3_ACCESS_KEY_ID:-}
+      TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_SAAS_S3_SECRET_ACCESS_KEY:-}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
@@ -284,11 +379,15 @@ services:
 
   saas-cell-2:
     <<: *cell
-    networks: [cells-saas, db-saas]
+    image: ${TAMMA_ELSA_SAAS_IMAGE:-${TAMMA_ELSA_SERVER_IMAGE:-ghcr.io/tam-ma/tamma-elsa:sha-65fa001}}
+    networks: [cells-saas, db-saas, store-saas]
     environment:
       <<: *cell-env
       CELL_ID: saas-cell-2
       CELL_POOL: saas
+      TAMMA_BRAIN_FLOWS_S3_ENDPOINT: ${FLOWS_SAAS_S3_HOST:+https://${FLOWS_SAAS_S3_HOST}}
+      TAMMA_BRAIN_FLOWS_S3_ACCESS_KEY_ID: ${FLOWS_SAAS_S3_ACCESS_KEY_ID:-}
+      TAMMA_BRAIN_FLOWS_S3_SECRET_ACCESS_KEY: ${FLOWS_SAAS_S3_SECRET_ACCESS_KEY:-}
       TAMMA_BRAIN_CELL_KEY: ${CELL_KEY_SAAS:?set in .env}
       Elsa__Identity__SigningKey: ${ELSA_SAAS_SIGNING_KEY:?set in .env}
       Elsa__Identity__AdminPassword: ${ELSA_SAAS_ADMIN_PASSWORD:?set in .env}
@@ -298,6 +397,16 @@ services:
     depends_on:
       elsa-saas-db:
         condition: service_healthy
+
+  flow-store-saas:
+    <<: *flow-store
+    profiles: [flows-saas]
+    environment:
+      STORE_HOST: ${FLOWS_SAAS_S3_HOST:-flow-store.invalid}
+    networks:
+      store-saas:
+        aliases: ["${FLOWS_SAAS_S3_HOST:-flow-store.invalid}"]
+      flows-saas: {}
 
   elsa-saas-db:
     logging: *logging

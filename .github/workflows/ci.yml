@@ -105,6 +105,15 @@ jobs:
       - name: Dry run, sandbox run and replays (docs/FLOW-RUNNER.md)
         run: scripts/test-flow-runner.sh
 
+  flow-store-env:
+    name: Cell images and flow store settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mapping, what each pool gets, and the only way out
+        run: scripts/test-flow-store-env.sh --network
+
   guard:
     name: no-secret / no-instance guard
     runs-on: ubuntu-latest
