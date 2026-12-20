@@ -212,6 +212,22 @@ fn nothing_in_a_pack_folder_is_passed_over() {
 }
 
 #[test]
+fn what_finder_and_explorer_leave_is_not_in_the_way() {
+    let (_tmp, packs) = repository();
+    let dir = packs.to_str().expect("path");
+    for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._1.0.0.json"] {
+        fs::write(packs.join("sample").join(name), [0u8, 159]).expect("write");
+    }
+    let (ok, text) = flows(&["validate", "--packs", dir]);
+    assert!(ok, "{text}");
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
+    assert!(ok, "{text}");
+    // Any other hidden file is still an error.
+    fs::write(packs.join("sample/.1.2.0.json.swp"), "").expect("write");
+    assert!(!flows(&["validate", "--packs", dir]).0);
+}
+
+#[test]
 fn flags_that_would_be_ignored_are_refused() {
     let (_tmp, packs) = repository();
     let dir = packs.to_str().expect("path");
