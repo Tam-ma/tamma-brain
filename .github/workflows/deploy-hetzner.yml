@@ -204,6 +204,10 @@ jobs:
           CELL_ENV=""
           if [ "$BACKEND" = "elsa_cells" ]; then
             CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
+            # With a key that cannot read the store, no cell would start.
+            if grep -q '^FLOWS_[A-Z]*_S3_HOST=.' <<<"$CELL_ENV"; then
+              bash deploy/hetzner/check-flow-store.sh
+            fi
           fi
 
           # Ephemeral SSH key + pinned known_hosts (StrictHostKeyChecking=yes).
@@ -394,7 +398,24 @@ jobs:
           if [ "$BACKEND" = "pack" ]; then
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans "${SERVICES[@]}"
           else
-            docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 180
+            # A cell that reads the store is unhealthy until it has flows. If its
+            # first read fails it asks again every minute, so keep waiting.
+            SECONDS=0
+            until docker compose -f docker-compose.cells.yml "${PROFILES[@]}" up -d --remove-orphans --wait --wait-timeout 240; do
+              if [ "${#FLOWS_ON[@]}" -gt 0 ] && [ "$SECONDS" -lt 240 ]; then
+                sleep 10
+                continue
+              fi
+              docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
+              # A cell without flows answers 503 and says why.
+              for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+                echo "$cell: $(docker compose -f docker-compose.cells.yml exec -T "$cell" \
+                  curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+                  </dev/null 2>&1 | head -c 500 || true)"
+              done
+              echo "::error::Not every service became healthy. To go back, set the pool's previous image tag and deploy."
+              exit 1
+            done
           fi
 
           for pool in "${FLOWS_OFF[@]}"; do

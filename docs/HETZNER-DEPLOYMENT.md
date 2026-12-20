@@ -62,6 +62,7 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_ID` / `GH_APP_CLIENT_ID` / `GH_APP_CLIENT_SECRET` / `GH_APP_PRIVATE_KEY` | for the GitHub App | App id, OAuth client id and secret, and the app's PEM private key (paste the whole PEM) |
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
    | `FLOWS_STORE_ACCESS_KEY_ID` / `FLOWS_STORE_SECRET_ACCESS_KEY` | for the flow store | Read-only R2 key pair ([below](#cell-images-and-the-flow-store)) |
+   | `CLOUDFLARE_ACCOUNT_ID` | for the flow store | The account that holds the store. An organization secret |
 
    The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
 
@@ -77,7 +78,9 @@ The deploy never follows `tamma-elsa:main`. Each cell pool runs the image tag in
 | `TAMMA_ELSA_TAG_SAAS` | `sha-65fa001` |
 | `TAMMA_ELSA_TAG_DESKTOP` | `sha-65fa001` |
 
-`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, the deploy stops before it touches the server. After the rollout it asks each of those cells which index of the store it runs on, and fails if a cell has none.
+`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, or the key cannot read the cells' index and every file it lists in `tamma-flows-brain`, the deploy stops before it touches the server. A cell answers its health check with `503` until it has flows. It asks the store once a minute, and the deploy keeps waiting for at least 4 minutes. After the rollout it asks each of those cells which index of the store it runs on, and fails if a cell has none.
+
+After setting the two `FLOWS_STORE_*` secrets, run **Actions → Check the cells' flow store key**. It reads the index and its files with them and changes nothing.
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
