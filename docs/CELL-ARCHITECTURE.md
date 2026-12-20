@@ -271,15 +271,12 @@ and a 1 MiB response cap.
 
 Admin calls can go to any replica. With Redis they reach all replicas (see above).
 
-Configuration: `TAMMA_BRAIN_BACKEND=elsa_cells`, `TAMMA_BRAIN_CELLS_DESKTOP`,
+Configuration: `TAMMA_BRAIN_CELLS_DESKTOP`,
 `TAMMA_BRAIN_CELLS_SAAS` (seed lists), `TAMMA_BRAIN_CELL_SYNC_MS`, `TAMMA_BRAIN_CELL_KEY_DESKTOP`, `TAMMA_BRAIN_CELL_KEY_SAAS`,
 `TAMMA_BRAIN_CELL_TIMEOUT_MS`, `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS`,
 `TAMMA_BRAIN_CELL_H2C`. See `deploy/docker-compose.cells.yml` for a reference topology.
-With `elsa_cells` the gateway has no packs: the cells have the flows, and
-`TAMMA_BRAIN_PACK_DIR` is ignored. Publishing, activating or retiring a pack
-through the admin API answers 409.
-The default `TAMMA_BRAIN_BACKEND=pack` keeps the in-process pack engine. Pool pinning
-and `CELL.POOL_MISMATCH` apply to that backend too.
+The gateway has no packs: the cells have the flows. `GET /v1/admin/packs` always
+answers an empty list, and `TAMMA_BRAIN_BACKEND` can be unset or `elsa_cells`.
 
 ## Device revocation
 
@@ -349,10 +346,7 @@ On the gateway it:
   `tamma_brain_seats_erased_total`.
 
 It does not reach: idempotent answers and per-run high-water marks (keyed by run,
-not seat; they expire after 15 minutes and 48 hours by default), the pack engine's
-in-memory run events (keyed by run; hidden and then purged by the 30-second
-maintenance task 47 hours after the run's last event, or 7 days less an hour after
-its first, whichever is sooner),
+not seat; they expire after 15 minutes and 48 hours by default)
 and audit events already written.
 
 The router (`tamma-brain-router`) never sends an erase to one backend alone: any

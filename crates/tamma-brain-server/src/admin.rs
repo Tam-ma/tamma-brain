@@ -1,106 +1,26 @@
-//! Admin pack lifecycle endpoints (admin bearer only).
-//!
-//! Every publish is fully verified — Ed25519 manifest signature, per-file
-//! SHA-256, and complete graph compilation — *before* the registry is touched.
-//! The registry then swaps in a new state atomically, so a rejected update
-//! never disturbs live traffic.
+//! Admin endpoints: the cells and an analytics snapshot (admin bearer only).
 
 use std::sync::atomic::Ordering::Relaxed;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
-use tamma_brain_core::{
-    pack::{load_signed_pack_dir, verify_wire_bundle},
-    CoreError,
-};
 use tamma_brain_protocol::{
     admin::{
         AdminAnalyticsResponse, AdminCellListResponse, AdminDrainCellRequest,
         AdminRegisterCellRequest, CellAnalyticsSummary, CellStatus, PackAnalyticsSummary,
-        PackListResponse, PackState, PackVersionRequest, PublishPackRequest,
+        PackListResponse,
     },
-    CellPool, ErrorCode,
+    CellPool,
 };
 
 use crate::{
-    backend::BackendKind,
     error::ApiError,
     extract::{Admin, WireJson},
     state::AppState,
 };
 
-fn validation_failed(e: CoreError) -> ApiError {
-    match e {
-        // Admin callers get the precise validation reason.
-        CoreError::Pack(msg) => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::BadRequest,
-            format!("pack validation failed: {msg}"),
-        ),
-        other => other.into(),
-    }
-}
-
-/// Only the pack engine runs packs. With Elsa cells a change here would
-/// look done and have no effect.
-fn runs_packs(st: &AppState) -> Result<(), ApiError> {
-    match st.backend.kind() {
-        BackendKind::Pack => Ok(()),
-        BackendKind::ElsaCells => Err(CoreError::Conflict(
-            "the Elsa cells have the flows; this gateway has no packs",
-        )
-        .into()),
-    }
-}
-
-pub async fn list(State(st): State<AppState>, _: Admin) -> Json<PackListResponse> {
-    Json(st.engine.registry().list())
-}
-
-pub async fn publish(
-    State(st): State<AppState>,
-    _: Admin,
-    WireJson(req): WireJson<PublishPackRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    runs_packs(&st)?;
-    let pack = match &req.bundle {
-        Some(bundle) => verify_wire_bundle(bundle, &st.pack_keys),
-        None => match &st.pack_dir {
-            Some(dir) => load_signed_pack_dir(dir, &st.pack_keys),
-            None => Err(CoreError::BadRequest(
-                "no bundle supplied and no pack directory configured".into(),
-            )),
-        },
-    }
-    .map_err(validation_failed)?;
-    let version = pack.version_tag.clone();
-    let state =
-        st.engine
-            .registry()
-            .publish(pack, req.keep_canary, req.canary_tenants, st.now())?;
-    tracing::info!(pack_version = %version, state = ?state, "pack published");
-    Ok((StatusCode::CREATED, Json(st.engine.registry().list())))
-}
-
-pub async fn activate(
-    State(st): State<AppState>,
-    _: Admin,
-    WireJson(req): WireJson<PackVersionRequest>,
-) -> Result<Json<PackListResponse>, ApiError> {
-    runs_packs(&st)?;
-    st.engine.registry().activate(&req.pack_version)?;
-    tracing::info!(pack_version = %req.pack_version, "pack activated");
-    Ok(Json(st.engine.registry().list()))
-}
-
-pub async fn retire(
-    State(st): State<AppState>,
-    _: Admin,
-    WireJson(req): WireJson<PackVersionRequest>,
-) -> Result<Json<PackListResponse>, ApiError> {
-    runs_packs(&st)?;
-    st.engine.registry().retire(&req.pack_version)?;
-    tracing::info!(pack_version = %req.pack_version, "pack retired");
-    Ok(Json(st.engine.registry().list()))
+/// Always empty: the cells have the flows. The admin site still asks.
+pub async fn list_packs(_: Admin) -> Json<PackListResponse> {
+    Json(PackListResponse { packs: Vec::new() })
 }
 
 // ---------------------------------------------------------------------------
@@ -169,26 +89,15 @@ pub async fn analytics(State(st): State<AppState>, _: Admin) -> Json<AdminAnalyt
         audit_stats.dropped.load(Relaxed),
     );
 
-    let pack_list = st.engine.registry().list();
-    let mut packs = PackAnalyticsSummary {
-        total: pack_list.packs.len() as u64,
+    // The cells have the flows. The admin site still reads these counts.
+    let packs = PackAnalyticsSummary {
+        total: 0,
         active: 0,
         canary: 0,
         draining: 0,
         retired: 0,
         active_version: None,
     };
-    for p in &pack_list.packs {
-        match p.state {
-            PackState::Active => {
-                packs.active += 1;
-                packs.active_version = Some(p.pack_version.clone());
-            }
-            PackState::Canary => packs.canary += 1,
-            PackState::Draining => packs.draining += 1,
-            PackState::Retired => packs.retired += 1,
-        }
-    }
 
     let cell_list = st.cells.list_cells();
     let mut cells = CellAnalyticsSummary {
@@ -223,15 +132,10 @@ pub async fn analytics(State(st): State<AppState>, _: Admin) -> Json<AdminAnalyt
         }
     }
 
-    let backend = match st.backend.kind() {
-        BackendKind::Pack => "pack",
-        BackendKind::ElsaCells => "elsa_cells",
-    };
-
     Json(AdminAnalyticsResponse {
         generated_at_ms: st.now(),
         uptime_seconds,
-        backend: backend.to_string(),
+        backend: "elsa_cells".into(),
         audit_healthy: st.audit.is_healthy(),
         totals,
         routes,

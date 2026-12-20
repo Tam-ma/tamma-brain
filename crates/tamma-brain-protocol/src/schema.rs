@@ -75,14 +75,6 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
             schema_for!(v1::admin::PackListResponse),
         ),
         (
-            "admin_publish_pack_request",
-            schema_for!(v1::admin::PublishPackRequest),
-        ),
-        (
-            "admin_pack_version_request",
-            schema_for!(v1::admin::PackVersionRequest),
-        ),
-        (
             "revoke_device_request",
             schema_for!(v1::RevokeDeviceRequest),
         ),

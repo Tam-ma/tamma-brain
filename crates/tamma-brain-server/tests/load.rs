@@ -1,5 +1,6 @@
-//! Concurrency latency gate: deterministic `start` + `next-step` round trips
-//! must stay well under 15 ms p99 with 200 concurrent in-process flows.
+//! Concurrency gate: 200 `start` + `next-step` flows at once must not wait for
+//! each other. The stand-in cell takes a fixed time per call, long enough that a
+//! lock held across it, for everyone or for one seat, shows on any machine.
 
 mod common;
 
@@ -19,7 +20,10 @@ use tower::ServiceExt;
 
 const FLOWS: usize = 200;
 const SEATS: usize = 20;
-const P99_BUDGET: Duration = Duration::from_millis(15);
+const CELL_TIME: Duration = Duration::from_millis(200);
+/// One flow is two cell calls (0.4 s). One after another, the 10 flows of one
+/// seat would take 4 s and all of them 80 s.
+const BUDGET: Duration = Duration::from_secs(2);
 
 struct Seat {
     bearer: String,
@@ -92,7 +96,7 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn start_and_next_step_p99_under_15ms_at_200_concurrent() {
+async fn concurrent_flows_do_not_wait_for_each_other() {
     let h = Harness::new();
     let mut seats = Vec::with_capacity(SEATS);
     for i in 0..SEATS {
@@ -110,6 +114,9 @@ async fn start_and_next_step_p99_under_15ms_at_200_concurrent() {
         flow(h.router.clone(), seat.clone(), now).await;
     }
 
+    let pools = h.pools.as_ref().expect("stand-in cells");
+    pools.desktop.slow_down(CELL_TIME);
+    pools.saas.slow_down(CELL_TIME);
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(FLOWS));
     let mut tasks = Vec::with_capacity(FLOWS);
     for i in 0..FLOWS {
@@ -121,20 +128,23 @@ async fn start_and_next_step_p99_under_15ms_at_200_concurrent() {
             flow(router, seat, now).await
         }));
     }
+    let started = Instant::now();
     let mut samples = Vec::with_capacity(FLOWS * 2);
     for t in tasks {
         samples.extend(t.await.expect("task"));
     }
+    let all = started.elapsed();
     samples.sort();
     let p50 = percentile(&samples, 0.50);
     let p99 = percentile(&samples, 0.99);
     let max = samples[samples.len() - 1];
     println!(
-        "latency over {} requests ({FLOWS} concurrent flows): p50={:?} p99={:?} max={:?}",
+        "latency over {} requests ({FLOWS} concurrent flows) in {all:?}: p50={:?} p99={:?} max={:?}",
         samples.len(),
         p50,
         p99,
         max
     );
-    assert!(p99 < P99_BUDGET, "p99 {p99:?} exceeds {P99_BUDGET:?}");
+    assert!(all >= 2 * CELL_TIME, "the cell was not slowed down");
+    assert!(all < BUDGET, "{all:?} exceeds {BUDGET:?}");
 }

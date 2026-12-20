@@ -9,13 +9,10 @@
 //! | `TAMMA_BRAIN_TOKEN_KEYS` | `kid:base64url,...` 32-byte run-token keys |
 //! | `TAMMA_BRAIN_TOKEN_ACTIVE_KID` | Key id used for sealing |
 //! | `TAMMA_BRAIN_WATERMARK_KEY` | base64url, ≥ 32 bytes |
-//! | `TAMMA_BRAIN_PACK_DIR` | Signed pack directory of the `pack` backend (required; `elsa_cells` ignores it: cells have their own flows) |
-//! | `TAMMA_BRAIN_PACK_PUBKEYS` | Comma-separated base64url Ed25519 pack signing keys |
 //! | `TAMMA_BRAIN_ADMIN_TOKEN_SHA256` | Hex SHA-256 of the admin bearer (enables admin API) |
 //! | `TAMMA_BRAIN_DEVICE_BOOTSTRAP` | `cnf` (default outside dev mode: first device must match the seat token's `cnf.jkt`) or `first-device` |
 //! | `TAMMA_BRAIN_RATE_BURST` / `TAMMA_BRAIN_RATE_PER_SEC` | Per-seat token bucket |
 //! | `TAMMA_BRAIN_TEST_SEAT_RATE_BURST` / `TAMMA_BRAIN_TEST_SEAT_RATE_PER_SEC` | Extra, stricter bucket for owner-made test seats (default 30 / 5) |
-//! | `TAMMA_BRAIN_BACKEND` | `pack` (default) or `elsa_cells` |
 //! | `TAMMA_BRAIN_CELLS_DESKTOP` / `TAMMA_BRAIN_CELLS_SAAS` | `cell_id=base_url,...` initial cells of each pool |
 //! | `TAMMA_BRAIN_CELL_KEY_DESKTOP` / `TAMMA_BRAIN_CELL_KEY_SAAS` | base64url (≥ 32 bytes) HMAC service key per pool (must differ) |
 //! | `TAMMA_BRAIN_CELL_TIMEOUT_MS` / `TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS` | Cell request / connect timeout (default 5000 / 1000) |
@@ -37,14 +34,7 @@
 //! Redis does not answer `PING`, and `/readyz` reports `redis_ok`. Without it
 //! the in-memory defaults are used, which are only correct for one replica.
 
-use std::{
-    collections::HashMap,
-    env,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, env, net::SocketAddr, sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
@@ -54,7 +44,6 @@ use tamma_brain_core::{
     },
     cells::{CellDirectory, CellServiceKey},
     limits::{AnomalyConfig, RateConfig},
-    pack::{load_signed_pack_dir, parse_pubkeys},
     store::{IdempotencyStore, InMemoryIdempotencyStore, TracingAuditBackend},
     token::TokenCodec,
     util::b64d,
@@ -66,7 +55,7 @@ use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
-    state::{system_clock, BackendChoice, BrainSettings, ReadinessCheck, ServedPacks},
+    state::{system_clock, BrainSettings, ReadinessCheck},
 };
 
 /// Cached idempotent responses live this long.
@@ -193,70 +182,40 @@ fn cell_key(name: &str) -> Result<Option<(CellServiceKey, [u8; 32])>, String> {
     }
 }
 
-/// The signed pack of the `pack` backend. Only this version is served: after a
-/// restart on another one, runs of the old version answer 404, so let them
-/// finish first. (The production gateways run their flows elsewhere.)
-fn served_packs(dir: Option<&Path>, keys: &[VerifyingKey]) -> Result<ServedPacks, String> {
-    let dir = dir.ok_or("the pack backend needs a signed pack in TAMMA_BRAIN_PACK_DIR")?;
-    let active = load_signed_pack_dir(dir, keys)
-        .map_err(|e| format!("failed to load signed pack: {e:?}"))?;
-    if active.needs_v1_companion() {
-        tracing::warn!(
-            pack = %active.version_tag,
-            "pack has v2-only workflows; v1 clients get 'update required' for them"
-        );
+fn cells_from_env(dev: bool, cells: &CellDirectory) -> Result<ElsaCellSettings, String> {
+    // Older deployments name it. No other backend is left.
+    if var("TAMMA_BRAIN_BACKEND").is_some_and(|v| v != "elsa_cells") {
+        return Err("TAMMA_BRAIN_BACKEND can only be `elsa_cells`".into());
     }
-    Ok(ServedPacks {
-        active,
-        draining: Vec::new(),
-    })
-}
-
-fn backend_from_env(
-    dev: bool,
-    cells: &CellDirectory,
-    pack_dir: Option<&Path>,
-    pack_keys: &[VerifyingKey],
-) -> Result<BackendChoice, String> {
-    match var("TAMMA_BRAIN_BACKEND").as_deref() {
-        None | Some("pack") => Ok(BackendChoice::Pack(Box::new(served_packs(
-            pack_dir, pack_keys,
-        )?))),
-        Some("elsa_cells") => {
-            let desktop = cell_key("TAMMA_BRAIN_CELL_KEY_DESKTOP")?;
-            let saas = cell_key("TAMMA_BRAIN_CELL_KEY_SAAS")?;
-            if let (Some((_, a)), Some((_, b))) = (&desktop, &saas) {
-                if tamma_brain_core::util::ct_eq(a, b) {
-                    return Err(
-                        "Desktop and SaaS cell service keys must differ (pool isolation)".into(),
-                    );
-                }
-            }
-            let n_desktop = load_cells(cells, "TAMMA_BRAIN_CELLS_DESKTOP", CellPool::Desktop)?;
-            let n_saas = load_cells(cells, "TAMMA_BRAIN_CELLS_SAAS", CellPool::Saas)?;
-            if (n_desktop > 0 && desktop.is_none()) || (n_saas > 0 && saas.is_none()) {
-                return Err("every pool with cells needs its TAMMA_BRAIN_CELL_KEY_*".into());
-            }
-            if !dev && desktop.is_none() && saas.is_none() {
-                return Err("elsa_cells backend requires at least one cell pool key".into());
-            }
-            let http = build_cell_http_client(
-                Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS", 1_000)?),
-                Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_TIMEOUT_MS", 5_000)?),
-                var("TAMMA_BRAIN_CELL_H2C").is_some_and(|v| v == "1"),
-            )?;
-            let mut settings = ElsaCellSettings::new(http);
-            settings.desktop_key = desktop.map(|(k, _)| k);
-            settings.saas_key = saas.map(|(k, _)| k);
-            tracing::info!(
-                desktop_cells = n_desktop,
-                saas_cells = n_saas,
-                "elsa_cells backend enabled"
-            );
-            Ok(BackendChoice::ElsaCells(Box::new(settings)))
+    let desktop = cell_key("TAMMA_BRAIN_CELL_KEY_DESKTOP")?;
+    let saas = cell_key("TAMMA_BRAIN_CELL_KEY_SAAS")?;
+    if let (Some((_, a)), Some((_, b))) = (&desktop, &saas) {
+        if tamma_brain_core::util::ct_eq(a, b) {
+            return Err("Desktop and SaaS cell service keys must differ (pool isolation)".into());
         }
-        Some(_) => Err("TAMMA_BRAIN_BACKEND must be `pack` or `elsa_cells`".into()),
     }
+    let n_desktop = load_cells(cells, "TAMMA_BRAIN_CELLS_DESKTOP", CellPool::Desktop)?;
+    let n_saas = load_cells(cells, "TAMMA_BRAIN_CELLS_SAAS", CellPool::Saas)?;
+    if (n_desktop > 0 && desktop.is_none()) || (n_saas > 0 && saas.is_none()) {
+        return Err("every pool with cells needs its TAMMA_BRAIN_CELL_KEY_*".into());
+    }
+    if !dev && desktop.is_none() && saas.is_none() {
+        return Err("at least one cell pool key is required".into());
+    }
+    let http = build_cell_http_client(
+        Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_CONNECT_TIMEOUT_MS", 1_000)?),
+        Duration::from_millis(parse_ms("TAMMA_BRAIN_CELL_TIMEOUT_MS", 5_000)?),
+        var("TAMMA_BRAIN_CELL_H2C").is_some_and(|v| v == "1"),
+    )?;
+    let mut settings = ElsaCellSettings::new(http);
+    settings.desktop_key = desktop.map(|(k, _)| k);
+    settings.saas_key = saas.map(|(k, _)| k);
+    tracing::info!(
+        desktop_cells = n_desktop,
+        saas_cells = n_saas,
+        "elsa cells configured"
+    );
+    Ok(settings)
 }
 
 impl ServerConfig {
@@ -329,11 +288,6 @@ impl ServerConfig {
             None => return Err("TAMMA_BRAIN_WATERMARK_KEY is required outside dev mode".into()),
         };
 
-        let pack_keys = match var("TAMMA_BRAIN_PACK_PUBKEYS") {
-            Some(list) => parse_pubkeys(&list).map_err(|e| e.to_string())?,
-            None => Vec::new(),
-        };
-        let pack_dir = var("TAMMA_BRAIN_PACK_DIR").map(PathBuf::from);
         let admin_token_sha256 =
             match var("TAMMA_BRAIN_ADMIN_TOKEN_SHA256") {
                 Some(h) => {
@@ -399,7 +353,7 @@ impl ServerConfig {
             }
             None => None,
         };
-        let backend = backend_from_env(dev, &cells, pack_dir.as_deref(), &pack_keys)?;
+        let cell_settings = cells_from_env(dev, &cells)?;
 
         // Shared Redis stores when configured; otherwise per-process
         // defaults, correct only for a single replica.
@@ -432,7 +386,7 @@ impl ServerConfig {
         Ok(Self {
             addr,
             settings: BrainSettings {
-                backend,
+                cell_settings,
                 cells,
                 tokens,
                 watermark,
@@ -447,8 +401,6 @@ impl ServerConfig {
                 idempotency,
                 audit_backend: Arc::new(TracingAuditBackend),
                 admin_token_sha256,
-                pack_keys,
-                pack_dir,
                 clock: system_clock(),
                 readiness,
                 github,

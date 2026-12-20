@@ -11,7 +11,6 @@ use std::{
         Arc,
     },
 };
-use tamma_brain_core::sample;
 
 use axum::{
     body::{to_bytes, Body},
@@ -35,9 +34,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
 use tamma_brain_server::{
-    build_router,
-    state::{BackendChoice, ReadinessCheck, ServedPacks},
-    AppState, BrainSettings,
+    backend::ElsaCellSettings, build_router, state::ReadinessCheck, AppState, BrainSettings,
 };
 use tower::ServiceExt;
 
@@ -51,7 +48,10 @@ pub struct Options {
     /// The extra bucket of owner-made test seats.
     pub test_seat_rate: RateConfig,
     pub anomaly: AnomalyConfig,
-    pub backend: BackendChoice,
+    /// `None`: the stand-in cells of `pools`, which are added to `cells`.
+    pub cell_settings: Option<ElsaCellSettings>,
+    /// Replicas share them. `None`: a new pair.
+    pub pools: Option<cell::Pools>,
     pub cells: Arc<CellDirectory>,
     /// Shared identity for simulating several replicas of one deployment.
     pub replica: Option<ReplicaIdentity>,
@@ -95,10 +95,8 @@ impl Default for Options {
                 max_run_starts: 100_000,
                 ..AnomalyConfig::default()
             },
-            backend: BackendChoice::Pack(Box::new(ServedPacks {
-                active: sample::latest().expect("sample pack"),
-                draining: sample::all().expect("packs")[1..].to_vec(),
-            })),
+            cell_settings: None,
+            pools: None,
             cells: Arc::new(CellDirectory::default()),
             replica: None,
             redis: None,
@@ -112,7 +110,8 @@ pub struct Harness {
     pub router: Router,
     pub state: AppState,
     pub issuer: SigningKey,
-    pub pack_signer: SigningKey,
+    /// The stand-in cells, unless the test brought its own.
+    pub pools: Option<cell::Pools>,
     pub admin_bearer: String,
     pub audit: Arc<InMemoryAuditBackend>,
     now_ms: Arc<AtomicU64>,
@@ -179,7 +178,14 @@ impl Harness {
             Some(r) => r.idempotency.clone(),
             None => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
         };
-        let pack_signer = SigningKey::generate(&mut OsRng);
+        let (cell_settings, pools) = match opts.cell_settings {
+            Some(s) => (s, None),
+            None => {
+                let pools = opts.pools.unwrap_or_else(cell::Pools::start);
+                pools.join(&opts.cells);
+                (pools.settings(), Some(pools))
+            }
+        };
         let admin_bearer = b64e(&rand::random::<[u8; 32]>());
         let mut keys = HashMap::new();
         keys.insert("test-kid".to_string(), issuer.verifying_key());
@@ -201,24 +207,26 @@ impl Harness {
             idempotency,
             audit_backend: audit.clone(),
             admin_token_sha256: Some(sha256(&[admin_bearer.as_bytes()])),
-            pack_keys: vec![pack_signer.verifying_key()],
-            pack_dir: None,
             clock: Arc::new(move || read_clock(&clock_ms, live_clock)),
-            backend: opts.backend,
+            cell_settings,
             cells: opts.cells,
             readiness,
             github: opts.github,
         });
-        Self {
+        let h = Self {
             router: build_router(state.clone()),
             state,
             issuer,
-            pack_signer,
+            pools,
             admin_bearer,
             audit,
             now_ms,
             live_clock,
+        };
+        for c in h.pools.iter().flat_map(|p| [&p.desktop, &p.saas]) {
+            c.set_clock(h.clock());
         }
+        h
     }
 
     pub fn now(&self) -> u64 {
@@ -500,14 +508,6 @@ impl<'a> Client<'a> {
 
     pub async fn respond(&self, body: Value) -> Resp {
         self.post("/v1/workflows/respond", body).await
-    }
-
-    pub async fn events(&self, run_token: &Value, after_seq: u64) -> Resp {
-        self.post(
-            "/v1/workflows/events",
-            json!({"run_token": run_token, "after_seq": after_seq}),
-        )
-        .await
     }
 
     pub async fn next(&self, cursor: &Value, step_seq: u64, stage: &str, receipt: Value) -> Resp {

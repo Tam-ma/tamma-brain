@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);
         assert_eq!(need("GET", "/v1/seats/erase"), Need::Nothing);
         assert_eq!(need("GET", "/healthz"), Need::Nothing);
-        assert_eq!(need("POST", "/v1/admin/packs/publish"), Need::Nothing);
+        assert_eq!(need("POST", "/v1/admin/cells/register"), Need::Nothing);
         assert_eq!(need("GET", "/v1/workflows/start"), Need::Nothing);
     }
 

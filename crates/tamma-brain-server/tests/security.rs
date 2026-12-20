@@ -258,7 +258,10 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
     assert_eq!(r.body["code"], "invalid_run_token");
 
     // The token is opaque: no internal state is visible.
-    assert!(!sealed.contains("outline") && !sealed.contains("sample-main"));
+    let bytes = b64d(&sealed[3..]).expect("b64");
+    for inner in [cur.stage.as_bytes(), b"sample-main"] {
+        assert!(!bytes.windows(inner.len()).any(|w| w == inner));
+    }
 
     // Another seat (even in the same tenant) cannot use it.
     let other = h.client("tenant-a", "seat-2").await;
@@ -272,8 +275,8 @@ async fn run_tokens_reject_tamper_cross_seat_and_expiry() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Expired after the step TTL (2 h in the sample pack).
-    h.advance(2 * 3600 * 1000 + 1);
+    // Expired after the step TTL .
+    h.advance(3600 * 1000 + 1);
     let fresh = h.bearer_for("tenant-a", "seat-1", SeatTier::Pro, true);
     let mut c2 = h.unregistered("tenant-a", "seat-1", SeatTier::Pro, true);
     c2.bearer = fresh;
@@ -409,9 +412,6 @@ async fn admin_api_requires_admin_credential() {
         .admin(axum::http::Method::GET, "/v1/admin/packs", None)
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body["packs"]
-        .as_array()
-        .expect("packs")
-        .iter()
-        .any(|p| p["pack_version"] == "sample@1.1.1" && p["state"] == "active"));
+    // The cells have the flows. The admin site still asks for this list.
+    assert_eq!(r.body["packs"], json!([]));
 }

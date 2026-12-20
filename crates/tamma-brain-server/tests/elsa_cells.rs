@@ -19,27 +19,13 @@ use tamma_brain_protocol::{
     },
     CellPool, EscalationDirective, HaltCode, HaltReason, SeatTier,
 };
-use tamma_brain_server::{
-    backend::{build_cell_http_client, ElsaCellSettings, EraseRetry},
-    state::BackendChoice,
-};
+use tamma_brain_server::backend::{build_cell_http_client, ElsaCellSettings, EraseRetry};
 
 struct Topology {
     h: Harness,
     desktop: Vec<MockCell>,
     saas: Vec<MockCell>,
     desktop_material: Vec<u8>,
-}
-
-fn reg(m: &MockCell) -> AdminRegisterCellRequest {
-    AdminRegisterCellRequest {
-        cell_id: m.cell_id.clone(),
-        pool: m.pool,
-        base_url: m.base_url.clone(),
-        region: "test-1".into(),
-        weight: 100,
-        max_tenants: 0,
-    }
 }
 
 async fn topology_with(
@@ -90,14 +76,18 @@ async fn topology_keys(
     let (_, saas_material) = CellServiceKey::generate();
     let mut desktop = Vec::new();
     for id in desktop_ids {
-        let m = MockCell::spawn(id, CellPool::Desktop, &desktop_material).await;
-        cells.register_cell(&reg(&m)).expect("register desktop");
+        let m = MockCell::spawn(id, CellPool::Desktop, &desktop_material);
+        cells
+            .register_cell(&m.registration())
+            .expect("register desktop");
         desktop.push(m);
     }
     let mut saas = Vec::new();
     for id in saas_ids {
-        let m = MockCell::spawn(id, CellPool::Saas, &saas_material).await;
-        cells.register_cell(&reg(&m)).expect("register saas");
+        let m = MockCell::spawn(id, CellPool::Saas, &saas_material);
+        cells
+            .register_cell(&m.registration())
+            .expect("register saas");
         saas.push(m);
     }
     let http =
@@ -116,7 +106,7 @@ async fn topology_keys(
         deadline: Duration::from_secs(3),
     };
     let h = Harness::with(Options {
-        backend: BackendChoice::ElsaCells(Box::new(settings)),
+        cell_settings: Some(settings),
         cells,
         redis,
         ..Options::default()
@@ -313,13 +303,13 @@ async fn sub_workflows_route_to_the_parents_pinned_cell_even_while_draining() {
     assert_eq!(kind, "spawn_sub_workflows");
 
     // Scale out and drain the parent's cell before children run.
-    let extra = MockCell::spawn("desktop-cell-2", CellPool::Desktop, &t.desktop_material).await;
+    let extra = MockCell::spawn("desktop-cell-2", CellPool::Desktop, &t.desktop_material);
     extra.set_clock(t.h.clock());
     let reg_resp =
         t.h.admin(
             Method::POST,
             "/v1/admin/cells/register",
-            Some(serde_json::to_value(reg(&extra)).expect("json")),
+            Some(serde_json::to_value(extra.registration()).expect("json")),
         )
         .await;
     assert_eq!(reg_resp.status, StatusCode::CREATED);
@@ -387,13 +377,13 @@ async fn scale_out_keeps_pins_and_drain_lets_in_flight_runs_finish() {
     assert_eq!(run_a.status, StatusCode::OK);
     let mut cur_a = Cursor::from_start(&run_a);
 
-    let cell2 = MockCell::spawn("desktop-cell-2", CellPool::Desktop, &t.desktop_material).await;
+    let cell2 = MockCell::spawn("desktop-cell-2", CellPool::Desktop, &t.desktop_material);
     cell2.set_clock(t.h.clock());
     let r =
         t.h.admin(
             Method::POST,
             "/v1/admin/cells/register",
-            Some(serde_json::to_value(reg(&cell2)).expect("json")),
+            Some(serde_json::to_value(cell2.registration()).expect("json")),
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
@@ -654,7 +644,7 @@ async fn upstream_failures_map_to_502_and_503() {
     let mut settings = ElsaCellSettings::new(http);
     settings.desktop_key = Some(CellServiceKey::generate().0);
     let h = Harness::with(Options {
-        backend: BackendChoice::ElsaCells(Box::new(settings)),
+        cell_settings: Some(settings),
         cells: dead,
         ..Options::default()
     });
@@ -723,15 +713,6 @@ async fn admin_cell_api_is_authenticated_and_validated() {
     // The cells have the flows, so the gateway has no packs.
     let packs = t.h.admin(Method::GET, "/v1/admin/packs", None).await;
     assert_eq!(packs.body["packs"], json!([]));
-    for (path, body) in [
-        ("publish", json!({})),
-        ("activate", json!({"pack_version": "sample@1.0.0"})),
-        ("retire", json!({"pack_version": "sample@1.0.0"})),
-    ] {
-        let path = format!("/v1/admin/packs/{path}");
-        let r = t.h.admin(Method::POST, &path, Some(body)).await;
-        assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", r.body);
-    }
 }
 
 #[tokio::test]
@@ -1330,7 +1311,7 @@ async fn real_cell_contract() {
         // The run takes longer than the cells' signature freshness window, so
         // a clock frozen at the start makes late requests fail as stale.
         live_clock: true,
-        backend: BackendChoice::ElsaCells(Box::new(settings)),
+        cell_settings: Some(settings),
         cells: directory,
         ..Options::default()
     });
@@ -3057,10 +3038,10 @@ async fn seat_erase_reads_the_shared_registry_first() {
     let other = CellDirectory::with_registry(pins, registry);
     let t = topology_on(&["desktop-cell-1"], &[], None, this, None).await;
     // Another replica registers a cell; this replica has not synced yet.
-    let fresh = MockCell::spawn("desktop-cell-new", CellPool::Desktop, &t.desktop_material).await;
+    let fresh = MockCell::spawn("desktop-cell-new", CellPool::Desktop, &t.desktop_material);
     fresh.set_clock(t.h.clock());
     other
-        .register_cell(&reg(&fresh))
+        .register_cell(&fresh.registration())
         .expect("register on the other replica");
     assert!(
         t.h.state.cells.get("desktop-cell-new").is_none(),

@@ -13,7 +13,6 @@ use axum::{
 use tamma_brain_core::{
     auth::seat_key,
     limits::Signal,
-    run_events,
     store::{AuditEvent, AuditKind, IdemKey, IdemOutcome, Op},
     util::is_valid_id,
     util::sha256,
@@ -39,7 +38,6 @@ use tamma_brain_protocol::github as gh;
 
 use crate::{
     admin,
-    backend::BackendKind,
     error::ApiError,
     extract::{Admin, Authed, RevokeCaller, SeatGate, WireJson},
     github, metrics,
@@ -50,9 +48,6 @@ use crate::{
 /// [`EraseRetry::deadline`](crate::backend::EraseRetry). It answers `503`, so
 /// a caller (and the edge router) treats a timeout as "not erased, retry".
 pub const ERASE_ROUTE_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Admin publish bodies carry whole packs.
-pub const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn build_router(state: AppState) -> Router {
     let seat_api = Router::new()
@@ -78,15 +73,12 @@ pub fn build_router(state: AppState) -> Router {
         ));
     let admin_api = Router::new()
         .route("/v1/admin/analytics", get(admin::analytics))
-        .route("/v1/admin/packs", get(admin::list))
-        .route("/v1/admin/packs/publish", post(admin::publish))
-        .route("/v1/admin/packs/activate", post(admin::activate))
-        .route("/v1/admin/packs/retire", post(admin::retire))
+        .route("/v1/admin/packs", get(admin::list_packs))
         .route("/v1/admin/cells", get(admin::list_cells))
         .route("/v1/admin/cells/register", post(admin::register_cell))
         .route("/v1/admin/cells/drain", post(admin::drain_cell))
         .route("/v1/admin/cells/offline", post(admin::offline_cell))
-        .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let ops = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -172,14 +164,11 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(State(st): State<AppState>) -> Response {
-    let backend_ready = match st.backend.kind() {
-        BackendKind::Pack => st.engine.registry().active().is_some(),
-        BackendKind::ElsaCells => st
-            .cells
-            .list_cells()
-            .iter()
-            .any(|c| c.status == tamma_brain_protocol::admin::CellStatus::Active),
-    };
+    let backend_ready = st
+        .cells
+        .list_cells()
+        .iter()
+        .any(|c| c.status == tamma_brain_protocol::admin::CellStatus::Active);
     let mut body = serde_json::Map::new();
     let mut ready = st.audit.is_healthy() && backend_ready;
     for check in &st.readiness {
@@ -203,23 +192,17 @@ async fn readyz(State(st): State<AppState>) -> Response {
 /// Public build identity, so a client can record which backend served a run.
 ///
 /// Only allow-listed fields: the gateway's crate version, the commit it was
-/// built from, the backend kind, the active pack (pack backend), and the
-/// gateway and Elsa cell image digests the deploy recorded after pulling.
+/// built from, the backend kind, and the gateway and Elsa cell image digests
+/// the deploy recorded after pulling.
 /// Values come from the build and the deploy, never from requests. No
 /// hostnames, addresses or per-seat data.
-async fn version(State(st): State<AppState>) -> Response {
-    let elsa = st.backend.kind() == BackendKind::ElsaCells;
-    let pack = match st.backend.kind() {
-        BackendKind::Pack => st.engine.registry().active().map(|p| p.version_tag.clone()),
-        BackendKind::ElsaCells => None,
-    };
+async fn version() -> Response {
     let info_dir = std::env::var_os("TAMMA_BRAIN_BUILD_INFO_DIR").map(std::path::PathBuf::from);
     let (brain_image, elsa_image) = match info_dir {
         Some(dir) => tokio::task::spawn_blocking(move || {
             (
                 build_file(&dir, "brain_image"),
-                // The pack backend runs no Elsa cells, so any digest would be stale.
-                elsa.then(|| build_file(&dir, "elsa_image")).flatten(),
+                build_file(&dir, "elsa_image"),
             )
         })
         .await
@@ -230,8 +213,7 @@ async fn version(State(st): State<AppState>) -> Response {
         "service": "tamma-brain-server",
         "version": env!("CARGO_PKG_VERSION"),
         "commit": commit_value(std::env::var("TAMMA_BRAIN_GIT_SHA").ok()),
-        "backend": if elsa { "elsa_cells" } else { "pack" },
-        "pack": pack,
+        "backend": "elsa_cells",
         "brain_image": brain_image,
         "elsa_image": elsa_image,
     });
@@ -632,10 +614,6 @@ async fn start_run(
             }
         }
     }
-    if st.backend.kind() == BackendKind::Pack {
-        st.backend
-            .record_events(run_events::on_start(&resp, &req.workflow_id, now), now);
-    }
     st.metrics.run_started(ctx.test_seat);
     st.audit(AuditEvent {
         test_seat: ctx.test_seat,
@@ -702,12 +680,6 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let flow = run_events::FlowRef::of(&claims);
-    let from = if st.backend.kind() == BackendKind::Pack {
-        st.engine.stage_id_of(&claims)
-    } else {
-        String::new()
-    };
     let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -728,12 +700,6 @@ async fn next_step(
             )
             .into())
         }
-    }
-    if st.backend.kind() == BackendKind::Pack {
-        st.backend.record_events(
-            run_events::on_advance(&run_id, &flow, &from, &req, &advanced, now),
-            now,
-        );
     }
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::StepAdvanced, "execute"),
@@ -859,15 +825,6 @@ async fn respond(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let flow = run_events::FlowRef::of(&claims);
-    let (from, wait_id) = if st.backend.kind() == BackendKind::Pack {
-        (
-            st.engine.stage_id_of(&claims),
-            claims.pending_wait.as_ref().map(|w| w.wait_id.clone()),
-        )
-    } else {
-        (String::new(), None)
-    };
     let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -891,12 +848,6 @@ async fn respond(
     }
     if let Some(cid_key) = cid_idem {
         let _ = st.idem.store(cid_key, fp, body.clone(), now);
-    }
-    if st.backend.kind() == BackendKind::Pack {
-        st.backend.record_events(
-            run_events::on_respond(&run_id, &flow, &from, wait_id, &req, &advanced, now),
-            now,
-        );
     }
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::RunResumed, "respond_execute"),
@@ -1014,68 +965,12 @@ async fn cancel_run(
         };
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
-    // For the stateless pack backend, record cancellation in the idempotency
-    // store + high-water mark so pre-cancel tokens cannot advance the run.
-    let pack_cancel_idem = if st.backend.kind() == BackendKind::Pack {
-        if claims.is_terminal() {
-            return Err(CoreError::InstanceFinished.into());
-        }
-        let key = IdemKey {
-            scope: *claims.run_id.as_bytes(),
-            step_seq,
-            op: Op::Cancel,
-        };
-        let fp = sha256(&[&encode(&req)?]);
-        match st.idem.lookup(&key, &fp, now) {
-            IdemOutcome::Hit(body) => {
-                st.metrics.idempotent_replay();
-                return Ok(json_bytes(body, true));
-            }
-            IdemOutcome::Conflict => {
-                signal(&st, &seat, Signal::OutOfOrder, now)?;
-                return Err(CoreError::Conflict("cancel request conflict").into());
-            }
-            IdemOutcome::Miss => {}
-        }
-        if st
-            .idem
-            .high_water(&key.scope)
-            .is_some_and(|h| h >= step_seq)
-        {
-            signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::StaleStep.into());
-        }
-        Some((key, fp))
-    } else {
-        None
-    };
-    let flow = run_events::FlowRef::of(&claims);
-    let from = if st.backend.kind() == BackendKind::Pack {
-        st.engine.stage_id_of(&claims)
-    } else {
-        String::new()
-    };
     let advanced = st
         .backend
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     let body = encode(&advanced.response)?;
-    if let Some((key, fp)) = pack_cancel_idem {
-        match st.idem.store(key, fp, body.clone(), now) {
-            IdemOutcome::Miss => {}
-            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
-            IdemOutcome::Conflict => {
-                return Err(CoreError::Conflict("cancel request conflict").into());
-            }
-        }
-    }
-    if st.backend.kind() == BackendKind::Pack {
-        st.backend.record_events(
-            run_events::on_cancel(&run_id, &flow, &from, &advanced, now),
-            now,
-        );
-    }
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.
     let kind = match &advanced.response.decision {

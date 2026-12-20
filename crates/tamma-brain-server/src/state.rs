@@ -1,8 +1,7 @@
 //! Shared application state.
 
-use std::{ops::Deref, path::PathBuf, sync::Arc, time::Duration};
+use std::{ops::Deref, sync::Arc, time::Duration};
 
-use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{
         Authenticator, BootstrapPolicy, DeviceRegistry, DpopVerifier, ReplayStore, SeatVerifier,
@@ -10,34 +9,17 @@ use tamma_brain_core::{
     cells::CellDirectory,
     engine::Engine,
     limits::{AnomalyConfig, AnomalyDetector, RateConfig, RateLimiter},
-    pack::{CompiledPack, PlaybookRegistry},
+    pack::PlaybookRegistry,
     store::{AuditBackend, AuditEvent, IdempotencyStore, WriteBehindAuditor},
     token::TokenCodec,
     watermark::Watermarker,
 };
 
 use crate::{
-    backend::{ElsaCellBackend, ElsaCellSettings, PackEngineBackend, WorkflowBackend},
+    backend::{ElsaCellBackend, ElsaCellSettings},
     github::{GitHubApp, GitHubSettings},
     metrics::Metrics,
 };
-
-/// Which workflow backend serves decisions.
-pub enum BackendChoice {
-    /// In-process pack engine (default).
-    Pack(Box<ServedPacks>),
-    /// Signed forwarding to pool-isolated .NET Elsa cells. They have their
-    /// own flows, so the gateway has no packs.
-    ElsaCells(Box<ElsaCellSettings>),
-}
-
-/// The packs the pack engine starts with.
-pub struct ServedPacks {
-    pub active: CompiledPack,
-    /// Older packs kept in `draining` state for in-flight runs and v1 clients
-    /// (e.g. `sample@1.0.0` while `sample@1.1.0` is active).
-    pub draining: Vec<CompiledPack>,
-}
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -82,12 +64,10 @@ pub struct BrainSettings {
     pub audit_backend: Arc<dyn AuditBackend>,
     /// SHA-256 of the admin bearer; `None` disables the admin API.
     pub admin_token_sha256: Option<[u8; 32]>,
-    /// Trusted Ed25519 keys for pack manifests.
-    pub pack_keys: Vec<VerifyingKey>,
-    pub pack_dir: Option<PathBuf>,
     pub clock: Clock,
-    pub backend: BackendChoice,
-    /// Desktop + SaaS cell pools (empty with the pack backend).
+    /// How to reach the Elsa cells. They have the flows; the gateway has none.
+    pub cell_settings: ElsaCellSettings,
+    /// Desktop + SaaS cell pools.
     pub cells: Arc<CellDirectory>,
     /// External dependency probes added to `/readyz` (empty in single-replica
     /// in-memory mode).
@@ -98,7 +78,7 @@ pub struct BrainSettings {
 
 pub struct Inner {
     pub engine: Arc<Engine>,
-    pub backend: Arc<dyn WorkflowBackend>,
+    pub backend: ElsaCellBackend,
     pub cells: Arc<CellDirectory>,
     pub auth: Authenticator,
     pub limiter: RateLimiter,
@@ -109,8 +89,6 @@ pub struct Inner {
     pub audit: WriteBehindAuditor,
     pub metrics: Metrics,
     pub admin_token_sha256: Option<[u8; 32]>,
-    pub pack_keys: Vec<VerifyingKey>,
-    pub pack_dir: Option<PathBuf>,
     pub readiness: Vec<ReadinessCheck>,
     pub github: GitHubApp,
     clock: Clock,
@@ -139,26 +117,12 @@ impl Inner {
 impl AppState {
     /// Build the state and spawn the audit flusher (requires a Tokio runtime).
     pub fn new(s: BrainSettings) -> (Self, tokio::task::JoinHandle<()>) {
-        let now = (s.clock)();
-        let (packs, cells) = match s.backend {
-            BackendChoice::Pack(p) => (Some(*p), None),
-            BackendChoice::ElsaCells(c) => (None, Some(*c)),
-        };
-        let registry = Arc::new(match packs {
-            Some(p) => PlaybookRegistry::with_draining(p.active, p.draining, now),
-            None => PlaybookRegistry::empty(),
-        });
         let (audit, handle) =
             WriteBehindAuditor::spawn(s.audit_backend, 65_536, 512, Duration::from_millis(250));
+        // The engine's keys seal run tokens and watermark briefs. It has no flows.
+        let registry = Arc::new(PlaybookRegistry::empty());
         let engine = Arc::new(Engine::new(registry, s.tokens, s.watermark));
-        let backend: Arc<dyn WorkflowBackend> = match cells {
-            None => Arc::new(PackEngineBackend::new(engine.clone())),
-            Some(settings) => Arc::new(ElsaCellBackend::new(
-                engine.clone(),
-                s.cells.clone(),
-                settings,
-            )),
-        };
+        let backend = ElsaCellBackend::new(engine.clone(), s.cells.clone(), s.cell_settings);
         let inner = Inner {
             engine,
             backend,
@@ -176,8 +140,6 @@ impl AppState {
             audit,
             metrics: Metrics::new(),
             admin_token_sha256: s.admin_token_sha256,
-            pack_keys: s.pack_keys,
-            pack_dir: s.pack_dir,
             readiness: s.readiness,
             github: GitHubApp::new(s.github),
             clock: s.clock,
@@ -196,7 +158,6 @@ impl AppState {
                 st.idem.purge_expired(now);
                 st.auth.dpop.replay_store().purge(now);
                 st.auth.devices.purge_erased(now);
-                st.backend.purge_expired(now);
                 st.limiter.purge_idle(now);
                 st.test_seat_limiter.purge_idle(now);
                 st.anomaly.purge_idle(now);

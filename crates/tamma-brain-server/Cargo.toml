@@ -36,7 +36,6 @@ uuid.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 # Test-only RSA key generation and JWT verification for the fake GitHub.
 rsa = { version = "0.9", features = ["sha2"] }
 tamma-brain-redis = { workspace = true, features = ["mock"] }
@@ -46,7 +45,3 @@ tempfile.workspace = true
 [[bin]]
 name = "tamma-brain-server"
 path = "src/main.rs"
-
-[[bin]]
-name = "tamma-brain-packtool"
-path = "src/bin/tamma-brain-packtool.rs"

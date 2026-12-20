@@ -60,6 +60,7 @@ spec:
           env:
             - name: TAMMA_BRAIN_ADDR
               value: 0.0.0.0:8080
+            # For a rollback to an older image, whose default is not Elsa cells.
             - name: TAMMA_BRAIN_BACKEND
               value: elsa_cells
             - name: TAMMA_BRAIN_TOKEN_ACTIVE_KID

@@ -1,22 +1,11 @@
-//! Workflow execution backends.
+//! The workflow backend: the tenant's pinned .NET `Tamma.ElsaServer` cell,
+//! reached over signed internal HTTP.
 //!
-//! The gateway (auth, entitlement, rate limits, DPoP, run-token sealing,
-//! idempotency, watermarking) is identical for every backend; only *who
-//! decides the next step* differs:
-//!
-//! * [`PackEngineBackend`] — the in-process deterministic pack engine
-//!   (default; `TAMMA_BRAIN_BACKEND=pack`).
-//! * [`ElsaCellBackend`] — forwards to the tenant's pinned .NET
-//!   `Tamma.ElsaServer` cell over signed internal HTTP
-//!   (`TAMMA_BRAIN_BACKEND=elsa_cells`).
-//!
-//! Handlers only ever call a backend *after* the request has been
-//! authenticated, entitlement-checked and rate-limited, so a Free-tier seat
-//! can never cause traffic to an Elsa cell.
+//! Handlers only ever call it *after* the request has been authenticated,
+//! entitlement-checked and rate-limited, so a Free-tier seat can never cause
+//! traffic to an Elsa cell.
 
 use std::{
-    future::Future,
-    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,8 +18,6 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, validate_receipt,
         verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
-    run_events::RunScopedEvent,
-    store::InMemoryRunEventLog,
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
@@ -66,126 +53,6 @@ use tamma_brain_protocol::{
 };
 use uuid::Uuid;
 
-/// Boxed `Send` future (keeps the trait object-safe).
-pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Which backend is serving workflow decisions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendKind {
-    Pack,
-    ElsaCells,
-}
-
-/// Executes workflow decisions for already-authenticated, entitled callers.
-///
-/// `advance`, `evaluate` and `orc_decide` receive claims that the gateway has
-/// already opened and bound to the caller (seat, device **and pool**).
-pub trait WorkflowBackend: Send + Sync {
-    fn kind(&self) -> BackendKind;
-
-    /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
-    fn run_ttl_ms(&self) -> u64 {
-        24 * 60 * 60_000
-    }
-
-    /// Drop expired in-memory state (run events). Called by the gateway's
-    /// maintenance task, so it expires even when no run is started.
-    fn purge_expired(&self, _now_ms: u64) -> usize {
-        0
-    }
-
-    /// Persist per-run lifecycle events once the caller has atomically claimed
-    /// the step in the idempotency / high-water store. No-op for Elsa cells,
-    /// which maintain their own event ledger.
-    fn record_events(&self, _events: Vec<RunScopedEvent>, _now_ms: u64) {}
-
-    fn start<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        req: &'a StartRunRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<StartRunResponse>>;
-
-    fn advance<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a NextStepRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>>;
-
-    fn respond<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a RespondRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>>;
-
-    fn events<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a RunEventsRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<RunEventsResponse>>;
-
-    fn evaluate<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a EvaluateRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<EvaluateResponse>>;
-
-    fn orc_decide<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a OrcDecideRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>>;
-
-    /// The seat's unfinished root runs. The pack engine keeps none
-    /// server-side, so it answers an empty list.
-    fn active<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        _req: &'a ActiveRunsRequest,
-        _now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<ActiveRunsResponse>> {
-        Box::pin(std::future::ready(Ok(ActiveRunsResponse {
-            protocol_version: PROTOCOL_VERSION_V2.into(),
-            runs: Vec::new(),
-        })))
-    }
-
-    /// Account deletion: delete the seat's runs wherever this backend keeps
-    /// them. `Ok` only when every place confirmed; any doubt is an error so
-    /// the caller does not report the seat erased. The pack engine keeps no
-    /// per-seat run state server-side (its run events are keyed by run and
-    /// expire), so it has nothing to erase.
-    fn erase_seat<'a>(
-        &'a self,
-        _tenant: &'a str,
-        _seat: &'a str,
-        _now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<SeatErasure>> {
-        Box::pin(std::future::ready(Ok(SeatErasure::default())))
-    }
-
-    /// End a root or child run (`halt`, code `cancelled`), or report how it
-    /// already ended.
-    fn cancel<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        _claims: RunClaims,
-        _now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        Box::pin(std::future::ready(Err(CoreError::UnsupportedInPool)))
-    }
-}
-
 /// What a backend's seat erase did. Counts only, no identifiers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeatErasure {
@@ -219,150 +86,6 @@ impl Default for EraseRetry {
             max_backoff: Duration::from_secs(2),
             deadline: Duration::from_secs(15),
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pack engine
-// ---------------------------------------------------------------------------
-
-/// In-process deterministic pack engine (zero-network, sub-millisecond).
-/// Serves Tamma AI Lite: human waits, resumes, per-action delivery outcomes and
-/// run events are implemented here on the same protocol as the Elsa cells.
-pub struct PackEngineBackend {
-    engine: Arc<Engine>,
-    events: InMemoryRunEventLog,
-    starts: std::sync::atomic::AtomicU64,
-}
-
-impl PackEngineBackend {
-    pub fn new(engine: Arc<Engine>) -> Self {
-        Self {
-            engine,
-            events: InMemoryRunEventLog::default(),
-            starts: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn record(&self, events: Vec<RunScopedEvent>, now_ms: u64) {
-        for (run_id, ev) in events {
-            self.events.append(&run_id, ev, now_ms);
-        }
-    }
-}
-
-impl WorkflowBackend for PackEngineBackend {
-    fn kind(&self) -> BackendKind {
-        BackendKind::Pack
-    }
-
-    fn run_ttl_ms(&self) -> u64 {
-        tamma_brain_core::store::DEFAULT_HIGH_WATER_TTL_MS
-    }
-
-    fn purge_expired(&self, now_ms: u64) -> usize {
-        self.events.purge_expired(now_ms)
-    }
-
-    fn record_events(&self, events: Vec<RunScopedEvent>, now_ms: u64) {
-        self.record(events, now_ms);
-    }
-
-    fn start<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        req: &'a StartRunRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
-        let res = self.engine.start_run(ctx, req, now_ms);
-        if res.is_ok() {
-            let n = self
-                .starts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n % 1024 == 1023 {
-                self.events.purge_expired(now_ms);
-            }
-        }
-        Box::pin(std::future::ready(res))
-    }
-
-    fn advance<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a NextStepRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        if claims.cell.is_some() {
-            // A token minted by the Elsa backend cannot drive the pack engine.
-            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
-        }
-        Box::pin(std::future::ready(self.engine.advance(claims, req, now_ms)))
-    }
-
-    fn respond<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a RespondRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        if claims.cell.is_some() {
-            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
-        }
-        Box::pin(std::future::ready(self.engine.respond(claims, req, now_ms)))
-    }
-
-    fn events<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a RunEventsRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<RunEventsResponse>> {
-        if claims.cell.is_some() {
-            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
-        }
-        let run_id = claims.run_id.to_string();
-        Box::pin(std::future::ready(Ok(RunEventsResponse {
-            run_context: None,
-            protocol_version: claims.protocol_version().into(),
-            events: self.events.list(&run_id, req.after_seq, now_ms),
-            run_id,
-            workflow_version: claims.workflow_version.clone(),
-        })))
-    }
-
-    fn evaluate<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a EvaluateRequest,
-        _now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<EvaluateResponse>> {
-        Box::pin(std::future::ready(self.engine.evaluate(claims, req)))
-    }
-
-    fn orc_decide<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a OrcDecideRequest,
-        _now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
-        Box::pin(std::future::ready(self.engine.orc_decide(claims, req)))
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        _ctx: &'a AuthContext,
-        claims: RunClaims,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        if claims.cell.is_some() {
-            return Box::pin(std::future::ready(Err(CoreError::InvalidRunToken)));
-        }
-        Box::pin(std::future::ready(self.engine.cancel(claims, now_ms)))
     }
 }
 
@@ -727,6 +450,11 @@ fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
 }
 
 impl ElsaCellBackend {
+    /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
+    pub fn run_ttl_ms(&self) -> u64 {
+        self.s.run_ttl_ms
+    }
+
     pub fn new(engine: Arc<Engine>, cells: Arc<CellDirectory>, settings: ElsaCellSettings) -> Self {
         Self {
             engine,
@@ -876,7 +604,7 @@ impl ElsaCellBackend {
     /// its surface changed. Offline cells are included (their data still
     /// exists), so an unreachable cell fails the erase. Cells run in
     /// parallel; each retries `seat_busy` with bounded backoff.
-    async fn erase_seat_impl(
+    pub async fn erase_seat(
         &self,
         tenant: &str,
         seat: &str,
@@ -1422,7 +1150,7 @@ impl ElsaCellBackend {
         })
     }
 
-    async fn start_impl(
+    pub async fn start(
         &self,
         ctx: &AuthContext,
         req: &StartRunRequest,
@@ -1534,7 +1262,7 @@ impl ElsaCellBackend {
         })
     }
 
-    async fn advance_impl(
+    pub async fn advance(
         &self,
         ctx: &AuthContext,
         claims: RunClaims,
@@ -1630,7 +1358,7 @@ impl ElsaCellBackend {
         self.apply(next, resp, now_ms)
     }
 
-    async fn respond_impl(
+    pub async fn respond(
         &self,
         ctx: &AuthContext,
         claims: RunClaims,
@@ -1716,7 +1444,7 @@ impl ElsaCellBackend {
         self.apply(next, resp, now_ms)
     }
 
-    async fn events_impl(
+    pub async fn events(
         &self,
         ctx: &AuthContext,
         claims: &RunClaims,
@@ -1755,7 +1483,7 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
-    async fn evaluate_impl(
+    pub async fn evaluate(
         &self,
         ctx: &AuthContext,
         claims: &RunClaims,
@@ -1821,7 +1549,7 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
-    async fn active_impl(
+    pub async fn active(
         &self,
         ctx: &AuthContext,
         req: &ActiveRunsRequest,
@@ -1883,7 +1611,7 @@ impl ElsaCellBackend {
         })
     }
 
-    async fn cancel_impl(
+    pub async fn cancel(
         &self,
         ctx: &AuthContext,
         claims: RunClaims,
@@ -1938,7 +1666,7 @@ impl ElsaCellBackend {
         self.apply_inner(next, resp, now_ms, true)
     }
 
-    async fn orc_impl(
+    pub async fn orc_decide(
         &self,
         ctx: &AuthContext,
         claims: &RunClaims,
@@ -1978,102 +1706,6 @@ impl ElsaCellBackend {
         }
         resp.protocol_version = PROTOCOL_VERSION.into();
         Ok(resp)
-    }
-}
-
-impl WorkflowBackend for ElsaCellBackend {
-    fn kind(&self) -> BackendKind {
-        BackendKind::ElsaCells
-    }
-
-    fn run_ttl_ms(&self) -> u64 {
-        self.s.run_ttl_ms
-    }
-
-    fn start<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        req: &'a StartRunRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<StartRunResponse>> {
-        Box::pin(self.start_impl(ctx, req, now_ms))
-    }
-
-    fn advance<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a NextStepRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        Box::pin(self.advance_impl(ctx, claims, req, now_ms))
-    }
-
-    fn respond<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: RunClaims,
-        req: &'a RespondRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        Box::pin(self.respond_impl(ctx, claims, req, now_ms))
-    }
-
-    fn events<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a RunEventsRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<RunEventsResponse>> {
-        Box::pin(self.events_impl(ctx, claims, req, now_ms))
-    }
-
-    fn evaluate<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a EvaluateRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<EvaluateResponse>> {
-        Box::pin(self.evaluate_impl(ctx, claims, req, now_ms))
-    }
-
-    fn orc_decide<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: &'a RunClaims,
-        req: &'a OrcDecideRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<OrcDecideResponse>> {
-        Box::pin(self.orc_impl(ctx, claims, req, now_ms))
-    }
-
-    fn active<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        req: &'a ActiveRunsRequest,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<ActiveRunsResponse>> {
-        Box::pin(self.active_impl(ctx, req, now_ms))
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        ctx: &'a AuthContext,
-        claims: RunClaims,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<Advanced>> {
-        Box::pin(self.cancel_impl(ctx, claims, now_ms))
-    }
-
-    fn erase_seat<'a>(
-        &'a self,
-        tenant: &'a str,
-        seat: &'a str,
-        now_ms: u64,
-    ) -> BoxFut<'a, CoreResult<SeatErasure>> {
-        Box::pin(self.erase_seat_impl(tenant, seat, now_ms))
     }
 }
 
