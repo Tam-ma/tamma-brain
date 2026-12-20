@@ -61,11 +61,31 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_WEBHOOK_SECRET` | for the GitHub App | Webhook secret of the Tamma Desktop GitHub App ([`GITHUB-APP.md`](GITHUB-APP.md)) |
    | `GH_APP_ID` / `GH_APP_CLIENT_ID` / `GH_APP_CLIENT_SECRET` / `GH_APP_PRIVATE_KEY` | for the GitHub App | App id, OAuth client id and secret, and the app's PEM private key (paste the whole PEM) |
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
+   | `FLOWS_STORE_ACCESS_KEY_ID` / `FLOWS_STORE_SECRET_ACCESS_KEY` | for the flow store | Read-only R2 key pair ([below](#cell-images-and-the-flow-store)) |
 
    The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
 
 2. Run **Actions → Deploy Hetzner Docker Compose → Run workflow** with `environment: production` and **`bootstrap_host: true`** on the first run.
 3. Subsequent merges to `main` automatically trigger a rollout after `Release image` publishes the new `:sha-<short>` image.
+
+#### Cell images and the flow store
+
+The deploy never follows `tamma-elsa:main`. Each cell pool runs the image tag in its GitHub variable, `sha-<commit>` or a version:
+
+| Variable | If not set |
+|---|---|
+| `TAMMA_ELSA_TAG_SAAS` | `sha-65fa001` |
+| `TAMMA_ELSA_TAG_DESKTOP` | `sha-65fa001` |
+
+`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, the deploy stops before it touches the server.
+
+To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
+
+The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the store's host and refuses any other. It cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
+
+`scripts/test-flow-store-env.sh --network` checks all of this with made-up values.
+
+The K3s reference in section 6 has no such forwarder, and its network policies block the store. Keep its cells on `sha-65fa001`.
 
 ### Step 3 — Create the Cloudflare Tunnel (one-time)
 
@@ -405,6 +425,6 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 | `commit` | `GIT_SHA` build arg, set by `release-image.yml` |
 | `backend` | `pack` or `elsa_cells` |
 | `pack` | active pack `pack_id@version` (pack backend only) |
-| `brain_image`, `elsa_image` | image digests the deploy records in `/opt/tamma-brain/deploy/build-info/` after pulling, mounted read-only into the gateway |
+| `brain_image`, `elsa_image` | image digests the deploy records in `/opt/tamma-brain/deploy/build-info/` after pulling, mounted read-only into the gateway. `elsa_image` is the Desktop pool's |
 
 A value that is unset, oversized, or not an image digest (`<repo>@sha256:<64 hex>`) or a 7–40 hex commit is `null`. The digests appear after the first deploy that includes this change.
