@@ -15,9 +15,10 @@
 //!     Check the version rules against a base revision: published versions
 //!     unchanged, semver, required bumps, changelogs, spawn ranges, requires,
 //!     and released gateway manifests unchanged.
-//! tamma-brain-flows versions --packs <dir> --base <git rev> [--json]
+//! tamma-brain-flows versions --packs <dir> --base <git rev> [--first] [--json]
 //!     The version rules for such a folder, against a revision of the
 //!     repository it is in. The gateway releases are those built in.
+//!     --first: the base has no packs there yet.
 //! tamma-brain-flows release [--check] [--root <dir>]
 //!     Write deploy/lite/releases/<gateway version>.json: the engine, packs
 //!     and playbooks this gateway version ships. --check only compares.
@@ -48,7 +49,7 @@ const USAGE: &str = "usage:
   tamma-brain-flows export [--check] [--root <dir>]
   tamma-brain-flows validate [--json] [--root <dir>] [<pack.json>...]
   tamma-brain-flows validate --packs <dir> [--json]
-  tamma-brain-flows versions --base <git rev> [--json] [--root <dir> | --packs <dir>]
+  tamma-brain-flows versions --base <git rev> [--json] [--root <dir> | --packs <dir> [--first]]
   tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir> | --packs <dir>]
   tamma-brain-flows release [--check] [--root <dir>]
   tamma-brain-flows storage --base <git rev> [--root <dir>]
@@ -74,6 +75,8 @@ struct Args {
     keys: Option<PathBuf>,
     list: bool,
     packs: Option<PathBuf>,
+    first: bool,
+    root_given: bool,
     files: Vec<PathBuf>,
 }
 
@@ -87,7 +90,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--check" => a.check = true,
             "--json" => a.json = true,
             "--write" => a.write = true,
-            "--root" => a.root = PathBuf::from(it.next()?),
+            "--root" => {
+                a.root = PathBuf::from(it.next()?);
+                a.root_given = true;
+            }
             "--base" => a.base = Some(it.next()?),
             "--pack" => a.pack = Some(it.next()?),
             "--to" => a.to = Some(it.next()?),
@@ -95,7 +101,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--channel" => a.channel = Some(it.next()?),
             "--keys" => a.keys = Some(PathBuf::from(it.next()?)),
             "--list" => a.list = true,
-            "--packs" => a.packs = Some(PathBuf::from(it.next()?)),
+            "--packs" if a.packs.is_none() => a.packs = Some(PathBuf::from(it.next()?)),
+            "--first" => a.first = true,
             s if s.starts_with("--") => return None,
             _ => a.files.push(PathBuf::from(x)),
         }
@@ -119,6 +126,13 @@ fn main() -> ExitCode {
     let Some(a) = parse(args) else {
         return usage();
     };
+    let takes_packs = matches!(cmd.as_str(), "validate" | "versions" | "rollback");
+    if a.packs.is_some() && (!takes_packs || a.root_given || !a.files.is_empty()) {
+        return usage();
+    }
+    if a.first && (cmd != "versions" || a.packs.is_none()) {
+        return usage();
+    }
     match cmd.as_str() {
         "export" if a.check => {
             let stale = stale_exports(&a.root);
@@ -152,9 +166,6 @@ fn main() -> ExitCode {
 }
 
 fn validate_cmd(a: &Args) -> ExitCode {
-    if a.packs.is_some() && !a.files.is_empty() {
-        return usage();
-    }
     let all = a.files.is_empty() && a.packs.is_none();
     let packs = if let Some(dir) = &a.packs {
         match folder_packs(dir) {
@@ -230,6 +241,16 @@ fn versions_cmd(a: &Args) -> ExitCode {
     if let Some(dir) = &a.packs {
         let check = || -> Result<_, String> {
             let old = git_folder_pack_files(dir, base)?;
+            // A folder that was renamed would lose its whole history.
+            if old.is_empty() != a.first {
+                return Err(if a.first {
+                    format!("--first: {base} already has packs in this folder")
+                } else {
+                    format!(
+                        "{base} has no packs in this folder; if they are its first, add --first"
+                    )
+                });
+            }
             let head = folder_pack_files(dir)?;
             let mut findings = versions::check(&old, &head, &Default::default());
             findings.extend(requires::check(&old, &head, &release::built_in()?));

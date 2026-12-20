@@ -64,7 +64,11 @@ tamma-brain-flows rollback --packs <flows>/lite --pack <id> --to <version> --not
 They need no tamma-brain checkout: the schema, the engine's features and the
 gateway releases are built into the program. `--base` is a revision of the
 repository the folder is in. `validate` adds the code `path` for a file that is
-not where its id and version say. The output is the same otherwise.
+not where its id and version say; the other two fail on one. Files next to the pack
+folders are ignored, but a link, or anything in a pack folder that is not a
+`.json` file, is an error. `versions` fails when the base has no packs in that folder,
+since a renamed folder would lose its history; add `--first` for the first ones. The
+output is the same otherwise.
 
 Each issue has a `code` (`parse`, `schema` or `compile`), a JSON `pointer`
 where known, and a `message`. "Shipped" means the source packs and the pack

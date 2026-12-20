@@ -78,10 +78,17 @@ fn a_folder_in_another_repository_is_checked() {
     git(tmp.path(), &["commit", "-qm", "first"]);
     let (ok, text) = versions();
     assert!(ok, "{text}");
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD", "--first"]);
+    assert!(!ok && text.contains("already has packs"), "{text}");
 
     // A file in the wrong place.
     put("sample/9.9.9.json", &pack("1.2.0", |_| {}));
     let (ok, text) = flows(&["validate", "--packs", dir, "--json"]);
+    assert!(
+        !ok && text.contains("belongs in sample/1.2.0.json"),
+        "{text}"
+    );
+    let (ok, text) = versions();
     assert!(
         !ok && text.contains("belongs in sample/1.2.0.json"),
         "{text}"
@@ -123,4 +130,137 @@ fn a_folder_in_another_repository_is_checked() {
     );
     let (_, text) = versions();
     assert!(codes(&text).contains(&"removed".to_string()), "{text}");
+}
+
+/// A folder with one committed pack, below the top of its repository.
+fn repository() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().expect("dir");
+    let packs = tmp.path().join("lite");
+    fs::create_dir_all(packs.join("sample")).expect("mkdir");
+    fs::write(packs.join("sample/1.1.0.json"), pack("1.1.0", |_| {})).expect("write");
+    git(tmp.path(), &["init", "-q"]);
+    git(tmp.path(), &["add", "."]);
+    git(tmp.path(), &["commit", "-qm", "first"]);
+    (tmp, packs)
+}
+
+/// A renamed folder must not pass as a new one.
+#[test]
+fn a_base_without_the_folder_fails_unless_it_is_the_first() {
+    let (tmp, packs) = repository();
+    let moved = tmp.path().join("packs");
+    fs::rename(&packs, &moved).expect("rename");
+    let dir = moved.to_str().expect("path");
+    let args = ["versions", "--packs", dir, "--base", "HEAD", "--json"];
+    let (ok, text) = flows(&args);
+    assert!(
+        !ok && text.contains("has no packs in this folder"),
+        "{text}"
+    );
+    // Really the first ones: checked as new versions.
+    let (ok, text) = flows(&[&args[..], &["--first"]].concat());
+    assert!(!ok);
+    assert!(
+        codes(&text).contains(&"changelog-missing".to_string()),
+        "{text}"
+    );
+    assert!(!flows(&["versions", "--packs", dir, "--base", "nope"]).0);
+}
+
+#[test]
+fn nothing_in_a_pack_folder_is_passed_over() {
+    let (_tmp, packs) = repository();
+    let dir = packs.to_str().expect("path");
+    let validate = || flows(&["validate", "--packs", dir]);
+    assert!(validate().0);
+    let good = pack("1.2.0", |_| {});
+    for name in ["sample/1.2.0.JSON", "sample/1.2.0.josn", "1.2.0.json"] {
+        fs::write(packs.join(name), &good).expect("write");
+        assert!(!validate().0, "{name}");
+        fs::remove_file(packs.join(name)).expect("remove");
+    }
+    fs::create_dir(packs.join("sample/more")).expect("mkdir");
+    assert!(!validate().0, "a folder in a pack folder");
+    fs::remove_dir(packs.join("sample/more")).expect("remove");
+    assert!(validate().0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let (other, theirs) = repository();
+        let outside = other.path().join("1.2.0.json");
+        fs::write(&outside, &good).expect("write");
+        let refused = |link: &Path| {
+            let (ok, text) = validate();
+            assert!(!ok, "{text}");
+            fs::remove_file(link).expect("remove");
+        };
+        let link = packs.join("sample/1.2.0.json");
+        symlink(&outside, &link).expect("link");
+        refused(&link);
+        let link = packs.join("linked");
+        symlink(theirs.join("sample"), &link).expect("link");
+        refused(&link);
+        let link = other.path().join("lite-link");
+        symlink(&packs, &link).expect("link");
+        assert!(!flows(&["validate", "--packs", link.to_str().expect("path")]).0);
+        // A name that git quotes, and that is not a path here.
+        let odd = packs.join("sample\\1.1.0.json");
+        fs::write(&odd, &good).expect("write");
+        refused(&odd);
+    }
+}
+
+#[test]
+fn flags_that_would_be_ignored_are_refused() {
+    let (_tmp, packs) = repository();
+    let dir = packs.to_str().expect("path");
+    for args in [
+        &["validate", "--packs", dir, "--root", "."][..],
+        &["validate", "--packs", dir, "--packs", dir],
+        &["validate", "--packs", dir, "--first"],
+        &["validate", "--first"],
+        &["release", "--check", "--packs", dir],
+        &["store", "--packs", dir],
+    ] {
+        let (ok, text) = flows(args);
+        assert!(!ok && text.contains("usage:"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_rollback_is_written_into_the_folder() {
+    let (_tmp, packs) = repository();
+    let dir = packs.to_str().expect("path");
+    let newer = pack("1.1.1", |v| {
+        let w = &mut v["workflows"][0];
+        w["stages"][0]["max_retries"] = json!(0);
+        w["version"] = json!("1.1.1");
+        w["changelog"] = json!("No retries.");
+        w["requires"] = json!({"engine": ">=3", "gateway": ">=0.2.0"});
+    });
+    fs::write(packs.join("sample/1.1.1.json"), newer).expect("write");
+    let args = [
+        "rollback", "--packs", dir, "--pack", "sample", "--to", "1.1.0", "--note", "Back.",
+        "--write",
+    ];
+    let (ok, text) = flows(&args);
+    assert!(ok, "{text}");
+    assert!(packs.join("sample/1.1.2.json").is_file(), "{text}");
+    let (ok, text) = flows(&["versions", "--packs", dir, "--base", "HEAD"]);
+    assert!(ok, "{text}");
+}
+
+/// From inside the repository, with a relative folder.
+#[test]
+fn a_relative_folder_works() {
+    let (tmp, _packs) = repository();
+    for (cwd, dir) in [("", "lite"), ("lite", "."), ("lite/sample", "..")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tamma-brain-flows"))
+            .args(["versions", "--packs", dir, "--base", "HEAD"])
+            .current_dir(tmp.path().join(cwd))
+            .output()
+            .expect("run");
+        assert!(out.status.success(), "{cwd} {dir}: {out:?}");
+    }
 }

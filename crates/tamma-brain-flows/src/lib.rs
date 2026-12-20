@@ -273,9 +273,11 @@ pub fn git_files_under(
     dir: &str,
     suffix: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let list = git(root, &["ls-tree", "-r", "--name-only", rev, "--", dir])?;
+    // `-z`: without it git quotes unusual names.
+    let list = git(root, &["ls-tree", "-rz", "--name-only", rev, "--", dir])?;
+    let list = String::from_utf8(list).map_err(|_| format!("{rev}: a name is not UTF-8"))?;
     let mut out = BTreeMap::new();
-    for path in String::from_utf8_lossy(&list).lines() {
+    for path in list.split_terminator('\0') {
         if path.ends_with(suffix) {
             out.insert(
                 path.to_string(),
@@ -311,19 +313,53 @@ pub fn files_under(
 }
 
 /// Every pack in a plain folder, `<dir>/<pack id>/<version>.json`, as in
-/// Tam-ma/flows' `lite/`. Origins are relative to `dir`.
+/// Tam-ma/flows' `lite/`. Origins are relative to `dir`. Files next to the
+/// pack folders are ignored; anything unexpected inside one is an error, so
+/// that a pack cannot be missed. So is a link, which git stores as a link.
 pub fn folder_packs(dir: &Path) -> Result<Vec<ShippedPack>, String> {
-    if !dir.is_dir() {
-        return Err(format!("{}: no such folder", dir.display()));
-    }
     let mut out = Vec::new();
-    for (path, bytes) in files_under(dir, "", ".json")? {
-        let json = String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8"))?;
-        out.push(ShippedPack::source(path, json));
+    for (id, path, kind) in entries(dir)? {
+        if kind.is_symlink() {
+            return Err(format!("{id}: is a link"));
+        }
+        if !kind.is_dir() {
+            if id.to_ascii_lowercase().ends_with(".json") {
+                return Err(format!("{id}: a pack belongs in <pack id>/<version>.json"));
+            }
+            continue;
+        }
+        if id.starts_with('.') {
+            continue;
+        }
+        for (name, path, kind) in entries(&path)? {
+            let origin = format!("{id}/{name}");
+            if !kind.is_file() || !name.ends_with(".json") {
+                return Err(format!("{origin}: not a <version>.json file"));
+            }
+            let json = fs::read_to_string(&path).map_err(|e| format!("{origin}: {e}"))?;
+            out.push(ShippedPack::source(origin, json));
+        }
     }
     if out.is_empty() {
         return Err(format!("{}: no pack files", dir.display()));
     }
+    Ok(out)
+}
+
+/// What is in a real folder, by name.
+fn entries(dir: &Path) -> Result<Vec<(String, PathBuf, fs::FileType)>, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    if fs::symlink_metadata(dir).map_err(err)?.is_symlink() {
+        return Err(format!("{}: is a link", dir.display()));
+    }
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).map_err(err)? {
+        let e = e.map_err(err)?;
+        let name = e.file_name().into_string();
+        let name = name.map_err(|n| format!("{n:?}: not a name a pack can have"))?;
+        out.push((name, e.path(), e.file_type().map_err(err)?));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
@@ -335,14 +371,22 @@ pub fn misplaced(origin: &str, doc: &Value) -> Option<String> {
     (origin != place).then(|| format!("this pack belongs in {place}"))
 }
 
-/// The packs of [`folder_packs`], parsed.
+/// The packs of [`folder_packs`], parsed, each where it belongs.
 pub fn folder_pack_files(dir: &Path) -> Result<Vec<versions::PackFile>, String> {
     let packs = folder_packs(dir)?.into_iter();
-    packs.map(|p| parsed(p.origin, p.json.as_bytes())).collect()
+    packs
+        .map(|p| {
+            let f = parsed(p.origin, p.json.as_bytes())?;
+            match misplaced(&f.origin, &f.doc) {
+                Some(m) => Err(format!("{}: {m}", f.origin)),
+                None => Ok(f),
+            }
+        })
+        .collect()
 }
 
 /// The packs of such a folder at git revision `rev` of the repository it is
-/// in; none when the folder was not there.
+/// in; none when it had no packs there.
 pub fn git_folder_pack_files(dir: &Path, rev: &str) -> Result<Vec<versions::PackFile>, String> {
     let files = git_files_under(dir, rev, ".", ".json")?.into_iter();
     files
