@@ -52,12 +52,21 @@ jobs:
         run: |
           cargo run -q -p tamma-brain-flows -- export --check
           cargo run -q -p tamma-brain-flows -- validate
-      - name: Playbook versions carry the required bump; published versions are unchanged
+          cargo run -q -p tamma-brain-flows -- release --check
+      - name: Playbook versions carry the required bump and requires; what was published is unchanged; storage only adds
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           git fetch -q --depth=1 origin "$BASE_SHA"
           cargo run -q -p tamma-brain-flows -- versions --base "$BASE_SHA"
+          cargo run -q -p tamma-brain-flows -- storage --base "$BASE_SHA"
+          f=schemas/storage/v1/lite-sqlite.json
+          if [ -n "$(git ls-tree "$BASE_SHA" -- "$f")" ]; then
+            git show "$BASE_SHA:$f" > "$RUNNER_TEMP/base-sqlite.json"
+            python3 -I scripts/check-storage-upgrade.py "$f" "$RUNNER_TEMP/base-sqlite.json"
+          else
+            python3 -I scripts/check-storage-upgrade.py "$f"
+          fi
 
   wasm:
     name: wasm32 build (Lite Worker, router)

@@ -121,7 +121,7 @@ impl PackCache {
             let b = r2_get(env, &k, MAX_BUNDLE_BYTES)
                 .await?
                 .ok_or_else(|| format!("{k} not found"))?;
-            packs.push(load_bundle(&ch, &v, &b, &settings.pack_keys).map_err(|e| e.to_string())?);
+            packs.push(load_bundle(&ch, &v, &b, &settings.pack_keys));
         }
         let built = LitePacks::build(&ch, packs, settings, now).map_err(|e| e.to_string())?;
         // Record the high-water mark before serving the channel, so an older
@@ -141,6 +141,9 @@ impl PackCache {
             ch.seq,
             ch.active
         );
+        for (tag, gateway) in &built.unrunnable {
+            console_error!("{tag} needs gateway {gateway}; its runs wait for an upgrade");
+        }
         Ok(Rc::new(built))
     }
 }

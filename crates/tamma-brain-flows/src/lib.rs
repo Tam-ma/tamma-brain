@@ -32,6 +32,7 @@ pub fn exported_files() -> Vec<(&'static str, String)> {
     vec![
         (PACK_SCHEMA_PATH, catalog::render(&catalog::pack_schema())),
         (CATALOG_PATH, catalog::render(&catalog::catalog())),
+        (storage::STORAGE_SCHEMA_PATH, storage::export()),
     ]
 }
 
@@ -265,15 +266,18 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// Every Lite bundle file at git revision `rev`, by repo-relative path.
-pub fn git_bundle_files(root: &Path, rev: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let list = git(
-        root,
-        &["ls-tree", "-r", "--name-only", rev, "--", LITE_BUNDLES_DIR],
-    )?;
+/// Files under `dir` ending in `suffix` at git revision `rev`, by
+/// repo-relative path.
+pub fn git_files_under(
+    root: &Path,
+    rev: &str,
+    dir: &str,
+    suffix: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let list = git(root, &["ls-tree", "-r", "--name-only", rev, "--", dir])?;
     let mut out = BTreeMap::new();
     for path in String::from_utf8_lossy(&list).lines() {
-        if path.ends_with("/bundle.json") {
+        if path.ends_with(suffix) {
             out.insert(
                 path.to_string(),
                 git(root, &["show", &format!("{rev}:{path}")])?,
@@ -283,25 +287,37 @@ pub fn git_bundle_files(root: &Path, rev: &str) -> Result<BTreeMap<String, Vec<u
     Ok(out)
 }
 
-/// Every Lite bundle file in the working tree, by repo-relative path.
-pub fn bundle_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let dir = root.join(LITE_BUNDLES_DIR);
+/// [`git_files_under`] for the working tree.
+pub fn files_under(
+    root: &Path,
+    dir: &str,
+    suffix: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut out = BTreeMap::new();
-    if !dir.exists() {
+    let full = root.join(dir);
+    if !full.exists() {
         return Ok(out);
     }
     let mut files = Vec::new();
-    walk(&dir, &mut files)?;
-    for p in files
-        .iter()
-        .filter(|p| p.file_name().is_some_and(|n| n == "bundle.json"))
-    {
-        out.insert(
-            rel(root, p),
-            fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?,
-        );
+    walk(&full, &mut files)?;
+    for p in files {
+        let path = rel(root, &p);
+        if path.ends_with(suffix) {
+            let bytes = fs::read(&p).map_err(|e| format!("{path}: {e}"))?;
+            out.insert(path, bytes);
+        }
     }
     Ok(out)
+}
+
+/// Every Lite bundle file at git revision `rev`, by repo-relative path.
+pub fn git_bundle_files(root: &Path, rev: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    git_files_under(root, rev, LITE_BUNDLES_DIR, "/bundle.json")
+}
+
+/// Every Lite bundle file in the working tree, by repo-relative path.
+pub fn bundle_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    files_under(root, LITE_BUNDLES_DIR, "/bundle.json")
 }
 
 /// The record of what shipped: the pack inside each bundle of the base
@@ -402,6 +418,9 @@ pub fn bundle_source_mismatches(packs: &[ShippedPack]) -> Vec<(String, String)> 
         .collect()
 }
 
+pub mod release;
+pub mod requires;
+pub mod storage;
 pub mod versions;
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub mod error;
 pub mod github;
 pub mod limits;
 pub mod pack;
+pub mod requires;
 pub mod run_events;
 pub mod semver;
 pub mod store;

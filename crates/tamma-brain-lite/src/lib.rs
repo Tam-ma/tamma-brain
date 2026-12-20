@@ -19,6 +19,7 @@ pub mod http;
 pub mod retention;
 pub mod seat;
 pub mod settings;
+pub mod sql_schema;
 pub mod storage;
 
 pub use channel::LitePacks;

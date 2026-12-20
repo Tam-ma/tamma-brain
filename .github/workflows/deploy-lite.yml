@@ -195,10 +195,15 @@ jobs:
       - name: Check the signed channel and pack
         if: env.ROUTE == 'on'
         run: |
+          set -o pipefail
           pack_pubkeys=$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)
           [ -n "$pack_pubkeys" ]
           cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- \
-            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite
+            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite | tee check.log
+          # The live contract expects new runs on this version.
+          runs=$(sed -n 's/^runs: //p' check.log)
+          [[ "$runs" =~ ^[a-z0-9-]+@[0-9A-Za-z.-]+$ ]] || { echo "::error::no runnable pack version"; exit 1; }
+          echo "LITE_CONTRACT_PACK=$runs" >> "$GITHUB_ENV"
 
       - name: Ensure the R2 bucket and upload the pack, then the channel
         if: env.ROUTE == 'on'
@@ -222,6 +227,10 @@ jobs:
           while IFS= read -r -u 3 f; do
             $WRANGLER r2 object put "$BUCKET/$f" --file "$f" --content-type application/json --remote </dev/null
           done 3< <(find packs -name bundle.json | sort)
+          # What this gateway version runs and ships (docs/FLOWS.md).
+          gateway=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' ../../../Cargo.toml | head -1)
+          $WRANGLER r2 object put "$BUCKET/releases/$gateway.json" --file "../releases/$gateway.json" \
+            --content-type application/json --remote </dev/null
           local_seq=$(seq_of channels/lite.json)
           remote_seq=0
           if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" \

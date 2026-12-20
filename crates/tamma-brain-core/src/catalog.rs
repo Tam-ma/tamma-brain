@@ -30,7 +30,7 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 2;
+pub const ENGINE_VERSION: u32 = 3;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -423,6 +423,9 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("WorkflowDef", "gates", 1),
     ("WorkflowDef", "stages", 1),
     ("WorkflowDef", "changelog", 2),
+    ("WorkflowDef", "requires", 3),
+    ("RequiresDef", "engine", 3),
+    ("RequiresDef", "gateway", 3),
     ("LimitsDef", "max_total_steps", 1),
     ("LimitsDef", "max_loops", 1),
     ("LimitsDef", "run_ttl_ms", 1),

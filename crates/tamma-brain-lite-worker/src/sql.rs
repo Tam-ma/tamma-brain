@@ -12,45 +12,11 @@ use serde::Deserialize;
 use tamma_brain_core::auth::ERASED_SEAT_MARKER;
 use tamma_brain_lite::{
     retention::{Retention, ERASE_AT_KEY},
+    sql_schema::SCHEMA,
     storage::{IdemRow, SeatStorage, StorageError},
 };
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
-
-const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, key TEXT NOT NULL, revoked_at REAL)",
-    "CREATE TABLE IF NOT EXISTS dpop (id TEXT PRIMARY KEY, exp REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS idem (k TEXT PRIMARY KEY, fp TEXT NOT NULL, body TEXT NOT NULL, at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS hwm (scope TEXT PRIMARY KEY, seq REAL NOT NULL, at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, n REAL NOT NULL, at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS run_events (run_id TEXT NOT NULL, seq REAL NOT NULL, ev TEXT NOT NULL, PRIMARY KEY (run_id, seq))",
-    // A run's start time, for the max-age cap. A separate table so objects
-    // created before it need no migration; a run without a row here (one
-    // started before this table existed) falls back to its last activity.
-    "CREATE TABLE IF NOT EXISTS run_starts (run_id TEXT PRIMARY KEY, started REAL NOT NULL)",
-    // Monotonic last assigned event sequence per run (no event payload). Kept
-    // until HWM retention (`hwm_ms`, 48h > 47h event payload purge) so a later
-    // event (such as `run.finished`) never restarts at 1 and existing client
-    // `after_seq` cursors still observe it, while dead runs are pruned by alarm.
-    "CREATE TABLE IF NOT EXISTS run_event_seq (run_id TEXT PRIMARY KEY, seq REAL NOT NULL, at REAL NOT NULL)",
-    // Backfill existing runs on upgrade before any alarm purge can drop `runs`.
-    "INSERT OR IGNORE INTO run_event_seq (run_id, seq, at) SELECT run_id, n, at FROM runs",
-    // Single-statement atomic `(hwm, idem)` claim view + trigger: SQLite runs
-    // the entire `INSTEAD OF INSERT` trigger inside one implicit statement
-    // transaction, rolling back both `hwm` and `idem` on any conflict or error.
-    "CREATE VIEW IF NOT EXISTS idem_claim AS \
-     SELECT '' AS k, '' AS fp, '' AS body, 0.0 AS at, '' AS scope, 0.0 AS step_seq, 0.0 AS target_hwm WHERE 0",
-    "CREATE TRIGGER IF NOT EXISTS idem_claim_insert \
-     INSTEAD OF INSERT ON idem_claim \
-     BEGIN \
-       SELECT RAISE(ABORT, 'hwm_conflict') \
-       WHERE EXISTS (SELECT 1 FROM hwm WHERE scope = NEW.scope AND seq >= NEW.step_seq); \
-       INSERT INTO hwm (scope, seq, at) VALUES (NEW.scope, NEW.target_hwm, NEW.at) \
-       ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at; \
-       INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (NEW.k, NEW.fp, NEW.body, NEW.at); \
-     END",
-];
 
 pub struct SqlSeatStorage {
     sql: SqlStorage,

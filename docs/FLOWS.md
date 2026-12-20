@@ -123,3 +123,42 @@ push). Finding codes: `removed`, `mutated`, `duplicate`,
 `bundle-removed`, `bundle-mutated`.
 `validate` also reports `bundle-source` when a source pack differs from its
 signed bundle.
+
+## Gateway requirements and releases
+
+A playbook version declares the oldest engine and gateway that can run it:
+
+```json
+"requires": {"engine": ">=3", "gateway": ">=0.2.0"}
+```
+
+`versions --base` works out the minimum from the features the playbook uses
+(`engine.features` in the catalog) and the release manifests, and fails with
+`requires-missing` or `requires-too-low`. A higher value is allowed, but the
+gateway must be one that has the declared engine. Only manifests already on the
+base, and this build's own, count. Versions
+published before the field keep their content; their minimum is worked out in
+the manifest. `rollback` fills the field in.
+
+`deploy/lite/releases/<gateway version>.json` lists a release's gateway version,
+engine version, and every pack and playbook version in it, each with its
+`requires`. What Lite serves of them is its signed channel. A manifest on `main`
+is released and never changes (`release-mutated`, `release-removed`): a new
+engine or pack version comes with a new workspace version. A change can only add
+this build's manifest, newer than every released one (`release-unexpected`).
+
+```sh
+cargo run -p tamma-brain-flows -- release [--check]
+cargo run -p tamma-brain-flows -- storage --base origin/main
+```
+
+A gateway reads `requires` before anything else in a pack, so a pack from a newer
+gateway is refused as `WORKFLOW.NEEDS_GATEWAY` ("needs gateway ≥ X"), not as
+invalid. See `docs/LITE-CLOUDFLARE.md` for what Lite does with such a version.
+
+Storage changes only add, so a rolled-back gateway can read what a newer one
+wrote: `storage --base` compares `schemas/storage/v1/lite-sqlite.json` with the
+base. The base's statements stay first, unchanged and in order. New ones create
+tables or (non-unique) indexes under new names, or `INSERT OR IGNORE` into a table
+that is itself new. `scripts/check-storage-upgrade.py` then runs the upgrade and a
+rollback on a real SQLite and checks that existing rows are unchanged.

@@ -234,7 +234,7 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
         w["entry"] = json!("plan");
     });
     let head = head_with(vec![v2]);
-    let doc = rollback(&head, "reference", "1.1.1", "clarify is back").expect("rollback");
+    let doc = rollback(&head, "reference", "1.1.1", "clarify is back", &[]).expect("rollback");
     // Bringing `clarify` back moves the entry stage, a contract change, so
     // issue-to-pr and the pack move a major; bugfix-fast is unchanged and
     // keeps its version.
@@ -253,7 +253,7 @@ fn a_rollback_is_published_as_a_new_version_that_passes_the_rules() {
     let f = check(&head, &after, &none());
     assert!(f.is_empty(), "{f:?}");
     assert!(
-        rollback(&after, "reference", "3.0.0", "x").is_err(),
+        rollback(&after, "reference", "3.0.0", "x", &[]).is_err(),
         "already newest"
     );
 }
@@ -393,7 +393,7 @@ fn a_workflow_brought_back_continues_its_version_line() {
 #[test]
 fn a_rollback_to_a_version_without_ranges_pins_them() {
     let head = head_with(vec![]);
-    let doc = rollback(&head, "reference", "1.0.0", "back to 1.0").expect("rollback");
+    let doc = rollback(&head, "reference", "1.0.0", "back to 1.0", &[]).expect("rollback");
     for w in doc["workflows"].as_array().expect("workflows") {
         for st in w["stages"].as_array().expect("stages") {
             for sp in st["spawn"].as_array().into_iter().flatten() {
