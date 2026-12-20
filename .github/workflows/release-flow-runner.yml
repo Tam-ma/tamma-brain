@@ -59,7 +59,9 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
-      optional: ${{ steps.plan.outputs.optional }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      targets: ${{ steps.plan.outputs.targets }}
+      skipped: ${{ steps.plan.outputs.skipped }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -95,10 +97,18 @@ jobs:
               echo "::warning::$c came in the same push and has no release; dispatch this workflow with it"
             done
           fi
-          optional=""
+          # The systems to build. A commit before #61 does not run on
+          # Windows, so it is not tried there.
+          systems='[{"os":"macos-15","target":"aarch64-apple-darwin"},
+            {"os":"macos-15-intel","target":"x86_64-apple-darwin"},
+            {"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+            {"os":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
+          skipped=""
           if ! git merge-base --is-ancestor "$WINDOWS" "$sha"; then
-            optional=x86_64-pc-windows-msvc
+            skipped=x86_64-pc-windows-msvc
           fi
+          matrix=$(jq -c --arg s "$skipped" 'map(select(.target != $s))' <<<"$systems")
+          targets=$(jq -r 'map(.target) | join(" ")' <<<"$matrix")
           tag="flow-runner-${sha:0:7}"
           build=true
           if [ "$EVENT" != pull_request ] && have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
@@ -108,7 +118,8 @@ jobs:
             build=false
             echo "$tag exists"
           fi
-          printf 'sha=%s\ntag=%s\nbuild=%s\noptional=%s\n' "$sha" "$tag" "$build" "$optional" >>"$GITHUB_OUTPUT"
+          printf 'sha=%s\ntag=%s\nbuild=%s\nmatrix=%s\ntargets=%s\nskipped=%s\n' \
+            "$sha" "$tag" "$build" "$matrix" "$targets" "$skipped" >>"$GITHUB_OUTPUT"
 
   worker:
     name: Build the Lite Worker
@@ -140,17 +151,12 @@ jobs:
   runner:
     name: ${{ matrix.target }}
     needs: [plan, worker]
-    # A commit before #61 has no Windows support: its release has the others.
-    continue-on-error: ${{ needs.plan.outputs.optional != '' }}
     strategy:
       fail-fast: false
+      # From the plan: Ubuntu 22.04 is an older system, so the program starts
+      # on older ones too.
       matrix:
-        include:
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: x86_64-apple-darwin }
-          # An older system, so the program starts on older ones too.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -199,6 +205,7 @@ jobs:
           retention-days: 7
       # From the archive and outside the checkout, as its users have it.
       - name: Run a playbook with what was packed
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           pack="$PWD/crates/tamma-brain-core/tests/sample-packs/sample/1.1.1.json"
@@ -241,23 +248,18 @@ jobs:
           path: ran
           merge-multiple: true
       - name: Checksums
-        id: files
         env:
-          OPTIONAL: ${{ needs.plan.outputs.optional }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
         run: |
           set -euo pipefail
           cd dist
-          files=() missing=()
-          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+          files=()
+          for t in $TARGETS; do
             f="tamma-flow-runner-$t.tar.gz"
-            if [ -f "$f" ] && [ -f "../ran/$t" ]; then files+=("$f"); else missing+=("$t"); rm -f "$f"; fi
-          done
-          for t in "${missing[@]}"; do
-            [ "$t" = "$OPTIONAL" ] || { echo "::error::$t did not build or run"; exit 1; }
+            [ -f "$f" ] && [ -f "../ran/$t" ] || { echo "::error::$t did not build or run"; exit 1; }
+            files+=("$f")
           done
           sha256sum "${files[@]}" | tee SHA256SUMS
-          ls
-          printf 'missing=%s\n' "${missing[*]}" >>"$GITHUB_OUTPUT"
       # The attestation names the commit this run started on, which is the
       # one built only for a push.
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
@@ -272,14 +274,14 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           TAG: ${{ needs.plan.outputs.tag }}
           EVENT: ${{ github.event_name }}
-          MISSING: ${{ steps.files.outputs.missing }}
+          SKIPPED: ${{ needs.plan.outputs.skipped }}
         run: |
           set -euo pipefail
           {
             echo "The flow runner and the Lite Worker of tamma-brain $SHA, for running Lite playbooks on one computer. See [docs/FLOW-RUNNER.md](https://github.com/$GITHUB_REPOSITORY/blob/$SHA/docs/FLOW-RUNNER.md)."
             echo
-            if [ -n "$MISSING" ]; then
-              echo "No build for $MISSING: this commit is older than its support (#61)."
+            if [ -n "$SKIPPED" ]; then
+              echo "No build for $SKIPPED: this commit is older than its support (#61)."
               echo
             fi
             if [ "$EVENT" = push ]; then
