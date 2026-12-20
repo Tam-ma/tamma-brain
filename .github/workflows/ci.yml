@@ -85,6 +85,26 @@ jobs:
           -p tamma-brain-lite -p tamma-brain-lite-worker -p tamma-brain-router
           -- -D warnings
 
+  flow-runner:
+    name: Lite flow runner on local workerd
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the Lite Worker
+        run: |
+          cargo install worker-build --version 0.9.0 --locked
+          cd crates/tamma-brain-lite-worker && worker-build --release
+      - name: Dry run, sandbox run and replays (docs/FLOW-RUNNER.md)
+        run: scripts/test-flow-runner.sh
+
   guard:
     name: no-secret / no-instance guard
     runs-on: ubuntu-latest

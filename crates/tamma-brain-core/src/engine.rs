@@ -196,7 +196,7 @@ const DONE_CHECKS_FAILED: &str = "done_checks_failed";
 /// Where a deliver stage sends a change that failed its done checks: where the workflow's
 /// last verify stage before it sends a failed verification (`repair` in `issue-to-pr`, `fix`
 /// in `bugfix-fast`). `None` when no earlier verify stage routes a failure back by `goto`.
-fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
+pub fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
     wf.stages
         .get(..stage_idx as usize)?
         .iter()
@@ -204,6 +204,32 @@ fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target>
         .find(|s| s.kind == StageKind::Verify)
         .map(|s| s.on_fail)
         .filter(|t| matches!(t, Target::Goto(_)))
+}
+
+/// Where answering a human wait with `choice` sends the run at once, and why.
+/// `None` when it does the same stage again or ends the run (`abort`).
+pub fn choice_target(
+    wf: &CompiledWorkflow,
+    stage_idx: u16,
+    reason: &str,
+    choice: &str,
+) -> Option<(Target, &'static str)> {
+    let stage = wf.stages.get(stage_idx as usize)?;
+    match (reason, choice) {
+        ("action_needs_approval", "deny") | (_, USE_FALLBACK) => {
+            Some((stage.on_denied, "delivery_denied"))
+        }
+        // One more repair round for a change that still fails its done checks.
+        (DONE_CHECKS_FAILED, "repair") => {
+            checks_failed_target(wf, stage_idx).map(|t| (t, DONE_CHECKS_FAILED))
+        }
+        ("review_approval_unknown", "approve") => Some((stage.on_pass, "approved_by_human")),
+        ("review_approval_unknown", "request_changes") => Some((
+            stage.on_revise.unwrap_or(stage.on_fail),
+            "changes_requested_by_human",
+        )),
+        _ => None,
+    }
 }
 
 /// Classify a deliver-stage receipt by its single per-action outcome.
@@ -697,6 +723,10 @@ impl Engine {
             set_flags(&mut next, 0);
             next.pending_wait = None;
 
+            let moves = choice_target(&wf, claims.stage_idx, &pw.reason_code, choice);
+            if let (Some((target, why)), true) = (moves, choice != "abort") {
+                return self.route(&pack, &wf, next, target, why, None, now_ms);
+            }
             return match (pw.reason_code.as_str(), choice) {
                 (_, "abort") => {
                     self.terminal(next, &wf, FLAG_ESCALATED, "aborted_by_human", now_ms)
@@ -707,41 +737,6 @@ impl Engine {
                     next.retry_count = 0;
                     self.execute(&pack, &wf, next, None, now_ms)
                 }
-                ("action_needs_approval", "deny") | (_, USE_FALLBACK) => self.route(
-                    &pack,
-                    &wf,
-                    next,
-                    stage.on_denied,
-                    "delivery_denied",
-                    None,
-                    now_ms,
-                ),
-                // One more repair round for a change that still fails its done checks.
-                (DONE_CHECKS_FAILED, "repair") => match checks_failed_target(&wf, claims.stage_idx)
-                {
-                    Some(target) => {
-                        self.route(&pack, &wf, next, target, DONE_CHECKS_FAILED, None, now_ms)
-                    }
-                    None => self.reissue(&pack, &wf, stage, next, now_ms),
-                },
-                ("review_approval_unknown", "approve") => self.route(
-                    &pack,
-                    &wf,
-                    next,
-                    stage.on_pass,
-                    "approved_by_human",
-                    None,
-                    now_ms,
-                ),
-                ("review_approval_unknown", "request_changes") => self.route(
-                    &pack,
-                    &wf,
-                    next,
-                    stage.on_revise.unwrap_or(stage.on_fail),
-                    "changes_requested_by_human",
-                    None,
-                    now_ms,
-                ),
                 _ => {
                     // retry / resume: grant a fresh attempt at the same stage.
                     next.retry_count = 0;
@@ -1754,7 +1749,7 @@ pub fn genesis_hash(run_id: &Uuid) -> [u8; 32] {
 /// Whether a stage's `on_exhausted` target is a non-terminal recovery or
 /// fallback transition (rather than a terminal halt/escalation that would
 /// abandon unfinished work).
-fn has_non_terminal_retry_fallback(stage: &CompiledStage, is_v2: bool) -> bool {
+pub fn has_non_terminal_retry_fallback(stage: &CompiledStage, is_v2: bool) -> bool {
     match stage.on_exhausted {
         Target::Goto(_) => true,
         Target::Escalate => {

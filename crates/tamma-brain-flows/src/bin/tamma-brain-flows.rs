@@ -20,13 +20,15 @@
 //! tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
 //!     Republish an old version's content as a new version (printed, or
 //!     written to packs/<id>/pack-<new>.json with --write).
+//! tamma-brain-flows run dry-run|sandbox|replay ...
+//!     Run a playbook on a local Lite gateway in workerd (docs/FLOW-RUNNER.md).
 //! ```
 
 use std::{path::PathBuf, process::ExitCode};
 
 use tamma_brain_flows::{
     bundle_changes, bundle_files, bundle_source_mismatches, export, git_bundle_files,
-    git_files_under, git_pack_files, release, requires, shipped_packs, shipped_record,
+    git_files_under, git_pack_files, release, requires, run, shipped_packs, shipped_record,
     source_pack_files, stale_exports, storage, validate, versions, ShippedPack, SOURCE_PACKS_DIR,
 };
 
@@ -36,7 +38,8 @@ const USAGE: &str = "usage:
   tamma-brain-flows versions --base <git rev> [--json] [--root <dir>]
   tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
   tamma-brain-flows release [--check] [--root <dir>]
-  tamma-brain-flows storage --base <git rev> [--root <dir>]";
+  tamma-brain-flows storage --base <git rev> [--root <dir>]
+  tamma-brain-flows run dry-run|sandbox|replay ... (see `tamma-brain-flows run`)";
 
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
@@ -88,6 +91,9 @@ fn main() -> ExitCode {
     let Some(cmd) = args.next() else {
         return usage();
     };
+    if cmd == "run" {
+        return ExitCode::from(run::cli::main(&args.collect::<Vec<_>>()));
+    }
     let Some(a) = parse(args) else {
         return usage();
     };

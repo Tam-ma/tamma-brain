@@ -162,3 +162,8 @@ base. The base's statements stay first, unchanged and in order. New ones create
 tables or (non-unique) indexes under new names, or `INSERT OR IGNORE` into a table
 that is itself new. `scripts/check-storage-upgrade.py` then runs the upgrade and a
 rollback on a real SQLite and checks that existing rows are unchanged.
+
+## Running a playbook locally
+
+`tamma-brain-flows run` does a dry run, a scripted run or a replay on a local
+gateway, with breakpoints and a JSON event stream. See `docs/FLOW-RUNNER.md`.
