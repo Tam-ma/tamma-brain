@@ -14,7 +14,10 @@ It never deploys. The only wrangler commands it runs are `r2 object put` and
 `dev`, both with `--local`. They get an empty home directory and only the
 environment variables they need, so no Cloudflare login or token reaches them.
 The run's files are readable only by you, and its keys are taken out of error
-messages. Nothing is left behind when it ends, even when it is killed.
+messages. Nothing is left behind when it ends, even when it is killed: a second
+process of this program waits for that, stops everything wrangler started and
+deletes the run's directory. npm reads no `.npmrc` of yours; for another registry
+set `NPM_CONFIG_REGISTRY` (and `NPM_CONFIG_CAFILE`).
 `--wrangler` is a command you choose, and it is trusted: the runner cannot say
 what another program does.
 
@@ -28,7 +31,7 @@ cargo build -p tamma-brain-flows
 ```
 
 Node is needed for wrangler, which `npx` downloads once. After that it works
-offline. macOS and Linux only. Build the Worker again after changing the engine:
+offline. macOS, Linux and Windows. Build the Worker again after changing the engine:
 a missing Worker, one of another version, or one older than the source beside it
 is refused with exit code 2.
 
@@ -56,7 +59,7 @@ tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 | `--issue <file>` | `{"title", "summary", "labels", "language"}`; a sample by default |
 | `--max-steps N` | Cancel the run after N stages (500) |
 | `--worker <dir>` | The built Worker (`crates/tamma-brain-lite-worker/build`) |
-| `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces; trusted |
+| `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces, except between double quotes (`"C:\Program Files\nodejs\node.exe" wrangler.js`); trusted |
 | `--root <dir>` | This repository, where the built Worker is (`.`) |
 
 `--engine N` checks what the pack declares and what its content uses, and the
@@ -147,8 +150,14 @@ goes on when told to, one order per line on stdin:
 `--control` reads these without pausing first. Orders are kept and carried out in
 the order they came: `resume` and `step` each end one pause, also one that has not
 begun yet. Only `abort` goes ahead of the others; it takes effect at the next
-stage. If stdin closes during a pause, the run is aborted. A
-pause longer than the playbook's `step_ttl_ms` lets the step expire.
+stage. If stdin closes during a pause, the run is aborted.
+
+They are read from the beginning. Until the run starts, which can take minutes the
+first time (`npx` downloads wrangler), `abort` or the end of stdin stops everything with exit code 3 and no
+output, whatever was sent before. So keep stdin open for as long as you want the
+run: `echo resume |` is too short.
+
+A pause longer than the playbook's `step_ttl_ms` lets the step expire.
 
 ## Replay
 
