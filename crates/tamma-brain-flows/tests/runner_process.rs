@@ -115,7 +115,9 @@ fn check_calls(out: &Path, count: usize) {
     }
     let env = read(out, "env");
     for name in env.lines() {
-        let account = name.starts_with("CF_") || name.starts_with("CLOUDFLARE");
+        // The one Cloudflare setting it gets: no fetch of `request.cf`.
+        let off = name == "CLOUDFLARE_CF_FETCH_ENABLED";
+        let account = !off && (name.starts_with("CF_") || name.starts_with("CLOUDFLARE"));
         assert!(!account && !name.contains("TOKEN"), "{env}");
     }
     // Nothing anyone else could read, whatever the umask.

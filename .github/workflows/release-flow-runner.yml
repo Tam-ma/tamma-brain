@@ -197,16 +197,28 @@ jobs:
         with:
           name: lite-worker
           path: ${{ env.NAME }}/lite-worker
-      # From the lockfile, so every package is the one its checksum names. On
-      # each system for its own workerd and esbuild.
+      # From the lockfile, so every package is the one its checksum names, and
+      # without install scripts: workerd's and esbuild's would download a
+      # binary themselves if their package for this system were missing. On
+      # each system for its own.
       - name: Install the pinned wrangler
         if: needs.plan.outputs.bundled == 'true'
         run: |
           set -euo pipefail
           mkdir -p "$NAME/wrangler"
           cp crates/tamma-brain-flows/wrangler/package.json crates/tamma-brain-flows/wrangler/package-lock.json "$NAME/wrangler/"
-          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund)
-          test -f "$NAME/wrangler/node_modules/wrangler/bin/wrangler.js"
+          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund --ignore-scripts)
+          m="$NAME/wrangler/node_modules"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) os=darwin-arm64 es=darwin-arm64 exe= ;;
+            macOS-X64) os=darwin-64 es=darwin-x64 exe= ;;
+            Linux-X64) os=linux-64 es=linux-x64 exe= ;;
+            Windows-X64) os=windows-64 es=win32-x64 exe=.exe ;;
+            *) echo "::error::no wrangler for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          test -f "$m/wrangler/bin/wrangler.js"
+          test -f "$m/@cloudflare/workerd-$os/bin/workerd$exe"
+          test -d "$m/@esbuild/$es"
       - name: Pack
         env:
           SHA: ${{ needs.plan.outputs.sha }}
@@ -245,18 +257,24 @@ jobs:
           wrap=()
           if [ "$BUNDLED" = true ]; then
             test -f "$NAME/wrangler/node_modules/wrangler/bin/wrangler.js"
-            # Nowhere for npm to fetch from, on every system.
+            # Fetches this, which must work before the block and not after.
+            probe=(node -e 'fetch("https://registry.npmjs.org/wrangler/4.169.1", {signal: AbortSignal.timeout(15000)}).then(r => process.exit(r.ok ? 0 : 2), () => process.exit(1))')
+            "${probe[@]}" || { echo "::error::no network to test the block with"; exit 1; }
+            # Nowhere for npm to fetch from either, on every system.
             export NPM_CONFIG_REGISTRY=http://127.0.0.1:9/ HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9
             case "$RUNNER_OS" in
               Windows)
                 # Loopback is not filtered: only the way out is closed.
                 node=$(cygpath -w "$(command -v node)")
                 workerd=$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")
-                test -f "$workerd"
                 powershell -NoProfile -Command "
-                  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
-                  New-NetFirewallRule -DisplayName 'flow runner: node' -Direction Outbound -Action Block -Program '$node' | Out-Null
-                  New-NetFirewallRule -DisplayName 'flow runner: workerd' -Direction Outbound -Action Block -Program '$workerd' | Out-Null" ;;
+                  \$ErrorActionPreference = 'Stop'
+                  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultOutboundAction Allow
+                  foreach (\$p in @('$node', '$workerd')) {
+                    if (-not (Test-Path -LiteralPath \$p)) { throw \"missing: \$p\" }
+                    New-NetFirewallRule -DisplayName \"flow runner offline: \$p\" -Direction Outbound -Action Block -Program \$p | Out-Null
+                    if (-not (Get-NetFirewallApplicationFilter -Program \$p)) { throw \"no rule for \$p\" }
+                  }" ;;
               Linux)
                 # A network of its own with only loopback in it.
                 wrap=(unshare --user --map-root-user --net sh -c 'ip link set lo up && exec "$@"' sh) ;;
@@ -266,12 +284,12 @@ jobs:
                   '(allow network-outbound (remote unix-socket))' >"$out/offline.sb"
                 wrap=(sandbox-exec -f "$out/offline.sb") ;;
             esac
-            # The block holds: Node reaches nothing outside.
-            if "${wrap[@]}" node -e 'fetch("https://registry.npmjs.org/", {signal: AbortSignal.timeout(15000)}).then(() => process.exit(0), () => process.exit(1))'; then
-              echo "::error::the network is not blocked"; exit 1
-            fi
+            # The block holds: the same fetch now fails to connect.
+            rc=0
+            ${wrap[@]+"${wrap[@]}"} "${probe[@]}" || rc=$?
+            [ "$rc" = 1 ] || { echo "::error::the network is not blocked ($rc)"; exit 1; }
           fi
-          "${wrap[@]}" "${run[@]}" >run.jsonl || { tail -3 run.jsonl; exit 1; }
+          ${wrap[@]+"${wrap[@]}"} "${run[@]}" >run.jsonl || { tail -3 run.jsonl; exit 1; }
           tail -1 run.jsonl | jq -e '.type == "run.finished" and .outcome == "succeeded"'
       # A failed run may leave programs behind, which would hold the clean-up
       # after the job until its time limit.

@@ -289,9 +289,16 @@ const BUILD_WORKER: &str =
 /// this program, started by `node` (`--node`, else the one on the PATH), else
 /// [`WRANGLER`]. `--node` without a bundled wrangler is a mistake.
 pub fn wrangler_command(given: Option<&str>, node: Option<&Path>) -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Where the program is, not a link to it.
+    let exe = std::env::current_exe().and_then(fs::canonicalize);
+    let exe = exe.map_err(|e| e.to_string())?;
     let beside = exe.parent().map(|d| d.join(BUNDLED));
-    wrangler_from(given, node, beside.filter(|p| p.is_file()))
+    // wrangler runs in another directory.
+    let node = node
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| format!("--node: {e}"))?;
+    wrangler_from(given, node.as_deref(), beside.filter(|p| p.is_file()))
 }
 
 fn wrangler_from(

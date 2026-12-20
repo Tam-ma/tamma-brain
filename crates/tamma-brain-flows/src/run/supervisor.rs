@@ -84,9 +84,15 @@ fn own_dir() -> std::io::Result<PathBuf> {
     }
     let dir = plain(b.tempdir()?.keep().canonicalize()?);
     // npx on Windows wants `npm` to be there.
-    for d in ["tmp", "home/Local", "home/Roaming/npm"] {
+    for d in ["tmp/update-check", "home/Local", "home/Roaming/npm"] {
         fs::create_dir_all(dir.join(d))?;
     }
+    // wrangler asks npm for a newer version when a command fails, unless it
+    // asked in the last hour. This says it did, and found none newer.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_millis());
+    let asked = format!(r#"{{"lastUpdate":{now},"latest":"0.0.0"}}"#);
+    fs::write(dir.join("tmp/update-check/wrangler-latest.json"), asked)?;
     Ok(dir)
 }
 

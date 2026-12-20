@@ -44,9 +44,10 @@ https://github.com/Tam-ma/tamma-brain/releases/download/flow-runner-<commit>/SHA
 a folder of that name with the program, the Worker it starts, `COMMIT` (the
 full commit), and `wrangler/`, the pinned wrangler with the workerd for that
 system. The program uses that wrangler, started by the `node` on the `PATH` or
-by `--node <path>`; it downloads nothing. Older releases
-have no `wrangler/` and use `npx`. The release workflow runs every archive
-with its network blocked before publishing it:
+by `--node <path>`; it downloads nothing. Releases of
+commits before this one (#67) have no `wrangler/` and use `npx`, and were tried
+with a network. From it on, the release workflow runs every archive with its
+network blocked before publishing it:
 
 ```sh
 tar -xzf tamma-flow-runner-aarch64-apple-darwin.tar.gz
@@ -192,7 +193,7 @@ begun yet. Only `abort` goes ahead of the others; it takes effect at the next
 stage. If stdin closes during a pause, the run is aborted.
 
 They are read from the beginning. Until the run starts, which can take minutes the
-first time (`npx` downloads wrangler), `abort` or the end of stdin stops everything with exit code 3 and no
+first time when `npx` downloads wrangler (built from source, or a release before #67), `abort` or the end of stdin stops everything with exit code 3 and no
 output, whatever was sent before. So keep stdin open for as long as you want the
 run: `echo resume |` is too short.
 
