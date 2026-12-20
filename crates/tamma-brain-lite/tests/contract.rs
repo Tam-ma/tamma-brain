@@ -23,7 +23,7 @@ fn contract_in_process_across_many_instances() {
     run_contract(&t, &t.fixture.keys);
 }
 
-/// The deploy runs this contract against whatever the signed channel makes
+/// The deploy runs this contract against whatever the flow store makes
 /// active, so it must pass on the newest pack too.
 #[test]
 fn contract_passes_on_the_newest_pack() {
@@ -186,7 +186,8 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
 /// LITE_CONTRACT_SEAT_KEY=<b64url seed>    test seat issuer key (32 bytes)
 /// LITE_CONTRACT_SEAT_KID=<kid>            its key id
 /// LITE_CONTRACT_ADMIN_TOKEN=<token>       optional
-/// LITE_CONTRACT_PACK=reference@1.1.0      expected active pack
+/// LITE_CONTRACT_PACK=reference@1.1.0      new runs start on this version, or on a
+///                                         newer one published meanwhile
 /// ```
 fn http_keys() -> ClientKeys {
     let seed: [u8; 32] = std::env::var("LITE_CONTRACT_SEAT_KEY")

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
+    flow_store::parse_keys,
     limits::{AnomalyConfig, RateConfig},
-    pack::parse_pubkeys,
     token::TokenCodec,
     util::b64d,
     watermark::Watermarker,
@@ -37,14 +37,14 @@ pub struct LiteSettings {
     pub token_active_kid: u8,
     pub watermark_key: Vec<u8>,
     pub admin_token_sha256: Option<[u8; 32]>,
-    pub pack_keys: Vec<VerifyingKey>,
+    /// Keys the flow store's index may be signed with, by key id.
+    pub flow_keys: Vec<(String, VerifyingKey)>,
+    /// The store's folder: `production` or `staging`.
+    pub flow_channel: String,
     pub rate: RateConfig,
     pub anomaly: AnomalyConfig,
     pub max_devices: u32,
     pub daily_run_starts: u32,
-    /// Lowest channel `seq` any seat accepts. Bumped with each publish so a
-    /// seat that has never seen a channel cannot be served an older one.
-    pub min_channel_seq: u64,
     /// Act as an older engine: versions that need a newer one wait, as after
     /// a gateway rollback. `None` is this build's engine.
     pub engine_cap: Option<u32>,
@@ -58,7 +58,7 @@ impl std::fmt::Debug for LiteSettings {
             .field("seat_audience", &self.seat_audience)
             .field("seat_kids", &self.seat_keys.keys().collect::<Vec<_>>())
             .field("token_active_kid", &self.token_active_kid)
-            .field("pack_keys", &self.pack_keys.len())
+            .field("flow_channel", &self.flow_channel)
             .finish_non_exhaustive()
     }
 }
@@ -102,9 +102,9 @@ impl LiteSettings {
     /// | `TOKEN_ACTIVE_KID` | kid used to seal new tokens |
     /// | `WATERMARK_KEY` (secret) | base64url, ≥ 32 bytes |
     /// | `ADMIN_TOKEN_SHA256` (secret) | hex SHA-256 of the admin bearer (same as the gateway's) |
-    /// | `PACK_PUBKEYS` | base64url Ed25519 keys trusted for packs and the channel |
+    /// | `FLOW_PUBKEYS` | `key_id:base64url,...` keys trusted for the flow store's index |
+    /// | `FLOW_CHANNEL` | the store's folder: `production` or `staging` |
     /// | `RATE_PER_SECOND`, `RATE_BURST`, `MAX_DEVICES`, `DAILY_RUN_STARTS` | limits |
-    /// | `MIN_CHANNEL_SEQ` | lowest channel `seq` accepted (required; ≥ 1) |
     /// | `ENGINE_CAP` | act as this older engine version (optional; never raises it) |
     pub fn from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
         let req = |n: &str| {
@@ -158,9 +158,10 @@ impl LiteSettings {
             )
         };
 
-        let pack_keys = parse_pubkeys(&req("PACK_PUBKEYS")?).map_err(|e| e.to_string())?;
-        if pack_keys.is_empty() {
-            return Err("PACK_PUBKEYS is required".into());
+        let flow_keys =
+            parse_keys(&req("FLOW_PUBKEYS")?).map_err(|e| format!("FLOW_PUBKEYS: {e}"))?;
+        if flow_keys.is_empty() {
+            return Err("FLOW_PUBKEYS is required".into());
         }
 
         let s = Self {
@@ -171,7 +172,8 @@ impl LiteSettings {
             token_active_kid,
             watermark_key,
             admin_token_sha256,
-            pack_keys,
+            flow_keys,
+            flow_channel: req("FLOW_CHANNEL")?.trim().to_string(),
             rate: RateConfig {
                 burst: parse_num(get, "RATE_BURST", DEFAULT_RATE_BURST)?,
                 per_second: parse_num(get, "RATE_PER_SECOND", DEFAULT_RATE_PER_SECOND)?,
@@ -179,12 +181,6 @@ impl LiteSettings {
             anomaly: AnomalyConfig::default(),
             max_devices: parse_num(get, "MAX_DEVICES", DEFAULT_MAX_DEVICES)?,
             daily_run_starts: parse_num(get, "DAILY_RUN_STARTS", DEFAULT_DAILY_RUN_STARTS)?,
-            min_channel_seq: req("MIN_CHANNEL_SEQ")?
-                .trim()
-                .parse()
-                .ok()
-                .filter(|n: &u64| *n >= 1)
-                .ok_or("MIN_CHANNEL_SEQ must be a positive integer")?,
             engine_cap: get("ENGINE_CAP")
                 .map(|v| v.trim().parse().ok().filter(|n: &u32| *n >= 1))
                 .map(|v| v.ok_or("ENGINE_CAP must be a positive integer"))

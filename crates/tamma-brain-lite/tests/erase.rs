@@ -95,7 +95,8 @@ fn erase_is_refused_to_a_seat_bearer_and_checks_ids() {
     assert_eq!(r.status, 401, "{}", r.body);
     // The same refusal from the seat service itself (past the front).
     let svc = SeatService::new(t.storage("tenant-n/seat-1"), &t.fixture.settings);
-    let r = to_resp(svc.handle(&t.fixture.packs(t.now()), &s.request(ERASE, &own), t.now()));
+    let req = s.request(ERASE, &own);
+    let r = to_resp(svc.handle(&t.fixture.packs(&req, t.now()), &req, t.now()));
     assert_eq!(r.status, 401, "{}", r.body);
     assert_eq!(s.start_v2("issue-to-pr").status, 200, "nothing erased");
 
@@ -117,14 +118,11 @@ fn erase_refuses_a_storage_bound_to_another_seat() {
     assert_eq!(a.register().status, 201);
     // A service over seat-a's storage asked to erase seat-b.
     let svc = SeatService::new(t.storage("tenant-f/seat-a"), &t.fixture.settings);
-    let r = to_resp(svc.handle(
-        &t.fixture.packs(t.now()),
-        &erase_request(
-            &admin(&t),
-            &json!({"tenant_id": "tenant-f", "seat_id": "seat-b"}),
-        ),
-        t.now(),
-    ));
+    let req = erase_request(
+        &admin(&t),
+        &json!({"tenant_id": "tenant-f", "seat_id": "seat-b"}),
+    );
+    let r = to_resp(svc.handle(&t.fixture.packs(&req, t.now()), &req, t.now()));
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(a.start_v2("issue-to-pr").status, 200, "seat-a untouched");
 }
@@ -148,7 +146,7 @@ fn erase_of_an_unused_seat_writes_only_the_marker_and_blocks_enrolment() {
     );
     assert_eq!(st.device_counts(), (0, 1));
     assert!(st.device_is_revoked(tamma_brain_core::auth::ERASED_SEAT_MARKER));
-    assert_eq!(st.meta_get("channel_seq").expect("read"), None);
+    assert_eq!(st.meta_get("flow_index:lite:test").expect("read"), None);
     // A bearer issued before the erase cannot enrol a first device.
     let s = Seat::new(&t, k, "tenant-u", "seat-never");
     let r = s.register();

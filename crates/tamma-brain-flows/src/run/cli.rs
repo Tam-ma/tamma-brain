@@ -128,7 +128,7 @@ fn definition(root: &Path, spec: &str, engine: u32) -> Result<(String, CompiledP
     }
     let pack = CompiledPack::compile(&text, &|_| None)
         .map_err(|e| Stop::failed("RUNNER.INVALID_DEFINITION", e.to_string()))?;
-    tamma_brain_lite::channel::check_lite_pack(&pack)
+    tamma_brain_lite::packs::check_lite_pack(&pack)
         .map_err(|e| Stop::failed("RUNNER.INVALID_DEFINITION", e.to_string()))?;
     Ok((text, pack))
 }
@@ -301,9 +301,7 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let issue = issue(a.issue.as_deref())?;
 
     let keys = Keys::generate();
-    let objects = keys
-        .objects(&pack.version_tag, &text)
-        .map_err(|e| Stop::failed("RUNNER.INVALID_DEFINITION", e))?;
+    let objects = keys.objects(&pack.version_tag, &text);
     let worker = a
         .worker
         .clone()

@@ -77,7 +77,7 @@ fn check_calls(out: &Path, count: usize) {
 
 #[test]
 fn killing_the_runner_at_any_point_leaves_nothing_behind() {
-    for (i, stop) in ["packs/", "channels/", "dev"].iter().enumerate() {
+    for (i, stop) in ["flows/", "index.json", "dev"].iter().enumerate() {
         let tmp = tempfile::tempdir().expect("dir");
         let out = tmp.path();
         let mut runner = runner(out, stop)

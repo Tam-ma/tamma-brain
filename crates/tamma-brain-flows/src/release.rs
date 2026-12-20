@@ -27,8 +27,8 @@ pub struct Release {
     pub schema: String,
     pub gateway: String,
     pub engine: u32,
-    /// Every pack version in the build. What Lite serves of them is the
-    /// signed channel (`channels/lite.json`).
+    /// Every pack version in the build. Lite serves what the flow store has,
+    /// whatever is built in.
     pub packs: Vec<ReleasedPack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

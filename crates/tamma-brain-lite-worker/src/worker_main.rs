@@ -8,17 +8,18 @@ use std::{
 
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::{
+    packs::{Need, PackCache},
     retention::{self, AlarmAction},
     seat::ERASE_PATH,
-    Front, LiteRequest, LiteResponse, LiteSettings, SeatService,
+    Front, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
-use tamma_brain_protocol::limits::MAX_BODY_BYTES;
+use tamma_brain_protocol::{limits::MAX_BODY_BYTES, LITE_FLOWS_PATH};
 use worker::{
     console_error, durable_object, event, js_sys, Context, Date, DurableObject, Env, Headers,
     Method, Request, RequestInit, Response, Result, ScheduledTime, State,
 };
 
-use crate::{packs::PackCache, sql::SqlSeatStorage};
+use crate::{packs::R2Store, sql::SqlSeatStorage};
 
 const SEATS: &str = "SEATS";
 
@@ -37,12 +38,6 @@ fn settings(env: &Env) -> std::result::Result<LiteSettings, String> {
             .or_else(|_| env.var(name).map(|v| v.to_string()))
             .ok()
     })
-}
-
-fn channel(env: &Env) -> String {
-    env.var("CHANNEL")
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| "lite".into())
 }
 
 fn to_response(r: LiteResponse) -> Result<Response> {
@@ -101,10 +96,68 @@ fn front(env: &Env) -> std::result::Result<Rc<Front>, String> {
     Ok(f)
 }
 
+/// This isolate's view of the flow store, for [`flows`].
+struct FlowsView {
+    settings: LiteSettings,
+    packs: PackCache,
+    seen: MemSeatStorage,
+}
+
+thread_local! {
+    static FLOWS: RefCell<Option<Rc<FlowsView>>> = const { RefCell::new(None) };
+}
+
+/// `GET /v1/lite/flows`: what new runs start on, read and chosen as a seat
+/// does. It reads the store at most once a minute, whoever asks.
+async fn flows(env: &Env) -> Result<Response> {
+    let known = FLOWS.with(|f| f.borrow().clone());
+    let view = match known {
+        Some(v) => v,
+        None => {
+            let v = Rc::new(FlowsView {
+                settings: match settings(env) {
+                    Ok(s) => s,
+                    Err(e) => return unavailable(&e),
+                },
+                packs: PackCache::default(),
+                seen: MemSeatStorage::default(),
+            });
+            FLOWS.with(|f| *f.borrow_mut() = Some(v.clone()));
+            v
+        }
+    };
+    let got = view
+        .packs
+        .get(
+            &R2Store(env),
+            &view.settings,
+            &view.seen,
+            &Need::NewRun,
+            now(),
+            &log,
+        )
+        .await;
+    match (got, view.packs.status()) {
+        (Ok(_), Some(s)) => {
+            let body = serde_json::to_vec(&s)?;
+            to_response(LiteResponse::json_bytes(200, body))
+        }
+        (Err(e), _) => to_response(LiteResponse::from(e)),
+        (Ok(_), None) => unavailable("no flow store status"),
+    }
+}
+
+fn log(line: &str) {
+    console_error!("{line}");
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.method() == Method::Get && req.path() == "/healthz" {
         return Response::ok("ok");
+    }
+    if req.method() == Method::Get && req.path() == LITE_FLOWS_PATH {
+        return flows(&env).await;
     }
     let front = match front(&env) {
         Ok(f) => f,
@@ -231,8 +284,8 @@ impl DurableObject for SeatObject {
             Err(resp) => return to_response(resp),
         };
         if lreq.path == ERASE_PATH {
-            // Before the pack fetch: an erase must not depend on R2, nor write
-            // the channel high-water mark into the seat's storage.
+            // Before the flow store is read: an erase must not depend on R2,
+            // nor write the index's `seq` into the seat's storage.
             let resp = svc.handle_erase(&lreq, now());
             if resp.status == 200 {
                 // The erase is committed and recorded when the final wipe is
@@ -255,11 +308,12 @@ impl DurableObject for SeatObject {
         let packs = match self
             .packs
             .get(
-                &self.env,
-                &channel(&self.env),
+                &R2Store(&self.env),
                 &cfg,
                 svc.storage().as_ref(),
+                &Need::of(&lreq, &cfg),
                 now(),
+                &log,
             )
             .await
         {

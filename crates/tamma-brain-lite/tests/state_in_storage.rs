@@ -126,15 +126,12 @@ fn storage_serves_one_seat_only() {
     // A service built over seat-a's storage refuses seat-b outright.
     let b = Seat::new(&t, k, "tenant-x", "seat-b");
     let svc = tamma_brain_lite::SeatService::new(st, &t.fixture.settings);
-    let packs = t.fixture.packs(t.now());
-    let r = to_resp(svc.handle(
-        &packs,
-        &b.request(
-            "/v1/devices/register",
-            &json!({"device_id": b.device_id, "public_key": tamma_brain_core::util::b64e(b.device.verifying_key().as_bytes())}),
-        ),
-        t.now(),
-    ));
+    let key = tamma_brain_core::util::b64e(b.device.verifying_key().as_bytes());
+    let req = b.request(
+        "/v1/devices/register",
+        &json!({"device_id": b.device_id, "public_key": key}),
+    );
+    let r = to_resp(svc.handle(&t.fixture.packs(&req, t.now()), &req, t.now()));
     assert_eq!(r.status, 403, "{}", r.body);
 }
 

@@ -29,7 +29,7 @@ manifests in `deploy/hetzner/`).
 | `crates/tamma-brain-core` | Run tokens, auth/DPoP, pack compiler & registry, engine, cell directory & service signatures, watermarking, limits, idempotency/audit |
 | `crates/tamma-brain-redis` | Redis-backed `ReplayStore`, `IdempotencyStore`, `DeviceRegistry` and `TenantCellStore` + an in-process RESP2 mock (feature `mock`) for tests |
 | `crates/tamma-brain-server` | `axum` HTTP/1.1 + h2c server, `WorkflowBackend` (pack engine / Elsa cells) and the `tamma-brain-packtool` CLI |
-| `crates/tamma-brain-lite` | Tamma AI Lite, host-neutral: per-seat service over a storage trait, seat routing, signed channel + bundles, `tamma-brain-lite-tool` |
+| `crates/tamma-brain-lite` | Tamma AI Lite, host-neutral: per-seat service over a storage trait, seat routing, reader of the signed flow store |
 | `crates/tamma-brain-lite-worker` | Lite on Cloudflare: front Worker, one Durable Object per seat (SQLite), packs in R2 |
 | `crates/tamma-brain-router` | Edge router for `brain.tamma.dev`: Lite requests to the Lite Worker, the rest to Hetzner |
 

@@ -9,7 +9,7 @@ same seat protocol (`start`, `next-step`, `respond`, `events`, `evaluate`,
 Desktop ──► brain.tamma.dev ── router Worker (tamma-brain-router)
                                  ├─ Lite request ──► Lite Worker (tamma-brain-lite-worker)
                                  │                     └─► SeatObject "tenant/seat" (Durable Object, SQLite)
-                                 │                            R2: signed packs + channel file
+                                 │                            R2: packs + signed index
                                  └─ anything else ──► Hetzner gateway (unchanged)
 ```
 
@@ -17,8 +17,8 @@ Desktop ──► brain.tamma.dev ── router Worker (tamma-brain-router)
 
 | Crate | Purpose |
 |---|---|
-| `tamma-brain-lite` | Host-neutral Lite: `SeatService` (the gateway's request steps over a `SeatStorage`), `Front` (seat routing), channel and bundle verification, and `tamma-brain-lite-tool`. Builds natively and for `wasm32`. |
-| `tamma-brain-lite-worker` | Cloudflare entry points: the front Worker, `SeatObject`, `SqlSeatStorage`, R2 pack loading. |
+| `tamma-brain-lite` | Host-neutral Lite: `SeatService` (the gateway's request steps over a `SeatStorage`), `Front` (seat routing), and the flow store reader (`PackCache`). Builds natively and for `wasm32`. |
+| `tamma-brain-lite-worker` | Cloudflare entry points: the front Worker, `SeatObject`, `SqlSeatStorage`, reading the flow store. |
 | `tamma-brain-router` | The edge router: pure routing rules (tested natively) plus a Worker entry. |
 
 ## State
@@ -212,59 +212,83 @@ Lite** with `route=on`. The deploy checks that the namespace exists. After the
 contract it checks that the contract's own erase (a synthetic seat) is in the log.
 The org `CLOUDFLARE_API_TOKEN` needs **Workers KV Storage: Edit** on the account.
 
-## Packs in R2
+## Packs: the flow store
+
+Lite's packs are not in this repository's deploy. The CI of Tam-ma/flows publishes
+them to the R2 bucket `tamma-flows-lite` after a merge there, and the Worker reads
+them through the binding `FLOWS`. `docs/STORE.md` in that repository is the contract.
 
 ```
-packs/<pack_id>/<version>/bundle.json   signed wire bundle, never overwritten
-channels/lite.json                       signed channel file
-releases/<gateway version>.json          engine, packs and playbooks of a release
+<channel>/index.json                  signed index: every version, and the active one
+<channel>/flows/<pack>/<version>.json a pack, never overwritten
 ```
 
-The channel file names the `active`, `draining` and `retired` versions, a `seq`
-that only goes up, and the SHA-256 of every loaded bundle (`bundles`), so a bundle
-in R2 cannot be swapped for another signed build of the same version. It is signed with a pack key under its own domain string, so
-bucket write access alone cannot change what Lite serves. Each seat object re-reads
-it at most once a minute and refuses a `seq` lower than the highest it has seen or
-than the Worker's `MIN_CHANNEL_SEQ` var. Raise `MIN_CHANNEL_SEQ` to the new `seq`
-with every publish, so a seat that has never seen a channel cannot be handed an
-older signed one.
-New runs pin the active version; runs on a retired version get
-`410 WORKFLOW.VERSION_RETIRED`. Every loaded pack must be v2 only: a channel that
-names a pack serving protocol v1 is refused, so v1 clients always get "update
-required".
+`<channel>` is the Worker's `FLOW_CHANNEL`: `production`, or `staging` for the staging
+Worker. Merging to this repository is not needed to ship a pack, and merging there does
+not deploy a Worker.
 
-A listed version that needs a newer gateway (after a gateway rollback) does not
-fail the channel. Runs pinned to it get `503 WORKFLOW.NEEDS_GATEWAY` with
-`needs_gateway` (such as `>=0.3.0`). That writes nothing to the run: its answers,
-step position and events stay as they were. Once the gateway is upgraded the same
-run token and receipt are accepted, as long as the token has not expired; each
-retry needs a fresh DPoP proof, as always (a refused request uses its proof up).
-Refused requests do not use the seat's rate budget, up to a second budget of the
-same size. The optional `ENGINE_CAP` var makes a gateway act as an older engine. New runs start on the newest
-listed version of the pack that this gateway can run. To roll back the gateway
-keep the current channel file: a lower `seq` is refused. Gateways before 0.2.0 do
-not have this behaviour and refuse the whole channel.
+**Trust.** Other repositories' CI can write to the bucket, so the Worker believes
+nothing in it that the index does not vouch for:
 
-Publishing: `scripts/sign-lite-pack.sh <version> <path-to-key>` runs every local
-step below and the check the deploy runs, and writes the bundle and the channel
-under `deploy/lite/r2/`. Commit them with the raised `MIN_CHANNEL_SEQ` in a PR; CI
-uploads and deploys. The steps it runs, and the uploads CI does:
+- The index must be signed by a key in `FLOW_PUBKEYS` (the current and the next key of
+  `keys.json` in Tam-ma/flows) and be made for `lite` and this channel.
+- A seat remembers the highest `seq` it has trusted. It refuses a lower one, and the
+  same one with other content.
+- Every pack must have the size and SHA-256 that the index lists.
+
+There is no revocation and no expiry: whoever can write to the bucket can keep a seat
+on an index it has already trusted, or give a new seat an older signed one. To drop a
+key, take it out of `FLOW_PUBKEYS` and deploy.
+
+**Which version runs.** A new run starts on the newest version that is not newer than
+the active one, whose `requires` this gateway meets, and that loads. A version that
+does not load is skipped and logged (1.0.0 serves protocol v1, which Lite never does).
+A run stays on the version it started on, and Lite loads that version by the run's
+token, whatever is active by then. Versions are read when first needed. A seat records
+the hash it first had for a version, and never runs other content under that version.
+
+**When something is wrong.** The index is read again at most once a minute. If it
+cannot be read or trusted, or a file does not match it, a seat keeps the last good set
+of versions it was using. A seat that has none yet answers `503` with a retry: for
+every start without an index, or for the starts of the pack whose file is bad. What
+failed is read again after 10 seconds at the earliest. The log names versions and
+reasons, never a pack's content.
+
+**Gateway rollback.** Runs pinned to a version that needs a newer gateway get
+`503 WORKFLOW.NEEDS_GATEWAY` with `needs_gateway` (such as `>=0.3.0`). That writes
+nothing to the run: its answers, step position and events stay as they were. Once the
+gateway is upgraded the same run token and receipt are accepted, as long as the token
+has not expired; each retry needs a fresh DPoP proof, as always (a refused request uses
+its proof up). Refused requests do not use the seat's rate budget, up to a second
+budget of the same size. The optional `ENGINE_CAP` var makes a gateway act as an older
+engine.
+
+**Going back to an older pack** is a new version with the old content, in Tam-ma/flows.
+
+**What is live:** `GET https://brain.tamma.dev/v1/lite/flows` needs no sign-in and
+answers `{"channel", "seq", "commit", "packs": {"reference": "1.1.0"}}`: what new runs
+start on, and the index it was chosen from. It can lag a publish by about a minute, and
+each seat reads the store by itself.
+
+**Check a store folder** with the Worker's own code and keys, before or after
+publishing:
 
 ```sh
-tamma-brain-packtool sign <pack-dir> <pack-key>
-tamma-brain-lite-tool bundle <pack-dir> <pack-pubkeys> > bundle.json
-wrangler r2 object put <bucket>/packs/<id>/<version>/bundle.json --file bundle.json --remote
-# write channel.json with a higher seq, then (pins each bundle's SHA-256 from
-# <bundle-dir>, laid out as in R2):
-tamma-brain-lite-tool channel <pack-key> channel.json <bundle-dir> > lite.json
-wrangler r2 object put <bucket>/channels/lite.json --file lite.json --remote
-# then set MIN_CHANNEL_SEQ to the new seq in wrangler.toml and deploy
+tamma-brain-flows store <dir> [--channel staging] [--keys <keys.json>] [--list]
 ```
 
-`tamma-brain-lite-tool check` verifies a channel and its bundles exactly as the
-Worker will. The signed production bundles and channel are public data and live
-in `deploy/lite/r2/` (laid out as in R2), so the deploy workflow can publish them.
-The signing keys never live in this repository.
+`<dir>` holds the channel's folder. It fails if the signature or any listed file is
+wrong, if this build cannot load a version, other than for needing a newer gateway or
+serving protocol v1 (a run may be on it), if a pack has no version to start, or if two packs start the same workflow. It
+prints what new runs will start on. `--keys` takes a file like `keys.json` in
+Tam-ma/flows and trusts those keys alone. `--list` only checks the index and prints the
+files it lists.
+
+**Rolling back the Worker.** Deploy an older one that reads this store. The ones before
+it read a signed channel in the bucket `tamma-brain-lite-packs`, which stays but has
+1.1.0 and nothing newer. Once a newer version is published, do not go back to those:
+runs on the newer version would get `404` until a Worker that reads the store is live
+again. Their tokens stay good until they expire.
 
 ## Deploying
 
@@ -299,21 +323,19 @@ runs still work.
 Run **Deploy Tamma AI Lite** by hand with:
 
 - `route=on` (also what the automatic deploy runs, on `main`'s latest commit):
-  checks the signed channel, uploads `deploy/lite/r2/` to R2 (bundles
-  before the channel), deploys Lite with its secrets and the router, records the
+  checks the flow store with the code about to be deployed, deploys Lite with its secrets and the router, records the
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
-  then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
+  checks that `/v1/lite/flows` shows the store it checked, then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
   and checks that the contract's erase is in the erasure log. Any
   failure or cancellation after the run has changed something live deletes the
-  route: from the R2 upload on when the route was already live, otherwise from the
+  route: from the Lite deploy on when the route was already live, otherwise from the
   route step on. A failure in the checks before that leaves the live route and
   Workers as they were. It refuses to start while the
   erasure-log namespace id in the router's `wrangler.toml` is a placeholder or
   missing from the account. Lite is redeployed without the
   contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
-  route that points at another Worker, and refuses to publish an older channel
-  over a newer one in R2.
+  route that points at another Worker. It only reads the flow store.
 - `route=off`: the rollback. Only deletes the route, so traffic goes straight to
   Hetzner again within a minute.
 

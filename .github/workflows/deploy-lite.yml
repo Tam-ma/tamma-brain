@@ -12,11 +12,11 @@ name: Deploy Tamma AI Lite
 # * Manual: Actions -> Deploy Tamma AI Lite -> Run workflow, route=on to
 #   redeploy main, route=off to roll back.
 #
-#   route=on   publish the signed channel, deploy both Workers, add
+#   route=on   check the flow store, deploy both Workers, add
 #              brain.tamma.dev/* → tamma-brain-router, wait for the router to
 #              answer, run the router contract against the live host. Any
 #              failure or cancellation once the run has changed something
-#              live (R2, Workers, route) deletes the route.
+#              live (Workers, route) deletes the route.
 #   route=off  delete the route and nothing else. This is the rollback:
 #              traffic goes straight to Hetzner again.
 #
@@ -52,7 +52,7 @@ env:
   ZONE_NAME: tamma.dev
   ROUTE_PATTERN: brain.tamma.dev/*
   ROUTER_SCRIPT: tamma-brain-router
-  BUCKET: tamma-brain-lite-packs
+  BUCKET: tamma-flows-lite
   HOST: https://brain.tamma.dev
   ROUTE: ${{ inputs.route || 'on' }}
 
@@ -192,65 +192,30 @@ jobs:
             || { echo "::error::KV namespace $ns (ERASURE_LOG) not found in this account"; exit 1; }
           echo "ERASURE_LOG_NS=$ns" >> "$GITHUB_ENV"
 
-      - name: Check the signed channel and pack
-        if: env.ROUTE == 'on'
-        run: |
-          set -o pipefail
-          pack_pubkeys=$(sed -n 's/^PACK_PUBKEYS = "\([^"]*\)".*/\1/p' crates/tamma-brain-lite-worker/wrangler.toml | head -1)
-          [ -n "$pack_pubkeys" ]
-          cargo run -q -p tamma-brain-lite --bin tamma-brain-lite-tool -- \
-            check deploy/lite/r2/channels/lite.json deploy/lite/r2 "$pack_pubkeys" lite | tee check.log
-          # The live contract expects new runs on this version.
-          runs=$(sed -n 's/^runs: //p' check.log)
-          [[ "$runs" =~ ^[a-z0-9-]+@[0-9A-Za-z.-]+$ ]] || { echo "::error::no runnable pack version"; exit 1; }
-          echo "LITE_CONTRACT_PACK=$runs" >> "$GITHUB_ENV"
-
-      - name: Ensure the R2 bucket and upload the pack, then the channel
+      # The CI of Tam-ma/flows alone writes this bucket. Here it is only read:
+      # the Worker about to be deployed must accept what is in it.
+      - name: Check the flow store
         if: env.ROUTE == 'on'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          # From here on, live traffic can see what this run changes: when the
-          # route is already live, any failure from now on turns it off.
-          if [ "${ROUTE_LIVE:-}" = "1" ]; then echo "ROUTE_TOUCHED=1" >> "$GITHUB_ENV"; fi
-          seq_of() {
-            python3 -I -c 'import base64,json,sys
-          p=json.load(open(sys.argv[1]))["payload"]
-          print(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))["seq"])' "$1"
+          set -euo pipefail
+          store="$RUNNER_TEMP/flow-store"
+          fetch() {
+            mkdir -p "$(dirname "$store/$1")"
+            $WRANGLER r2 object get "$BUCKET/$1" --file "$store/$1" --remote </dev/null >/dev/null
           }
-          if ! $WRANGLER r2 bucket info "$BUCKET" >/dev/null 2>&1 </dev/null; then
-            $WRANGLER r2 bucket create "$BUCKET" </dev/null
-          fi
-          cd deploy/lite/r2
-          # Bundles first: the channel must never name a bundle that is not there.
-          while IFS= read -r -u 3 f; do
-            $WRANGLER r2 object put "$BUCKET/$f" --file "$f" --content-type application/json --remote </dev/null
-          done 3< <(find packs -name bundle.json | sort)
-          # What this gateway version runs and ships (docs/FLOWS.md).
-          gateway=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' ../../../Cargo.toml | head -1)
-          $WRANGLER r2 object put "$BUCKET/releases/$gateway.json" --file "../releases/$gateway.json" \
-            --content-type application/json --remote </dev/null
-          local_seq=$(seq_of channels/lite.json)
-          remote_seq=0
-          if $WRANGLER r2 object get "$BUCKET/channels/lite.json" --file "$RUNNER_TEMP/remote-lite.json" \
-              --remote >"$RUNNER_TEMP/r2-get.log" 2>&1 </dev/null; then
-            remote_seq=$(seq_of "$RUNNER_TEMP/remote-lite.json")
-          elif grep -qiE 'not found|does not exist|NoSuchKey|10007|404' "$RUNNER_TEMP/r2-get.log"; then
-            echo "no channel in R2 yet"
-          else
-            # Only a missing object counts as seq 0; anything else could hide a newer channel.
-            cat "$RUNNER_TEMP/r2-get.log"
-            echo "::error::could not read the R2 channel"; exit 1
-          fi
-          if [ "$remote_seq" -gt "$local_seq" ]; then
-            echo "::error::R2 channel seq $remote_seq is newer than the committed seq $local_seq"; exit 1
-          elif [ "$remote_seq" -lt "$local_seq" ]; then
-            $WRANGLER r2 object put "$BUCKET/channels/lite.json" --file channels/lite.json \
-              --content-type application/json --remote </dev/null
-          else
-            echo "channel seq $local_seq already published"
-          fi
+          fetch production/index.json
+          # Its signature is checked before anything it lists is fetched.
+          cargo run -q -p tamma-brain-flows -- store "$store" --list > paths.txt
+          while IFS= read -r -u 3 path; do fetch "$path"; done 3< paths.txt
+          cargo run -q -p tamma-brain-flows -- store "$store" | tee store.json
+          # The live contract expects new runs on this version or a newer one.
+          pack=$(jq -er '"reference@" + .packs.reference' store.json)
+          [[ "$pack" =~ ^[a-z0-9-]+@[0-9A-Za-z.-]+$ ]] || { echo "::error::no runnable pack version"; exit 1; }
+          echo "LITE_CONTRACT_PACK=$pack" >> "$GITHUB_ENV"
+          echo "FLOWS_SEQ=$(jq -er .seq store.json)" >> "$GITHUB_ENV"
 
       - name: Generate the contract seat key
         if: env.ROUTE == 'on'
@@ -278,6 +243,9 @@ jobs:
         run: |
           prod=$(sed -n 's/^SEAT_PUBKEYS = "\([^"]*\)".*/\1/p' wrangler.toml | head -1)
           if [ -z "$prod" ]; then echo "::error::SEAT_PUBKEYS not found in wrangler.toml"; exit 1; fi
+          # From here on, live traffic can see what this run changes: when the
+          # route is already live, any failure from now on turns it off.
+          if [ "${ROUTE_LIVE:-}" = "1" ]; then echo "ROUTE_TOUCHED=1" >> "$GITHUB_ENV"; fi
           echo "LITE_DEPLOYED=1" >> "$GITHUB_ENV"
           $WRANGLER deploy --var "SEAT_PUBKEYS:$prod,$CONTRACT_SEAT_KID:$CONTRACT_SEAT_PUB"
 
@@ -347,6 +315,19 @@ jobs:
           # one (without this run's key) for a short while.
           export LITE_CONTRACT_SEAT_KEY="$CONTRACT_SEAT_KEY" LITE_CONTRACT_SEAT_KID="$CONTRACT_SEAT_KID"
           cargo test -q -p tamma-brain-lite --test contract router_warmup -- --nocapture
+
+      - name: Lite has read the flow store
+        if: env.ROUTE == 'on'
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 24); do
+            got=$(curl -fsS --max-time 10 "$HOST/v1/lite/flows" || true)
+            if jq -e --argjson seq "$FLOWS_SEQ" '.channel == "production" and .seq >= $seq and .packs.reference != null' <<<"$got" >/dev/null 2>&1; then
+              echo "$got"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$HOST/v1/lite/flows does not show seq $FLOWS_SEQ after 2 minutes"; exit 1
 
       - name: Router contract against the live host
         if: env.ROUTE == 'on'
