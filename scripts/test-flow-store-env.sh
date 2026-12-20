@@ -15,6 +15,7 @@ cleanup() {
   if [ -e "$work/started" ]; then
     "${compose[@]}" --profile flows-desktop down -v --remove-orphans >/dev/null 2>&1 || true
   fi
+  [ -z "${stub:-}" ] || kill "$stub" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -100,6 +101,72 @@ mapping; render; check desktop="$old" saas="$old"
 mapping ELSA_TAG_SAAS="$new" "${creds[@]}"; render; check desktop="$old" saas="$new"
 mapping ELSA_TAG_DESKTOP="$new" ELSA_TAG_SAAS="$new" "${creds[@]}"; render; check desktop="$new" saas="$new"
 echo "flow store mapping: ok"
+
+# The key check, against a stand-in for R2 that knows one key and which
+# buckets it may read. It checks the signature as S3 defines it.
+cat > "$work/r2.py" <<'PY'
+import base64, hashlib, hmac, http.server, json, os, re, sys
+work = sys.argv[1]
+def envelope(target):
+    p = {"schema": "tamma.flow-index.v1", "target": target, "channel": "production",
+         "seq": 7, "commit": "a" * 40, "flows": {"sample": {}}}
+    payload = base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=")
+    return json.dumps({"schema": "tamma.signed-flow-index.v1", "payload": payload, "signatures": []})
+def h(k, m): return hmac.new(k, m.encode(), hashlib.sha256).digest()
+class R2(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def signed(self):
+        m = re.fullmatch(r"AWS4-HMAC-SHA256 Credential=testid/(\d{8}/auto/s3/aws4_request), ?"
+                         r"SignedHeaders=([^,]+), ?Signature=(\w+)", self.headers.get("authorization", ""))
+        if not m: return False
+        scope, names, sig = m.groups()
+        head = "".join(f"{n}:{self.headers[n].strip()}\n" for n in names.split(";"))
+        body = self.headers.get("x-amz-content-sha256") or hashlib.sha256(b"").hexdigest()
+        req = "\n".join(["GET", self.path, "", head, names, body])
+        text = "\n".join(["AWS4-HMAC-SHA256", self.headers["x-amz-date"], scope, hashlib.sha256(req.encode()).hexdigest()])
+        key = b"AWS4testvalue"
+        for part in scope.split("/"): key = h(key, part)
+        return hmac.compare_digest(h(key, text).hex(), sig)
+    def do_GET(self):
+        mode = open(f"{work}/mode").read().strip()
+        bucket = self.path.split("/")[1]
+        target = {"tamma-flows-brain": "brain", "tamma-flows-lite": "lite"}[bucket]
+        assert self.path == f"/{bucket}/production/index.json"
+        code, body = 200, envelope("lite" if mode == "other" else target)
+        if not self.signed() or (target == "lite" and mode != "wide"): code, body = 403, "no"
+        elif mode == "empty": code, body = 404, "none"
+        elif mode == "junk": body = "<html>"
+        self.send_response(code); self.end_headers(); self.wfile.write(body.encode())
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), R2)
+open(f"{work}/port.new", "w").write(str(s.server_port)); os.rename(f"{work}/port.new", f"{work}/port")
+s.serve_forever()
+PY
+echo ok > "$work/mode"
+python3 -I "$work/r2.py" "$work" & stub=$!
+for _ in $(seq 50); do [ -e "$work/port" ] && break; sleep 0.1; done
+key_check() {
+  env -i PATH="$PATH" FLOWS_STORE_URL="http://127.0.0.1:$(cat "$work/port")" "${creds[@]}" "$@" \
+    bash deploy/hetzner/check-flow-store.sh > "$work/out" 2> "$work/err"
+}
+key_check || fail "a good key: $(cat "$work/err")"
+grep -q "index 7, commit aaaaaaa, 1 flows" "$work/out" || fail "a good key: $(cat "$work/out")"
+if grep -q warning "$work/out"; then fail "warned about a key for one bucket"; fi
+echo wide > "$work/mode"; key_check; grep -q "^::warning.*tamma-flows-lite" "$work/out" || fail "no warning about a wider key"
+# no MODE WHAT [NAME=VALUE]: refused, with WHAT in the error and no value.
+no() {
+  echo "$1" > "$work/mode"; local what="$2"; shift 2
+  if key_check "$@"; then fail "passed: $what"; fi
+  refused "$what"
+}
+no ok "refused the key" FLOWS_STORE_SECRET_ACCESS_KEY=testvalueX
+no ok "refused the key" FLOWS_STORE_ACCESS_KEY_ID=testidX
+no ok "FLOWS_STORE_ACCESS_KEY_ID" FLOWS_STORE_ACCESS_KEY_ID=
+no empty "has no production/index.json"
+no junk "not a signed flow index"
+no other "not a signed flow index"
+kill "$stub"; wait "$stub" 2>/dev/null || true
+no ok "did not answer"
+echo "flow store key check: ok"
 
 [ "${1:-}" = --network ] || exit 0
 # A stand-in for the store's host: R2 refuses the TLS handshake for an account

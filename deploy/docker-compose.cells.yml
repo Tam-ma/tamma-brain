@@ -103,6 +103,12 @@ x-cell: &cell
   tmpfs: [/tmp, /app/App_Data:mode=1777]
   healthcheck:
     test: ["CMD", "curl", "--http2-prior-knowledge", "-fsS", "http://localhost:8080/internal/brain/v1/health"]
+    # 503 until the cell has flows, which from the store takes a first read.
+    # Failures before start_period ends do not count.
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 150s
   environment: &cell-env
     ASPNETCORE_URLS: http://0.0.0.0:8080
     # h2c so the gateway can use HTTP/2 prior knowledge on the internal hop.
