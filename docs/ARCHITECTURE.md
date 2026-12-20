@@ -80,21 +80,18 @@ tag survives reordering and whitespace changes and contains no invisible charact
 
 * Authoring format: see [`FLOWS.md`](FLOWS.md). The packs are in the flows repository;
   this one has only a made-up one for its tests.
-* The `pack` backend (local development) serves one signed pack. Let its runs finish
-  before a restart on another version: runs of the old one answer 404 after it.
-* Signed packs: `manifest.json` (`format`, `pack_id`, `version`, `entry`, file SHA-256s)
-  + `manifest.sig` (Ed25519 over `"tamma-brain-pack-manifest:v1\n" ‖ manifest bytes`).
-* Validation before swap: signature → paths → digests → unlisted files → full compile
+* Only Lite runs packs. The gateway has none: its Elsa cells have the flows.
+* Lite reads a signed flow store. How it is signed, checked and replaced is in
+  [`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md). Every pack is compiled before it is used
   (targets, reachability, child references, recursion bound, exact calls, templates).
-* Registry states: `active` (new runs), `canary` (opted-in tenants), `draining`
-  (pinned runs only), `retired` (`410 WORKFLOW.VERSION_RETIRED`). Reads are lock-free
-  (`ArcSwap`); writes build a new state and swap atomically. Versions are immutable.
+* New runs start on the `active` version. Older ones are `draining`: they serve only the
+  runs pinned to them. Versions are immutable.
 * Each workflow declares `min_protocol` (1 or 2, default 1). A client is only started
   on a workflow it supports. When the active pack's copy needs v2, a v1 client falls back
   to the newest draining pack whose copy supports v1; otherwise start fails with
   "update required".
 
-## Tamma AI Lite (pack backend)
+## Tamma AI Lite
 
 Lite is the free tier. It serves the packs of its flow store
 ([`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)), protocol v2 only.
@@ -122,8 +119,7 @@ Lite is the free tier. It serves the packs of its flow store
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
 * **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.
-  The gateway's pack backend keeps them in memory per process; Lite on Cloudflare keeps
-  them in the seat's Durable Object (see [`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)).
+  Lite keeps them in the seat's Durable Object (see [`LITE-CLOUDFLARE.md`](LITE-CLOUDFLARE.md)).
 
 ## Stores
 

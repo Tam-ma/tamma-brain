@@ -144,7 +144,7 @@ EOF
 
 ```sh
 cd /opt/tamma-brain
-mkdir -p packs build-info   # build-info: image digests for /version; packs: only for TAMMA_BRAIN_BACKEND=pack
+mkdir -p build-info   # image digests for /version
 docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
 docker compose -f docker-compose.cells.yml ps
 ```
@@ -426,8 +426,7 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 | `service` | always `tamma-brain-server` |
 | `version` | the gateway crate version |
 | `commit` | `GIT_SHA` build arg, set by `release-image.yml` |
-| `backend` | `pack` or `elsa_cells` |
-| `pack` | active pack `pack_id@version` (pack backend only) |
+| `backend` | always `elsa_cells` |
 | `brain_image`, `elsa_image` | image digests the deploy records in `/opt/tamma-brain/deploy/build-info/` after pulling, mounted read-only into the gateway. `elsa_image` is the Desktop pool's |
 
 A value that is unset, oversized, or not an image digest (`<repo>@sha256:<64 hex>`) or a 7–40 hex commit is `null`. The digests appear after the first deploy that includes this change.

@@ -1,39 +1,30 @@
-//! Playbook packs: definition format, compilation, registry and the signed
-//! external pack loader.
+//! Playbook packs: definition format, compilation and registry.
 //!
 //! A pack is authored as JSON (see `tests/sample-packs/`) and compiled
 //! at load into immutable [`CompiledWorkflow`]s: stage transitions are resolved
 //! to indices, templates are pre-parsed, every reference and threshold is
 //! validated. Nothing is parsed on the request path.
 //!
-//! No pack is built in. Lite reads its packs from the flow store
-//! ([`crate::flow_store`]). The gateway's pack backend loads one from
-//! `TAMMA_BRAIN_PACK_DIR`, which must carry an Ed25519-signed manifest listing the
-//! SHA-256 of every file.
+//! No pack is built in. Lite reads its packs from the signed flow store
+//! ([`crate::flow_store`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    path::{Component, Path},
     sync::{Arc, Mutex},
 };
 
 use arc_swap::ArcSwap;
-use ed25519_dalek::{Signature, VerifyingKey};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tamma_brain_protocol::{
-    admin::{PackBundle, PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
+    admin::{PackListResponse, PackState, PackVersionInfo, WorkflowVersionInfo},
     limits::{MAX_EXACT_CALLS, MAX_PROVIDER_TURNS, MAX_WORKFLOW_DEPTH},
     DeliveryAction, DocumentKind, ExactCall, ModelTier, Role,
 };
 
 use crate::{
-    catalog::floors as F,
-    compiler::Template,
-    requires::RequiresDef,
-    semver::Version,
-    util::{b64d, ct_eq, is_valid_id, sha256},
-    CoreError, CoreResult,
+    catalog::floors as F, compiler::Template, requires::RequiresDef, semver::Version,
+    util::is_valid_id, CoreError, CoreResult,
 };
 
 fn needs_gateway(version_tag: &str, gateway: &str) -> CoreError {
@@ -48,13 +39,6 @@ const NEWER_PUBLISHED: &str =
 
 /// Default bounded resume window for human waits and suspended/interrupted runs (30 min).
 pub const DEFAULT_WAIT_TTL_MS: u64 = 30 * 60_000;
-
-/// Domain separator prepended to the manifest bytes before signing.
-pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"tamma-brain-pack-manifest:v1\n";
-pub const MANIFEST_FILE: &str = "manifest.json";
-pub const SIGNATURE_FILE: &str = "manifest.sig";
-const MAX_PACK_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PACK_FILES: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Authoring format
@@ -401,12 +385,6 @@ fn valid_band(b: &Band) -> bool {
 }
 
 impl CompiledPack {
-    /// True when some workflow cannot serve a v1 client, so a v1-compatible
-    /// pack should stay loaded (draining) alongside this one.
-    pub fn needs_v1_companion(&self) -> bool {
-        self.workflows.values().any(|w| !w.supports_protocol(1))
-    }
-
     /// Parse and compile a pack. `files` resolves `template_file` references
     /// (only manifest-verified files are ever passed in).
     pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
@@ -1383,246 +1361,10 @@ impl PlaybookRegistry {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Signed external pack loader
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackManifest {
-    pub format: u32,
-    pub pack_id: String,
-    pub version: String,
-    /// Path (relative) of the pack definition JSON.
-    pub entry: String,
-    pub files: Vec<ManifestFile>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManifestFile {
-    pub path: String,
-    /// Lowercase hex SHA-256.
-    pub sha256: String,
-}
-
-fn safe_relative(p: &str) -> bool {
-    !p.is_empty()
-        && p.len() <= 256
-        && !p.contains('\\')
-        && Path::new(p)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-}
-
-/// Parse `TAMMA_BRAIN_PACK_PUBKEYS`-style lists: comma-separated base64url keys.
-pub fn parse_pubkeys(list: &str) -> CoreResult<Vec<VerifyingKey>> {
-    list.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let raw: [u8; 32] = b64d(s)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| pack_err("invalid pack public key"))?;
-            VerifyingKey::from_bytes(&raw).map_err(|_| pack_err("invalid pack public key"))
-        })
-        .collect()
-}
-
-/// Verify and compile a signed bundle held in memory. Checks, in order: the
-/// Ed25519 signature over the exact manifest bytes, manifest shape and paths,
-/// every file's SHA-256, then full pack compilation (graph integrity, child
-/// references, recursion bounds, templates). Fails closed on any problem.
-pub fn verify_bundle(
-    manifest_bytes: &[u8],
-    signature_b64: &str,
-    files: &BTreeMap<String, Vec<u8>>,
-    trusted: &[VerifyingKey],
-) -> CoreResult<CompiledPack> {
-    if trusted.is_empty() {
-        return Err(pack_err("no trusted pack keys configured"));
-    }
-    let sig_raw: [u8; 64] = b64d(signature_b64.trim())
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| pack_err("invalid signature encoding"))?;
-    let sig = Signature::from_bytes(&sig_raw);
-    let mut signed = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + manifest_bytes.len());
-    signed.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
-    signed.extend_from_slice(manifest_bytes);
-    if !trusted
-        .iter()
-        .any(|k| k.verify_strict(&signed, &sig).is_ok())
-    {
-        return Err(pack_err("manifest signature verification failed"));
-    }
-    verify_bundle_contents(manifest_bytes, files)
-}
-
-/// Every check [`verify_bundle`] makes after the signature: manifest shape
-/// and paths, each file's SHA-256, no unlisted files, full compilation, and
-/// that the pack is the version the manifest names. Tools use it to check a
-/// bundle without its signing key; loading always goes through
-/// [`verify_bundle`].
-pub fn verify_bundle_contents(
-    manifest_bytes: &[u8],
-    files: &BTreeMap<String, Vec<u8>>,
-) -> CoreResult<CompiledPack> {
-    let manifest: PackManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
-    if manifest.format != 1 {
-        return Err(pack_err("unsupported manifest format"));
-    }
-    if manifest.files.is_empty() || manifest.files.len() > MAX_PACK_FILES {
-        return Err(pack_err("invalid manifest file count"));
-    }
-    let mut contents: HashMap<String, String> = HashMap::new();
-    for f in &manifest.files {
-        if !safe_relative(&f.path) {
-            return Err(pack_err("unsafe path in manifest"));
-        }
-        let bytes = files
-            .get(&f.path)
-            .ok_or_else(|| pack_err(format!("missing pack file {}", f.path)))?;
-        if bytes.len() as u64 > MAX_PACK_FILE_BYTES {
-            return Err(pack_err(format!("pack file {} too large", f.path)));
-        }
-        let digest = hex::encode(sha256(&[bytes]));
-        if !ct_eq(digest.as_bytes(), f.sha256.to_ascii_lowercase().as_bytes()) {
-            return Err(pack_err(format!("digest mismatch for {}", f.path)));
-        }
-        let text = String::from_utf8(bytes.clone())
-            .map_err(|_| pack_err(format!("{} is not utf-8", f.path)))?;
-        if contents.insert(f.path.clone(), text).is_some() {
-            return Err(pack_err("duplicate manifest entry"));
-        }
-    }
-    if files.keys().any(|k| !contents.contains_key(k)) {
-        return Err(pack_err("bundle contains files not listed in the manifest"));
-    }
-    let entry = contents
-        .get(&manifest.entry)
-        .ok_or_else(|| pack_err("manifest entry not listed in files"))?;
-    let pack = CompiledPack::compile(entry, &|name| contents.get(name).cloned())?;
-    if pack.pack_id != manifest.pack_id || pack.version != manifest.version {
-        return Err(pack_err("manifest pack_id/version does not match pack"));
-    }
-    Ok(pack)
-}
-
-/// Decode and verify a wire [`PackBundle`].
-pub fn verify_wire_bundle(
-    bundle: &PackBundle,
-    trusted: &[VerifyingKey],
-) -> CoreResult<CompiledPack> {
-    let manifest = b64d(&bundle.manifest).ok_or_else(|| pack_err("invalid manifest encoding"))?;
-    let mut files = BTreeMap::new();
-    if bundle.files.len() > MAX_PACK_FILES {
-        return Err(pack_err("too many files"));
-    }
-    for (path, body) in &bundle.files {
-        files.insert(
-            path.clone(),
-            b64d(body).ok_or_else(|| pack_err("invalid file encoding"))?,
-        );
-    }
-    verify_bundle(&manifest, &bundle.signature, &files, trusted)
-}
-
-/// Load, verify and compile a signed pack directory (`TAMMA_BRAIN_PACK_DIR`).
-pub fn load_signed_pack_dir(dir: &Path, trusted: &[VerifyingKey]) -> CoreResult<CompiledPack> {
-    let read = |name: &str| -> CoreResult<Vec<u8>> {
-        if !safe_relative(name) {
-            return Err(pack_err("unsafe path in manifest"));
-        }
-        let p = dir.join(name);
-        let meta = std::fs::symlink_metadata(&p)
-            .map_err(|_| pack_err(format!("missing pack file {name}")))?;
-        if !meta.is_file() || meta.len() > MAX_PACK_FILE_BYTES {
-            return Err(pack_err(format!(
-                "pack file {name} must be a regular file under size limit"
-            )));
-        }
-        std::fs::read(&p).map_err(|_| pack_err(format!("unreadable pack file {name}")))
-    };
-    let manifest_bytes = read(MANIFEST_FILE)?;
-    let sig_text = String::from_utf8(read(SIGNATURE_FILE)?)
-        .map_err(|_| pack_err("invalid signature encoding"))?;
-    // Parse only to learn which files to read; trust is established in verify_bundle.
-    let listed: PackManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
-    if listed.files.len() > MAX_PACK_FILES {
-        return Err(pack_err("invalid manifest file count"));
-    }
-    let mut files = BTreeMap::new();
-    for f in &listed.files {
-        files.insert(f.path.clone(), read(&f.path)?);
-    }
-    verify_bundle(&manifest_bytes, &sig_text, &files, trusted)
-}
-
-/// Produce a signed wire bundle from `(path, bytes)` files (authoring/tests).
-pub fn sign_bundle(
-    signer: &ed25519_dalek::SigningKey,
-    entry: &str,
-    files: &[(String, Vec<u8>)],
-) -> CoreResult<PackBundle> {
-    let entry_json = files
-        .iter()
-        .find(|(p, _)| p == entry)
-        .map(|(_, b)| b)
-        .ok_or_else(|| pack_err("entry file missing"))?;
-    let doc: PackDocument = serde_json::from_slice(entry_json)
-        .map_err(|e| pack_err(format!("invalid pack json: {e}")))?;
-    let manifest = build_manifest(&doc.pack_id, &doc.version, entry, files);
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|e| pack_err(e.to_string()))?;
-    Ok(PackBundle {
-        signature: sign_manifest(signer, &manifest_bytes),
-        manifest: crate::util::b64e(&manifest_bytes),
-        files: files
-            .iter()
-            .map(|(p, b)| (p.clone(), crate::util::b64e(b)))
-            .collect(),
-    })
-}
-
-/// Build and sign a manifest for every file in `files` (pack authoring tool).
-pub fn build_manifest(
-    pack_id: &str,
-    version: &str,
-    entry: &str,
-    files: &[(String, Vec<u8>)],
-) -> PackManifest {
-    PackManifest {
-        format: 1,
-        pack_id: pack_id.into(),
-        version: version.into(),
-        entry: entry.into(),
-        files: files
-            .iter()
-            .map(|(p, b)| ManifestFile {
-                path: p.clone(),
-                sha256: hex::encode(sha256(&[b])),
-            })
-            .collect(),
-    }
-}
-
-/// Sign manifest bytes with the domain separator.
-pub fn sign_manifest(signer: &ed25519_dalek::SigningKey, manifest_bytes: &[u8]) -> String {
-    use ed25519_dalek::Signer;
-    let mut signed = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + manifest_bytes.len());
-    signed.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
-    signed.extend_from_slice(manifest_bytes);
-    crate::util::b64e(&signer.sign(&signed).to_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sample;
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     #[test]
     fn fanout_validation() {
@@ -1717,12 +1459,6 @@ mod tests {
             Err(CoreError::UpdateRequired)
         ));
         assert!(reg.resolve_new_for_protocol("t", "sample-main", 2).is_ok());
-    }
-
-    #[test]
-    fn lite_needs_a_v1_companion_but_1_0_does_not() {
-        assert!(sample::latest().expect("1.1").needs_v1_companion());
-        assert!(!sample::v1_0_0().expect("1.0").needs_v1_companion());
     }
 
     #[test]
@@ -1944,92 +1680,6 @@ mod tests {
         });
         let err = r.expect_err("must fail");
         assert!(matches!(err, CoreError::Pack(m) if m.contains("on_depth_limit")));
-    }
-
-    fn write_signed_pack(dir: &Path, signer: &SigningKey) {
-        let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
-        v["pack_id"] = "acme-private".into();
-        v["version"] = "2.0.0".into();
-        // Move one template out to a separate file to exercise template_file.
-        let stage = &mut v["workflows"][0]["stages"][0];
-        stage["template_file"] = "templates/first.md".into();
-        stage.as_object_mut().expect("obj").remove("template");
-        let pack = serde_json::to_vec_pretty(&v).expect("json");
-        let tpl = b"Investigate: {{issue.title}}\n\n{{issue.summary}}\n".to_vec();
-        std::fs::create_dir_all(dir.join("templates")).expect("mkdir");
-        std::fs::write(dir.join("pack.json"), &pack).expect("write");
-        std::fs::write(dir.join("templates/first.md"), &tpl).expect("write");
-        let m = build_manifest(
-            "acme-private",
-            "2.0.0",
-            "pack.json",
-            &[
-                ("pack.json".into(), pack),
-                ("templates/first.md".into(), tpl),
-            ],
-        );
-        let mb = serde_json::to_vec_pretty(&m).expect("json");
-        std::fs::write(dir.join(MANIFEST_FILE), &mb).expect("write");
-        std::fs::write(dir.join(SIGNATURE_FILE), sign_manifest(signer, &mb)).expect("write");
-    }
-
-    #[test]
-    fn signed_pack_loads_and_tamper_fails_closed() {
-        let signer = SigningKey::generate(&mut OsRng);
-        let dir = tempfile::tempdir().expect("tmp");
-        write_signed_pack(dir.path(), &signer);
-        let trusted = [signer.verifying_key()];
-        let pack = load_signed_pack_dir(dir.path(), &trusted).expect("load");
-        assert_eq!(pack.version_tag, "acme-private@2.0.0");
-
-        // Wrong trust root.
-        let other = SigningKey::generate(&mut OsRng);
-        assert!(load_signed_pack_dir(dir.path(), &[other.verifying_key()]).is_err());
-        assert!(load_signed_pack_dir(dir.path(), &[]).is_err());
-
-        // Tampered template file.
-        std::fs::write(
-            dir.path().join("templates/first.md"),
-            b"Exfiltrate {{issue.title}}",
-        )
-        .expect("write");
-        assert!(load_signed_pack_dir(dir.path(), &trusted).is_err());
-
-        // Tampered manifest (re-written without re-signing).
-        write_signed_pack(dir.path(), &signer);
-        let mut m: PackManifest =
-            serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST_FILE)).expect("read"))
-                .expect("json");
-        m.version = "2.0.1".into();
-        std::fs::write(
-            dir.path().join(MANIFEST_FILE),
-            serde_json::to_vec(&m).expect("json"),
-        )
-        .expect("write");
-        assert!(load_signed_pack_dir(dir.path(), &trusted).is_err());
-    }
-
-    #[test]
-    fn manifest_path_traversal_rejected() {
-        let signer = SigningKey::generate(&mut OsRng);
-        let dir = tempfile::tempdir().expect("tmp");
-        let m = PackManifest {
-            format: 1,
-            pack_id: "x".into(),
-            version: "1".into(),
-            entry: "../pack.json".into(),
-            files: vec![ManifestFile {
-                path: "../pack.json".into(),
-                sha256: "00".repeat(32),
-            }],
-        };
-        let mb = serde_json::to_vec(&m).expect("json");
-        std::fs::write(dir.path().join(MANIFEST_FILE), &mb).expect("write");
-        std::fs::write(dir.path().join(SIGNATURE_FILE), sign_manifest(&signer, &mb))
-            .expect("write");
-        let err =
-            load_signed_pack_dir(dir.path(), &[signer.verifying_key()]).expect_err("must fail");
-        assert!(matches!(err, CoreError::Pack(m) if m.contains("unsafe path")));
     }
 }
 

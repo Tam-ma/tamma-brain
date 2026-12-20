@@ -1370,8 +1370,6 @@ pub enum ErrorCode {
 // ---------------------------------------------------------------------------
 
 pub mod admin {
-    use std::collections::BTreeMap;
-
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -1410,38 +1408,6 @@ pub mod admin {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct PackListResponse {
         pub packs: Vec<PackVersionInfo>,
-    }
-
-    /// A signed pack bundle: the exact `manifest.json` bytes, its detached
-    /// Ed25519 signature and every file the manifest lists.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    pub struct PackBundle {
-        /// base64url of the raw `manifest.json` bytes.
-        pub manifest: String,
-        /// base64url Ed25519 signature (contents of `manifest.sig`).
-        pub signature: String,
-        /// Relative path → base64url file contents.
-        pub files: BTreeMap<String, String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    pub struct PublishPackRequest {
-        /// Inline bundle; when omitted the server re-reads `TAMMA_BRAIN_PACK_DIR`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub bundle: Option<PackBundle>,
-        /// Publish as `canary` instead of replacing the active version.
-        #[serde(default)]
-        pub keep_canary: bool,
-        /// Tenants that receive the canary for new runs.
-        #[serde(default)]
-        pub canary_tenants: Vec<String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    pub struct PackVersionRequest {
-        pub pack_version: String,
     }
 
     pub use super::CellPool;

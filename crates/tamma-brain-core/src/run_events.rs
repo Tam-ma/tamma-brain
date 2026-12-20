@@ -1,8 +1,7 @@
 //! Per-run lifecycle events for pack-engine runs (`POST /v1/workflows/events`).
 //!
 //! These functions only *derive* events from a request and the engine's
-//! decision. Where events are kept is the host's choice: the Hetzner gateway
-//! appends them to [`crate::store::InMemoryRunEventLog`]; the Lite Worker
+//! decision. Where events are kept is the host's choice: the Lite Worker
 //! writes them to the seat's Durable Object, so any number of Worker
 //! instances see one ordered log. Each event is paired with the run it belongs
 //! to (a fan-out also starts child runs). `seq` is assigned by the store.

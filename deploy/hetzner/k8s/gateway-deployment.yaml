@@ -60,8 +60,6 @@ spec:
           env:
             - name: TAMMA_BRAIN_ADDR
               value: 0.0.0.0:8080
-            - name: TAMMA_BRAIN_BACKEND
-              value: elsa_cells
             - name: TAMMA_BRAIN_TOKEN_ACTIVE_KID
               value: "1"
             - name: TAMMA_BRAIN_DEVICE_BOOTSTRAP

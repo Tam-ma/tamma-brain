@@ -44,5 +44,4 @@ getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
