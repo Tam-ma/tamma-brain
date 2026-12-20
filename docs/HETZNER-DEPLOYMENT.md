@@ -77,11 +77,11 @@ The deploy never follows `tamma-elsa:main`. Each cell pool runs the image tag in
 | `TAMMA_ELSA_TAG_SAAS` | `sha-65fa001` |
 | `TAMMA_ELSA_TAG_DESKTOP` | `sha-65fa001` |
 
-`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, the deploy stops before it touches the server.
+`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, the deploy stops before it touches the server. After the rollout it asks each of those cells which index of the store it runs on, and fails if a cell has none.
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
-The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the store's host and refuses any other. It cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
+The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the store's host and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 
 `scripts/test-flow-store-env.sh --network` checks all of this with made-up values.
 
@@ -157,7 +157,7 @@ curl -fsS https://brain.tamma.dev/version
 
 ### Step 5 — Updates & backups
 
-* **Zero-fuss upgrades** (by hand; the deploy workflow writes `.env` itself). First set `TAMMA_BRAIN_IMAGE` in `.env` to the version you want, and check that `TAMMA_ELSA_SERVER_IMAGE` is `ghcr.io/tam-ma/tamma-elsa:sha-65fa001`, not `:main` or `:latest`: later cell images need the flow store's key.
+* **Zero-fuss upgrades** (by hand; the deploy workflow writes `.env` itself). First set `TAMMA_BRAIN_IMAGE` in `.env` to the version you want, and check the cell images: `TAMMA_ELSA_DESKTOP_IMAGE` and `TAMMA_ELSA_SAAS_IMAGE` (or `TAMMA_ELSA_SERVER_IMAGE` for both), never `:main` or `:latest`. For a pool on an image after `sha-65fa001`, also set its `FLOWS_*` values (listed at the top of the Compose file) and add `--profile flows-desktop` or `--profile flows-saas` to both commands.
   ```sh
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel pull
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d

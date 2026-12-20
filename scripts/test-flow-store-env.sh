@@ -2,7 +2,7 @@
 # Checks how a deploy gives the Elsa cells their images and the flow store
 # (deploy/hetzner/flow-store-env.sh and the compose file), with made-up values.
 # --network also starts the Desktop forwarder and checks that a container on
-# the internal cell network reaches the store's host through it, and no other.
+# the pool's internal store network reaches the store's host through it, and no other.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -80,14 +80,16 @@ for pool, source in want.items():
         assert keys == (["testid", "testvalue"] if on else ["", ""]), (pool, n, "credential")
         # A cell has no way out of its own.
         assert all(networks[name].get("internal") for name in cell["networks"]), (pool, n, "network")
+        endpoint = env["TAMMA_BRAIN_FLOWS_S3_ENDPOINT"]
+        assert endpoint.startswith("https://") if on else endpoint == "", (pool, n, endpoint)
     proxy = services[f"flow-store-{pool}"]
-    assert set(proxy["networks"]) == {f"cells-{pool}", f"flows-{pool}"}, pool
+    assert set(proxy["networks"]) == {f"store-{pool}", f"flows-{pool}"}, pool
+    on_network = {name for name, s in services.items() if f"store-{pool}" in (s.get("networks") or {})}
+    assert on_network == {f"{pool}-cell-1", f"{pool}-cell-2", f"flow-store-{pool}"}, on_network
     assert not proxy.get("ports"), pool
-    endpoint = env["TAMMA_BRAIN_FLOWS_S3_ENDPOINT"]
-    assert endpoint.startswith("https://") if on else endpoint == "", (pool, endpoint)
     if on:
         host = endpoint.removeprefix("https://")
-        assert proxy["networks"][f"cells-{pool}"]["aliases"] == [host], pool
+        assert proxy["networks"][f"store-{pool}"]["aliases"] == [host], pool
         assert proxy["environment"] == {"STORE_HOST": host}, pool
 # The secret reaches the cells of that pool and nothing else.
 holders = {name for name, s in services.items() if "testvalue" in json.dumps(s)}
@@ -108,20 +110,19 @@ OTHER=developers.cloudflare.com
 sed "s/^FLOWS_DESKTOP_S3_HOST=.*/FLOWS_DESKTOP_S3_HOST=$HOST/" "$work/env" > "$work/env.net"
 mv "$work/env.net" "$work/env"
 touch "$work/started"
-"${compose[@]}" --profile flows-desktop up -d --quiet-pull flow-store-desktop
-# ask HOST [curl args]: the HTTP status seen from the internal cell network.
+"${compose[@]}" --profile flows-desktop up -d --quiet-pull --wait --wait-timeout 60 flow-store-desktop
+# ask NETWORK HOST [curl args]: the HTTP status seen from that network.
 ask() {
-  local host="$1"; shift
-  docker run --rm --quiet --network "${project}_cells-desktop" curlimages/curl:8.11.1 \
+  local network="$1" host="$2"; shift 2
+  docker run --rm --quiet --network "$network" curlimages/curl:8.11.1 \
     -s -o /dev/null -w '%{http_code}' --max-time 8 "$@" "https://$host/" || true
 }
-status=000
-for _ in 1 2 3 4 5; do
-  status="$(ask "$HOST")"
-  [ "$status" = 000 ] || break
-  sleep 2
-done
+inside="${project}_store-desktop"
+status="$(ask "$inside" "$HOST")"
 if [ "$status" = 000 ]; then "${compose[@]}" logs flow-store-desktop; fail "the store's host is not reachable"; fi
-[ "$(ask "$OTHER")" = 000 ] || fail "the cell network reaches the internet directly"
-[ "$(ask "$OTHER" --connect-to "$OTHER:443:$HOST:443")" = 000 ] || fail "the forwarder passes another host"
+# OTHER answers at HOST's address when nothing is in between.
+via=(--connect-to "$OTHER:443:$HOST:443")
+[ "$(ask bridge "$OTHER" "${via[@]}")" != 000 ] || fail "$OTHER does not answer at all: the checks below would prove nothing"
+[ "$(ask "$inside" "$OTHER")" = 000 ] || fail "the cell network reaches the internet directly"
+[ "$(ask "$inside" "$OTHER" "${via[@]}")" = 000 ] || fail "the forwarder passes another host"
 echo "flow store forwarder: ok (the host answered $status)"
