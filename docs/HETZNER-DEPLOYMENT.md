@@ -137,7 +137,7 @@ curl -fsS https://brain.tamma.dev/version
 
 ### Step 5 — Updates & backups
 
-* **Zero-fuss upgrades:**
+* **Zero-fuss upgrades** (by hand; the deploy workflow writes `.env` itself). First set `TAMMA_BRAIN_IMAGE` in `.env` to the version you want, and check that `TAMMA_ELSA_SERVER_IMAGE` is `ghcr.io/tam-ma/tamma-elsa:sha-65fa001`, not `:main` or `:latest`: later cell images need the flow store's key.
   ```sh
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel pull
   docker compose -f docker-compose.cells.yml --profile shared-stores --profile tunnel up -d
