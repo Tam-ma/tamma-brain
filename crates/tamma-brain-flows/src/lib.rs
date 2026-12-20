@@ -227,5 +227,91 @@ pub fn validate(pack: &ShippedPack) -> Vec<Issue> {
     issues
 }
 
+/// Every source pack file in the working tree, parsed.
+pub fn source_pack_files(root: &Path) -> Result<Vec<versions::PackFile>, String> {
+    let mut out = Vec::new();
+    for p in shipped_packs(root)?
+        .into_iter()
+        .filter(|p| p.bundle.is_none())
+    {
+        let doc = serde_json::from_str(&p.json).map_err(|e| format!("{}: {e}", p.origin))?;
+        out.push(versions::PackFile {
+            origin: p.origin,
+            doc,
+        });
+    }
+    Ok(out)
+}
+
+/// Every source pack file at git revision `rev` of the repository at `root`.
+pub fn git_pack_files(root: &Path, rev: &str) -> Result<Vec<versions::PackFile>, String> {
+    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|e| format!("git: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    };
+    let list = git(&["ls-tree", "-r", "--name-only", rev, "--", SOURCE_PACKS_DIR])?;
+    let mut out = Vec::new();
+    for path in String::from_utf8_lossy(&list).lines() {
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let body = git(&["show", &format!("{rev}:{path}")])?;
+        let doc = serde_json::from_slice(&body).map_err(|e| format!("{rev}:{path}: {e}"))?;
+        out.push(versions::PackFile {
+            origin: format!("{rev}:{path}"),
+            doc,
+        });
+    }
+    Ok(out)
+}
+
+/// Bundles whose pack is not byte-for-byte a source pack of the same
+/// version: a shipped version must have exactly one content.
+pub fn bundle_source_mismatches(packs: &[ShippedPack]) -> Vec<(String, String)> {
+    let tag = |json: &str| -> Option<String> {
+        let v: Value = serde_json::from_str(json).ok()?;
+        Some(format!(
+            "{}@{}",
+            v["pack_id"].as_str()?,
+            v["version"].as_str()?
+        ))
+    };
+    let sources: Vec<(Option<String>, &str)> = packs
+        .iter()
+        .filter(|p| p.bundle.is_none())
+        .map(|p| (tag(&p.json), p.json.as_str()))
+        .collect();
+    packs
+        .iter()
+        .filter(|p| p.bundle.is_some())
+        .filter_map(|b| {
+            let t = tag(&b.json)?;
+            let same = sources
+                .iter()
+                .any(|(st, json)| st.as_deref() == Some(t.as_str()) && *json == b.json);
+            (!same).then(|| {
+                (
+                    b.origin.clone(),
+                    format!("no source pack under {SOURCE_PACKS_DIR} is byte-for-byte {t}"),
+                )
+            })
+        })
+        .collect()
+}
+
+pub mod versions;
+
 #[cfg(test)]
 mod tests;

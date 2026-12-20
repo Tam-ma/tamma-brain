@@ -143,6 +143,23 @@ pub fn verify_channel(
     if c.retired.contains(&c.active) || c.draining.contains(&c.active) {
         return Err(err("active version listed twice"));
     }
+    // Owner rule: a rollback is published as a new version, so the active
+    // version is never older than another listed version of its pack.
+    if let Some((id, ver)) = c.active.split_once('@') {
+        let active = tamma_brain_core::semver::Version::parse(ver);
+        for v in c.draining.iter().chain(&c.retired) {
+            let Some((vid, vver)) = v.split_once('@') else {
+                continue;
+            };
+            let other = tamma_brain_core::semver::Version::parse(vver);
+            if vid == id && matches!((&active, &other), (Some(a), Some(o)) if o > a) {
+                return Err(err(&format!(
+                    "active {} is older than {v}; publish the rollback as a new version",
+                    c.active
+                )));
+            }
+        }
+    }
     for v in c.loaded_versions() {
         let pinned = c.bundles.get(&v).map(String::as_str).unwrap_or("");
         if pinned.len() != 64 || hex::decode(pinned).is_err() {
@@ -331,6 +348,20 @@ mod tests {
         };
         let forged = serde_json::to_vec(&forged).expect("json");
         assert!(verify_channel(&forged, &[k.verifying_key()], "lite").is_err());
+    }
+
+    #[test]
+    fn the_active_version_is_never_older_than_another_listed_one() {
+        let k = key();
+        let mut c = ch();
+        c.retired = vec!["reference@1.2.0".into()];
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        let e = verify_channel(&f, &[k.verifying_key()], "lite").expect_err("older active");
+        assert!(e.to_string().contains("new version"), "{e}");
+        // Another pack's versions do not count.
+        c.retired = vec!["other@9.0.0".into()];
+        let f = serde_json::to_vec(&sign_channel(&k, &c).expect("sign")).expect("json");
+        assert!(verify_channel(&f, &[k.verifying_key()], "lite").is_ok());
     }
 
     #[test]

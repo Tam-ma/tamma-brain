@@ -357,8 +357,7 @@
     },
     {
       "workflow_id": "bugfix-fast",
-      "version": "1.1.1",
-      "changelog": "Drop the fixed provider-turn budgets (max_turns): the client chooses each turn budget (#45). Republished as 1.1.1 because 1.1.0 had already shipped with them.",
+      "version": "1.1.0",
       "title": "Fast bug fix (reference)",
       "min_protocol": 2,
       "entry": "reproduce",

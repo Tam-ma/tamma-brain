@@ -1071,8 +1071,10 @@ async fn cancel_run(
         }
     }
     if st.backend.kind() == BackendKind::Pack {
-        st.backend
-            .record_events(run_events::on_cancel(&run_id, &flow, &from, &advanced, now), now);
+        st.backend.record_events(
+            run_events::on_cancel(&run_id, &flow, &from, &advanced, now),
+            now,
+        );
     }
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.

@@ -817,7 +817,10 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
             IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
         }
-        self.record(run_events::on_cancel(&run_id, &flow, &from, &advanced, now), now);
+        self.record(
+            run_events::on_cancel(&run_id, &flow, &from, &advanced, now),
+            now,
+        );
         Ok(LiteResponse::json_bytes(200, out))
     }
 

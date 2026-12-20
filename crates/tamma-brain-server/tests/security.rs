@@ -413,5 +413,5 @@ async fn admin_api_requires_admin_credential() {
         .as_array()
         .expect("packs")
         .iter()
-        .any(|p| p["pack_version"] == "reference@1.1.0" && p["state"] == "active"));
+        .any(|p| p["pack_version"] == "reference@1.1.1" && p["state"] == "active"));
 }

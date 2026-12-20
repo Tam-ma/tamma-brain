@@ -1561,8 +1561,8 @@ mod tests {
 
     #[test]
     fn reference_pack_compiles() {
-        let p = CompiledPack::reference().expect("reference 1.1.0 pack");
-        assert_eq!(p.version_tag, "reference@1.1.0");
+        let p = CompiledPack::reference().expect("reference pack");
+        assert_eq!(p.version_tag, "reference@1.1.1");
         // Tamma AI Lite carries the core coding flows only; fan-out playbooks
         // (parallel-feature, recursive-decompose) are paid-only on Elsa.
         let mut ids: Vec<&str> = p.workflows.keys().map(String::as_str).collect();
@@ -1646,8 +1646,9 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
         .is_ok());
-        // Reference packs carry no fixed turn budgets (no turn limits from the start).
-        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON] {
+        // Reference packs carry no fixed turn budgets (no turn limits from the
+        // start), except 1.1.0 as it was signed and shipped (1.1.1 drops them).
+        for pack_json in [REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_1_JSON] {
             let compiled = CompiledPack::compile(pack_json, &|_| None).expect("compile");
             for wf in compiled.workflows.values() {
                 for stage in &wf.stages {
@@ -1867,19 +1868,27 @@ mod tests {
             "reference@2.0.0"
         );
 
-        // Rollback to v1.
-        reg.activate("reference@1.0.0").expect("rollback");
+        // Owner rule: activating an older version is refused; the rollback
+        // is published as a new version.
+        assert!(matches!(
+            reg.activate("reference@1.0.0"),
+            Err(CoreError::Conflict(_))
+        ));
+        reg.publish(versioned("2.0.1"), false, vec![], 4)
+            .expect("rollback as a new version");
         assert_eq!(
             reg.resolve_new("t", "issue-to-pr")
                 .expect("t")
                 .0
                 .version_tag,
-            "reference@1.0.0"
+            "reference@2.0.1"
         );
         assert!(
-            reg.retire("reference@1.0.0").is_err(),
+            reg.retire("reference@2.0.1").is_err(),
             "cannot retire active"
         );
+        // A newer canary does not block activating a version.
+        reg.activate("reference@2.0.1").expect("already active");
 
         // Retire v2 → pinned v2 runs rejected.
         reg.retire("reference@2.0.0").expect("retire");
@@ -1894,7 +1903,12 @@ mod tests {
         let states: Vec<_> = reg.list().packs.iter().map(|p| p.state).collect();
         assert_eq!(
             states,
-            vec![PackState::Active, PackState::Retired, PackState::Canary]
+            vec![
+                PackState::Draining,
+                PackState::Retired,
+                PackState::Canary,
+                PackState::Active
+            ]
         );
     }
 

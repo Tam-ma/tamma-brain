@@ -395,6 +395,10 @@ pub fn engine_features() -> Vec<(String, u32)> {
     for (name, _) in Var::ALL {
         f.push((format!("template_var:{name}"), 1));
     }
+    // Event shape: every pack-engine event names its flow and version.
+    for field in ["flow_id", "flow_version", "pack_version"] {
+        f.push((format!("event_field:{field}"), 2));
+    }
     for (ty, field, ver) in FIELD_VERSIONS {
         f.push((format!("field:{ty}.{field}"), *ver));
     }

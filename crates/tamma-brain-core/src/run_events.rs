@@ -115,19 +115,22 @@ pub fn on_start(resp: &StartRunResponse, flow_id: &str, now_ms: u64) -> Vec<RunS
         pack_version: resp.pack_version.clone(),
     };
     let stage = resp.directive.stage_id.clone();
-    stamped(&flow, vec![
-        (
-            resp.run_id.clone(),
-            event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
-        ),
-        (
-            resp.run_id.clone(),
-            event("stage.changed", now_ms, |e| {
-                e.stage_id = Some(stage.clone());
-                e.to_stage = Some(stage);
-            }),
-        ),
-    ])
+    stamped(
+        &flow,
+        vec![
+            (
+                resp.run_id.clone(),
+                event("run.started", now_ms, |e| e.stage_id = Some(stage.clone())),
+            ),
+            (
+                resp.run_id.clone(),
+                event("stage.changed", now_ms, |e| {
+                    e.stage_id = Some(stage.clone());
+                    e.to_stage = Some(stage);
+                }),
+            ),
+        ],
+    )
 }
 
 /// Stamp `flow` on the events of its own run; children carry their own.
@@ -297,5 +300,68 @@ fn decision_events(
             };
             out.push(finished(outcome, None, Some(halt_code_str(h.code).into())));
         }
+    }
+}
+
+#[cfg(test)]
+mod flow_ref_tests {
+    use std::sync::Arc;
+
+    use tamma_brain_protocol::{IssueContext, StartRunRequest};
+
+    use super::*;
+    use crate::{
+        auth::AuthContext, engine::Engine, pack::PlaybookRegistry, token::TokenCodec,
+        watermark::Watermarker,
+    };
+
+    #[test]
+    fn every_event_carries_the_flow_and_version_its_run_is_pinned_to() {
+        let reg = Arc::new(PlaybookRegistry::reference_default(1).expect("packs"));
+        let e = Engine::new(reg, TokenCodec::generate(1), Watermarker::generate());
+        let auth = AuthContext {
+            tenant_id: "t".into(),
+            seat_id: "s".into(),
+            device_id: "d".into(),
+            pool: tamma_brain_protocol::CellPool::Desktop,
+            seat_tier: tamma_brain_protocol::SeatTier::Pro,
+            test_seat: false,
+        };
+        let req = StartRunRequest {
+            capabilities: None,
+            run_context: None,
+            workflow_id: "issue-to-pr".into(),
+            issue: IssueContext {
+                title: "Fix the login timeout bug".into(),
+                summary: String::new(),
+                labels: vec![],
+                language: None,
+            },
+            client_request_id: None,
+            protocol_version: Some("v2".into()),
+        };
+        let resp = e.start_run(&auth, &req, 1).expect("start");
+        let evs = on_start(&resp, "issue-to-pr", 1);
+        assert_eq!(evs.len(), 2);
+        for (_, ev) in &evs {
+            assert_eq!(ev.flow_id.as_deref(), Some("issue-to-pr"));
+            assert_eq!(
+                ev.flow_version.as_deref(),
+                Some(resp.workflow_version.as_str())
+            );
+            assert_eq!(ev.pack_version.as_deref(), Some(resp.pack_version.as_str()));
+        }
+        // From a run's claims, for later events.
+        let claims = e.open_bound(&auth, &resp.run_token, 2).expect("open");
+        let flow = FlowRef::of(&claims);
+        assert_eq!(flow.flow_id, "issue-to-pr");
+        assert_eq!(flow.flow_version, resp.workflow_version);
+        assert_eq!(flow.pack_version, resp.pack_version);
+        let adv = e.cancel(claims, 3).expect("cancel");
+        let evs = on_cancel(&resp.run_id, &flow, "clarify", &adv, 3);
+        assert!(!evs.is_empty());
+        assert!(evs
+            .iter()
+            .all(|(_, ev)| ev.flow_id.as_deref() == Some("issue-to-pr")));
     }
 }

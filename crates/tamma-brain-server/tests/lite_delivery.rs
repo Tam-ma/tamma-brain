@@ -12,7 +12,7 @@ async fn at_push(c: &Client<'_>) -> Cursor {
     let s = c.start_v2("issue-to-pr").await;
     assert_eq!(s.status, StatusCode::OK, "{}", s.body);
     assert_eq!(s.body["protocol_version"], "v2");
-    assert_eq!(s.body["pack_version"], "reference@1.1.0");
+    assert_eq!(s.body["pack_version"], "reference@1.1.1");
     let mut run = Cursor::from_start(&s);
     for kinds in [["plan"], ["plan"], ["patch"], ["test_report"]] {
         assert_eq!(run.step(c, receipt(&kinds)).await.0, "execute");

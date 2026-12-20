@@ -153,8 +153,14 @@ impl Range {
         let partial = |t: &str| -> Option<(u64, Option<u64>, Option<u64>)> {
             let mut it = t.split('.');
             let a = num(it.next()?)?;
-            let b = it.next().map(num).transpose()?;
-            let c = it.next().map(num).transpose()?;
+            let b = match it.next() {
+                Some(x) => Some(num(x)?),
+                None => None,
+            };
+            let c = match it.next() {
+                Some(x) => Some(num(x)?),
+                None => None,
+            };
             if it.next().is_some() || (b.is_none() && c.is_some()) {
                 return None;
             }
@@ -222,7 +228,9 @@ mod tests {
     fn parses_release_and_prerelease_versions_only() {
         assert_eq!(v("1.2.3"), Version::new(1, 2, 3));
         assert_eq!(v("3.0.0-rc1").pre, "rc1");
-        for bad in ["1.2", "1.2.3.4", "01.2.3", "1.2.x", "", "1.2.3-", "v1.2.3", "1.2.3+b"] {
+        for bad in [
+            "1.2", "1.2.3.4", "01.2.3", "1.2.x", "", "1.2.3-", "v1.2.3", "1.2.3+b",
+        ] {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
     }

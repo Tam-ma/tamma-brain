@@ -818,11 +818,11 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
         .publish(v2, false, vec![], NOW)
         .expect("publish");
 
-    // Old run continues on 1.1.0.
+    // Old run continues on 1.1.1.
     match step(&e, &mut run, ok(&[Plan])) {
         Decision::Execute(d) => {
-            assert_eq!(d.pack_version, "reference@1.1.0");
-            assert_eq!(d.workflow_version, "1.1.0");
+            assert_eq!(d.pack_version, "reference@1.1.1");
+            assert_eq!(d.workflow_version, "1.1.1");
         }
         other => panic!("{}", kind(&other)),
     }
@@ -831,7 +831,7 @@ fn in_flight_runs_stay_pinned_across_publish_and_retire() {
     assert_eq!(resp.pack_version, "reference@2.0.0");
     assert_eq!(resp.workflow_version, "2.0.0");
 
-    e.registry().retire("reference@1.1.0").expect("retire");
+    e.registry().retire("reference@1.1.1").expect("retire");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let req = NextStepRequest {
         run_token: run.sealed.clone(),
@@ -924,7 +924,8 @@ fn await_of(d: Decision) -> AwaitHumanDirective {
 fn issue_to_pr_at_push(e: &Engine) -> Run {
     let (mut run, resp) = start_with(e, "issue-to-pr", Some("v2"));
     assert_eq!(resp.protocol_version, "v2");
-    assert_eq!(resp.pack_version, "reference@1.1.0");
+    let active = e.registry().active().expect("active");
+    assert_eq!(resp.pack_version, active.version_tag);
     use DocumentKind::*;
     assert_eq!(stage_of(&step(e, &mut run, ok(&[Plan]))), "plan");
     assert_eq!(stage_of(&step(e, &mut run, ok(&[Plan]))), "implement");
@@ -1105,7 +1106,7 @@ fn bugfix_fast_merges_first_and_falls_back_to_a_pull_request() {
     let e = engine();
     use DocumentKind::*;
     let (mut run, resp) = start_with(&e, "bugfix-fast", Some("v2"));
-    assert_eq!(resp.pack_version, "reference@1.1.0");
+    assert_eq!(resp.pack_version, "reference@1.1.1");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "fix");
     assert_eq!(stage_of(&step(&e, &mut run, ok(&[Patch]))), "check");
     assert_eq!(
@@ -1435,7 +1436,7 @@ fn in_flight_reference_1_0_completes_while_1_1_is_active() {
 
     // New v2 run gets 1.1.0; new v1 run pins to 1.0.0.
     let (_, resp_1_1) = start_with(&e, "issue-to-pr", Some("v2"));
-    assert_eq!(resp_1_1.pack_version, "reference@1.1.0");
+    assert_eq!(resp_1_1.pack_version, "reference@1.1.1");
     let (_, resp_v1) = start(&e, "issue-to-pr");
     assert_eq!(resp_v1.pack_version, "reference@1.0.0");
 
@@ -2136,7 +2137,7 @@ fn failed_done_checks_wait_for_the_person_once_the_loop_budget_is_spent() {
     let mut run = issue_to_pr_at_push(&e);
     let max_loops = e
         .registry()
-        .resolve_pinned("reference@1.1.0", "issue-to-pr", "1.1.0")
+        .resolve_pinned("reference@1.1.1", "issue-to-pr", "1.1.1")
         .expect("pack")
         .1
         .limits
