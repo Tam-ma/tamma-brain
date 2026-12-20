@@ -7,7 +7,12 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use tamma_brain_core::{catalog::ENGINE_VERSION, pack::CompiledPack, semver::Version};
+use tamma_brain_core::{
+    catalog::ENGINE_VERSION,
+    pack::CompiledPack,
+    requires::{RequiresDef, GATEWAY_VERSION},
+    semver::Version,
+};
 use tamma_brain_protocol::IssueContext;
 
 use super::{
@@ -102,7 +107,9 @@ fn read(p: &Path) -> Result<String, Stop> {
 }
 
 /// A pack file, or a version in the repository (`pack_id@version`).
-fn definition(root: &Path, spec: &str) -> Result<(String, CompiledPack), Stop> {
+/// What it needs is checked before the rest: a pack for a newer engine may
+/// hold fields this one cannot read.
+fn definition(root: &Path, spec: &str, engine: u32) -> Result<(String, CompiledPack), Stop> {
     let text = if Path::new(spec).is_file() {
         read(Path::new(spec))?
     } else {
@@ -111,6 +118,14 @@ fn definition(root: &Path, spec: &str) -> Result<(String, CompiledPack), Stop> {
         let p = found.ok_or_else(|| usage(format!("{spec}: no such file or pack version")))?;
         p.doc.to_string()
     };
+    let (min_engine, min_gateway) = needs(root, &text)?;
+    if min_engine > engine || Version::parse(GATEWAY_VERSION).is_some_and(|v| min_gateway > v) {
+        return Err(Stop::NeedsGateway {
+            tag: spec.into(),
+            engine: min_engine,
+            gateway: min_gateway.to_string(),
+        });
+    }
     let pack = CompiledPack::compile(&text, &|_| None)
         .map_err(|e| Stop::failed("RUNNER.INVALID_DEFINITION", e.to_string()))?;
     tamma_brain_lite::channel::check_lite_pack(&pack)
@@ -146,9 +161,7 @@ fn needs(root: &Path, text: &str) -> Result<(u32, Version), Stop> {
     for w in doc["workflows"].as_array().into_iter().flatten() {
         let (e, g) = requires::minimum(w, &releases);
         out = (out.0.max(e), out.1.max(g));
-        let declared = serde_json::from_value::<tamma_brain_core::requires::RequiresDef>(
-            w["requires"].clone(),
-        );
+        let declared = serde_json::from_value::<RequiresDef>(w["requires"].clone());
         if let Some((e, g)) = declared.ok().and_then(|r| r.parse()) {
             out = (out.0.max(e), out.1.max(g));
         }
@@ -176,7 +189,7 @@ fn control(a: &Args) -> Control {
     let mut c = Control {
         breakpoints: a.breaks.iter().cloned().collect(),
         step: a.step,
-        input: None,
+        ..Control::default()
     };
     if a.control || a.step || !a.breaks.is_empty() {
         let (tx, rx) = mpsc::channel();
@@ -199,14 +212,36 @@ fn print(v: &Value) -> Result<(), Stop> {
         .map_err(|e| Stop::failed("RUNNER.OUTPUT", e.to_string()))
 }
 
-/// Returns the exit code, or `None` when the arguments make no sense.
-pub fn main(args: &[String]) -> Option<u8> {
-    let (mode, a) = parse(args)?;
+/// Returns the exit code.
+pub fn main(args: &[String]) -> u8 {
+    let Some((mode, a)) = parse(args) else {
+        eprintln!("{USAGE}");
+        let mut v = envelope(None, ENGINE_VERSION);
+        v["type"] = "error".into();
+        v["code"] = "RUNNER.USAGE".into();
+        v["message"] = "the arguments make no sense; see stderr".into();
+        let _ = print(&v);
+        return EXIT_ERROR;
+    };
     let engine = a.engine.unwrap_or(ENGINE_VERSION);
-    let code = match go(mode, &a, engine) {
+    match go(mode, &a, engine) {
         Ok(0) => 0,
         Ok(_) => EXIT_DIFFERENT,
-        Err(Stop::Aborted) => EXIT_ABORTED,
+        Err(Stop::Aborted | Stop::Scripted) => EXIT_ABORTED,
+        Err(Stop::NeedsGateway {
+            tag,
+            engine: needs,
+            gateway,
+        }) => {
+            let mut v = envelope(None, engine);
+            v["type"] = "error".into();
+            v["code"] = "WORKFLOW.NEEDS_GATEWAY".into();
+            v["message"] = format!("{tag} needs engine ≥ {needs} and gateway ≥ {gateway}").into();
+            v["needs_engine"] = format!(">={needs}").into();
+            v["needs_gateway"] = format!(">={gateway}").into();
+            let _ = print(&v);
+            EXIT_ERROR
+        }
         Err(Stop::Failed { code, message }) => {
             let mut v = envelope(None, engine);
             v["type"] = "error".into();
@@ -215,21 +250,23 @@ pub fn main(args: &[String]) -> Option<u8> {
             let _ = print(&v);
             EXIT_ERROR
         }
-    };
-    Some(code)
+    }
 }
 
 /// Run it; how many differences a replay found.
 fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     let root = a.root.clone().unwrap_or_else(|| ".".into());
-    let recording = match &a.events {
+    if engine > ENGINE_VERSION {
+        return Err(usage(format!("this build has engine {ENGINE_VERSION}")));
+    }
+    let mut recording = match &a.events {
         Some(p) => Some(Recording::parse(&read(p)?).map_err(usage)?),
         None => None,
     };
     let recorded_tag = recording.as_ref().and_then(|r| r.pack_version.clone());
     let spec = a.definition.clone().or_else(|| recorded_tag.clone());
     let spec = spec.ok_or_else(|| usage("the recording names no version; pass --definition"))?;
-    let (text, pack) = definition(&root, &spec)?;
+    let (text, pack) = definition(&root, &spec, engine)?;
     let recorded_flow = recording.as_ref().map(|r| r.runs[0].flow_id.clone());
     let named = a
         .workflow
@@ -237,19 +274,6 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
         .or(recorded_flow.filter(|f| !f.is_empty()));
     let workflow = workflow(&pack, named.as_deref())?;
 
-    if engine > ENGINE_VERSION {
-        return Err(usage(format!("this build has engine {ENGINE_VERSION}")));
-    }
-    let (min_engine, min_gateway) = needs(&root, &text)?;
-    if min_engine > engine {
-        return Err(Stop::failed(
-            "WORKFLOW.NEEDS_GATEWAY",
-            format!(
-                "{} needs engine ≥ {min_engine} (gateway ≥ {min_gateway}), not {engine}",
-                pack.version_tag
-            ),
-        ));
-    }
     for b in &a.breaks {
         if stages_named(&pack, b).is_empty() {
             return Err(usage(format!(
@@ -258,13 +282,19 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
             )));
         }
     }
+    if let Some(rec) = &mut recording {
+        rec.name_flow(&workflow);
+    }
+    let mut unsure = Vec::new();
     let script = match (&a.receipts, &recording) {
         (Some(p), _) => Script::parse(&read(p)?, &pack).map_err(usage)?,
         (None, Some(rec)) => {
             // Read the events with the version they were recorded on, if the
             // repository has it.
-            let own = recorded_tag.and_then(|t| definition(&root, &t).ok());
-            rec.script(own.as_ref().map_or(&pack, |(_, p)| p))
+            let own = recorded_tag.and_then(|t| definition(&root, &t, ENGINE_VERSION).ok());
+            let answers = rec.answers(own.as_ref().map_or(&pack, |(_, p)| p));
+            unsure = answers.unsure;
+            answers.script
         }
         (None, None) => Script::default(),
     };
@@ -297,12 +327,13 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
     };
     let done = run(options, &mut |p, b| seat.post(p, b), &mut print)?;
     let Some(rec) = recording else { return Ok(0) };
-    report(&rec, &done, &pack, &workflow, engine)
+    report(&rec, &unsure, &done, &pack, &workflow, engine)
 }
 
 /// One `replay.difference` line each, then `replay.finished`.
 fn report(
     rec: &Recording,
+    unsure: &[(String, u32)],
     done: &super::Finished,
     pack: &CompiledPack,
     workflow: &str,
@@ -314,7 +345,7 @@ fn report(
         v["type"] = kind.into();
         v
     };
-    let diffs = compare(&rec.runs, &done.runs);
+    let diffs = compare(rec, &done.runs);
     for d in &diffs {
         let mut v = line("replay.difference");
         v["run"] = d.run.into();
@@ -331,6 +362,9 @@ fn report(
         "pack_version": rec.pack_version,
         "outcome": ended.and_then(|e| e.outcome.clone()),
         "complete": ended.is_some(),
+        "receipts": !rec.from_events(),
+        "unsure": unsure.iter().map(|(stage, seq)| json!({"stage_id": stage, "seq": seq}))
+            .collect::<Vec<_>>(),
     });
     v["replayed"] = json!({"pack_version": pack.version_tag, "outcome": done.outcome});
     print(&v)?;

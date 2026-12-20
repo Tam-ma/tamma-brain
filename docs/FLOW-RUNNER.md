@@ -11,8 +11,12 @@ open a pull request, run tests or take a model turn; the runner answers each
 request with a stub, a scripted receipt or a recorded one.
 
 It never deploys. The only wrangler commands it runs are `r2 object put` and
-`dev`, both with `--local`, and Cloudflare credentials are removed from their
-environment. Nothing is left behind when it ends, even when it is killed.
+`dev`, both with `--local`. They get an empty home directory and only the
+environment variables they need, so no Cloudflare login or token reaches them.
+The run's files are readable only by you, and its keys are taken out of error
+messages. Nothing is left behind when it ends, even when it is killed.
+`--wrangler` is a command you choose, and it is trusted: the runner cannot say
+what another program does.
 
 ## Set up
 
@@ -24,7 +28,9 @@ cargo build -p tamma-brain-flows
 ```
 
 Node is needed for wrangler, which `npx` downloads once. After that it works
-offline. macOS and Linux only. Build the Worker again after changing the engine.
+offline. macOS and Linux only. Build the Worker again after changing the engine:
+a missing Worker, one of another version, or one older than the source beside it
+is refused with exit code 2.
 
 ## Commands
 
@@ -47,13 +53,16 @@ tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 | `--engine N` | Run as engine N. A pack that needs more is refused with the reason |
 | `--break <stage>`, `--step`, `--control` | Pause and control, see below |
 | `--issue <file>` | `{"title", "summary", "labels", "language"}`; a sample by default |
-| `--max-steps N` | Cancel the run after N steps (500) |
+| `--max-steps N` | Cancel the run after N stages (500) |
 | `--worker <dir>` | The built Worker (`crates/tamma-brain-lite-worker/build`) |
-| `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces |
+| `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces; trusted |
 | `--root <dir>` | The repository (`.`) |
 
 `--engine N` checks what the pack declares and what its content uses, and the
 gateway gets `ENGINE_CAP`. It does not bring back how an older engine behaved.
+A pack that needs more ends with an `error` line whose code is
+`WORKFLOW.NEEDS_GATEWAY`, with `needs_engine` and `needs_gateway` (such as `>=4`),
+also when it has fields this build cannot read.
 
 | Exit code | Meaning |
 |---|---|
@@ -80,12 +89,17 @@ nth visit to a stage takes its nth entry. An entry is an outcome, for which a
 fitting receipt is made, or a whole receipt, sent as it is (`StepReceipt` in
 `schemas/`). Outcomes: `pass`, `fail`, `revise`, `blocked`,
 `review_approval_unknown` (review stages), `needs_approval`, `denied`,
-`checks_failed` (deliver stages), `exhausted` (fail until the retries are used
-up) and `cancel` (cancel the run there). `waits` answers the questions a stage
-asks the person. Without an entry the runner picks the option that goes on.
+`checks_failed` (deliver stages), `exhausted`, `cancel` (cancel this run there; a
+child's parent goes on) and `abort` (cancel the whole run). `exhausted` fails
+every attempt until the run leaves the stage, so it applies only to a stage that
+retries and has an `on_exhausted` to go to. A fan-out is answered by its children
+and takes only `cancel` and `abort`.
 
-A stage or outcome that cannot apply is an error. Entries nothing asked for are
-listed in `run.finished`.
+`waits` answers the questions a stage asks the person: an option's id, or
+`cancel`. Without an entry the runner picks the option that goes on.
+
+A stage or outcome that cannot apply is an error, and so is a field a receipt
+does not have. Entries nothing asked for are listed in `run.finished`.
 
 ## Output
 
@@ -100,15 +114,15 @@ what you do not know. Run tokens are never written.
 | `run.started` | `mode`, `title`, `pack_version`, `gateway`, `requires` |
 | `stage.started` | `stage_id`, `title`, `kind`, `visit`, `inputs` (`role`, `tier`, `brief`, `acceptance_checks`, `exact_calls`, `max_retries`, `step_seq`; for a fan-out `await_all` and `children`) |
 | `stage.paused` | `stage_id`, `reason` (`breakpoint` or `step`) |
-| `stage.finished` | `stage_id`, `visit`, `outcome`, `source` (`stub`, `scripted`, `recorded`, `children`), `receipt` or `children`, `decision`, `next_stage` |
+| `stage.finished` | `stage_id`, `visit`, `outcome` (as above, with `cancel` and `abort`), `source` (`stub`, `scripted`, `recorded`, `children`, `control` for an order, `limit` for `--max-steps`), `receipt` or `children`, `decision`, `next_stage` |
 | `wait.started` | `stage_id`, `wait`: the gateway's question, with its `options` |
 | `wait.answered` | `stage_id`, `choice`, `answer`, `source`, `decision`, `next_stage` |
 | `engine.event` | `event`: the gateway's own run event, unchanged |
 | `control.rejected` | `line`: a control line it did not understand |
 | `run.finished` | `outcome`, `reason_code`, `steps`; for the root run `unused_receipts` |
-| `replay.difference` | `only_in` (`recorded` or `replayed`), `seq`, `event`, `run` (0 is the root) |
-| `replay.finished` | `differences`, `recorded` and `replayed` (`pack_version`, `outcome`) |
-| `error` | `code`, `message` |
+| `replay.difference` | `only_in` (`recorded` or `replayed`), `seq`, `event`, `run` (0 is the root). `event` is a run event, or `{"kind": "stage.outcome", "stage_id", "outcome"}` |
+| `replay.finished` | `differences`, `recorded` and `replayed` (`pack_version`, `outcome`). `recorded` also has `complete` (the run had finished), `receipts` (the recording held the answers) and `unsure` (`stage_id`, `seq`) |
+| `error` | `code`, `message`; `needs_engine` and `needs_gateway` when the pack is too new |
 
 `decision` is `execute`, `spawn_sub_workflows`, `await_human`, `complete`,
 `escalate` or `halt`. Error codes are the gateway's own (such as
@@ -126,10 +140,13 @@ goes on when told to, one order per line on stdin:
 | `resume` | Go on to the next breakpoint |
 | `step` | Go on and pause before the next stage |
 | `breakpoints a,b` | Replace the breakpoints (none: clear them); stays paused |
-| `abort` | Cancel the run |
+| `pause` | Pause before the next stage |
+| `abort` | Cancel the run, at once |
 
-`--control` reads these without pausing first. Orders sent while the run is moving
-are read at the next stage. If stdin closes during a pause, the run is aborted. A
+`--control` reads these without pausing first. Orders are kept and carried out in
+the order they came: `resume` and `step` each end one pause, also one that has not
+begun yet. Only `abort` goes ahead of the others; it takes effect at the next
+stage. If stdin closes during a pause, the run is aborted. A
 pause longer than the playbook's `step_ttl_ms` lets the step expire.
 
 ## Replay
@@ -140,11 +157,18 @@ A recording is this runner's output, or the gateway's run events: the answer of
 - The runner's output holds the receipts, so they are sent again.
 - The gateway's events do not. The answers are worked out from where the run went,
   using the version it was recorded on (or the one given, if the repository does
-  not have that version). An attempt that was retried at the same stage leaves no
-  event, so it is not replayed. The log holds one run, so children are stubs.
+  not have that version). Where more than one answer, or none, leads the way the
+  run went, the step is listed in `recorded.unsure`. An attempt that was retried
+  at the same stage leaves no event, so it is not replayed. The log holds one run,
+  so children are stubs.
 
-Both runs' events are then compared in order, leaving out times, ids and versions.
-Each event only one of them has is a `replay.difference`. A recording that stops
-before its run finished is compared as far as it goes.
+The events must be one run's whole history, from `run.started` (seq 1) on. The
+gateway keeps only the newest events of a long run; such a recording is refused.
+
+Both runs' events are then compared in order, leaving out times, ids and versions,
+and so are the outcomes of their stages if the recording is this runner's output.
+Each one only one of them has is a `replay.difference`, also the events of a child
+only one of them started. A recording that stops before its run finished is
+compared as far as it goes; an aborted one is aborted at the same place.
 
 `scripts/test-flow-runner.sh` runs all of this on workerd, as CI does.

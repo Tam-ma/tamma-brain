@@ -7,16 +7,14 @@
 //! receipt or a recorded one.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{
-        mpsc::{Receiver, TryRecvError},
-        Arc,
-    },
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{mpsc::Receiver, Arc},
 };
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::{
+    catalog::{outcome, outcome_name},
     engine::classify,
     pack::{CompiledPack, CompiledStage, CompiledWorkflow},
     requires::GATEWAY_VERSION,
@@ -24,7 +22,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     ChildOutcome, Decision, IssueContext, NextStepResponse, RunEventsResponse, SpawnSubWorkflows,
-    StartRunResponse, StepDirective, CAPABILITY_OPTIONAL_MAX_TURNS,
+    StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
 };
 
 pub mod cli;
@@ -33,7 +31,7 @@ pub mod replay;
 pub mod script;
 
 use replay::RecordedRun;
-use script::{default_answer, outcome_name, receipt_for, Answer, Script};
+use script::{default_answer, receipt_for, Answer, Script, ABORT, CANCEL};
 
 /// Schema of every output line. A change that breaks readers gets a new one.
 pub const SCHEMA: &str = "tamma.flow-runner.v1";
@@ -70,6 +68,14 @@ impl Mode {
 pub enum Stop {
     /// `abort`, or the control input closed while the run was paused.
     Aborted,
+    /// The script aborted the run, as a recording of an aborted run does.
+    Scripted,
+    /// The pack needs a newer gateway, or engine, than it was to run on.
+    NeedsGateway {
+        tag: String,
+        engine: u32,
+        gateway: String,
+    },
     Failed {
         code: String,
         message: String,
@@ -89,19 +95,24 @@ fn local(e: String) -> Stop {
     Stop::failed("RUNNER.GATEWAY", e)
 }
 
-/// Pausing before stages, steered by lines: `resume`, `step`, `abort` and
-/// `breakpoints [stage,...]`.
+/// Pausing before stages, steered by lines: `resume`, `step`, `pause`, `abort`
+/// and `breakpoints [stage,...]`. Orders are kept in order, so it makes no
+/// difference whether they come before or during a pause: `resume` and `step`
+/// each end one pause. Only `abort` does not wait its turn.
 #[derive(Default)]
 pub struct Control {
     pub breakpoints: BTreeSet<String>,
     /// Pause before every stage.
     pub step: bool,
     pub input: Option<Receiver<String>>,
+    /// Orders read but not yet carried out.
+    pub queue: VecDeque<String>,
 }
 
 enum Command {
     Resume,
     Step,
+    Pause,
     Abort,
     Breakpoints(BTreeSet<String>),
 }
@@ -112,6 +123,7 @@ impl Command {
         Some(match (word, rest.is_empty()) {
             ("resume", true) => Self::Resume,
             ("step", true) => Self::Step,
+            ("pause", true) => Self::Pause,
             ("abort", true) => Self::Abort,
             ("breakpoints", _) => Self::Breakpoints(stage_list(rest)),
             _ => return None,
@@ -249,6 +261,12 @@ pub fn run(o: Options<'_>, post: Post<'_>, emit: Emit<'_>) -> Result<Finished, S
                 root.token = end.run_token;
                 let _ = r.relay(&mut root);
                 let _ = r.finished(&root, "halted", Some("cancelled".into()));
+                if stop == Stop::Scripted {
+                    return Ok(Finished {
+                        outcome: "halted".into(),
+                        runs: r.runs,
+                    });
+                }
             }
             Err(stop)
         }
@@ -288,10 +306,7 @@ impl Runner<'_> {
 
     fn begin(&mut self, run: &mut Run) -> Result<(), Stop> {
         run.index = self.runs.len();
-        self.runs.push(RecordedRun {
-            flow_id: run.flow.workflow_id.clone(),
-            events: Vec::new(),
-        });
+        self.runs.push(RecordedRun::new(&run.flow.workflow_id));
         let about = json!({
             "mode": self.mode.name(),
             "title": run.flow.title,
@@ -321,7 +336,7 @@ impl Runner<'_> {
         for ev in r.events {
             run.last_seq = ev.seq;
             self.line(run, "engine.event", json!({"event": ev}))?;
-            self.runs[run.index].events.push(ev);
+            self.runs[run.index].push_event(ev);
         }
         Ok(())
     }
@@ -340,17 +355,6 @@ impl Runner<'_> {
     /// Follow the run's decisions until it ends.
     fn drive(&mut self, run: &mut Run, mut d: Decision) -> Result<(ChildOutcome, String), Stop> {
         loop {
-            if !matches!(
-                d,
-                Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_)
-            ) {
-                self.steps += 1;
-                run.steps += 1;
-                if self.steps > self.max_steps {
-                    let m = format!("stopped after {} steps (--max-steps)", self.max_steps);
-                    return Err(Stop::failed("RUNNER.MAX_STEPS", m));
-                }
-            }
             d = match d {
                 Decision::Execute(x) => self.execute(run, x)?,
                 Decision::SpawnSubWorkflows(x) => self.fan_out(run, x)?,
@@ -363,11 +367,15 @@ impl Runner<'_> {
                     let scripted = self.script.wait(&run.flow.workflow_id, &w.stage_id);
                     let source = self.source(scripted.is_some());
                     let a = scripted.unwrap_or_else(|| default_answer(&w));
-                    let body = json!({
-                        "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
-                        "answered_by": "auto",
-                    });
-                    let next = self.advance(run, "/v1/workflows/respond", body)?;
+                    let next = if a.choice == CANCEL {
+                        self.advance(run, "/v1/workflows/cancel", json!({}))?
+                    } else {
+                        let body = json!({
+                            "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
+                            "answered_by": "auto",
+                        });
+                        self.advance(run, "/v1/workflows/respond", body)?
+                    };
                     let mut line = json!({
                         "stage_id": w.stage_id, "choice": a.choice, "answer": a.answer,
                         "source": source,
@@ -403,7 +411,7 @@ impl Runner<'_> {
     }
 
     /// Announce a stage, with what it was given, and pause there if asked to.
-    fn enter(&mut self, run: &Run, stage: &CompiledStage, inputs: Value) -> Result<u32, Stop> {
+    fn enter(&mut self, run: &mut Run, stage: &CompiledStage, inputs: Value) -> Result<u32, Stop> {
         let key = (run.index, stage.stage_id.clone());
         let visit = self.visits.entry(key).or_default();
         *visit += 1;
@@ -413,17 +421,47 @@ impl Runner<'_> {
         });
         body["inputs"] = inputs;
         self.line(run, "stage.started", body)?;
-        self.pause(run, &stage.stage_id)?;
-        Ok(visit)
+        self.steps += 1;
+        run.steps += 1;
+        let (stop, source) = if self.steps > self.max_steps {
+            let m = format!("stopped after {} stages (--max-steps)", self.max_steps);
+            (Stop::failed("RUNNER.MAX_STEPS", m), "limit")
+        } else {
+            match self.pause(run, &stage.stage_id) {
+                Ok(()) => return Ok(visit),
+                Err(Stop::Aborted) => (Stop::Aborted, "control"),
+                Err(e) => return Err(e),
+            }
+        };
+        // The stage it ended at, so that a replay can end there too.
+        let line = json!({"visit": visit, "source": source});
+        self.stage_finished(run, &stage.stage_id, ABORT, line)?;
+        Err(stop)
+    }
+
+    fn stage_finished(&mut self, run: &Run, stage: &str, o: &str, line: Value) -> Result<(), Stop> {
+        self.runs[run.index].push_outcome(stage, o);
+        let mut body = json!({"stage_id": stage, "outcome": o});
+        merge(&mut body, line);
+        self.line(run, "stage.finished", body)
     }
 
     fn pause(&mut self, run: &Run, stage: &str) -> Result<(), Stop> {
-        // Commands sent while the run was moving.
-        while let Some(rx) = &self.control.input {
-            match rx.try_recv() {
-                Ok(line) => self.command(run, &line)?,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            };
+        while let Some(line) = self
+            .control
+            .input
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.take_order(line)?;
+        }
+        // What was sent up to the next order that ends a pause.
+        while let Some(line) = self.control.queue.front().cloned() {
+            match Command::parse(&line) {
+                Some(Command::Resume | Command::Step) => break,
+                other => self.obey(run, &line, other)?,
+            }
+            self.control.queue.pop_front();
         }
         let own = format!("{}/{stage}", run.flow.workflow_id);
         let at = |b: &BTreeSet<String>| b.contains(stage) || b.contains(&own);
@@ -438,29 +476,42 @@ impl Runner<'_> {
             json!({"stage_id": stage, "reason": reason}),
         )?;
         loop {
-            let line = self.control.input.as_ref().and_then(|rx| rx.recv().ok());
-            if self.command(run, &line.ok_or(Stop::Aborted)?)? {
-                return Ok(());
+            while let Some(line) = self.control.queue.pop_front() {
+                match Command::parse(&line) {
+                    Some(Command::Resume) => {
+                        self.control.step = false;
+                        return Ok(());
+                    }
+                    Some(Command::Step) => {
+                        self.control.step = true;
+                        return Ok(());
+                    }
+                    other => self.obey(run, &line, other)?,
+                }
             }
+            let line = self.control.input.as_ref().and_then(|rx| rx.recv().ok());
+            self.take_order(line.ok_or(Stop::Aborted)?)?;
         }
     }
 
-    /// Obey one control line; whether it lets a paused run go on.
-    fn command(&mut self, run: &Run, line: &str) -> Result<bool, Stop> {
-        match Command::parse(line) {
-            Some(Command::Resume) => self.control.step = false,
-            Some(Command::Step) => self.control.step = true,
-            Some(Command::Abort) => return Err(Stop::Aborted),
-            Some(Command::Breakpoints(b)) => {
-                self.control.breakpoints = b;
-                return Ok(false);
-            }
-            None => {
-                self.line(run, "control.rejected", json!({"line": line}))?;
-                return Ok(false);
-            }
+    fn take_order(&mut self, line: String) -> Result<(), Stop> {
+        if matches!(Command::parse(&line), Some(Command::Abort)) {
+            return Err(Stop::Aborted);
         }
-        Ok(true)
+        self.control.queue.push_back(line);
+        Ok(())
+    }
+
+    /// Carry out an order that does not end a pause.
+    fn obey(&mut self, run: &Run, line: &str, order: Option<Command>) -> Result<(), Stop> {
+        match order {
+            Some(Command::Breakpoints(b)) => self.control.breakpoints = b,
+            Some(Command::Pause) => self.control.step = true,
+            Some(Command::Abort) => return Err(Stop::Aborted),
+            Some(Command::Resume | Command::Step) => {}
+            None => self.line(run, "control.rejected", json!({"line": line}))?,
+        }
+        Ok(())
     }
 
     fn execute(&mut self, run: &mut Run, d: StepDirective) -> Result<Decision, Stop> {
@@ -475,24 +526,47 @@ impl Runner<'_> {
         let source = self.source(scripted.is_some());
         let answer =
             scripted.unwrap_or_else(|| Answer::Receipt(Box::new(receipt_for(&stage, "pass"))));
-        let mut line = json!({"stage_id": d.stage_id, "visit": visit, "source": source});
-        let next = match answer {
+        let next = self.answer(run, &stage, d.step_seq, visit, source, answer)?;
+        let again = matches!(&next, Decision::Execute(x) if x.stage_id == stage.stage_id);
+        if !again {
+            self.script.left_stage();
+        }
+        self.relay(run)?;
+        Ok(next)
+    }
+
+    /// Send the answer to a stage, and say what came of it.
+    fn answer(
+        &mut self,
+        run: &mut Run,
+        stage: &CompiledStage,
+        step_seq: u32,
+        visit: u32,
+        source: &str,
+        answer: Answer,
+    ) -> Result<Decision, Stop> {
+        let mut line = json!({"visit": visit, "source": source});
+        let (o, next) = match answer {
+            Answer::Abort => {
+                self.stage_finished(run, &stage.stage_id, ABORT, line)?;
+                return Err(Stop::Scripted);
+            }
             Answer::Cancel => {
-                line["outcome"] = "cancel".into();
-                self.advance(run, "/v1/workflows/cancel", json!({}))?
+                let next = self.advance(run, "/v1/workflows/cancel", json!({}))?;
+                (CANCEL, next)
             }
             Answer::Receipt(r) => {
-                line["outcome"] = outcome_name(classify(&stage, &r, true)).into();
                 line["receipt"] = json!(r);
+                let r: &StepReceipt = &r;
                 let body = json!({
-                    "step_seq": d.step_seq, "stage_id": d.stage_id, "receipt": r,
+                    "step_seq": step_seq, "stage_id": stage.stage_id, "receipt": r,
                 });
-                self.advance(run, "/v1/workflows/next-step", body)?
+                let next = self.advance(run, "/v1/workflows/next-step", body)?;
+                (outcome_name(&classify(stage, r, true)), next)
             }
         };
         merge(&mut line, decision_fields(&next));
-        self.line(run, "stage.finished", line)?;
-        self.relay(run)?;
+        self.stage_finished(run, &stage.stage_id, o, line)?;
         Ok(next)
     }
 
@@ -511,6 +585,13 @@ impl Runner<'_> {
             .collect();
         let inputs = json!({"await_all": sp.await_all, "children": children});
         let visit = self.enter(run, &stage, inputs)?;
+        let scripted = self.script.step(&run.flow.workflow_id, &stage);
+        if let Some(a @ (Answer::Cancel | Answer::Abort)) = scripted {
+            let source = self.source(true);
+            let next = self.answer(run, &stage, sp.step_seq, visit, source, a)?;
+            self.relay(run)?;
+            return Ok(next);
+        }
         let mut done = Vec::new();
         let mut proofs = Vec::new();
         for c in sp.children {
@@ -537,12 +618,10 @@ impl Runner<'_> {
         });
         let next = self.advance(run, "/v1/workflows/next-step", body)?;
         let passed = done.iter().all(|c| c["outcome"] == "completed");
-        let mut line = json!({
-            "stage_id": sp.stage_id, "visit": visit, "source": "children",
-            "outcome": if passed { "pass" } else { "fail" }, "children": done,
-        });
+        let o = if passed { outcome::PASS } else { outcome::FAIL };
+        let mut line = json!({"visit": visit, "source": "children", "children": done});
         merge(&mut line, decision_fields(&next));
-        self.line(run, "stage.finished", line)?;
+        self.stage_finished(run, &sp.stage_id, o, line)?;
         self.relay(run)?;
         Ok(next)
     }

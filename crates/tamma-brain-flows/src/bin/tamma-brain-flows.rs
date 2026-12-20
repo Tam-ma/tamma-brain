@@ -92,13 +92,7 @@ fn main() -> ExitCode {
         return usage();
     };
     if cmd == "run" {
-        return match run::cli::main(&args.collect::<Vec<_>>()) {
-            Some(code) => ExitCode::from(code),
-            None => {
-                eprintln!("{}", run::cli::USAGE);
-                ExitCode::from(run::cli::EXIT_ERROR)
-            }
-        };
+        return ExitCode::from(run::cli::main(&args.collect::<Vec<_>>()));
     }
     let Some(a) = parse(args) else {
         return usage();

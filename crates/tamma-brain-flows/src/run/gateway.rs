@@ -1,16 +1,17 @@
 //! A local Lite gateway: the real Worker in workerd, on this computer only.
 //!
 //! Only two wrangler commands are ever run, both with `--local`: put an object
-//! in the local R2, and `dev`. Every key is made for the run and thrown away,
-//! and Cloudflare credentials are taken out of the environment, so nothing
-//! here can reach an account.
+//! in the local R2, and `dev`. Every key is made for the run and thrown away.
+//! Wrangler gets an empty home directory and none of this process's other
+//! environment, so it finds no account to use.
 
 use std::{
     fs,
+    io::Write,
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use ed25519_dalek::SigningKey;
@@ -20,6 +21,7 @@ use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
     now_ms,
     pack::sign_bundle,
+    requires::GATEWAY_VERSION,
     util::b64e,
 };
 use tamma_brain_lite::channel::{bundle_digest, bundle_key, channel_key, sign_channel, Channel};
@@ -178,14 +180,34 @@ impl<'a> Seat<'a> {
 pub struct Workerd {
     child: Child,
     dir: PathBuf,
+    /// Never shown, not even in an error.
+    secrets: Vec<String>,
     base: String,
     http: reqwest::blocking::Client,
 }
 
+/// The vars that are secrets: given to the Worker as secrets, so wrangler does
+/// not print them.
+const SECRETS: &[&str] = &["TOKEN_KEYS", "WATERMARK_KEY", "ADMIN_TOKEN_SHA256"];
+
 /// Runs wrangler in its own process group until stdin closes, which happens
-/// when the runner ends, however it ends.
-const SUPERVISOR: &str = r#"dir=$1; shift
-"$@" </dev/null >"$dir/wrangler.log" 2>&1 &
+/// when the runner ends, however it ends. It waits for a first line, which says
+/// the files are there, and stores the objects one at a time: two wranglers
+/// cannot open the same local R2. `stopped` appears if wrangler ends by itself.
+const SUPERVISOR: &str = r#"umask 077
+dir=$1 port=$2; shift 2
+read -r _ || { rm -rf "$dir"; exit; }
+(
+  (
+    while read -r file target; do
+      "$@" r2 object put "$target" --file "$file" \
+        --local --persist-to state --config wrangler.json </dev/null || exit 1
+    done <objects
+    "$@" dev --ip 127.0.0.1 --port "$port" \
+      --local --persist-to state --config wrangler.json </dev/null
+  )
+  : >stopped
+) >wrangler.log 2>&1 &
 pid=$!
 trap '' TERM
 while read -r _; do :; done
@@ -195,21 +217,129 @@ wait "$pid"
 rm -rf "$dir"
 kill -KILL -$$"#;
 
-/// `wrangler` with no way to an account.
+/// What wrangler gets of this process's environment. Everything else is left
+/// out, an account's credentials above all.
+fn keeps(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n.starts_with("NPM_CONFIG_")
+        || n.starts_with("LC_")
+        || matches!(
+            n.as_str(),
+            "PATH"
+                | "TMPDIR"
+                | "LANG"
+                | "TERM"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "NO_PROXY"
+                | "NODE_EXTRA_CA_CERTS"
+        )
+}
+
+/// `wrangler` with no way to an account: an empty home, where it finds no
+/// sign-in. `npx` keeps its cache, so it can work offline.
 fn offline(cmd: &mut Command, dir: &Path) {
-    for (k, _) in std::env::vars_os() {
-        let name = k.to_string_lossy().to_uppercase();
-        if name.starts_with("CLOUDFLARE_") || name.starts_with("CF_") {
-            cmd.env_remove(&k);
+    cmd.env_clear();
+    cmd.envs(std::env::vars_os().filter(|(k, _)| keeps(&k.to_string_lossy())));
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for (name, file) in [("CACHE", ".npm"), ("USERCONFIG", ".npmrc")] {
+            let lower = format!("npm_config_{}", name.to_lowercase());
+            let set = [&lower, &format!("NPM_CONFIG_{name}")]
+                .iter()
+                .any(|n| std::env::var_os(n).is_some());
+            if !set {
+                cmd.env(lower, home.join(file));
+            }
         }
     }
     cmd.current_dir(dir)
+        .env("HOME", dir.join("home"))
         .env("CI", "1")
         .env("NO_COLOR", "1")
         .env("WRANGLER_SEND_METRICS", "false")
         .env("WRANGLER_HIDE_BANNER", "true")
-        .env("WRANGLER_LOG_PATH", dir.join("logs"))
-        .env("XDG_CONFIG_HOME", dir.join("config"));
+        .env("WRANGLER_LOG_PATH", dir.join("logs"));
+}
+
+/// Take every secret, and any start of one that is long enough to matter, out
+/// of `text` (wrangler shortens what it prints).
+fn redact(text: &str, secrets: &[String]) -> String {
+    const START: usize = 8;
+    let mut out = text.to_string();
+    for s in secrets.iter().filter(|s| s.is_ascii() && s.len() >= START) {
+        while let Some(i) = out.find(&s[..START]) {
+            let same = out[i..].bytes().zip(s.bytes());
+            let n = same.take_while(|(a, b)| a == b).count();
+            out.replace_range(i..i + n, "[hidden]");
+        }
+    }
+    out
+}
+
+/// A new file only this user can read.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(bytes)
+}
+
+const BUILD_WORKER: &str =
+    "build the Worker first: (cd crates/tamma-brain-lite-worker && worker-build --release)";
+
+/// The built Worker's entry file, if it is a build of this runner's version
+/// and, inside a checkout, not older than the source.
+fn built_worker(worker: &Path) -> Result<PathBuf, String> {
+    let main = worker.join("index.js");
+    let found = main.canonicalize();
+    let main = found.map_err(|_| format!("{} not found; {BUILD_WORKER}", main.display()))?;
+    let about = fs::read(worker.join("package.json")).unwrap_or_default();
+    let about: Value = serde_json::from_slice(&about).unwrap_or_default();
+    let version = about["version"].as_str().unwrap_or("unknown");
+    if version != GATEWAY_VERSION {
+        return Err(format!(
+            "the Worker in {} is version {version}, and this runner is {GATEWAY_VERSION}; {BUILD_WORKER}",
+            worker.display()
+        ));
+    }
+    let Some(home) = main.parent().and_then(Path::parent) else {
+        return Ok(main);
+    };
+    let crates = home
+        .parent()
+        .filter(|_| home.join("wrangler.toml").exists());
+    if let Some(crates) = crates {
+        let built = modified(&main).unwrap_or(SystemTime::UNIX_EPOCH);
+        for c in ["core", "protocol", "lite", "lite-worker"] {
+            let dir = crates.join(format!("tamma-brain-{c}"));
+            for part in ["Cargo.toml", "src", "packs"] {
+                if newest(&dir.join(part)).is_some_and(|t| t > built) {
+                    return Err(format!(
+                        "the Worker in {} is older than its source (tamma-brain-{c}); {BUILD_WORKER}",
+                        worker.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(main)
+}
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    fs::metadata(p).ok()?.modified().ok()
+}
+
+/// When the file, or the newest file in the directory, was changed.
+fn newest(p: &Path) -> Option<SystemTime> {
+    if !p.is_dir() {
+        return modified(p);
+    }
+    let files = fs::read_dir(p).ok()?.flatten();
+    files.filter_map(|f| newest(&f.path())).max()
 }
 
 impl Workerd {
@@ -221,73 +351,33 @@ impl Workerd {
         objects: &[(String, Vec<u8>)],
     ) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("local gateway: {e}");
-        let main = worker.join("index.js");
-        let main = main.canonicalize().map_err(|_| {
-            format!(
-                "{} not found; build the Worker first: (cd crates/tamma-brain-lite-worker && worker-build --release)",
-                main.display()
-            )
-        })?;
+        let main = built_worker(worker)?;
         let words: Vec<&str> = wrangler.split_whitespace().collect();
-        let (program, first) = words.split_first().ok_or("--wrangler is empty")?;
-        let tmp = tempfile::Builder::new()
-            .prefix("tamma-flow-runner-")
-            .tempdir()
-            .map_err(io)?;
-        let dir: PathBuf = tmp.path().canonicalize().map_err(io)?;
-        let config = json!({
-            "name": "tamma-brain-lite-local",
-            "main": main,
-            "compatibility_date": "2026-11-01",
-            "workers_dev": false,
-            "durable_objects": {"bindings": [{"name": "SEATS", "class_name": "SeatObject"}]},
-            "migrations": [{"tag": "v1", "new_sqlite_classes": ["SeatObject"]}],
-            "r2_buckets": [{"binding": "PACKS", "bucket_name": BUCKET}],
-            "vars": vars,
-        });
-        fs::write(dir.join("wrangler.json"), config.to_string()).map_err(io)?;
-        let common = [
-            "--local",
-            "--persist-to",
-            "state",
-            "--config",
-            "wrangler.json",
-        ];
-
-        // One at a time: two wranglers cannot open the same local R2.
-        for (i, (key, bytes)) in objects.iter().enumerate() {
-            let file = format!("object-{i}");
-            fs::write(dir.join(&file), bytes).map_err(io)?;
-            let mut c = Command::new(program);
-            offline(&mut c, &dir);
-            let out = c
-                .args(first)
-                .args(["r2", "object", "put", &format!("{BUCKET}/{key}")])
-                .args(["--file", &file])
-                .args(common)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("{program}: {e}"))?;
-            if !out.status.success() {
-                let text = [out.stdout, out.stderr].concat();
-                let text = String::from_utf8_lossy(&text);
-                return Err(format!("could not store the pack locally:\n{text}"));
-            }
+        if words.is_empty() {
+            return Err("--wrangler is empty".into());
         }
-
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .map_err(io)?
             .port()
             .to_string();
+        let mut private = tempfile::Builder::new();
+        private.prefix("tamma-flow-runner-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            private.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let tmp = private.tempdir().map_err(io)?;
+        let dir: PathBuf = tmp.path().canonicalize().map_err(io)?;
+
+        // The supervisor comes first: from here on it cleans up.
         let mut c = Command::new("sh");
         offline(&mut c, &dir);
         c.args(["-c", SUPERVISOR, "sh"])
             .arg(&dir)
-            .arg(program)
-            .args(first)
-            .args(["dev", "--ip", "127.0.0.1", "--port", &port])
-            .args(common)
+            .arg(&port)
+            .args(words)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -297,20 +387,71 @@ impl Workerd {
             c.process_group(0);
         }
         let child = c.spawn().map_err(io)?;
-        // The supervisor deletes the directory from here on.
         let _ = tmp.keep();
-        let gateway = Self {
+        let mut gateway = Self {
             child,
             dir,
+            secrets: Vec::new(),
             base: format!("http://127.0.0.1:{port}"),
             http: reqwest::blocking::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|e| e.to_string())?,
         };
+        gateway.prepare(&main, vars, objects).map_err(io)?;
         gateway.wait_ready()?;
         Ok(gateway)
+    }
+
+    /// Write what wrangler needs, then let the supervisor go on.
+    fn prepare(
+        &mut self,
+        main: &Path,
+        vars: &Value,
+        objects: &[(String, Vec<u8>)],
+    ) -> std::io::Result<()> {
+        let mut plain = vars.clone();
+        let mut secret = String::new();
+        for name in SECRETS {
+            let v = plain.as_object_mut().and_then(|o| o.remove(*name));
+            let v = v.as_ref().and_then(Value::as_str).unwrap_or_default();
+            secret.push_str(&format!("{name}=\"{v}\"\n"));
+            // Without the key id, which is no secret.
+            let key = v.rsplit(':').next().unwrap_or_default();
+            self.secrets.push(key.to_string());
+        }
+        let config = json!({
+            "name": "tamma-brain-lite-local",
+            "main": main,
+            "compatibility_date": "2026-11-01",
+            "workers_dev": false,
+            "durable_objects": {"bindings": [{"name": "SEATS", "class_name": "SeatObject"}]},
+            "migrations": [{"tag": "v1", "new_sqlite_classes": ["SeatObject"]}],
+            "r2_buckets": [{"binding": "PACKS", "bucket_name": BUCKET}],
+            "vars": plain,
+        });
+        let mut list = String::new();
+        for (i, (key, bytes)) in objects.iter().enumerate() {
+            let file = format!("object-{i}");
+            write_private(&self.dir.join(&file), bytes)?;
+            list.push_str(&format!("{file} {BUCKET}/{key}\n"));
+        }
+        write_private(&self.dir.join("objects"), list.as_bytes())?;
+        write_private(&self.dir.join(".dev.vars"), secret.as_bytes())?;
+        write_private(
+            &self.dir.join("wrangler.json"),
+            config.to_string().as_bytes(),
+        )?;
+        let mut home = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut home, 0o700);
+        home.create(self.dir.join("home"))?;
+        match &mut self.child.stdin {
+            Some(i) => i.write_all(b"go\n"),
+            None => Ok(()),
+        }
     }
 
     /// The end of what the Worker and wrangler wrote.
@@ -320,7 +461,10 @@ impl Workerd {
         let text = fs::read(self.dir.join("wrangler.log")).unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
         let lines: Vec<&str> = text.lines().collect();
-        lines[lines.len().saturating_sub(40)..].join("\n")
+        redact(
+            &lines[lines.len().saturating_sub(40)..].join("\n"),
+            &self.secrets,
+        )
     }
 
     fn wait_ready(&self) -> Result<(), String> {
@@ -330,7 +474,7 @@ impl Workerd {
             if self.http.get(url).send().is_ok_and(|r| r.status() == 200) {
                 return Ok(());
             }
-            if Instant::now() > until {
+            if Instant::now() > until || self.dir.join("stopped").exists() {
                 return Err(format!("the local gateway did not start:\n{}", self.log()));
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -369,5 +513,62 @@ impl Drop for Workerd {
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_and_the_starts_of_them_are_hidden() {
+        let key = "abcdefghijklmnopqrstuvwxyz".to_string();
+        let text = format!("A={key} B=abcdefghijkl... C=abcdefg other");
+        assert_eq!(
+            redact(&text, &[key]),
+            "A=[hidden] B=[hidden]... C=abcdefg other"
+        );
+    }
+
+    #[test]
+    fn nothing_of_an_account_is_passed_on() {
+        for name in [
+            "CLOUDFLARE_API_TOKEN",
+            "CF_API_KEY",
+            "WRANGLER_CF_AUTHORIZATION_TOKEN",
+            "WRANGLER_HOME",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "NODE_OPTIONS",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(!keeps(name), "{name}");
+        }
+        assert!(keeps("PATH") && keeps("npm_config_cache"));
+    }
+
+    #[test]
+    fn a_missing_another_or_an_old_worker_build_is_refused() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let home = tmp.path().join("tamma-brain-lite-worker");
+        let build = home.join("build");
+        let core = tmp.path().join("tamma-brain-core/src");
+        fs::create_dir_all(&build).expect("dir");
+        fs::create_dir_all(&core).expect("dir");
+        let refused = || built_worker(&build).expect_err("refused");
+        assert!(refused().contains("not found"));
+        fs::write(build.join("index.js"), "").expect("write");
+        let about = |v: &str| json!({"version": v}).to_string();
+        fs::write(build.join("package.json"), about("0.0.1")).expect("write");
+        assert!(refused().contains("is version 0.0.1"));
+        fs::write(build.join("package.json"), about(GATEWAY_VERSION)).expect("write");
+        fs::write(core.join("lib.rs"), "").expect("write");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let f = fs::File::options().write(true).open(core.join("lib.rs"));
+        f.expect("open").set_modified(later).expect("time");
+        // Away from its source there is nothing to compare it with.
+        assert!(built_worker(&build).is_ok());
+        fs::write(home.join("wrangler.toml"), "").expect("write");
+        assert!(refused().contains("older than its source (tamma-brain-core)"));
     }
 }

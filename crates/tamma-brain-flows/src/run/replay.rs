@@ -2,19 +2,86 @@
 //! went a different way.
 
 use serde_json::{json, Value};
-use tamma_brain_core::pack::{CompiledPack, CompiledStage, CompiledWorkflow, StageKind, Target};
+use tamma_brain_core::{
+    catalog::outcome,
+    engine::{checks_failed_target, choice_target},
+    pack::{CompiledPack, CompiledStage, CompiledWorkflow, StageKind, Target},
+};
 use tamma_brain_protocol::RunEvent;
 
 use super::{
-    script::{Script, StageEntry, WaitAnswer},
+    script::{exhausts, receipt_for, Script, StageEntry, WaitAnswer, ABORT, CANCEL},
     SCHEMA,
 };
 
-/// One run's events, as the gateway recorded them.
-#[derive(Debug, Clone)]
+/// The trail entry for a stage's outcome. Only the runner knows it: the
+/// gateway's events say where the run went next, not why.
+const STAGE_OUTCOME: &str = "stage.outcome";
+
+/// What one run did.
+#[derive(Debug, Default, Clone)]
 pub struct RecordedRun {
     pub flow_id: String,
+    /// The gateway's events.
     pub events: Vec<RunEvent>,
+    /// What is compared, with the `seq` of the event it is or follows.
+    trail: Vec<(u32, Value)>,
+}
+
+impl RecordedRun {
+    pub fn new(flow_id: &str) -> Self {
+        Self {
+            flow_id: flow_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn push_event(&mut self, ev: RunEvent) {
+        self.trail.push((ev.seq, comparable(&ev)));
+        self.events.push(ev);
+    }
+
+    pub fn push_outcome(&mut self, stage: &str, outcome: &str) {
+        let seq = self.events.last().map_or(0, |e| e.seq);
+        let v = json!({"kind": STAGE_OUTCOME, "stage_id": stage, "outcome": outcome});
+        self.trail.push((seq, v));
+    }
+
+    fn finished(&self) -> bool {
+        self.events.last().is_some_and(|e| e.kind == "run.finished")
+    }
+
+    /// Whether these are a run's events from its first one on. The gateway
+    /// keeps only the newest of a long run, and can be asked for a later part.
+    fn check(&self) -> Result<(), String> {
+        for (i, ev) in self.events.iter().enumerate() {
+            if ev.seq as usize != i + 1 {
+                return Err(format!(
+                    "the recording is not a run's whole history: event {} has seq {}",
+                    i + 1,
+                    ev.seq
+                ));
+            }
+        }
+        let first = self
+            .events
+            .first()
+            .ok_or("the recording has no run events")?;
+        if first.kind != "run.started" {
+            return Err("the recording does not begin with run.started".into());
+        }
+        let pin = |e: &RunEvent| {
+            (
+                e.flow_id.clone(),
+                e.flow_version.clone(),
+                e.pack_version.clone(),
+            )
+        };
+        if self.events.iter().any(|e| pin(e) != pin(first)) {
+            return Err("the recording mixes runs of different flows or versions".into());
+        }
+        Ok(())
+    }
 }
 
 /// A recording: the root run first, then its children in order.
@@ -23,9 +90,17 @@ pub struct Recording {
     pub runs: Vec<RecordedRun>,
     /// `pack_id@version` the run was pinned to.
     pub pack_version: Option<String>,
-    /// The receipts sent, when the recording is this runner's own output. The
+    /// The answers given, when the recording is this runner's own output. The
     /// gateway's events do not hold them.
     script: Option<Script>,
+}
+
+/// Answers worked out of a recording.
+pub struct Answers {
+    pub script: Script,
+    /// Steps the events do not settle, as `(stage, seq)`: more than one
+    /// outcome, or none, leads where the run went.
+    pub unsure: Vec<(String, u32)>,
 }
 
 impl Recording {
@@ -52,26 +127,25 @@ impl Recording {
         } else {
             Self::from_gateway(lines)?
         };
-        if rec.runs.first().map_or(true, |r| r.events.is_empty()) {
+        if rec.runs.is_empty() {
             return Err("the recording has no run events".into());
         }
+        rec.runs.iter().try_for_each(RecordedRun::check)?;
         Ok(rec)
     }
 
     fn from_gateway(lines: Vec<Value>) -> Result<Self, String> {
-        let events = lines
-            .into_iter()
-            .map(|l| serde_json::from_value::<RunEvent>(l).map_err(|e| format!("events: {e}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let first = events.first();
-        Ok(Self {
-            pack_version: first.and_then(|e| e.pack_version.clone()),
-            runs: vec![RecordedRun {
-                flow_id: first.and_then(|e| e.flow_id.clone()).unwrap_or_default(),
-                events,
-            }],
-            script: None,
-        })
+        let mut rec = Self::default();
+        for l in lines {
+            let ev: RunEvent = serde_json::from_value(l).map_err(|e| format!("events: {e}"))?;
+            if rec.runs.is_empty() {
+                rec.pack_version = ev.pack_version.clone();
+                let flow = ev.flow_id.clone().unwrap_or_default();
+                rec.runs.push(RecordedRun::new(&flow));
+            }
+            rec.runs[0].push_event(ev);
+        }
+        Ok(rec)
     }
 
     fn from_runner(lines: &[Value]) -> Result<Self, String> {
@@ -84,32 +158,43 @@ impl Recording {
             }
             let text = |k: &str| l[k].as_str().unwrap_or_default().to_string();
             let (flow, stage, run) = (text("flow_id"), text("stage_id"), text("run_id"));
-            match l["type"].as_str().unwrap_or_default() {
+            let kind = l["type"].as_str().unwrap_or_default();
+            if kind == "run.started" {
+                if !ids.is_empty() && l["parent_run_id"].is_null() {
+                    return Err("the recording holds more than one run; split it".into());
+                }
+                ids.push(run.clone());
+                rec.runs.push(RecordedRun::new(&flow));
+            }
+            let at = ids.iter().position(|x| *x == run);
+            let i = match (kind, at) {
+                ("engine.event" | "stage.finished" | "wait.answered", Some(i)) => i,
+                ("engine.event" | "stage.finished" | "wait.answered", None) => {
+                    return Err("the recording does not begin with run.started".into());
+                }
+                _ => continue,
+            };
+            match kind {
                 "engine.event" => {
                     let ev: RunEvent = serde_json::from_value(l["event"].clone())
                         .map_err(|e| format!("events: {e}"))?;
                     if rec.pack_version.is_none() {
                         rec.pack_version = ev.pack_version.clone();
                     }
-                    let i = ids.iter().position(|x| *x == run).unwrap_or_else(|| {
-                        ids.push(run);
-                        rec.runs.push(RecordedRun {
-                            flow_id: flow,
-                            events: Vec::new(),
-                        });
-                        ids.len() - 1
-                    });
-                    rec.runs[i].events.push(ev);
+                    rec.runs[i].push_event(ev);
                 }
-                "stage.finished" if l["outcome"] == "cancel" => {
-                    script.push_stage(&flow, &stage, StageEntry::Outcome("cancel".into()));
+                "stage.finished" => {
+                    let o = text("outcome");
+                    rec.runs[i].push_outcome(&stage, &o);
+                    if o == CANCEL || o == ABORT {
+                        script.push_stage(&flow, &stage, StageEntry::Outcome(o));
+                    } else if l["receipt"].is_object() {
+                        let r = serde_json::from_value(l["receipt"].clone())
+                            .map_err(|e| format!("events: receipt: {e}"))?;
+                        script.push_stage(&flow, &stage, StageEntry::Receipt(Box::new(r)));
+                    }
                 }
-                "stage.finished" if l["receipt"].is_object() => {
-                    let r = serde_json::from_value(l["receipt"].clone())
-                        .map_err(|e| format!("events: receipt: {e}"))?;
-                    script.push_stage(&flow, &stage, StageEntry::Receipt(Box::new(r)));
-                }
-                "wait.answered" => script.push_wait(
+                _ => script.push_wait(
                     &flow,
                     &stage,
                     WaitAnswer {
@@ -117,147 +202,253 @@ impl Recording {
                         answer: l["answer"].as_str().map(String::from),
                     },
                 ),
-                _ => {}
             }
         }
         rec.script = Some(script);
         Ok(rec)
     }
 
+    /// Whether this is a gateway's log: one run, without its receipts.
+    pub fn from_events(&self) -> bool {
+        self.script.is_none()
+    }
+
+    /// Name the flow of a recording older than `flow_id` on events.
+    pub fn name_flow(&mut self, flow: &str) {
+        let root = &mut self.runs[0];
+        if root.flow_id.is_empty() {
+            root.flow_id = flow.into();
+        }
+    }
+
     /// The answers that lead a run of `recorded` (the version the recording is
     /// from) the way the recording went.
-    pub fn script(&self, recorded: &CompiledPack) -> Script {
-        if let Some(s) = &self.script {
-            return s.clone();
-        }
-        let mut out = Script::default();
-        for run in &self.runs {
-            if let Some(wf) = recorded.workflows.get(&run.flow_id) {
-                infer(run, wf, &mut out);
+    pub fn answers(&self, recorded: &CompiledPack) -> Answers {
+        let mut out = Answers {
+            script: self.script.clone().unwrap_or_default(),
+            unsure: Vec::new(),
+        };
+        if self.from_events() {
+            let root = &self.runs[0];
+            if let Some(wf) = recorded.workflows.get(&root.flow_id) {
+                Inference::new(wf, &root.flow_id, &mut out).run(&root.events);
             }
         }
         out
     }
 }
 
-/// Whether answering `choice` routes the run on at once (otherwise the same
-/// stage is done again).
-fn choice_moves_on(reason: &str, choice: &str) -> bool {
-    matches!(
-        (reason, choice),
-        ("action_needs_approval", "deny")
-            | (_, "use_fallback")
-            | ("done_checks_failed", "repair")
-            | ("review_approval_unknown", "approve" | "request_changes")
-    )
+/// What an attempt led to.
+enum Led<'a> {
+    To(&'a str),
+    /// A wait, with its reason.
+    Waiting(&'a str),
+    /// The same stage again.
+    Again,
+    Ended(&'a RunEvent),
+    /// The recording stops here.
+    Unknown,
 }
 
-/// The outcome that sends `stage` to `to`.
-fn outcome_to(wf: &CompiledWorkflow, stage: &CompiledStage, to: &str) -> Option<&'static str> {
-    let goes = |t: Target| matches!(t, Target::Goto(i) if wf.stages[i as usize].stage_id == to);
-    let checks = stage.kind == StageKind::Deliver
-        && wf
-            .stages
-            .iter()
-            .take_while(|s| s.stage_id != stage.stage_id)
-            .filter(|s| s.kind == StageKind::Verify)
-            .last()
-            .is_some_and(|s| goes(s.on_fail));
-    [
-        ("pass", goes(stage.on_pass)),
-        ("revise", stage.on_revise.is_some_and(goes)),
-        ("fail", goes(stage.on_fail)),
-        ("denied", goes(stage.on_denied)),
-        ("checks_failed", checks),
-        ("exhausted", goes(stage.on_exhausted)),
-    ]
-    .into_iter()
-    .find_map(|(o, yes)| yes.then_some(o))
+/// Works the answers out of a gateway's events. Attempts that were retried at
+/// the same stage leave an event only when they reported an action.
+struct Inference<'a> {
+    wf: &'a CompiledWorkflow,
+    flow: &'a str,
+    out: &'a mut Answers,
+    /// The stage the run is at, if it has yet to be answered.
+    at: Option<String>,
+    /// The action the pending attempt reported, as `(key, outcome)`.
+    action: Option<(String, String)>,
+    /// The reason of the wait the run is in.
+    waiting: Option<String>,
 }
 
-/// Work the answers out of the events. Attempts that were retried at the same
-/// stage leave no event, so they are not replayed.
-fn infer(run: &RecordedRun, wf: &CompiledWorkflow, out: &mut Script) {
-    let stage_of = |id: &str| wf.stages.iter().find(|s| s.stage_id == id);
-    let mut push = |stage: &str, outcome: &str| {
-        // Children are runs of their own.
-        if stage_of(stage).is_some_and(|s| s.kind != StageKind::Fanout) {
-            let e = StageEntry::Outcome(outcome.into());
-            out.push_stage(&run.flow_id, stage, e);
-        }
-    };
-    let mut waits = Vec::new();
-    let mut at = String::new();
-    let mut reason = String::new();
-    // The current stage's answer is already known: the next event follows it.
-    let mut answered = false;
-    for ev in &run.events {
-        let stage = ev.stage_id.clone().unwrap_or_default();
-        match ev.kind.as_str() {
-            "run.started" => at = stage,
-            "action.outcome" => {
-                let o = match ev.action_outcome.as_deref() {
-                    Some("needs_approval") => "needs_approval",
-                    Some("denied") => "denied",
-                    _ => "pass",
-                };
-                push(&stage, o);
-                answered = true;
-            }
-            "stage.changed" => {
-                let to = ev.to_stage.clone().unwrap_or_default();
-                if let (false, Some(s)) = (answered, stage_of(&at)) {
-                    if let Some(o) = outcome_to(wf, s, &to) {
-                        push(&at, o);
-                    }
-                }
-                answered = false;
-                at = to;
-            }
-            "run.awaiting_human" => {
-                reason = ev.reason_code.clone().unwrap_or_default();
-                if !answered {
-                    let revises = stage_of(&stage).is_some_and(|s| s.on_revise.is_some());
-                    let o = match reason.as_str() {
-                        "blocked" => "blocked",
-                        "review_approval_unknown" => "review_approval_unknown",
-                        "action_needs_approval" => "needs_approval",
-                        "done_checks_failed" => "checks_failed",
-                        "retries_exhausted" => "exhausted",
-                        _ if revises => "revise",
-                        _ => "fail",
-                    };
-                    push(&stage, o);
-                }
-                at = stage;
-                answered = false;
-            }
-            "run.resumed" => {
-                let Some(choice) = ev.choice.clone() else {
-                    continue;
-                };
-                answered = choice == "abort" || choice_moves_on(&reason, &choice);
-                waits.push((at.clone(), choice));
-            }
-            "run.finished" if !answered => {
-                let o = match (ev.outcome.as_deref(), ev.reason_code.as_deref()) {
-                    (Some("succeeded"), _) => "pass",
-                    (Some("halted"), Some("cancelled")) => "cancel",
-                    (Some("not_delivered"), _) => "denied",
-                    _ => "fail",
-                };
-                push(&at, o);
-            }
-            _ => {}
+impl<'a> Inference<'a> {
+    fn new(wf: &'a CompiledWorkflow, flow: &'a str, out: &'a mut Answers) -> Self {
+        Self {
+            wf,
+            flow,
+            out,
+            at: None,
+            action: None,
+            waiting: None,
         }
     }
-    for (stage, choice) in waits {
+
+    fn run(mut self, events: &[RunEvent]) {
+        for ev in events {
+            let stage = ev.stage_id.clone().unwrap_or_default();
+            match ev.kind.as_str() {
+                "run.started" => self.at = Some(stage),
+                "action.outcome" => {
+                    if self.action.is_some() {
+                        self.settle(Led::Again, ev.seq);
+                    }
+                    self.at = Some(stage);
+                    let text = |x: &Option<String>| x.clone().unwrap_or_default();
+                    self.action = Some((text(&ev.action_key), text(&ev.action_outcome)));
+                }
+                "stage.changed" => {
+                    let to = ev.to_stage.clone().unwrap_or_default();
+                    // The first one names the entry stage.
+                    if ev.from_stage.is_some() {
+                        self.settle(Led::To(&to), ev.seq);
+                    }
+                    self.at = Some(to);
+                }
+                "run.awaiting_human" => {
+                    let reason = ev.reason_code.clone().unwrap_or_default();
+                    self.settle(Led::Waiting(&reason), ev.seq);
+                    self.at = Some(stage);
+                    self.waiting = Some(reason);
+                }
+                "run.resumed" => self.resumed(ev),
+                "run.finished" => {
+                    let cancelled = ev.reason_code.as_deref() == Some("cancelled");
+                    if cancelled && self.waiting.is_some() {
+                        self.wait_answer(CANCEL);
+                    } else {
+                        if cancelled && self.action.is_some() {
+                            // That attempt was over: the run was trying again.
+                            let at = self.at.clone();
+                            self.settle(Led::Again, ev.seq);
+                            self.at = at;
+                        }
+                        self.settle(Led::Ended(ev), ev.seq);
+                    }
+                    self.at = None;
+                }
+                _ => {}
+            }
+        }
+        if self.action.is_some() {
+            self.settle(Led::Unknown, events.last().map_or(0, |e| e.seq));
+        }
+    }
+
+    fn wait_answer(&mut self, choice: &str) {
+        let stage = self.at.clone().unwrap_or_default();
         let a = WaitAnswer {
-            choice,
+            choice: choice.into(),
             answer: None,
         };
-        out.push_wait(&run.flow_id, &stage, a);
+        self.out.script.push_wait(self.flow, &stage, a);
     }
+
+    fn resumed(&mut self, ev: &RunEvent) {
+        // Without a choice a suspended run went on where it was.
+        let (Some(choice), Some(reason)) = (&ev.choice, self.waiting.take()) else {
+            return;
+        };
+        self.wait_answer(choice);
+        let at = self.at.as_deref().and_then(|s| self.index(s));
+        let moves = at.and_then(|i| choice_target(self.wf, i, &reason, choice));
+        if moves.is_some() || choice == "abort" {
+            // What follows comes from the choice, not from a receipt.
+            self.at = None;
+        }
+    }
+
+    fn index(&self, stage: &str) -> Option<u16> {
+        let i = self.wf.stages.iter().position(|s| s.stage_id == stage)?;
+        u16::try_from(i).ok()
+    }
+
+    /// Add the answer to the stage the run is at, knowing what it led to.
+    fn settle(&mut self, led: Led<'_>, seq: u32) {
+        let action = self.action.take();
+        let Some(i) = self.at.take().and_then(|s| self.index(&s)) else {
+            return;
+        };
+        let stage = &self.wf.stages[i as usize];
+        // Children are runs of their own.
+        if stage.kind == StageKind::Fanout {
+            return;
+        }
+        // What the reported action means when the attempt itself succeeded.
+        let reported = action.as_ref().map(|(_, o)| match o.as_str() {
+            "needs_approval" => outcome::NEEDS_APPROVAL,
+            "denied" => outcome::DENIED,
+            _ => outcome::PASS,
+        });
+        let could = match led {
+            Led::To(to) => outcomes_to(
+                self.wf,
+                i,
+                |t| matches!(t, Target::Goto(j) if self.wf.stages[j as usize].stage_id == to),
+            ),
+            Led::Waiting(reason) => match reason {
+                "action_needs_approval" => vec![outcome::NEEDS_APPROVAL],
+                "delivery_denied" => vec![outcome::DENIED],
+                "done_checks_failed" => vec![outcome::CHECKS_FAILED],
+                "retries_exhausted" => vec![outcome::EXHAUSTED],
+                "revision_requested" => vec![outcome::REVISE],
+                "stage_failed" => vec![outcome::FAIL],
+                "stage_passed" => vec![outcome::PASS],
+                "blocked" => vec![outcome::BLOCKED],
+                "review_approval_unknown" => vec![outcome::REVIEW_APPROVAL_UNKNOWN],
+                _ => vec![],
+            },
+            Led::Again => vec![outcome::FAIL],
+            Led::Ended(ev) => match (ev.outcome.as_deref(), ev.reason_code.as_deref()) {
+                (Some("halted"), Some("cancelled")) => vec![CANCEL],
+                (Some("succeeded"), _) => outcomes_to(self.wf, i, |t| t == Target::Complete)
+                    .into_iter()
+                    .filter(|o| *o != outcome::DENIED)
+                    .collect(),
+                (Some("not_delivered"), _) => vec![outcome::DENIED],
+                (Some("halted"), _) => outcomes_to(self.wf, i, |t| t == Target::Halt),
+                _ => vec![],
+            },
+            Led::Unknown => vec![],
+        };
+        // The reported action is the likeliest, where it fits.
+        let name = reported
+            .filter(|o| could.contains(o) || could.is_empty())
+            .or(could.first().copied());
+        if name.map_or(true, |n| could != [n]) {
+            self.out.unsure.push((stage.stage_id.clone(), seq));
+        }
+        let Some(name) = name else { return };
+        let entry = match action {
+            // Keep what was reported, also on an attempt that failed.
+            Some((key, o)) if name != outcome::EXHAUSTED && name != CANCEL => {
+                let mut v = json!(receipt_for(stage, name));
+                v["action_key"] = key.into();
+                v["action_outcome"] = o.into();
+                match serde_json::from_value(v) {
+                    Ok(r) => StageEntry::Receipt(Box::new(r)),
+                    Err(_) => StageEntry::Outcome(name.into()),
+                }
+            }
+            _ => StageEntry::Outcome(name.into()),
+        };
+        self.out
+            .script
+            .push_stage(self.flow, &stage.stage_id, entry);
+    }
+}
+
+/// The outcomes of a stage whose route `goes` where the run went.
+fn outcomes_to(wf: &CompiledWorkflow, i: u16, goes: impl Fn(Target) -> bool) -> Vec<&'static str> {
+    let stage: &CompiledStage = &wf.stages[i as usize];
+    let deliver = stage.kind == StageKind::Deliver;
+    let checks = checks_failed_target(wf, i).filter(|_| deliver);
+    [
+        (outcome::PASS, Some(stage.on_pass)),
+        (outcome::REVISE, stage.on_revise.filter(|_| !deliver)),
+        (outcome::FAIL, Some(stage.on_fail)),
+        (outcome::DENIED, deliver.then_some(stage.on_denied)),
+        (outcome::CHECKS_FAILED, checks),
+        (
+            outcome::EXHAUSTED,
+            exhausts(stage).then_some(stage.on_exhausted),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(o, t)| t.is_some_and(&goes).then_some(o))
+    .collect()
 }
 
 /// What of an event says where a run went (not when, or on which version).
@@ -291,42 +482,39 @@ pub struct Difference {
     pub event: Value,
 }
 
-/// Compare run by run. A recording that stops before its run finished is
-/// compared as far as it goes.
-pub fn compare(recorded: &[RecordedRun], replayed: &[RecordedRun]) -> Vec<Difference> {
-    let mut out = Vec::new();
-    let empty = Vec::new();
-    for run in 0..recorded.len().max(replayed.len()) {
-        let a = recorded.get(run).map_or(&empty, |r| &r.events);
-        let b = replayed.get(run).map_or(&empty, |r| &r.events);
-        // A gateway's log holds one run: its children are not differences.
-        if recorded.len() == 1 && run > 0 {
-            break;
-        }
-        let whole = a.last().is_some_and(|e| e.kind == "run.finished");
-        let mut d = diff(run, a, b);
-        // What the replay did after the recording stopped is no difference.
-        let mut left = b.iter().rev();
-        while !whole
-            && d.last().is_some_and(|x| {
-                x.only_in == "replayed" && left.next().is_some_and(|e| e.seq == x.seq)
-            })
-        {
-            d.pop();
-        }
-        out.extend(d);
-    }
-    out
+/// Compare run by run. A recording that stops before its root run finished is
+/// compared as far as it goes; a gateway's log says nothing about outcomes or
+/// children.
+pub fn compare(recorded: &Recording, replayed: &[RecordedRun]) -> Vec<Difference> {
+    let events_only = recorded.from_events();
+    let whole = recorded.runs[0].finished();
+    let none = RecordedRun::default();
+    let runs = if events_only {
+        1
+    } else {
+        recorded.runs.len().max(replayed.len())
+    };
+    let trail = |r: Option<&RecordedRun>| -> Vec<(u32, Value)> {
+        let all = r.unwrap_or(&none).trail.iter();
+        all.filter(|(_, v)| !events_only || v["kind"] != STAGE_OUTCOME)
+            .cloned()
+            .collect()
+    };
+    (0..runs)
+        .flat_map(|run| {
+            let a = trail(recorded.runs.get(run));
+            diff(run, &a, &trail(replayed.get(run)), whole)
+        })
+        .collect()
 }
 
 /// The longest common sequence is what the runs share; the rest differs.
-fn diff(run: usize, a: &[RunEvent], b: &[RunEvent]) -> Vec<Difference> {
-    let ka: Vec<Value> = a.iter().map(comparable).collect();
-    let kb: Vec<Value> = b.iter().map(comparable).collect();
+/// Unless the recording is `whole`, what the replay did after it is left out.
+fn diff(run: usize, a: &[(u32, Value)], b: &[(u32, Value)], whole: bool) -> Vec<Difference> {
     let mut len = vec![vec![0u32; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
-            len[i][j] = if ka[i] == kb[j] {
+            len[i][j] = if a[i].1 == b[j].1 {
                 len[i + 1][j + 1] + 1
             } else {
                 len[i + 1][j].max(len[i][j + 1])
@@ -335,18 +523,18 @@ fn diff(run: usize, a: &[RunEvent], b: &[RunEvent]) -> Vec<Difference> {
     }
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && ka[i] == kb[j] {
+    while i < a.len() || (j < b.len() && whole) {
+        if i < a.len() && j < b.len() && a[i].1 == b[j].1 {
             (i, j) = (i + 1, j + 1);
             continue;
         }
         let from_a = j == b.len() || (i < a.len() && len[i + 1][j] >= len[i][j + 1]);
-        let (only_in, seq, event) = if from_a {
+        let (only_in, (seq, event)) = if from_a {
             i += 1;
-            ("recorded", a[i - 1].seq, ka[i - 1].clone())
+            ("recorded", a[i - 1].clone())
         } else {
             j += 1;
-            ("replayed", b[j - 1].seq, kb[j - 1].clone())
+            ("replayed", b[j - 1].clone())
         };
         out.push(Difference {
             run,
@@ -360,57 +548,58 @@ fn diff(run: usize, a: &[RunEvent], b: &[RunEvent]) -> Vec<Difference> {
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use super::*;
 
-    fn run(kinds: &[(&str, &str)]) -> RecordedRun {
-        let ev = |(i, (kind, stage)): (usize, &(&str, &str))| {
-            serde_json::from_value(json!({
-                "seq": i + 1, "at_ms": i, "kind": kind, "stage_id": stage,
-                "flow_version": format!("1.0.{i}"),
-            }))
-            .expect("event")
-        };
-        RecordedRun {
-            flow_id: "f".into(),
-            events: kinds.iter().enumerate().map(ev).collect(),
-        }
+    fn run(kinds: &[(&str, &str)]) -> Recording {
+        let ev = |(i, (kind, stage)): (usize, &(&str, &str))| json!({"seq": i + 1, "at_ms": i, "kind": kind, "stage_id": stage});
+        let events: Vec<_> = kinds.iter().enumerate().map(ev).collect();
+        Recording::parse(&json!(events).to_string()).expect("recording")
     }
 
     #[test]
     fn runs_differ_only_where_they_went_another_way() {
-        let a = run(&[
-            ("run.started", "a"),
-            ("stage.changed", "b"),
-            ("stage.changed", "c"),
-            ("run.finished", "c"),
-        ]);
-        assert!(compare(from_ref(&a), from_ref(&a)).is_empty());
-        let b = run(&[
-            ("run.started", "a"),
-            ("stage.changed", "x"),
-            ("stage.changed", "c"),
-            ("run.finished", "c"),
-        ]);
-        let d = compare(from_ref(&a), from_ref(&b));
+        let way = |mid: &'static str| {
+            [
+                ("run.started", "a"),
+                ("stage.changed", mid),
+                ("stage.changed", "c"),
+                ("run.finished", "c"),
+            ]
+        };
+        let (a, b) = (run(&way("b")), run(&way("x")));
+        assert!(compare(&a, &a.runs).is_empty());
+        let d = compare(&a, &b.runs);
         let sides: Vec<_> = d.iter().map(|x| (x.only_in, x.seq)).collect();
         assert_eq!(sides, [("recorded", 2), ("replayed", 2)]);
 
         // A recording that stopped early: what follows is not a difference.
-        let cut = |r: &RecordedRun, n: usize| RecordedRun {
-            flow_id: r.flow_id.clone(),
-            events: r.events[..n].to_vec(),
-        };
-        assert!(compare(&[cut(&a, 2)], from_ref(&a)).is_empty());
-        let d = compare(&[cut(&a, 2)], &[b]);
-        assert!(d.iter().any(|x| x.only_in == "recorded" && x.seq == 2));
+        let cut = run(&way("b")[..2]);
+        assert!(compare(&cut, &a.runs).is_empty());
+        let d = compare(&cut, &b.runs);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].only_in, d[0].seq), ("recorded", 2));
     }
 
     #[test]
-    fn unreadable_recordings_are_refused() {
+    fn what_is_not_one_runs_whole_history_is_refused() {
         for bad in ["", "{}", "[]", "not json", r#"{"schema":"other.v1"}"#] {
             assert!(Recording::parse(bad).is_err(), "{bad:?}");
         }
+        let ev = |seq: u32, kind: &str, version: &str| json!({"seq": seq, "at_ms": 1, "kind": kind, "flow_version": version});
+        let start = || ev(1, "run.started", "1.0.0");
+        for (bad, why) in [
+            // Only the newest events of a long run, or a later part of it.
+            (json!([start(), ev(9, "stage.changed", "1.0.0")]), "whole"),
+            (json!([ev(2, "stage.changed", "1.0.0")]), "whole"),
+            (json!([start(), start()]), "whole"),
+            (json!([ev(1, "stage.changed", "1.0.0")]), "run.started"),
+            (json!([start(), ev(2, "stage.changed", "2.0.0")]), "mixes"),
+        ] {
+            let e = Recording::parse(&bad.to_string()).expect_err("refused");
+            assert!(e.contains(why), "{e}");
+        }
+        let line = json!({"schema": SCHEMA, "type": "run.started", "run_id": "r"});
+        let e = Recording::parse(&format!("{line}\n{line}")).expect_err("refused");
+        assert!(e.contains("more than one run"), "{e}");
     }
 }

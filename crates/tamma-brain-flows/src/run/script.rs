@@ -3,29 +3,20 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tamma_brain_core::{
-    engine::{Outcome, PREMERGE_FAILED},
-    pack::{CompiledPack, CompiledStage, StageKind},
+    catalog::{outcome, stage_outcomes},
+    engine::{has_non_terminal_retry_fallback, PREMERGE_FAILED},
+    pack::{CompiledPack, CompiledStage, StageKind, Target},
 };
 use tamma_brain_protocol::{AwaitHumanDirective, StepReceipt};
 
 pub const RECEIPTS_SCHEMA: &str = "tamma.flow-receipts.v1";
 
-/// Outcomes an entry may name. `exhausted` fails the stage until its retries
-/// are used up; `cancel` cancels the run there.
-pub const OUTCOMES: &[&str] = &[
-    "pass",
-    "fail",
-    "revise",
-    "blocked",
-    "exhausted",
-    "review_approval_unknown",
-    "needs_approval",
-    "denied",
-    "checks_failed",
-    "cancel",
-];
+/// Entries besides the catalog's outcomes: cancel this run (a child's parent
+/// goes on), or the whole run as the `abort` order does.
+pub const CANCEL: &str = "cancel";
+pub const ABORT: &str = "abort";
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +30,7 @@ pub enum StageEntry {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitAnswer {
+    /// An option's id, or `cancel` to cancel the run while it waits.
     pub choice: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
@@ -60,24 +52,31 @@ struct File {
 pub struct Script {
     stages: BTreeMap<String, VecDeque<StageEntry>>,
     waits: BTreeMap<String, VecDeque<WaitAnswer>>,
+    /// The key whose first entry is an `exhausted` in use: it stays until the
+    /// run leaves the stage.
+    holding: Option<String>,
 }
 
 /// The next step's answer.
 pub enum Answer {
     Receipt(Box<StepReceipt>),
     Cancel,
+    Abort,
 }
 
-fn take<T>(m: &mut BTreeMap<String, VecDeque<T>>, flow: &str, stage: &str) -> Option<T> {
+/// The key that answers `stage` of `flow` next.
+fn key_of<T>(m: &BTreeMap<String, VecDeque<T>>, flow: &str, stage: &str) -> Option<String> {
     let own = format!("{flow}/{stage}");
-    let found = m.get_mut(&own).and_then(VecDeque::pop_front);
-    found.or_else(|| m.get_mut(stage).and_then(VecDeque::pop_front))
+    [own, stage.to_string()]
+        .into_iter()
+        .find(|k| m.get(k).is_some_and(|q| !q.is_empty()))
 }
 
 impl Script {
     /// Read a receipts file written for `pack`: a name the pack does not have
     /// is a mistake, not something to skip.
     pub fn parse(text: &str, pack: &CompiledPack) -> Result<Self, String> {
+        let raw: Value = serde_json::from_str(text).map_err(|e| format!("receipts: {e}"))?;
         let f: File = serde_json::from_str(text).map_err(|e| format!("receipts: {e}"))?;
         if f.schema != RECEIPTS_SCHEMA {
             return Err(format!("receipts: schema must be {RECEIPTS_SCHEMA}"));
@@ -88,16 +87,29 @@ impl Script {
             }
         }
         for (key, entries) in &f.stages {
-            for e in entries {
-                let StageEntry::Outcome(o) = e else { continue };
-                if !stages_named(pack, key).iter().any(|s| applies(s, o)) {
-                    return Err(format!("receipts: {key} cannot have the outcome {o}"));
+            for (i, e) in entries.iter().enumerate() {
+                let named = stages_named(pack, key);
+                match e {
+                    StageEntry::Outcome(o) if !named.iter().any(|s| applies(s, o)) => {
+                        return Err(format!("receipts: {key} cannot have the outcome {o}"));
+                    }
+                    StageEntry::Receipt(_) if named.iter().all(|s| s.kind == StageKind::Fanout) => {
+                        return Err(format!("receipts: {key} is answered by its children"));
+                    }
+                    StageEntry::Receipt(r) => {
+                        let given = &raw["stages"][key][i]["receipt"];
+                        if let Some(field) = ignored_field(given, &json!(r)) {
+                            return Err(format!("receipts: {key}: unknown field {field}"));
+                        }
+                    }
+                    StageEntry::Outcome(_) => {}
                 }
             }
         }
         Ok(Self {
             stages: f.stages,
             waits: f.waits,
+            holding: None,
         })
     }
 
@@ -113,24 +125,30 @@ impl Script {
 
     /// The scripted answer for this visit, if there is one.
     pub fn step(&mut self, flow: &str, stage: &CompiledStage) -> Option<Answer> {
-        match take(&mut self.stages, flow, &stage.stage_id)? {
-            StageEntry::Receipt(r) => Some(Answer::Receipt(r)),
-            StageEntry::Outcome(o) if o == "cancel" => Some(Answer::Cancel),
-            StageEntry::Outcome(o) => {
-                if o == "exhausted" {
-                    let key = format!("{flow}/{}", stage.stage_id);
-                    let q = self.stages.entry(key).or_default();
-                    for _ in 0..stage.max_retries {
-                        q.push_front(StageEntry::Outcome("fail".into()));
-                    }
-                }
-                Some(Answer::Receipt(Box::new(receipt_for(stage, &o))))
-            }
+        let key = key_of(&self.stages, flow, &stage.stage_id)?;
+        let q = self.stages.get_mut(&key)?;
+        if q.front() == Some(&StageEntry::Outcome(outcome::EXHAUSTED.into())) {
+            self.holding = Some(key);
+            return Some(Answer::Receipt(Box::new(receipt_for(stage, outcome::FAIL))));
+        }
+        Some(match q.pop_front()? {
+            StageEntry::Receipt(r) => Answer::Receipt(r),
+            StageEntry::Outcome(o) if o == CANCEL => Answer::Cancel,
+            StageEntry::Outcome(o) if o == ABORT => Answer::Abort,
+            StageEntry::Outcome(o) => Answer::Receipt(Box::new(receipt_for(stage, &o))),
+        })
+    }
+
+    /// The run went on from the stage it was at: an `exhausted` there is done.
+    pub fn left_stage(&mut self) {
+        if let Some(q) = self.holding.take().and_then(|k| self.stages.get_mut(&k)) {
+            q.pop_front();
         }
     }
 
     pub fn wait(&mut self, flow: &str, stage: &str) -> Option<WaitAnswer> {
-        take(&mut self.waits, flow, stage)
+        let key = key_of(&self.waits, flow, stage)?;
+        self.waits.get_mut(&key)?.pop_front()
     }
 
     /// Entries no step or wait asked for, as `(kind, key, count)`.
@@ -159,38 +177,55 @@ pub fn stages_named<'a>(pack: &'a CompiledPack, key: &str) -> Vec<&'a CompiledSt
         .collect()
 }
 
-fn applies(stage: &CompiledStage, outcome: &str) -> bool {
-    match outcome {
-        "cancel" => true,
-        "pass" | "fail" | "blocked" | "revise" | "exhausted" => stage.kind != StageKind::Fanout,
-        "review_approval_unknown" => stage.kind == StageKind::Review,
-        "needs_approval" | "denied" | "checks_failed" => stage.kind == StageKind::Deliver,
-        _ => false,
-    }
-}
-
-/// The catalog's name of an outcome.
-pub fn outcome_name(o: Outcome) -> &'static str {
+/// Whether an entry naming `o` can be used at `stage`.
+fn applies(stage: &CompiledStage, o: &str) -> bool {
     match o {
-        Outcome::Pass => "pass",
-        Outcome::Fail => "fail",
-        Outcome::Revise => "revise",
-        Outcome::Blocked => "blocked",
-        Outcome::ReviewApprovalUnknown => "review_approval_unknown",
-        Outcome::ActionNeedsApproval => "needs_approval",
-        Outcome::DeliveryDenied => "denied",
-        Outcome::ChecksFailed => "checks_failed",
+        CANCEL | ABORT => true,
+        // Its children decide.
+        _ if stage.kind == StageKind::Fanout => false,
+        outcome::EXHAUSTED => exhausts(stage),
+        _ => stage_outcomes(stage.kind).contains(&o),
     }
 }
 
-/// A receipt the engine classifies as `outcome` at `stage`.
-pub fn receipt_for(stage: &CompiledStage, outcome: &str) -> StepReceipt {
+/// Whether failing `stage` again and again ends by `on_exhausted`.
+pub fn exhausts(stage: &CompiledStage) -> bool {
+    stage.on_fail == Target::Retry && has_non_terminal_retry_fallback(stage, true)
+}
+
+/// The first field of `given` that reading it as a receipt lost: a misspelt
+/// one would otherwise change the run without a word.
+fn ignored_field(given: &Value, read: &Value) -> Option<String> {
+    match (given, read) {
+        (Value::Object(g), Value::Object(r)) => g.iter().find_map(|(k, v)| match r.get(k) {
+            Some(x) => ignored_field(v, x).map(|f| format!("{k}.{f}")),
+            // Left out when written again, because it says nothing.
+            None if known_optional(k) && (v.is_null() || *v == json!([])) => None,
+            None => Some(k.clone()),
+        }),
+        (Value::Array(g), Value::Array(r)) => {
+            g.iter().zip(r).find_map(|(g, r)| ignored_field(g, r))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the receipt schema has `field` at its top level.
+fn known_optional(field: &str) -> bool {
+    let mut v = json!({"status": "succeeded"});
+    v[field] = json!(0);
+    // A field it has is read, and none of them is a number.
+    serde_json::from_value::<StepReceipt>(v).is_err()
+}
+
+/// A receipt the engine classifies as `name` at `stage`.
+pub fn receipt_for(stage: &CompiledStage, name: &str) -> StepReceipt {
     let action = stage.delivery_action.map(|a| a.action_key());
-    let mut v = match outcome {
-        "fail" | "exhausted" => json!({"status": "failed"}),
-        "revise" => json!({"status": "needs_revision"}),
-        "blocked" => json!({"status": "blocked"}),
-        "checks_failed" => json!({"status": "failed", "notes": PREMERGE_FAILED}),
+    let mut v = match name {
+        outcome::FAIL => json!({"status": "failed"}),
+        outcome::REVISE => json!({"status": "needs_revision"}),
+        outcome::BLOCKED => json!({"status": "blocked"}),
+        outcome::CHECKS_FAILED => json!({"status": "failed", "notes": PREMERGE_FAILED}),
         _ => json!({"status": "succeeded"}),
     };
     if v["status"] == "succeeded" {
@@ -204,14 +239,14 @@ pub fn receipt_for(stage: &CompiledStage, outcome: &str) -> StepReceipt {
         v["documents"] = docs.collect();
         v["tests_passed"] = true.into();
         v["lint_passed"] = true.into();
-        if outcome != "review_approval_unknown" {
+        if name != outcome::REVIEW_APPROVAL_UNKNOWN {
             v["review_approved"] = true.into();
         }
         if let Some(a) = action {
             v["action_key"] = a.into();
-            v["action_outcome"] = match outcome {
-                "needs_approval" => "needs_approval",
-                "denied" => "denied",
+            v["action_outcome"] = match name {
+                outcome::NEEDS_APPROVAL => "needs_approval",
+                outcome::DENIED => "denied",
                 _ => "done",
             }
             .into();
@@ -237,7 +272,7 @@ pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
 
 #[cfg(test)]
 mod tests {
-    use tamma_brain_core::{engine::classify, pack::REFERENCE_PACK_JSON};
+    use tamma_brain_core::{catalog::outcome_name, engine::classify, pack::REFERENCE_PACK_JSON};
 
     use super::*;
 
@@ -245,77 +280,103 @@ mod tests {
         CompiledPack::compile(REFERENCE_PACK_JSON, &|_| None).expect("pack")
     }
 
+    fn named<'a>(p: &'a CompiledPack, stage: &str) -> &'a CompiledStage {
+        stages_named(p, stage)[0]
+    }
+
     #[test]
     fn every_outcome_has_a_receipt_the_engine_reads_as_that_outcome() {
         let p = pack();
         let mut seen = std::collections::BTreeSet::new();
         for s in p.workflows.values().flat_map(|w| &w.stages) {
-            for o in OUTCOMES.iter().filter(|o| applies(s, o)) {
-                let want = match *o {
-                    "cancel" => continue,
-                    "exhausted" => "fail",
-                    "revise" if s.on_revise.is_none() => "fail",
+            for o in stage_outcomes(s.kind) {
+                let want = match o {
+                    outcome::EXHAUSTED => continue,
+                    outcome::REVISE if s.on_revise.is_none() => outcome::FAIL,
                     o => o,
                 };
-                let got = outcome_name(classify(s, &receipt_for(s, o), true));
+                assert!(applies(s, o));
+                let got = outcome_name(&classify(s, &receipt_for(s, o), true));
                 assert_eq!(got, want, "{} {o}", s.stage_id);
-                seen.insert(*o);
+                seen.insert(o);
             }
         }
-        assert_eq!(seen.len(), OUTCOMES.len() - 1, "{seen:?}");
+        assert_eq!(seen.len(), 8, "{seen:?}");
+    }
+
+    fn parse(stages: Value) -> Result<Script, String> {
+        let f = json!({"schema": RECEIPTS_SCHEMA, "stages": stages});
+        Script::parse(&f.to_string(), &pack())
     }
 
     #[test]
     fn entries_are_used_in_order_and_a_playbooks_own_come_first() {
         let p = pack();
-        let text = json!({
-            "schema": RECEIPTS_SCHEMA,
-            "stages": {
-                "verify": [{"outcome": "fail"}],
-                "issue-to-pr/verify": [{"outcome": "pass"}],
-                "push": [{"outcome": "exhausted"}]
-            },
-            "waits": {"push": [{"choice": "abort"}]}
-        });
-        let mut s = Script::parse(&text.to_string(), &p).expect("script");
-        let mut status = |stage: &str| {
-            let def = stages_named(&p, &format!("issue-to-pr/{stage}"))[0];
-            match s.step("issue-to-pr", def) {
-                Some(Answer::Receipt(r)) => outcome_name(classify(def, &r, true)),
-                Some(Answer::Cancel) => "cancel",
+        let mut s = parse(json!({
+            "verify": [{"outcome": "fail"}],
+            "issue-to-pr/verify": [{"outcome": "pass"}],
+            "push": [{"outcome": "fail"}, {"outcome": "exhausted"}, {"outcome": "denied"}]
+        }))
+        .expect("script");
+        let mut next = |stage: &str, left: bool| {
+            let def = named(&p, &format!("issue-to-pr/{stage}"));
+            let got = match s.step("issue-to-pr", def) {
+                Some(Answer::Receipt(r)) => outcome_name(&classify(def, &r, true)),
+                Some(_) => "cancel",
                 None => "-",
+            };
+            if left {
+                s.left_stage();
             }
+            got
         };
-        assert_eq!(
-            [status("verify"), status("verify"), status("verify")],
-            ["pass", "fail", "-"]
-        );
-        let retries = stages_named(&p, "issue-to-pr/push")[0].max_retries as usize;
-        let fails: Vec<_> = (0..retries + 2).map(|_| status("push")).collect();
-        assert_eq!(fails.iter().filter(|x| **x == "fail").count(), retries + 1);
-        assert_eq!(s.unused(), [("wait", "push".to_string(), 1)]);
+        let verify = [(); 3].map(|()| next("verify", true));
+        assert_eq!(verify, ["pass", "fail", "-"]);
+        // `exhausted` fails for as long as the stage is tried again.
+        let push = [false, false, false, true, true].map(|left| next("push", left));
+        assert_eq!(push, ["fail", "fail", "fail", "fail", "denied"]);
+        assert_eq!(s.unused(), []);
     }
 
     #[test]
     fn mistakes_in_a_receipts_file_are_refused() {
-        let p = pack();
         for (bad, why) in [
-            (json!({"schema": "other"}), "schema must be"),
+            (json!({"nope": []}), "no stage nope"),
+            (json!({"plan": [{"outcome": "denied"}]}), "cannot have"),
+            (json!({"plan": [{"outcome": "nonsense"}]}), "cannot have"),
+            // These never use their retries up: `plan` goes on trying, and
+            // `verify` goes to `repair` at once.
+            (json!({"plan": [{"outcome": "exhausted"}]}), "cannot have"),
+            (json!({"verify": [{"outcome": "exhausted"}]}), "cannot have"),
+            (json!({"push": [{"outcome": "revise"}]}), "cannot have"),
             (
-                json!({"schema": RECEIPTS_SCHEMA, "stages": {"nope": []}}),
-                "no stage nope",
+                json!({"verify": [{"receipt": {"status": "succeeded", "test_passed": true}}]}),
+                "unknown field test_passed",
             ),
             (
-                json!({"schema": RECEIPTS_SCHEMA, "stages": {"plan": [{"outcome": "denied"}]}}),
-                "cannot have",
+                json!({"verify": [{"receipt": {"status": "succeeded", "test_passed": null}}]}),
+                "unknown field test_passed",
             ),
             (
-                json!({"schema": RECEIPTS_SCHEMA, "stage": {}}),
-                "unknown field",
+                json!({"plan": [{"receipt": {"status": "succeeded", "documents": [
+                    {"kind": "plan", "sha256": "0".repeat(64), "byte_length": 1}
+                ]}}]}),
+                "byte_len",
             ),
         ] {
-            let e = Script::parse(&bad.to_string(), &p).expect_err("refused");
+            let e = parse(bad).expect_err("refused");
             assert!(e.contains(why), "{e}");
         }
+        for f in [
+            json!({"schema": "other"}),
+            json!({"schema": RECEIPTS_SCHEMA, "stage": {}}),
+        ] {
+            Script::parse(&f.to_string(), &pack()).expect_err("refused");
+        }
+        let ok = json!({"verify": [{"receipt": {
+            "status": "succeeded", "documents": [], "tests_passed": true,
+            "notes": null, "child_summaries": []
+        }}]});
+        parse(ok).expect("empty fields are fine");
     }
 }
