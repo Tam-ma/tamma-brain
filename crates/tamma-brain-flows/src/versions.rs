@@ -479,10 +479,11 @@ pub fn check(
                     "a changed workflow needs a new changelog note".into(),
                 ));
             }
-            match (ov, nwv) {
-                (Some(ov), Some(nwv)) => match nwv.bump_from(&ov) {
-                    Some(got) if got >= need => {}
-                    got => out.push(finding(
+            // A version that is not semver is reported above.
+            if let (Some(ov), Some(nwv)) = (ov, nwv) {
+                let got = nwv.bump_from(&ov);
+                if !got.is_some_and(|g| g >= need) {
+                    out.push(finding(
                         "bump-too-small",
                         &tag,
                         Some(id),
@@ -494,9 +495,8 @@ pub fn check(
                             reasons.join("; "),
                             got.map(bump_name).unwrap_or("none"),
                         ),
-                    )),
-                },
-                _ => {} // not-semver reported above
+                    ));
+                }
             }
         }
         for id in pp

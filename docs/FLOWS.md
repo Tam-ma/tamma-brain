@@ -55,3 +55,57 @@ cargo run -p tamma-brain-flows -- validate --json     # machine-readable issues
 Each issue has a `code` (`parse`, `schema` or `compile`), a JSON `pointer`
 where known, and a `message`. "Shipped" means the source packs and the pack
 inside every signed Lite bundle under `deploy/lite/r2/packs/`.
+
+## Versions
+
+Every playbook (workflow) is versioned `id@major.minor.patch`, and so is the
+pack that carries it (`reference@1.1.1`). The rules are the same for
+Desktop, Lite and Brain flows.
+
+- **Bump by contract.** Patch for a fix, minor for a compatible addition,
+  major for a contract change. The check derives the smallest bump a diff
+  needs:
+  - major: a stage removed, a stage's kind or role changed, the entry stage
+    changed, `min_protocol` raised, `child_only` set, a way the run could
+    end removed, a child playbook no longer spawned;
+  - minor: a stage added, a stage calling a new action, `min_protocol`
+    lowered, `child_only` cleared, a new way to end, a new child spawned;
+  - patch: any other change to behaviour or wording.
+
+  A changed workflow carries a new `changelog` note. A pack with no changed
+  workflow keeps its version.
+- **Published versions are immutable.** Each pack version lives in its own
+  file (`packs/<id>/pack-<version>.json`) and is never edited or removed.
+  Where a signed Lite bundle exists, the bundle is the record: the source
+  must match it. Every embedded version stays loadable, so runs pinned to
+  an older version finish on it (the newest is active, the rest draining).
+- **Runs pin their version.** The run token pins `pack_id@version` and the
+  workflow version; a run finishes on the version it started on.
+- **Calls pin a range.** In a new pack version every `spawn` names `version: "^1.2"` (also `~1.2`,
+  `=1.2.3`, `1.2.3`). The compiler checks the syntax and that the child in
+  the pack satisfies the range.
+- **A rollback is a new version.** Activating an older version than one
+  already published is refused (the registry and the Lite channel both
+  check it). Publish the old content again under a new version instead:
+
+  ```sh
+  cargo run -p tamma-brain-flows -- rollback --pack reference --to 1.1.0 \
+      --note "Roll back the turn-budget change" [--write]
+  ```
+
+  It moves each changed workflow from its newest published version by the
+  bump the rollback needs, and the pack by the largest of those.
+- **Events carry the flow.** Run events include `flow_id`, `flow_version`
+  and `pack_version` (engine 2). A child's `run.started` carries the
+  child's own flow.
+
+```sh
+cargo run -p tamma-brain-flows -- versions --base origin/main [--json]
+```
+
+CI runs this against the pull request's base (or the previous `main` on a
+push). Finding codes: `removed`, `mutated`, `duplicate`,
+`workflow-version-reused`, `not-semver`, `compile`, `older-than-published`,
+`range-missing`, `changelog-missing`, `needless-bump`, `bump-too-small`.
+`validate` also reports `bundle-source` when a source pack differs from its
+signed bundle.
