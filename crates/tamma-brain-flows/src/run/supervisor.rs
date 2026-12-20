@@ -108,6 +108,9 @@ fn at_home(c: &mut Command, dir: &Path) {
         .env("NO_COLOR", "1")
         .env("WRANGLER_SEND_METRICS", "false")
         .env("WRANGLER_HIDE_BANNER", "true")
+        // Miniflare would fetch the `request.cf` data from Cloudflare at start
+        // and wait for it offline; its built-in values do for local runs.
+        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
         .env("WRANGLER_LOG_PATH", dir.join("logs"));
 }
 

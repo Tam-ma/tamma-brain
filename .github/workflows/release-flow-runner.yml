@@ -62,6 +62,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       targets: ${{ steps.plan.outputs.targets }}
       skipped: ${{ steps.plan.outputs.skipped }}
+      bundled: ${{ steps.plan.outputs.bundled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -115,6 +116,12 @@ jobs:
           fi
           matrix=$(jq -c --arg s "$skipped" 'map(select(.target != $s))' <<<"$systems")
           targets=$(jq -r 'map(.target) | join(" ")' <<<"$matrix")
+          # Commits with wrangler/ in the runner get wrangler in the archive,
+          # and use it with no network.
+          bundled=false
+          if git cat-file -e "$sha:crates/tamma-brain-flows/wrangler/package-lock.json" 2>/dev/null; then
+            bundled=true
+          fi
           tag="flow-runner-${sha:0:7}"
           build=true
           if [ "$EVENT" != pull_request ] && have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
@@ -124,8 +131,8 @@ jobs:
             build=false
             echo "$tag exists"
           fi
-          printf 'sha=%s\ntag=%s\nbuild=%s\nmatrix=%s\ntargets=%s\nskipped=%s\n' \
-            "$sha" "$tag" "$build" "$matrix" "$targets" "$skipped" >>"$GITHUB_OUTPUT"
+          printf 'sha=%s\ntag=%s\nbuild=%s\nmatrix=%s\ntargets=%s\nskipped=%s\nbundled=%s\n' \
+            "$sha" "$tag" "$build" "$matrix" "$targets" "$skipped" "$bundled" >>"$GITHUB_OUTPUT"
 
   worker:
     name: Build the Lite Worker
@@ -190,6 +197,16 @@ jobs:
         with:
           name: lite-worker
           path: ${{ env.NAME }}/lite-worker
+      # From the lockfile, so every package is the one its checksum names. On
+      # each system for its own workerd and esbuild.
+      - name: Install the pinned wrangler
+        if: needs.plan.outputs.bundled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$NAME/wrangler"
+          cp crates/tamma-brain-flows/wrangler/package.json crates/tamma-brain-flows/wrangler/package-lock.json "$NAME/wrangler/"
+          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund)
+          test -f "$NAME/wrangler/node_modules/wrangler/bin/wrangler.js"
       - name: Pack
         env:
           SHA: ${{ needs.plan.outputs.sha }}
@@ -209,9 +226,13 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 7
+      # The release's wrangler is used with the network blocked: npm and
+      # wrangler may reach only this computer.
       # From the archive and outside the checkout, as its users have it.
       - name: Run a playbook with what was packed
         timeout-minutes: 10
+        env:
+          BUNDLED: ${{ needs.plan.outputs.bundled }}
         run: |
           set -euo pipefail
           pack="$PWD/crates/tamma-brain-core/tests/sample-packs/sample/1.1.1.json"
@@ -219,8 +240,38 @@ jobs:
           tar -xzf "dist/$NAME.tar.gz" -C "$out"
           if [ "$RUNNER_OS" = Windows ]; then pack=$(cygpath -m "$pack"); fi
           cd "$out"
-          "$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker" \
-            --definition "$pack" --workflow sample-main >run.jsonl || { tail -3 run.jsonl; exit 1; }
+          run=("$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker"
+            --definition "$pack" --workflow sample-main)
+          wrap=()
+          if [ "$BUNDLED" = true ]; then
+            test -f "$NAME/wrangler/node_modules/wrangler/bin/wrangler.js"
+            # Nowhere for npm to fetch from, on every system.
+            export NPM_CONFIG_REGISTRY=http://127.0.0.1:9/ HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9
+            case "$RUNNER_OS" in
+              Windows)
+                # Loopback is not filtered: only the way out is closed.
+                node=$(cygpath -w "$(command -v node)")
+                workerd=$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")
+                test -f "$workerd"
+                powershell -NoProfile -Command "
+                  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+                  New-NetFirewallRule -DisplayName 'flow runner: node' -Direction Outbound -Action Block -Program '$node' | Out-Null
+                  New-NetFirewallRule -DisplayName 'flow runner: workerd' -Direction Outbound -Action Block -Program '$workerd' | Out-Null" ;;
+              Linux)
+                # A network of its own with only loopback in it.
+                wrap=(unshare --user --map-root-user --net sh -c 'ip link set lo up && exec "$@"' sh) ;;
+              macOS)
+                printf '%s\n' '(version 1)' '(allow default)' '(deny network-outbound)' \
+                  '(allow network-outbound (remote ip "localhost:*"))' \
+                  '(allow network-outbound (remote unix-socket))' >"$out/offline.sb"
+                wrap=(sandbox-exec -f "$out/offline.sb") ;;
+            esac
+            # The block holds: Node reaches nothing outside.
+            if "${wrap[@]}" node -e 'fetch("https://registry.npmjs.org/", {signal: AbortSignal.timeout(15000)}).then(() => process.exit(0), () => process.exit(1))'; then
+              echo "::error::the network is not blocked"; exit 1
+            fi
+          fi
+          "${wrap[@]}" "${run[@]}" >run.jsonl || { tail -3 run.jsonl; exit 1; }
           tail -1 run.jsonl | jq -e '.type == "run.finished" and .outcome == "succeeded"'
       # A failed run may leave programs behind, which would hold the clean-up
       # after the job until its time limit.

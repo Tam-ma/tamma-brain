@@ -35,8 +35,11 @@ use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, LITE_FLOWS_PATH};
 
 use super::{supervisor, Stop};
 
-/// Run with `npx`, at the version the deploy uses.
+/// Run with `npx`, at the version the deploy uses, when none is bundled.
 pub const WRANGLER: &str = "npx --yes wrangler@4.169.1";
+/// Where a release has wrangler installed, beside this program
+/// (`wrangler/package.json` pins the same version).
+const BUNDLED: &str = "wrangler/node_modules/wrangler/bin/wrangler.js";
 const BUCKET: &str = "tamma-brain-lite-local";
 const CHANNEL: &str = "local";
 const KEY_ID: &str = "local";
@@ -282,6 +285,37 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const BUILD_WORKER: &str =
     "build the Worker first: (cd crates/tamma-brain-lite-worker && worker-build --release)";
 
+/// The wrangler command as words: `--wrangler`, else the one bundled beside
+/// this program, started by `node` (`--node`, else the one on the PATH), else
+/// [`WRANGLER`]. `--node` without a bundled wrangler is a mistake.
+pub fn wrangler_command(given: Option<&str>, node: Option<&Path>) -> Result<Vec<String>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let beside = exe.parent().map(|d| d.join(BUNDLED));
+    wrangler_from(given, node, beside.filter(|p| p.is_file()))
+}
+
+fn wrangler_from(
+    given: Option<&str>,
+    node: Option<&Path>,
+    bundled: Option<PathBuf>,
+) -> Result<Vec<String>, String> {
+    match (given, bundled) {
+        (Some(_), _) if node.is_some() => {
+            Err("--node is for the bundled wrangler, not --wrangler".into())
+        }
+        (Some(cmd), _) => words(cmd),
+        (None, Some(js)) => {
+            let node = node.map_or_else(|| "node".into(), |n| n.to_string_lossy().into_owned());
+            let js = supervisor::plain(js.canonicalize().unwrap_or(js));
+            Ok(vec![node, js.to_string_lossy().into_owned()])
+        }
+        (None, None) if node.is_some() => {
+            Err("--node: no wrangler is bundled beside this program".into())
+        }
+        (None, None) => words(WRANGLER),
+    }
+}
+
 /// `--wrangler` as words: split at spaces, except between double quotes.
 fn words(command: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -372,7 +406,7 @@ impl Workerd {
     /// [`Self::started`].
     pub fn start(
         worker: &Path,
-        wrangler: &str,
+        wrangler: &[String],
         vars: &Value,
         objects: &[(String, Vec<u8>)],
         stop: Arc<AtomicBool>,
@@ -404,14 +438,13 @@ impl Workerd {
 
     fn spawn(
         worker: &Path,
-        wrangler: &str,
+        wrangler: &[String],
         vars: &Value,
         objects: &[(String, Vec<u8>)],
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("local gateway: {e}");
         let main = built_worker(worker)?;
-        let wrangler = words(wrangler)?;
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -421,7 +454,7 @@ impl Workerd {
 
         // The supervisor makes the directory, so that there is none without
         // someone to delete it.
-        let mut c = supervisor::command(&wrangler).map_err(io)?;
+        let mut c = supervisor::command(wrangler).map_err(io)?;
         offline(&mut c);
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -617,6 +650,49 @@ mod tests {
         for bad in ["", "  ", r#""""#, r#"npx "a b"#] {
             assert!(words(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_bundled_wrangler_is_used_unless_another_is_given() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let js = tmp.path().join("wrangler.js");
+        fs::write(&js, "").expect("write");
+        let js_text = supervisor::plain(js.canonicalize().expect("path"))
+            .to_string_lossy()
+            .into_owned();
+        let node = Path::new("/opt/my node/bin/node");
+        let from =
+            |given, node, bundled: bool| wrangler_from(given, node, bundled.then(|| js.clone()));
+        assert_eq!(
+            from(None, None, false).expect("npx"),
+            words(WRANGLER).expect("words")
+        );
+        assert_eq!(
+            from(None, None, true).expect("bundled"),
+            ["node".to_string(), js_text.clone()]
+        );
+        assert_eq!(
+            from(None, Some(node), true).expect("bundled"),
+            [node.to_string_lossy().into_owned(), js_text]
+        );
+        assert_eq!(from(Some("w x"), None, true).expect("given"), ["w", "x"]);
+        assert!(from(Some("w"), Some(node), true).is_err());
+        assert!(from(None, Some(node), false).is_err());
+    }
+
+    /// Releases install `wrangler/package.json`: the same version as npx.
+    #[test]
+    fn the_bundled_wrangler_is_the_pinned_version() {
+        let package: Value =
+            serde_json::from_str(include_str!("../../wrangler/package.json")).expect("json");
+        let lock: Value =
+            serde_json::from_str(include_str!("../../wrangler/package-lock.json")).expect("json");
+        let version = WRANGLER.rsplit_once('@').expect("version").1;
+        assert_eq!(package["dependencies"]["wrangler"], version);
+        assert_eq!(
+            lock["packages"]["node_modules/wrangler"]["version"],
+            version
+        );
     }
 
     #[test]

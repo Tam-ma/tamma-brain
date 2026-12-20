@@ -24,8 +24,9 @@ what another program does.
 ## Set up
 
 It runs on macOS 13.5 and Windows 11 or later, and on Linux with glibc 2.35 or
-later (Ubuntu 22.04). wrangler needs Node 22.12 or later, and `npx` downloads it
-once. After that it works offline.
+later (Ubuntu 22.04). wrangler needs Node 22.12 or later. A release has
+wrangler in it and needs no network at all. Built from source, the runner has
+`npx` download wrangler once, and after that it works offline too.
 
 ### Without this repository
 
@@ -40,8 +41,12 @@ https://github.com/Tam-ma/tamma-brain/releases/download/flow-runner-<commit>/SHA
 
 `<target>` is `aarch64-apple-darwin`, `x86_64-apple-darwin`,
 `x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`. Each archive unpacks to
-a folder of that name with the program, the Worker it starts, and `COMMIT`, the
-full commit:
+a folder of that name with the program, the Worker it starts, `COMMIT` (the
+full commit), and `wrangler/`, the pinned wrangler with the workerd for that
+system. The program uses that wrangler, started by the `node` on the `PATH` or
+by `--node <path>`; it downloads nothing. Older releases
+have no `wrangler/` and use `npx`. The release workflow runs every archive
+with its network blocked before publishing it:
 
 ```sh
 tar -xzf tamma-flow-runner-aarch64-apple-darwin.tar.gz
@@ -92,7 +97,8 @@ tamma-brain-flows run replay  --events recorded.jsonl --definition my-pack.json
 | `--issue <file>` | `{"title", "summary", "labels", "language"}`; a sample by default |
 | `--max-steps N` | Cancel the run after N stages (500) |
 | `--worker <dir>` | The built Worker (`crates/tamma-brain-lite-worker/build`) |
-| `--wrangler <command>` | `npx --yes wrangler@4.169.1`; split at spaces, except between double quotes (`"C:\Program Files\nodejs\node.exe" wrangler.js`); trusted |
+| `--node <path>` | The Node that starts the bundled wrangler; `node` on the `PATH` by default |
+| `--wrangler <command>` | The wrangler bundled beside the program, else `npx --yes wrangler@4.169.1`; split at spaces, except between double quotes (`"C:\Program Files\nodejs\node.exe" wrangler.js`); trusted |
 | `--root <dir>` | This repository, where the built Worker is (`.`) |
 
 `--engine N` checks what the pack declares and what its content uses, and the

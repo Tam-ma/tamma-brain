@@ -20,7 +20,7 @@ use tamma_brain_protocol::IssueContext;
 
 use super::{
     envelope,
-    gateway::{Keys, Seat, Workerd, WRANGLER},
+    gateway::{wrangler_command, Keys, Seat, Workerd},
     is_abort,
     replay::{compare, Recording},
     run,
@@ -41,7 +41,8 @@ options:
   --issue <file.json>     the issue to run on ({title, summary, labels, language})
   --max-steps <N>         stop after N steps (default 500)
   --worker <dir>          the built Lite Worker (default crates/tamma-brain-lite-worker/build)
-  --wrangler <command>    default: npx --yes wrangler@4.169.1
+  --wrangler <command>    default: the wrangler bundled beside this program, else npx --yes wrangler@4.169.1
+  --node <path>           the Node that starts the bundled wrangler (default: node on the PATH)
   --packs <dir>           where <pack_id@version> is looked up: <dir>/<pack id>/<version>.json
   --root <dir>            this repository, for the built Worker (default .)";
 
@@ -66,6 +67,7 @@ struct Args {
     max_steps: Option<u32>,
     worker: Option<PathBuf>,
     wrangler: Option<String>,
+    node: Option<PathBuf>,
     packs: Option<PathBuf>,
     root: Option<PathBuf>,
 }
@@ -97,6 +99,7 @@ fn parse(args: &[String]) -> Option<(Mode, Args)> {
                     "--max-steps" => a.max_steps = Some(v.parse().ok()?),
                     "--worker" => a.worker = Some(v.into()),
                     "--wrangler" => a.wrangler = Some(v),
+                    "--node" => a.node = Some(v.into()),
                     "--packs" => a.packs = Some(v.into()),
                     "--root" => a.root = Some(v.into()),
                     _ => return None,
@@ -341,10 +344,10 @@ fn go(mode: Mode, a: &Args, engine: u32) -> Result<usize, Stop> {
         .worker
         .clone()
         .unwrap_or_else(|| root.join("crates/tamma-brain-lite-worker/build"));
-    let wrangler = a.wrangler.as_deref().unwrap_or(WRANGLER);
+    let wrangler = wrangler_command(a.wrangler.as_deref(), a.node.as_deref()).map_err(usage)?;
     let gateway_failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
     let vars = keys.vars((engine < ENGINE_VERSION).then_some(engine));
-    let gateway = Workerd::start(&worker, wrangler, &vars, &objects, stop.clone())?;
+    let gateway = Workerd::start(&worker, &wrangler, &vars, &objects, stop.clone())?;
     let seat = Seat::register(&gateway, &keys.seat);
     if stop.load(Ordering::SeqCst) {
         return Err(Stop::Aborted);
