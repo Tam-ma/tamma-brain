@@ -54,7 +54,8 @@ pub mod floors {
     pub const MAX_PROTOCOL: u8 = 2;
     pub const MIN_SPAWN: usize = 1;
     pub const MAX_SPAWN: usize = crate::token::MAX_PENDING_CHILDREN;
-    pub const MAX_SPAWN_LABEL_CHARS: usize = 64;
+    /// UTF-8 bytes, not characters.
+    pub const MAX_SPAWN_LABEL_BYTES: usize = 64;
     pub const MAX_ALLOWED_TOOLS: usize = 64;
     pub const MAX_REQUIRED_CHECKS: usize = 32;
     /// Length of a tool name, gate id, check id, action key or MCP name.
@@ -65,6 +66,8 @@ pub mod floors {
 
 /// How a stage kind's step results route. `route` names the stage field the
 /// engine follows; `fixed` is used when the route is decided by code.
+const EXHAUSTED_MEANING: &str = "Retries used up. Applies only when on_exhausted is a goto, or on a protocol-2 deliver stage whose on_exhausted is escalate and on_denied is not; otherwise a retrying stage keeps retrying (runs work until done).";
+
 struct OutcomeRoute {
     outcome: &'static str,
     route: Option<&'static str>,
@@ -138,11 +141,7 @@ fn stage_kind_info(k: StageKind) -> (&'static str, &'static str, Vec<OutcomeRout
                 "The step asked for a revision (falls back to on_fail when on_revise is not set).",
             ),
             fixed(BLOCKED, "escalate", "The client reported it cannot go on."),
-            via(
-                EXHAUSTED,
-                "on_exhausted",
-                "Retries used up (default escalate).",
-            ),
+            via(EXHAUSTED, "on_exhausted", EXHAUSTED_MEANING),
         ]
     };
     match k {
@@ -210,13 +209,9 @@ fn stage_kind_info(k: StageKind) -> (&'static str, &'static str, Vec<OutcomeRout
                 fixed(
                     CHECKS_FAILED,
                     "repair",
-                    "The change failed its done checks before the action; back to the repair stage while the loop budget lasts, then escalate.",
+                    "The change failed its done checks before the action (receipt notes git_action.premerge_failed). It goes where the nearest earlier verify stage's on_fail goto points while the run's loop count is below limits.max_loops (0 allows no repair round), then escalates. With no such verify stage it follows on_fail.",
                 ),
-                via(
-                    EXHAUSTED,
-                    "on_exhausted",
-                    "Retries used up (default escalate).",
-                ),
+                via(EXHAUSTED, "on_exhausted", EXHAUSTED_MEANING),
             ],
             2,
         ),
@@ -241,7 +236,10 @@ fn target_info(t: &TargetDef) -> (&'static str, &'static str) {
             "retry",
             "Run the same stage again (counts against max_retries; not allowed for on_pass, on_exhausted, on_depth_limit, on_denied).",
         ),
-        TargetDef::Escalate => ("escalate", "Stop and hand the run to the person."),
+        TargetDef::Escalate => (
+            "escalate",
+            "Hand the run to the person: protocol 2 pauses for an answer (await_human); protocol 1 ends the run escalated.",
+        ),
         TargetDef::Halt => ("halt", "Stop the run (policy violation)."),
     }
 }
@@ -290,6 +288,48 @@ pub const RUN_OUTCOMES: &[RunOutcome] = &[
     RunOutcome::WaitExpired,
 ];
 
+/// Halt codes the pack engine itself produces (the rest belong to the wire
+/// protocol and other backends).
+pub const ENGINE_HALT_CODES: &[HaltCode] = &[HaltCode::PolicyViolation, HaltCode::Cancelled];
+
+/// What each `limits` field does at run time. Only `step_ttl_ms` and
+/// `max_loops` change how a pack-engine run behaves; the others are checked
+/// at load and bound token lifetimes but end no run (owner decision: runs
+/// work until done).
+pub const LIMITS: &[(&str, bool, &str)] = &[
+    (
+        "max_total_steps",
+        false,
+        "Checked at load; not enforced (runs work until done).",
+    ),
+    (
+        "max_loops",
+        true,
+        "Repair rounds after a deliver stage's done checks fail; 0 allows none.",
+    ),
+    (
+        "run_ttl_ms",
+        false,
+        "Checked at load; caps step_ttl_ms, wait_ttl_ms and suspension_ttl_ms. 0 = unbounded.",
+    ),
+    (
+        "step_ttl_ms",
+        true,
+        "How long a step's token stays valid (the client resumes an expired step with respond).",
+    ),
+    (
+        "wait_ttl_ms",
+        false,
+        "Checked at load; human waits are bounded by the token's idle window.",
+    ),
+    (
+        "suspension_ttl_ms",
+        false,
+        "Checked at load; suspended runs are bounded by the token's idle window.",
+    ),
+];
+
+/// Wire-protocol halt codes.
 pub const HALT_CODES: &[HaltCode] = &[
     HaltCode::StepBudgetExhausted,
     HaltCode::RunExpired,
@@ -420,6 +460,16 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("SpawnDef", "label", 1),
     ("OrcPolicyDef", "role_providers", 1),
     ("OrcPolicyDef", "cross_provider_review", 1),
+    ("ExactCall.provider_turn", "role", 1),
+    ("ExactCall.provider_turn", "tier", 1),
+    ("ExactCall.provider_turn", "allowed_tools", 1),
+    ("ExactCall.provider_turn", "max_turns", 1),
+    ("ExactCall.verify_gate", "gate_id", 1),
+    ("ExactCall.verify_gate", "required_checks", 1),
+    ("ExactCall.git_action", "action_key", 1),
+    ("ExactCall.mcp_tool", "server", 1),
+    ("ExactCall.mcp_tool", "tool", 1),
+    ("ExactCall.mcp_tool", "args_schema_ref", 1),
 ];
 
 fn ser_name<T: serde::Serialize>(v: &T) -> String {
@@ -558,7 +608,7 @@ pub fn catalog() -> Value {
     json!({
         "source": "lite",
         "format": CATALOG_FORMAT,
-        "generated_by": "cargo run -p tamma-brain-core --bin tamma-brain-flows -- export",
+        "generated_by": "cargo run -p tamma-brain-flows -- export",
         "pack_schema": PACK_SCHEMA_PATH,
         "engine": {
             "baseline": ENGINE_BASELINE,
@@ -590,6 +640,10 @@ pub fn catalog() -> Value {
         })).collect::<Vec<_>>(),
         "run_outcomes": RUN_OUTCOMES.iter().map(ser_name).collect::<Vec<_>>(),
         "halt_codes": HALT_CODES.iter().map(ser_name).collect::<Vec<_>>(),
+        "engine_halt_codes": ENGINE_HALT_CODES.iter().map(ser_name).collect::<Vec<_>>(),
+        "limits": LIMITS.iter().map(|(field, enforced, effect)| json!({
+            "field": field, "enforced": enforced, "effect": effect,
+        })).collect::<Vec<_>>(),
         "event_kinds": crate::run_events::EVENT_KINDS,
         "floors": floors_json(),
     })
@@ -599,7 +653,12 @@ fn floors_json() -> Value {
     use floors::*;
     let high = MAX_TOKEN_TTL_MS;
     json!([
+        {"path": "workflows", "min_items": 1},
         {"path": "workflows[].stages", "min_items": MIN_STAGES, "max_items": MAX_STAGES},
+        {"path": "workflows[].stages[].template", "min_chars": 1,
+         "note": "Exactly one of template / template_file, except fan-out stages, which have neither."},
+        {"path": "workflows[].stages[kind=fanout].max_retries", "min": 0, "max": 0,
+         "note": "Fan-out stages cannot retry; nor can they be the entry stage."},
         {"path": "workflows[].min_protocol", "min": MIN_PROTOCOL, "max": MAX_PROTOCOL,
          "note": "Workflows with deliver stages need 2; Lite serves protocol 2 only."},
         {"path": "workflows[].limits.run_ttl_ms", "min": MIN_RUN_TTL_MS, "max": high, "zero": "unbounded"},
@@ -609,15 +668,15 @@ fn floors_json() -> Value {
          "note": "At most run_ttl_ms when that is set."},
         {"path": "workflows[].limits.suspension_ttl_ms", "min": MIN_WAIT_TTL_MS, "max": high, "zero": "unbounded",
          "note": "At most run_ttl_ms when that is set."},
-        {"path": "workflows[].limits.max_total_steps", "min": 0, "max": u16::MAX, "zero": "unbounded"},
-        {"path": "workflows[].limits.max_loops", "min": 0, "max": u8::MAX, "zero": "unbounded"},
+        {"path": "workflows[].limits.max_total_steps", "min": 0, "max": u16::MAX},
+        {"path": "workflows[].limits.max_loops", "min": 0, "max": u8::MAX},
         {"path": "workflows[].gates.*.pass_at", "min": 0.0, "max": 1.0, "note": "revise_at <= pass_at"},
         {"path": "workflows[].gates.*.revise_at", "min": 0.0, "max": 1.0},
         {"path": "workflows[].gates.autonomy.*", "min": 0.0, "max": 1.0},
         {"path": "workflows[].stages[].max_retries", "min": 0, "max": MAX_RETRIES},
         {"path": "workflows[].stages[].spawn", "min_items": MIN_SPAWN, "max_items": MAX_SPAWN,
          "note": "Fan-out only."},
-        {"path": "workflows[].stages[].spawn[].label", "min_chars": 1, "max_chars": MAX_SPAWN_LABEL_CHARS},
+        {"path": "workflows[].stages[].spawn[].label", "min_bytes": 1, "max_bytes": MAX_SPAWN_LABEL_BYTES},
         {"path": "spawn depth", "max": MAX_WORKFLOW_DEPTH,
          "note": "Longest acyclic spawn chain; recursive spawns must set on_depth_limit."},
         {"path": "workflows[].stages[].exact_calls", "max_items": MAX_EXACT_CALLS},
@@ -626,6 +685,7 @@ fn floors_json() -> Value {
         {"path": "exact_calls[provider_turn].allowed_tools", "max_items": MAX_ALLOWED_TOOLS},
         {"path": "exact_calls[verify_gate].required_checks", "max_items": MAX_REQUIRED_CHECKS},
         {"path": "exact_calls[*] names", "min_chars": 1, "max_chars": MAX_CALL_TOKEN_CHARS,
+         "note": "Tool names, gate and check ids, action keys, MCP server, tool and schema refs.",
          "chars": format!("A-Z a-z 0-9 {CALL_TOKEN_EXTRA_CHARS}")},
         {"path": "ids (pack_id, version, workflow_id, stage_id)", "min_chars": 1,
          "max_chars": tamma_brain_protocol::limits::MAX_ID_CHARS, "chars": "A-Z a-z 0-9 - _ . :"},

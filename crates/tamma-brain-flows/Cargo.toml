@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tamma-brain-core = { workspace = true, features = ["runtime"] }
 tamma-brain-protocol.workspace = true
+tamma-brain-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jsonschema = { version = "0.33", default-features = false }
@@ -20,3 +21,6 @@ jsonschema = { version = "0.33", default-features = false }
 [[bin]]
 name = "tamma-brain-flows"
 path = "src/bin/tamma-brain-flows.rs"
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

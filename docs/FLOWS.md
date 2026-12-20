@@ -26,13 +26,23 @@ either is stale (`export --check`, and a unit test).
 | `delivery_actions[]` | Deliver-stage action keys and whether `done` counts as delivery. |
 | `roles[]`, `tiers`, `document_kinds[]` | Value sets, with each role's default tools and canonical document. |
 | `template_vars[]` | The `{{ var }}` names a stage template may use. |
-| `run_outcomes`, `halt_codes`, `event_kinds` | How runs end and what events they record. |
+| `limits[]` | What each `limits` field does at run time (`enforced`, `effect`). Only `step_ttl_ms` and `max_loops` change a run; the rest are checked at load (runs work until done). |
+| `run_outcomes`, `halt_codes`, `engine_halt_codes`, `event_kinds` | How runs end (the pack engine itself halts only with `policy_violation` or `cancelled`) and what events they record. |
 | `floors[]` | Code bounds the compiler enforces (`min`, `max`, `min_items`, `max_items`, `min_chars`, `max_chars`; `zero: "unbounded"` where `0` means no bound). |
 
 The compiler and the catalog read the same constants and tables
-(`tamma_brain_core::catalog`). Tests fail when the schema allows a value the
-catalog does not list, when the engine can classify a step into an outcome its
-stage kind does not list, or when an authoring field has no engine version.
+(`tamma_brain_core::catalog`). Tests fail when:
+
+- the schema allows a value the catalog does not list;
+- the engine can classify a step into an outcome its stage kind does not list;
+- a routed outcome does not reach the stage field the serialized catalog names
+  (driven through the real engine), or a fixed one goes elsewhere;
+- the compiler accepts or refuses a value differently from the exported floor;
+- an authoring field, including each call's inputs, has no engine version.
+
+Bundles are checked as the Lite loader checks them, all but the signature:
+manifest paths and digests, no unlisted files, the manifest's version, and
+Lite's rule that every workflow is protocol v2 only.
 
 ## Checking packs
 

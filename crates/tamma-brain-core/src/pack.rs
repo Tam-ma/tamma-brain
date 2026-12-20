@@ -203,6 +203,7 @@ pub struct Requirements {
     pub documents: Vec<DocumentKind>,
     /// Stage-specific alias document kinds accepted for each required document kind.
     #[serde(default)]
+    #[schemars(schema_with = "document_alias_map_schema")]
     pub document_aliases: HashMap<DocumentKind, Vec<DocumentKind>>,
 }
 
@@ -265,10 +266,37 @@ pub struct StageDef {
 pub struct OrcPolicyDef {
     /// Provider preference order per role.
     #[serde(default)]
+    #[schemars(schema_with = "role_map_schema")]
     pub role_providers: HashMap<Role, Vec<String>>,
     /// Prefer a different provider for review than the one that implemented.
     #[serde(default)]
     pub cross_provider_review: bool,
+}
+
+/// A JSON object keyed by `K`'s string values (`propertyNames`) whose values
+/// are `V`, so the schema rejects an unknown role or document kind as a key.
+fn enum_keyed_map<K: JsonSchema, V: JsonSchema>(
+    g: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{InstanceType, ObjectValidation, SchemaObject};
+    SchemaObject {
+        instance_type: Some(InstanceType::Object.into()),
+        object: Some(Box::new(ObjectValidation {
+            property_names: Some(Box::new(g.subschema_for::<K>())),
+            additional_properties: Some(Box::new(g.subschema_for::<V>())),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn role_map_schema(g: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    enum_keyed_map::<Role, Vec<String>>(g)
+}
+
+fn document_alias_map_schema(g: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    enum_keyed_map::<DocumentKind, Vec<DocumentKind>>(g)
 }
 
 // ---------------------------------------------------------------------------
@@ -512,7 +540,7 @@ fn compile_workflow(
             }
             if s.spawn
                 .iter()
-                .any(|sp| sp.label.is_empty() || sp.label.len() > F::MAX_SPAWN_LABEL_CHARS)
+                .any(|sp| sp.label.is_empty() || sp.label.len() > F::MAX_SPAWN_LABEL_BYTES)
             {
                 return Err(format!("stage '{}': invalid spawn label", s.stage_id));
             }
@@ -1289,6 +1317,18 @@ pub fn verify_bundle(
     {
         return Err(pack_err("manifest signature verification failed"));
     }
+    verify_bundle_contents(manifest_bytes, files)
+}
+
+/// Every check [`verify_bundle`] makes after the signature: manifest shape
+/// and paths, each file's SHA-256, no unlisted files, full compilation, and
+/// that the pack is the version the manifest names. Tools use it to check a
+/// bundle without its signing key; loading always goes through
+/// [`verify_bundle`].
+pub fn verify_bundle_contents(
+    manifest_bytes: &[u8],
+    files: &BTreeMap<String, Vec<u8>>,
+) -> CoreResult<CompiledPack> {
     let manifest: PackManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| pack_err(format!("invalid manifest: {e}")))?;
     if manifest.format != 1 {

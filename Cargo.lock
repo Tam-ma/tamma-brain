@@ -2151,10 +2151,12 @@ dependencies = [
 name = "tamma-brain-flows"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "jsonschema",
  "serde",
  "serde_json",
  "tamma-brain-core",
+ "tamma-brain-lite",
  "tamma-brain-protocol",
 ]
 

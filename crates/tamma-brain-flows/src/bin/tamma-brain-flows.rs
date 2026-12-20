@@ -79,11 +79,7 @@ fn main() -> ExitCode {
                 let mut v = Vec::new();
                 for f in files {
                     match std::fs::read_to_string(&f) {
-                        Ok(text) => v.push(ShippedPack {
-                            origin: f.display().to_string(),
-                            json: text,
-                            files: Default::default(),
-                        }),
+                        Ok(text) => v.push(ShippedPack::source(f.display().to_string(), text)),
                         Err(e) => {
                             eprintln!("{}: {e}", f.display());
                             return ExitCode::FAILURE;
