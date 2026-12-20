@@ -10,6 +10,11 @@ cd "$(dirname "$0")/.."
 
 cargo build -q -p tamma-brain-flows
 bin=${CARGO_TARGET_DIR:-target}/debug/tamma-brain-flows
+# The runs below start together. On an empty npm cache they would all install
+# wrangler at once, and one could start a binary another is still writing.
+wrangler=$(sed -n 's/^pub const WRANGLER: &str = "\(.*\)";$/\1/p' crates/tamma-brain-flows/src/run/gateway.rs)
+[ -n "$wrangler" ] || { echo "FAIL: no WRANGLER in gateway.rs" >&2; exit 1; }
+$wrangler --version >/dev/null </dev/null
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 die() { echo "FAIL: $*" >&2; exit 1; }
