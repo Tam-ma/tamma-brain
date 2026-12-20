@@ -36,6 +36,9 @@ pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
 /// seat with Tamma AI enabled (free and above); later calls of the run go to
 /// Lite by its run token. Same body and answer as `/v1/workflows/start`.
 pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
+/// `GET`: the flow store index Lite has read and the pack versions new runs
+/// start on. Needs no sign-in and shows no flow content.
+pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
 /// Register a device on Tamma AI Lite whatever the seat's tier (a paid seat's
 /// device must be registered on Lite once before [`LITE_START_PATH`]). Same
 /// body and answer as `/v1/devices/register`.

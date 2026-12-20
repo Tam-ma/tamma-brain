@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -15,20 +16,24 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
-    pack::{build_manifest, sign_bundle, sign_manifest, REFERENCE_PACK_1_1_JSON},
+    flow_store::build_store,
+    pack::REFERENCE_PACK_1_1_JSON,
+    semver::Version,
     util::{b64e, sha256},
+    CoreError,
 };
 use tamma_brain_lite::{
-    channel::{bundle_digest, bundle_key, channel_key, sign_channel, Channel},
+    packs::{now_or_never, Need},
     retention::{self, AlarmAction},
-    Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
+    Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, PackCache,
+    SeatService,
 };
-use tamma_brain_protocol::{
-    admin::PackBundle, CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-};
+use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
 
 pub const ISSUER: &str = "tamma-desktop-id";
 pub const AUDIENCE: &str = "tamma-brain";
+pub const CHANNEL: &str = "test";
+pub const KEY_ID: &str = "flows-test";
 
 // ---------------------------------------------------------------------------
 // Transports
@@ -57,8 +62,8 @@ pub struct ClientKeys {
 pub struct Fixture {
     pub settings: LiteSettings,
     pub keys: ClientKeys,
-    pub r2: Mutex<HashMap<String, Vec<u8>>>,
-    pub pack_signer: SigningKey,
+    pub r2: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub flow_signer: SigningKey,
     /// Instances made from now on act as this older engine (a rollback).
     pub engine_cap: Mutex<Option<u32>>,
 }
@@ -71,7 +76,7 @@ impl Fixture {
     /// `tweak` may override settings vars before they are parsed.
     pub fn with(tweak: impl FnOnce(&mut HashMap<String, String>)) -> Self {
         let seat_signer = SigningKey::generate(&mut OsRng);
-        let pack_signer = SigningKey::generate(&mut OsRng);
+        let flow_signer = SigningKey::generate(&mut OsRng);
         let admin_token = "admin-test-token".to_string();
         let mut vars = HashMap::new();
         vars.insert(
@@ -81,7 +86,7 @@ impl Fixture {
         let tk: [u8; 32] = rand::random();
         vars.insert("TOKEN_KEYS".into(), format!("200:{}", b64e(&tk)));
         vars.insert("TOKEN_ACTIVE_KID".into(), "200".into());
-        vars.insert("MIN_CHANNEL_SEQ".into(), "1".into());
+        vars.insert("FLOW_CHANNEL".into(), CHANNEL.into());
         let wm: [u8; 32] = rand::random();
         vars.insert("WATERMARK_KEY".into(), b64e(&wm));
         vars.insert(
@@ -89,42 +94,13 @@ impl Fixture {
             hex::encode(sha256(&[admin_token.as_bytes()])),
         );
         vars.insert(
-            "PACK_PUBKEYS".into(),
-            b64e(pack_signer.verifying_key().as_bytes()),
+            "FLOW_PUBKEYS".into(),
+            format!("{KEY_ID}:{}", b64e(flow_signer.verifying_key().as_bytes())),
         );
         tweak(&mut vars);
         let settings = LiteSettings::from_env(&|k| vars.get(k).cloned()).expect("settings");
 
-        let bundle = sign_bundle(
-            &pack_signer,
-            "pack.json",
-            &[(
-                "pack.json".into(),
-                REFERENCE_PACK_1_1_JSON.as_bytes().to_vec(),
-            )],
-        )
-        .expect("bundle");
-        let bundle_bytes = serde_json::to_vec(&bundle).expect("json");
-        let channel = sign_channel(
-            &pack_signer,
-            &Channel {
-                format: 1,
-                channel: "lite".into(),
-                seq: 1,
-                active: "reference@1.1.0".into(),
-                draining: vec![],
-                retired: vec![],
-                bundles: [("reference@1.1.0".to_string(), bundle_digest(&bundle_bytes))].into(),
-            },
-        )
-        .expect("channel");
-        let mut r2 = HashMap::new();
-        r2.insert(bundle_key("reference@1.1.0").expect("key"), bundle_bytes);
-        r2.insert(
-            channel_key("lite").expect("key"),
-            serde_json::to_vec(&channel).expect("json"),
-        );
-        Self {
+        let f = Self {
             settings,
             keys: ClientKeys {
                 seat_signer,
@@ -134,66 +110,84 @@ impl Fixture {
                 admin_token: Some(admin_token),
                 expected_pack: "reference@1.1.0".into(),
             },
-            r2: Mutex::new(r2),
-            pack_signer,
+            r2: Mutex::default(),
+            flow_signer,
             engine_cap: Mutex::default(),
-        }
-    }
-
-    /// Replace the channel: `packs` are `(tag, pack JSON)`, active first.
-    pub fn publish(&self, seq: u64, packs: &[(&str, String)]) {
-        let mut r2 = self.r2.lock().expect("lock");
-        let mut bundles = std::collections::BTreeMap::new();
-        for (tag, json) in packs {
-            // Not `sign_bundle`: it only signs packs this build can read.
-            let (id, version) = tag.split_once('@').expect("tag");
-            let files = [("pack.json".to_string(), json.as_bytes().to_vec())];
-            let manifest = serde_json::to_vec(&build_manifest(id, version, "pack.json", &files))
-                .expect("manifest");
-            let b = PackBundle {
-                signature: sign_manifest(&self.pack_signer, &manifest),
-                manifest: b64e(&manifest),
-                files: [("pack.json".to_string(), b64e(json.as_bytes()))].into(),
-            };
-            let bytes = serde_json::to_vec(&b).expect("json");
-            bundles.insert(tag.to_string(), bundle_digest(&bytes));
-            r2.insert(bundle_key(tag).expect("key"), bytes);
-        }
-        let channel = Channel {
-            format: 1,
-            channel: "lite".into(),
-            seq,
-            active: packs[0].0.into(),
-            draining: packs[1..].iter().map(|(t, _)| t.to_string()).collect(),
-            retired: vec![],
-            bundles,
         };
-        let file = sign_channel(&self.pack_signer, &channel).expect("channel");
-        r2.insert(
-            channel_key("lite").expect("key"),
-            serde_json::to_vec(&file).expect("json"),
+        f.publish(
+            1,
+            &[("reference@1.1.0", REFERENCE_PACK_1_1_JSON.to_string())],
         );
+        f
     }
 
-    pub fn packs(&self, now: u64) -> LitePacks {
-        let mut settings = self.settings.clone();
-        settings.engine_cap = *self.engine_cap.lock().expect("lock");
-        let r2 = self.r2.lock().expect("lock");
-        LitePacks::from_bytes(
-            &r2[&channel_key("lite").expect("key")],
-            "lite",
-            &|k| r2.get(k).cloned(),
-            &settings,
+    /// Replace the store's index with one that lists `packs`, `(tag, pack
+    /// JSON)`. The newest version is the active one.
+    pub fn publish(&self, seq: u64, packs: &[(&str, String)]) {
+        let flows: Vec<_> = packs
+            .iter()
+            .map(|(tag, json)| {
+                let (id, version) = tag.split_once('@').expect("tag");
+                (id, version, json.as_bytes(), requires(json))
+            })
+            .collect();
+        let files = build_store("lite", CHANNEL, seq, &flows, KEY_ID, &self.flow_signer);
+        let files = files
+            .into_iter()
+            .map(|(path, bytes)| (format!("{CHANNEL}/{path}"), bytes));
+        self.r2.lock().expect("lock").extend(files);
+    }
+
+    /// The settings of an instance made now.
+    pub fn settings(&self) -> LiteSettings {
+        let mut s = self.settings.clone();
+        s.engine_cap = *self.engine_cap.lock().expect("lock");
+        s
+    }
+
+    /// The packs a new instance has for `req`, as the worker loads them.
+    pub fn packs(&self, req: &LiteRequest, now: u64) -> Rc<LitePacks> {
+        load(
+            &PackCache::default(),
+            &self.r2.lock().expect("lock"),
+            &self.settings(),
+            &MemSeatStorage::default(),
+            req,
             now,
         )
         .expect("packs")
     }
 }
 
+/// What the index says a pack needs: as its first playbook declares.
+pub fn requires(json: &str) -> BTreeMap<String, String> {
+    let v: Value = serde_json::from_str(json).expect("json");
+    serde_json::from_value(v["workflows"][0]["requires"].clone()).unwrap_or_default()
+}
+
+pub fn load(
+    cache: &PackCache,
+    r2: &BTreeMap<String, Vec<u8>>,
+    settings: &LiteSettings,
+    seen: &MemSeatStorage,
+    req: &LiteRequest,
+    now: u64,
+) -> Result<Rc<LitePacks>, CoreError> {
+    let need = Need::of(req, settings);
+    let log = |l: &str| eprintln!("{l}");
+    now_or_never(cache.get(r2, settings, seen, &need, now, &log)).expect("in memory")
+}
+
+/// What one seat's object keeps in memory.
+struct SeatMemory {
+    service: SeatService<MemSeatStorage>,
+    packs: PackCache,
+}
+
 /// One "instance" of the seat side: a service and its own engine.
 struct Instance {
-    packs: LitePacks,
-    services: Mutex<HashMap<String, Arc<SeatService<MemSeatStorage>>>>,
+    settings: LiteSettings,
+    seats: Mutex<HashMap<String, Rc<SeatMemory>>>,
 }
 
 /// Lite served in-process. Seat storage is shared by every instance (as a
@@ -208,7 +202,7 @@ pub struct InProcess {
     front: Front,
     storages: Mutex<HashMap<String, Arc<MemSeatStorage>>>,
     alarms: Mutex<HashMap<String, u64>>,
-    instances: Mutex<Vec<Arc<Instance>>>,
+    instances: Mutex<Vec<Rc<Instance>>>,
     n_instances: usize,
     next: AtomicUsize,
     clock: AtomicU64,
@@ -236,12 +230,11 @@ impl InProcess {
 
     /// Drop every instance (all in-memory state), as an eviction would.
     pub fn restart(&self) {
-        let now = self.now();
         let fresh = (0..self.n_instances)
             .map(|_| {
-                Arc::new(Instance {
-                    packs: self.fixture.packs(now),
-                    services: Mutex::default(),
+                Rc::new(Instance {
+                    settings: self.fixture.settings(),
+                    seats: Mutex::default(),
                 })
             })
             .collect();
@@ -307,7 +300,7 @@ impl InProcess {
                         // service holding the old one.
                         self.storages.lock().expect("lock").remove(&seat);
                         for inst in self.instances.lock().expect("lock").iter() {
-                            inst.services.lock().expect("lock").remove(&seat);
+                            inst.seats.lock().expect("lock").remove(&seat);
                         }
                         self.set_alarm(&seat, None);
                     }
@@ -328,18 +321,19 @@ impl Transport for InProcess {
         };
         let i = self.next.fetch_add(1, Ordering::SeqCst) % self.n_instances;
         let inst = self.instances.lock().expect("lock")[i].clone();
-        let svc = inst
-            .services
+        let seat_memory = inst
+            .seats
             .lock()
             .expect("lock")
             .entry(seat.clone())
             .or_insert_with(|| {
-                Arc::new(SeatService::new(
-                    self.storage(&seat),
-                    &self.fixture.settings,
-                ))
+                Rc::new(SeatMemory {
+                    service: SeatService::new(self.storage(&seat), &inst.settings),
+                    packs: PackCache::default(),
+                })
             })
             .clone();
+        let svc = &seat_memory.service;
         // As the worker does: an erase is served before the packs load, and
         // then sets the alarm for the final wipe.
         if req.path == tamma_brain_lite::seat::ERASE_PATH {
@@ -352,7 +346,13 @@ impl Transport for InProcess {
             }
             return resp;
         }
-        let resp = svc.handle(&inst.packs, &req, now);
+        let r2 = self.fixture.r2.lock().expect("lock").clone();
+        let seen = svc.storage().as_ref();
+        let packs = match load(&seat_memory.packs, &r2, &inst.settings, seen, &req, now) {
+            Ok(p) => p,
+            Err(e) => return LiteResponse::from(e),
+        };
+        let resp = svc.handle(&packs, &req, now);
         if let Some(t) = retention::after_request(svc.storage().as_ref(), self.alarm(&seat), now) {
             self.set_alarm(&seat, Some(t));
         }
@@ -683,7 +683,13 @@ pub fn at_push(s: &Seat<'_>, expected_pack: &str) -> Cursor {
     let r = s.start_v2("issue-to-pr");
     assert_eq!(r.status, 200, "start: {}", r.body);
     assert_eq!(r.body["protocol_version"], "v2");
-    assert_eq!(r.body["pack_version"], expected_pack);
+    let version = |tag: &str| {
+        let (id, v) = tag.split_once('@').expect("tag");
+        (id.to_string(), Version::parse(v).expect("version"))
+    };
+    let (got, want) = (r.body["pack_version"].as_str(), version(expected_pack));
+    let got = version(got.expect("pack_version"));
+    assert!(got.0 == want.0 && got.1 >= want.1, "{got:?}, not {want:?}");
     let mut c = Cursor::from_start(&r);
     for kinds in [["plan"], ["plan"], ["patch"], ["test_report"], ["review"]] {
         assert_eq!(c.step(s, receipt(&kinds)).0, "execute");

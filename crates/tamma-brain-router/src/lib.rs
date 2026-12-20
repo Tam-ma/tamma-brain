@@ -11,6 +11,7 @@
 //! | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | `run_token` key id 128–255 → Lite |
 //! | `start`, `devices/register` | seat JWT `seat_tier == "free"` (read, not verified) → Lite |
 //! | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite (the DPoP proof binds the path); no fallback |
+//! | `GET lite/flows` | Lite: the flow versions it runs |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
 //! | `seats/erase` (admin) | both at once; done only if both erased and the erasure is logged; see [`pick_erase`] and [`erasure_log_entry`] |
 //! | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, streamed untouched; see [`is_github_app`] |
@@ -37,7 +38,9 @@
 #![forbid(unsafe_code)]
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use tamma_brain_protocol::{erasure_log, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH};
+use tamma_brain_protocol::{
+    erasure_log, LITE_FLOWS_PATH, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+};
 
 #[cfg(target_arch = "wasm32")]
 mod worker_main;
@@ -87,6 +90,9 @@ pub fn is_github_app(path: &str) -> bool {
 }
 
 pub fn need(method: &str, path: &str) -> Need {
+    if (method, path) == ("GET", LITE_FLOWS_PATH) {
+        return Need::Lite;
+    }
     if method != "POST" || is_github_app(path) {
         return Need::Nothing;
     }
@@ -526,6 +532,8 @@ mod tests {
         assert_eq!(need("POST", LITE_START_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_REGISTER_DEVICE_PATH), Need::Lite);
         assert_eq!(need("GET", LITE_START_PATH), Need::Nothing);
+        assert_eq!(need("GET", LITE_FLOWS_PATH), Need::Lite);
+        assert_eq!(need("POST", LITE_FLOWS_PATH), Need::Nothing);
         assert_eq!(need("POST", "/v1/lite/workflows/next-step"), Need::Nothing);
         assert_eq!(need("POST", "/v1/devices/revoke"), Need::Both);
         assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);

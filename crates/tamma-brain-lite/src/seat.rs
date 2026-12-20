@@ -42,8 +42,8 @@ use tamma_brain_protocol::{
 
 use crate::{
     adapters::{SeatDevices, SeatIdempotency, SeatReplay},
-    channel::LitePacks,
     http::{LiteRequest, LiteResponse},
+    packs::LitePacks,
     retention::RETENTION,
     settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
     storage::SeatStorage,
@@ -162,7 +162,8 @@ impl<S: SeatStorage> SeatService<S> {
         &self.store
     }
 
-    /// Serve one request. `packs` is the engine for the current channel.
+    /// Serve one request. `packs` is the engine with what the request needs
+    /// ([`crate::packs::Need`]).
     pub fn handle(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> LiteResponse {
         if self.requests.fetch_add(1, Ordering::Relaxed) % PURGE_EVERY == PURGE_EVERY - 1 {
             // Opportunistic; the Durable Object's alarm is what bounds
@@ -207,8 +208,8 @@ impl<S: SeatStorage> SeatService<S> {
     }
 
     /// Serve an admin seat erase ([`ERASE_PATH`]). It needs no packs, so the
-    /// worker calls it before loading the channel: an erase must not depend on
-    /// R2, nor write the channel high-water mark into the seat's storage.
+    /// worker calls it before reading the flow store: an erase must not depend
+    /// on R2, nor write the index's `seq` into the seat's storage.
     pub fn handle_erase(&self, req: &LiteRequest, now: u64) -> LiteResponse {
         if req.body.len() > MAX_BODY_BYTES {
             return LiteResponse::payload_too_large();
@@ -377,7 +378,7 @@ impl<S: SeatStorage> SeatService<S> {
         }))
     }
 
-    /// Open a run token for this seat and refuse retired or foreign tokens.
+    /// Open a run token for this seat and refuse foreign tokens.
     fn open(
         &self,
         packs: &LitePacks,
@@ -385,7 +386,6 @@ impl<S: SeatStorage> SeatService<S> {
         sealed: &str,
         now: u64,
         resume: bool,
-        refuse_retired: bool,
     ) -> CoreResult<RunClaims> {
         let opened = if resume {
             packs
@@ -407,20 +407,7 @@ impl<S: SeatStorage> SeatService<S> {
             // A token from the Elsa backend cannot drive Lite.
             return Err(CoreError::InvalidRunToken);
         }
-        if refuse_retired {
-            Self::not_retired(packs, &claims)?;
-        }
         Ok(claims)
-    }
-
-    /// Runs on a retired version are refused. `next-step` and `respond`
-    /// check this after idempotent replay, as the gateway does, so a retried
-    /// step that was already answered still replays.
-    fn not_retired(packs: &LitePacks, claims: &RunClaims) -> CoreResult<()> {
-        if packs.retired.contains(&claims.pack_version) {
-            return Err(CoreError::VersionRetired);
-        }
-        Ok(())
     }
 
     fn record(&self, events: Vec<RunScopedEvent>, now: u64) {
@@ -626,7 +613,7 @@ impl<S: SeatStorage> SeatService<S> {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
         let body: NextStepRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
             step_seq: body.step_seq,
@@ -651,7 +638,6 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
-        Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -762,7 +748,6 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
-        Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -801,7 +786,7 @@ impl<S: SeatStorage> SeatService<S> {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
         let body: CancelRunRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, true, false)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, true)?;
         if claims.is_terminal() {
             return Err(CoreError::InstanceFinished);
         }
@@ -828,7 +813,6 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
-        Self::not_retired(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -849,7 +833,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn run_events(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: RunEventsRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, true, true)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, true)?;
         let run_id = claims.run_id.to_string();
         Ok(LiteResponse::json(
             200,
@@ -866,7 +850,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn evaluate(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: EvaluateRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
         Ok(LiteResponse::json(
             200,
             &packs.engine.evaluate(&claims, &body)?,
@@ -876,7 +860,7 @@ impl<S: SeatStorage> SeatService<S> {
     fn orc_decide(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
         let ctx = self.authed(req, now)?;
         let body: OrcDecideRequest = parse(&req.body)?;
-        let claims = self.open(packs, &ctx, &body.run_token, now, false, true)?;
+        let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
         Ok(LiteResponse::json(
             200,
             &packs.engine.orc_decide(&claims, &body)?,

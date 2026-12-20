@@ -1108,26 +1108,23 @@ impl PlaybookRegistry {
     /// Build a registry with `active` as the active pack and `draining`
     /// packs retained in `Draining` state for in-flight runs.
     pub fn with_draining(active: CompiledPack, draining: Vec<CompiledPack>, now_ms: u64) -> Self {
-        Self::with_unrunnable(Ok(active), draining, BTreeMap::new(), now_ms)
+        Self::with_unrunnable(vec![active], draining, BTreeMap::new(), None, now_ms)
     }
 
-    /// [`Self::with_draining`], plus the listed versions this gateway is too
-    /// old to run (`pack_id@version` to the gateway needed). `active` is the
-    /// tag new runs wait for when no version of its pack can run here.
+    /// [`Self::with_draining`] for any number of packs, plus the versions this
+    /// gateway is too old to run (`pack_id@version` to the gateway needed).
+    /// `waiting` is the one of them that new runs wait for when no pack is
+    /// active.
     pub fn with_unrunnable(
-        active: Result<CompiledPack, String>,
+        active: Vec<CompiledPack>,
         draining: Vec<CompiledPack>,
         unrunnable: BTreeMap<String, String>,
+        waiting: Option<String>,
         now_ms: u64,
     ) -> Self {
-        let (active, waiting) = match active {
-            Ok(a) => (Some(a), None),
-            Err(tag) => (None, Some(tag)),
-        };
-        let active_tag = active.as_ref().map(|a| a.version_tag.clone());
         let mut entries = Vec::with_capacity(draining.len() + 1);
         for p in draining {
-            if Some(&p.version_tag) != active_tag.as_ref() {
+            if !active.iter().any(|a| a.version_tag == p.version_tag) {
                 entries.push(PackEntry {
                     pack: Arc::new(p),
                     state: PackState::Draining,
@@ -1136,7 +1133,7 @@ impl PlaybookRegistry {
                 });
             }
         }
-        entries.extend(active.map(|active| PackEntry {
+        entries.extend(active.into_iter().map(|active| PackEntry {
             pack: Arc::new(active),
             state: PackState::Active,
             canary_tenants: HashSet::new(),
@@ -1222,8 +1219,8 @@ impl PlaybookRegistry {
         let active = st
             .entries
             .iter()
-            .find(|e| e.state == PackState::Active)
-            .and_then(|e| {
+            .filter(|e| e.state == PackState::Active)
+            .find_map(|e| {
                 e.pack
                     .workflows
                     .get(workflow_id)

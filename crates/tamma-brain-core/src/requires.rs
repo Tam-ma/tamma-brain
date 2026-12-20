@@ -195,7 +195,8 @@ mod tests {
         let needs = [("reference@9.0.0".to_string(), ">=9.1.0".to_string())];
         let newest = CompiledPack::reference().expect("reference");
         let tag = newest.version_tag.clone();
-        let reg = PlaybookRegistry::with_unrunnable(Ok(newest), vec![], needs.clone().into(), 1);
+        let reg =
+            PlaybookRegistry::with_unrunnable(vec![newest], vec![], needs.clone().into(), None, 1);
         assert!(matches!(
             reg.resolve_pinned("reference@9.0.0", "issue-to-pr", "9.0.0"),
             Err(CoreError::NeedsGateway { gateway, .. }) if gateway == ">=9.1.0"
@@ -214,9 +215,10 @@ mod tests {
             ("zeta@1.0.0".to_string(), ">=99.0.0".to_string()),
         ];
         let reg = PlaybookRegistry::with_unrunnable(
-            Err("reference@10.0.0".into()),
+            vec![],
             vec![other],
             needs.into(),
+            Some("reference@10.0.0".into()),
             1,
         );
         assert!(matches!(
