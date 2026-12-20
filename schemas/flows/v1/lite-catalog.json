@@ -1,0 +1,721 @@
+{
+  "actions": [
+    {
+      "description": "One model conversation as role on a tier, limited to allowed_tools and an optional turn budget.",
+      "id": "provider_turn",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_turns": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "role": {
+            "description": "Agent role a step must be executed as.",
+            "enum": [
+              "planner",
+              "implementer",
+              "tester",
+              "repairer",
+              "reviewer",
+              "orchestrator"
+            ],
+            "type": "string"
+          },
+          "tier": {
+            "description": "Capability/cost tier for model selection.",
+            "enum": [
+              "fast",
+              "balanced",
+              "frontier"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "allowed_tools",
+          "role",
+          "tier"
+        ],
+        "type": "object"
+      },
+      "mutating": true,
+      "roles": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ],
+      "title": "Model turn"
+    },
+    {
+      "description": "Run checks; every required check must be reported.",
+      "id": "verify_gate",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "gate_id": {
+            "type": "string"
+          },
+          "required_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "gate_id",
+          "required_checks"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "roles": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ],
+      "title": "Verification gate"
+    },
+    {
+      "description": "A pre-approved git action by key. In deliver stages: push, open_pull_request or merge, gated by the user's automation level.",
+      "id": "git_action",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "action_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action_key"
+        ],
+        "type": "object"
+      },
+      "mutating": true,
+      "roles": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ],
+      "title": "Git action"
+    },
+    {
+      "description": "Invoke one MCP tool whose arguments validate against the referenced schema.",
+      "id": "mcp_tool",
+      "inputs": {
+        "additionalProperties": false,
+        "properties": {
+          "args_schema_ref": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "args_schema_ref",
+          "server",
+          "tool"
+        ],
+        "type": "object"
+      },
+      "mutating": true,
+      "roles": [
+        "planner",
+        "implementer",
+        "tester",
+        "repairer",
+        "reviewer",
+        "orchestrator"
+      ],
+      "title": "MCP tool"
+    }
+  ],
+  "delivery_actions": [
+    {
+      "counts_as_delivery": false,
+      "id": "push"
+    },
+    {
+      "counts_as_delivery": true,
+      "id": "open_pull_request"
+    },
+    {
+      "counts_as_delivery": true,
+      "id": "merge"
+    }
+  ],
+  "document_kinds": [
+    {
+      "aliases": [],
+      "id": "plan"
+    },
+    {
+      "aliases": [],
+      "id": "patch"
+    },
+    {
+      "aliases": [],
+      "id": "review"
+    },
+    {
+      "aliases": [],
+      "id": "test_report"
+    },
+    {
+      "aliases": [
+        "plan"
+      ],
+      "id": "summary"
+    },
+    {
+      "aliases": [],
+      "id": "other"
+    }
+  ],
+  "engine": {
+    "baseline": 1,
+    "current": 1,
+    "features": {
+      "call:git_action": 1,
+      "call:mcp_tool": 1,
+      "call:provider_turn": 1,
+      "call:verify_gate": 1,
+      "delivery_action:merge": 1,
+      "delivery_action:open_pull_request": 1,
+      "delivery_action:push": 1,
+      "field:AutonomyDef.autonomous": 1,
+      "field:AutonomyDef.guided": 1,
+      "field:Band.pass_at": 1,
+      "field:Band.revise_at": 1,
+      "field:GatesDef.ambiguity": 1,
+      "field:GatesDef.autonomy": 1,
+      "field:GatesDef.gate": 1,
+      "field:GatesDef.plan": 1,
+      "field:LimitsDef.max_loops": 1,
+      "field:LimitsDef.max_total_steps": 1,
+      "field:LimitsDef.run_ttl_ms": 1,
+      "field:LimitsDef.step_ttl_ms": 1,
+      "field:LimitsDef.suspension_ttl_ms": 1,
+      "field:LimitsDef.wait_ttl_ms": 1,
+      "field:OrcPolicyDef.cross_provider_review": 1,
+      "field:OrcPolicyDef.role_providers": 1,
+      "field:PackDocument.orc": 1,
+      "field:PackDocument.pack_id": 1,
+      "field:PackDocument.version": 1,
+      "field:PackDocument.workflows": 1,
+      "field:Requirements.document_aliases": 1,
+      "field:Requirements.documents": 1,
+      "field:Requirements.lint_pass": 1,
+      "field:Requirements.tests_pass": 1,
+      "field:SpawnDef.label": 1,
+      "field:SpawnDef.role": 1,
+      "field:SpawnDef.workflow_id": 1,
+      "field:StageDef.acceptance_checks": 1,
+      "field:StageDef.await_all": 1,
+      "field:StageDef.exact_calls": 1,
+      "field:StageDef.kind": 1,
+      "field:StageDef.max_retries": 1,
+      "field:StageDef.on_denied": 1,
+      "field:StageDef.on_depth_limit": 1,
+      "field:StageDef.on_exhausted": 1,
+      "field:StageDef.on_fail": 1,
+      "field:StageDef.on_pass": 1,
+      "field:StageDef.on_revise": 1,
+      "field:StageDef.requires": 1,
+      "field:StageDef.role": 1,
+      "field:StageDef.spawn": 1,
+      "field:StageDef.stage_id": 1,
+      "field:StageDef.template": 1,
+      "field:StageDef.template_file": 1,
+      "field:StageDef.tier": 1,
+      "field:StageDef.title": 1,
+      "field:WorkflowDef.child_only": 1,
+      "field:WorkflowDef.entry": 1,
+      "field:WorkflowDef.gates": 1,
+      "field:WorkflowDef.limits": 1,
+      "field:WorkflowDef.min_protocol": 1,
+      "field:WorkflowDef.stages": 1,
+      "field:WorkflowDef.title": 1,
+      "field:WorkflowDef.version": 1,
+      "field:WorkflowDef.workflow_id": 1,
+      "stage_kind:deliver": 1,
+      "stage_kind:fanout": 1,
+      "stage_kind:review": 1,
+      "stage_kind:verify": 1,
+      "stage_kind:work": 1,
+      "target:complete": 1,
+      "target:escalate": 1,
+      "target:goto": 1,
+      "target:halt": 1,
+      "target:retry": 1,
+      "template_var:attempt": 1,
+      "template_var:issue.labels": 1,
+      "template_var:issue.language": 1,
+      "template_var:issue.summary": 1,
+      "template_var:issue.title": 1,
+      "template_var:max_attempts": 1,
+      "template_var:prior.status": 1,
+      "template_var:prior.summary": 1,
+      "template_var:user.decisions": 1
+    }
+  },
+  "event_kinds": [
+    "run.started",
+    "stage.changed",
+    "action.outcome",
+    "run.resumed",
+    "run.awaiting_human",
+    "run.human_wait_expired",
+    "run.finished"
+  ],
+  "floors": [
+    {
+      "max_items": 64,
+      "min_items": 1,
+      "path": "workflows[].stages"
+    },
+    {
+      "max": 2,
+      "min": 1,
+      "note": "Workflows with deliver stages need 2; Lite serves protocol 2 only.",
+      "path": "workflows[].min_protocol"
+    },
+    {
+      "max": 172800000,
+      "min": 60000,
+      "path": "workflows[].limits.run_ttl_ms",
+      "zero": "unbounded"
+    },
+    {
+      "max": 172800000,
+      "min": 10000,
+      "note": "At most run_ttl_ms when that is set.",
+      "path": "workflows[].limits.step_ttl_ms"
+    },
+    {
+      "max": 172800000,
+      "min": 1000,
+      "note": "At most run_ttl_ms when that is set.",
+      "path": "workflows[].limits.wait_ttl_ms",
+      "zero": "unbounded"
+    },
+    {
+      "max": 172800000,
+      "min": 1000,
+      "note": "At most run_ttl_ms when that is set.",
+      "path": "workflows[].limits.suspension_ttl_ms",
+      "zero": "unbounded"
+    },
+    {
+      "max": 65535,
+      "min": 0,
+      "path": "workflows[].limits.max_total_steps",
+      "zero": "unbounded"
+    },
+    {
+      "max": 255,
+      "min": 0,
+      "path": "workflows[].limits.max_loops",
+      "zero": "unbounded"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "note": "revise_at <= pass_at",
+      "path": "workflows[].gates.*.pass_at"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "path": "workflows[].gates.*.revise_at"
+    },
+    {
+      "max": 1.0,
+      "min": 0.0,
+      "path": "workflows[].gates.autonomy.*"
+    },
+    {
+      "max": 10,
+      "min": 0,
+      "path": "workflows[].stages[].max_retries"
+    },
+    {
+      "max_items": 8,
+      "min_items": 1,
+      "note": "Fan-out only.",
+      "path": "workflows[].stages[].spawn"
+    },
+    {
+      "max_chars": 64,
+      "min_chars": 1,
+      "path": "workflows[].stages[].spawn[].label"
+    },
+    {
+      "max": 3,
+      "note": "Longest acyclic spawn chain; recursive spawns must set on_depth_limit.",
+      "path": "spawn depth"
+    },
+    {
+      "max_items": 16,
+      "path": "workflows[].stages[].exact_calls"
+    },
+    {
+      "max": 500,
+      "min": 1,
+      "note": "Omitted means no turn limit.",
+      "path": "exact_calls[provider_turn].max_turns"
+    },
+    {
+      "max_items": 64,
+      "path": "exact_calls[provider_turn].allowed_tools"
+    },
+    {
+      "max_items": 32,
+      "path": "exact_calls[verify_gate].required_checks"
+    },
+    {
+      "chars": "A-Z a-z 0-9 -_.:/#",
+      "max_chars": 128,
+      "min_chars": 1,
+      "path": "exact_calls[*] names"
+    },
+    {
+      "chars": "A-Z a-z 0-9 - _ . :",
+      "max_chars": 128,
+      "min_chars": 1,
+      "path": "ids (pack_id, version, workflow_id, stage_id)"
+    }
+  ],
+  "format": 1,
+  "generated_by": "cargo run -p tamma-brain-core --bin tamma-brain-flows -- export",
+  "halt_codes": [
+    "step_budget_exhausted",
+    "run_expired",
+    "policy_violation",
+    "wait_expired",
+    "cancelled"
+  ],
+  "pack_schema": "schemas/flows/v1/lite-pack.schema.json",
+  "roles": [
+    {
+      "canonical_document": "plan",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "planner"
+    },
+    {
+      "canonical_document": "patch",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "implementer"
+    },
+    {
+      "canonical_document": "test_report",
+      "default_tools": [
+        "read_file",
+        "search",
+        "run_tests",
+        "run_lint"
+      ],
+      "id": "tester"
+    },
+    {
+      "canonical_document": "patch",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "repairer"
+    },
+    {
+      "canonical_document": "review",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "reviewer"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [],
+      "id": "orchestrator"
+    }
+  ],
+  "run_outcomes": [
+    "succeeded",
+    "not_delivered",
+    "escalated",
+    "halted",
+    "wait_expired"
+  ],
+  "source": "lite",
+  "stage_kinds": [
+    {
+      "description": "One governed model turn that produces documents (plan, patch, report).",
+      "id": "work",
+      "min_protocol": 1,
+      "outcomes": [
+        {
+          "meaning": "The step met the stage's requirements.",
+          "outcome": "pass",
+          "route": "on_pass"
+        },
+        {
+          "meaning": "The step failed or missed a requirement.",
+          "outcome": "fail",
+          "route": "on_fail"
+        },
+        {
+          "meaning": "The step asked for a revision (falls back to on_fail when on_revise is not set).",
+          "outcome": "revise",
+          "route": "on_revise"
+        },
+        {
+          "fixed": "escalate",
+          "meaning": "The client reported it cannot go on.",
+          "outcome": "blocked"
+        },
+        {
+          "meaning": "Retries used up (default escalate).",
+          "outcome": "exhausted",
+          "route": "on_exhausted"
+        }
+      ],
+      "title": "Work"
+    },
+    {
+      "description": "A model turn plus a verification gate; requires.tests_pass / lint_pass must be reported true.",
+      "id": "verify",
+      "min_protocol": 1,
+      "outcomes": [
+        {
+          "meaning": "The step met the stage's requirements.",
+          "outcome": "pass",
+          "route": "on_pass"
+        },
+        {
+          "meaning": "The step failed or missed a requirement.",
+          "outcome": "fail",
+          "route": "on_fail"
+        },
+        {
+          "meaning": "The step asked for a revision (falls back to on_fail when on_revise is not set).",
+          "outcome": "revise",
+          "route": "on_revise"
+        },
+        {
+          "fixed": "escalate",
+          "meaning": "The client reported it cannot go on.",
+          "outcome": "blocked"
+        },
+        {
+          "meaning": "Retries used up (default escalate).",
+          "outcome": "exhausted",
+          "route": "on_exhausted"
+        }
+      ],
+      "title": "Verify"
+    },
+    {
+      "description": "A model review; review_approved routes pass, changes requested routes revise.",
+      "id": "review",
+      "min_protocol": 1,
+      "outcomes": [
+        {
+          "meaning": "The step met the stage's requirements.",
+          "outcome": "pass",
+          "route": "on_pass"
+        },
+        {
+          "meaning": "The step failed or missed a requirement.",
+          "outcome": "fail",
+          "route": "on_fail"
+        },
+        {
+          "meaning": "The step asked for a revision (falls back to on_fail when on_revise is not set).",
+          "outcome": "revise",
+          "route": "on_revise"
+        },
+        {
+          "fixed": "escalate",
+          "meaning": "The client reported it cannot go on.",
+          "outcome": "blocked"
+        },
+        {
+          "meaning": "Retries used up (default escalate).",
+          "outcome": "exhausted",
+          "route": "on_exhausted"
+        },
+        {
+          "fixed": "await_human",
+          "meaning": "No verdict reported (protocol v2 asks the person; v1 counts it as fail).",
+          "outcome": "review_approval_unknown"
+        }
+      ],
+      "title": "Review"
+    },
+    {
+      "description": "Spawns child playbooks (spawn) and waits for their fan-in. Cannot be the entry or retry.",
+      "id": "fanout",
+      "min_protocol": 1,
+      "outcomes": [
+        {
+          "meaning": "Every awaited child succeeded.",
+          "outcome": "pass",
+          "route": "on_pass"
+        },
+        {
+          "meaning": "A child failed.",
+          "outcome": "fail",
+          "route": "on_fail"
+        },
+        {
+          "meaning": "Spawning would exceed the depth floor (default halt).",
+          "outcome": "depth_limit",
+          "route": "on_depth_limit"
+        }
+      ],
+      "title": "Fan-out"
+    },
+    {
+      "description": "Requests exactly one delivery action (git_action push, open_pull_request or merge); the client gates it by the user's automation level. Protocol v2 only.",
+      "id": "deliver",
+      "min_protocol": 2,
+      "outcomes": [
+        {
+          "meaning": "The action ran (outcome done).",
+          "outcome": "pass",
+          "route": "on_pass"
+        },
+        {
+          "meaning": "The step failed.",
+          "outcome": "fail",
+          "route": "on_fail"
+        },
+        {
+          "fixed": "escalate",
+          "meaning": "The client reported it cannot go on and gave no action outcome.",
+          "outcome": "blocked"
+        },
+        {
+          "fixed": "await_human",
+          "meaning": "The action waits for the person's approval.",
+          "outcome": "needs_approval"
+        },
+        {
+          "meaning": "The action was denied (default: complete as not_delivered).",
+          "outcome": "denied",
+          "route": "on_denied"
+        },
+        {
+          "fixed": "repair",
+          "meaning": "The change failed its done checks before the action; back to the repair stage while the loop budget lasts, then escalate.",
+          "outcome": "checks_failed"
+        },
+        {
+          "meaning": "Retries used up (default escalate).",
+          "outcome": "exhausted",
+          "route": "on_exhausted"
+        }
+      ],
+      "title": "Deliver"
+    }
+  ],
+  "targets": [
+    {
+      "description": "Go to the named stage ({\"goto\": \"stage_id\"}).",
+      "id": "goto"
+    },
+    {
+      "description": "Finish the run as succeeded.",
+      "id": "complete"
+    },
+    {
+      "description": "Run the same stage again (counts against max_retries; not allowed for on_pass, on_exhausted, on_depth_limit, on_denied).",
+      "id": "retry"
+    },
+    {
+      "description": "Stop and hand the run to the person.",
+      "id": "escalate"
+    },
+    {
+      "description": "Stop the run (policy violation).",
+      "id": "halt"
+    }
+  ],
+  "template_vars": [
+    {
+      "description": "The issue's title, one line.",
+      "name": "issue.title"
+    },
+    {
+      "description": "The issue's description (or \"(no description provided)\").",
+      "name": "issue.summary"
+    },
+    {
+      "description": "The issue's labels, comma separated (or \"none\").",
+      "name": "issue.labels"
+    },
+    {
+      "description": "The repository's primary language (or \"unspecified\").",
+      "name": "issue.language"
+    },
+    {
+      "description": "Status of the previous attempt at this stage.",
+      "name": "prior.status"
+    },
+    {
+      "description": "What the previous step reported.",
+      "name": "prior.summary"
+    },
+    {
+      "description": "1-based attempt number at this stage.",
+      "name": "attempt"
+    },
+    {
+      "description": "Attempts this stage allows (or \"unlimited\").",
+      "name": "max_attempts"
+    },
+    {
+      "description": "Answers the person gave at earlier waits.",
+      "name": "user.decisions"
+    }
+  ],
+  "tiers": [
+    "fast",
+    "balanced",
+    "frontier"
+  ]
+}

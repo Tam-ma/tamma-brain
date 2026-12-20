@@ -14,10 +14,23 @@ use tamma_brain_protocol::{
 
 use crate::engine::Advanced;
 
+/// Every event kind a pack-engine run can record. The flow catalog exports
+/// this list; `event` refuses any other kind in debug builds.
+pub const EVENT_KINDS: &[&str] = &[
+    "run.started",
+    "stage.changed",
+    "action.outcome",
+    "run.resumed",
+    "run.awaiting_human",
+    "run.human_wait_expired",
+    "run.finished",
+];
+
 /// An event and the run id it is recorded under.
 pub type RunScopedEvent = (String, RunEvent);
 
 fn event(kind: &str, now_ms: u64, f: impl FnOnce(&mut RunEvent)) -> RunEvent {
+    debug_assert!(EVENT_KINDS.contains(&kind), "unlisted event kind {kind}");
     let mut ev = RunEvent {
         acceptance: None,
         origin: None,
