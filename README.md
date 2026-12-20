@@ -5,7 +5,7 @@ High-throughput, horizontally stateless Cloud Workflow Brain powering both **Tam
 ## Architecture Principles
 
 - **Split-Brain IP Protection:** The workflow catalog, stage graphs, branching/repair loops, scoring rubrics, and Orc playbooks live server-side. Clients receive **one compiled, task-specific ephemeral step directive at a time** — never raw reusable templates or full workflow graphs.
-- **Horizontally Stateless & Sub-15ms Hot Path:** XChaCha20-Poly1305-sealed `run_token`s carry the compact stage cursor + seat/device binding with zero sticky sessions. Deterministic transitions and brief compilation execute in memory; audit telemetry flushes asynchronously.
+- **Horizontally Stateless:** XChaCha20-Poly1305-sealed `run_token`s carry the compact stage cursor + seat/device binding with zero sticky sessions. Audit telemetry flushes asynchronously.
 - **Authenticated & Abuse-Resistant:** Per-seat EdDSA JWT + device-bound Ed25519 DPoP proof, Tamma AI entitlement gate, O(1) token-bucket + sliding-window anomaly limits, receipt idempotency, and per-seat invisible directive watermarking.
 - **Playbooks Are Data:** No playbook is built in. Lite reads signed packs from a flow store, and the Elsa cells have their own flows. A run stays on the version it started with.
 

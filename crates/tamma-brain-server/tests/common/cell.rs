@@ -120,6 +120,8 @@ struct Inner {
     next_reply: Mutex<Option<InternalCellDecision>>,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
+    /// How long every request takes, in milliseconds.
+    delay_ms: AtomicU64,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -181,6 +183,7 @@ impl MockCell {
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             busy: AtomicU32::new(0),
+            delay_ms: AtomicU64::new(0),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -266,6 +269,12 @@ impl MockCell {
         self.inner.busy.store(n, Ordering::Relaxed);
     }
 
+    /// Every request takes `delay` from now on.
+    pub fn slow_down(&self, delay: Duration) {
+        let ms = delay.as_millis() as u64;
+        self.inner.delay_ms.store(ms, Ordering::Relaxed);
+    }
+
     /// Instances (roots and children) owned by `tenant` + `seat`.
     pub fn instances_of(&self, tenant: &str, seat: &str) -> usize {
         let m = self.inner.instances.lock().expect("lock");
@@ -326,6 +335,10 @@ fn reject(inner: &Inner, status: StatusCode) -> Response {
 /// signature over the exact body bytes, then re-attach the body for the
 /// typed `Json<T>` handlers.
 async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Response {
+    let delay = inner.delay_ms.load(Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let (mut parts, body) = req.into_parts();
     let h = |n: &str| {
         parts
