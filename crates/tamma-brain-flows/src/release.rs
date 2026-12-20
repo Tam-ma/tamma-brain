@@ -20,6 +20,17 @@ use crate::{
 };
 
 pub const RELEASES_DIR: &str = "deploy/lite/releases";
+/// The checked-in manifests, for checking packs kept in another repository.
+const BUILT_IN: &[(&str, &str)] = &[
+    (
+        "deploy/lite/releases/0.1.0.json",
+        include_str!("../../../deploy/lite/releases/0.1.0.json"),
+    ),
+    (
+        "deploy/lite/releases/0.2.0.json",
+        include_str!("../../../deploy/lite/releases/0.2.0.json"),
+    ),
+];
 pub const RELEASE_SCHEMA: &str = "tamma.lite-release.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +108,16 @@ pub fn trusted(base: &BTreeMap<String, Vec<u8>>) -> Result<Vec<Release>, String>
     out.retain(|r| r.gateway != GATEWAY_VERSION);
     out.push(Release::empty(GATEWAY_VERSION, ENGINE_VERSION));
     Ok(out)
+}
+
+/// [`trusted`], with the manifests built into this program.
+pub fn built_in() -> Result<Vec<Release>, String> {
+    let files = BUILT_IN.iter();
+    trusted(
+        &files
+            .map(|(p, b)| (p.to_string(), b.as_bytes().to_vec()))
+            .collect(),
+    )
 }
 
 /// The manifest files in the working tree, by repo-relative path.
@@ -227,6 +248,19 @@ mod tests {
             mine.packs.len(),
             tamma_brain_core::pack::EMBEDDED_PACKS.len()
         );
+    }
+
+    #[test]
+    fn every_checked_in_manifest_is_built_in() {
+        let here = files(&root()).expect("files");
+        let built: BTreeMap<_, _> = BUILT_IN
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.as_bytes().to_vec()))
+            .collect();
+        assert!(here == built, "add the new manifest to BUILT_IN");
+        let engines = built_in().expect("releases");
+        assert!(engines.iter().any(|r| r.gateway == "0.1.0"));
+        assert!(engines.iter().any(|r| r.gateway == GATEWAY_VERSION));
     }
 
     fn codes(

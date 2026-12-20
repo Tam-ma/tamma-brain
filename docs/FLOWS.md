@@ -52,6 +52,24 @@ cargo run -p tamma-brain-flows -- validate a.json     # given files
 cargo run -p tamma-brain-flows -- validate --json     # machine-readable issues
 ```
 
+For packs kept elsewhere, such as `lite/` in Tam-ma/flows, name the folder. It
+holds `<pack id>/<version>.json`:
+
+```sh
+tamma-brain-flows validate --packs <flows>/lite [--json]
+tamma-brain-flows versions --packs <flows>/lite --base origin/main [--json]
+tamma-brain-flows rollback --packs <flows>/lite --pack <id> --to <version> --note <text> [--write]
+```
+
+They need no tamma-brain checkout: the schema, the engine's features and the
+gateway releases are built into the program. `--base` is a revision of the
+repository the folder is in. `validate` adds the code `path` for a file that is
+not where its id and version say; the other two fail on one. Files next to the pack
+folders are ignored, but a link, or anything in a pack folder that is not a
+`.json` file, is an error. `versions` fails when the base has no packs in that folder,
+since a renamed folder would lose its history; add `--first` for the first ones. The
+output is the same otherwise.
+
 Each issue has a `code` (`parse`, `schema` or `compile`), a JSON `pointer`
 where known, and a `message`. "Shipped" means the source packs and the pack
 inside every signed Lite bundle under `deploy/lite/r2/packs/`.

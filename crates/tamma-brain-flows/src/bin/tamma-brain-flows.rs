@@ -8,18 +8,26 @@
 //!     Validate packs against the schema and the compiler. With no files,
 //!     every shipped pack (source packs and Lite bundles), and checks each
 //!     bundle is byte-for-byte a source pack.
+//! tamma-brain-flows validate --packs <dir> [--json]
+//!     The same for every pack in a folder `<dir>/<pack id>/<version>.json`,
+//!     such as `lite/` in Tam-ma/flows, and that each is where it belongs.
 //! tamma-brain-flows versions --base <git rev> [--json] [--root <dir>]
 //!     Check the version rules against a base revision: published versions
 //!     unchanged, semver, required bumps, changelogs, spawn ranges, requires,
 //!     and released gateway manifests unchanged.
+//! tamma-brain-flows versions --packs <dir> --base <git rev> [--first] [--json]
+//!     The version rules for such a folder, against a revision of the
+//!     repository it is in. The gateway releases are those built in.
+//!     --first: the base has no packs there yet.
 //! tamma-brain-flows release [--check] [--root <dir>]
 //!     Write deploy/lite/releases/<gateway version>.json: the engine, packs
 //!     and playbooks this gateway version ships. --check only compares.
 //! tamma-brain-flows storage --base <git rev> [--root <dir>]
 //!     Check the seat storage schema only adds to the base revision's.
-//! tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
+//! tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir> | --packs <dir>]
 //!     Republish an old version's content as a new version (printed, or
-//!     written to packs/<id>/pack-<new>.json with --write).
+//!     written to packs/<id>/pack-<new>.json, or <dir>/<id>/<new>.json,
+//!     with --write).
 //! tamma-brain-flows store <dir> [--channel <name>] [--keys <keys.json>] [--list]
 //!     Check a flow store folder (`<dir>/production/index.json` and the files it
 //!     lists) exactly as the Lite Worker reads it, with the keys the Worker
@@ -31,17 +39,18 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use tamma_brain_flows::{
-    bundle_changes, bundle_files, bundle_source_mismatches, export, git_bundle_files,
-    git_files_under, git_pack_files, release, requires, run, shipped_packs, shipped_record,
-    source_pack_files, stale_exports, storage, store, validate, versions, ShippedPack,
-    SOURCE_PACKS_DIR,
+    bundle_changes, bundle_files, bundle_source_mismatches, export, folder_pack_files,
+    folder_packs, git_bundle_files, git_files_under, git_folder_pack_files, git_pack_files,
+    misplaced, release, requires, run, shipped_packs, shipped_record, source_pack_files,
+    stale_exports, storage, store, validate, versions, ShippedPack, SOURCE_PACKS_DIR,
 };
 
 const USAGE: &str = "usage:
   tamma-brain-flows export [--check] [--root <dir>]
   tamma-brain-flows validate [--json] [--root <dir>] [<pack.json>...]
-  tamma-brain-flows versions --base <git rev> [--json] [--root <dir>]
-  tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
+  tamma-brain-flows validate --packs <dir> [--json]
+  tamma-brain-flows versions --base <git rev> [--json] [--root <dir> | --packs <dir> [--first]]
+  tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir> | --packs <dir>]
   tamma-brain-flows release [--check] [--root <dir>]
   tamma-brain-flows storage --base <git rev> [--root <dir>]
   tamma-brain-flows store <dir> [--channel <name>] [--keys <keys.json>] [--list]
@@ -65,6 +74,9 @@ struct Args {
     channel: Option<String>,
     keys: Option<PathBuf>,
     list: bool,
+    packs: Option<PathBuf>,
+    first: bool,
+    root_given: bool,
     files: Vec<PathBuf>,
 }
 
@@ -78,7 +90,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--check" => a.check = true,
             "--json" => a.json = true,
             "--write" => a.write = true,
-            "--root" => a.root = PathBuf::from(it.next()?),
+            "--root" => {
+                a.root = PathBuf::from(it.next()?);
+                a.root_given = true;
+            }
             "--base" => a.base = Some(it.next()?),
             "--pack" => a.pack = Some(it.next()?),
             "--to" => a.to = Some(it.next()?),
@@ -86,6 +101,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--channel" => a.channel = Some(it.next()?),
             "--keys" => a.keys = Some(PathBuf::from(it.next()?)),
             "--list" => a.list = true,
+            "--packs" if a.packs.is_none() => a.packs = Some(PathBuf::from(it.next()?)),
+            "--first" => a.first = true,
             s if s.starts_with("--") => return None,
             _ => a.files.push(PathBuf::from(x)),
         }
@@ -109,6 +126,13 @@ fn main() -> ExitCode {
     let Some(a) = parse(args) else {
         return usage();
     };
+    let takes_packs = matches!(cmd.as_str(), "validate" | "versions" | "rollback");
+    if a.packs.is_some() && (!takes_packs || a.root_given || !a.files.is_empty()) {
+        return usage();
+    }
+    if a.first && (cmd != "versions" || a.packs.is_none()) {
+        return usage();
+    }
     match cmd.as_str() {
         "export" if a.check => {
             let stale = stale_exports(&a.root);
@@ -142,8 +166,13 @@ fn main() -> ExitCode {
 }
 
 fn validate_cmd(a: &Args) -> ExitCode {
-    let all = a.files.is_empty();
-    let packs = if all {
+    let all = a.files.is_empty() && a.packs.is_none();
+    let packs = if let Some(dir) = &a.packs {
+        match folder_packs(dir) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        }
+    } else if all {
         match shipped_packs(&a.root) {
             Ok(p) => p,
             Err(e) => return fail(e),
@@ -170,6 +199,11 @@ fn validate_cmd(a: &Args) -> ExitCode {
         for (_, msg) in mismatches.iter().filter(|(o, _)| *o == p.origin) {
             if let Some(arr) = issues.as_array_mut() {
                 arr.push(serde_json::json!({"code": "bundle-source", "message": msg}));
+            }
+        }
+        if let (Some(_), Ok(doc)) = (&a.packs, serde_json::from_str(&p.json)) {
+            if let (Some(msg), Some(arr)) = (misplaced(&p.origin, &doc), issues.as_array_mut()) {
+                arr.push(serde_json::json!({"code": "path", "message": msg}));
             }
         }
         let list = issues.as_array().cloned().unwrap_or_default();
@@ -204,6 +238,29 @@ fn versions_cmd(a: &Args) -> ExitCode {
     let Some(base) = &a.base else {
         return usage();
     };
+    if let Some(dir) = &a.packs {
+        let check = || -> Result<_, String> {
+            let old = git_folder_pack_files(dir, base)?;
+            // A folder that was renamed would lose its whole history.
+            if old.is_empty() != a.first {
+                return Err(if a.first {
+                    format!("--first: {base} already has packs in this folder")
+                } else {
+                    format!(
+                        "{base} has no packs in this folder; if they are its first, add --first"
+                    )
+                });
+            }
+            let head = folder_pack_files(dir)?;
+            let mut findings = versions::check(&old, &head, &Default::default());
+            findings.extend(requires::check(&old, &head, &release::built_in()?));
+            Ok((findings, head.len()))
+        };
+        return match check() {
+            Ok((findings, n)) => report_findings(a, base, &findings, n),
+            Err(e) => fail(e),
+        };
+    }
     let base_files = match git_pack_files(&a.root, base) {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -236,15 +293,16 @@ fn versions_cmd(a: &Args) -> ExitCode {
         }
         Err(e) => return fail(e),
     }
+    report_findings(a, base, &findings, head.len())
+}
+
+fn report_findings(a: &Args, base: &str, findings: &[versions::Finding], packs: usize) -> ExitCode {
     if a.json {
-        println!("{}", serde_json::to_string(&findings).unwrap_or_default());
+        println!("{}", serde_json::to_string(findings).unwrap_or_default());
     } else if findings.is_empty() {
-        println!(
-            "version rules hold for {} pack versions against {base}",
-            head.len()
-        );
+        println!("version rules hold for {packs} pack versions against {base}");
     } else {
-        for f in &findings {
+        for f in findings {
             println!(
                 "FAIL  {}{} [{}] {}",
                 f.pack,
@@ -268,11 +326,15 @@ fn rollback_cmd(a: &Args) -> ExitCode {
     let (Some(pack), Some(to), Some(note)) = (&a.pack, &a.to, &a.note) else {
         return usage();
     };
-    let head = match source_pack_files(&a.root) {
+    let (head, releases) = match &a.packs {
+        Some(dir) => (folder_pack_files(dir), release::built_in()),
+        None => (source_pack_files(&a.root), release::releases(&a.root)),
+    };
+    let head = match head {
         Ok(f) => f,
         Err(e) => return fail(e),
     };
-    let releases = match release::releases(&a.root) {
+    let releases = match releases {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -289,11 +351,14 @@ fn rollback_cmd(a: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let version = doc["version"].as_str().unwrap_or_default();
-    let path = a
-        .root
-        .join(SOURCE_PACKS_DIR)
-        .join(pack)
-        .join(format!("pack-{version}.json"));
+    let path = match &a.packs {
+        Some(dir) => dir.join(pack).join(format!("{version}.json")),
+        None => a
+            .root
+            .join(SOURCE_PACKS_DIR)
+            .join(pack)
+            .join(format!("pack-{version}.json")),
+    };
     if path.exists() {
         return fail(format!("{} already exists", path.display()));
     }
