@@ -146,7 +146,7 @@ fn erase_of_an_unused_seat_writes_only_the_marker_and_blocks_enrolment() {
     );
     assert_eq!(st.device_counts(), (0, 1));
     assert!(st.device_is_revoked(tamma_brain_core::auth::ERASED_SEAT_MARKER));
-    assert_eq!(st.meta_get("channel_seq").expect("read"), None);
+    assert_eq!(st.meta_get("flow_index:lite:test").expect("read"), None);
     // A bearer issued before the erase cannot enrol a first device.
     let s = Seat::new(&t, k, "tenant-u", "seat-never");
     let r = s.register();

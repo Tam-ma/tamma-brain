@@ -20,7 +20,7 @@
 //! tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
 //!     Republish an old version's content as a new version (printed, or
 //!     written to packs/<id>/pack-<new>.json with --write).
-//! tamma-brain-flows store <dir> [--channel <name>] [--keys <key_id:base64url,...>]
+//! tamma-brain-flows store <dir> [--channel <name>] [--keys <keys.json>] [--list]
 //!     Check a flow store folder (`<dir>/production/index.json` and the files it
 //!     lists) exactly as the Lite Worker reads it, with the keys the Worker
 //!     trusts. Prints one JSON object: what new runs will start on.
@@ -44,7 +44,7 @@ const USAGE: &str = "usage:
   tamma-brain-flows rollback --pack <id> --to <version> --note <text> [--write] [--root <dir>]
   tamma-brain-flows release [--check] [--root <dir>]
   tamma-brain-flows storage --base <git rev> [--root <dir>]
-  tamma-brain-flows store <dir> [--channel <name>] [--keys <key_id:base64url,...>]
+  tamma-brain-flows store <dir> [--channel <name>] [--keys <keys.json>] [--list]
   tamma-brain-flows run dry-run|sandbox|replay ... (see `tamma-brain-flows run`)";
 
 fn usage() -> ExitCode {
@@ -63,7 +63,8 @@ struct Args {
     to: Option<String>,
     note: Option<String>,
     channel: Option<String>,
-    keys: Option<String>,
+    keys: Option<PathBuf>,
+    list: bool,
     files: Vec<PathBuf>,
 }
 
@@ -83,7 +84,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Option<Args> {
             "--to" => a.to = Some(it.next()?),
             "--note" => a.note = Some(it.next()?),
             "--channel" => a.channel = Some(it.next()?),
-            "--keys" => a.keys = Some(it.next()?),
+            "--keys" => a.keys = Some(PathBuf::from(it.next()?)),
+            "--list" => a.list = true,
             s if s.starts_with("--") => return None,
             _ => a.files.push(PathBuf::from(x)),
         }
@@ -331,8 +333,27 @@ fn store_cmd(a: &Args) -> ExitCode {
         return usage();
     };
     let channel = a.channel.as_deref().unwrap_or("production");
-    let keys = a.keys.as_deref().unwrap_or_else(|| store::worker_keys());
-    match store::check(dir, channel, keys) {
+    let keys = match &a.keys {
+        None => Ok(store::worker_keys().to_string()),
+        Some(f) => std::fs::read_to_string(f)
+            .map_err(|e| e.to_string())
+            .and_then(|s| store::keys_from_file(&s))
+            .map_err(|e| format!("{}: {e}", f.display())),
+    };
+    let keys = match keys {
+        Ok(k) => k,
+        Err(e) => return fail(e),
+    };
+    if a.list {
+        return match store::list(dir, channel, &keys) {
+            Ok(paths) => {
+                paths.iter().for_each(|p| println!("{p}"));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
+    }
+    match store::check(dir, channel, &keys) {
         Ok(c) => {
             println!("{}", serde_json::to_string(&c).unwrap_or_default());
             ExitCode::SUCCESS

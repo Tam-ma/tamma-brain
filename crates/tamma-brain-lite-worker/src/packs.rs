@@ -15,7 +15,7 @@ impl StoreReader for R2Store<'_> {
         let Some(obj) = bucket.get(key).execute().await.map_err(failed)? else {
             return Ok(None);
         };
-        if obj.size() as usize > max {
+        if obj.size() > max as u64 {
             return Err(format!("{key} is larger than {max} bytes"));
         }
         let body = obj.body().ok_or_else(|| format!("{key} has no body"))?;

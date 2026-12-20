@@ -421,7 +421,7 @@ pub enum OnRouterError {
 pub fn on_router_error(path: &str) -> OnRouterError {
     match path {
         ERASE_PATH => OnRouterError::RetryErase,
-        LITE_START_PATH | LITE_REGISTER_DEVICE_PATH => OnRouterError::RetryLite,
+        LITE_START_PATH | LITE_REGISTER_DEVICE_PATH | LITE_FLOWS_PATH => OnRouterError::RetryLite,
         _ => OnRouterError::Hetzner,
     }
 }
@@ -916,6 +916,7 @@ mod tests {
         );
         assert_eq!(after_lite(LiteReason::Chosen, None), AfterLite::Unavailable);
         assert_eq!(on_router_error(LITE_START_PATH), OnRouterError::RetryLite);
+        assert_eq!(on_router_error(LITE_FLOWS_PATH), OnRouterError::RetryLite);
         assert_eq!(
             on_router_error(LITE_REGISTER_DEVICE_PATH),
             OnRouterError::RetryLite

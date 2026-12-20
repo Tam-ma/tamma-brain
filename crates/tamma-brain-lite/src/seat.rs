@@ -586,6 +586,13 @@ impl<S: SeatStorage> SeatService<S> {
         }
         // Before the start counts toward the seat's anomaly limit.
         packs.engine.registry().can_start()?;
+        if packs.incomplete {
+            let registry = packs.engine.registry();
+            let found = registry.resolve_new(&ctx.tenant_id, &body.workflow_id);
+            if matches!(found, Err(CoreError::NotFound(_))) {
+                return Err(crate::packs::UNAVAILABLE);
+            }
+        }
         self.signal(&seat, Signal::RunStarted, now)?;
         let resp = packs.engine.start_run(&ctx, &body, now)?;
         let out = encode(&resp)?;

@@ -244,11 +244,15 @@ key, take it out of `FLOW_PUBKEYS` and deploy.
 the active one, whose `requires` this gateway meets, and that loads. A version that
 does not load is skipped and logged (1.0.0 serves protocol v1, which Lite never does).
 A run stays on the version it started on, and Lite loads that version by the run's
-token, whatever is active by then. Versions are read when first needed.
+token, whatever is active by then. Versions are read when first needed. A seat records
+the hash it first had for a version, and never runs other content under that version.
 
 **When something is wrong.** The index is read again at most once a minute. If it
-cannot be read or trusted, or a file does not match it, a seat keeps the versions it
-was using. A seat that has none yet answers `503` with a retry, and starts nothing.
+cannot be read or trusted, or a file does not match it, a seat keeps the last good set
+of versions it was using. A seat that has none yet answers `503` with a retry: for
+every start without an index, or for the starts of the pack whose file is bad. What
+failed is read again after 10 seconds at the earliest. The log names versions and
+reasons, never a pack's content.
 
 **Gateway rollback.** Runs pinned to a version that needs a newer gateway get
 `503 WORKFLOW.NEEDS_GATEWAY` with `needs_gateway` (such as `>=0.3.0`). That writes
@@ -262,22 +266,29 @@ engine.
 **Going back to an older pack** is a new version with the old content, in Tam-ma/flows.
 
 **What is live:** `GET https://brain.tamma.dev/v1/lite/flows` needs no sign-in and
-answers `{"channel", "seq", "commit", "packs": {"reference": "1.1.0"}}`: the index Lite
-has read, and what new runs start on. It can lag a publish by about a minute, and each
-seat reads the store by itself.
+answers `{"channel", "seq", "commit", "packs": {"reference": "1.1.0"}}`: what new runs
+start on, and the index it was chosen from. It can lag a publish by about a minute, and
+each seat reads the store by itself.
 
 **Check a store folder** with the Worker's own code and keys, before or after
 publishing:
 
 ```sh
-tamma-brain-flows store <dir> [--channel staging] [--keys <key_id:base64url,...>]
+tamma-brain-flows store <dir> [--channel staging] [--keys <keys.json>] [--list]
 ```
 
-`<dir>` holds the channel's folder. It fails if the signature, any listed file, or the
-start of new runs is wrong, and prints what new runs will start on.
+`<dir>` holds the channel's folder. It fails if the signature or any listed file is
+wrong, if this build cannot load a version, other than for needing a newer gateway or
+serving protocol v1 (a run may be on it), if a pack has no version to start, or if two packs start the same workflow. It
+prints what new runs will start on. `--keys` takes a file like `keys.json` in
+Tam-ma/flows and trusts those keys alone. `--list` only checks the index and prints the
+files it lists.
 
-The bucket `tamma-brain-lite-packs` held the signed channel that Workers before this
-one read. It stays for a rollback to one of them.
+**Rolling back the Worker.** Deploy an older one that reads this store. The ones before
+it read a signed channel in the bucket `tamma-brain-lite-packs`, which stays but has
+1.1.0 and nothing newer. Once a newer version is published, do not go back to those:
+runs on the newer version would get `404` until a Worker that reads the store is live
+again. Their tokens stay good until they expire.
 
 ## Deploying
 

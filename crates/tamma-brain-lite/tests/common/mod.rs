@@ -159,10 +159,25 @@ impl Fixture {
     }
 }
 
-/// What the index says a pack needs: as its first playbook declares.
+/// What the index says a pack needs: the highest its playbooks declare.
 pub fn requires(json: &str) -> BTreeMap<String, String> {
     let v: Value = serde_json::from_str(json).expect("json");
-    serde_json::from_value(v["workflows"][0]["requires"].clone()).unwrap_or_default()
+    let mut out = BTreeMap::<String, String>::new();
+    for w in v["workflows"].as_array().into_iter().flatten() {
+        let r: BTreeMap<String, String> =
+            serde_json::from_value(w["requires"].clone()).unwrap_or_default();
+        for (name, range) in r {
+            let numbers = |s: &str| -> Vec<u64> {
+                let n = s.trim_start_matches(">=").split('.');
+                n.map(|n| n.parse().expect("number")).collect()
+            };
+            let e = out.entry(name).or_insert_with(|| range.clone());
+            if numbers(&range) > numbers(e) {
+                *e = range;
+            }
+        }
+    }
+    out
 }
 
 pub fn load(

@@ -207,16 +207,9 @@ jobs:
             $WRANGLER r2 object get "$BUCKET/$1" --file "$store/$1" --remote </dev/null >/dev/null
           }
           fetch production/index.json
-          # Paths of the files it lists. `store` checks the signature below.
-          python3 -I -c 'import base64, json, re, sys
-          p = json.load(open(sys.argv[1]))["payload"]
-          i = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
-          for f in i["flows"].values():
-              for v in f["versions"].values():
-                  if not re.fullmatch(r"flows(/[A-Za-z0-9][A-Za-z0-9._-]*)+", v["path"]):
-                      sys.exit("unexpected path in the index")
-                  print(v["path"])' "$store/production/index.json" > paths.txt
-          while IFS= read -r -u 3 path; do fetch "production/$path"; done 3< paths.txt
+          # Its signature is checked before anything it lists is fetched.
+          cargo run -q -p tamma-brain-flows -- store "$store" --list > paths.txt
+          while IFS= read -r -u 3 path; do fetch "$path"; done 3< paths.txt
           cargo run -q -p tamma-brain-flows -- store "$store" | tee store.json
           # The live contract expects new runs on this version or a newer one.
           pack=$(jq -er '"reference@" + .packs.reference' store.json)
@@ -329,7 +322,7 @@ jobs:
           set -euo pipefail
           for _ in $(seq 1 24); do
             got=$(curl -fsS --max-time 10 "$HOST/v1/lite/flows" || true)
-            if jq -e --argjson seq "$FLOWS_SEQ" '.seq >= $seq and .packs.reference != null' <<<"$got" >/dev/null 2>&1; then
+            if jq -e --argjson seq "$FLOWS_SEQ" '.channel == "production" and .seq >= $seq and .packs.reference != null' <<<"$got" >/dev/null 2>&1; then
               echo "$got"; exit 0
             fi
             sleep 5

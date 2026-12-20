@@ -9,7 +9,7 @@ use common::*;
 use serde_json::{json, Value};
 use tamma_brain_core::pack::{REFERENCE_PACK_1_0_JSON, REFERENCE_PACK_1_1_JSON};
 use tamma_brain_lite::{
-    packs::{now_or_never, Need},
+    packs::{now_or_never, Need, StoreReader},
     LiteSettings, MemSeatStorage, PackCache, SeatStorage,
 };
 
@@ -200,8 +200,9 @@ fn a_version_that_does_not_load_is_skipped() {
     publish(&f, 3, &[v1]);
     assert_eq!(r.runs(), None);
     assert!(r.logged("v2 only"));
-    // A run pinned to one is told so, not asked to try again for ever.
+    // A run pinned to one is not asked to try again for ever.
     assert!(r.get(&Need::Run("reference@1.0.0".into())));
+    assert!(!r.logged("not loaded"));
 }
 
 #[test]
@@ -279,7 +280,7 @@ fn a_bad_download_is_not_a_version_to_skip() {
     publish(&f, 3, &[new, pack("reference", "1.3.0", |_| {})]);
     damage(&f, "flows/reference/1.3.0.json", None);
     assert_eq!(r.runs(), some(&["reference@1.2.0"]));
-    assert!(r.logged("keeping the last good versions"));
+    assert!(r.logged("reference@1.3.0 not loaded"));
     publish(
         &f,
         3,
@@ -289,6 +290,190 @@ fn a_bad_download_is_not_a_version_to_skip() {
         ],
     );
     assert_eq!(r.runs(), some(&["reference@1.3.0"]));
+}
+
+/// One pack that cannot be read does not stop the others, and its workflows
+/// are not called unknown.
+#[test]
+fn a_bad_download_stops_only_its_own_pack() {
+    let f = Fixture::new();
+    publish(
+        &f,
+        2,
+        &[
+            pack("acme", "1.0.0", |_| {}),
+            pack("reference", "1.1.0", |_| {}),
+        ],
+    );
+    let good = f.r2.lock().expect("lock").clone();
+    damage(&f, "flows/acme/1.0.0.json", None);
+    let mut t = InProcess::new(f, 1);
+    t.tick_ms = 0;
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-d", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let r = s.start_v2("issue-to-pr");
+    assert_eq!(r.body["pack_version"], "reference@1.1.0", "{}", r.body);
+    assert_eq!(s.start_v2("acme-issue-to-pr").status, 503);
+    *t.fixture.r2.lock().expect("lock") = good;
+    t.advance(MINUTE);
+    let r = s.start_v2("acme-issue-to-pr");
+    assert_eq!(r.body["pack_version"], "acme@1.0.0", "{}", r.body);
+    assert_eq!(s.start_v2("no-such-flow").status, 404);
+}
+
+/// A store whose reads wait until they are let through.
+struct Slow<'a> {
+    f: &'a Fixture,
+    /// Paths that wait, by how they end.
+    hold: RefCell<Vec<&'static str>>,
+    reads: RefCell<Vec<String>>,
+}
+
+impl StoreReader for Slow<'_> {
+    async fn get(&self, key: &str, _: usize) -> Result<Option<Vec<u8>>, String> {
+        self.reads.borrow_mut().push(key.to_string());
+        // What the store holds when the read starts.
+        let got = self.f.r2.lock().expect("lock").get(key).cloned();
+        std::future::poll_fn(|_| {
+            if self.hold.borrow().iter().any(|h| key.ends_with(h)) {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        Ok(got)
+    }
+}
+
+fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    struct Idle;
+    impl std::task::Wake for Idle {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    let waker = std::sync::Arc::new(Idle).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    match f.poll(&mut cx) {
+        std::task::Poll::Ready(v) => Some(v),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Two requests at once: the one that began with the older index ends last,
+/// and must not bring its versions back.
+#[test]
+fn a_slow_request_does_not_undo_a_newer_choice() {
+    let f = Fixture::new();
+    let v = |version: &str| pack("reference", version, |_| {});
+    publish(&f, 10, &[v("1.1.0"), v("1.2.0")]);
+    let slow = Slow {
+        f: &f,
+        hold: RefCell::new(vec!["1.2.0.json"]),
+        reads: RefCell::default(),
+    };
+    let (settings, seen) = (f.settings(), MemSeatStorage::default());
+    let cache = PackCache::default();
+    let log = |_: &str| {};
+    let ask = |now| cache.get(&slow, &settings, &seen, &Need::NewRun, now, &log);
+    let runs = || {
+        cache
+            .status()
+            .map(|s| (s.seq, s.packs["reference"].clone()))
+    };
+
+    let mut a = std::pin::pin!(ask(1));
+    assert!(poll(a.as_mut()).is_none(), "waits for 1.2.0");
+    publish(&f, 11, &[v("1.1.0"), v("1.2.0"), v("1.3.0")]);
+    let mut b = std::pin::pin!(ask(1 + MINUTE));
+    assert!(poll(b.as_mut()).expect("done").is_ok());
+    assert_eq!(runs(), Some((11, "1.3.0".into())));
+    slow.hold.borrow_mut().clear();
+    assert!(poll(a.as_mut()).expect("done").is_ok());
+    assert_eq!(runs(), Some((11, "1.3.0".into())));
+
+    // The same for the index: a slow read of the old one ends after the new
+    // one is trusted, and its request goes on with the new one.
+    publish(&f, 12, &[v("1.1.0"), v("1.3.0")]);
+    slow.hold.borrow_mut().push("index.json");
+    let mut a = std::pin::pin!(ask(1 + 2 * MINUTE));
+    assert!(poll(a.as_mut()).is_none(), "waits for the index");
+    // Meanwhile others go on with what is there, and read nothing.
+    let before = slow.reads.borrow().len();
+    let mut b = std::pin::pin!(ask(2 + 2 * MINUTE));
+    assert!(poll(b.as_mut()).expect("done").is_ok());
+    assert_eq!(slow.reads.borrow().len(), before);
+    publish(&f, 13, &[v("1.1.0"), v("1.3.0"), v("1.4.0")]);
+    let mut c = std::pin::pin!(ask(1 + 3 * MINUTE));
+    assert!(poll(c.as_mut()).is_none());
+    slow.hold.borrow_mut().clear();
+    assert!(poll(c.as_mut()).expect("done").is_ok());
+    assert!(poll(a.as_mut()).expect("done").is_ok());
+    assert_eq!(runs(), Some((13, "1.4.0".into())));
+}
+
+/// Anyone can ask what is live, so a store that is down is not read again at
+/// every request.
+#[test]
+fn what_failed_is_not_read_again_at_once() {
+    let f = Fixture::new();
+    let slow = Slow {
+        f: &f,
+        hold: RefCell::default(),
+        reads: RefCell::default(),
+    };
+    let (settings, seen) = (f.settings(), MemSeatStorage::default());
+    let logged = RefCell::new(0);
+    let log = |_: &str| *logged.borrow_mut() += 1;
+    for path in ["index.json", "flows/reference/1.1.0.json"] {
+        let good = f.r2.lock().expect("lock").clone();
+        damage(&f, path, None);
+        let cache = PackCache::default();
+        let ask = |now| {
+            let got = cache.get(&slow, &settings, &seen, &Need::NewRun, now, &log);
+            now_or_never(got).expect("ready").is_ok()
+        };
+        assert!(!ask(1));
+        let (reads, lines) = (slow.reads.borrow().len(), *logged.borrow());
+        for now in 2..50 {
+            assert!(!ask(now));
+        }
+        assert_eq!(slow.reads.borrow().len(), reads, "{path}");
+        assert_eq!(*logged.borrow(), lines, "{path}");
+        *f.r2.lock().expect("lock") = good;
+        assert!(ask(20_000), "{path}");
+    }
+}
+
+/// Not even a signed index changes a version that a seat has used.
+#[test]
+fn a_version_never_changes_for_a_seat() {
+    let f = Fixture::new();
+    let mut r = Reader::new(&f);
+    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
+    let mut other = pack("reference", "1.1.0", |_| {});
+    other.1.push('\n');
+    publish(&f, 2, &[other]);
+    let run = Need::Run("reference@1.1.0".into());
+    let mut r = r.evicted();
+    assert_eq!(r.runs(), None);
+    assert!(!r.get(&run));
+    assert!(r.logged("lists another file than before"));
+    // A seat that never had it takes what is there.
+    assert_eq!(Reader::new(&f).runs(), some(&["reference@1.1.0"]));
+}
+
+/// The compiler's messages can quote a pack, so they stay out of the log.
+#[test]
+fn the_log_has_no_content() {
+    let f = Fixture::new();
+    let bad = pack("reference", "1.2.0", |w| {
+        w["stages"] = json!("private-text");
+    });
+    publish(&f, 2, &[pack("reference", "1.1.0", |_| {}), bad]);
+    let mut r = Reader::new(&f);
+    assert_eq!(r.runs(), some(&["reference@1.1.0"]));
+    assert!(r.logged("reference@1.2.0 skipped: it does not compile"));
+    assert!(!r.logged("private-text"));
 }
 
 #[test]
@@ -372,7 +557,7 @@ fn only_a_run_request_names_a_version_to_load() {
     let token = s.start_v2("issue-to-pr").body["run_token"].clone();
     let need = |path: &str, body: Value| Need::of(&s.request(path, &body), &t.fixture.settings);
     let run = Need::Run("reference@1.1.0".into());
-    for path in ["next-step", "respond", "cancel", "events", "evaluate"] {
+    for path in ["next-step", "respond", "cancel", "evaluate"] {
         let path = format!("/v1/workflows/{path}");
         assert_eq!(need(&path, json!({"run_token": token})), run, "{path}");
         let junk = json!({"run_token": "v1.AAAA"});
@@ -382,7 +567,12 @@ fn only_a_run_request_names_a_version_to_load() {
     for path in ["/v1/workflows/start", "/v1/lite/workflows/start"] {
         assert_eq!(need(path, json!({})), Need::NewRun);
     }
-    for path in ["/v1/devices/register", "/v1/devices/revoke", "/nope"] {
+    for path in [
+        "/v1/workflows/events",
+        "/v1/devices/register",
+        "/v1/devices/revoke",
+        "/nope",
+    ] {
         assert_eq!(need(path, json!({"run_token": token})), Need::Nothing);
     }
 }
