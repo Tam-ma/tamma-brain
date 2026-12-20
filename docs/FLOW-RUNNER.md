@@ -29,10 +29,19 @@ once. After that it works offline.
 
 ### Without this repository
 
-Each [release](https://github.com/Tam-ma/tamma-brain/releases) named
-`flow-runner-<commit>` has one archive per system: macOS (Apple silicon and
-Intel), Linux and Windows (both x64). Inside are the program, the Worker it
-starts, and `COMMIT`:
+Every commit that reaches `main` has a release, `flow-runner-<the commit's
+first 7 hex digits>`. Earlier ones, from 7aa3167 on, get one when this
+repository's workflow is dispatched with the commit.
+
+```
+https://github.com/Tam-ma/tamma-brain/releases/download/flow-runner-<commit>/tamma-flow-runner-<target>.tar.gz
+https://github.com/Tam-ma/tamma-brain/releases/download/flow-runner-<commit>/SHA256SUMS
+```
+
+`<target>` is `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`. Each archive unpacks to
+a folder of that name with the program, the Worker it starts, and `COMMIT`, the
+full commit:
 
 ```sh
 tar -xzf tamma-flow-runner-aarch64-apple-darwin.tar.gz
@@ -40,10 +49,11 @@ cd tamma-flow-runner-aarch64-apple-darwin
 ./tamma-brain-flows run dry-run --worker lite-worker --definition my-pack.json --workflow <id>
 ```
 
-`SHA256SUMS` has the checksums, and `gh attestation verify <archive> --repo
-Tam-ma/tamma-brain` shows that this repository's CI built it. The programs are
-not signed for macOS or Windows. A new release is made when the runner or the
-Worker changes on `main`. Use the program and the Worker of the same archive.
+Check each archive against `SHA256SUMS`, which the release notes repeat. A
+commit from before #61 has no Windows build. Releases made when the commit reached `main` are also attested:
+`gh attestation verify <archive> --repo Tam-ma/tamma-brain` shows that this
+repository's CI built them. The programs are not signed for macOS or Windows.
+Use the program and the Worker of the same archive.
 
 ### From source
 
