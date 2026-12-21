@@ -41,7 +41,8 @@ use tamma_brain_protocol::{
     },
     limits as L,
     triage::{
-        answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow, needs_run_context,
+        answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
+        is_closed_vocabulary_workflow, needs_run_context,
     },
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
     Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall,
@@ -49,7 +50,7 @@ use tamma_brain_protocol::{
     OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 use uuid::Uuid;
 
@@ -429,7 +430,16 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
             }
             _ => true,
         })
-        && step.max_retries <= MAX_STEP_RETRIES;
+        && step.max_retries <= MAX_STEP_RETRIES
+        && step.output_schema.as_deref().map_or(true, is_valid_id)
+        && step.labels.as_ref().map_or(true, |ls| {
+            ls.len() <= L::MAX_LABELS
+                && ls.iter().all(|l| {
+                    l.chars().count() <= L::MAX_LABEL_CHARS
+                        && is_valid_id(l)
+                        && (step.stage_id != "labels.write" || is_allowed_tamma_label(l))
+                })
+        });
     if ok {
         Ok(())
     } else {
@@ -776,6 +786,9 @@ impl ElsaCellBackend {
                 max_retries: step.max_retries,
                 pack_version: &claims.pack_version,
                 workflow_version: &claims.workflow_version,
+                output_schema: step.output_schema.as_deref(),
+                review_vote: step.review_vote,
+                labels: step.labels.as_deref(),
             },
             now_ms,
         )
@@ -1110,6 +1123,7 @@ impl ElsaCellBackend {
                 pending_wait: None,
                 user_decisions: Vec::new(),
                 optional_max_turns: parent.optional_max_turns,
+                protocol_v3: parent.protocol_v3,
             };
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
@@ -1160,19 +1174,15 @@ impl ElsaCellBackend {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
         require_current_client(req)?;
-        let is_v2 = match req.protocol_version.as_deref() {
-            None | Some(PROTOCOL_VERSION) => false,
-            Some(PROTOCOL_VERSION_V2) => true,
+        let (is_v2, is_v3, negotiated) = match req.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => (false, false, PROTOCOL_VERSION),
+            Some(PROTOCOL_VERSION_V2) => (true, false, PROTOCOL_VERSION_V2),
+            Some(PROTOCOL_VERSION_V3) => (true, true, PROTOCOL_VERSION_V3),
             Some(_) => {
                 return Err(CoreError::BadRequest(
-                    "protocol_version must be 'v1' or 'v2'".into(),
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
                 ))
             }
-        };
-        let negotiated = if is_v2 {
-            PROTOCOL_VERSION_V2
-        } else {
-            PROTOCOL_VERSION
         };
         let issue = compact_issue(&req.issue)?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
@@ -1249,6 +1259,7 @@ impl ElsaCellBackend {
             optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
                 req.capabilities.as_deref(),
             ),
+            protocol_v3: is_v3,
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

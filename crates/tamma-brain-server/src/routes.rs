@@ -23,7 +23,7 @@ use tamma_brain_protocol::{
     EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -522,7 +522,7 @@ async fn start_run(
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
     {
-        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 && hdr != PROTOCOL_VERSION_V3 {
             return Err(
                 CoreError::BadRequest("unsupported x-tamma-protocol-version".into()).into(),
             );
@@ -540,10 +540,11 @@ async fn start_run(
         }
     }
     if let Some(v) = req.protocol_version.as_deref() {
-        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
-            return Err(
-                CoreError::BadRequest("protocol_version must be 'v1' or 'v2'".into()).into(),
-            );
+        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 && v != PROTOCOL_VERSION_V3 {
+            return Err(CoreError::BadRequest(
+                "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+            )
+            .into());
         }
     }
     let mut cap_hdrs = Vec::new();

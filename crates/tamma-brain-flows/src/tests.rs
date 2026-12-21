@@ -96,3 +96,62 @@ fn the_schema_rejects_unknown_keys_in_enum_keyed_maps() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn canonical_roles_and_lite_triage_validate_and_triager_is_rejected() {
+    use tamma_brain_protocol::Role;
+
+    // Every canonical role compiles and passes JSON schema validation.
+    let stages: Vec<Value> = Role::ALL_CANONICAL
+        .iter()
+        .enumerate()
+        .map(|(i, role)| {
+            let next = if i + 1 < Role::ALL_CANONICAL.len() {
+                serde_json::json!({"goto": format!("s_{}", i + 1)})
+            } else {
+                serde_json::json!("complete")
+            };
+            serde_json::json!({
+                "stage_id": format!("s_{i}"),
+                "title": format!("Stage {}", role.as_str()),
+                "role": role.as_str(),
+                "tier": "balanced",
+                "kind": "work",
+                "template": "Run stage for {{issue.title}}.",
+                "max_retries": 1,
+                "on_pass": next,
+                "on_fail": "halt"
+            })
+        })
+        .collect();
+    let pack = serde_json::json!({
+        "pack_id": "canonical-roles",
+        "version": "1.0.0",
+        "workflows": [{
+            "workflow_id": "all-canonical-roles",
+            "version": "1.0.0",
+            "title": "All 15 canonical roles",
+            "min_protocol": 2,
+            "entry": "s_0",
+            "limits": {"max_total_steps": 0, "max_loops": 0, "run_ttl_ms": 0, "step_ttl_ms": 60000},
+            "gates": {
+                "ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+                "plan": {"pass_at": 0.7, "revise_at": 0.4},
+                "gate": {"pass_at": 0.7, "revise_at": 0.4},
+                "autonomy": {"guided": 0.5, "autonomous": 0.8}
+            },
+            "stages": stages
+        }]
+    });
+    let issues = validate(&PackText::new("canonical", pack.to_string()));
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // "triager" is rejected by both schema and compiler.
+    let bad = validate(&pack_with(r#"{"role": "triager"}"#));
+    assert!(
+        bad.iter()
+            .any(|i| i.code == "schema" && i.pointer == "/workflows/0/stages/0/role"),
+        "{bad:?}"
+    );
+    assert!(bad.iter().any(|i| i.code == "compile"), "{bad:?}");
+}

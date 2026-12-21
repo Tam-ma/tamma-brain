@@ -457,15 +457,27 @@
       ]
     },
     "Role": {
-      "description": "Agent role a step must be executed as.",
+      "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
       "type": "string",
       "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ]
     },
     "RunContext": {
@@ -710,10 +722,27 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "labels": {
+          "description": "Brain-supplied tracker labels on `labels.write` stages (Story D15-2b). Closed `tamma:` vocabulary; omitted when `None`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "max_retries": {
           "type": "integer",
           "format": "uint8",
           "minimum": 0.0
+        },
+        "output_schema": {
+          "description": "Structured output schema identifier (e.g. `\"review_vote\"`, `\"review_findings\"`). Omitted on the wire when `None`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "pack_version": {
           "description": "Pinned pack version (`pack_id@version`).",
@@ -721,6 +750,13 @@
         },
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
+        },
+        "review_vote": {
+          "description": "Explicit review-vote operation flag (Story D15-2): instructs clients to extract `review_approved` on any specialist role turn, not only `Role::Reviewer`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "role": {
           "$ref": "#/definitions/Role"

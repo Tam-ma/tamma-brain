@@ -17,7 +17,12 @@ pub const PROTOCOL_VERSION: &str = "v1";
 /// stages (`push`, `open_pull_request`, `merge`), `HaltCode::WaitExpired`,
 /// `RunOutcome::NotDelivered`, and `POST /v1/workflows/respond`.
 pub const PROTOCOL_VERSION_V2: &str = "v2";
-/// Optional request header allowing clients to negotiate protocol version (`v1` | `v2`).
+/// Protocol v3 adds the 15 canonical roles, `decision.review.pentester`,
+/// `split.review.*`, `split.decide`, explicit `review_vote` / `output_schema`
+/// metadata on step directives, Brain-supplied `labels` on `labels.write`, and
+/// `StepReceipt::executed_role` (Stories D15-1, D15-2, D15-2b).
+pub const PROTOCOL_VERSION_V3: &str = "v3";
+/// Optional request header allowing clients to negotiate protocol version (`v1` | `v2` | `v3`).
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 /// Optional comma-separated request header advertising client capabilities
 /// (e.g. `optional_max_turns`) on `POST /v1/workflows/start` and
@@ -165,17 +170,118 @@ impl CellPool {
 }
 
 /// Agent role a step must be executed as.
+///
+/// Covers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire
+/// roles (`planner`, `implementer`, `repairer`) kept for backward compatibility
+/// with v1/v2 workflows and clients. `"triager"` and any other unknown role
+/// names are rejected on deserialization.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    // 15 canonical roles (Story D15-1)
+    Orchestrator,
+    ProductOwner,
+    Developer,
+    Devops,
+    Sre,
+    Tester,
+    Architect,
+    Reviewer,
+    Pentester,
+    TechWriter,
+    UxDesigner,
+    Researcher,
+    Dba,
+    ScrumMaster,
+    Support,
+    // Legacy v1/v2 wire roles kept for backward compatibility
     Planner,
     Implementer,
-    Tester,
     Repairer,
-    Reviewer,
-    Orchestrator,
+}
+
+impl Role {
+    /// The 15 canonical roles in specification order (Story D15-1).
+    pub const ALL_CANONICAL: [Role; 15] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+    ];
+
+    /// Every wire role (15 canonical + 3 legacy v1/v2 aliases).
+    pub const ALL: [Role; 18] = [
+        Role::Orchestrator,
+        Role::ProductOwner,
+        Role::Developer,
+        Role::Devops,
+        Role::Sre,
+        Role::Tester,
+        Role::Architect,
+        Role::Reviewer,
+        Role::Pentester,
+        Role::TechWriter,
+        Role::UxDesigner,
+        Role::Researcher,
+        Role::Dba,
+        Role::ScrumMaster,
+        Role::Support,
+        Role::Planner,
+        Role::Implementer,
+        Role::Repairer,
+    ];
+
+    /// Snake-case wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Orchestrator => "orchestrator",
+            Role::ProductOwner => "product_owner",
+            Role::Developer => "developer",
+            Role::Devops => "devops",
+            Role::Sre => "sre",
+            Role::Tester => "tester",
+            Role::Architect => "architect",
+            Role::Reviewer => "reviewer",
+            Role::Pentester => "pentester",
+            Role::TechWriter => "tech_writer",
+            Role::UxDesigner => "ux_designer",
+            Role::Researcher => "researcher",
+            Role::Dba => "dba",
+            Role::ScrumMaster => "scrum_master",
+            Role::Support => "support",
+            Role::Planner => "planner",
+            Role::Implementer => "implementer",
+            Role::Repairer => "repairer",
+        }
+    }
+
+    /// True for legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`).
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Role::Planner | Role::Implementer | Role::Repairer)
+    }
+
+    /// Map a role to its canonical role (`planner` -> `architect`,
+    /// `implementer`/`repairer` -> `developer`; canonical roles return themselves).
+    pub const fn canonical(self) -> Role {
+        match self {
+            Role::Planner => Role::Architect,
+            Role::Implementer | Role::Repairer => Role::Developer,
+            other => other,
+        }
+    }
 }
 
 /// Capability/cost tier for model selection.
@@ -474,6 +580,18 @@ pub struct StepDirective {
     pub expires_at_ms: u64,
     /// Opaque identifier; carries no client-meaningful information.
     pub watermark_id: String,
+    /// Structured output schema identifier (e.g. `"review_vote"`, `"review_findings"`).
+    /// Omitted on the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<String>,
+    /// Explicit review-vote operation flag (Story D15-2): instructs clients to extract
+    /// `review_approved` on any specialist role turn, not only `Role::Reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_vote: Option<bool>,
+    /// Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).
+    /// Closed `tamma:` vocabulary; omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
 }
 
 /// A typed, governed operation the client executes exactly as specified.
@@ -582,11 +700,20 @@ impl DocumentKind {
     /// Canonical document kind emitted by a client role.
     pub const fn canonical_for_role(role: Role) -> Self {
         match role {
-            Role::Planner => DocumentKind::Plan,
-            Role::Implementer | Role::Repairer => DocumentKind::Patch,
+            Role::Planner | Role::Architect => DocumentKind::Plan,
+            Role::Implementer | Role::Repairer | Role::Developer => DocumentKind::Patch,
             Role::Tester => DocumentKind::TestReport,
-            Role::Reviewer => DocumentKind::Review,
-            Role::Orchestrator => DocumentKind::Summary,
+            Role::Reviewer | Role::Pentester => DocumentKind::Review,
+            Role::Orchestrator
+            | Role::ProductOwner
+            | Role::Devops
+            | Role::Sre
+            | Role::TechWriter
+            | Role::UxDesigner
+            | Role::Researcher
+            | Role::Dba
+            | Role::ScrumMaster
+            | Role::Support => DocumentKind::Summary,
         }
     }
 
@@ -696,6 +823,10 @@ pub struct StepReceipt {
     /// Passed to the cell as sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AcceptanceCounts>,
+    /// Canonical role admitted on the real AI turn dispatch path (Stories D15-1, D15-2, D15-3);
+    /// omitted (`None`) on deterministic/bookkeeping steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_role: Option<Role>,
 }
 
 /// One issue a review left open. Each field is optional on the wire, as on
@@ -1694,6 +1825,15 @@ pub mod internal {
         pub exact_calls: Vec<ExactCall>,
         #[serde(default)]
         pub max_retries: u8,
+        /// Structured output schema identifier (e.g. `"review_vote"`, `"review_findings"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_schema: Option<String>,
+        /// Explicit review-vote operation flag (Story D15-2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub review_vote: Option<bool>,
+        /// Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub labels: Option<Vec<String>>,
     }
 
     /// A child instance started by the cell for a fan-out.
