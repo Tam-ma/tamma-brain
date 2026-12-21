@@ -395,6 +395,7 @@ impl Engine {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
+        require_current_client(req)?;
         let issue = compact_issue(&req.issue)?;
         let (pack, wf) = self.registry.resolve_new_for_protocol(
             &auth.tenant_id,
@@ -1506,102 +1507,34 @@ pub struct DirectiveParts<'a> {
     pub workflow_version: &'a str,
 }
 
-/// Fallback `max_turns` for older Desktop clients (and in-flight runs started
-/// before `CAPABILITY_OPTIONAL_MAX_TURNS`) whose `ExactCall::ProviderTurn`
-/// decoder requires the field, used when a stage has no specific historical
-/// budget. New clients declaring `optional_max_turns` receive `None` (field
-/// omitted on the wire).
-pub const LEGACY_DEFAULT_MAX_TURNS: u16 = 40;
+/// Refuse a run from a client that does not declare `optional_max_turns`:
+/// it cannot read a provider turn without a turn limit, and turn limits
+/// come only from the flow itself.
+pub fn require_current_client(req: &StartRunRequest) -> CoreResult<()> {
+    if tamma_brain_protocol::client_accepts_optional_max_turns(req.capabilities.as_deref()) {
+        Ok(())
+    } else {
+        Err(CoreError::ClientUpdateRequired)
+    }
+}
 
-/// Historical per-(workflow, stage, provider call) `max_turns` compatibility table for legacy
-/// Desktop clients that require an integer `max_turns` field on `ExactCall::ProviderTurn`.
-///
-/// Generated directly from the pre-change Lite packs (`reference` 1.0.0 and 1.1.0)
-/// and Full Brain Elsa cell policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`,
-/// `DesktopDebugPolicy`, `DesktopRequirementsPolicy`, `DesktopTriagePolicy`,
-/// `DesktopReviewSettle`). The Elsa rows were checked against Tam-ma/tamma at `50fce92c^`
-/// (the last commit before those policies dropped fixed turn limits). Only invoked when `!claims.optional_max_turns` and the backend
-/// emitted `max_turns: None`; new clients never receive these numbers.
-///
-/// The one place in this repository that still knows stages of live flows: released
-/// clients cannot read a step without the number, and the flows no longer carry it.
-/// It goes when those clients are no longer supported.
-pub fn legacy_max_turns_for_call(
-    workflow_id: &str,
-    stage_id: &str,
-    role: Role,
-    provider_call_index: usize,
-) -> u16 {
-    let wf = workflow_id.trim().to_ascii_lowercase();
-    let st = stage_id.trim().to_ascii_lowercase();
-    match (wf.as_str(), st.as_str()) {
-        // Lite packs (`reference` 1.0.0 and 1.1.0)
-        ("issue-to-pr", "implement") => 60,
-        ("issue-to-pr", "verify") => 20,
-        ("issue-to-pr", "review") => 30,
-        ("issue-to-pr", "clarify" | "plan" | "repair") => 40,
-        ("bugfix-fast", "reproduce" | "fix" | "check") => 40,
-        ("parallel-feature", "plan" | "delegate" | "integrate") => 40,
-        ("subtask", "execute" | "check") => 40,
-        ("recursive-decompose", "assess" | "split" | "solve" | "merge") => 40,
-
-        // Full Brain: DesktopCyclePolicy (`desktop-issue-cycle`, `desktop-subtask`)
-        ("desktop-issue-cycle" | "desktop-subtask", "plan") => 24,
-        ("desktop-issue-cycle" | "desktop-subtask", "implement") => 60,
-        ("desktop-issue-cycle" | "desktop-subtask", "repair" | "sync") => 40,
-        ("desktop-issue-cycle" | "desktop-subtask", "review") => 24,
-        ("desktop-issue-cycle" | "desktop-subtask", "accept") => {
-            match (role, provider_call_index) {
-                (Role::Tester, 0) => 24,
-                (Role::Reviewer, _) => 12,
-                (_, 0) => 24,
-                _ => 12,
-            }
-        }
-
-        // Full Brain: DesktopCodingPolicy (`desktop-coding`)
-        ("desktop-coding", "design") => 24,
-        ("desktop-coding", "red") => 40,
-        ("desktop-coding", "green") => 60,
-        ("desktop-coding", "red_review") => 16,
-        ("desktop-coding", "refactor") => 40,
-        ("desktop-coding", "verify" | "self_review") => 24,
-
-        // Full Brain: DesktopDebugPolicy (`desktop-debug`)
-        ("desktop-debug", "intake" | "root_cause") => 12,
-        ("desktop-debug", "gather" | "instrument") => 32,
-        ("desktop-debug", "reproduce" | "experiment") => 40,
-        ("desktop-debug", "hypothesize" | "verify" | "review") => 24,
-        ("desktop-debug", "root_cause_review") => 16,
-        ("desktop-debug", "fix") => 60,
-
-        // Full Brain: DesktopRequirementsPolicy (`desktop-requirements`)
-        ("desktop-requirements", "assess" | "ask" | "incorporate") => 8,
-        ("desktop-requirements", "write") => 16,
-
-        // Full Brain: DesktopTriagePolicy (`desktop-triage`)
-        ("desktop-triage", "triage.context") => 24,
-        (
-            "desktop-triage",
-            "ambiguity.score" | "ambiguity.ask" | "ambiguity.fold" | "decision.ac",
-        ) => 8,
-        ("desktop-triage", "decision.draft") => 12,
-        ("desktop-triage", s) if s.starts_with("decision.review.") => 16,
-        ("desktop-triage", "split.decompose") => 16,
-
-        // Shared DesktopReviewSettle stages across any workflow
-        (_, "settle" | "settle_orchestrator") => 8,
-
-        // Any other workflow/stage defaults to the historical fallback (40).
-        _ => LEGACY_DEFAULT_MAX_TURNS,
+/// Refuse to move a run on (next step, answer to a wait) whose client did
+/// not declare `optional_max_turns`: a run an older client started before
+/// the refusal. Checked before any replay or state change; the run can
+/// still be read and cancelled.
+pub fn require_current_run(claims: &RunClaims) -> CoreResult<()> {
+    if claims.optional_max_turns {
+        Ok(())
+    } else {
+        Err(CoreError::ClientUpdateRequired)
     }
 }
 
 /// The single path every directive takes to the client, whichever backend
-/// produced it: append the per-seat watermark, materialize a wire-compatible
-/// `max_turns` ONLY for legacy clients that have not declared
-/// `optional_max_turns`, compute `directive_hash` and stamp the expiry from
-/// the sealed claims.
+/// produced it: append the per-seat watermark, compute `directive_hash` and
+/// stamp the expiry from the sealed claims. A run whose client did not
+/// declare `optional_max_turns` (started before that was required) gets an
+/// update refusal for any provider turn without a limit of its own.
 pub fn finalize_directive(
     watermark: &Watermarker,
     claims: &RunClaims,
@@ -1620,35 +1553,19 @@ pub fn finalize_directive(
         pack_version,
         workflow_version,
     } = parts;
-    let exact_calls: Vec<tamma_brain_protocol::ExactCall> = if claims.optional_max_turns {
-        exact_calls.to_vec()
-    } else {
-        let mut provider_call_idx = 0usize;
-        exact_calls
-            .iter()
-            .cloned()
-            .map(|call| match call {
-                tamma_brain_protocol::ExactCall::ProviderTurn {
-                    role,
-                    tier,
-                    allowed_tools,
-                    max_turns,
-                } => {
-                    let idx = provider_call_idx;
-                    provider_call_idx += 1;
-                    tamma_brain_protocol::ExactCall::ProviderTurn {
-                        role,
-                        tier,
-                        allowed_tools,
-                        max_turns: Some(max_turns.unwrap_or_else(|| {
-                            legacy_max_turns_for_call(&claims.workflow_id, stage_id, role, idx)
-                        })),
-                    }
-                }
-                other => other,
-            })
-            .collect()
-    };
+    let unlimited = exact_calls.iter().any(|call| {
+        matches!(
+            call,
+            tamma_brain_protocol::ExactCall::ProviderTurn {
+                max_turns: None,
+                ..
+            }
+        )
+    });
+    if unlimited && !claims.optional_max_turns {
+        return Err(CoreError::ClientUpdateRequired);
+    }
+    let exact_calls = exact_calls.to_vec();
     let (agreements, watermark_id) =
         watermark.embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
     brief.push('\n');

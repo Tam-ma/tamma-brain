@@ -30,9 +30,9 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// still decode so a rolling deploy does not strand in-flight runs.
 ///
 /// v5 appends a `u8` client-capability flag (`optional_max_turns`) after v4's
-/// `total_steps`. v1–v4 tokens decode with `optional_max_turns = false` so
-/// in-flight runs from older Desktop clients keep receiving the legacy wire
-/// `max_turns`.
+/// `total_steps`. v1–v4 tokens decode with `optional_max_turns = false`:
+/// runs from older Desktop clients, which gateways refuse to move on (they
+/// can still be read and cancelled).
 ///
 /// Tokens are sealed as v5 whenever the client declared `optional_max_turns`
 /// (any run, normal or not), as v4 when `total_steps > u16::MAX`, and as v3
@@ -150,8 +150,8 @@ pub struct RunClaims {
     pub user_decisions: Vec<String>,
     /// True when the client declared [`tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS`]
     /// at run start (or inherited from a parent run). `false` for older clients
-    /// and in-flight v1–v4 tokens so directives still materialize a legacy
-    /// integer `max_turns` for strict older decoders.
+    /// and v1–v4 tokens: such a run gets `426 PROTOCOL.UPDATE_REQUIRED` on
+    /// next-step and respond.
     pub optional_max_turns: bool,
 }
 

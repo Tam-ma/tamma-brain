@@ -314,7 +314,9 @@ async fn responses_are_compressed_when_requested() {
         .header("content-type", "application/json")
         .header("accept-encoding", "gzip")
         .body(Body::from(
-            json!({"workflow_id": "sample-main", "issue": issue()}).to_string(),
+            json!({"workflow_id": "sample-main", "issue": issue(),
+                "capabilities": ["optional_max_turns"]})
+            .to_string(),
         ))
         .expect("req");
     let r = h.send(req).await;

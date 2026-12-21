@@ -28,7 +28,10 @@ use tamma_brain_lite::{
     Front, LitePacks, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, PackCache,
     SeatService,
 };
-use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER};
+use tamma_brain_protocol::{
+    CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER,
+    IDEMPOTENT_REPLAY_HEADER, LITE_START_PATH,
+};
 
 pub const ISSUER: &str = "tamma-desktop-id";
 pub const AUDIENCE: &str = "tamma-brain";
@@ -542,7 +545,22 @@ impl<'a> Seat<'a> {
         }
     }
 
+    /// A request as a current client sends it: starts declare
+    /// `optional_max_turns` (Tamma Desktop 0.1.67 and later).
     pub fn request(&self, path: &str, body: &Value) -> LiteRequest {
+        let mut req = self.request_as_old_client(path, body);
+        if path == "/v1/workflows/start" || path == LITE_START_PATH {
+            req.headers.push((
+                CLIENT_CAPABILITIES_HEADER.into(),
+                CAPABILITY_OPTIONAL_MAX_TURNS.into(),
+            ));
+        }
+        req
+    }
+
+    /// A request from a client older than Tamma Desktop 0.1.67: no
+    /// capabilities beyond what `body` declares.
+    pub fn request_as_old_client(&self, path: &str, body: &Value) -> LiteRequest {
         let proof = client::dpop_proof(
             &self.device,
             &self.device_id,

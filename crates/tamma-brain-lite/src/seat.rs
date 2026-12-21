@@ -555,6 +555,8 @@ impl<S: SeatStorage> SeatService<S> {
             req.headers_all(CLIENT_CAPABILITIES_HEADER),
         )
         .map_err(|m| CoreError::BadRequest(m.into()))?;
+        // Before any replay, limit or count.
+        tamma_brain_core::engine::require_current_client(&body)?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {
@@ -621,6 +623,7 @@ impl<S: SeatStorage> SeatService<S> {
         let seat = ctx.seat_key();
         let body: NextStepRequest = parse(&req.body)?;
         let claims = self.open(packs, &ctx, &body.run_token, now, false)?;
+        tamma_brain_core::engine::require_current_run(&claims)?;
         let key = IdemKey {
             scope: *claims.run_id.as_bytes(),
             step_seq: body.step_seq,
@@ -701,6 +704,7 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(e);
             }
         };
+        tamma_brain_core::engine::require_current_run(&claims)?;
         let mut cid_conflict = false;
         let cid_key = match &body.client_request_id {
             Some(cid) => {
