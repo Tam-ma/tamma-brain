@@ -30,7 +30,7 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 3;
+pub const ENGINE_VERSION: u32 = 4;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -254,14 +254,32 @@ fn targets() -> Vec<TargetDef> {
     ]
 }
 
-pub const ROLES: &[Role] = &[
-    Role::Planner,
-    Role::Implementer,
-    Role::Tester,
-    Role::Repairer,
-    Role::Reviewer,
-    Role::Orchestrator,
-];
+pub const ROLES: &[Role] = &Role::ALL;
+
+/// Engine version that introduced each wire role: the original 6 roles came in
+/// engine 1; the 12 newly added canonical roles (Story D15-1) came in engine 4.
+pub const fn role_engine_version(r: Role) -> u32 {
+    match r {
+        Role::Orchestrator
+        | Role::Tester
+        | Role::Reviewer
+        | Role::Planner
+        | Role::Implementer
+        | Role::Repairer => 1,
+        Role::ProductOwner
+        | Role::Developer
+        | Role::Devops
+        | Role::Sre
+        | Role::Architect
+        | Role::Pentester
+        | Role::TechWriter
+        | Role::UxDesigner
+        | Role::Researcher
+        | Role::Dba
+        | Role::ScrumMaster
+        | Role::Support => 4,
+    }
+}
 
 pub const TIERS: &[ModelTier] = &[ModelTier::Fast, ModelTier::Balanced, ModelTier::Frontier];
 
@@ -342,8 +360,22 @@ pub const HALT_CODES: &[HaltCode] = &[
 /// default calls read this table.
 pub const fn default_tools(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Planner | Role::Reviewer => &["read_file", "search"],
-        Role::Implementer | Role::Repairer => &["read_file", "search", "edit_file", "run_tests"],
+        Role::Planner
+        | Role::Architect
+        | Role::Reviewer
+        | Role::Pentester
+        | Role::ProductOwner
+        | Role::Researcher
+        | Role::UxDesigner
+        | Role::TechWriter
+        | Role::ScrumMaster
+        | Role::Support => &["read_file", "search"],
+        Role::Implementer
+        | Role::Repairer
+        | Role::Developer
+        | Role::Devops
+        | Role::Sre
+        | Role::Dba => &["read_file", "search", "edit_file", "run_tests"],
         Role::Tester => &["read_file", "search", "run_tests", "run_lint"],
         Role::Orchestrator => &[],
     }
@@ -391,6 +423,9 @@ pub fn engine_features() -> Vec<(String, u32)> {
     }
     for a in DELIVERY_ACTIONS {
         f.push((format!("delivery_action:{}", a.action_key()), 1));
+    }
+    for r in ROLES {
+        f.push((format!("role:{}", r.as_str()), role_engine_version(*r)));
     }
     for (name, _) in Var::ALL {
         f.push((format!("template_var:{name}"), 1));

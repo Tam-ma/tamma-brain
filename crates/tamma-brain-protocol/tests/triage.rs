@@ -159,3 +159,277 @@ fn a_wait_without_deadline_parses() {
     }
     serde_json::from_value::<InternalAwaitHuman>(base).expect("missing expiry");
 }
+
+#[test]
+fn canonical_roles_and_legacy_aliases_round_trip_and_triager_is_rejected() {
+    use tamma_brain_protocol::v1::Role;
+
+    let expected_canonical = [
+        (Role::Orchestrator, "orchestrator"),
+        (Role::ProductOwner, "product_owner"),
+        (Role::Developer, "developer"),
+        (Role::Devops, "devops"),
+        (Role::Sre, "sre"),
+        (Role::Tester, "tester"),
+        (Role::Architect, "architect"),
+        (Role::Reviewer, "reviewer"),
+        (Role::Pentester, "pentester"),
+        (Role::TechWriter, "tech_writer"),
+        (Role::UxDesigner, "ux_designer"),
+        (Role::Researcher, "researcher"),
+        (Role::Dba, "dba"),
+        (Role::ScrumMaster, "scrum_master"),
+        (Role::Support, "support"),
+    ];
+    assert_eq!(Role::ALL_CANONICAL.len(), 15);
+    for (role, wire) in expected_canonical {
+        assert_eq!(role.as_str(), wire);
+        assert!(!role.is_legacy());
+        assert_eq!(role.canonical(), role);
+        assert_eq!(serde_json::to_value(role).expect("ser"), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<Role>(json!(wire)).expect("de"),
+            role
+        );
+    }
+
+    for (legacy, wire, canonical) in [
+        (Role::Planner, "planner", Role::Architect),
+        (Role::Implementer, "implementer", Role::Developer),
+        (Role::Repairer, "repairer", Role::Developer),
+    ] {
+        assert_eq!(legacy.as_str(), wire);
+        assert!(legacy.is_legacy());
+        assert_eq!(legacy.canonical(), canonical);
+        assert_eq!(serde_json::to_value(legacy).expect("ser"), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<Role>(json!(wire)).expect("de"),
+            legacy
+        );
+    }
+
+    for bad in [
+        "triager",
+        "analyst",
+        "security",
+        "lead",
+        "senior_developer",
+        "chat",
+        "writer",
+        "debugger",
+        "",
+    ] {
+        assert!(
+            serde_json::from_value::<Role>(json!(bad)).is_err(),
+            "role '{bad}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn desktop_triage_v3_stages_and_executed_role_allowlist() {
+    use tamma_brain_protocol::v1::Role;
+
+    // Canonical v3 pentester + split review + split decide + legacy security alias.
+    for stage in [
+        PENTESTER_REVIEW_STAGE,
+        LEGACY_SECURITY_REVIEW_STAGE,
+        "split.review.product_owner",
+        "split.review.tester",
+        "split.review.pentester",
+        "split.review.devops",
+        "split.decide",
+    ] {
+        assert!(is_desktop_triage_review_stage(stage), "{stage}");
+        let vote = step(json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "executed_role": "pentester"
+        }));
+        assert_eq!(vote.executed_role, Some(Role::Pentester));
+        assert_eq!(
+            serde_json::to_value(&vote).expect("ser")["executed_role"],
+            json!("pentester")
+        );
+        check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, stage, &vote)
+            .unwrap_or_else(|e| panic!("{stage}: {e}"));
+        assert_eq!(
+            allowed_receipt_fields(DESKTOP_TRIAGE_WORKFLOW_ID, stage),
+            Some(ALLOWED_RECEIPT_FIELDS)
+        );
+    }
+
+    // Bookkeeping stages must omit executed_role; AI stages preserve it.
+    let with_role = step(json!({"status": "succeeded", "executed_role": "orchestrator"}));
+    let without_role = step(json!({"status": "succeeded"}));
+    assert!(serde_json::to_value(&without_role)
+        .expect("ser")
+        .get("executed_role")
+        .is_none());
+
+    for stage in TRIAGE_BOOKKEEPING_STAGES {
+        assert!(is_triage_bookkeeping_stage(stage));
+        check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, stage, &without_role).expect("no role");
+        assert!(
+            check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, stage, &with_role).is_err(),
+            "bookkeeping stage {stage} must reject executed_role"
+        );
+        assert_eq!(
+            allowed_receipt_fields(DESKTOP_TRIAGE_WORKFLOW_ID, stage),
+            Some(TRIAGE_BOOKKEEPING_ALLOWED_RECEIPT_FIELDS)
+        );
+    }
+
+    // Reject "triager" in executed_role.
+    assert!(parse(json!({"status": "succeeded", "executed_role": "triager"})).is_err());
+}
+
+#[test]
+fn lite_triage_allowlist_preserves_executed_role_on_ai_turns_and_omits_on_bookkeeping() {
+    assert!(is_closed_vocabulary_workflow(LITE_TRIAGE_WORKFLOW_ID));
+    assert!(answers_stay_local(LITE_TRIAGE_WORKFLOW_ID));
+
+    let ai = step(json!({
+        "status": "succeeded",
+        "executed_role": "product_owner",
+        "triage": {"kind": "feature", "priority": "p2", "automation": "auto", "split": false}
+    }));
+    let bookkeeping = step(json!({"status": "succeeded"}));
+    let bookkeeping_with_role =
+        step(json!({"status": "succeeded", "executed_role": "orchestrator"}));
+
+    for stage in LITE_TRIAGE_STAGES {
+        if is_triage_bookkeeping_stage(stage) {
+            check_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, stage, &bookkeeping)
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            assert!(
+                check_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, stage, &bookkeeping_with_role)
+                    .is_err(),
+                "{stage} must reject executed_role"
+            );
+            assert_eq!(
+                allowed_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, stage),
+                Some(TRIAGE_BOOKKEEPING_ALLOWED_RECEIPT_FIELDS)
+            );
+        } else {
+            check_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, stage, &ai)
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            assert_eq!(
+                allowed_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, stage),
+                Some(LITE_TRIAGE_ALLOWED_RECEIPT_FIELDS)
+            );
+        }
+    }
+
+    // Full-only stages are rejected on lite-triage.
+    for full_only in [
+        "triage.context",
+        "decision.review.developer",
+        "decision.review.pentester",
+        "decision.review.security",
+        "split.decompose",
+        "split.review.product_owner",
+        "split.decide",
+        "split.create",
+    ] {
+        assert!(
+            check_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, full_only, &ai).is_err(),
+            "lite-triage must reject full-only stage {full_only}"
+        );
+        assert_eq!(
+            allowed_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, full_only),
+            None
+        );
+    }
+
+    // Free text never crosses on lite-triage.
+    let noted = step(json!({"status": "succeeded", "notes": "private issue body"}));
+    assert!(check_receipt_fields(LITE_TRIAGE_WORKFLOW_ID, "decision.draft", &noted).is_err());
+}
+
+#[test]
+fn directive_optional_review_vote_output_schema_and_labels_round_trip() {
+    use tamma_brain_protocol::{
+        internal::InternalStep,
+        v1::{ModelTier, Role, StepDirective},
+    };
+
+    let internal = InternalStep {
+        stage_id: PENTESTER_REVIEW_STAGE.into(),
+        role: Role::Pentester,
+        recommended_tier: ModelTier::Frontier,
+        brief: "review".into(),
+        acceptance_checks: vec!["review_approved reported".into()],
+        exact_calls: vec![],
+        max_retries: 2,
+        output_schema: Some(REVIEW_VOTE_OUTPUT_SCHEMA.into()),
+        review_vote: Some(true),
+        labels: None,
+    };
+    let wire = serde_json::to_value(&internal).expect("ser");
+    assert_eq!(wire["role"], "pentester");
+    assert_eq!(wire["output_schema"], "review_vote");
+    assert_eq!(wire["review_vote"], true);
+    assert!(wire.get("labels").is_none());
+    assert_eq!(
+        serde_json::from_value::<InternalStep>(wire).expect("de"),
+        internal
+    );
+
+    let labels_step = StepDirective {
+        step_id: "stp_1".into(),
+        step_seq: 1,
+        stage_id: "labels.write".into(),
+        pack_version: "reference@1.2.0".into(),
+        workflow_version: "1.0.0".into(),
+        role: Role::Orchestrator,
+        recommended_tier: ModelTier::Fast,
+        compiled_brief: "write labels".into(),
+        acceptance_checks: vec!["labels written".into()],
+        exact_calls: vec![],
+        max_retries: 2,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 1000,
+        watermark_id: "wm_1".into(),
+        output_schema: None,
+        review_vote: None,
+        labels: Some(vec![
+            "tamma:feature".into(),
+            "tamma:p2".into(),
+            "tamma:auto".into(),
+        ]),
+    };
+    let wire = serde_json::to_value(&labels_step).expect("ser");
+    assert!(wire.get("output_schema").is_none());
+    assert!(wire.get("review_vote").is_none());
+    assert_eq!(
+        wire["labels"],
+        json!(["tamma:feature", "tamma:p2", "tamma:auto"])
+    );
+    assert_eq!(
+        serde_json::from_value::<StepDirective>(wire).expect("de"),
+        labels_step
+    );
+
+    // Every label computed by labels_for_decision is in ALLOWED_TAMMA_LABELS.
+    let t = TriageReceipt {
+        clarity: None,
+        kind: Some(TriageKind::BackendBug),
+        priority: Some(TriagePriority::P1),
+        automation: Some(TriageAutomation::Auto),
+        split: Some(false),
+        child_count: None,
+        cause_unknown: Some(true),
+    };
+    let labels = labels_for_decision(&t).expect("labels");
+    assert_eq!(
+        labels,
+        vec![
+            "tamma:backend-bug",
+            "tamma:p1",
+            "tamma:auto",
+            "tamma:cause-unknown"
+        ]
+    );
+    assert!(labels.iter().all(|l| is_allowed_tamma_label(l)));
+}

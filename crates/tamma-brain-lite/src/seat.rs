@@ -38,6 +38,7 @@ use tamma_brain_protocol::{
     RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH,
     LITE_START_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 
 use crate::{
@@ -527,7 +528,7 @@ impl<S: SeatStorage> SeatService<S> {
         let seat = ctx.seat_key();
         let mut body: StartRunRequest = parse(&req.body)?;
         if let Some(hdr) = req.header(PROTOCOL_VERSION_HEADER) {
-            if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 {
+            if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 && hdr != PROTOCOL_VERSION_V3 {
                 return Err(CoreError::BadRequest(
                     "unsupported x-tamma-protocol-version".into(),
                 ));
@@ -544,9 +545,9 @@ impl<S: SeatStorage> SeatService<S> {
             }
         }
         if let Some(v) = body.protocol_version.as_deref() {
-            if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 {
+            if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 && v != PROTOCOL_VERSION_V3 {
                 return Err(CoreError::BadRequest(
-                    "protocol_version must be 'v1' or 'v2'".into(),
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
                 ));
             }
         }

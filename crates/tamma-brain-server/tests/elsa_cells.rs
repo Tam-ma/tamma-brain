@@ -2545,6 +2545,9 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                 acceptance_checks: vec![],
                 exact_calls: vec![],
                 max_retries: 0,
+                output_schema: None,
+                review_vote: None,
+                labels: None,
             },
         ));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3429,6 +3432,9 @@ fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::In
                 max_turns,
             }],
             max_retries: 1,
+            output_schema: None,
+            review_vote: None,
+            labels: None,
         },
     )
 }
@@ -3924,5 +3930,175 @@ async fn cell_400_error_code_passes_through_on_respond() {
         legacy_404.body["code"], "unknown_instance",
         "{}",
         legacy_404.body
+    );
+}
+
+#[tokio::test]
+async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_role() {
+    use tamma_brain_protocol::{
+        internal::{InternalCellDecision, InternalStep},
+        triage::{PENTESTER_REVIEW_STAGE, REVIEW_VOTE_OUTPUT_SCHEMA},
+        ExactCall, ModelTier, Role,
+    };
+
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-d15", "seat-d15", CellPool::Desktop)
+            .await;
+    let cell = &t.desktop[0];
+
+    // Start a v3 desktop-triage run (starts at triage.mark bookkeeping stage).
+    let start = owner
+        .post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-triage",
+                "issue": issue(),
+                "protocol_version": "v3",
+                "capabilities": ["optional_max_turns"]
+            }),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.body["protocol_version"], "v3");
+    assert_eq!(start.body["directive"]["stage_id"], "triage.mark");
+    assert_eq!(start.body["directive"]["role"], "orchestrator");
+
+    // Advance from triage.mark to decision.review.pentester (v3 specialist seat with review_vote + output_schema).
+    cell.next_step_with(InternalCellDecision::Execute(InternalStep {
+        stage_id: PENTESTER_REVIEW_STAGE.into(),
+        role: Role::Pentester,
+        recommended_tier: ModelTier::Frontier,
+        brief: "Review the draft triage decision from the pentester perspective.".into(),
+        acceptance_checks: vec!["review_approved reported".into()],
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Pentester,
+            tier: ModelTier::Frontier,
+            allowed_tools: vec!["read".into()],
+            max_turns: None,
+        }],
+        max_retries: 2,
+        output_schema: Some(REVIEW_VOTE_OUTPUT_SCHEMA.into()),
+        review_vote: Some(true),
+        labels: None,
+    }));
+    let to_review = owner
+        .post(
+            "/v1/workflows/next-step",
+            json!({
+                "run_token": start.body["run_token"],
+                "step_seq": start.body["directive"]["step_seq"],
+                "stage_id": "triage.mark",
+                "receipt": { "status": "succeeded" }
+            }),
+        )
+        .await;
+    assert_eq!(to_review.status, StatusCode::OK, "{}", to_review.body);
+    assert_eq!(to_review.body["protocol_version"], "v3");
+    let review_dir = &to_review.body["decision"]["body"];
+    assert_eq!(review_dir["stage_id"], PENTESTER_REVIEW_STAGE);
+    assert_eq!(review_dir["role"], "pentester");
+    assert_eq!(review_dir["output_schema"], REVIEW_VOTE_OUTPUT_SCHEMA);
+    assert_eq!(review_dir["review_vote"], true);
+    assert!(review_dir.get("labels").is_none());
+
+    // Queue next step: labels.write with Brain-supplied closed labels.
+    cell.next_step_with(InternalCellDecision::Execute(InternalStep {
+        stage_id: "labels.write".into(),
+        role: Role::Orchestrator,
+        recommended_tier: ModelTier::Fast,
+        brief: "Write labels.".into(),
+        acceptance_checks: vec!["labels written".into()],
+        exact_calls: vec![],
+        max_retries: 2,
+        output_schema: None,
+        review_vote: None,
+        labels: Some(vec![
+            "tamma:feature".into(),
+            "tamma:p2".into(),
+            "tamma:auto".into(),
+        ]),
+    }));
+
+    // Submit vote receipt with executed_role: "pentester".
+    let step1 = owner
+        .post(
+            "/v1/workflows/next-step",
+            json!({
+                "run_token": to_review.body["run_token"],
+                "step_seq": review_dir["step_seq"],
+                "stage_id": PENTESTER_REVIEW_STAGE,
+                "receipt": {
+                    "status": "succeeded",
+                    "review_approved": true,
+                    "executed_role": "pentester"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(step1.status, StatusCode::OK, "{}", step1.body);
+    assert_eq!(step1.body["protocol_version"], "v3");
+    let labels_dir = &step1.body["decision"]["body"];
+    assert_eq!(labels_dir["stage_id"], "labels.write");
+    assert_eq!(labels_dir["role"], "orchestrator");
+    assert_eq!(
+        labels_dir["labels"],
+        json!(["tamma:feature", "tamma:p2", "tamma:auto"])
+    );
+    assert!(labels_dir.get("output_schema").is_none());
+    assert!(labels_dir.get("review_vote").is_none());
+
+    // Bookkeeping stage rejects executed_role.
+    let bad_bookkeeping = owner
+        .post(
+            "/v1/workflows/next-step",
+            json!({
+                "run_token": step1.body["run_token"],
+                "step_seq": labels_dir["step_seq"],
+                "stage_id": "labels.write",
+                "receipt": {
+                    "status": "succeeded",
+                    "executed_role": "orchestrator"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_bookkeeping.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_bookkeeping.body
+    );
+
+    // Bookkeeping succeeds when executed_role is omitted; cell returning a
+    // non-allowlisted label on labels.write is refused as upstream error.
+    cell.next_step_with(InternalCellDecision::Execute(InternalStep {
+        stage_id: "labels.write".into(),
+        role: Role::Orchestrator,
+        recommended_tier: ModelTier::Fast,
+        brief: "Bad labels.".into(),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 0,
+        output_schema: None,
+        review_vote: None,
+        labels: Some(vec!["arbitrary-free-text-label".into()]),
+    }));
+    let bad_upstream = owner
+        .post(
+            "/v1/workflows/next-step",
+            json!({
+                "run_token": step1.body["run_token"],
+                "step_seq": labels_dir["step_seq"],
+                "stage_id": "labels.write",
+                "receipt": { "status": "succeeded" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_upstream.status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        bad_upstream.body
     );
 }

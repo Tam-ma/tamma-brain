@@ -417,6 +417,30 @@
         }
       }
     },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    },
     "SeatTier": {
       "description": "Commercial seat tier, carried in the verified seat token.",
       "oneOf": [
@@ -520,6 +544,17 @@
           "items": {
             "$ref": "#/definitions/DocumentSummary"
           }
+        },
+        "executed_role": {
+          "description": "Canonical role admitted on the real AI turn dispatch path (Stories D15-1, D15-2, D15-3); omitted (`None`) on deterministic/bookkeeping steps.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Role"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "files_untracked": {
           "anyOf": [

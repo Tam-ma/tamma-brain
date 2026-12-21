@@ -10,13 +10,18 @@
 use std::{collections::HashSet, sync::Arc};
 
 use tamma_brain_protocol::{
-    limits as L, ActionOutcome, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
-    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
-    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
+    limits as L,
+    triage::{
+        answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow,
+        labels_for_decision, TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
+    },
+    ActionOutcome, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome, Decision,
+    EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding, GateVerdict,
+    HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
     NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
     RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 use uuid::Uuid;
 
@@ -55,7 +60,7 @@ pub enum Outcome {
     ChecksFailed,
 }
 
-/// Parse and validate negotiated wire protocol version (`"v1"` or `"v2"`).
+/// Parse and validate negotiated wire protocol version (`"v1"`, `"v2"`, or `"v3"`).
 pub fn parse_protocol_version(body: Option<&str>, header: Option<&str>) -> CoreResult<u8> {
     if let (Some(b), Some(h)) = (body, header) {
         if b != h {
@@ -67,8 +72,9 @@ pub fn parse_protocol_version(body: Option<&str>, header: Option<&str>) -> CoreR
     match body.or(header) {
         None | Some(PROTOCOL_VERSION) => Ok(1),
         Some(PROTOCOL_VERSION_V2) => Ok(2),
+        Some(PROTOCOL_VERSION_V3) => Ok(3),
         Some(_) => Err(CoreError::BadRequest(
-            "unsupported protocol_version (expected v1 or v2)".into(),
+            "unsupported protocol_version (expected v1, v2, or v3)".into(),
         )),
     }
 }
@@ -227,6 +233,18 @@ pub fn choice_target(
             stage.on_revise.unwrap_or(stage.on_fail),
             "changes_requested_by_human",
         )),
+        ("clarifying_questions", "answer") => Some((stage.on_pass, "answered")),
+        ("clarifying_questions", "skip") => {
+            Some((stage.on_revise.unwrap_or(stage.on_pass), "skipped"))
+        }
+        ("clarifying_questions", "needs-human") => {
+            let target = if stage.on_fail != Target::Retry {
+                stage.on_fail
+            } else {
+                stage.on_exhausted
+            };
+            Some((target, "user_asked_for_human"))
+        }
         _ => None,
     }
 }
@@ -316,6 +334,9 @@ pub fn classify(stage: &CompiledStage, r: &StepReceipt, v2: bool) -> Outcome {
                     ReviewApproval::Unknown if v2 => Outcome::ReviewApprovalUnknown,
                     ReviewApproval::Unknown => Outcome::Fail,
                 };
+            }
+            if r.triage.and_then(|t| t.clarity) == Some(TriageClarity::Ambiguous) {
+                return revise_or_fail;
             }
             Outcome::Pass
         }
@@ -440,8 +461,9 @@ impl Engine {
             optional_max_turns: tamma_brain_protocol::client_accepts_optional_max_turns(
                 req.capabilities.as_deref(),
             ),
+            protocol_v3: protocol_version >= 3,
         };
-        let directive = self.compile_directive(&pack, &wf, &claims, None, now_ms)?;
+        let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         Ok(StartRunResponse {
             run_context: None,
             protocol_version: claims.protocol_version().into(),
@@ -585,6 +607,8 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
+        check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
+            .map_err(|m| CoreError::BadRequest(m.into()))?;
 
         let canonical =
             serde_json::to_vec(&req.receipt).map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -614,6 +638,13 @@ impl Engine {
             classify(stage, &req.receipt, claims.is_v2())
         };
         let (target, reason) = match outcome {
+            Outcome::Pass
+                if claims.workflow_id == LITE_TRIAGE_WORKFLOW_ID
+                    && stage.stage_id == "ambiguity.ask"
+                    && claims.is_v2() =>
+            {
+                (Target::Escalate, "clarifying_questions")
+            }
             Outcome::Pass => (stage.on_pass, "stage_passed"),
             Outcome::Fail => (stage.on_fail, "stage_failed"),
             Outcome::Revise => (
@@ -715,9 +746,13 @@ impl Engine {
             if !pw.options.iter().any(|o| o == choice) {
                 return Err(bad("choice is not an option of this wait"));
             }
-            let entry = match req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
-                Some(ans) if !ans.is_empty() => format!("{}:{choice}: {ans}", stage.stage_id),
-                _ => format!("{}:{choice}", stage.stage_id),
+            let entry = if answers_stay_local(&claims.workflow_id) {
+                format!("{}:{choice}", stage.stage_id)
+            } else {
+                match req.answer.as_deref().map(|a| sanitize_line(a, 200)) {
+                    Some(ans) if !ans.is_empty() => format!("{}:{choice}: {ans}", stage.stage_id),
+                    _ => format!("{}:{choice}", stage.stage_id),
+                }
             };
             push_bounded(&mut next.user_decisions, entry);
             set_flags(&mut next, 0);
@@ -735,7 +770,7 @@ impl Engine {
                 // the brief's human guidance; the Desktop now performs the action.
                 ("action_needs_approval", "approve") => {
                     next.retry_count = 0;
-                    self.execute(&pack, &wf, next, None, now_ms)
+                    self.execute(&pack, &wf, next, None, None, now_ms)
                 }
                 _ => {
                     // retry / resume: grant a fresh attempt at the same stage.
@@ -771,7 +806,7 @@ impl Engine {
         if let Some(ans) = req
             .answer
             .as_deref()
-            .filter(|_| claims.is_v2())
+            .filter(|_| claims.is_v2() && !answers_stay_local(&claims.workflow_id))
             .map(|a| sanitize_line(a, 200))
         {
             if !ans.is_empty() {
@@ -830,7 +865,7 @@ impl Engine {
         if stage.kind == StageKind::Fanout {
             self.spawn(pack, wf, next, now_ms)
         } else {
-            self.execute(pack, wf, next, None, now_ms)
+            self.execute(pack, wf, next, None, None, now_ms)
         }
     }
 
@@ -860,7 +895,7 @@ impl Engine {
                         continue;
                     }
                     next.retry_count = next.retry_count.saturating_add(1);
-                    return self.execute(pack, wf, next, prior, now_ms);
+                    return self.execute(pack, wf, next, prior, Some(reason), now_ms);
                 }
                 Target::Goto(j) => {
                     if j <= next.stage_idx {
@@ -870,7 +905,7 @@ impl Engine {
                     next.retry_count = 0;
                     let dest = &wf.stages[j as usize];
                     if dest.kind != StageKind::Fanout {
-                        return self.execute(pack, wf, next, prior, now_ms);
+                        return self.execute(pack, wf, next, prior, Some(reason), now_ms);
                     }
                     if next.depth.saturating_add(1) > L::MAX_WORKFLOW_DEPTH {
                         target = dest.on_depth_limit;
@@ -915,10 +950,12 @@ impl Engine {
         wf: &CompiledWorkflow,
         mut next: RunClaims,
         prior: Option<&StepReceipt>,
+        transition_reason: Option<&str>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         next.expires_at_ms = step_expiry(wf, now_ms);
-        let directive = self.compile_directive(pack, wf, &next, prior, now_ms)?;
+        let directive =
+            self.compile_directive(pack, wf, &next, prior, transition_reason, now_ms)?;
         let wm = directive.watermark_id.clone();
         let stage_id = directive.stage_id.clone();
         Ok(Advanced {
@@ -1154,8 +1191,9 @@ impl Engine {
                 pending_wait: None,
                 user_decisions: Vec::new(),
                 optional_max_turns: parent.optional_max_turns,
+                protocol_v3: parent.protocol_v3,
             };
-            let directive = self.compile_directive(pack, child_wf, &child, None, now_ms)?;
+            let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
             children.push(SubWorkflowSpawn {
                 child_run_id: child_id.to_string(),
@@ -1223,6 +1261,7 @@ impl Engine {
         wf: &CompiledWorkflow,
         claims: &RunClaims,
         prior: Option<&StepReceipt>,
+        transition_reason: Option<&str>,
         now_ms: u64,
     ) -> CoreResult<StepDirective> {
         let stage = &wf.stages[claims.stage_idx as usize];
@@ -1250,6 +1289,20 @@ impl Engine {
             &stage.acceptance_checks,
             &ctx,
         );
+        let labels = if claims.workflow_id == LITE_TRIAGE_WORKFLOW_ID
+            && stage.stage_id == "labels.write"
+        {
+            match transition_reason {
+                Some("user_asked_for_human") => Some(vec!["tamma:needs-human".to_string()]),
+                Some("retries_exhausted" | "stage_failed") => Some(vec!["tamma:error".to_string()]),
+                _ => prior
+                    .and_then(|p| p.triage)
+                    .as_ref()
+                    .and_then(labels_for_decision),
+            }
+        } else {
+            None
+        };
         finalize_directive(
             &self.watermark,
             claims,
@@ -1264,6 +1317,9 @@ impl Engine {
                 max_retries: stage.max_retries,
                 pack_version: &pack.version_tag,
                 workflow_version: &wf.version,
+                output_schema: None,
+                review_vote: None,
+                labels: labels.as_deref(),
             },
             now_ms,
         )
@@ -1278,6 +1334,11 @@ impl Engine {
         claims: &RunClaims,
         req: &EvaluateRequest,
     ) -> CoreResult<EvaluateResponse> {
+        if is_closed_vocabulary_workflow(&claims.workflow_id) {
+            return Err(CoreError::BadRequest(
+                "evaluate is not available for this workflow".into(),
+            ));
+        }
         let (_, wf) = self.registry.resolve_pinned(
             &claims.pack_version,
             &claims.workflow_id,
@@ -1505,6 +1566,9 @@ pub struct DirectiveParts<'a> {
     pub max_retries: u8,
     pub pack_version: &'a str,
     pub workflow_version: &'a str,
+    pub output_schema: Option<&'a str>,
+    pub review_vote: Option<bool>,
+    pub labels: Option<&'a [String]>,
 }
 
 /// Refuse a run from a client that does not declare `optional_max_turns`:
@@ -1552,6 +1616,9 @@ pub fn finalize_directive(
         max_retries,
         pack_version,
         workflow_version,
+        output_schema,
+        review_vote,
+        labels,
     } = parts;
     let unlimited = exact_calls.iter().any(|call| {
         matches!(
@@ -1572,26 +1639,45 @@ pub fn finalize_directive(
     brief.push_str(&agreements);
     let exact = serde_json::to_vec(&exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
     let checks = acceptance_checks.join("\u{1f}");
-    let directive_hash = hex::encode(sha256(&[
+    let role_tier = format!("{role:?}{tier:?}");
+    let step_seq_bytes = claims.step_seq.to_le_bytes();
+    let max_retries_bytes = [max_retries];
+    let expires_bytes = claims.expires_at_ms.to_le_bytes();
+    let mut hash_parts: Vec<&[u8]> = vec![
         step_id.as_bytes(),
         b"\0",
-        &claims.step_seq.to_le_bytes(),
+        &step_seq_bytes,
         stage_id.as_bytes(),
         b"\0",
         pack_version.as_bytes(),
         b"\0",
         workflow_version.as_bytes(),
         b"\0",
-        format!("{role:?}{tier:?}").as_bytes(),
+        role_tier.as_bytes(),
         b"\0",
         brief.as_bytes(),
         b"\0",
         checks.as_bytes(),
         b"\0",
         &exact,
-        &[max_retries],
-        &claims.expires_at_ms.to_le_bytes(),
-    ]));
+        &max_retries_bytes,
+        &expires_bytes,
+    ];
+    let review_vote_byte = [u8::from(review_vote.unwrap_or(false))];
+    let labels_joined = labels.map(|ls| ls.join("\u{1f}"));
+    if output_schema.is_some() || review_vote.is_some() || labels.is_some() {
+        hash_parts.push(b"\0");
+        hash_parts.push(output_schema.unwrap_or_default().as_bytes());
+        hash_parts.push(b"\0");
+        if review_vote.is_some() {
+            hash_parts.push(&review_vote_byte);
+        }
+        hash_parts.push(b"\0");
+        if let Some(joined) = labels_joined.as_deref() {
+            hash_parts.push(joined.as_bytes());
+        }
+    }
+    let directive_hash = hex::encode(sha256(&hash_parts));
     Ok(StepDirective {
         step_id,
         step_seq: claims.step_seq,
@@ -1607,6 +1693,9 @@ pub fn finalize_directive(
         directive_hash,
         expires_at_ms: claims.expires_at_ms,
         watermark_id,
+        output_schema: output_schema.map(str::to_string),
+        review_vote,
+        labels: labels.map(<[String]>::to_vec),
     })
 }
 
@@ -1979,6 +2068,15 @@ fn human_wait_prompt(
             vec![
                 option("repair", "Allow one more repair round"),
                 option("abort", "Cancel request"),
+            ],
+        ),
+        "clarifying_questions" => (
+            HumanWaitKind::Question,
+            "Tamma has clarifying questions about this issue (shown in the triage thread). Answer them, skip to carry on as written, or hand the issue to a person.".into(),
+            vec![
+                option("answer", "Answer the questions"),
+                option("skip", "Skip: carry on as written"),
+                option("needs-human", "Hand to a person"),
             ],
         ),
         "loop_budget_exhausted" => (

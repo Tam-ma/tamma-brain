@@ -323,6 +323,9 @@ fn step(stage: &str, title: &str) -> InternalStep {
             max_turns: None,
         }],
         max_retries: 2,
+        output_schema: None,
+        review_vote: None,
+        labels: None,
     }
 }
 
@@ -565,7 +568,12 @@ async fn start(
     if req.workflow_id == "desktop-requirements" && req.run_context.is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let (id, bookmark) = new_instance(inner, &req.workflow_id, "plan");
+    let first_stage = if req.workflow_id == "desktop-triage" {
+        "triage.mark"
+    } else {
+        "plan"
+    };
+    let (id, bookmark) = new_instance(inner, &req.workflow_id, first_stage);
     if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
         i.root = Some((
             req.run_id.clone(),
@@ -574,10 +582,26 @@ async fn start(
             req.run_context.clone(),
         ));
     }
+    let first_step = if req.workflow_id == "desktop-triage" {
+        InternalStep {
+            stage_id: "triage.mark".into(),
+            role: Role::Orchestrator,
+            recommended_tier: ModelTier::Fast,
+            brief: "Add tamma:triaging.".into(),
+            acceptance_checks: vec!["label added".into()],
+            exact_calls: vec![],
+            max_retries: 2,
+            output_schema: None,
+            review_vote: None,
+            labels: None,
+        }
+    } else {
+        step("plan", &req.issue.title)
+    };
     respond_ctx(
         id,
         bookmark,
-        InternalCellDecision::Execute(step("plan", &req.issue.title)),
+        InternalCellDecision::Execute(first_step),
         req.run_context,
     )
 }
@@ -619,7 +643,11 @@ async fn next(
         return StatusCode::CONFLICT.into_response();
     }
     if let Some(d) = inner.next_reply.lock().expect("lock").take() {
-        let bm = advance_bookmark(inner, &req.elsa_instance_id, &inst.stage);
+        let next_stage = match &d {
+            InternalCellDecision::Execute(s) => s.stage_id.as_str(),
+            _ => inst.stage.as_str(),
+        };
+        let bm = advance_bookmark(inner, &req.elsa_instance_id, next_stage);
         if let InternalCellDecision::AwaitHuman(ref w) = d {
             if let Some(i) = inner
                 .instances

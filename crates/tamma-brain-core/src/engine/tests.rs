@@ -67,6 +67,7 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         files_untracked: None,
         triage: None,
         changed: None,
+        executed_role: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn failed() -> StepReceipt {
         files_untracked: None,
         triage: None,
         changed: None,
+        executed_role: None,
     }
 }
 
@@ -2252,6 +2254,9 @@ fn finalize_keeps_flow_limits_and_refuses_unlimited_turns_for_old_runs() {
         max_retries: 1,
         pack_version: "sample@1.0.0",
         workflow_version: "1.0.0",
+        output_schema: None,
+        review_vote: None,
+        labels: None,
     };
     let limited = [turn(Some(7))];
     let unlimited = [turn(Some(7)), turn(None)];
@@ -2321,4 +2326,363 @@ fn fanout_events_name_each_child_by_its_own_flow() {
         }
     }
     assert_eq!(started, 2);
+}
+
+#[test]
+fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels() {
+    use serde_json::json;
+    use tamma_brain_protocol::triage::{
+        TriageAutomation, TriageClarity, TriageKind, TriagePriority, TriageReceipt,
+        LITE_TRIAGE_WORKFLOW_ID,
+    };
+
+    let pack_json = json!({
+        "pack_id": "reference",
+        "version": "1.2.0",
+        "workflows": [{
+            "workflow_id": LITE_TRIAGE_WORKFLOW_ID,
+            "version": "1.0.0",
+            "title": "Lite triage",
+            "min_protocol": 2,
+            "entry": "triage.mark",
+            "limits": {
+                "max_total_steps": 0,
+                "max_loops": 2,
+                "run_ttl_ms": 0,
+                "step_ttl_ms": 60000
+            },
+            "gates": {
+                "ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+                "plan": {"pass_at": 0.7, "revise_at": 0.4},
+                "gate": {"pass_at": 0.7, "revise_at": 0.4},
+                "autonomy": {"guided": 0.5, "autonomous": 0.8}
+            },
+            "stages": [
+                {
+                    "stage_id": "triage.mark",
+                    "title": "Mark triaging",
+                    "role": "orchestrator",
+                    "tier": "fast",
+                    "kind": "work",
+                    "template": "Add tamma:triaging.",
+                    "max_retries": 2,
+                    "exact_calls": [],
+                    "on_pass": {"goto": "ambiguity.score"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "triage.unmark"}
+                },
+                {
+                    "stage_id": "ambiguity.score",
+                    "title": "Score clarity",
+                    "role": "product_owner",
+                    "tier": "balanced",
+                    "kind": "work",
+                    "template": "Score clarity of {{issue.title}}.",
+                    "max_retries": 2,
+                    "on_pass": {"goto": "decision.ac"},
+                    "on_revise": {"goto": "ambiguity.ask"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "labels.write"}
+                },
+                {
+                    "stage_id": "ambiguity.ask",
+                    "title": "Ask clarifying questions",
+                    "role": "product_owner",
+                    "tier": "balanced",
+                    "kind": "work",
+                    "template": "Write clarifying questions.",
+                    "max_retries": 2,
+                    "on_pass": {"goto": "ambiguity.fold"},
+                    "on_revise": {"goto": "decision.ac"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "labels.write"}
+                },
+                {
+                    "stage_id": "ambiguity.fold",
+                    "title": "Fold answers",
+                    "role": "product_owner",
+                    "tier": "balanced",
+                    "kind": "work",
+                    "template": "Fold user answers.",
+                    "max_retries": 2,
+                    "on_pass": {"goto": "decision.ac"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "labels.write"}
+                },
+                {
+                    "stage_id": "decision.ac",
+                    "title": "Acceptance criteria",
+                    "role": "product_owner",
+                    "tier": "balanced",
+                    "kind": "work",
+                    "template": "Ensure testable acceptance criteria.",
+                    "max_retries": 2,
+                    "on_pass": {"goto": "decision.draft"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "labels.write"}
+                },
+                {
+                    "stage_id": "decision.draft",
+                    "title": "Draft triage decision",
+                    "role": "product_owner",
+                    "tier": "frontier",
+                    "kind": "work",
+                    "template": "Draft triage kind, priority, automation.",
+                    "max_retries": 2,
+                    "on_pass": {"goto": "labels.write"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "labels.write"}
+                },
+                {
+                    "stage_id": "labels.write",
+                    "title": "Write labels",
+                    "role": "orchestrator",
+                    "tier": "fast",
+                    "kind": "work",
+                    "template": "Write decided labels.",
+                    "max_retries": 2,
+                    "exact_calls": [],
+                    "on_pass": {"goto": "triage.unmark"},
+                    "on_fail": "retry",
+                    "on_exhausted": {"goto": "triage.unmark"}
+                },
+                {
+                    "stage_id": "triage.unmark",
+                    "title": "Remove triaging marker",
+                    "role": "orchestrator",
+                    "tier": "fast",
+                    "kind": "work",
+                    "template": "Remove tamma:triaging.",
+                    "max_retries": 2,
+                    "exact_calls": [],
+                    "on_pass": "complete",
+                    "on_fail": "retry",
+                    "on_exhausted": "escalate"
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let pack = CompiledPack::compile(&pack_json, &|_| None).expect("lite-triage compiles");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+
+    let triage_receipt = |role: Option<Role>, triage: Option<TriageReceipt>| StepReceipt {
+        status: ReceiptStatus::Succeeded,
+        documents: vec![],
+        tests_passed: None,
+        lint_passed: None,
+        review_approved: None,
+        notes: None,
+        child_summaries: vec![],
+        action_outcome: None,
+        action_key: None,
+        outcome: None,
+        counts: None,
+        rules_added: None,
+        files_untracked: None,
+        triage,
+        changed: None,
+        requirements: None,
+        debug: None,
+        coding: None,
+        review_issues: None,
+        acceptance: None,
+        executed_role: role,
+    };
+
+    // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.
+    let (mut run, start_resp) = start_with(&e, LITE_TRIAGE_WORKFLOW_ID, Some("v3"));
+    assert_eq!(start_resp.protocol_version, "v3");
+    assert_eq!(start_resp.directive.stage_id, "triage.mark");
+    assert_eq!(start_resp.directive.role, Role::Orchestrator);
+    assert!(start_resp.directive.exact_calls.is_empty());
+
+    // Bookkeeping stage must reject executed_role.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert!(claims.is_v3());
+    assert!(e
+        .advance(
+            claims.clone(),
+            &NextStepRequest {
+                run_token: run.sealed.clone(),
+                step_seq: run.seq,
+                stage_id: run.stage.clone(),
+                receipt: triage_receipt(Some(Role::Orchestrator), None),
+            },
+            NOW + 1,
+        )
+        .is_err());
+
+    // Evaluate is refused for closed-vocabulary lite-triage.
+    assert!(e
+        .evaluate(
+            &claims,
+            &EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind: EvaluateKind::Ambiguity,
+                autonomy: AutonomyLevel::Guided,
+                issue: None,
+                receipt: None,
+            }
+        )
+        .is_err());
+
+    // Bookkeeping succeeds with executed_role: None.
+    let d = match step(&e, &mut run, triage_receipt(None, None)) {
+        Decision::Execute(d) => d,
+        other => panic!("expected execute: {}", kind(&other)),
+    };
+    assert_eq!(d.stage_id, "ambiguity.score");
+    assert_eq!(d.role, Role::ProductOwner);
+
+    // Ambiguous clarity routes to ambiguity.ask.
+    let d = match step(
+        &e,
+        &mut run,
+        triage_receipt(
+            Some(Role::ProductOwner),
+            Some(TriageReceipt {
+                clarity: Some(TriageClarity::Ambiguous),
+                ..Default::default()
+            }),
+        ),
+    ) {
+        Decision::Execute(d) => d,
+        other => panic!("expected ambiguity.ask: {}", kind(&other)),
+    };
+    assert_eq!(d.stage_id, "ambiguity.ask");
+    assert_eq!(d.role, Role::ProductOwner);
+
+    // ambiguity.ask pauses for clarifying_questions.
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        triage_receipt(Some(Role::ProductOwner), None),
+    ));
+    assert_eq!(wait.kind, HumanWaitKind::Question);
+    assert_eq!(wait.reason_code.as_deref(), Some("clarifying_questions"));
+    let option_ids: Vec<&str> = wait.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(option_ids, ["answer", "skip", "needs-human"]);
+
+    // Answering with free text keeps the answer local (not stored in user_decisions).
+    let mut ans = respond_req(&run, Some(&wait.wait_id), Some("answer"));
+    ans.answer = Some("PRIVATE-SECRET-ANSWER".into());
+    let d = match respond(&e, ans, &mut run, NOW + 5) {
+        Decision::Execute(d) => d,
+        other => panic!("expected ambiguity.fold: {}", kind(&other)),
+    };
+    assert_eq!(d.stage_id, "ambiguity.fold");
+    assert!(!d.compiled_brief.contains("PRIVATE-SECRET-ANSWER"));
+
+    // ambiguity.fold -> decision.ac -> decision.draft.
+    assert_eq!(
+        stage_of(&step(
+            &e,
+            &mut run,
+            triage_receipt(Some(Role::ProductOwner), None)
+        )),
+        "decision.ac"
+    );
+    assert_eq!(
+        stage_of(&step(
+            &e,
+            &mut run,
+            triage_receipt(Some(Role::ProductOwner), None)
+        )),
+        "decision.draft"
+    );
+
+    // decision.draft supplies Brain labels on labels.write.
+    let labels_dir = match step(
+        &e,
+        &mut run,
+        triage_receipt(
+            Some(Role::ProductOwner),
+            Some(TriageReceipt {
+                kind: Some(TriageKind::Feature),
+                priority: Some(TriagePriority::P2),
+                automation: Some(TriageAutomation::Auto),
+                split: Some(false),
+                ..Default::default()
+            }),
+        ),
+    ) {
+        Decision::Execute(d) => d,
+        other => panic!("expected labels.write: {}", kind(&other)),
+    };
+    assert_eq!(labels_dir.stage_id, "labels.write");
+    assert_eq!(labels_dir.role, Role::Orchestrator);
+    assert_eq!(
+        labels_dir.labels,
+        Some(vec![
+            "tamma:feature".to_string(),
+            "tamma:p2".to_string(),
+            "tamma:auto".to_string(),
+        ])
+    );
+
+    // labels.write -> triage.unmark -> complete.
+    assert_eq!(
+        stage_of(&step(&e, &mut run, triage_receipt(None, None))),
+        "triage.unmark"
+    );
+    let summary = summary_of(step(&e, &mut run, triage_receipt(None, None)));
+    assert_eq!(summary.outcome, Some(RunOutcome::Succeeded));
+
+    // 2. Clear path skips ambiguity.ask and goes straight to decision.ac.
+    let (mut clear_run, _) = start_with(&e, LITE_TRIAGE_WORKFLOW_ID, Some("v2"));
+    assert_eq!(
+        stage_of(&step(&e, &mut clear_run, triage_receipt(None, None))),
+        "ambiguity.score"
+    );
+    assert_eq!(
+        stage_of(&step(
+            &e,
+            &mut clear_run,
+            triage_receipt(
+                Some(Role::ProductOwner),
+                Some(TriageReceipt {
+                    clarity: Some(TriageClarity::Clear),
+                    ..Default::default()
+                })
+            )
+        )),
+        "decision.ac"
+    );
+
+    // 3. needs-human wait choice routes to labels.write with ["tamma:needs-human"].
+    let (mut nh_run, _) = start_with(&e, LITE_TRIAGE_WORKFLOW_ID, Some("v2"));
+    step(&e, &mut nh_run, triage_receipt(None, None));
+    step(
+        &e,
+        &mut nh_run,
+        triage_receipt(
+            Some(Role::ProductOwner),
+            Some(TriageReceipt {
+                clarity: Some(TriageClarity::Ambiguous),
+                ..Default::default()
+            }),
+        ),
+    );
+    let wait = await_of(step(
+        &e,
+        &mut nh_run,
+        triage_receipt(Some(Role::ProductOwner), None),
+    ));
+    let labels_dir = match respond(
+        &e,
+        respond_req(&nh_run, Some(&wait.wait_id), Some("needs-human")),
+        &mut nh_run,
+        NOW + 10,
+    ) {
+        Decision::Execute(d) => d,
+        other => panic!("expected labels.write: {}", kind(&other)),
+    };
+    assert_eq!(labels_dir.stage_id, "labels.write");
+    assert_eq!(labels_dir.labels, Some(vec!["tamma:needs-human".into()]));
 }

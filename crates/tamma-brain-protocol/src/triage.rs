@@ -13,10 +13,23 @@ use crate::v1::StepReceipt;
 /// Workflow id of the Desktop triage cell workflow.
 pub const DESKTOP_TRIAGE_WORKFLOW_ID: &str = "desktop-triage";
 
+/// Workflow id of the Lite triage playbook (Story D15-3).
+pub const LITE_TRIAGE_WORKFLOW_ID: &str = "lite-triage";
+
+/// Structured `output_schema` value for specialist review-vote steps (Story D15-2).
+pub const REVIEW_VOTE_OUTPUT_SCHEMA: &str = "review_vote";
+
+/// Legacy v1/v2 security review stage id (kept as alias for `decision.review.pentester`).
+pub const LEGACY_SECURITY_REVIEW_STAGE: &str = "decision.review.security";
+
+/// Canonical v3 pentester review stage id (Story D15-2).
+pub const PENTESTER_REVIEW_STAGE: &str = "decision.review.pentester";
+
 /// Stage id whose receipt may carry `changed`.
 pub const SYNC_STAGE_ID: &str = "sync";
 
-/// Every `desktop-triage` stage id.
+/// Every `desktop-triage` stage id (including canonical v3 stages and the
+/// legacy `decision.review.security` alias).
 pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "triage.mark",
     "triage.context",
@@ -27,19 +40,148 @@ pub const DESKTOP_TRIAGE_STAGES: &[&str] = &[
     "decision.draft",
     "decision.review.developer",
     "decision.review.tester",
+    "decision.review.pentester",
     "decision.review.security",
     "decision.review.devops",
     "split.decompose",
+    "split.review.product_owner",
+    "split.review.tester",
+    "split.review.pentester",
+    "split.review.devops",
+    "split.decide",
     "split.create",
     "labels.write",
     "triage.unmark",
 ];
+
+/// Every `lite-triage` stage id (Story D15-3: strict subset of `desktop-triage`,
+/// zero Full-only roles).
+pub const LITE_TRIAGE_STAGES: &[&str] = &[
+    "triage.mark",
+    "ambiguity.score",
+    "ambiguity.ask",
+    "ambiguity.fold",
+    "decision.ac",
+    "decision.draft",
+    "labels.write",
+    "triage.unmark",
+];
+
+/// Deterministic bookkeeping triage stages (zero LLM calls; `executed_role` must be omitted).
+pub const TRIAGE_BOOKKEEPING_STAGES: &[&str] = &[
+    "triage.mark",
+    "split.create",
+    "labels.write",
+    "triage.unmark",
+];
+
+/// Top-level `StepReceipt` fields allowed for `desktop-triage` AI turns.
+pub const ALLOWED_RECEIPT_FIELDS: &[&str] =
+    &["status", "review_approved", "triage", "executed_role"];
+
+/// Top-level `StepReceipt` fields allowed for `lite-triage` AI turns (Story D15-3).
+pub const LITE_TRIAGE_ALLOWED_RECEIPT_FIELDS: &[&str] = &["status", "triage", "executed_role"];
+
+/// Top-level `StepReceipt` fields allowed for triage bookkeeping stages
+/// (`executed_role` omitted because zero provider turns run).
+pub const TRIAGE_BOOKKEEPING_ALLOWED_RECEIPT_FIELDS: &[&str] = &["status", "triage"];
+
+/// Closed set of `tamma:` labels that Brain may supply on `labels.write` (Story D15-2b).
+pub const ALLOWED_TAMMA_LABELS: &[&str] = &[
+    "tamma:triaging",
+    "tamma:split",
+    "tamma:auto",
+    "tamma:assist",
+    "tamma:needs-human",
+    "tamma:error",
+    "tamma:p0",
+    "tamma:p1",
+    "tamma:p2",
+    "tamma:p3",
+    "tamma:ui-bug",
+    "tamma:backend-bug",
+    "tamma:security-bug",
+    "tamma:feature",
+    "tamma:docs",
+    "tamma:design",
+    "tamma:test",
+    "tamma:investigation",
+    "tamma:chore",
+    "tamma:question",
+    "tamma:cause-unknown",
+];
+
+/// Whether `label` is in [`ALLOWED_TAMMA_LABELS`].
+pub fn is_allowed_tamma_label(label: &str) -> bool {
+    ALLOWED_TAMMA_LABELS.contains(&label)
+}
+
+/// Whether `stage_id` is a deterministic triage bookkeeping stage (zero LLM turns).
+pub fn is_triage_bookkeeping_stage(stage_id: &str) -> bool {
+    TRIAGE_BOOKKEEPING_STAGES.contains(&stage_id)
+}
+
+/// Whether `stage_id` is a specialist review-vote stage in `desktop-triage`
+/// (`decision.review.*`, `split.review.*`, or `split.decide`).
+pub fn is_desktop_triage_review_stage(stage_id: &str) -> bool {
+    matches!(
+        stage_id,
+        "decision.review.developer"
+            | "decision.review.tester"
+            | "decision.review.pentester"
+            | "decision.review.security"
+            | "decision.review.devops"
+            | "split.review.product_owner"
+            | "split.review.tester"
+            | "split.review.pentester"
+            | "split.review.devops"
+            | "split.decide"
+    )
+}
+
+/// Top-level `StepReceipt` field allowlist for a triage `(workflow_id, stage_id)`.
+/// Returns `None` if the workflow or stage is not a recognized triage stage.
+pub fn allowed_receipt_fields(
+    workflow_id: &str,
+    stage_id: &str,
+) -> Option<&'static [&'static str]> {
+    if workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID {
+        if !DESKTOP_TRIAGE_STAGES.contains(&stage_id) {
+            return None;
+        }
+        return Some(if is_triage_bookkeeping_stage(stage_id) {
+            TRIAGE_BOOKKEEPING_ALLOWED_RECEIPT_FIELDS
+        } else {
+            ALLOWED_RECEIPT_FIELDS
+        });
+    }
+    if workflow_id == LITE_TRIAGE_WORKFLOW_ID {
+        if !LITE_TRIAGE_STAGES.contains(&stage_id) {
+            return None;
+        }
+        return Some(if is_triage_bookkeeping_stage(stage_id) {
+            TRIAGE_BOOKKEEPING_ALLOWED_RECEIPT_FIELDS
+        } else {
+            LITE_TRIAGE_ALLOWED_RECEIPT_FIELDS
+        });
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum TriageClarity {
     Clear,
     Ambiguous,
+}
+
+impl TriageClarity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TriageClarity::Clear => "clear",
+            TriageClarity::Ambiguous => "ambiguous",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -57,6 +199,23 @@ pub enum TriageKind {
     Question,
 }
 
+impl TriageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TriageKind::UiBug => "ui-bug",
+            TriageKind::BackendBug => "backend-bug",
+            TriageKind::SecurityBug => "security-bug",
+            TriageKind::Feature => "feature",
+            TriageKind::Docs => "docs",
+            TriageKind::Design => "design",
+            TriageKind::Test => "test",
+            TriageKind::Investigation => "investigation",
+            TriageKind::Chore => "chore",
+            TriageKind::Question => "question",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TriagePriority {
@@ -66,12 +225,33 @@ pub enum TriagePriority {
     P3,
 }
 
+impl TriagePriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TriagePriority::P0 => "p0",
+            TriagePriority::P1 => "p1",
+            TriagePriority::P2 => "p2",
+            TriagePriority::P3 => "p3",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum TriageAutomation {
     Auto,
     Assist,
     NeedsHuman,
+}
+
+impl TriageAutomation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TriageAutomation::Auto => "auto",
+            TriageAutomation::Assist => "assist",
+            TriageAutomation::NeedsHuman => "needs-human",
+        }
+    }
 }
 
 /// What a `desktop-triage` step reports. Every field is optional; each stage
@@ -99,11 +279,35 @@ pub struct TriageReceipt {
     pub cause_unknown: Option<bool>,
 }
 
-/// Gateway check of a `/next-step` receipt's `triage` and `changed` fields
-/// against the run's workflow and current stage.
+/// Compute the exact Brain-supplied `tamma:` labels for a `decision.draft`
+/// receipt (`kind` and `automation` required). Returns `None` when the draft
+/// is incomplete so the caller can fall back to `tamma:needs-human` / `tamma:error`.
+pub fn labels_for_decision(t: &TriageReceipt) -> Option<Vec<String>> {
+    let kind = t.kind?;
+    let automation = t.automation?;
+    let mut labels = vec![format!("tamma:{}", kind.as_str())];
+    if let Some(priority) = t.priority {
+        labels.push(format!("tamma:{}", priority.as_str()));
+    }
+    labels.push(format!("tamma:{}", automation.as_str()));
+    if t.split == Some(true) && t.child_count.unwrap_or(0) > 0 {
+        labels.push("tamma:split".to_string());
+    }
+    if t.cause_unknown == Some(true) {
+        labels.push("tamma:cause-unknown".to_string());
+    }
+    Some(labels)
+}
+
+/// Gateway check of a `/next-step` receipt's `triage`, `executed_role` (on
+/// triage bookkeeping stages) and `changed` fields against the run's workflow
+/// and current stage.
 ///
-/// - `desktop-triage` runs: the stage must be a triage stage, and `notes`,
-///   `documents` and `action_key` / `action_outcome` must be absent.
+/// - `desktop-triage` / `lite-triage` runs: the stage must belong to that
+///   triage workflow, `notes`, `documents` and `action_key` / `action_outcome`
+///   must be absent, and bookkeeping stages (`triage.mark`, `split.create`,
+///   `labels.write`, `triage.unmark`) must omit `executed_role` (while AI
+///   turns preserve it).
 /// - Any other workflow: `triage` must be absent.
 /// - `changed` is only valid on the `sync` stage.
 pub fn check_step_receipt(
@@ -122,8 +326,25 @@ pub fn check_step_receipt(
         {
             return Err("desktop-triage receipts carry no notes, documents or actions");
         }
+        if is_triage_bookkeeping_stage(stage_id) && r.executed_role.is_some() {
+            return Err("triage bookkeeping receipts must omit executed_role");
+        }
+    } else if workflow_id == LITE_TRIAGE_WORKFLOW_ID {
+        if !LITE_TRIAGE_STAGES.contains(&stage_id) {
+            return Err("stage is not a lite-triage stage");
+        }
+        if r.notes.is_some()
+            || !r.documents.is_empty()
+            || r.action_key.is_some()
+            || r.action_outcome.is_some()
+        {
+            return Err("lite-triage receipts carry no notes, documents or actions");
+        }
+        if is_triage_bookkeeping_stage(stage_id) && r.executed_role.is_some() {
+            return Err("triage bookkeeping receipts must omit executed_role");
+        }
     } else if r.triage.is_some() {
-        return Err("triage receipt fields are only valid for desktop-triage");
+        return Err("triage receipt fields are only valid for desktop-triage or lite-triage");
     }
     if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
         return Err("changed is only valid on the sync stage");
@@ -136,6 +357,7 @@ pub fn check_step_receipt(
 /// unchecked receipts) is refused for them.
 pub fn is_closed_vocabulary_workflow(workflow_id: &str) -> bool {
     workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID
+        || workflow_id == LITE_TRIAGE_WORKFLOW_ID
         || serde_json::from_value::<crate::repo_hygiene::RepoWorkflowId>(workflow_id.into()).is_ok()
 }
 
@@ -194,6 +416,7 @@ pub fn answers_stay_local(workflow_id: &str) -> bool {
     workflow_id == DESKTOP_DEBUG_WORKFLOW_ID
         || workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID
         || workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID
+        || workflow_id == LITE_TRIAGE_WORKFLOW_ID
 }
 
 /// Workflow whose receipts may carry `coding` (Tamma #628). It runs as a

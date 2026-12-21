@@ -21,14 +21,26 @@
             ]
           },
           "role": {
-            "description": "Agent role a step must be executed as.",
+            "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
             "enum": [
+              "orchestrator",
+              "product_owner",
+              "developer",
+              "devops",
+              "sre",
+              "tester",
+              "architect",
+              "reviewer",
+              "pentester",
+              "tech_writer",
+              "ux_designer",
+              "researcher",
+              "dba",
+              "scrum_master",
+              "support",
               "planner",
               "implementer",
-              "tester",
-              "repairer",
-              "reviewer",
-              "orchestrator"
+              "repairer"
             ],
             "type": "string"
           },
@@ -51,12 +63,24 @@
       },
       "mutating": true,
       "roles": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ],
       "title": "Model turn"
     },
@@ -84,12 +108,24 @@
       },
       "mutating": false,
       "roles": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ],
       "title": "Verification gate"
     },
@@ -110,12 +146,24 @@
       },
       "mutating": true,
       "roles": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ],
       "title": "Git action"
     },
@@ -144,12 +192,24 @@
       },
       "mutating": true,
       "roles": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
         "planner",
         "implementer",
-        "tester",
-        "repairer",
-        "reviewer",
-        "orchestrator"
+        "repairer"
       ],
       "title": "MCP tool"
     }
@@ -198,7 +258,7 @@
   ],
   "engine": {
     "baseline": 1,
-    "current": 3,
+    "current": 4,
     "features": {
       "call:git_action": 1,
       "call:mcp_tool": 1,
@@ -280,6 +340,24 @@
       "field:WorkflowDef.title": 1,
       "field:WorkflowDef.version": 1,
       "field:WorkflowDef.workflow_id": 1,
+      "role:architect": 4,
+      "role:dba": 4,
+      "role:developer": 4,
+      "role:devops": 4,
+      "role:implementer": 1,
+      "role:orchestrator": 1,
+      "role:pentester": 4,
+      "role:planner": 1,
+      "role:product_owner": 4,
+      "role:repairer": 1,
+      "role:researcher": 4,
+      "role:reviewer": 1,
+      "role:scrum_master": 4,
+      "role:sre": 4,
+      "role:support": 4,
+      "role:tech_writer": 4,
+      "role:tester": 1,
+      "role:ux_designer": 4,
       "stage_kind:deliver": 1,
       "stage_kind:fanout": 1,
       "stage_kind:review": 1,
@@ -490,6 +568,133 @@
   "pack_schema": "schemas/flows/v1/lite-pack.schema.json",
   "roles": [
     {
+      "canonical_document": "summary",
+      "default_tools": [],
+      "id": "orchestrator"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "product_owner"
+    },
+    {
+      "canonical_document": "patch",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "developer"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "devops"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "sre"
+    },
+    {
+      "canonical_document": "test_report",
+      "default_tools": [
+        "read_file",
+        "search",
+        "run_tests",
+        "run_lint"
+      ],
+      "id": "tester"
+    },
+    {
+      "canonical_document": "plan",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "architect"
+    },
+    {
+      "canonical_document": "review",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "reviewer"
+    },
+    {
+      "canonical_document": "review",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "pentester"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "tech_writer"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "ux_designer"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "researcher"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search",
+        "edit_file",
+        "run_tests"
+      ],
+      "id": "dba"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "scrum_master"
+    },
+    {
+      "canonical_document": "summary",
+      "default_tools": [
+        "read_file",
+        "search"
+      ],
+      "id": "support"
+    },
+    {
       "canonical_document": "plan",
       "default_tools": [
         "read_file",
@@ -508,16 +713,6 @@
       "id": "implementer"
     },
     {
-      "canonical_document": "test_report",
-      "default_tools": [
-        "read_file",
-        "search",
-        "run_tests",
-        "run_lint"
-      ],
-      "id": "tester"
-    },
-    {
       "canonical_document": "patch",
       "default_tools": [
         "read_file",
@@ -526,19 +721,6 @@
         "run_tests"
       ],
       "id": "repairer"
-    },
-    {
-      "canonical_document": "review",
-      "default_tools": [
-        "read_file",
-        "search"
-      ],
-      "id": "reviewer"
-    },
-    {
-      "canonical_document": "summary",
-      "default_tools": [],
-      "id": "orchestrator"
     }
   ],
   "run_outcomes": [

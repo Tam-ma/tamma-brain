@@ -76,6 +76,14 @@ pub fn features(wf: &Value) -> BTreeSet<String> {
         if let Some(k) = st["kind"].as_str() {
             out.insert(format!("stage_kind:{k}"));
         }
+        if let Some(r) = st["role"].as_str() {
+            out.insert(format!("role:{r}"));
+        }
+        for sp in st["spawn"].as_array().into_iter().flatten() {
+            if let Some(r) = sp["role"].as_str() {
+                out.insert(format!("role:{r}"));
+            }
+        }
         for (_, t) in st
             .as_object()
             .into_iter()
@@ -89,6 +97,9 @@ pub fn features(wf: &Value) -> BTreeSet<String> {
         }
         for c in st["exact_calls"].as_array().into_iter().flatten() {
             out.extend(c["type"].as_str().map(|t| format!("call:{t}")));
+            if let Some(r) = c["role"].as_str() {
+                out.insert(format!("role:{r}"));
+            }
             if st["kind"] == "deliver" {
                 out.extend(
                     c["action_key"]
@@ -281,5 +292,21 @@ mod tests {
         assert!(with(r(">=4", ">=0.3.0")).is_empty());
         // Engine 4 came with gateway 0.3.0.
         assert_eq!(with(r(">=4", ">=0.2.0")), ["requires-too-low"]);
+    }
+
+    #[test]
+    fn new_canonical_roles_require_engine_4() {
+        let mut wf = file(V1_1_1).doc["workflows"][0].clone();
+        wf["stages"][0]["role"] = json!("product_owner");
+        assert_eq!(min_engine(&wf), 4);
+        let rels = [("0.1.0", 1), ("0.2.0", 3), ("0.3.0", 3), ("0.4.0", 4)]
+            .map(|(g, e)| Release::empty(g, e));
+        assert_eq!(
+            declaration(&wf, &rels),
+            RequiresDef {
+                engine: ">=4".into(),
+                gateway: ">=0.4.0".into(),
+            }
+        );
     }
 }
