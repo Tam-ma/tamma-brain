@@ -265,16 +265,20 @@ jobs:
             case "$RUNNER_OS" in
               Windows)
                 # Loopback is not filtered: only the way out is closed.
-                node=$(cygpath -w "$(command -v node)")
+                # node reports its own Windows path, .exe included.
+                node=$(node -p process.execPath)
                 workerd=$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")
-                powershell -NoProfile -Command "
-                  \$ErrorActionPreference = 'Stop'
-                  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultOutboundAction Allow
-                  foreach (\$p in @('$node', '$workerd')) {
-                    if (-not (Test-Path -LiteralPath \$p)) { throw \"missing: \$p\" }
-                    New-NetFirewallRule -DisplayName \"flow runner offline: \$p\" -Direction Outbound -Action Block -Program \$p | Out-Null
-                    if (-not (Get-NetFirewallApplicationFilter -Program \$p)) { throw \"no rule for \$p\" }
-                  }" ;;
+                export MSYS_NO_PATHCONV=1
+                netsh advfirewall set allprofiles state on
+                netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound
+                i=0
+                for prog in "$node" "$workerd"; do
+                  i=$((i + 1))
+                  [ -f "$(cygpath -u "$prog")" ] || { echo "::error::missing: $prog"; exit 1; }
+                  echo "blocking the way out for $prog"
+                  netsh advfirewall firewall add rule name="flow runner offline $i" dir=out action=block program="$prog" enable=yes
+                  netsh advfirewall firewall show rule name="flow runner offline $i" verbose
+                done ;;
               Linux)
                 # A network of its own with only loopback in it.
                 wrap=(unshare --user --map-root-user --net sh -c 'ip link set lo up && exec "$@"' sh) ;;
