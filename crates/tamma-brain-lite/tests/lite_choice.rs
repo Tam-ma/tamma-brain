@@ -137,7 +137,7 @@ fn an_unbound_proof_from_an_unknown_device_is_refused() {
 }
 
 #[test]
-fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
+fn lite_header_optional_max_turns_omits_limit_and_old_clients_must_update() {
     let t = InProcess::new(Fixture::new(), 1);
     let k = &t.fixture.keys;
     let s = Seat::with_tier(&t, k, "tenant-cap", "seat-cap", SeatTier::Pro, true);
@@ -145,7 +145,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
 
     // Plain v1 body (no `protocol_version`, no `capabilities`) + headers as sent by Desktop:
     let plain_body = json!({"workflow_id": "sample-main", "issue": issue()});
-    let mut req = s.request(LITE_START_PATH, &plain_body);
+    let mut req = s.request_as_old_client(LITE_START_PATH, &plain_body);
     req.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     req.headers.push((
@@ -163,19 +163,25 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         r.body
     );
 
-    // Without the capability header or body capability, old Lite client (sending only v2 header)
-    // still gets exact pre-change Lite pack budget (sample-main/clarify -> 40):
-    let mut req_old = s.request(LITE_START_PATH, &plain_body);
+    // Without the capability in a header or the body, a client older than
+    // Tamma Desktop 0.1.67 is told to update; no limit is filled in for it.
+    let mut req_old = s.request_as_old_client(LITE_START_PATH, &plain_body);
     req_old
         .headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     let r_old = to_resp(t.send(req_old));
-    assert_eq!(r_old.status, 200, "{}", r_old.body);
-    assert_eq!(r_old.body["directive"]["stage_id"], "outline");
+    assert_eq!(r_old.status, 426, "{}", r_old.body);
     assert_eq!(
-        r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(40),
-        "old Lite client on sample-main/clarify must receive pre-change budget (40): {}",
+        r_old.body["code"], "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        r_old.body
+    );
+    assert!(
+        r_old.body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("optional_max_turns"),
+        "{}",
         r_old.body
     );
 
@@ -186,7 +192,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         ("acceptance", false),
         ("optional_max_turns,acceptance", true),
     ] {
-        let mut req = s.request(LITE_START_PATH, &plain_body);
+        let mut req = s.request_as_old_client(LITE_START_PATH, &plain_body);
         req.headers
             .push(("x-tamma-protocol-version".into(), "v2".into()));
         req.headers.push((
@@ -194,12 +200,16 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
             hdr.into(),
         ));
         let resp = to_resp(t.send(req));
-        assert_eq!(resp.status, 200, "Lite must ignore `{hdr}`: {}", resp.body);
-        assert_eq!(
+        if !omits {
+            // Ignored, so the client is an old one.
+            assert_eq!(resp.status, 426, "Lite must ignore `{hdr}`: {}", resp.body);
+            continue;
+        }
+        assert_eq!(resp.status, 200, "`{hdr}`: {}", resp.body);
+        assert!(
             resp.body["directive"]["exact_calls"][0]
                 .get("max_turns")
                 .is_none(),
-            omits,
             "`{hdr}`: {}",
             resp.body
         );
@@ -207,7 +217,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
 
     // More than 16 known tokens, in one header or across repeated headers, still return 400.
     let too_many_caps = vec!["optional_max_turns"; 17].join(",");
-    let mut over = s.request(LITE_START_PATH, &plain_body);
+    let mut over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     over.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     over.headers.push((
@@ -217,7 +227,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     assert_eq!(to_resp(t.send(over)).status, 400);
 
     let nine_valid = ["optional_max_turns"; 9].join(",");
-    let mut rep_over = s.request(LITE_START_PATH, &plain_body);
+    let mut rep_over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     rep_over
         .headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));

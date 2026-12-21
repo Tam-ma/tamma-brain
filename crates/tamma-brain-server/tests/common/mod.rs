@@ -32,7 +32,9 @@ use tamma_brain_core::{
     util::{b64e, sha256},
     watermark::Watermarker,
 };
-use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER};
+use tamma_brain_protocol::{
+    CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER,
+};
 use tamma_brain_server::{
     backend::ElsaCellSettings, build_router, state::ReadinessCheck, AppState, BrainSettings,
 };
@@ -467,6 +469,12 @@ impl<'a> Client<'a> {
             .header("authorization", format!("Bearer {}", self.bearer))
             .header("content-type", "application/json")
             .header(DPOP_HEADER, proof);
+        let own = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(CLIENT_CAPABILITIES_HEADER));
+        if !own {
+            b = current_client(b, path);
+        }
         for (k, v) in extra_headers {
             b = b.header(*k, *v);
         }
@@ -476,11 +484,32 @@ impl<'a> Client<'a> {
     }
 
     pub async fn raw_post(&self, path: &str, body: Value, proof: Option<String>) -> Resp {
-        let mut b = Request::builder()
+        let b = Request::builder()
             .method(Method::POST)
             .uri(path)
             .header("authorization", format!("Bearer {}", self.bearer))
             .header("content-type", "application/json");
+        self.post_built(current_client(b, path), body, proof).await
+    }
+
+    /// POST as a client older than Tamma Desktop 0.1.67: no capabilities
+    /// beyond what `body` declares.
+    pub async fn post_as_old_client(&self, path: &str, body: Value) -> Resp {
+        let b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer))
+            .header("content-type", "application/json");
+        let proof = self.proof("POST", path);
+        self.post_built(b, body, Some(proof)).await
+    }
+
+    async fn post_built(
+        &self,
+        mut b: axum::http::request::Builder,
+        body: Value,
+        proof: Option<String>,
+    ) -> Resp {
         if let Some(p) = proof {
             b = b.header(DPOP_HEADER, p);
         }
@@ -602,5 +631,15 @@ impl Cursor {
             .await;
         let k = self.apply(&r);
         (k, r)
+    }
+}
+
+/// Runs are started as a current client does: one that declares
+/// `optional_max_turns` (Tamma Desktop 0.1.67 and later).
+fn current_client(b: axum::http::request::Builder, path: &str) -> axum::http::request::Builder {
+    if path == "/v1/workflows/start" {
+        b.header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS)
+    } else {
+        b
     }
 }

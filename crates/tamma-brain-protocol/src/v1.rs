@@ -306,10 +306,9 @@ pub struct StartRunRequest {
 }
 
 /// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
-/// when `max_turns` is omitted or `null` (no turn limit). Clients that do not
-/// declare this capability (and in-flight runs started before it existed)
-/// receive a legacy integer `max_turns` fallback so older decoders do not fail
-/// with `missing field max_turns`.
+/// when `max_turns` is omitted or `null` (no turn limit). Gateways refuse to
+/// start a run for a client that does not declare it (Tamma Desktop before
+/// 0.1.67).
 pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
 /// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].

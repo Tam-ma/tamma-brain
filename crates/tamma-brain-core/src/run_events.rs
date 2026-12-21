@@ -325,7 +325,9 @@ mod flow_ref_tests {
             test_seat: false,
         };
         let req = StartRunRequest {
-            capabilities: None,
+            capabilities: Some(vec![
+                tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into()
+            ]),
             run_context: None,
             workflow_id: "sample-main".into(),
             issue: IssueContext {

@@ -29,6 +29,10 @@ pub enum CoreError {
     },
     #[error("this workflow requires protocol_version v2; update the client")]
     UpdateRequired,
+    /// The client does not declare `optional_max_turns`, so it cannot read
+    /// a provider turn without a turn limit (Tamma Desktop before 0.1.67).
+    #[error("this gateway needs a client that declares optional_max_turns (Tamma Desktop 0.1.67 or later); update the client")]
+    ClientUpdateRequired,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("workflow run instance not found")]
@@ -75,7 +79,9 @@ impl CoreError {
             CoreError::EntitlementRequired => ErrorCode::EntitlementTammaAiRequired,
             CoreError::VersionRetired => ErrorCode::WorkflowVersionRetired,
             CoreError::NeedsGateway { .. } => ErrorCode::WorkflowNeedsGateway,
-            CoreError::UpdateRequired => ErrorCode::ProtocolUpdateRequired,
+            CoreError::UpdateRequired | CoreError::ClientUpdateRequired => {
+                ErrorCode::ProtocolUpdateRequired
+            }
             CoreError::NotFound(_) => ErrorCode::NotFound,
             CoreError::UnknownInstance => ErrorCode::UnknownInstance,
             CoreError::InvalidRunToken => ErrorCode::InvalidRunToken,
@@ -107,7 +113,7 @@ impl CoreError {
             | CoreError::PoolMismatch => 403,
             CoreError::NotFound(_) | CoreError::UnknownInstance => 404,
             CoreError::VersionRetired => 410,
-            CoreError::UpdateRequired => 426,
+            CoreError::UpdateRequired | CoreError::ClientUpdateRequired => 426,
             CoreError::StaleStep
             | CoreError::Conflict(_)
             | CoreError::InstanceFinished

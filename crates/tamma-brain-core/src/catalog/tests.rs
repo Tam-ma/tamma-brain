@@ -404,7 +404,9 @@ mod routing {
                 .start_run(
                     &auth(),
                     &StartRunRequest {
-                        capabilities: None,
+                        capabilities: Some(vec![
+                            tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into(),
+                        ]),
                         run_context: None,
                         workflow_id: "w".into(),
                         issue: IssueContext {

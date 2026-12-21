@@ -15,8 +15,8 @@ use tamma_brain_core::{
     auth::AuthContext,
     cells::{CellDirectory, CellServiceKey, SignedRequest},
     engine::{
-        compact_issue, derive_step_id, finalize_directive, genesis_hash, validate_receipt,
-        verify_child_proofs, Advanced, DirectiveParts, Engine,
+        compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
+        validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
@@ -1159,6 +1159,7 @@ impl ElsaCellBackend {
         if !is_valid_id(&req.workflow_id) {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
+        require_current_client(req)?;
         let is_v2 = match req.protocol_version.as_deref() {
             None | Some(PROTOCOL_VERSION) => false,
             Some(PROTOCOL_VERSION_V2) => true,
