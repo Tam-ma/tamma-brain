@@ -207,7 +207,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$NAME/wrangler"
           cp crates/tamma-brain-flows/wrangler/package.json crates/tamma-brain-flows/wrangler/package-lock.json "$NAME/wrangler/"
-          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund --ignore-scripts)
+          # No links: the flow editor refuses an archive with any. The runner
+          # starts wrangler.js itself, so node_modules/.bin is not needed.
+          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund --ignore-scripts --no-bin-links)
           m="$NAME/wrangler/node_modules"
           case "$RUNNER_OS-$RUNNER_ARCH" in
             macOS-ARM64) os=darwin-arm64 es=darwin-arm64 exe= ;;
@@ -229,7 +231,19 @@ jobs:
           cp "target/release/$exe" "$NAME/"
           printf '%s\n' "$SHA" >"$NAME/COMMIT"
           mkdir dist
-          tar -czf "dist/$NAME.tar.gz" "$NAME"
+          # No AppleDouble (._*) entries from macOS tar.
+          COPYFILE_DISABLE=1 tar -czf "dist/$NAME.tar.gz" "$NAME"
+          # The flow editor unpacks only plain files and folders.
+          links=$(tar -tzvf "dist/$NAME.tar.gz" | grep -E '^[lh]' || true)
+          if [ -n "$links" ]; then
+            printf '%s\n' "$links" | head -20
+            echo "::error::the archive holds links"; exit 1
+          fi
+          apple=$(tar -tzf "dist/$NAME.tar.gz" | grep -E '(^|/)\._' || true)
+          if [ -n "$apple" ]; then
+            printf '%s\n' "$apple" | head -20
+            echo "::error::the archive holds AppleDouble ._ entries"; exit 1
+          fi
       # Uploaded before it is tried out: that runs npm packages, which must not
       # be able to change what is released.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
