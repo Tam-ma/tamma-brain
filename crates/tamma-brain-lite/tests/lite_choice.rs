@@ -246,3 +246,58 @@ fn lite_header_optional_max_turns_omits_limit_and_old_clients_must_update() {
         rep_over_resp.body
     );
 }
+
+/// A run an older client started (its token says no `optional_max_turns`)
+/// is not moved on, but can still be read and cancelled.
+#[test]
+fn a_run_from_an_old_client_is_refused_but_can_be_cancelled() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::with_tier(&t, k, "tenant-old", "seat-old", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&s).status, 201);
+    let r = s.post(LITE_START_PATH, start_body());
+    assert_eq!(r.status, 200, "{}", r.body);
+    let codec = t.fixture.settings.token_codec().expect("codec");
+    let token = r.body["run_token"].as_str().expect("token");
+    let mut claims = codec.open(token, t.now()).expect("open");
+    assert!(claims.optional_max_turns);
+    claims.optional_max_turns = false;
+    let old = codec.seal(&claims).expect("seal");
+    let next = s.post(
+        "/v1/workflows/next-step",
+        json!({"run_token": old, "step_seq": r.body["directive"]["step_seq"],
+            "stage_id": r.body["directive"]["stage_id"], "receipt": receipt(&["plan"])}),
+    );
+    assert_eq!(next.status, 426, "{}", next.body);
+    assert_eq!(next.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    let events = s.post("/v1/workflows/events", json!({"run_token": old}));
+    assert_eq!(events.status, 200, "{}", events.body);
+    let cancel = s.post("/v1/workflows/cancel", json!({"run_token": old}));
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+}
+
+/// The refusal comes before the start replay cache: an old client retrying
+/// a start that was answered is told to update, not handed the answer.
+#[test]
+fn an_old_client_start_is_refused_before_any_replay() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::with_tier(&t, k, "tenant-old", "seat-replay", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&s).status, 201);
+    for path in ["/v1/workflows/start", LITE_START_PATH] {
+        let body = json!({"workflow_id": "sample-main", "issue": issue(),
+            "protocol_version": "v2", "client_request_id": format!("cid{}", path.len()),
+            "capabilities": ["optional_max_turns"]});
+        let first = to_resp(t.send(s.request_as_old_client(path, &body)));
+        assert_eq!(
+            first.status, 200,
+            "body-only capability on {path}: {}",
+            first.body
+        );
+        let mut old = body.clone();
+        old.as_object_mut().expect("object").remove("capabilities");
+        let again = to_resp(t.send(s.request_as_old_client(path, &old)));
+        assert_eq!(again.status, 426, "{path}: {}", again.body);
+        assert!(!again.replay, "{path}");
+    }
+}

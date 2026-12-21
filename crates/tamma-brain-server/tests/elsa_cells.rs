@@ -3359,6 +3359,61 @@ async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
     );
 }
 
+/// A run an older client started (its token says no `optional_max_turns`)
+/// is not moved on: refused before any replay or cell traffic. It can still
+/// be read and cancelled.
+#[tokio::test]
+async fn elsa_run_from_an_old_client_is_refused_but_can_be_cancelled() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-old", "seat-old", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let codec = t.h.state.engine.tokens();
+    let token = start.body["run_token"].as_str().expect("token");
+    let mut claims = codec.open(token, t.h.now()).expect("open");
+    assert!(claims.optional_max_turns);
+    claims.optional_max_turns = false;
+    let old = codec.seal(&claims).expect("seal");
+    let hits = t.desktop[0].hit_count();
+    let step_seq = start.body["directive"]["step_seq"].as_u64().expect("seq");
+    let stage = start.body["directive"]["stage_id"].as_str().expect("stage");
+    let next = owner
+        .next(&json!(old), step_seq, stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status.as_u16(), 426, "{}", next.body);
+    assert_eq!(next.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    assert_eq!(t.desktop[0].hit_count(), hits, "no cell traffic");
+    let cancel = owner
+        .post("/v1/workflows/cancel", json!({"run_token": old}))
+        .await;
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.body);
+}
+
+/// The start refusal comes before the replay cache, and a capability in the
+/// body alone is enough.
+#[tokio::test]
+async fn elsa_old_client_start_is_refused_before_any_replay() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-old", "seat-replay", CellPool::Desktop)
+            .await;
+    let body = json!({"workflow_id": "single-issue-cycle", "issue": issue(),
+        "protocol_version": "v2", "client_request_id": "cid-old",
+        "capabilities": ["optional_max_turns"]});
+    let first = owner
+        .post_as_old_client("/v1/workflows/start", body.clone())
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let hits = t.desktop[0].hit_count();
+    let mut old = body;
+    old.as_object_mut().expect("object").remove("capabilities");
+    let again = owner.post_as_old_client("/v1/workflows/start", old).await;
+    assert_eq!(again.status.as_u16(), 426, "{}", again.body);
+    assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
 fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::InternalCellDecision {
     tamma_brain_protocol::internal::InternalCellDecision::Execute(
         tamma_brain_protocol::internal::InternalStep {

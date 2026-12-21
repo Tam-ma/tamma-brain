@@ -1518,6 +1518,18 @@ pub fn require_current_client(req: &StartRunRequest) -> CoreResult<()> {
     }
 }
 
+/// Refuse to move a run on (next step, answer to a wait) whose client did
+/// not declare `optional_max_turns`: a run an older client started before
+/// the refusal. Checked before any replay or state change; the run can
+/// still be read and cancelled.
+pub fn require_current_run(claims: &RunClaims) -> CoreResult<()> {
+    if claims.optional_max_turns {
+        Ok(())
+    } else {
+        Err(CoreError::ClientUpdateRequired)
+    }
+}
+
 /// The single path every directive takes to the client, whichever backend
 /// produced it: append the per-seat watermark, compute `directive_hash` and
 /// stamp the expiry from the sealed claims. A run whose client did not
