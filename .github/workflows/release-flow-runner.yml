@@ -267,7 +267,9 @@ jobs:
                 # Loopback is not filtered: only the way out is closed.
                 # node reports its own Windows path, .exe included.
                 node=$(node -p process.execPath)
-                workerd=$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")
+                # Long names: netsh cannot resolve 8.3 ones such as RUNNER~1.
+                workerd=$(node -p 'require("fs").realpathSync.native(process.argv[1])' \
+                  "$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")")
                 export MSYS_NO_PATHCONV=1
                 netsh advfirewall set allprofiles state on
                 netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound
