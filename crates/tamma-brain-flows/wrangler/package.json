@@ -1,0 +1,8 @@
+{
+  "name": "tamma-flow-runner-wrangler",
+  "private": true,
+  "description": "The wrangler the flow runner releases bundle (docs/FLOW-RUNNER.md). Its version is the runner's WRANGLER.",
+  "dependencies": {
+    "wrangler": "4.169.1"
+  }
+}

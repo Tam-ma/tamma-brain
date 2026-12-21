@@ -11,3 +11,4 @@
 packs/private/
 # Image digests the deploy records for GET /version.
 deploy/build-info/
+crates/tamma-brain-flows/wrangler/node_modules/

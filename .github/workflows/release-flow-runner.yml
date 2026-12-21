@@ -62,6 +62,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       targets: ${{ steps.plan.outputs.targets }}
       skipped: ${{ steps.plan.outputs.skipped }}
+      bundled: ${{ steps.plan.outputs.bundled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -115,6 +116,12 @@ jobs:
           fi
           matrix=$(jq -c --arg s "$skipped" 'map(select(.target != $s))' <<<"$systems")
           targets=$(jq -r 'map(.target) | join(" ")' <<<"$matrix")
+          # Commits with wrangler/ in the runner get wrangler in the archive,
+          # and use it with no network.
+          bundled=false
+          if git cat-file -e "$sha:crates/tamma-brain-flows/wrangler/package-lock.json" 2>/dev/null; then
+            bundled=true
+          fi
           tag="flow-runner-${sha:0:7}"
           build=true
           if [ "$EVENT" != pull_request ] && have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
@@ -124,8 +131,8 @@ jobs:
             build=false
             echo "$tag exists"
           fi
-          printf 'sha=%s\ntag=%s\nbuild=%s\nmatrix=%s\ntargets=%s\nskipped=%s\n' \
-            "$sha" "$tag" "$build" "$matrix" "$targets" "$skipped" >>"$GITHUB_OUTPUT"
+          printf 'sha=%s\ntag=%s\nbuild=%s\nmatrix=%s\ntargets=%s\nskipped=%s\nbundled=%s\n' \
+            "$sha" "$tag" "$build" "$matrix" "$targets" "$skipped" "$bundled" >>"$GITHUB_OUTPUT"
 
   worker:
     name: Build the Lite Worker
@@ -190,6 +197,30 @@ jobs:
         with:
           name: lite-worker
           path: ${{ env.NAME }}/lite-worker
+      # From the lockfile, so every package is the one its checksum names, and
+      # without install scripts: workerd's and esbuild's would download a
+      # binary themselves if their package for this system were missing. On
+      # each system for its own.
+      - name: Install the pinned wrangler
+        if: needs.plan.outputs.bundled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$NAME/wrangler"
+          cp crates/tamma-brain-flows/wrangler/package.json crates/tamma-brain-flows/wrangler/package-lock.json "$NAME/wrangler/"
+          # No links: the flow editor refuses an archive with any. The runner
+          # starts wrangler.js itself, so node_modules/.bin is not needed.
+          (cd "$NAME/wrangler" && npm ci --no-audit --no-fund --ignore-scripts --no-bin-links)
+          m="$NAME/wrangler/node_modules"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) os=darwin-arm64 es=darwin-arm64 exe= ;;
+            macOS-X64) os=darwin-64 es=darwin-x64 exe= ;;
+            Linux-X64) os=linux-64 es=linux-x64 exe= ;;
+            Windows-X64) os=windows-64 es=win32-x64 exe=.exe ;;
+            *) echo "::error::no wrangler for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          test -f "$m/wrangler/bin/wrangler.js"
+          test -f "$m/@cloudflare/workerd-$os/bin/workerd$exe"
+          test -d "$m/@esbuild/$es"
       - name: Pack
         env:
           SHA: ${{ needs.plan.outputs.sha }}
@@ -200,7 +231,19 @@ jobs:
           cp "target/release/$exe" "$NAME/"
           printf '%s\n' "$SHA" >"$NAME/COMMIT"
           mkdir dist
-          tar -czf "dist/$NAME.tar.gz" "$NAME"
+          # No AppleDouble (._*) entries from macOS tar.
+          COPYFILE_DISABLE=1 tar -czf "dist/$NAME.tar.gz" "$NAME"
+          # The flow editor unpacks only plain files and folders.
+          links=$(tar -tzvf "dist/$NAME.tar.gz" | grep -E '^[lh]' || true)
+          if [ -n "$links" ]; then
+            printf '%s\n' "$links" | head -20
+            echo "::error::the archive holds links"; exit 1
+          fi
+          apple=$(tar -tzf "dist/$NAME.tar.gz" | grep -E '(^|/)\._' || true)
+          if [ -n "$apple" ]; then
+            printf '%s\n' "$apple" | head -20
+            echo "::error::the archive holds AppleDouble ._ entries"; exit 1
+          fi
       # Uploaded before it is tried out: that runs npm packages, which must not
       # be able to change what is released.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -209,9 +252,13 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 7
+      # The release's wrangler is used with the network blocked: npm and
+      # wrangler may reach only this computer.
       # From the archive and outside the checkout, as its users have it.
       - name: Run a playbook with what was packed
         timeout-minutes: 10
+        env:
+          BUNDLED: ${{ needs.plan.outputs.bundled }}
         run: |
           set -euo pipefail
           pack="$PWD/crates/tamma-brain-core/tests/sample-packs/sample/1.1.1.json"
@@ -219,8 +266,50 @@ jobs:
           tar -xzf "dist/$NAME.tar.gz" -C "$out"
           if [ "$RUNNER_OS" = Windows ]; then pack=$(cygpath -m "$pack"); fi
           cd "$out"
-          "$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker" \
-            --definition "$pack" --workflow sample-main >run.jsonl || { tail -3 run.jsonl; exit 1; }
+          run=("$NAME/tamma-brain-flows" run dry-run --worker "$NAME/lite-worker"
+            --definition "$pack" --workflow sample-main)
+          wrap=()
+          if [ "$BUNDLED" = true ]; then
+            test -f "$NAME/wrangler/node_modules/wrangler/bin/wrangler.js"
+            # Fetches this, which must work before the block and not after.
+            probe=(node -e 'fetch("https://registry.npmjs.org/wrangler/4.169.1", {signal: AbortSignal.timeout(15000)}).then(r => process.exit(r.ok ? 0 : 2), () => process.exit(1))')
+            "${probe[@]}" || { echo "::error::no network to test the block with"; exit 1; }
+            # Nowhere for npm to fetch from either, on every system.
+            export NPM_CONFIG_REGISTRY=http://127.0.0.1:9/ HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9
+            case "$RUNNER_OS" in
+              Windows)
+                # Loopback is not filtered: only the way out is closed.
+                # node reports its own Windows path, .exe included.
+                node=$(node -p process.execPath)
+                # Long names: netsh cannot resolve 8.3 ones such as RUNNER~1.
+                workerd=$(node -p 'require("fs").realpathSync.native(process.argv[1])' \
+                  "$(cygpath -w "$out/$NAME/wrangler/node_modules/@cloudflare/workerd-windows-64/bin/workerd.exe")")
+                export MSYS_NO_PATHCONV=1
+                netsh advfirewall set allprofiles state on
+                netsh advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound
+                i=0
+                for prog in "$node" "$workerd"; do
+                  i=$((i + 1))
+                  [ -f "$(cygpath -u "$prog")" ] || { echo "::error::missing: $prog"; exit 1; }
+                  echo "blocking the way out for $prog"
+                  netsh advfirewall firewall add rule name="flow runner offline $i" dir=out action=block program="$prog" enable=yes
+                  netsh advfirewall firewall show rule name="flow runner offline $i" verbose
+                done ;;
+              Linux)
+                # A network of its own with only loopback in it.
+                wrap=(unshare --user --map-root-user --net sh -c 'ip link set lo up && exec "$@"' sh) ;;
+              macOS)
+                printf '%s\n' '(version 1)' '(allow default)' '(deny network-outbound)' \
+                  '(allow network-outbound (remote ip "localhost:*"))' \
+                  '(allow network-outbound (remote unix-socket))' >"$out/offline.sb"
+                wrap=(sandbox-exec -f "$out/offline.sb") ;;
+            esac
+            # The block holds: the same fetch now fails to connect.
+            rc=0
+            ${wrap[@]+"${wrap[@]}"} "${probe[@]}" || rc=$?
+            [ "$rc" = 1 ] || { echo "::error::the network is not blocked ($rc)"; exit 1; }
+          fi
+          ${wrap[@]+"${wrap[@]}"} "${run[@]}" >run.jsonl || { tail -3 run.jsonl; exit 1; }
           tail -1 run.jsonl | jq -e '.type == "run.finished" and .outcome == "succeeded"'
       # A failed run may leave programs behind, which would hold the clean-up
       # after the job until its time limit.
