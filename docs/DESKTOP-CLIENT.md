@@ -196,6 +196,11 @@ so a client that sends none of them works as before.
 
 - **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
+- **`optional_max_turns` is required** (Tamma Desktop 0.1.67 and later), in `capabilities`
+  or the `x-tamma-client-capabilities` header: the client reads a provider turn with no
+  `max_turns`. Turn limits come only from the flow. Without it, start gets
+  `426 PROTOCOL.UPDATE_REQUIRED`, and so do next-step and respond on a run an older client
+  started; that run can still be read and cancelled.
 - **Receipts** may carry `acceptance: {criteria, met, unmet, untested}` (the `accept`
   stage's counts) and `review_issues: [{id, severity, category}]` (the issues a review left
   open). The gateway refuses a receipt with more than 32 review issues, or a field longer

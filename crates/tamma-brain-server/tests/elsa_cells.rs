@@ -3088,7 +3088,10 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
-    assert_eq!(last(PATH_START).body["capabilities"], json!(["acceptance"]));
+    assert_eq!(
+        last(PATH_START).body["capabilities"],
+        json!(["acceptance", "optional_max_turns"])
+    );
     let mut cur = Cursor::from_start(&started);
     let issues = json!([
         {"id": "sec-1", "severity": "high", "category": "security"},
@@ -3109,8 +3112,8 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
     assert_eq!(events.status, StatusCode::OK, "{}", events.body);
     assert_eq!(finished(&events)["acceptance"], "judged");
 
-    // Old client: none of the fields; the run still completes, and the
-    // cell sees no empty placeholders.
+    // A client without acceptance: none of the fields; the run still
+    // completes, and the cell sees no empty placeholders.
     let started = owner
         .post(
             "/v1/workflows/start",
@@ -3118,7 +3121,10 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         )
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
-    assert!(last(PATH_START).body.get("capabilities").is_none());
+    assert_eq!(
+        last(PATH_START).body["capabilities"],
+        json!(["optional_max_turns"])
+    );
     let mut cur = Cursor::from_start(&started);
     let (kind, done) = cur.step(&owner, receipt(&["review"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
@@ -3173,16 +3179,17 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
 }
 
 #[tokio::test]
-async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
+async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-opt", "seat-opt", CellPool::Desktop)
             .await;
 
-    // 1) Old Desktop client (omits `optional_max_turns` capability): Elsa cell returns
-    //    `max_turns: None`, gateway materializes legacy fallback on `start` AND `next_step`.
+    // 1) A client older than Tamma Desktop 0.1.67 (no `optional_max_turns`):
+    //    told to update before any cell traffic; no limit is filled in.
+    let hits_before_old = t.desktop[0].hit_count();
     let old_start = owner
-        .post(
+        .post_as_old_client(
             "/v1/workflows/start",
             json!({
                 "workflow_id": "single-issue-cycle",
@@ -3192,31 +3199,13 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
             }),
         )
         .await;
-    assert_eq!(old_start.status, StatusCode::OK, "{}", old_start.body);
-    assert_eq!(old_start.body["directive"]["stage_id"], "plan");
-    let old_calls = old_start.body["directive"]["exact_calls"]
-        .as_array()
-        .expect("exact_calls");
-    assert_eq!(
-        old_calls[0]["max_turns"].as_u64(),
-        Some(40),
-        "old client on synthetic workflow must receive default fallback (40): {}",
-        old_start.body
-    );
-    let mut old_cur = Cursor::from_start(&old_start);
-    let (kind, next) = old_cur.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "execute", "{}", next.body);
-    assert_eq!(next.body["decision"]["body"]["stage_id"], "implement");
-    assert_eq!(
-        next.body["decision"]["body"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(40),
-        "old client next_step must keep numeric fallback: {}",
-        next.body
-    );
+    assert_eq!(old_start.status.as_u16(), 426, "{}", old_start.body);
+    assert_eq!(old_start.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    assert_eq!(t.desktop[0].hit_count(), hits_before_old);
 
     // 1b) Capability header: tokens the gateway does not negotiate over the header (unknown,
     //     overlong, or body-only like `file_issue` / `acceptance`) are ignored, never 400, and
-    //     never forwarded to the cell. Only the shared size/count limits still reject.
+    //     never forwarded to the cell. Ignored, they leave an old client, told to update.
     for (hdr, omits) in [
         ("unknown_capability_far_over_limit_of_32_characters", false),
         ("file_issue", false),
@@ -3238,17 +3227,21 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
                 ],
             )
             .await;
-        assert_eq!(
-            r.status,
-            StatusCode::OK,
-            "unknown header capability `{hdr}` must be ignored: {}",
-            r.body
-        );
-        assert_eq!(
+        if !omits {
+            assert_eq!(
+                r.status.as_u16(),
+                426,
+                "header capability `{hdr}` must be ignored: {}",
+                r.body
+            );
+            assert_eq!(t.desktop[0].hits_on(PATH_START).len(), hits_before);
+            continue;
+        }
+        assert_eq!(r.status, StatusCode::OK, "`{hdr}`: {}", r.body);
+        assert!(
             r.body["directive"]["exact_calls"][0]
                 .get("max_turns")
                 .is_none(),
-            omits,
             "`{hdr}`: {}",
             r.body
         );
@@ -3366,6 +3359,61 @@ async fn elsa_mixed_version_optional_max_turns_preserves_old_clients() {
     );
 }
 
+/// A run an older client started (its token says no `optional_max_turns`)
+/// is not moved on: refused before any replay or cell traffic. It can still
+/// be read and cancelled.
+#[tokio::test]
+async fn elsa_run_from_an_old_client_is_refused_but_can_be_cancelled() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-old", "seat-old", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let codec = t.h.state.engine.tokens();
+    let token = start.body["run_token"].as_str().expect("token");
+    let mut claims = codec.open(token, t.h.now()).expect("open");
+    assert!(claims.optional_max_turns);
+    claims.optional_max_turns = false;
+    let old = codec.seal(&claims).expect("seal");
+    let hits = t.desktop[0].hit_count();
+    let step_seq = start.body["directive"]["step_seq"].as_u64().expect("seq");
+    let stage = start.body["directive"]["stage_id"].as_str().expect("stage");
+    let next = owner
+        .next(&json!(old), step_seq, stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status.as_u16(), 426, "{}", next.body);
+    assert_eq!(next.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    assert_eq!(t.desktop[0].hit_count(), hits, "no cell traffic");
+    let cancel = owner
+        .post("/v1/workflows/cancel", json!({"run_token": old}))
+        .await;
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.body);
+}
+
+/// The start refusal comes before the replay cache, and a capability in the
+/// body alone is enough.
+#[tokio::test]
+async fn elsa_old_client_start_is_refused_before_any_replay() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-old", "seat-replay", CellPool::Desktop)
+            .await;
+    let body = json!({"workflow_id": "single-issue-cycle", "issue": issue(),
+        "protocol_version": "v2", "client_request_id": "cid-old",
+        "capabilities": ["optional_max_turns"]});
+    let first = owner
+        .post_as_old_client("/v1/workflows/start", body.clone())
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let hits = t.desktop[0].hit_count();
+    let mut old = body;
+    old.as_object_mut().expect("object").remove("capabilities");
+    let again = owner.post_as_old_client("/v1/workflows/start", old).await;
+    assert_eq!(again.status.as_u16(), 426, "{}", again.body);
+    assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
 fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::InternalCellDecision {
     tamma_brain_protocol::internal::InternalCellDecision::Execute(
         tamma_brain_protocol::internal::InternalStep {
@@ -3386,13 +3434,13 @@ fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::In
 }
 
 #[tokio::test]
-async fn elsa_cell_supplied_max_turns_survives_for_legacy_and_capable_clients() {
+async fn elsa_cell_supplied_max_turns_reaches_the_client_unchanged() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-mt8", "seat-mt8", CellPool::Desktop)
             .await;
     for capabilities in [
-        json!(["file_issue"]),
+        json!(["optional_max_turns"]),
         json!(["file_issue", "optional_max_turns"]),
     ] {
         let start = owner

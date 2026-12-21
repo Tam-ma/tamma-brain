@@ -558,6 +558,8 @@ async fn start_run(
     }
     tamma_brain_protocol::merge_header_capabilities_all(&mut req, cap_hdrs)
         .map_err(|m| CoreError::BadRequest(m.into()))?;
+    // Before any replay, limit or count.
+    tamma_brain_core::engine::require_current_client(&req)?;
     let idem = match &req.client_request_id {
         Some(cid) => {
             if cid.is_empty() || cid.len() > 128 {
@@ -651,6 +653,7 @@ async fn next_step(
             return Err(e.into());
         }
     };
+    tamma_brain_core::engine::require_current_run(&claims)?;
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -750,6 +753,7 @@ async fn respond(
             return Err(e.into());
         }
     };
+    tamma_brain_core::engine::require_current_run(&claims)?;
     let mut cid_conflict = false;
     let cid_idem = match &req.client_request_id {
         Some(cid) => {

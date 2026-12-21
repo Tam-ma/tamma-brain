@@ -137,7 +137,7 @@ fn an_unbound_proof_from_an_unknown_device_is_refused() {
 }
 
 #[test]
-fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
+fn lite_header_optional_max_turns_omits_limit_and_old_clients_must_update() {
     let t = InProcess::new(Fixture::new(), 1);
     let k = &t.fixture.keys;
     let s = Seat::with_tier(&t, k, "tenant-cap", "seat-cap", SeatTier::Pro, true);
@@ -145,7 +145,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
 
     // Plain v1 body (no `protocol_version`, no `capabilities`) + headers as sent by Desktop:
     let plain_body = json!({"workflow_id": "sample-main", "issue": issue()});
-    let mut req = s.request(LITE_START_PATH, &plain_body);
+    let mut req = s.request_as_old_client(LITE_START_PATH, &plain_body);
     req.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     req.headers.push((
@@ -163,19 +163,25 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         r.body
     );
 
-    // Without the capability header or body capability, old Lite client (sending only v2 header)
-    // still gets exact pre-change Lite pack budget (sample-main/clarify -> 40):
-    let mut req_old = s.request(LITE_START_PATH, &plain_body);
+    // Without the capability in a header or the body, a client older than
+    // Tamma Desktop 0.1.67 is told to update; no limit is filled in for it.
+    let mut req_old = s.request_as_old_client(LITE_START_PATH, &plain_body);
     req_old
         .headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     let r_old = to_resp(t.send(req_old));
-    assert_eq!(r_old.status, 200, "{}", r_old.body);
-    assert_eq!(r_old.body["directive"]["stage_id"], "outline");
+    assert_eq!(r_old.status, 426, "{}", r_old.body);
     assert_eq!(
-        r_old.body["directive"]["exact_calls"][0]["max_turns"].as_u64(),
-        Some(40),
-        "old Lite client on sample-main/clarify must receive pre-change budget (40): {}",
+        r_old.body["code"], "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        r_old.body
+    );
+    assert!(
+        r_old.body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("optional_max_turns"),
+        "{}",
         r_old.body
     );
 
@@ -186,7 +192,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         ("acceptance", false),
         ("optional_max_turns,acceptance", true),
     ] {
-        let mut req = s.request(LITE_START_PATH, &plain_body);
+        let mut req = s.request_as_old_client(LITE_START_PATH, &plain_body);
         req.headers
             .push(("x-tamma-protocol-version".into(), "v2".into()));
         req.headers.push((
@@ -194,12 +200,16 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
             hdr.into(),
         ));
         let resp = to_resp(t.send(req));
-        assert_eq!(resp.status, 200, "Lite must ignore `{hdr}`: {}", resp.body);
-        assert_eq!(
+        if !omits {
+            // Ignored, so the client is an old one.
+            assert_eq!(resp.status, 426, "Lite must ignore `{hdr}`: {}", resp.body);
+            continue;
+        }
+        assert_eq!(resp.status, 200, "`{hdr}`: {}", resp.body);
+        assert!(
             resp.body["directive"]["exact_calls"][0]
                 .get("max_turns")
                 .is_none(),
-            omits,
             "`{hdr}`: {}",
             resp.body
         );
@@ -207,7 +217,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
 
     // More than 16 known tokens, in one header or across repeated headers, still return 400.
     let too_many_caps = vec!["optional_max_turns"; 17].join(",");
-    let mut over = s.request(LITE_START_PATH, &plain_body);
+    let mut over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     over.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
     over.headers.push((
@@ -217,7 +227,7 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
     assert_eq!(to_resp(t.send(over)).status, 400);
 
     let nine_valid = ["optional_max_turns"; 9].join(",");
-    let mut rep_over = s.request(LITE_START_PATH, &plain_body);
+    let mut rep_over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     rep_over
         .headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
@@ -235,4 +245,59 @@ fn lite_header_optional_max_turns_omits_limit_on_plain_v1_body() {
         "Lite must reject repeated capability headers exceeding total token cap: {}",
         rep_over_resp.body
     );
+}
+
+/// A run an older client started (its token says no `optional_max_turns`)
+/// is not moved on, but can still be read and cancelled.
+#[test]
+fn a_run_from_an_old_client_is_refused_but_can_be_cancelled() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::with_tier(&t, k, "tenant-old", "seat-old", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&s).status, 201);
+    let r = s.post(LITE_START_PATH, start_body());
+    assert_eq!(r.status, 200, "{}", r.body);
+    let codec = t.fixture.settings.token_codec().expect("codec");
+    let token = r.body["run_token"].as_str().expect("token");
+    let mut claims = codec.open(token, t.now()).expect("open");
+    assert!(claims.optional_max_turns);
+    claims.optional_max_turns = false;
+    let old = codec.seal(&claims).expect("seal");
+    let next = s.post(
+        "/v1/workflows/next-step",
+        json!({"run_token": old, "step_seq": r.body["directive"]["step_seq"],
+            "stage_id": r.body["directive"]["stage_id"], "receipt": receipt(&["plan"])}),
+    );
+    assert_eq!(next.status, 426, "{}", next.body);
+    assert_eq!(next.body["code"], "PROTOCOL.UPDATE_REQUIRED");
+    let events = s.post("/v1/workflows/events", json!({"run_token": old}));
+    assert_eq!(events.status, 200, "{}", events.body);
+    let cancel = s.post("/v1/workflows/cancel", json!({"run_token": old}));
+    assert_eq!(cancel.status, 200, "{}", cancel.body);
+}
+
+/// The refusal comes before the start replay cache: an old client retrying
+/// a start that was answered is told to update, not handed the answer.
+#[test]
+fn an_old_client_start_is_refused_before_any_replay() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::with_tier(&t, k, "tenant-old", "seat-replay", SeatTier::Pro, true);
+    assert_eq!(register_on_lite(&s).status, 201);
+    for path in ["/v1/workflows/start", LITE_START_PATH] {
+        let body = json!({"workflow_id": "sample-main", "issue": issue(),
+            "protocol_version": "v2", "client_request_id": format!("cid{}", path.len()),
+            "capabilities": ["optional_max_turns"]});
+        let first = to_resp(t.send(s.request_as_old_client(path, &body)));
+        assert_eq!(
+            first.status, 200,
+            "body-only capability on {path}: {}",
+            first.body
+        );
+        let mut old = body.clone();
+        old.as_object_mut().expect("object").remove("capabilities");
+        let again = to_resp(t.send(s.request_as_old_client(path, &old)));
+        assert_eq!(again.status, 426, "{path}: {}", again.body);
+        assert!(!again.replay, "{path}");
+    }
 }
