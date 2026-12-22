@@ -517,13 +517,10 @@
           ]
         },
         "prompt": {
-          "description": "The prompt this stage runs with, from the flow store's prompts: the role's own text (`<role>/_system`), then this action's, then the stage's compiled brief. Engine 6; clients must declare `stage_prompts`. Not on a fan-out stage.",
-          "anyOf": [
+          "description": "The prompt this stage runs with, from the flow store's prompts: the role's own text (`<role>/_system`), then this action's, then the stage's compiled brief. Engine 6; clients must declare `stage_prompts`. Not on a fan-out stage. An explicit `null` is refused, never read as left out.",
+          "allOf": [
             {
               "$ref": "#/definitions/StagePromptDef"
-            },
-            {
-              "type": "null"
             }
           ]
         },

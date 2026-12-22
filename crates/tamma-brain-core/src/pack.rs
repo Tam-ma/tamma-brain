@@ -272,8 +272,21 @@ pub struct StageDef {
     /// role's own text (`<role>/_system`), then this action's, then the
     /// stage's compiled brief. Engine 6; clients must declare
     /// `stage_prompts`. Not on a fan-out stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// An explicit `null` is refused, never read as left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_prompt"
+    )]
+    #[schemars(with = "StagePromptDef")]
     pub prompt: Option<StagePromptDef>,
+}
+
+/// `prompt` when the key is there: an object, never `null`.
+fn present_prompt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<StagePromptDef>, D::Error> {
+    StagePromptDef::deserialize(d).map(Some)
 }
 
 /// A stage's prompt, by name: `<role>/<action>` in the flow store's index.
