@@ -177,16 +177,40 @@ jobs:
       - name: scan history
         run: ./gitleaks detect --source . --redact --no-banner
 
-  cell-contract:
-    name: Gateway and Elsa cell contract
+  cell-contract-run:
+    name: Cell contract (${{ matrix.cell.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cell:
+          # The go-live cell: Tamma dff2ab5 (#808, engine 12), with #809's test store
+          # build arg, so run.sh signs a flow store of its own per run.
+          - name: engine 12
+            ref: dff2ab5ed336880477e2033610aaa42bda6e875c
+            # S1 upgrade check: the go-live upgrade, from the cells in production.
+            upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            # Rollback check: back to the cells in production on these databases,
+            # then forward again (real_cell_rollback).
+            rollback_to: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            # Runs paused on the baseline cells go on after the upgrade
+            # (real_cell_upgrade).
+            upgrade_runs: "1"
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
+          # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
+          # It still has its flows built in; newer cells read them from the
+          # signed flow store. REMOVE THIS ENTRY once the dff2ab5 image is live.
+          - name: live sha-65fa001
+            ref: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            # S1 upgrade check: from the cell before #588 (Tamma #587).
+            upgrade_from: e70a78934d640ea2d235313ca5e0bd35aa0a7965
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: Tam-ma/tamma
-          ref: b7fafcbe236ba932186fd0cdec502ee66ccb2ada
+          ref: ${{ matrix.cell.ref }}
           path: elsa-source
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable
@@ -194,4 +218,16 @@ jobs:
       - name: Exercise the gateway with both PostgreSQL-backed pools
         env:
           TAMMA_CHECKOUT: elsa-source
+          UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
+          ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
+          UPGRADE_RUNS: ${{ matrix.cell.upgrade_runs }}
         run: tests/cell-contract/run.sh
+
+  # The required check: passes only when every cell version above passed.
+  cell-contract:
+    name: Gateway and Elsa cell contract
+    needs: cell-contract-run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.cell-contract-run.result }}" = success

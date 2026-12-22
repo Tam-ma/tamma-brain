@@ -32,6 +32,11 @@ hex.workspace = true
 base64.workspace = true
 reqwest.workspace = true
 uuid.workspace = true
+# Where a cell body failed to decode, for the gateway's log (already in the
+# tree via axum).
+serde_path_to_error = "0.1"
+# The field names of a cell response type, so that only those reach that log.
+schemars.workspace = true
 # Concurrent `/active` fan-out (already in the tree via reqwest).
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 

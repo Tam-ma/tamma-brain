@@ -2245,6 +2245,7 @@ dependencies = [
 name = "tamma-brain-lite"
 version = "0.5.1"
 dependencies = [
+ "axum",
  "ed25519-dalek",
  "hex",
  "rand 0.8.8",
@@ -2253,6 +2254,8 @@ dependencies = [
  "serde_json",
  "tamma-brain-core",
  "tamma-brain-protocol",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 
@@ -2327,8 +2330,10 @@ dependencies = [
  "reqwest",
  "ring",
  "rsa",
+ "schemars",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "tamma-brain-core",
  "tamma-brain-protocol",
