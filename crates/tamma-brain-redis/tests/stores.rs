@@ -768,7 +768,12 @@ fn a_kept_position_is_a_floor_after_its_mark_expires() {
         ),
         IdemOutcome::Miss
     );
-    m.expire_now(&format!("tamma:brain:v1:hwm:{{{}}}", hex::encode(scope)));
+    // The mark and the cached answer both expire: only the position is
+    // left, so the floor alone refuses the old steps below.
+    let keys = tamma_brain_redis::KeySpace::new(tamma_brain_redis::DEFAULT_PREFIX).expect("keys");
+    m.expire_now(&keys.hwm(&scope));
+    m.expire_now(&keys.idem(&scope, Op::NextStep, 3));
+    assert_eq!(a.idempotency.lookup(&ik(3), &[0; 32], 0), IdemOutcome::Miss);
     assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(3)));
     for seq in [1, 2, 3] {
         let old = tamma_brain_core::store::RunPosition {
@@ -1281,4 +1286,96 @@ fn live_github_store_writes_are_retry_safe() {
         "the same caller's retry"
     );
     assert_eq!(take("n2"), None, "anyone else");
+}
+
+/// A run's terminal record is claimed once across replicas: by the
+/// answer that ended it (an ending step write) or by a claim of the cell's
+/// own ending, whichever is first. Later claims and ending writes get that
+/// one record. It has no TTL, deletes the position, and stays when
+/// positions are cleared.
+#[test]
+fn a_terminal_record_is_claimed_once_across_replicas() {
+    let (m, a, b) = mock_pair();
+    let scope: [u8; 16] = rand::random();
+    let ik = |seq| IdemKey {
+        scope,
+        step_seq: seq,
+        op: Op::NextStep,
+    };
+    let p = tamma_brain_core::store::RunPosition {
+        answered: 1,
+        step_seq: 2,
+        prev_receipt_hash: rand::random(),
+        total_steps: 1,
+        run_started_ms: 1_800_000_000_000,
+        bookmark: tamma_brain_core::store::bookmark_tag("bookmark-made-up"),
+    };
+    let first: Arc<[u8]> = Arc::from(&b"{\"ending\":1}"[..]);
+    let second: Arc<[u8]> = Arc::from(&b"{\"ending\":2}"[..]);
+    assert_eq!(
+        a.idempotency.store_at(
+            ik(1),
+            rand::random(),
+            first.clone(),
+            PositionWrite::Set(&p),
+            0
+        ),
+        IdemOutcome::Miss
+    );
+    assert_eq!(b.idempotency.terminal(&scope), Ok(None));
+    assert_eq!(
+        a.idempotency.claim_terminal(&scope, first.clone()),
+        Ok(first.clone())
+    );
+    assert_eq!(
+        b.idempotency.claim_terminal(&scope, second.clone()),
+        Ok(first.clone())
+    );
+    assert_eq!(
+        b.idempotency.run_mark(&scope, 0).expect("mark").position,
+        None
+    );
+    assert_eq!(
+        b.idempotency
+            .store_at(ik(2), rand::random(), second.clone(), PositionWrite::End, 0),
+        IdemOutcome::Hit(first.clone())
+    );
+    assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(1)));
+    // A step write that lands late never brings back a position.
+    assert_eq!(
+        a.idempotency.store_at(
+            ik(3),
+            rand::random(),
+            second.clone(),
+            PositionWrite::Set(&p),
+            0
+        ),
+        IdemOutcome::Hit(first.clone())
+    );
+    assert_eq!(
+        b.idempotency.run_mark(&scope, 0).expect("mark").position,
+        None
+    );
+    assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(1)));
+    a.idempotency.clear_positions(&[scope]).expect("clear");
+    let keys = tamma_brain_redis::KeySpace::new(tamma_brain_redis::DEFAULT_PREFIX).expect("keys");
+    assert_eq!(m.pttl(&keys.term(&scope)), None, "no TTL");
+    assert_eq!(b.idempotency.terminal(&scope), Ok(Some(first)));
+
+    // An answer's ending first: claimed with its step, once.
+    let other: [u8; 16] = rand::random();
+    let ok = IdemKey {
+        scope: other,
+        ..ik(1)
+    };
+    assert_eq!(
+        a.idempotency
+            .store_at(ok, rand::random(), second.clone(), PositionWrite::End, 0),
+        IdemOutcome::Miss
+    );
+    assert_eq!(
+        b.idempotency
+            .claim_terminal(&other, Arc::from(&b"late"[..])),
+        Ok(second)
+    );
 }

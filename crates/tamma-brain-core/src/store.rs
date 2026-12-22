@@ -126,6 +126,12 @@ pub enum PositionWrite<'a> {
     Set(&'a RunPosition),
     /// The child has ended: nothing will ask for it again.
     Clear,
+    /// The run has ended with this very answer (an ending a receipt or an
+    /// answer produces): the position goes, and the answer (`body`) is
+    /// claimed as the run's terminal record in the same write, once. When
+    /// the run already has one, nothing is written and the write is a
+    /// `Hit` of that record.
+    End,
 }
 
 /// A run's high-water mark and position, read together.
@@ -152,7 +158,9 @@ pub trait IdempotencyStore: Send + Sync {
         self.store_at(key, fingerprint, body, PositionWrite::Keep, now_ms)
     }
     /// [`IdempotencyStore::store`], and when it wins a step, applies
-    /// `position` to the run's position in the same write.
+    /// `position` to the run's position in the same write. A run with a
+    /// terminal record answers an `End` or `Set` write with `Hit(record)`
+    /// and writes nothing.
     fn store_at(
         &self,
         key: IdemKey,
@@ -169,9 +177,25 @@ pub trait IdempotencyStore: Send + Sync {
     /// the store cannot say (never guessed).
     fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable>;
     /// Deletes the positions of runs that have ended (a cancelled parent's
-    /// children).
+    /// children). Their terminal records stay.
     fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable>;
     fn purge_expired(&self, now_ms: u64) -> usize;
+    /// The run's terminal record (its ending and the proof as sealed, as
+    /// the answer that carried it), once one was claimed. It has no TTL.
+    /// A store that keeps none (Lite: no cell runs) cannot say.
+    fn terminal(&self, _scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    /// Claims the run's terminal record: `record` when the run has none
+    /// yet (and its position goes, in the same write), else the record it
+    /// has. Either way the answer is the run's one record.
+    fn claim_terminal(
+        &self,
+        _scope: &[u8; 16],
+        _record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
 }
 
 struct Cached {
@@ -186,6 +210,8 @@ struct Cached {
 struct RunEntry {
     hwm: Option<(u32, u64)>,
     position: Option<RunPosition>,
+    /// The run's terminal record, once claimed (no TTL).
+    terminal: Option<Arc<[u8]>>,
 }
 
 pub struct InMemoryIdempotencyStore {
@@ -310,6 +336,11 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 };
             }
         }
+        // A run that already has its ending answers with it: an ending, or
+        // a step write that lands late, never brings back a position.
+        if let (PositionWrite::End | PositionWrite::Set(_), Some(t)) = (position, &run.terminal) {
+            return IdemOutcome::Hit(t.clone());
+        }
         // The kept position's step is a floor even once the mark expires:
         // a run never goes back behind where it stands.
         let live = run
@@ -324,7 +355,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             key,
             Cached {
                 fingerprint,
-                body,
+                body: body.clone(),
                 stored_at_ms: now_ms,
             },
         );
@@ -333,6 +364,10 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             PositionWrite::Keep => {}
             PositionWrite::Set(p) => run.position = Some(p.clone()),
             PositionWrite::Clear => run.position = None,
+            PositionWrite::End => {
+                run.position = None;
+                run.terminal = Some(body);
+            }
         }
         IdemOutcome::Miss
     }
@@ -382,9 +417,27 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
             }
-            r.hwm.is_some() || r.position.is_some()
+            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some()
         });
         before - self.entries.len()
+    }
+
+    fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        Ok(self.runs.get(scope).and_then(|r| r.terminal.clone()))
+    }
+
+    fn claim_terminal(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, StoreUnavailable> {
+        let mut run = self.runs.entry(*scope).or_default();
+        if let Some(t) = &run.terminal {
+            return Ok(t.clone());
+        }
+        run.position = None;
+        run.terminal = Some(record.clone());
+        Ok(record)
     }
 }
 
@@ -693,6 +746,79 @@ mod tests {
         v[0] = 1;
         assert_eq!(RunPosition::decode(&v), None, "the old form");
         assert_ne!(bookmark_tag("bookmark-a"), bookmark_tag("bookmark-b"));
+    }
+
+    /// A run's terminal record is claimed once: by the answer that ended
+    /// it (`End`, with its step) or by `claim_terminal`, whichever is
+    /// first. Every later claim, and a later `End` write, gets that one
+    /// record; it outlives the position, the mark and a purge.
+    #[test]
+    fn a_terminal_record_is_claimed_once_and_kept() {
+        let s = InMemoryIdempotencyStore::with_high_water_ttl(1_000, 10_000);
+        let scope = idem_at(1).scope;
+        let p = RunPosition {
+            answered: 1,
+            step_seq: 2,
+            prev_receipt_hash: [1; 32],
+            total_steps: 1,
+            run_started_ms: 0,
+            bookmark: bookmark_tag("bookmark-t"),
+        };
+        let first: Arc<[u8]> = Arc::from(&b"ending-one"[..]);
+        let second: Arc<[u8]> = Arc::from(&b"ending-two"[..]);
+        assert_eq!(s.terminal(&scope), Ok(None));
+        assert_eq!(
+            s.store_at(
+                idem_at(1),
+                [1; 32],
+                first.clone(),
+                PositionWrite::Set(&p),
+                0
+            ),
+            IdemOutcome::Miss
+        );
+        // The cell's own ending: claimed once, and the position goes.
+        assert_eq!(s.claim_terminal(&scope, first.clone()), Ok(first.clone()));
+        assert_eq!(s.run_mark(&scope, 0).expect("mark").position, None);
+        assert_eq!(s.claim_terminal(&scope, second.clone()), Ok(first.clone()));
+        // An answer's ending after it: the record, nothing written.
+        assert_eq!(
+            s.store_at(idem_at(2), [2; 32], second.clone(), PositionWrite::End, 0),
+            IdemOutcome::Hit(first.clone())
+        );
+        assert_eq!(s.high_water(&scope, 0), Ok(Some(1)));
+        // A step write that lands late (its receipt answered before the
+        // ending) never brings back a position: the record, nothing written.
+        assert_eq!(
+            s.store_at(
+                idem_at(3),
+                [4; 32],
+                second.clone(),
+                PositionWrite::Set(&p),
+                0
+            ),
+            IdemOutcome::Hit(first.clone())
+        );
+        assert_eq!(s.run_mark(&scope, 0).expect("mark").position, None);
+        assert_eq!(s.high_water(&scope, 0), Ok(Some(1)));
+        s.clear_positions(&[scope]).expect("clear");
+        s.purge_expired(1_000_000);
+        assert_eq!(s.terminal(&scope), Ok(Some(first)));
+
+        // An answer's ending first: written with its step, claimed once.
+        let other = IdemKey {
+            scope: [9; 16],
+            ..idem_at(1)
+        };
+        assert_eq!(
+            s.store_at(other, [3; 32], second.clone(), PositionWrite::End, 0),
+            IdemOutcome::Miss
+        );
+        assert_eq!(s.terminal(&other.scope), Ok(Some(second.clone())));
+        assert_eq!(
+            s.claim_terminal(&other.scope, Arc::from(&b"late"[..])),
+            Ok(second)
+        );
     }
 
     /// A kept position never goes back: once the mark has expired, the
