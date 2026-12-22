@@ -554,7 +554,6 @@
         },
         "expires_at_ms": {
           "description": "`None` (or `0`): the wait has no deadline of its own and lasts until the run deadline.",
-          "default": null,
           "type": [
             "integer",
             "null"
@@ -576,7 +575,6 @@
           "type": "string"
         },
         "questions": {
-          "default": null,
           "type": [
             "array",
             "null"
