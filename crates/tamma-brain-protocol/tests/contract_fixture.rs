@@ -237,6 +237,12 @@ impl Seen {
     }
 
     fn receipt(&mut self, r: &tamma_brain_protocol::StepReceipt) {
+        for c in r.calls.iter().flatten() {
+            self.add("call_status", &c.status);
+        }
+        if let Some(c) = &r.reason_code {
+            self.add("fill_reason", c);
+        }
         for i in r.items.iter().flatten() {
             self.add("target_status", &i.status);
             if let Some(c) = &i.reason_code {
@@ -276,6 +282,7 @@ impl Seen {
                 }
             }
             D::AwaitHuman(w) => self.add("wait_kind", &w.kind),
+            D::NotDelivered(Some(b)) => self.add("not_delivered_reason", &b.reason_code),
             _ => {}
         }
     }
@@ -310,6 +317,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext,
         RunOrigin, StepApprovalMode, StepKind, TargetReasonCode, TargetStatus,
     };
+    use tamma_brain_protocol::{CallStatus, FillReasonCode, NotDeliveredReason};
     let f = fixture();
     let mut seen = Seen::default();
     for c in items(&f, "exact_calls") {
@@ -337,7 +345,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
             seen.add("child_state", &c.state);
         }
     }
-    let want: [(&str, BTreeSet<String>); 19] = [
+    let want: [(&str, BTreeSet<String>); 22] = [
         ("role", enum_values::<Role>()),
         ("tier", enum_values::<ModelTier>()),
         ("step_kind", enum_values::<StepKind>()),
@@ -356,6 +364,9 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("for_each_on_error", enum_values::<ForEachOnError>()),
         ("target_status", enum_values::<TargetStatus>()),
         ("target_reason", enum_values::<TargetReasonCode>()),
+        ("call_status", enum_values::<CallStatus>()),
+        ("fill_reason", enum_values::<FillReasonCode>()),
+        ("not_delivered_reason", enum_values::<NotDeliveredReason>()),
         (
             "call_type",
             ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
@@ -516,6 +527,10 @@ fn cell_error_codes_are_listed() {
         (400, "unexpected_report"),
         (400, "invalid_hashes"),
         (400, "unexpected_hashes"),
+        (400, "unexpected_calls"),
+        (400, "invalid_calls"),
+        (400, "invalid_reason_code"),
+        (400, "unexpected_reason_code"),
     ] {
         assert!(codes.contains(&want), "{want:?}");
     }
@@ -529,7 +544,10 @@ fn for_each_failure_reasons_have_examples() {
         .iter()
         .map(|e| e["reason_code"].as_str().expect("reason_code"))
         .collect();
-    for want in tamma_brain_protocol::FOR_EACH_FAILURE_REASONS {
+    for want in tamma_brain_protocol::FOR_EACH_FAILURE_REASONS
+        .into_iter()
+        .chain(tamma_brain_protocol::CALLS_FAILURE_REASONS)
+    {
         assert!(codes.contains(want), "{want}");
     }
 }
@@ -597,5 +615,108 @@ fn engine_8_fields_round_trip_and_refuse_unknown_fields() {
         let mut bad = receipt.clone();
         bad["report"]["met"] = v.clone();
         assert!(serde_json::from_value::<StepReceipt>(bad).is_err(), "{v}");
+    }
+}
+
+/// Tamma #803 (engine 9): a step's `brief_fill` and `after_calls`, a
+/// `tracker_action`'s `params`, a receipt's `calls` and `reason_code`, a
+/// wait's `question_fill`, `questions_from` and `reads_stages`, a respond's
+/// `reason_code` and `not_delivered`'s body round-trip unchanged, and their
+/// closed parts refuse anything else.
+#[test]
+fn engine_9_fields_round_trip_and_refuse_unknown_values() {
+    use tamma_brain_protocol::{
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        malformed_receipt_code, RespondRequest, StepReceipt,
+    };
+    let f = fixture();
+    let step = &items(&f, "steps")[0];
+    assert!(step["brief_fill"]["fill"].is_string());
+    assert!(step["after_calls"].is_u64());
+    let refused = |what: &str, v: Value| {
+        assert!(serde_json::from_value::<InternalStep>(v).is_err(), "{what}");
+    };
+    let mut bad = step.clone();
+    bad["brief_fill"]["sample_future_field"] = Value::Bool(true);
+    refused("brief_fill field", bad);
+    let mut bad = step.clone();
+    bad["brief_fill"] = Value::from("Build {plan.files} files.");
+    refused("brief_fill as text", bad);
+    let mut bad = step.clone();
+    bad["after_calls"] = Value::from(-1);
+    refused("after_calls below zero", bad);
+
+    let with_params = items(&f, "exact_calls")
+        .iter()
+        .find(|c| c["params"].is_object())
+        .expect("a tracker_action with params");
+    round_trips::<ExactCall>("tracker_action with params", with_params);
+    let mut bad = with_params.clone();
+    bad["params"] = Value::from("labels");
+    assert!(serde_json::from_value::<ExactCall>(bad).is_err());
+
+    let receipts = items(&f, "receipts");
+    let with_calls = receipts
+        .iter()
+        .find(|r| r["calls"].as_array().is_some_and(|c| c.len() > 1))
+        .expect("a receipt with calls");
+    let with_reason = receipts
+        .iter()
+        .find(|r| r["reason_code"].is_string())
+        .expect("a receipt with reason_code");
+    let body = |receipt: &Value| {
+        serde_json::to_vec(&serde_json::json!({"run_token": "t", "receipt": receipt})).unwrap()
+    };
+    for (what, edit, code) in [
+        ("status", ("status", Value::from("ok")), "invalid_calls"),
+        ("field", ("note", Value::from("text")), ""),
+    ] {
+        let mut bad = with_calls.clone();
+        bad["calls"][1][edit.0] = edit.1;
+        assert!(serde_json::from_value::<StepReceipt>(bad.clone()).is_err(), "{what}");
+        assert_eq!(malformed_receipt_code(&body(&bad)).unwrap_or(""), code, "{what}");
+    }
+    let mut bad = with_reason.clone();
+    bad["reason_code"] = Value::from("the text was too long");
+    assert!(serde_json::from_value::<StepReceipt>(bad.clone()).is_err());
+    assert_eq!(malformed_receipt_code(&body(&bad)), Some("invalid_reason_code"));
+
+    let wait = items(&f["waits"], "kinds")
+        .iter()
+        .find(|w| w.get("questions_from").is_some())
+        .expect("a wait with questions_from");
+    assert!(wait["question_fill"]["fill"].is_string());
+    assert!(wait["reads_stages"].is_array());
+    for key in ["question_fill", "questions_from"] {
+        let mut bad = wait.clone();
+        bad[key]["sample_future_field"] = Value::Bool(true);
+        assert!(serde_json::from_value::<InternalAwaitHuman>(bad).is_err(), "{key}");
+    }
+
+    let mut answer = f["waits"]["answer_not_shown"].clone();
+    assert!(answer.get("choice").is_none());
+    answer["run_token"] = Value::from("v1.sample-token");
+    round_trips::<RespondRequest>("waits.answer_not_shown", &answer);
+    answer["reason_code"] = Value::from("could not show it");
+    assert!(serde_json::from_value::<RespondRequest>(answer.clone()).is_err());
+    assert_eq!(
+        malformed_receipt_code(&serde_json::to_vec(&answer).unwrap()),
+        Some("invalid_reason_code")
+    );
+
+    let decisions = items(&f, "decisions");
+    let with_body = decisions
+        .iter()
+        .find(|d| d["kind"] == "not_delivered" && d.get("body").is_some())
+        .expect("not_delivered with a body");
+    assert_eq!(with_body["body"]["reason_code"], "undo_failed");
+    assert!(decisions
+        .iter()
+        .any(|d| d["kind"] == "not_delivered" && d.get("body").is_none()));
+    for bad in [
+        serde_json::json!({"kind": "not_delivered", "body": {"reason_code": "declined"}}),
+        serde_json::json!({"kind": "not_delivered", "body": {"reason_code": "undo_failed", "note": "x"}}),
+    ] {
+        assert!(serde_json::from_value::<InternalCellDecision>(bad.clone()).is_err(), "{bad}");
     }
 }

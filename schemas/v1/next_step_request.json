@@ -79,6 +79,17 @@
         }
       ]
     },
+    "CallStatus": {
+      "type": "string",
+      "enum": [
+        "done",
+        "needs_approval",
+        "denied",
+        "failed",
+        "skipped",
+        "unknown"
+      ]
+    },
     "ChildOutcome": {
       "type": "string",
       "enum": [
@@ -153,6 +164,25 @@
           "type": "string"
         }
       }
+    },
+    "FillReasonCode": {
+      "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`.",
+      "oneOf": [
+        {
+          "description": "The filled text is over its cap. It is never cut short.",
+          "type": "string",
+          "enum": [
+            "fill_too_long"
+          ]
+        },
+        {
+          "description": "The client no longer has an output the text needs.",
+          "type": "string",
+          "enum": [
+            "missing_stage_output"
+          ]
+        }
+      ]
     },
     "HygieneCount": {
       "description": "A non-negative count no larger than [`MAX_HYGIENE_COUNT`].",
@@ -367,6 +397,16 @@
             }
           ]
         },
+        "calls": {
+          "description": "Of a step with `after_calls`, and only there (Tamma #803): how each of those calls ended, within [`calls_ok`]. Left out means \"not reported\": any of them may have happened. Passed to the cell unchanged (`400 invalid_calls`, `400 unexpected_calls`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/StepReceiptCall"
+          }
+        },
         "changed": {
           "description": "`sync` stage only: whether the sync changed the branch.",
           "type": [
@@ -479,6 +519,17 @@
             }
           ]
         },
+        "reason_code": {
+          "description": "With `failed`, on a step with a text to fill (Tamma #803): why the client did not start it. Only catalog flows take one (`400 invalid_reason_code` otherwise).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "report": {
           "description": "Of a step with `output` (Tamma #800): the values it declares, each an id, a count, a bool or a SHA-256. Passed to the cell unchanged within [`report_ok`]; the cell checks them against the step.",
           "type": [
@@ -554,6 +605,24 @@
           ]
         }
       }
+    },
+    "StepReceiptCall": {
+      "description": "How one call of a step's `after_calls` ended (Tamma #803). Only `done` counts as done.",
+      "type": "object",
+      "required": [
+        "id",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "description": "`call-0` for the first call of `after_calls`, and so on.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/CallStatus"
+        }
+      },
+      "additionalProperties": false
     },
     "StepReceiptItem": {
       "description": "How one target of a `for_each` step ended.",

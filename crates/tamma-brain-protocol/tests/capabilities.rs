@@ -77,3 +77,22 @@ fn for_each_is_negotiable_in_the_header() {
         ])
     );
 }
+
+/// Tamma #803: Desktop declares `calls_and_fill` in the header too, after
+/// the older ones.
+#[test]
+fn calls_and_fill_is_negotiable_in_the_header() {
+    use tamma_brain_protocol::{CAPABILITY_CALLS_AND_FILL, CAPABILITY_FOR_EACH};
+    assert_eq!(CAPABILITY_CALLS_AND_FILL, "calls_and_fill");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["calls_and_fill, for_each, optional_max_turns"])
+        .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_OPTIONAL_MAX_TURNS.to_string(),
+            CAPABILITY_FOR_EACH.to_string(),
+            CAPABILITY_CALLS_AND_FILL.to_string(),
+        ])
+    );
+}
