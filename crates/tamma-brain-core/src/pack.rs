@@ -372,6 +372,11 @@ impl CompiledWorkflow {
         protocol_version >= self.min_protocol
     }
 
+    /// Whether some stage reads a stage that comes later in the list.
+    pub fn has_forward_reads(&self) -> bool {
+        (0..self.stages.len()).any(|i| self.read_before_it_runs(i))
+    }
+
     /// Whether a stage before `idx` in the list reads stage `idx`.
     pub fn read_before_it_runs(&self, idx: usize) -> bool {
         let Some(id) = self.stages.get(idx).map(|s| &s.stage_id) else {

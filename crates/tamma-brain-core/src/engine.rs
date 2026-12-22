@@ -474,6 +474,7 @@ impl Engine {
             ),
             protocol_v3: protocol_version >= 3,
             ran_stages: 0,
+            tracks_ran: wf.has_forward_reads(),
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1207,6 +1208,7 @@ impl Engine {
                 optional_max_turns: parent.optional_max_turns,
                 protocol_v3: parent.protocol_v3,
                 ran_stages: 0,
+                tracks_ran: child_wf.has_forward_reads(),
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);
@@ -1222,6 +1224,7 @@ impl Engine {
             ids.push(child_id);
         }
         parent.pending_children = ids;
+        mark_ran(wf, &mut parent);
         // Parents waiting on long-running children have no expiry deadline.
         parent.expires_at_ms = 0;
         Ok(Advanced {
@@ -1802,7 +1805,7 @@ pub fn has_non_terminal_retry_fallback(stage: &CompiledStage, is_v2: bool) -> bo
 /// reads it (`reads_stages`): only then is it named before it runs again.
 fn mark_ran(wf: &CompiledWorkflow, claims: &mut RunClaims) {
     let i = claims.stage_idx as usize;
-    if i < 64 && wf.read_before_it_runs(i) {
+    if claims.tracks_ran && i < 64 && wf.read_before_it_runs(i) {
         claims.ran_stages |= 1u64 << i;
     }
 }
@@ -1811,11 +1814,15 @@ fn mark_ran(wf: &CompiledWorkflow, claims: &mut RunClaims) {
 /// in the workflow is left out until the run has looped back from it, since
 /// it has no output yet; every other declared stage is named, even without an
 /// output, so the client's fail-closed check catches a real gap.
-fn reads_to_send(wf: &CompiledWorkflow, claims: &RunClaims) -> Vec<String> {
+pub(crate) fn reads_to_send(wf: &CompiledWorkflow, claims: &RunClaims) -> Vec<String> {
     let cur = claims.stage_idx as usize;
     let Some(stage) = wf.stages.get(cur) else {
         return Vec::new();
     };
+    // A run from before the history was kept: name everything, as then.
+    if !claims.tracks_ran {
+        return stage.reads_stages.clone();
+    }
     stage
         .reads_stages
         .iter()

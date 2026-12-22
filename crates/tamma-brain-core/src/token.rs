@@ -166,6 +166,10 @@ pub struct RunClaims {
     /// stages that an earlier stage reads (`reads_stages`): a later stage is
     /// named to the client only once the run has looped back from it.
     pub ran_stages: u64,
+    /// True when the run keeps `ran_stages` (its workflow reads a stage that
+    /// comes later): v6 tokens. A run whose token predates it has no history,
+    /// so it names every declared stage, as before.
+    pub tracks_ran: bool,
 }
 
 impl RunClaims {
@@ -473,7 +477,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     }
     // v3/v4/v5 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    let needs_v6 = c.ran_stages != 0;
+    let needs_v6 = c.tracks_ran;
     let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
@@ -679,7 +683,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
     }
     let mut ran_stages = 0;
-    if version >= PLAINTEXT_VERSION_V6 {
+    let tracks_ran = version >= PLAINTEXT_VERSION_V6;
+    if tracks_ran {
         ran_stages = r.u64()?;
     }
     if !r.0.is_empty() {
@@ -720,6 +725,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         optional_max_turns,
         protocol_v3,
         ran_stages,
+        tracks_ran,
     })
 }
 
@@ -774,6 +780,7 @@ mod tests {
             optional_max_turns: false,
             protocol_v3: false,
             ran_stages: 0,
+            tracks_ran: false,
         }
     }
 
@@ -852,13 +859,17 @@ mod tests {
     }
 
     #[test]
-    fn v6_carries_ran_stages_only_when_there_are_any() {
+    fn v6_only_for_runs_that_keep_ran_stages() {
         let mut c = claims(1_000);
+        c.tracks_ran = true;
         c.ran_stages = (1 << 3) | (1 << 63);
         let bytes = encode_claims(&c);
         assert_eq!(bytes[0], PLAINTEXT_VERSION_V6);
         assert_eq!(decode_claims(&bytes), Some(c.clone()));
         c.ran_stages = 0;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        c.tracks_ran = false;
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION);
         c.optional_max_turns = true;
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);

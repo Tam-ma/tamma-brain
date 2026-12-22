@@ -1133,6 +1133,7 @@ impl ElsaCellBackend {
                 optional_max_turns: parent.optional_max_turns,
                 protocol_v3: parent.protocol_v3,
                 ran_stages: 0,
+                tracks_ran: false,
             };
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
@@ -1270,6 +1271,7 @@ impl ElsaCellBackend {
             ),
             protocol_v3: is_v3,
             ran_stages: 0,
+            tracks_ran: false,
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

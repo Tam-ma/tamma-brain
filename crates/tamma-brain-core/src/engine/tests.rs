@@ -2764,7 +2764,26 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
     // Old runs stay readable by gateways before this one: nothing is kept
     // until a stage that an earlier one reads has run.
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    assert!(claims.tracks_ran);
     assert_eq!(claims.ran_stages, 0);
+    // A run whose token predates the history names every declared stage.
+    let wf = e
+        .registry()
+        .resolve_pinned(
+            &claims.pack_version,
+            "sample-main",
+            &claims.workflow_version,
+        )
+        .expect("pinned")
+        .1;
+    let legacy = RunClaims {
+        tracks_ran: false,
+        ..claims.clone()
+    };
+    assert_eq!(
+        crate::engine::reads_to_send(&wf, &legacy),
+        ["look".to_string(), "outline".to_string()]
+    );
     // A failed check goes back to build: `look` has still not run.
     let d = step(&e, &mut run, ok(&[DocumentKind::Patch]));
     assert_eq!(stage_of(&d), "probe");
