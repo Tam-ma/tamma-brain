@@ -8,12 +8,12 @@ use std::{
 
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::{
-    packs::{Need, PackCache},
+    packs::{relay_holds, Need, PackCache},
     retention::{self, AlarmAction},
     seat::ERASE_PATH,
     Front, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
-use tamma_brain_protocol::{limits::MAX_BODY_BYTES, LITE_FLOWS_PATH};
+use tamma_brain_protocol::{limits::MAX_BODY_BYTES, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH};
 use worker::{
     console_error, durable_object, event, js_sys, Context, Date, DurableObject, Env, Headers,
     Method, Request, RequestInit, Response, Result, ScheduledTime, State,
@@ -158,6 +158,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
     if req.method() == Method::Get && req.path() == LITE_FLOWS_PATH {
         return flows(&env).await;
+    }
+    if req.method() == Method::Get && req.path() == LITE_FLOWS_HOLDS_PATH {
+        return match settings(&env) {
+            Ok(s) => to_response(relay_holds(&R2Store(&env), &s, &log).await),
+            Err(e) => unavailable(&e),
+        };
     }
     let front = match front(&env) {
         Ok(f) => f,
