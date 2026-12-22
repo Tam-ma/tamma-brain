@@ -1,0 +1,85 @@
+name: Backup watch
+
+# Opens an issue when the nightly backup or the weekly restore test failed,
+# or has not succeeded for too long, and closes it once a later run
+# succeeds. Runs after each of them, and on its own every morning so a
+# backup that never started is noticed too. Reads run results only.
+
+on:
+  workflow_run:
+    workflows: ["Backup Hetzner stores", "Backup restore test"]
+    types: [completed]
+  schedule:
+    - cron: "15 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  issues: write
+
+concurrency:
+  group: backup-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check the last backup and restore test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open or close the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+
+          # check <workflow file> <max hours since a success> <issue title>
+          check() {
+            local file="$1" max_hours="$2" title="$3"
+            local runs last_ok last last_conclusion last_url age_h problem="" key=""
+            runs="$(gh run list --workflow "$file" --branch main --limit 20 \
+              --json conclusion,status,createdAt,url)"
+            last_ok="$(jq -r '[.[] | select(.conclusion == "success")][0].createdAt // empty' <<<"$runs")"
+            last="$(jq -c '[.[] | select(.status == "completed")][0] // {}' <<<"$runs")"
+            last_conclusion="$(jq -r '.conclusion // empty' <<<"$last")"
+            last_url="$(jq -r '.url // empty' <<<"$last")"
+            if [ -z "$last_ok" ]; then
+              problem="No successful run among the last 20."
+              key="$last_url"
+            else
+              age_h=$(( (now - $(date -u -d "$last_ok" +%s)) / 3600 ))
+              if [ "$last_conclusion" != "success" ]; then
+                problem="The last run ended \`$last_conclusion\`: $last_url (last success ${age_h}h ago)."
+                key="$last_url"
+              elif [ "$age_h" -gt "$max_hours" ]; then
+                key="as of $(date -u +%F)"
+                problem="No success for ${age_h}h (expected within ${max_hours}h), $key."
+              fi
+            fi
+
+            local open
+            open="$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+              | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')"
+            if [ -n "$problem" ]; then
+              echo "::warning::$title: $problem"
+              if [ -z "$open" ]; then
+                gh issue create --title "$title" --body "$problem
+
+          Opened by the Backup watch workflow; it closes this issue once a later run succeeds. Restore steps: docs/BACKUPS.md."
+              else
+                # One comment per failing run (or day without one), not per watch run.
+                if ! gh issue view "$open" --json body,comments -q '.body, .comments[].body' | grep -qF "$key"; then
+                  gh issue comment "$open" --body "$problem"
+                fi
+              fi
+            elif [ -n "$open" ]; then
+              gh issue close "$open" --comment "Succeeded again: $last_url"
+            fi
+          }
+
+          # Nightly at 02:30 UTC: a day and a few hours of slack.
+          check backup.yml 27 "Nightly backup is failing"
+          # Weekly on Sunday: a week and a day.
+          check backup-restore-test.yml 192 "Backup restore test is failing"
