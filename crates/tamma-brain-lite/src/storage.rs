@@ -90,6 +90,16 @@ pub trait SeatStorage: Send + Sync + 'static {
     /// Events of a run with `seq > after_seq`, in order.
     fn events_after(&self, run_id: &str, after_seq: u32) -> Vec<RunEvent>;
 
+    /// The stage prompts a run pinned when it started (engine 6): the value
+    /// [`run_prompts_put`](Self::run_prompts_put) wrote, `None` when it
+    /// pinned none. `Err` when the read failed.
+    fn run_prompts_get(&self, run_id: &str) -> Result<Option<String>, StorageError>;
+    /// Pin a run's stage prompts (`pins`, written once, at its start or as
+    /// a child of a run that pinned some). Kept until the run's maximum age
+    /// ([`Retention::run_max_age_ms`] after `now_ms`). `false` if it could
+    /// not be written.
+    fn run_prompts_put(&self, run_id: &str, pins: &str, now_ms: u64) -> bool;
+
     /// Small named values (channel sequence, daily counters).
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError>;
     /// `false` if the value could not be written.
@@ -135,6 +145,7 @@ struct MemInner {
     hwm: HashMap<String, (u32, u64)>,
     runs: HashMap<String, MemRun>,
     run_last_seq: HashMap<String, (u32, u64)>,
+    run_prompts: HashMap<String, (String, u64)>,
     meta: HashMap<String, String>,
 }
 
@@ -156,6 +167,11 @@ impl MemSeatStorage {
         out.extend(m.hwm.iter().map(|(k, v)| format!("hwm {k} {v:?}")));
         out.extend(m.run_last_seq.iter().map(|(k, v)| format!("seq {k} {v:?}")));
         out.extend(m.meta.iter().map(|(k, v)| format!("meta {k} {v}")));
+        out.extend(
+            m.run_prompts
+                .iter()
+                .map(|(k, (v, at))| format!("prompts {k} {v} {at}")),
+        );
         out.extend(m.runs.iter().map(|(k, r)| {
             format!(
                 "run {k} {} {} {} {:?}",
@@ -310,6 +326,16 @@ impl SeatStorage for MemSeatStorage {
                 .unwrap_or_default()
         })
     }
+    fn run_prompts_get(&self, run_id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self.with(|m| m.run_prompts.get(run_id).map(|(v, _)| v.clone())))
+    }
+    fn run_prompts_put(&self, run_id: &str, pins: &str, now_ms: u64) -> bool {
+        self.with(|m| {
+            m.run_prompts
+                .insert(run_id.to_string(), (pins.to_string(), now_ms));
+        });
+        true
+    }
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         Ok(self.with(|m| m.meta.get(key).cloned()))
     }
@@ -332,6 +358,7 @@ impl SeatStorage for MemSeatStorage {
             m.hwm.clear();
             m.runs.clear();
             m.run_last_seq.clear();
+            m.run_prompts.clear();
             // A repeated erase keeps the first erase time (never later), if
             // it is readable; a corrupt one is replaced.
             let first = m
@@ -359,6 +386,8 @@ impl SeatStorage for MemSeatStorage {
             m.runs.retain(|_, run| run_expiry(run, r) > now_ms);
             m.run_last_seq
                 .retain(|_, s| s.1.saturating_add(r.hwm_ms) > now_ms);
+            m.run_prompts
+                .retain(|_, p| p.1.saturating_add(r.run_max_age_ms) > now_ms);
         });
         true
     }
@@ -374,7 +403,11 @@ impl SeatStorage for MemSeatStorage {
                 .run_last_seq
                 .values()
                 .map(|s| s.1.saturating_add(r.hwm_ms));
-            idem.chain(hwm).chain(runs).chain(seqs).min()
+            let prompts = m
+                .run_prompts
+                .values()
+                .map(|p| p.1.saturating_add(r.run_max_age_ms));
+            idem.chain(hwm).chain(runs).chain(seqs).chain(prompts).min()
         }))
     }
 }

@@ -25,6 +25,7 @@ use tamma_brain_core::{
         bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
         SeatClaims, SeatVerifier,
     },
+    engine::Advanced,
     limits::{AnomalyDetector, RateConfig, RateLimiter, Signal},
     run_events::{self, RunScopedEvent},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
@@ -33,9 +34,9 @@ use tamma_brain_core::{
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, CancelRunRequest, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
-    IssueContext, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest,
-    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
+    limits::MAX_BODY_BYTES, CancelRunRequest, Decision, EraseSeatRequest, EraseSeatResponse,
+    EvaluateRequest, IssueContext, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
+    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
     StartRunRequest, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH,
     LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
@@ -45,7 +46,7 @@ use tamma_brain_protocol::{
 use crate::{
     adapters::{SeatDevices, SeatIdempotency, SeatReplay},
     http::{LiteRequest, LiteResponse},
-    packs::{LitePacks, WORKFLOW_DISABLED},
+    packs::{LitePacks, PromptScope, WORKFLOW_DISABLED},
     retention::RETENTION,
     settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
     storage::SeatStorage,
@@ -98,6 +99,41 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
             None => format!("invalid JSON body: {e}"),
         })
     })
+}
+
+/// The parse every request body gets here, for [`crate::packs::Need::of`]
+/// to read a run token exactly as this service will.
+pub(crate) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
+    parse(body)
+}
+
+/// Before a run moves on: if its flow, or a child it can spawn, names a
+/// stage prompt, the engine must hold the texts that run pinned. Texts
+/// read for another run or for new runs are never used (`503`, as when they
+/// cannot be read), and a run whose pins are gone stops (not available).
+fn require_pinned_prompts(packs: &LitePacks, claims: &RunClaims) -> CoreResult<()> {
+    let resolved = packs.engine.registry().resolve_pinned(
+        &claims.pack_version,
+        &claims.workflow_id,
+        &claims.workflow_version,
+    );
+    // Not there: the engine refuses the request as before.
+    let Ok((pack, _)) = resolved else {
+        return Ok(());
+    };
+    if pack.prompts_from(&claims.workflow_id).is_empty() {
+        return Ok(());
+    }
+    match &packs.prompt_scope {
+        PromptScope::Run { run_id, pinned } if *run_id == claims.run_id.to_string() => {
+            if *pinned {
+                Ok(())
+            } else {
+                Err(tamma_brain_core::stage_prompt::unavailable())
+            }
+        }
+        _ => Err(crate::packs::UNAVAILABLE),
+    }
 }
 
 fn encode<T: serde::Serialize>(v: &T) -> CoreResult<Vec<u8>> {
@@ -202,6 +238,8 @@ fn workflow_gate(
         .ok();
     if let Some((pack, wf)) = &resolved {
         tamma_brain_core::engine::new_run_allowed(pack, wf, capabilities)?;
+        // A stage prompt it can need is not here (engine 6).
+        packs.engine.prompts_ready(pack, wf)?;
     }
     // Turned off in the pack a new run would pin; the same id in another
     // pack is another flow.
@@ -503,6 +541,24 @@ impl<S: SeatStorage> SeatService<S> {
         Ok(claims)
     }
 
+    /// The children a step spawns pin what their parent pinned: they run on
+    /// its pack version, and so on its stage prompts. Before the answer goes.
+    fn pin_children(&self, run_id: &str, advanced: &Advanced, now: u64) -> CoreResult<()> {
+        let Decision::SpawnSubWorkflows(spawn) = &advanced.response.decision else {
+            return Ok(());
+        };
+        let pins = self.store.run_prompts_get(run_id);
+        let Some(pins) = pins.map_err(|_| STORAGE_UNAVAILABLE)? else {
+            return Ok(());
+        };
+        for child in &spawn.children {
+            if !self.store.run_prompts_put(&child.child_run_id, &pins, now) {
+                return Err(STORAGE_UNAVAILABLE);
+            }
+        }
+        Ok(())
+    }
+
     fn record(&self, events: Vec<RunScopedEvent>, now: u64) {
         for (run_id, ev) in events {
             let _ = self.store.event_append(&run_id, &ev, now);
@@ -674,8 +730,23 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(crate::packs::UNAVAILABLE);
             }
         }
+        // What its stage prompts are, from the texts the engine sends.
+        let pins = match packs.engine.registry().resolve_new_for_protocol(
+            &ctx.tenant_id,
+            &body.workflow_id,
+            pv,
+        ) {
+            Ok((pack, wf)) => packs.pins_for(&pack, &wf.workflow_id)?,
+            Err(_) => None,
+        };
         self.signal(&seat, Signal::RunStarted, now)?;
         let resp = packs.engine.start_run(&ctx, &body, now)?;
+        // Pinned before the run is handed out: every later step reads these.
+        if let Some(pins) = &pins {
+            if !self.store.run_prompts_put(&resp.run_id, pins, now) {
+                return Err(STORAGE_UNAVAILABLE);
+            }
+        }
         let out = encode(&resp)?;
         // Count the start before answering; an uncounted start is not sent.
         if !self.store.meta_put(
@@ -824,6 +895,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        require_pinned_prompts(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -836,6 +908,7 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(e);
             }
         };
+        self.pin_children(&run_id, &advanced, now)?;
         let out = encode(&advanced.response)?;
         match self.idem.store(key, fp, Arc::from(out.clone()), now) {
             IdemOutcome::Miss => {}
@@ -939,6 +1012,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        require_pinned_prompts(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -952,6 +1026,7 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(e);
             }
         };
+        self.pin_children(&run_id, &advanced, now)?;
         let out = encode(&advanced.response)?;
         let shared: Arc<[u8]> = Arc::from(out.clone());
         match self.idem.store(key, fp, shared.clone(), now) {

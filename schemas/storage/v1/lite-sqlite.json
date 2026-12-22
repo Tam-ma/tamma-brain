@@ -12,6 +12,7 @@
     "CREATE TABLE IF NOT EXISTS run_event_seq (run_id TEXT PRIMARY KEY, seq REAL NOT NULL, at REAL NOT NULL)",
     "INSERT OR IGNORE INTO run_event_seq (run_id, seq, at) SELECT run_id, n, at FROM runs",
     "CREATE VIEW IF NOT EXISTS idem_claim AS SELECT '' AS k, '' AS fp, '' AS body, 0.0 AS at, '' AS scope, 0.0 AS step_seq, 0.0 AS target_hwm WHERE 0",
-    "CREATE TRIGGER IF NOT EXISTS idem_claim_insert INSTEAD OF INSERT ON idem_claim BEGIN SELECT RAISE(ABORT, 'hwm_conflict') WHERE EXISTS (SELECT 1 FROM hwm WHERE scope = NEW.scope AND seq >= NEW.step_seq); INSERT INTO hwm (scope, seq, at) VALUES (NEW.scope, NEW.target_hwm, NEW.at) ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at; INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (NEW.k, NEW.fp, NEW.body, NEW.at); END"
+    "CREATE TRIGGER IF NOT EXISTS idem_claim_insert INSTEAD OF INSERT ON idem_claim BEGIN SELECT RAISE(ABORT, 'hwm_conflict') WHERE EXISTS (SELECT 1 FROM hwm WHERE scope = NEW.scope AND seq >= NEW.step_seq); INSERT INTO hwm (scope, seq, at) VALUES (NEW.scope, NEW.target_hwm, NEW.at) ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at; INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (NEW.k, NEW.fp, NEW.body, NEW.at); END",
+    "CREATE TABLE IF NOT EXISTS run_prompts (run_id TEXT PRIMARY KEY, pins TEXT NOT NULL, at REAL NOT NULL)"
   ]
 }

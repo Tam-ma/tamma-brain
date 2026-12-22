@@ -170,7 +170,7 @@ fn a_version_that_does_not_load_is_skipped() {
     assert_eq!(r.runs(), None);
     assert!(r.logged("v2 only"));
     // A run pinned to one is not asked to try again for ever.
-    assert!(r.get(&Need::Run("sample@1.0.0".into())));
+    assert!(r.get(&Need::Run("sample@1.0.0".into(), String::new())));
     assert!(!r.logged("not loaded"));
 }
 
@@ -238,8 +238,8 @@ fn a_bad_download_is_not_a_version_to_skip() {
         let mut r = Reader::new(&f);
         assert_eq!(r.runs(), None);
         // A run on another version does not need it.
-        assert!(r.get(&Need::Run("sample@1.1.0".into())));
-        assert!(!r.get(&Need::Run("sample@1.2.0".into())));
+        assert!(r.get(&Need::Run("sample@1.1.0".into(), String::new())));
+        assert!(!r.get(&Need::Run("sample@1.2.0".into(), String::new())));
         damage(&f, path, Some(new.1.as_bytes()));
         assert_eq!(r.runs(), some(&["sample@1.2.0"]));
     }
@@ -454,7 +454,7 @@ fn a_version_never_changes_for_a_seat() {
     let mut other = pack("sample", "1.1.0", |_| {});
     other.1.push('\n');
     publish(&f, 2, &[other]);
-    let run = Need::Run("sample@1.1.0".into());
+    let run = Need::Run("sample@1.1.0".into(), String::new());
     let mut r = r.evicted();
     assert_eq!(r.runs(), None);
     assert!(!r.get(&run));
@@ -516,7 +516,7 @@ fn a_store_that_is_away_or_forged_changes_nothing() {
         let mut fresh = Reader::new(&f);
         assert_eq!(fresh.runs(), None);
         assert_eq!(fresh.cache.status(), None);
-        assert!(!fresh.get(&Need::Run("sample@1.1.0".into())));
+        assert!(!fresh.get(&Need::Run("sample@1.1.0".into(), String::new())));
         assert!(fresh.get(&Need::Nothing));
         assert_eq!(
             fresh.seen.meta_get("flow_index:lite:test").expect("read"),
@@ -555,14 +555,42 @@ fn only_a_run_request_names_a_version_to_load() {
     let t = InProcess::new(Fixture::new(), 1);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-n", "seat-1");
     assert_eq!(s.register().status, 201);
-    let token = s.start_v2("sample-main").body["run_token"].clone();
+    let start = s.start_v2("sample-main");
+    let cur = Cursor::from_start(&start);
+    let started = start.body;
+    let token = started["run_token"].clone();
+    let run_id = started["run_id"].as_str().expect("run_id").to_string();
     let need = |path: &str, body: Value| Need::of(&s.request(path, &body), &t.fixture.settings);
-    let run = Need::Run("sample@1.1.0".into());
-    for path in ["next-step", "respond", "cancel", "evaluate"] {
+    // The run's id too, for the stage prompts it pinned.
+    let run = Need::Run("sample@1.1.0".into(), run_id);
+    // Whole bodies, as the seat service takes them: one it would refuse
+    // picks no version.
+    let bodies = [
+        (
+            "next-step",
+            json!({"step_seq": cur.step_seq, "stage_id": cur.stage,
+                             "receipt": receipt(&["plan"])}),
+        ),
+        ("respond", json!({})),
+        ("cancel", json!({})),
+        (
+            "evaluate",
+            json!({"kind": "ambiguity", "autonomy": "guided"}),
+        ),
+    ];
+    for (path, rest) in bodies {
         let path = format!("/v1/workflows/{path}");
-        assert_eq!(need(&path, json!({"run_token": token})), run, "{path}");
-        let junk = json!({"run_token": "v1.AAAA"});
-        assert_eq!(need(&path, junk), Need::Nothing, "{path}");
+        let with = |t: Value| {
+            let mut b = rest.clone();
+            b["run_token"] = t;
+            b
+        };
+        assert_eq!(need(&path, with(token.clone())), run, "{path}");
+        assert_eq!(need(&path, with(json!("v1.AAAA"))), Need::Nothing, "{path}");
+        if path.ends_with("next-step") || path.ends_with("evaluate") {
+            let partial = json!({"run_token": token});
+            assert_eq!(need(&path, partial), Need::Nothing, "{path}");
+        }
     }
     assert_eq!(need("/v1/orc/decide", json!({"run_token": token})), run);
     for path in ["/v1/workflows/start", "/v1/lite/workflows/start"] {

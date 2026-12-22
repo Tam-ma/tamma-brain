@@ -273,6 +273,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_prompt_needs_engine_6() {
+        let rel: Vec<Release> = [("0.5.1", 5), ("0.6.0", 6)]
+            .map(|(g, e)| Release::empty(g, e))
+            .into();
+        let wf = |prompt: Value| json!({"stages": [{"stage_id": "a", "kind": "work", "prompt": prompt}]});
+        let w = wf(json!({"role": "builder", "action": "patch"}));
+        assert!(features(&w).contains("field:StageDef.prompt"));
+        assert_eq!(min_engine(&w), 6);
+        assert_eq!(minimum(&w, &rel), (6, Version::new(0, 6, 0)));
+        let plain = json!({"stages": [{"stage_id": "a", "kind": "work"}]});
+        assert!(min_engine(&plain) < 6);
+    }
+
+    #[test]
     fn reading_a_later_stage_needs_gateway_0_5_1() {
         let rel: Vec<Release> = [("0.4.0", 4), ("0.5.0", 5), ("0.5.1", 5)]
             .map(|(g, e)| Release::empty(g, e))

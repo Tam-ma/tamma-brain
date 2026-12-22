@@ -30,7 +30,7 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 5;
+pub const ENGINE_VERSION: u32 = 6;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -497,6 +497,9 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("StageDef", "exact_calls", 1),
     ("StageDef", "on_denied", 1),
     ("StageDef", "reads_stages", 5),
+    ("StageDef", "prompt", 6),
+    ("StagePromptDef", "role", 6),
+    ("StagePromptDef", "action", 6),
     ("Requirements", "tests_pass", 1),
     ("Requirements", "lint_pass", 1),
     ("Requirements", "documents", 1),
@@ -797,6 +800,9 @@ fn floors_json() -> Value {
          "note": "Longest acyclic spawn chain; recursive spawns must set on_depth_limit."},
         {"path": "workflows[].stages[].reads_stages", "max_items": MAX_READS_STAGES,
          "note": "Stages of the same workflow; not the stage itself; no duplicates."},
+        {"path": "workflows[].stages[].prompt", "min_chars": 1,
+         "max_chars": tamma_brain_protocol::limits::MAX_PROMPT_NAME_CHARS, "chars": "a-z 0-9 - _",
+         "note": "role and action name prompts in the flow store; action is never _system. Not on fan-out stages. The flow is offered only while the store lists both texts and they fit a step's prompt bounds."},
         {"path": "workflows[].stages[].exact_calls", "max_items": MAX_EXACT_CALLS},
         {"path": "exact_calls[provider_turn].max_turns", "min": 1, "max": MAX_PROVIDER_TURNS,
          "note": "Omitted means no turn limit."},

@@ -42,6 +42,10 @@ const BUILT_IN: &[(&str, &str)] = &[
         "deploy/lite/releases/0.5.1.json",
         include_str!("../../../deploy/lite/releases/0.5.1.json"),
     ),
+    (
+        "deploy/lite/releases/0.6.0.json",
+        include_str!("../../../deploy/lite/releases/0.6.0.json"),
+    ),
 ];
 pub const RELEASE_SCHEMA: &str = "tamma.lite-release.v1";
 
