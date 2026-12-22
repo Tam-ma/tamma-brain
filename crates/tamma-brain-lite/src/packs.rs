@@ -43,7 +43,7 @@ pub(crate) const UNAVAILABLE: CoreError = CoreError::CellUnavailable {
 };
 /// What a start of a workflow the index turns off answers, and why the
 /// catalog lists it as unavailable. Names nothing about the flow.
-pub const WORKFLOW_DISABLED: &str = "This workflow is not available right now.";
+pub const WORKFLOW_DISABLED: &str = tamma_brain_protocol::WORKFLOW_UNAVAILABLE_REASON;
 
 /// Reads a store: an R2 bucket, or a folder or map in tests and tools.
 /// The error a [`StoreReader`] gives for an object over its size limit.

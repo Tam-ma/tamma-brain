@@ -461,6 +461,73 @@ fn lite_answers_round_trip_unchanged() {
     assert!(start["delivers_changes"].is_boolean());
 }
 
+/// The Full gateway's catalog, the cell's catalog request and answer it is
+/// made from, and a cell start answer that says `delivers_changes`.
+#[test]
+fn full_answers_round_trip_unchanged() {
+    use tamma_brain_protocol::{
+        internal::{
+            InternalCellCatalogRequest, InternalCellCatalogResponse, InternalCellDirectiveResponse,
+        },
+        WorkflowCatalogResponse, WORKFLOW_UNAVAILABLE_REASON,
+    };
+    let f = fixture();
+    let full = &f["full"];
+    round_trips::<InternalCellCatalogRequest>(
+        "full.cell_catalog_request",
+        &full["cell_catalog_request"],
+    );
+    round_trips::<InternalCellCatalogResponse>(
+        "full.cell_catalog_response",
+        &full["cell_catalog_response"],
+    );
+    let catalog = &full["workflow_catalog"];
+    round_trips::<WorkflowCatalogResponse>("full.workflow_catalog", catalog);
+    let entries = items(catalog, "workflows");
+    assert!(entries.iter().all(|w| w["tier"] == "full"));
+    assert!(entries.iter().any(|w| w["available"] == true));
+    assert!(
+        entries
+            .iter()
+            .any(|w| w["available"] == false
+                && w["unavailable_reason"] == WORKFLOW_UNAVAILABLE_REASON)
+    );
+    // The public list is the cell's, sorted by id.
+    let ids = |list: &Vec<Value>| -> Vec<String> {
+        list.iter()
+            .map(|w| w["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    let mut cell_ids = ids(items(&full["cell_catalog_response"], "workflows"));
+    cell_ids.sort();
+    assert_eq!(ids(entries), cell_ids);
+    let start = &full["cell_start_response"];
+    round_trips::<InternalCellDirectiveResponse>("full.cell_start_response", start);
+    assert!(start["delivers_changes"].is_boolean());
+    // Lite and Full give the same neutral reason.
+    let lite = items(&f["lite"]["workflow_catalog"], "workflows");
+    assert!(lite
+        .iter()
+        .any(|w| w["unavailable_reason"] == WORKFLOW_UNAVAILABLE_REASON));
+}
+
+/// A `tracker_action` that files an issue: a literal multi-line body and
+/// labels.
+#[test]
+fn a_file_issue_tracker_action_has_an_example() {
+    let f = fixture();
+    let call = items(&f, "exact_calls")
+        .iter()
+        .find(|c| c["type"] == "tracker_action" && c["action"] == "file_issue")
+        .expect("a file_issue tracker_action");
+    round_trips::<ExactCall>("tracker_action file_issue", call);
+    assert!(call["params"]["title"].is_string());
+    assert!(call["params"]["body"]
+        .as_str()
+        .is_some_and(|b| b.contains('\n')));
+    assert_eq!(call["params"]["labels"], serde_json::json!(["known-issue"]));
+}
+
 /// Tamma #799: a `for_each` receipt's `items`. An empty list stays `[]` on
 /// the way through (left out means "not reported"); the closed values and
 /// fields refuse anything else, as `child_states` do.

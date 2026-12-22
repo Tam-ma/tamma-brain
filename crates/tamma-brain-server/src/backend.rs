@@ -32,14 +32,15 @@ use tamma_brain_protocol::{
     check_capabilities, inputs_ok,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
-        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
+        InternalCatalogWorkflow, InternalCellActiveRequest, InternalCellCancelRequest,
+        InternalCellCatalogRequest, InternalCellCatalogResponse, InternalCellDecision,
         InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
         InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
         InternalCellRespondRequest, InternalCellStartRequest, InternalChildResult,
         InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
         HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
         PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START,
+        PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -52,8 +53,9 @@ use tamma_brain_protocol::{
     NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext,
     RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion,
-    WaitingFor, CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
+    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, MAX_FOR_EACH_FLOWS,
@@ -1553,6 +1555,68 @@ fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
     }
 }
 
+/// A cell catalog entry within the contract's bounds: an id, a title of 1 to
+/// [`L::MAX_TITLE_CHARS`] characters with no control character, an opaque
+/// version, and roles each named once.
+fn catalog_entry_ok(w: &InternalCatalogWorkflow) -> bool {
+    let title_ok = !w.title.trim().is_empty()
+        && w.title.chars().count() <= L::MAX_TITLE_CHARS
+        && !w.title.chars().any(char::is_control);
+    let roles_ok = w
+        .roles
+        .iter()
+        .enumerate()
+        .all(|(i, r)| !w.roles[..i].contains(r));
+    is_valid_id(&w.id)
+        && title_ok
+        && w.workflow_version
+            .as_deref()
+            .map_or(true, |v| opaque_ok(v, MAX_VERSION_CHARS))
+        && roles_ok
+}
+
+/// The public catalog from a cell's: bounded, each id once, sorted by id,
+/// `tier: "full"`, and the neutral reason on what is not available. A cell
+/// answer out of bounds is refused whole, never cut short.
+fn public_catalog(
+    resp: InternalCellCatalogResponse,
+    protocol_version: &str,
+) -> CoreResult<WorkflowCatalogResponse> {
+    let invalid = || upstream("cell returned an invalid workflow catalog");
+    if resp.workflows.len() > MAX_CATALOG_WORKFLOWS
+        || resp
+            .pack_version
+            .as_deref()
+            .is_some_and(|v| !opaque_ok(v, MAX_VERSION_CHARS))
+        || !resp.workflows.iter().all(catalog_entry_ok)
+    {
+        return Err(invalid());
+    }
+    let mut workflows: Vec<WorkflowCatalogEntry> = resp
+        .workflows
+        .into_iter()
+        .map(|w| WorkflowCatalogEntry {
+            unavailable_reason: (!w.available).then(|| WORKFLOW_UNAVAILABLE_REASON.to_string()),
+            id: w.id,
+            title: w.title,
+            workflow_version: w.workflow_version,
+            tier: WorkflowTier::Full,
+            delivers_changes: w.delivers_changes,
+            roles: w.roles,
+            available: w.available,
+        })
+        .collect();
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
+    if workflows.windows(2).any(|p| p[0].id == p[1].id) {
+        return Err(invalid());
+    }
+    Ok(WorkflowCatalogResponse {
+        protocol_version: protocol_version.into(),
+        pack_version: resp.pack_version.filter(|_| !workflows.is_empty()),
+        workflows,
+    })
+}
+
 impl ElsaCellBackend {
     /// Total run TTL (ms) enforced for client-suspended resumes and completion proofs.
     pub fn run_ttl_ms(&self) -> u64 {
@@ -2681,8 +2745,66 @@ impl ElsaCellBackend {
             workflow_version: claims.workflow_version.clone(),
             run_token: self.engine.tokens().seal(&claims)?,
             directive,
-            // The Full gateway does not say it (yet).
-            delivers_changes: None,
+            // As the cell says; left out when it does not.
+            delivers_changes: resp.delivers_changes,
+        })
+    }
+
+    /// The workflows a start from this client could pin, from the cell a
+    /// start would go to. `probe` carries only the negotiated protocol and
+    /// capabilities. A cell without the route lists nothing.
+    pub async fn catalog(
+        &self,
+        ctx: &AuthContext,
+        probe: &StartRunRequest,
+        now_ms: u64,
+    ) -> CoreResult<WorkflowCatalogResponse> {
+        let negotiated = match probe.protocol_version.as_deref() {
+            None | Some(PROTOCOL_VERSION) => PROTOCOL_VERSION,
+            Some(PROTOCOL_VERSION_V2) => PROTOCOL_VERSION_V2,
+            Some(PROTOCOL_VERSION_V3) => PROTOCOL_VERSION_V3,
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+                ))
+            }
+        };
+        check_capabilities(probe).map_err(|m| CoreError::BadRequest(m.into()))?;
+        // Strict pool isolation, and the cell a start would pin.
+        let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
+        let body = InternalCellCatalogRequest {
+            caller: caller(ctx),
+            protocol_version: Some(negotiated.into()),
+            capabilities: probe.capabilities.clone(),
+        };
+        let resp = match self
+            .call::<_, InternalCellCatalogResponse>(
+                &cell,
+                ctx.pool,
+                PATH_WORKFLOW_CATALOG,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await
+        {
+            Ok(r) => r,
+            // An older cell image without the route.
+            Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {
+                InternalCellCatalogResponse {
+                    pack_version: None,
+                    workflows: Vec::new(),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        public_catalog(resp, negotiated).inspect_err(|_| {
+            // Never the body: only which cell and route.
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = PATH_WORKFLOW_CATALOG,
+                "elsa cell workflow catalog out of bounds"
+            );
         })
     }
 
