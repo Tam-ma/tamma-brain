@@ -51,6 +51,14 @@ pub(crate) const UNAVAILABLE: CoreError = CoreError::CellUnavailable {
 pub const WORKFLOW_DISABLED: &str = "This workflow is not available right now.";
 
 /// Reads a store: an R2 bucket, or a folder or map in tests and tools.
+/// The error a [`StoreReader`] gives for an object over its size limit.
+pub fn too_large(key: &str, max: usize) -> String {
+    format!("{key}{TOO_LARGE} {max} bytes")
+}
+
+/// What [`too_large`] errors contain.
+pub const TOO_LARGE: &str = " is larger than";
+
 pub trait StoreReader {
     /// The object at `key`, or `None` if there is none. One over `max` bytes
     /// is an error, found before reading it where possible.
@@ -751,7 +759,7 @@ pub fn check_lite_pack(p: &CompiledPack) -> CoreResult<()> {
 impl StoreReader for BTreeMap<String, Vec<u8>> {
     async fn get(&self, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
         match BTreeMap::get(self, key) {
-            Some(b) if b.len() > max => Err(format!("{key} is larger than {max} bytes")),
+            Some(b) if b.len() > max => Err(too_large(key, max)),
             b => Ok(b.cloned()),
         }
     }

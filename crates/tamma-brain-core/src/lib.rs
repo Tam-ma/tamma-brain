@@ -12,6 +12,7 @@ pub mod compiler;
 pub mod engine;
 pub mod error;
 pub mod flow_holds;
+pub mod flow_relay;
 pub mod flow_store;
 pub mod github;
 pub mod limits;

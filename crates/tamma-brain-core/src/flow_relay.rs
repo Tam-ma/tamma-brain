@@ -1,0 +1,375 @@
+//! The brain flow-store relay (`GET /v1/lite/flow-store/{key}`): an
+//! authenticated, read-only way for Elsa cells to read the brain flow store
+//! through the Lite Worker's R2 binding, with no store credential of their
+//! own.
+//!
+//! A request is signed, never carrying the secret:
+//!
+//! ```text
+//! x-tamma-flow-relay-kid  [a-z0-9-]{1,32}
+//! x-tamma-flow-relay-ts   unix milliseconds
+//! x-tamma-flow-relay-sig  hex HMAC-SHA256(key, "tamma-flow-relay:v1\nGET\n" + path + "\n" + ts + "\n" + kid + "\n")
+//! ```
+//!
+//! `path` is the request path as sent, without a query. The Worker holds up to
+//! two keys (`FLOW_RELAY_KEYS`, `kid:base64url[,kid:base64url]`) so a rotation
+//! never refuses a cell; a cell holds one.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+pub use tamma_brain_protocol::{
+    FLOW_RELAY_KID_HEADER, FLOW_RELAY_PREFIX, FLOW_RELAY_SIG_HEADER, FLOW_RELAY_TS_HEADER,
+};
+
+use crate::util::ct_eq;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Domain separation for the signature.
+const DOMAIN: &str = "tamma-flow-relay:v1";
+/// Clock skew allowed between a cell and the Worker.
+pub const MAX_SKEW_MS: u64 = 120_000;
+/// Longest object key, after the prefix.
+pub const MAX_KEY_BYTES: usize = 512;
+/// Largest object the relay passes on.
+pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+/// Most keys the Worker accepts at once (current and next).
+pub const MAX_KEYS: usize = 2;
+const KEY_BYTES: usize = 32;
+
+/// One relay key.
+#[derive(Clone)]
+pub struct RelayKey {
+    pub kid: String,
+    material: [u8; KEY_BYTES],
+}
+
+impl std::fmt::Debug for RelayKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RelayKey({}, ..)", self.kid)
+    }
+}
+
+/// Whether `kid` is a well-formed key id: `[a-z0-9-]{1,32}`.
+pub fn kid_ok(kid: &str) -> bool {
+    !kid.is_empty()
+        && kid.len() <= 32
+        && kid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl RelayKey {
+    pub fn new(kid: &str, material: [u8; KEY_BYTES]) -> Option<Self> {
+        kid_ok(kid).then(|| Self {
+            kid: kid.to_string(),
+            material,
+        })
+    }
+
+    fn mac(&self, path: &str, ts_ms: u64) -> [u8; 32] {
+        let mut m = HmacSha256::new_from_slice(&self.material)
+            .unwrap_or_else(|_| unreachable!("hmac accepts any length"));
+        for part in [DOMAIN, "GET", path, &ts_ms.to_string(), &self.kid] {
+            m.update(part.as_bytes());
+            m.update(b"\n");
+        }
+        m.finalize().into_bytes().into()
+    }
+
+    /// The `x-tamma-flow-relay-sig` value for `path` at `ts_ms`.
+    pub fn sign(&self, path: &str, ts_ms: u64) -> String {
+        hex::encode(self.mac(path, ts_ms))
+    }
+}
+
+/// The keys the Worker accepts.
+#[derive(Debug, Clone)]
+pub struct RelayKeys(Vec<RelayKey>);
+
+impl RelayKeys {
+    /// `kid:base64url[,kid:base64url]`: one or two keys, distinct ids, each
+    /// 32 bytes. The error never repeats key material.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut keys: Vec<RelayKey> = Vec::new();
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (kid, b64) = part
+                .split_once(':')
+                .ok_or("FLOW_RELAY_KEYS: each entry is kid:base64url")?;
+            // Checked first, so no error below echoes anything but a valid id.
+            if !kid_ok(kid) {
+                return Err("FLOW_RELAY_KEYS: a key id is not [a-z0-9-]{1,32}".into());
+            }
+            let raw = URL_SAFE_NO_PAD
+                .decode(b64.trim_end_matches('='))
+                .map_err(|_| format!("FLOW_RELAY_KEYS: key {kid} is not base64url"))?;
+            let material: [u8; KEY_BYTES] = raw
+                .try_into()
+                .map_err(|_| format!("FLOW_RELAY_KEYS: key {kid} is not {KEY_BYTES} bytes"))?;
+            let key = RelayKey {
+                kid: kid.to_string(),
+                material,
+            };
+            if keys.iter().any(|k| k.kid == key.kid) {
+                return Err(format!("FLOW_RELAY_KEYS: key id {kid} is listed twice"));
+            }
+            keys.push(key);
+        }
+        if keys.is_empty() || keys.len() > MAX_KEYS {
+            return Err(format!("FLOW_RELAY_KEYS: between 1 and {MAX_KEYS} keys"));
+        }
+        Ok(Self(keys))
+    }
+
+    pub fn kids(&self) -> Vec<&str> {
+        self.0.iter().map(|k| k.kid.as_str()).collect()
+    }
+
+    /// Whether the signed headers are good for `path` at `now_ms`.
+    pub fn verify(&self, path: &str, kid: &str, ts: &str, sig: &str, now_ms: u64) -> bool {
+        let Some(key) = self.0.iter().find(|k| k.kid == kid) else {
+            return false;
+        };
+        if ts.is_empty() || ts.len() > 16 || !ts.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(ts_ms) = ts.parse::<u64>() else {
+            return false;
+        };
+        if now_ms.abs_diff(ts_ms) > MAX_SKEW_MS
+            || sig.len() != 64
+            || !sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return false;
+        }
+        let Ok(presented) = hex::decode(sig) else {
+            return false;
+        };
+        ct_eq(&presented, &key.mac(path, ts_ms))
+    }
+}
+
+/// Why an authenticated request names no object the relay serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRefusal {
+    /// Not a well-formed key (`400`).
+    Malformed,
+    /// A channel the relay does not serve (`404`).
+    OtherChannel,
+}
+
+/// The R2 object key a relay path names: `{channel}/{rest}` with a served
+/// channel and `rest` of `[A-Za-z0-9._/-]`, no `..`, no empty segment.
+pub fn object_key<'a>(path: &'a str, channels: &[String]) -> Result<&'a str, KeyRefusal> {
+    let key = path
+        .strip_prefix(FLOW_RELAY_PREFIX)
+        .ok_or(KeyRefusal::Malformed)?;
+    let well_formed = !key.is_empty()
+        && key.len() <= MAX_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        && key
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && !key.contains("..");
+    if !well_formed {
+        return Err(KeyRefusal::Malformed);
+    }
+    let (channel, rest) = key.split_once('/').ok_or(KeyRefusal::Malformed)?;
+    if rest.is_empty() {
+        return Err(KeyRefusal::Malformed);
+    }
+    if !channels.iter().any(|c| c == channel) {
+        return Err(KeyRefusal::OtherChannel);
+    }
+    Ok(key)
+}
+
+/// The channels the relay serves: `BRAIN_FLOW_CHANNELS`, comma-separated,
+/// default `production`.
+pub fn channels(var: Option<&str>) -> Vec<String> {
+    let list: Vec<String> = var
+        .unwrap_or("production")
+        .split(',')
+        .map(str::trim)
+        .filter(|c| kid_ok(c))
+        .map(String::from)
+        .collect();
+    if list.is_empty() {
+        vec!["production".into()]
+    } else {
+        list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_key() -> RelayKey {
+        let mut m = [0u8; 32];
+        for (i, b) in m.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        RelayKey::new("r-test", m).expect("key")
+    }
+
+    /// The vector both sides build against.
+    #[test]
+    fn signature_matches_the_shared_test_vector() {
+        assert_eq!(
+            test_key().sign(
+                "/v1/lite/flow-store/production/index.json",
+                1_800_000_000_000
+            ),
+            "bc6de0133c46585a88b0ecdbb2075bf75669d864c09a787344005ed8afc7d9a8"
+        );
+        let keys =
+            RelayKeys::parse("r-test:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8").expect("keys");
+        assert!(keys.verify(
+            "/v1/lite/flow-store/production/index.json",
+            "r-test",
+            "1800000000000",
+            "bc6de0133c46585a88b0ecdbb2075bf75669d864c09a787344005ed8afc7d9a8",
+            1_800_000_000_000 + MAX_SKEW_MS,
+        ));
+    }
+
+    #[test]
+    fn verify_refuses_every_wrong_input() {
+        let k = test_key();
+        let keys =
+            RelayKeys::parse("r-test:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8").expect("keys");
+        let path = "/v1/lite/flow-store/production/index.json";
+        let now = 1_800_000_000_000;
+        let sig = k.sign(path, now);
+        assert!(keys.verify(path, "r-test", &now.to_string(), &sig, now));
+        // Other path, kid, time, stale, signature, case, junk.
+        assert!(!keys.verify(
+            "/v1/lite/flow-store/production/x",
+            "r-test",
+            &now.to_string(),
+            &sig,
+            now
+        ));
+        assert!(!keys.verify(path, "r-other", &now.to_string(), &sig, now));
+        assert!(!keys.verify(path, "r-test", &(now + 1).to_string(), &sig, now));
+        assert!(!keys.verify(
+            path,
+            "r-test",
+            &now.to_string(),
+            &sig,
+            now + MAX_SKEW_MS + 1
+        ));
+        assert!(!keys.verify(path, "r-test", &now.to_string(), &"0".repeat(64), now));
+        assert!(!keys.verify(path, "r-test", &now.to_string(), &sig.to_uppercase(), now));
+        assert!(!keys.verify(path, "r-test", "", &sig, now));
+        assert!(!keys.verify(path, "r-test", "+1800000000000", &sig, now));
+        assert!(!keys.verify(path, "r-test", &now.to_string(), &sig[..63], now));
+    }
+
+    #[test]
+    fn two_keys_are_both_accepted_during_a_rollover() {
+        let keys = RelayKeys::parse(&format!(
+            "r-old:{},r-new:{}",
+            URL_SAFE_NO_PAD.encode([1u8; 32]),
+            URL_SAFE_NO_PAD.encode([2u8; 32])
+        ))
+        .expect("keys");
+        let path = "/v1/lite/flow-store/production/index.json";
+        for (kid, m) in [("r-old", [1u8; 32]), ("r-new", [2u8; 32])] {
+            let k = RelayKey::new(kid, m).expect("key");
+            assert!(keys.verify(path, kid, "5", &k.sign(path, 5), 5));
+        }
+        // A key's signature under the other id is refused.
+        let old = RelayKey::new("r-old", [1u8; 32]).expect("key");
+        assert!(!keys.verify(path, "r-new", "5", &old.sign(path, 5), 5));
+    }
+
+    #[test]
+    fn key_lists_are_checked_without_echoing_material() {
+        let good = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        for bad in [
+            String::new(),
+            "r-a".into(),
+            format!("R-A:{good}"),
+            // Material where the id belongs is not echoed either.
+            format!("{good}:r-a"),
+            "r-a:AAAA".into(),
+            "r-a:not base64!".into(),
+            format!("r-a:{good},r-a:{good}"),
+            format!("a:{good},b:{good},c:{good}"),
+        ] {
+            let err = RelayKeys::parse(&bad).expect_err(&bad);
+            assert!(!err.contains(&good), "{err}");
+        }
+        assert_eq!(
+            RelayKeys::parse(&format!(" r-a:{good} , r-b:{good}= "))
+                .expect("ok")
+                .kids(),
+            ["r-a", "r-b"]
+        );
+    }
+
+    #[test]
+    fn object_keys_are_one_served_channel_and_plain_paths() {
+        let ch = channels(None);
+        let p = |k: &str| format!("{FLOW_RELAY_PREFIX}{k}");
+        assert_eq!(
+            object_key(&p("production/index.json"), &ch),
+            Ok("production/index.json")
+        );
+        assert_eq!(
+            object_key(&p("production/packs/a/a-1.0.0.json"), &ch),
+            Ok("production/packs/a/a-1.0.0.json")
+        );
+        assert_eq!(
+            object_key(&p("staging/index.json"), &ch),
+            Err(KeyRefusal::OtherChannel)
+        );
+        for bad in [
+            "",
+            "production",
+            "production/",
+            "/production/index.json",
+            "production//index.json",
+            "production/../lite/index.json",
+            "production/./index.json",
+            "production/a..b",
+            "production/index.json/",
+            "production/in dex.json",
+            "production/%2e%2e/x",
+            "production/index.json?x=1",
+        ] {
+            assert_eq!(
+                object_key(&p(bad), &ch),
+                Err(KeyRefusal::Malformed),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            object_key(
+                &p(&format!("production/{}", "a".repeat(MAX_KEY_BYTES))),
+                &ch
+            ),
+            Err(KeyRefusal::Malformed)
+        );
+        assert_eq!(
+            object_key("/v1/lite/flows/holds", &ch),
+            Err(KeyRefusal::Malformed)
+        );
+    }
+
+    #[test]
+    fn channels_default_to_production() {
+        assert_eq!(channels(None), ["production"]);
+        assert_eq!(channels(Some("")), ["production"]);
+        assert_eq!(
+            channels(Some("production, staging")),
+            ["production", "staging"]
+        );
+        assert_eq!(channels(Some("Bad/Channel")), ["production"]);
+    }
+}

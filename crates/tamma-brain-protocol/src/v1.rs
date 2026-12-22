@@ -55,6 +55,12 @@ pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
 /// `GET`: the channel's signed holds document, byte for byte, for the Full
 /// gateway to verify itself. No auth; 404 when the channel has none.
 pub const LITE_FLOWS_HOLDS_PATH: &str = "/v1/lite/flows/holds";
+/// The brain flow-store relay: `GET {FLOW_RELAY_PREFIX}{channel}/{path}`,
+/// signed (see `tamma_brain_core::flow_relay`). Elsa cells only; never public.
+pub const FLOW_RELAY_PREFIX: &str = "/v1/lite/flow-store/";
+pub const FLOW_RELAY_KID_HEADER: &str = "x-tamma-flow-relay-kid";
+pub const FLOW_RELAY_TS_HEADER: &str = "x-tamma-flow-relay-ts";
+pub const FLOW_RELAY_SIG_HEADER: &str = "x-tamma-flow-relay-sig";
 /// Register a device on Tamma AI Lite whatever the seat's tier (a paid seat's
 /// device must be registered on Lite once before [`LITE_START_PATH`]). Same
 /// body and answer as `/v1/devices/register`.

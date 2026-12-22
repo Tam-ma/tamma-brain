@@ -39,8 +39,13 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use tamma_brain_protocol::{
+<<<<<<< HEAD
     erasure_log, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH, LITE_REGISTER_DEVICE_PATH,
     LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH,
+=======
+    erasure_log, FLOW_RELAY_PREFIX, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH,
+    LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+>>>>>>> origin/main
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -90,13 +95,26 @@ pub fn is_github_app(path: &str) -> bool {
     path.starts_with("/v2/github/") || path == "/v2/events"
 }
 
+/// The brain flow-store relay (Elsa cells' flows): Lite alone serves it,
+/// for every method (it answers 405 to all but GET itself).
+pub fn is_flow_relay(path: &str) -> bool {
+    path.starts_with(FLOW_RELAY_PREFIX)
+}
+
 pub fn need(method: &str, path: &str) -> Need {
+<<<<<<< HEAD
     if method == "GET"
         && matches!(
             path,
             LITE_FLOWS_PATH | LITE_FLOWS_HOLDS_PATH | LITE_WORKFLOW_CATALOG_PATH
         )
     {
+=======
+    if is_flow_relay(path) {
+        return Need::Lite;
+    }
+    if method == "GET" && (path == LITE_FLOWS_PATH || path == LITE_FLOWS_HOLDS_PATH) {
+>>>>>>> origin/main
         return Need::Lite;
     }
     if method != "POST" || is_github_app(path) {
@@ -178,6 +196,9 @@ pub enum LiteReason {
     /// The caller chose Lite by path. Hetzner does not serve the path, and a
     /// silent fallback to the full Brain would defeat the choice.
     Chosen,
+    /// The flow-store relay: every status Lite sends is its own answer (a
+    /// `502` there means "object too large", which a cell must not retry).
+    Relay,
 }
 
 /// What to do with Lite's answer.
@@ -204,6 +225,8 @@ pub const LITE_UNAVAILABLE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":
 pub fn after_lite(reason: LiteReason, lite_status: Option<u16>) -> AfterLite {
     match (lite_status, reason) {
         (Some(s), _) if s < 500 => AfterLite::Serve,
+        (Some(_), LiteReason::Relay) => AfterLite::Serve,
+        (None, LiteReason::Relay) => AfterLite::Unavailable,
         (_, LiteReason::FreeTier) => AfterLite::Hetzner,
         (Some(503), LiteReason::LiteToken) => AfterLite::Serve,
         (_, LiteReason::LiteToken) => AfterLite::Unavailable,
@@ -425,6 +448,9 @@ pub enum OnRouterError {
 /// to a single backend, so a `2xx` from the router always means both engines
 /// erased; and a request that chose Lite by path never falls back to Hetzner.
 pub fn on_router_error(path: &str) -> OnRouterError {
+    if is_flow_relay(path) {
+        return OnRouterError::RetryLite;
+    }
     match path {
         ERASE_PATH => OnRouterError::RetryErase,
         LITE_START_PATH
@@ -546,8 +572,17 @@ mod tests {
         assert_eq!(need("POST", LITE_FLOWS_PATH), Need::Nothing);
         assert_eq!(need("GET", LITE_FLOWS_HOLDS_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_FLOWS_HOLDS_PATH), Need::Nothing);
+<<<<<<< HEAD
         assert_eq!(need("GET", LITE_WORKFLOW_CATALOG_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_WORKFLOW_CATALOG_PATH), Need::Nothing);
+=======
+        let relay = format!("{FLOW_RELAY_PREFIX}production/index.json");
+        for m in ["GET", "PUT", "DELETE", "POST", "HEAD"] {
+            assert_eq!(need(m, &relay), Need::Lite, "{m}");
+        }
+        assert_eq!(need("GET", FLOW_RELAY_PREFIX), Need::Lite);
+        assert_eq!(need("GET", "/v1/lite/flow-storeX/a"), Need::Nothing);
+>>>>>>> origin/main
         assert_eq!(need("POST", "/v1/lite/workflows/next-step"), Need::Nothing);
         assert_eq!(need("POST", "/v1/devices/revoke"), Need::Both);
         assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);
@@ -932,9 +967,24 @@ mod tests {
         assert_eq!(on_router_error(LITE_START_PATH), OnRouterError::RetryLite);
         assert_eq!(on_router_error(LITE_FLOWS_PATH), OnRouterError::RetryLite);
         assert_eq!(
+<<<<<<< HEAD
             on_router_error(LITE_WORKFLOW_CATALOG_PATH),
             OnRouterError::RetryLite
         );
+=======
+            on_router_error(&format!("{FLOW_RELAY_PREFIX}production/index.json")),
+            OnRouterError::RetryLite
+        );
+        // The relay's answers are all Lite's own; only no answer is the router's.
+        for s in [200, 401, 404, 502, 503] {
+            assert_eq!(
+                after_lite(LiteReason::Relay, Some(s)),
+                AfterLite::Serve,
+                "{s}"
+            );
+        }
+        assert_eq!(after_lite(LiteReason::Relay, None), AfterLite::Unavailable);
+>>>>>>> origin/main
         assert_eq!(
             on_router_error(LITE_REGISTER_DEVICE_PATH),
             OnRouterError::RetryLite

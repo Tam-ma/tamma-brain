@@ -11,10 +11,11 @@ use worker::{
 };
 
 use crate::{
-    after_lite, logged_erase_body, need, on_router_error, pick_revoke, route_by_tier,
-    route_by_token, settle_erase, AfterLite, EraseOutcome, LiteReason, Need, OnRouterError,
-    RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING,
-    LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
+    after_lite, is_flow_relay, logged_erase_body, need, on_router_error, pick_revoke,
+    route_by_tier, route_by_token, settle_erase, AfterLite, EraseOutcome, LiteReason, Need,
+    OnRouterError, RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY, ERASE_PATH,
+    ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY,
+    REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -55,8 +56,8 @@ async fn to_lite(
     headers: &Headers,
     body: &[u8],
 ) -> Result<Response> {
-    // A GET cannot carry a body, not even an empty one.
-    let body = (method != Method::Get).then_some(body);
+    // A GET or HEAD cannot carry a body, not even an empty one.
+    let body = (method != Method::Get && method != Method::Head).then_some(body);
     env.service(LITE)?
         .fetch_request(rebuild(url, method, headers, body)?)
         .await
@@ -91,9 +92,11 @@ async fn to_hetzner(
         .await
 }
 
+/// An answer the router makes itself: an error or a retry, never cached.
 fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response> {
     let h = Headers::new();
     h.set("content-type", "application/json")?;
+    h.set("cache-control", "no-store")?;
     if let Some(s) = retry_after_s {
         h.set("retry-after", s)?;
     }
@@ -162,6 +165,7 @@ async fn route(
             route_by_tier(headers.get("authorization")?.as_deref()),
             LiteReason::FreeTier,
         ),
+        Need::Lite if is_flow_relay(path) => (Target::Lite, LiteReason::Relay),
         Need::Lite => (Target::Lite, LiteReason::Chosen),
         Need::Both => (Target::Both, LiteReason::FreeTier),
         Need::Nothing => (Target::Hetzner, LiteReason::FreeTier),
@@ -306,6 +310,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
     };
     let n = need(method.as_ref(), &path);
+    if is_flow_relay(&path) && req.url()?.query().is_some() {
+        // Lite sees the path alone; a relay read never carries a query.
+        return json(400, r#"{"code":"BAD_REQUEST"}"#, None);
+    }
     if n == Need::Nothing {
         // Untouched pass-through (body streamed, not buffered).
         return match env.var("UPSTREAM_ORIGIN") {

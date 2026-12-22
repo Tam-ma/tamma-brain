@@ -35,6 +35,11 @@ on:
         required: false
         default: false
         type: boolean
+      rotate_flow_relay_key:
+        description: "Bring in a new flow-store relay key for the cells (production; the old one is dropped once the cells hold the new one)"
+        required: false
+        default: false
+        type: boolean
   workflow_run:
     workflows: ["Release image"]
     types: [completed]
@@ -88,8 +93,9 @@ jobs:
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           INPUT_BRAIN_TAG: ${{ inputs.brain_image_tag || 'latest' }}
           # Each cell pool's image. Unset: the last one with its flows built in.
-          # Later ones need the flow store's three secrets below
-          # (docs/HETZNER-DEPLOYMENT.md, "Cell images and the flow store").
+          # Later ones read the flow store through the Lite Worker's relay, with
+          # a key this job makes and keeps (docs/HETZNER-DEPLOYMENT.md, "Cell
+          # images and the flow store").
           ELSA_TAG_DESKTOP: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_DESKTOP }}
           ELSA_TAG_SAAS: ${{ inputs.elsa_image_tag || vars.TAMMA_ELSA_TAG_SAAS }}
           BOOTSTRAP_HOST: ${{ inputs.bootstrap_host || false }}
@@ -128,8 +134,9 @@ jobs:
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
           GH_APP_SLUG: ${{ vars.GH_APP_SLUG || secrets.GH_APP_SLUG || '' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          FLOWS_STORE_ACCESS_KEY_ID: ${{ secrets.FLOWS_STORE_ACCESS_KEY_ID }}
-          FLOWS_STORE_SECRET_ACCESS_KEY: ${{ secrets.FLOWS_STORE_SECRET_ACCESS_KEY }}
+          # Sets the Lite Worker's FLOW_RELAY_KEYS (the relay key's only writer).
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ROTATE_FLOW_RELAY_KEY: ${{ inputs.rotate_flow_relay_key && '1' || '' }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
           GHCR_PULL_USER: ${{ github.actor }}
         run: |
@@ -180,13 +187,11 @@ jobs:
           fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
-          # Checked here, before the host is touched; written to .env below.
-          CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
+          # Checked here, before the host is touched (tags only: the relay key
+          # comes from the host below); written to .env below.
+          FLOW_RELAY_KEY_ID=r-check FLOW_RELAY_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
+            bash deploy/hetzner/flow-store-env.sh > /dev/null
           HOLDS_ENV="$(bash deploy/hetzner/flow-holds-env.sh "$DEPLOY_ENV")"
-          # With a key that cannot read the store, no cell would start.
-          if grep -q '^FLOWS_[A-Z]*_S3_HOST=.' <<<"$CELL_ENV"; then
-            bash deploy/hetzner/check-flow-store.sh
-          fi
 
           # Ephemeral SSH key + pinned known_hosts (StrictHostKeyChecking=yes).
           SSH_DIR="$(mktemp -d)"
@@ -258,6 +263,53 @@ jobs:
             exit "$LR_STATUS"
           fi
 
+          # The flow-store relay key (deploy/hetzner/flow-relay-keys.sh): kept on
+          # the host, set on the Lite Worker, probed through the relay before
+          # any cell gets it. Production only: staging has no relay. Key
+          # values travel on stdin and through 0600 files, never argv or logs.
+          RELAY_DIR=""
+          if [ "$DEPLOY_ENV" = production ]; then
+            RELAY_DIR="$(mktemp -d)"
+            chmod 700 "$RELAY_DIR"
+            trap 'rm -rf "$SSH_DIR" "$RELAY_DIR"' EXIT
+            state=/opt/tamma-brain/deploy/flow-relay.state
+            ssh_cmd="$(printf '%q ' ssh "${SSH_OPTS[@]}" "$TARGET")"
+            hook() { printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$2" > "$RELAY_DIR/$1"; chmod 700 "$RELAY_DIR/$1"; }
+            # Empty only when there is no state and no cell holds a relay key
+            # (a first deploy); any other read problem stops the deploy.
+            hook read_state "$ssh_cmd 'if [ -e $state ]; then cat $state; elif grep -qE \"^FLOWS_[A-Z]+_RELAY_KEY=.\" /opt/tamma-brain/deploy/.env 2>/dev/null; then echo \"$state is missing but the cells hold a relay key\" >&2; exit 1; fi'"
+            hook save_state "$ssh_cmd 'umask 077 && cat > $state.tmp && mv $state.tmp $state'"
+            hook set_worker "umask 077; f=\"\$(mktemp)\"; trap 'rm -f \"\$f\"' EXIT
+          jq -Rn '{FLOW_RELAY_KEYS: input}' > \"\$f\"
+          npx --yes wrangler@4.169.1 secret bulk \"\$f\" --name tamma-brain-lite > /dev/null"
+            # A pool on a newer image needs the relay; built-in pools do not, and
+            # then Cloudflare trouble must not hold up their deploy (or a rollback).
+            RELAY_NEEDED=""
+            for t in "${ELSA_TAG_DESKTOP:-sha-65fa001}" "${ELSA_TAG_SAAS:-sha-65fa001}"; do
+              if [ "$t" != sha-65fa001 ]; then RELAY_NEEDED=1; fi
+            done
+            wait_s=$([ -n "$RELAY_NEEDED" ] && echo 120 || echo 20)
+            hook probe "python3 -I $(printf '%q' "$PWD/deploy/hetzner/flow-relay-probe.py") https://brain.tamma.dev/v1/lite/flow-store production $wait_s"
+            export RELAY_READ_STATE="$RELAY_DIR/read_state" RELAY_SAVE_STATE="$RELAY_DIR/save_state"
+            export RELAY_SET_WORKER="$RELAY_DIR/set_worker" RELAY_PROBE="$RELAY_DIR/probe"
+            if ! ROTATE="$ROTATE_FLOW_RELAY_KEY" bash deploy/hetzner/flow-relay-keys.sh prepare "$RELAY_DIR/out"; then
+              if [ -n "$RELAY_NEEDED" ]; then exit 1; fi
+              echo "::warning::The relay key step failed; both pools use the built-in image, so the deploy goes on."
+              printf 'RELAY_PROBED=\n' > "$RELAY_DIR/out"
+              RELAY_SKIPPED=1
+            fi
+            FLOW_RELAY_KEY_ID="$(sed -n 's/^FLOW_RELAY_KEY_ID=//p' "$RELAY_DIR/out")"
+            FLOW_RELAY_KEY="$(sed -n 's/^FLOW_RELAY_KEY=//p' "$RELAY_DIR/out")"
+            if [ -n "$FLOW_RELAY_KEY" ]; then echo "::add-mask::$FLOW_RELAY_KEY"; fi
+            export FLOW_RELAY_KEY_ID FLOW_RELAY_KEY
+            if ! grep -q '^RELAY_PROBED=1$' "$RELAY_DIR/out"; then
+              # Only a pool that reads the store needs it; the deploy goes on.
+              unset FLOW_RELAY_KEY_ID FLOW_RELAY_KEY
+              echo "::warning::The flow-store relay did not answer; no cell pool can move off the built-in image."
+            fi
+          fi
+          CELL_ENV="$(bash deploy/hetzner/flow-store-env.sh)"
+
           # Write 0600 .env atomically over SSH stdin (never printed or passed on CLI).
           {
             printf 'TAMMA_BRAIN_IMAGE=ghcr.io/tam-ma/tamma-brain:%s\n' "$BRAIN_TAG"
@@ -323,7 +375,7 @@ jobs:
           FLOWS_ON=()
           FLOWS_OFF=()
           for pool in desktop saas; do
-            if grep -q "^FLOWS_${pool^^}_S3_HOST=." .env; then
+            if grep -q "^FLOWS_${pool^^}_RELAY_HOST=." .env; then
               PROFILES+=(--profile "flows-$pool")
               FLOWS_ON+=("$pool")
             else
@@ -445,3 +497,12 @@ jobs:
             done
           done
           REMOTE_DEPLOY
+
+          # Every cell is healthy with the key: make it current and drop the old.
+          if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ]; then
+            if ! bash deploy/hetzner/flow-relay-keys.sh finish "$RELAY_DIR/out"; then
+              # The cells are fine either way: the Worker still takes both keys.
+              if [ -n "$RELAY_NEEDED" ]; then exit 1; fi
+              echo "::warning::Could not finish the relay key; the next deploy does."
+            fi
+          fi
