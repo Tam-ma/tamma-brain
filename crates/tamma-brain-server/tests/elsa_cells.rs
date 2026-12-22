@@ -6867,3 +6867,340 @@ async fn a_start_declaring_calls_and_fill_passes_it_to_the_cell() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", r.body);
 }
+
+// ── Tamma #805 (engine 10): seats, votes and next_flow ──────────────
+
+/// A review step's `seats` and `pass` reach the client as the cell sent
+/// them. One outside the cell's own shape (`CatalogFlowPolicy.ValidateSeats`
+/// and `StepFor`) is the cell's fault (`502`).
+#[tokio::test]
+async fn seats_and_pass_reach_the_client_within_bounds() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-se", "seat-se", CellPool::Desktop)
+            .await;
+    let panel = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["pass"] == "all")
+        .expect("a panel")
+        .clone();
+    let (owner, t) = (&owner, &t);
+    let send = |step: Value| async move {
+        let step: tamma_brain_protocol::internal::InternalStep =
+            serde_json::from_value(step).expect("step");
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    for good in [panel.clone(), f["steps"][0].clone()] {
+        let r = send(good.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let body = &r.body["decision"]["body"];
+        assert_eq!(body["seats"], good["seats"], "{}", r.body);
+        assert_eq!(body["pass"], good["pass"], "{}", r.body);
+    }
+    // Without them, the step carries neither.
+    let plain = f["decisions"][0]["body"].clone();
+    let r = send(plain).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body = r.body["decision"]["body"].as_object().expect("step");
+    assert!(!body.contains_key("seats") && !body.contains_key("pass"));
+
+    let edits: Vec<(&str, Edit)> = vec![
+        (
+            "seats without pass",
+            Box::new(|s| {
+                s.as_object_mut().expect("step").remove("pass");
+            }),
+        ),
+        (
+            "pass without seats",
+            Box::new(|s| {
+                s.as_object_mut().expect("step").remove("seats");
+            }),
+        ),
+        ("no seats", Box::new(|s| s["seats"] = json!([]))),
+        (
+            "seven seats",
+            Box::new(|s| {
+                s["seats"] = json!([
+                    "reviewer",
+                    "pentester",
+                    "tech_writer",
+                    "ux_designer",
+                    "dba",
+                    "support",
+                    "tester"
+                ])
+            }),
+        ),
+        (
+            "a seat twice",
+            Box::new(|s| s["seats"] = json!(["reviewer", "tester", "reviewer"])),
+        ),
+        (
+            "a legacy role",
+            Box::new(|s| s["seats"] = json!(["reviewer", "planner"])),
+        ),
+        (
+            "not a review",
+            Box::new(|s| {
+                s.as_object_mut().expect("step").remove("review_vote");
+            }),
+        ),
+        (
+            "review_vote false",
+            Box::new(|s| s["review_vote"] = json!(false)),
+        ),
+    ];
+    for (what, edit) in edits {
+        let mut s = panel.clone();
+        edit(&mut s);
+        let r = send(s).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+    }
+}
+
+/// A receipt's `votes` reach the cell unchanged, with the `result` they
+/// come with; a receipt without them carries none. Votes outside the
+/// cell's bounds are refused before the cell with its code, on next-step
+/// and on evaluate; the cell's own refusals reach the client with theirs.
+#[tokio::test]
+async fn receipt_votes_reach_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-vo", "seat-vo", CellPool::Desktop)
+            .await;
+    let voted: Vec<Value> = f["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .filter(|r| r.get("votes").is_some())
+        .cloned()
+        .collect();
+    assert!(voted.len() >= 2);
+    for example in voted.iter().map(Some).chain([None]) {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        if let Some(e) = example {
+            r["votes"] = e["votes"].clone();
+            r["result"] = e["result"].clone();
+        }
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+        let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+        match example {
+            Some(e) => {
+                assert_eq!(hit.body["receipt"]["votes"], e["votes"]);
+                assert_eq!(hit.body["receipt"]["result"], e["result"]);
+            }
+            None => assert!(hit.body["receipt"].get("votes").is_none()),
+        }
+    }
+
+    let votes = |a: i64, r: i64, u: i64| json!({"approved": a, "rejected": r, "undecided": u});
+    let before = (
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        t.desktop[0].hits_on(PATH_EVALUATE).len(),
+    );
+    for (what, bad) in [
+        ("below zero", votes(-1, 0, 0)),
+        ("more than six", votes(4, 2, 1)),
+        (
+            "past the cell's int sum",
+            votes(2_147_483_647, 2_147_483_647, 2),
+        ),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        r["votes"] = bad;
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r.clone())
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_REQUEST,
+            "{what}: {}",
+            next.body
+        );
+        assert_eq!(next.body["message"], "bad request: invalid_votes", "{what}");
+        let eval = owner
+            .post(
+                "/v1/workflows/evaluate",
+                json!({"run_token": cur.run_token, "kind": "gate", "autonomy": "guided",
+                       "receipt": r}),
+            )
+            .await;
+        assert_eq!(
+            eval.status,
+            StatusCode::BAD_REQUEST,
+            "{what}: {}",
+            eval.body
+        );
+        assert_eq!(eval.body["message"], "bad request: invalid_votes", "{what}");
+    }
+    assert_eq!(
+        (
+            t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+            t.desktop[0].hits_on(PATH_EVALUATE).len(),
+        ),
+        before
+    );
+
+    for code in ["unexpected_votes", "invalid_votes"] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        r["votes"] = votes(3, 0, 0);
+        r["result"] = json!("approved");
+        t.desktop[0].fail_next_with_error(400, code);
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_REQUEST,
+            "{code}: {}",
+            next.body
+        );
+        assert_eq!(next.body["message"], format!("bad request: {code}"));
+    }
+}
+
+/// A panel whose votes do not bear out its result fails as `votes_invalid`,
+/// which reaches the client unchanged.
+#[tokio::test]
+async fn votes_invalid_reaches_the_client_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-vi", "seat-vi", CellPool::Desktop)
+            .await;
+    let example = f["escalations"]
+        .as_array()
+        .expect("escalations")
+        .iter()
+        .find(|e| e["reason_code"] == "votes_invalid")
+        .expect("votes_invalid")
+        .clone();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Escalate(
+        serde_json::from_value(example.clone()).expect("escalation"),
+    ));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "escalate", "{}", r.body);
+    assert_eq!(r.body["decision"]["body"], example);
+}
+
+/// `complete`'s `next_flow` reaches the client on the run's summary, as
+/// the cell pinned it; without one there is none. One the cell could not
+/// have made is the cell's fault (`502`), never passed on.
+#[tokio::test]
+async fn complete_offers_the_next_flow_to_the_client() {
+    use tamma_brain_protocol::internal::InternalCompleteBody;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-nf", "seat-nf", CellPool::Desktop)
+            .await;
+    let offer = f["decisions"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .find(|d| d["kind"] == "complete" && d["body"].get("next_flow").is_some())
+        .expect("an offer")["body"]
+        .clone();
+    let (owner, t) = (&owner, &t);
+    let finish = |body: Value| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let body: InternalCompleteBody = serde_json::from_value(body).expect("body");
+        t.desktop[0].next_step_with(InternalCellDecision::Complete(Some(body)));
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let done = finish(offer.clone()).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["decision"]["kind"], "complete", "{}", done.body);
+    let summary = &done.body["decision"]["body"];
+    assert_eq!(summary["next_flow"], offer["next_flow"], "{}", done.body);
+    assert_eq!(summary["outcome"], "succeeded");
+    assert_eq!(summary["stage_id"], offer["stage_id"]);
+
+    let mut plain = offer.clone();
+    plain.as_object_mut().expect("body").remove("next_flow");
+    let done = finish(plain).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(done.body["decision"]["body"].get("next_flow").is_none());
+
+    for (what, next) in [
+        (
+            "an id with capitals",
+            json!({"workflow_id": "Sample", "version": "1.0.0"}),
+        ),
+        (
+            "an id too long",
+            json!({"workflow_id": "a".repeat(65), "version": "1.0.0"}),
+        ),
+        (
+            "a range",
+            json!({"workflow_id": "sample", "version": "^1.0.0"}),
+        ),
+        (
+            "a pre-release",
+            json!({"workflow_id": "sample", "version": "1.0.0-rc1"}),
+        ),
+        (
+            "no version",
+            json!({"workflow_id": "sample", "version": ""}),
+        ),
+    ] {
+        let mut body = offer.clone();
+        body["next_flow"] = next;
+        let r = finish(body).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+    }
+}
+
+/// A start that declares `seats` in the header passes it to the cell; one
+/// that does not gets the cell's `422 client_update_required` as
+/// `PROTOCOL.UPDATE_REQUIRED`, as for `for_each` and `calls_and_fill`.
+#[tokio::test]
+async fn a_start_declaring_seats_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-sc", "seat-sc", CellPool::Desktop)
+            .await;
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each, calls_and_fill, seats",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    let caps: Vec<String> =
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities");
+    assert!(caps.iter().any(|c| c == "seats"), "{caps:?}");
+    t.desktop[0].fail_next_with_error(422, "client_update_required");
+    let r = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", r.body);
+}

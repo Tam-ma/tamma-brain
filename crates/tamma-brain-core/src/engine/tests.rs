@@ -73,6 +73,7 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
         report: None,
     }
 }
@@ -117,6 +118,7 @@ fn failed() -> StepReceipt {
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
         report: None,
     }
 }
@@ -2524,6 +2526,7 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
         report: None,
     };
 
@@ -3116,5 +3119,135 @@ fn every_evaluation_checks_a_receipt_it_is_given() {
             matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
             "{kind:?}: {err:?}"
         );
+    }
+}
+
+/// Tamma #805: the shared receipt check keeps `votes` within the cell's
+/// bounds (`StepVotes.Fits` for the most seats a step has: no count below
+/// zero, at most six in all), with the cell's code. Whether the step has
+/// that many seats is the cell's to judge.
+#[test]
+fn receipt_votes_are_checked_with_the_cells_code() {
+    use tamma_brain_protocol::StepVotes;
+    let code = |approved: i32, rejected: i32, undecided: i32| {
+        let mut r = ok(&[]);
+        r.votes = Some(StepVotes {
+            approved,
+            rejected,
+            undecided,
+        });
+        match validate_receipt(&r) {
+            Err(CoreError::BadRequest(m)) => Some(m),
+            Err(e) => panic!("{e:?}"),
+            Ok(()) => None,
+        }
+    };
+    assert_eq!(code(0, 0, 0), None);
+    assert_eq!(code(2, 3, 1), None);
+    for (a, r, u) in [
+        (-1, 0, 0),
+        (0, 0, -1),
+        (7, 0, 0),
+        (3, 3, 1),
+        (i32::MAX, i32::MAX, 2),
+    ] {
+        assert_eq!(
+            code(a, r, u).as_deref(),
+            Some("invalid_votes"),
+            "{a} {r} {u}"
+        );
+    }
+}
+
+/// Tamma #805: a pack has no step with `seats`, so the pack engine (Lite)
+/// refuses `votes` with the cell's code for such a step
+/// (`unexpected_votes`), on `next-step` and on `evaluate` alike, as it
+/// refuses the other fields only a catalog step asks for. Votes out of the
+/// cell's bounds get `invalid_votes` first, as in the cell's gateway.
+#[test]
+fn pack_runs_refuse_votes_on_advance_and_evaluate_with_the_cells_codes() {
+    use tamma_brain_protocol::{
+        AutonomyLevel, CallStatus, EvaluateKind, FillReasonCode, StepReceiptCall, StepVotes,
+    };
+    let e = engine();
+    type Edit = fn(&mut StepReceipt);
+    let cases: [(Edit, &str); 4] = [
+        (
+            |r| {
+                r.result = Some("approved".into());
+                r.votes = Some(StepVotes {
+                    approved: 2,
+                    rejected: 1,
+                    undecided: 0,
+                });
+            },
+            "unexpected_votes",
+        ),
+        (
+            |r| {
+                r.votes = Some(StepVotes {
+                    approved: -1,
+                    rejected: 0,
+                    undecided: 0,
+                })
+            },
+            "invalid_votes",
+        ),
+        (
+            |r| {
+                r.calls = Some(vec![StepReceiptCall {
+                    id: "call-0".into(),
+                    status: CallStatus::Done,
+                }])
+            },
+            "unexpected_calls",
+        ),
+        (
+            |r| r.reason_code = Some(FillReasonCode::FillTooLong),
+            "invalid_reason_code",
+        ),
+    ];
+    for (edit, code) in cases {
+        let (run, _) = start_with(&e, "sample-main", Some("v2"));
+        let mut r = ok(&[DocumentKind::Plan]);
+        edit(&mut r);
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: r.clone(),
+        };
+        match e.advance(claims.clone(), &req, NOW + 1) {
+            Err(CoreError::BadRequest(m)) => assert_eq!(m, code, "advance"),
+            Err(other) => panic!("advance {code}: {other:?}"),
+            Ok(_) => panic!("advance {code}: taken"),
+        }
+        for kind in [
+            EvaluateKind::Ambiguity,
+            EvaluateKind::PlanCritique,
+            EvaluateKind::Gate,
+        ] {
+            let req = EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind,
+                autonomy: AutonomyLevel::Guided,
+                issue: None,
+                receipt: Some(r.clone()),
+            };
+            match e.evaluate(&claims, &req) {
+                Err(CoreError::BadRequest(m)) => assert_eq!(m, code, "evaluate {kind:?}"),
+                Err(other) => panic!("evaluate {kind:?} {code}: {other:?}"),
+                Ok(_) => panic!("evaluate {kind:?} {code}: taken"),
+            }
+        }
+        // The run did not move: the same step still takes a plain receipt.
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: ok(&[DocumentKind::Plan]),
+        };
+        assert!(e.advance(claims, &req, NOW + 1).is_ok(), "{code}");
     }
 }

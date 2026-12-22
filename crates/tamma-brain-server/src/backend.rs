@@ -565,6 +565,7 @@ struct CompleteParts {
     document: Option<DocumentSummary>,
     assumed: bool,
     next_workflow_id: Option<String>,
+    next_flow: Option<tamma_brain_protocol::NextFlow>,
     fix: Option<DocumentSummary>,
     regression_test: Option<DocumentSummary>,
     coding: Option<serde_json::Map<String, serde_json::Value>>,
@@ -604,7 +605,13 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
     let coding_ok = b.coding.as_ref().map_or(true, |c| {
         serde_json::to_vec(c).is_ok_and(|v| v.len() <= L::MAX_CODING_RESULT_BYTES)
     });
-    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) || !coding_ok {
+    // Tamma #805: a flow id and the `x.y.z` the run pinned, as the cell
+    // makes them.
+    let next_flow_ok = b
+        .next_flow
+        .as_ref()
+        .map_or(true, tamma_brain_protocol::next_flow_ok);
+    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) || !coding_ok || !next_flow_ok {
         return Err(upstream("cell returned an invalid complete body"));
     }
     Ok(CompleteParts {
@@ -612,6 +619,7 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
         document: complete_doc(b.document)?,
         assumed: b.assumed,
         next_workflow_id: b.next_workflow_id,
+        next_flow: b.next_flow,
         fix: complete_doc(b.fix)?,
         regression_test: complete_doc(b.regression_test)?,
         coding: b.coding.map(|c| {
@@ -1059,6 +1067,25 @@ fn local_field_ok(name: &str, v: &serde_json::Value) -> bool {
     })
 }
 
+/// A review's `seats` and `pass` as the cell makes them (Tamma #805,
+/// `CatalogFlowPolicy.ValidateSeats` and `StepFor`): both or neither; 1 to
+/// [`tamma_brain_protocol::MAX_SEATS`] different canonical roles; only on a
+/// review (`review_vote: true`). Which roles sit is the flow's data.
+fn seats_in_bounds(step: &InternalStep) -> bool {
+    match (&step.extras.seats, step.extras.pass) {
+        (None, None) => true,
+        (Some(seats), Some(_)) => {
+            (1..=tamma_brain_protocol::MAX_SEATS).contains(&seats.len())
+                && seats
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| !r.is_legacy() && !seats[..i].contains(r))
+                && step.review_vote == Some(true)
+        }
+        _ => false,
+    }
+}
+
 fn validate_step(step: &InternalStep) -> CoreResult<()> {
     let ok = is_valid_id(&step.stage_id)
         && step.brief.chars().count() <= MAX_BRIEF_CHARS
@@ -1075,6 +1102,7 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
             (1..=tamma_brain_protocol::MAX_AFTER_CALLS).contains(&usize::from(n))
                 && usize::from(n) <= step.exact_calls.len()
         })
+        && seats_in_bounds(step)
         && step.max_retries <= MAX_STEP_RETRIES
         && step.output_schema.as_deref().map_or(true, is_valid_id)
         && step.labels.as_ref().map_or(true, |ls| {
@@ -1644,6 +1672,7 @@ impl ElsaCellBackend {
                     assumed: parts.as_ref().map(|p| p.assumed),
                     stage_id: parts.as_ref().and_then(|p| p.stage_id.clone()),
                     next_workflow_id: parts.as_ref().and_then(|p| p.next_workflow_id.clone()),
+                    next_flow: parts.as_ref().and_then(|p| p.next_flow.clone()),
                     document: parts.as_ref().and_then(|p| p.document.clone()),
                     fix: parts.as_ref().and_then(|p| p.fix.clone()),
                     regression_test: parts.as_ref().and_then(|p| p.regression_test.clone()),
@@ -1671,6 +1700,7 @@ impl ElsaCellBackend {
                     fix: None,
                     regression_test: None,
                     stage_id: None,
+                    next_flow: None,
                     assumed: None,
                     document: None,
                     next_workflow_id: None,

@@ -266,6 +266,40 @@ them, `400` with the cell's code for a client value outside them):
   (`unexpected_reason_code`). Lite runs flows with children only on protocol v1, which has no
   `not_delivered`, so the child refusal rule does not arise there.
 
+**Seats and the next flow (Tamma #805, engine 10).** Optional fields that pass through
+unchanged within the cell's own bounds, as above (`502` for a cell answer outside them, `400`
+with the cell's code for a client value outside them):
+
+* On a review step (`review_vote: true`): `seats`, 1 to 6 different canonical roles, and
+  `pass`, `majority` or `all`, always together. The client runs the review once per role, each
+  on its own, and sends one receipt. Which roles sit is the flow's data; the gateway checks
+  only the shape. A step with one and not the other, no seats or more than six, a role twice,
+  a legacy role, or seats on a step that is not a review is `502`.
+* On a receipt: `votes {approved, rejected, undecided}`, all three, whole numbers the cell
+  reads as 32-bit integers, sent with `result` (`approved` or `rejected`). The shared receipt
+  check refuses a count below zero or more than six in all with `400 invalid_votes`, on
+  next-step and on evaluate; the cell checks them against the step's own seats
+  (`invalid_votes`) and refuses them on a step without seats (`unexpected_votes`). Both codes
+  reach the client unchanged. `majority` is more than half of all seats, not of the votes
+  cast; the cell decides, and a `result` the votes do not bear out fails the stage as
+  `votes_invalid`, which reaches the client as an escalation's or a wait's `reason_code`.
+* On `complete`: `body.next_flow {workflow_id, version}`, a flow the client may offer the
+  person next, on the version the run pinned at its start (a flow id of at most 64
+  characters and an exact `x.y.z`, as the cell makes them; anything else is `502`). It reaches
+  the client as the run summary's `next_flow`; without one there is none. Nothing starts it:
+  the client may offer it, and a start takes the newest version, so the version is
+  information. It is not `next_workflow_id`, which a client may act on by itself. Only a
+  `v2` run gets the complete body, as for the other body fields.
+* A flow with seats, or one it starts, needs the start capability `seats`, which a client can
+  declare in the header; without it the cell answers `422 client_update_required`
+  (`PROTOCOL.UPDATE_REQUIRED`). `next_flow` needs no capability: an older client only misses
+  the offer.
+* Lite's pack engine has no review with seats, no capability check to make and no next flow.
+  It refuses `votes` with the cell's code for a step without seats (`unexpected_votes`, after
+  the shared bounds check), on next-step and on evaluate alike. Evaluate now refuses a
+  receipt's `calls` (`unexpected_calls`) and `reason_code` (`invalid_reason_code`) there too,
+  as next-step does.
+
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
 object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and
 `invalid_json` when the check cannot read it to its end (a part it did not read could still

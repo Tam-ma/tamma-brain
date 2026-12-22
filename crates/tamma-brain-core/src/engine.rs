@@ -224,7 +224,32 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_CALLS));
     }
+    // Tamma #805: no count below zero, at most six seats in all.
+    if r.votes
+        .as_ref()
+        .is_some_and(|v| !tamma_brain_protocol::votes_ok(v))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_VOTES));
+    }
     Ok(())
+}
+
+/// A pack has no step with a text to fill, calls after its turn (Tamma
+/// #803) or seats (Tamma #805), so the pack engine refuses what a client
+/// sends for them with the cell's codes for such a step (a pack flow is
+/// not a catalog flow), never takes them silently. The same on every path
+/// that reads a receipt.
+fn refuse_catalog_only_fields(r: &StepReceipt) -> CoreResult<()> {
+    let code = if r.reason_code.is_some() {
+        tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE
+    } else if r.calls.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS
+    } else if r.votes.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_VOTES
+    } else {
+        return Ok(());
+    };
+    Err(CoreError::BadRequest(code.into()))
 }
 
 /// Receipt `notes` code of a deliver step whose done checks (acceptance criteria evidence,
@@ -678,19 +703,7 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
-        // Tamma #803: no pack step has a text to fill or calls after its
-        // turn, so these are refused with the cell's codes for such a run
-        // (a pack flow is not a catalog flow), never taken silently.
-        if req.receipt.reason_code.is_some() {
-            return Err(CoreError::BadRequest(
-                tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE.into(),
-            ));
-        }
-        if req.receipt.calls.is_some() {
-            return Err(CoreError::BadRequest(
-                tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS.into(),
-            ));
-        }
+        refuse_catalog_only_fields(&req.receipt)?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
 
@@ -1191,6 +1204,8 @@ impl Engine {
                 fix: None,
                 regression_test: None,
                 stage_id: None,
+                // A pack offers no next flow (Tamma #805).
+                next_flow: None,
                 assumed: None,
                 document: None,
                 next_workflow_id: None,
@@ -1456,9 +1471,11 @@ impl Engine {
             &claims.workflow_id,
             &claims.workflow_version,
         )?;
-        // Any receipt given is checked, whatever the kind reads.
+        // Any receipt given is checked, whatever the kind reads, and refused
+        // as on next-step.
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
+            refuse_catalog_only_fields(r)?;
         }
         let g = &wf.gates;
         let need_receipt = || {

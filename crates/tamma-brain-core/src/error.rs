@@ -67,8 +67,8 @@ pub enum CoreError {
     UnsupportedInPool,
     /// The cell refused the start with `422 client_update_required`: the
     /// flow, or a child flow it pins, uses a feature the client did not
-    /// declare (`for_each`, Tamma #799; `calls_and_fill`, Tamma #803). The
-    /// message starts with the cell's code.
+    /// declare (`for_each`, Tamma #799; `calls_and_fill`, Tamma #803;
+    /// `seats`, Tamma #805). The message starts with the cell's code.
     #[error("client_update_required: this workflow needs a newer client; update the client")]
     CellClientUpdateRequired,
     #[error("workflow cell unavailable")]

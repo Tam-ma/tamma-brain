@@ -846,6 +846,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     fix: None,
                     regression_test: None,
@@ -915,6 +916,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     stage_id: Some("complete".into()),
                     document: Some(doc(DocumentKind::Summary, 2210)),
@@ -932,6 +934,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     stage_id: None,
                     document: None,
@@ -993,6 +996,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     stage_id: Some("complete".into()),
                     document: None,
                     assumed: false,
