@@ -302,6 +302,21 @@ impl SeatStorage for SqlSeatStorage {
         }
     }
 
+    fn run_prompts_get(&self, run_id: &str) -> Result<Option<String>, StorageError> {
+        self.first::<One<String>>(
+            "SELECT pins AS v FROM run_prompts WHERE run_id = ?",
+            vec![s(run_id)],
+        )
+        .map(|r| r.map(|r| r.v))
+        .map_err(|()| StorageError)
+    }
+    fn run_prompts_put(&self, run_id: &str, pins: &str, now_ms: u64) -> bool {
+        self.exec(
+            "INSERT OR REPLACE INTO run_prompts (run_id, pins, at) VALUES (?, ?, ?)",
+            vec![s(run_id), s(pins), num(now_ms)],
+        )
+    }
+
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         self.first::<One<String>>("SELECT v FROM meta WHERE k = ?", vec![s(key)])
             .map(|r| r.map(|r| r.v))
@@ -337,6 +352,7 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM runs", vec![])
             && self.exec("DELETE FROM run_starts", vec![])
             && self.exec("DELETE FROM run_event_seq", vec![])
+            && self.exec("DELETE FROM run_prompts", vec![])
             && self.exec("DELETE FROM dpop", vec![])
             && self.exec(
                 // Keep the seat binding and a readable erase time; a corrupt
@@ -387,6 +403,10 @@ impl SeatStorage for SqlSeatStorage {
                 vec![],
             )
             & self.exec("DELETE FROM run_event_seq WHERE at <= ?", vec![cut(r.hwm_ms)])
+            & self.exec(
+                "DELETE FROM run_prompts WHERE at <= ?",
+                vec![cut(r.run_max_age_ms)],
+            )
     }
 
     fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError> {
@@ -396,13 +416,15 @@ impl SeatStorage for SqlSeatStorage {
                  FROM runs r LEFT JOIN run_starts s ON s.run_id = r.run_id \
                UNION ALL SELECT at + ? AS e FROM hwm \
                UNION ALL SELECT at + ? AS e FROM run_event_seq \
-               UNION ALL SELECT at + ? AS e FROM idem)",
+               UNION ALL SELECT at + ? AS e FROM idem \
+               UNION ALL SELECT at + ? AS e FROM run_prompts)",
             vec![
                 num(r.run_idle_ms),
                 num(r.run_max_age_ms),
                 num(r.hwm_ms),
                 num(r.hwm_ms),
                 num(r.idem_ttl_ms),
+                num(r.run_max_age_ms),
             ],
         )
         .map(|row| row.and_then(|o| o.v).map(|v| v as u64))

@@ -202,6 +202,53 @@ stops, and a read-only step goes on with a note. Gateways before 0.5.1 named
 later stages on the first round too, so a playbook that reads a later stage
 needs `"gateway": ">=0.5.1"`.
 
+## Stage prompts
+
+A stage can name a prompt from the flow store:
+
+```json
+{"stage_id": "review", "prompt": {"role": "reviewer", "action": "threat-model"}, ...}
+```
+
+Each name is 1 to 64 of `a-z 0-9 - _`; the action is never `_system`, and a
+fan-out stage names none. The step's directive then carries `prompt.parts`, in
+order: the role's own text (`reviewer/_system`), the action's text
+(`reviewer/threat-model`), and the stage's compiled brief as it goes out
+(`compiled_brief` itself is unchanged). `{{…}}` placeholders go out unfilled:
+the client fills them. A stage without a prompt sends no `prompt`.
+
+The texts come from the signed index's optional `prompts`, by `<role>/<action>`:
+
+```json
+"prompts": {"reviewer/_system": {"path": "prompts/reviewer/_system/<sha256>.md",
+  "sha256": "<sha256>", "size": 812, "version": 3, "variables": ["role"]}}
+```
+
+`path` is under the channel's folder and is exactly
+`prompts/<role>/<action>/<sha256>.md`; a file is at most 64 KiB, and `size` and
+`sha256` cover its bytes, front matter included. An object never changes nor
+goes once listed. What a step is sent of a file: its `---` front matter
+dropped, everything from the first line that is exactly
+`## Standalone input and reply` cut, and the end trimmed. Nothing left counts
+as missing.
+
+A run pins the hash of every prompt it, or any child it can spawn, names when
+it starts (in the seat's storage, until the run's maximum age); every later
+step, a resume and each child's steps read exactly those objects, whatever the
+index lists by then. A pinned object that cannot be read holds the step
+(`503`, retry). A flow whose prompt the index does not list, or whose file
+cannot be read, is not its file or has nothing to send, is listed as
+unavailable and its start refused (`409 WORKFLOW.NOT_AVAILABLE`, neutral
+words); so is a step whose parts would pass 8 parts, 64 KiB a text or 128 KiB
+in all: a prompt is never cut. Lite starts such a flow only for a client that
+declares `stage_prompts` (`426` otherwise; the catalog leaves it out). On a
+step with a prompt, a `failed` receipt may carry `reason_code:
+"prompt.template_invalid"`, and counts as a failed step. Neither the texts
+nor the names are logged.
+
+The field is engine 6 (`field:StageDef.prompt`), so a playbook that uses it
+needs `"requires": {"engine": ">=6", "gateway": ">=0.6.0"}`.
+
 ## Running a playbook locally
 
 `tamma-brain-flows run` does a dry run, a scripted run or a replay on a local

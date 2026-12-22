@@ -30,8 +30,8 @@ use tamma_brain_lite::{
 };
 use tamma_brain_protocol::{
     CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES,
-    CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, LITE_START_PATH,
-    LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION_HEADER,
+    CAPABILITY_STAGE_PROMPTS, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
+    LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION_HEADER,
 };
 
 pub const ISSUER: &str = "tamma-desktop-id";
@@ -597,14 +597,14 @@ impl<'a> Seat<'a> {
     }
 
     /// A request as a current client sends it: starts declare
-    /// `optional_max_turns` (Tamma Desktop 0.1.67 and later) and
-    /// `reads_stages`.
+    /// `optional_max_turns` (Tamma Desktop 0.1.67 and later),
+    /// `reads_stages` and `stage_prompts`.
     pub fn request(&self, path: &str, body: &Value) -> LiteRequest {
         let mut req = self.request_as_old_client(path, body);
         if path == "/v1/workflows/start" || path == LITE_START_PATH {
             req.headers.push((
                 CLIENT_CAPABILITIES_HEADER.into(),
-                format!("{CAPABILITY_OPTIONAL_MAX_TURNS},{CAPABILITY_READS_STAGES}"),
+                format!("{CAPABILITY_OPTIONAL_MAX_TURNS},{CAPABILITY_READS_STAGES},{CAPABILITY_STAGE_PROMPTS}"),
             ));
         }
         req
@@ -657,7 +657,7 @@ impl<'a> Seat<'a> {
             (DPOP_HEADER.to_string(), proof),
             (
                 CLIENT_CAPABILITIES_HEADER.to_string(),
-                format!("{CAPABILITY_OPTIONAL_MAX_TURNS},{CAPABILITY_READS_STAGES}"),
+                format!("{CAPABILITY_OPTIONAL_MAX_TURNS},{CAPABILITY_READS_STAGES},{CAPABILITY_STAGE_PROMPTS}"),
             ),
         ];
         if let Some(p) = protocol {

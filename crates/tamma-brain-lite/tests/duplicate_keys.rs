@@ -120,7 +120,7 @@ fn early_readers_refuse_a_repeated_key_too() {
             &t.fixture.settings,
         )
     };
-    assert!(matches!(need(&good), Need::Run(_)));
+    assert!(matches!(need(&good), Need::Run(..)));
     assert!(matches!(need(&twice), Need::Nothing));
 }
 

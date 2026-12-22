@@ -10,6 +10,11 @@
 //!   and one that was not starts nothing of that pack.
 //! * When the index cannot be read or trusted, the last good one stays.
 //! * What failed is tried again after a few seconds, not at every request.
+//! * Stage prompts (engine 6): a new run starts with the texts the trusted
+//!   index lists, and pins their hashes in the seat's storage; every later
+//!   step of the run, and of each child it spawns, reads exactly those
+//!   objects. A flow whose prompt cannot be read is not offered. Neither a
+//!   prompt's text nor its name is ever logged.
 
 use std::{
     cell::{Cell, RefCell},
@@ -24,10 +29,12 @@ use tamma_brain_core::{
     catalog::ENGINE_VERSION,
     engine::Engine,
     flow_store::{
-        verify_index, IndexedVersion, Seen, Trusted, INDEX_FILE, MAX_INDEX_BYTES, MAX_VERSION_BYTES,
+        check_prompt, prompt_path, verify_index, IndexedVersion, Seen, Trusted, INDEX_FILE,
+        MAX_INDEX_BYTES, MAX_PROMPT_BYTES, MAX_VERSION_BYTES,
     },
     pack::{CompiledPack, PlaybookRegistry},
     requires::GATEWAY_VERSION,
+    stage_prompt::{method_text, PromptTexts},
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{LITE_FLOWS_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH};
@@ -67,8 +74,9 @@ pub enum Need {
     Nothing,
     /// The versions new runs start on.
     NewRun,
-    /// The version a run is pinned to, `pack_id@version`.
-    Run(String),
+    /// The version a run is pinned to, `pack_id@version`, and the run's id,
+    /// for the stage prompts it pinned.
+    Run(String, String),
 }
 
 impl Need {
@@ -96,7 +104,9 @@ impl Need {
                     let codec = settings.token_codec().ok()?;
                     codec.open_unchecked_expiry(&b.run_token).ok()
                 });
-                claims.map_or(Self::Nothing, |c| Self::Run(c.pack_version))
+                claims.map_or(Self::Nothing, |c| {
+                    Self::Run(c.pack_version, c.run_id.to_string())
+                })
             }
             _ => Self::Nothing,
         }
@@ -111,6 +121,9 @@ pub struct LitePacks {
     /// `(pack_id, workflow_id)` that the trusted index turns off for new
     /// runs (`workflows.<id>.enabled: false`).
     pub disabled: BTreeSet<(String, String)>,
+    /// The hash of each stage prompt the engine's texts are, by index key:
+    /// what a new run pins.
+    pub prompt_pins: Arc<BTreeMap<String, String>>,
 }
 
 impl LitePacks {
@@ -119,6 +132,52 @@ impl LitePacks {
         self.disabled
             .contains(&(pack_id.to_string(), workflow_id.to_string()))
     }
+
+    /// What a new run of `workflow_id` in `pack` pins: the hash of every
+    /// prompt it can need, as [`encode_pins`] writes them. `None` when it
+    /// needs none; an error when one is not here (never started then).
+    pub fn pins_for(&self, pack: &CompiledPack, workflow_id: &str) -> CoreResult<Option<String>> {
+        let keys = pack.prompts_from(workflow_id);
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let pins = keys
+            .into_iter()
+            .map(|k| {
+                let sha = self.prompt_pins.get(&k).cloned();
+                sha.map(|sha| (k, sha))
+                    .ok_or_else(tamma_brain_core::stage_prompt::unavailable)
+            })
+            .collect::<CoreResult<BTreeMap<_, _>>>()?;
+        Ok(Some(encode_pins(&pins)))
+    }
+}
+
+/// A run's pins as its storage keeps them: a JSON object of hashes by key.
+pub fn encode_pins(pins: &BTreeMap<String, String>) -> String {
+    serde_json::to_string(pins).unwrap_or_default()
+}
+
+/// [`encode_pins`] read back: `None` when it is not what that writes.
+pub fn decode_pins(stored: &str) -> Option<BTreeMap<String, String>> {
+    let pins: BTreeMap<String, String> = serde_json::from_str(stored).ok()?;
+    let ok = pins.iter().all(|(k, sha)| {
+        k.split_once('/').is_some_and(|(r, a)| {
+            tamma_brain_protocol::prompt_name_ok(r) && tamma_brain_protocol::prompt_name_ok(a)
+        }) && tamma_brain_core::util::is_hex_sha256(sha)
+    });
+    ok.then_some(pins)
+}
+
+/// The stage prompts of the trusted index that the active packs name.
+#[derive(Clone, Default)]
+struct CurrentPrompts {
+    /// The index they were read from.
+    index: String,
+    texts: Arc<PromptTexts>,
+    pins: Arc<BTreeMap<String, String>>,
+    /// One could not be read: read the set again at the next request.
+    incomplete: bool,
 }
 
 /// A listed version, read and checked.
@@ -171,6 +230,10 @@ pub struct PackCache {
     failed: RefCell<HashMap<String, u64>>,
     chosen: RefCell<Option<Chosen>>,
     built: RefCell<Option<Rc<LitePacks>>>,
+    /// Prompt texts by the hash of their file, cut ([`method_text`]);
+    /// `None` when nothing was left. An entry is always good.
+    prompt_objects: RefCell<HashMap<String, Option<Arc<str>>>>,
+    current_prompts: RefCell<Option<CurrentPrompts>>,
 }
 
 impl PackCache {
@@ -195,16 +258,146 @@ impl PackCache {
             };
             let trusted = self.index(&from).await?;
             match need {
-                Need::Run(tag) => {
+                Need::Run(tag, run_id) => {
                     // Not listed: the seat service says that it is not there.
                     if let Some(v) = trusted.index.find(tag) {
                         self.load(&from, tag, v).await.ok_or(UNAVAILABLE)?;
                     }
+                    let pinned = self.pinned(&from, run_id).await?;
+                    let base = self.engine(settings, now)?;
+                    // Exactly what the run pinned, never the index's.
+                    return Ok(Rc::new(LitePacks {
+                        engine: base.engine.with_prompts(pinned),
+                        incomplete: base.incomplete,
+                        disabled: base.disabled.clone(),
+                        prompt_pins: Arc::default(),
+                    }));
                 }
-                _ => self.choose(&from, trusted).await?,
+                _ => {
+                    self.choose(&from, trusted.clone()).await?;
+                    self.current(&from, &trusted).await;
+                }
             }
         }
         self.engine(settings, now)
+    }
+
+    /// The text of the prompt file at `path` with hash `sha256` (and `size`,
+    /// when the index says it), read once per hash. `Err` when it cannot be
+    /// read now; `Ok(None)` when nothing is left of it to send.
+    async fn prompt<R: StoreReader>(
+        &self,
+        from: &Source<'_, R>,
+        path: &str,
+        sha256: &str,
+        size: Option<u64>,
+    ) -> Result<Option<Arc<str>>, ()> {
+        if let Some(t) = self.prompt_objects.borrow().get(sha256) {
+            return Ok(t.clone());
+        }
+        let path = from.path(path);
+        if self.waits(&path, from.now) {
+            return Err(());
+        }
+        let read = from.reader.get(&path, MAX_PROMPT_BYTES).await;
+        let checked = match read {
+            Ok(Some(bytes)) => check_prompt(&bytes, sha256, size).map(|()| bytes),
+            Ok(None) | Err(_) => Err(String::new()),
+        };
+        let Ok(bytes) = checked else {
+            // A fixed line: the path names the prompt.
+            (from.log)("a stage prompt could not be read");
+            self.failed.borrow_mut().insert(path, from.now + RETRY_MS);
+            return Err(());
+        };
+        let text: Option<Arc<str>> = method_text(&bytes).map(Arc::from);
+        if text.is_none() {
+            (from.log)("a stage prompt has no text to send");
+        }
+        let mut objects = self.prompt_objects.borrow_mut();
+        Ok(objects.entry(sha256.to_string()).or_insert(text).clone())
+    }
+
+    /// The texts a run pinned, read from the objects by their hashes.
+    async fn pinned<R: StoreReader>(
+        &self,
+        from: &Source<'_, R>,
+        run_id: &str,
+    ) -> CoreResult<Arc<PromptTexts>> {
+        let stored = from.store.run_prompts_get(run_id);
+        let Some(stored) = stored.map_err(|_| UNAVAILABLE)? else {
+            return Ok(Arc::default());
+        };
+        let Some(pins) = decode_pins(&stored) else {
+            (from.log)("a run's stage prompt pins are unreadable");
+            return Err(UNAVAILABLE);
+        };
+        let mut texts = PromptTexts::default();
+        for (key, sha) in pins {
+            let path = prompt_path(&key, &sha);
+            // Unreadable: the step waits, as for a pack version.
+            if let Some(t) = self
+                .prompt(from, &path, &sha, None)
+                .await
+                .map_err(|()| UNAVAILABLE)?
+            {
+                texts.insert(key, t);
+            }
+        }
+        Ok(Arc::new(texts))
+    }
+
+    /// Read the prompts the active packs name from `trusted`, once for
+    /// each index, and again while one could not be read. A prompt that is
+    /// not listed, cannot be read or has nothing left is left out: the
+    /// flows that need it are not offered.
+    async fn current<R: StoreReader>(&self, from: &Source<'_, R>, trusted: &Trusted) {
+        let done = |c: &CurrentPrompts| c.index == trusted.sha256 && !c.incomplete;
+        if self.current_prompts.borrow().as_ref().is_some_and(done) {
+            return;
+        }
+        let active = self.chosen.borrow().clone().unwrap_or_default().active;
+        let mut keys = BTreeSet::new();
+        for ((tag, _), l) in &*self.loaded.borrow() {
+            if let (Loaded::Runs(p), true) = (l, active.contains(tag)) {
+                for w in p.workflows.keys() {
+                    keys.extend(p.prompts_from(w));
+                }
+            }
+        }
+        let mut out = CurrentPrompts {
+            index: trusted.sha256.clone(),
+            ..CurrentPrompts::default()
+        };
+        let (mut texts, mut pins) = (PromptTexts::default(), BTreeMap::new());
+        for key in keys {
+            let Some(entry) = trusted.index.prompts.get(&key) else {
+                continue;
+            };
+            match self
+                .prompt(from, &entry.path, &entry.sha256, Some(entry.size))
+                .await
+            {
+                Ok(Some(t)) => {
+                    texts.insert(key.clone(), t);
+                    pins.insert(key, entry.sha256.clone());
+                }
+                Ok(None) => {}
+                Err(()) => out.incomplete = true,
+            }
+        }
+        out.texts = Arc::new(texts);
+        out.pins = Arc::new(pins);
+        // Another request may have read a newer index's meanwhile.
+        let newest = self.trusted.borrow().as_ref().map(|t| t.sha256.clone());
+        if newest.as_deref() != Some(trusted.sha256.as_str()) {
+            return;
+        }
+        let same = |c: &CurrentPrompts| (&c.index, &c.pins) == (&out.index, &out.pins);
+        if !self.current_prompts.borrow().as_ref().is_some_and(same) {
+            *self.built.borrow_mut() = None;
+        }
+        *self.current_prompts.borrow_mut() = Some(out);
     }
 
     /// Whether `path` failed a moment ago.
@@ -397,12 +590,21 @@ impl PackCache {
         active.sort_by(|a, b| a.pack_id.cmp(&b.pack_id));
         let registry =
             PlaybookRegistry::with_unrunnable(active, pinned, waits, chosen.waiting, now);
+        // Only the trusted index's: an older set offers nothing.
+        let prompts = self
+            .current_prompts
+            .borrow()
+            .clone()
+            .filter(|c| trusted.as_ref().is_some_and(|t| t.sha256 == c.index))
+            .unwrap_or_default();
         let built = Rc::new(LitePacks {
             engine: Engine::new(
                 Arc::new(registry),
                 settings.token_codec().map_err(CoreError::Internal)?,
                 settings.watermarker().map_err(CoreError::Internal)?,
-            ),
+            )
+            .with_prompts(prompts.texts),
+            prompt_pins: prompts.pins,
             incomplete: chosen.incomplete,
             disabled: trusted
                 .as_ref()

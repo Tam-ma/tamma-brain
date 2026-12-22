@@ -65,6 +65,15 @@ impl SeatStorage for Failing {
         }
         self.m.idem_get(k)
     }
+    fn run_prompts_get(&self, r: &str) -> Result<Option<String>, StorageError> {
+        if self.failing() {
+            return Err(StorageError);
+        }
+        self.m.run_prompts_get(r)
+    }
+    fn run_prompts_put(&self, r: &str, p: &str, n: u64) -> bool {
+        self.m.run_prompts_put(r, p, n)
+    }
     fn idem_put(&self, k: &str, r: IdemRow) -> bool {
         self.m.idem_put(k, r)
     }

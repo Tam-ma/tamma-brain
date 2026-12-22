@@ -127,7 +127,7 @@ pub fn check(dir: &Path, channel: &str, keys: &str) -> Result<Checked, String> {
     let mut ok = get(&Need::NewRun);
     for (id, f) in &index.flows {
         for v in f.versions.keys() {
-            ok &= get(&Need::Run(format!("{id}@{v}")));
+            ok &= get(&Need::Run(format!("{id}@{v}"), String::new()));
         }
     }
     let problems = cache.problems();

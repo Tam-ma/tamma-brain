@@ -2287,6 +2287,7 @@ fn finalize_keeps_flow_limits_and_refuses_unlimited_turns_for_old_runs() {
         labels: None,
         reads_stages: &[],
         extras: &crate::engine::NO_EXTRAS,
+        prompt_head: Vec::new(),
     };
     let limited = [turn(Some(7))];
     let unlimited = [turn(Some(7)), turn(None)];
@@ -2864,6 +2865,7 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         labels: None,
         reads_stages: reads,
         extras: &crate::engine::NO_EXTRAS,
+        prompt_head: Vec::new(),
     };
     static ONE: std::sync::LazyLock<Vec<String>> =
         std::sync::LazyLock::new(|| vec!["outline".to_string()]);
@@ -3346,5 +3348,338 @@ fn receipt_targets_are_checked_with_the_cells_code() {
     }
     for n in [-1, 1_000_001, i32::MAX, i32::MIN] {
         assert_eq!(code(n).as_deref(), Some("invalid_targets"), "{n}");
+    }
+}
+
+/// `sample@1.1.1` whose `build` stage names the made-up prompt
+/// `builder/patch`, in an engine with no prompt texts.
+fn prompt_engine() -> Engine {
+    let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        if w["workflow_id"] != "sample-main" {
+            continue;
+        }
+        for st in w["stages"].as_array_mut().expect("stages") {
+            if st["stage_id"] == "build" {
+                st["prompt"] = serde_json::json!({"role": "builder", "action": "patch"});
+            }
+        }
+    }
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
+    Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    )
+}
+
+fn prompt_texts(role: &str, action: &str) -> Arc<crate::stage_prompt::PromptTexts> {
+    let mut t = crate::stage_prompt::PromptTexts::default();
+    t.insert("builder/_system".into(), role.into());
+    t.insert("builder/patch".into(), action.into());
+    Arc::new(t)
+}
+
+fn prompt_start(e: &Engine, caps: &[&str]) -> CoreResult<(Run, StartRunResponse)> {
+    let req = StartRunRequest {
+        capabilities: Some(caps.iter().map(|c| c.to_string()).collect()),
+        run_context: None,
+        workflow_id: "sample-main".into(),
+        issue: issue(),
+        client_request_id: None,
+        protocol_version: Some("v2".into()),
+        inputs: None,
+    };
+    let resp = e.start_run(&auth(), &req, NOW)?;
+    let run = Run {
+        sealed: resp.run_token.clone(),
+        seq: resp.directive.step_seq,
+        stage: resp.directive.stage_id.clone(),
+    };
+    Ok((run, resp))
+}
+
+const PROMPT_CAPS: &[&str] = &["optional_max_turns", "stage_prompts"];
+
+/// Engine 6: a stage that names a prompt sends, in order, the role's text,
+/// the action's text and the stage's compiled brief as it goes out, with
+/// their placeholders unfilled; the brief itself stays as it was. A stage
+/// that names none sends no `prompt`.
+#[test]
+fn a_stage_prompt_goes_out_as_role_action_then_step() {
+    let e = prompt_engine().with_prompts(prompt_texts(
+        "You are {{role}}.",
+        "Patch it per {{conventions}} and {{other}}.",
+    ));
+    let (mut run, resp) = prompt_start(&e, PROMPT_CAPS).expect("start");
+    assert_eq!(resp.directive.stage_id, "outline");
+    assert!(resp.directive.extras.prompt.is_none());
+    let wire = serde_json::to_value(&resp.directive).expect("ser");
+    assert!(wire.get("prompt").is_none(), "{wire}");
+
+    let Decision::Execute(dir) = step(&e, &mut run, ok(&[DocumentKind::Plan])) else {
+        panic!("expected build");
+    };
+    assert_eq!(dir.stage_id, "build");
+    let prompt = dir.extras.prompt.clone().expect("prompt");
+    assert_eq!(
+        prompt.parts,
+        vec![
+            tamma_brain_protocol::PromptPart::Role {
+                role: "builder".into(),
+                text: "You are {{role}}.".into(),
+            },
+            tamma_brain_protocol::PromptPart::Action {
+                role: "builder".into(),
+                action: "patch".into(),
+                text: "Patch it per {{conventions}} and {{other}}.".into(),
+            },
+            tamma_brain_protocol::PromptPart::Step {
+                text: dir.compiled_brief.clone(),
+            },
+        ]
+    );
+    assert!(prompt.is_valid());
+    // The brief is the one a stage without a prompt gets: the same pack
+    // without the prompt.
+    let plain = engine();
+    let (mut other, _) = start_with(&plain, "sample-main", Some("v2"));
+    let Decision::Execute(plain_dir) = step(&plain, &mut other, ok(&[DocumentKind::Plan])) else {
+        panic!("expected build");
+    };
+    let strip = |b: &str| b.split("## Working agreements").next().map(str::to_string);
+    assert_eq!(strip(&dir.compiled_brief), strip(&plain_dir.compiled_brief));
+    assert!(plain_dir.extras.prompt.is_none());
+    // On the wire, next to the brief.
+    let wire = serde_json::to_value(&dir).expect("ser");
+    assert_eq!(wire["prompt"]["parts"][0]["source"], "role");
+    assert_eq!(wire["prompt"]["parts"][1]["source"], "action");
+    assert_eq!(wire["prompt"]["parts"][2]["source"], "step");
+    assert_eq!(wire["prompt"]["parts"][2]["text"], wire["compiled_brief"]);
+    // The prompt is in the directive hash.
+    let other_text = prompt_engine().with_prompts(prompt_texts("You are {{role}}.", "Other."));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let wf = e
+        .registry()
+        .resolve_pinned(
+            &claims.pack_version,
+            "sample-main",
+            &claims.workflow_version,
+        )
+        .expect("pinned")
+        .1;
+    let stage = &wf.stages[claims.stage_idx as usize];
+    let head = |e: &Engine| e.prompts().head_for(stage).expect("head");
+    let wm = Watermarker::generate();
+    let parts = |head| crate::engine::DirectiveParts {
+        step_id: "s-1".into(),
+        stage_id: "build",
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        brief: "build".into(),
+        acceptance_checks: &[],
+        exact_calls: &[],
+        max_retries: 1,
+        pack_version: "sample@1.1.1",
+        workflow_version: "1.0.0",
+        output_schema: None,
+        review_vote: None,
+        labels: None,
+        reads_stages: &[],
+        extras: &crate::engine::NO_EXTRAS,
+        prompt_head: head,
+    };
+    let a = crate::engine::finalize_directive(&wm, &claims, parts(head(&e)), NOW).expect("a");
+    let b =
+        crate::engine::finalize_directive(&wm, &claims, parts(head(&other_text)), NOW).expect("b");
+    let none =
+        crate::engine::finalize_directive(&wm, &claims, parts(Vec::new()), NOW).expect("none");
+    assert_ne!(a.directive_hash, b.directive_hash);
+    assert_ne!(a.directive_hash, none.directive_hash);
+    assert_eq!(a.compiled_brief, none.compiled_brief);
+}
+
+/// A flow with stage prompts starts only for a client that declares
+/// `stage_prompts` (426 otherwise), and only while every text it can need
+/// is here; a flow without prompts starts as before.
+#[test]
+fn a_flow_with_prompts_needs_the_capability_and_its_texts() {
+    let bare = prompt_engine();
+    let e = bare.with_prompts(prompt_texts("Role.", "Action."));
+    let err = prompt_start(&e, &["optional_max_turns"])
+        .err()
+        .expect("old client");
+    assert!(
+        matches!(err, CoreError::ClientLacks("stage_prompts")),
+        "{err:?}"
+    );
+    assert_eq!(err.http_status(), 426);
+    // Without the texts: not available, in neutral words.
+    let err = prompt_start(&bare, PROMPT_CAPS).err().expect("no texts");
+    assert_eq!(
+        err,
+        CoreError::NotAvailable(tamma_brain_protocol::WORKFLOW_UNAVAILABLE_REASON.into())
+    );
+    // One of the two is not enough.
+    let mut only_role = crate::stage_prompt::PromptTexts::default();
+    only_role.insert("builder/_system".into(), "Role.".into());
+    let err = prompt_start(&bare.with_prompts(Arc::new(only_role)), PROMPT_CAPS)
+        .err()
+        .expect("no action text");
+    assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
+    // A flow without prompts needs neither.
+    let quick = StartRunRequest {
+        capabilities: Some(vec!["optional_max_turns".into()]),
+        run_context: None,
+        workflow_id: "sample-quick".into(),
+        issue: issue(),
+        client_request_id: None,
+        protocol_version: Some("v2".into()),
+        inputs: None,
+    };
+    bare.start_run(&auth(), &quick, NOW).expect("no prompts");
+    prompt_start(&e, PROMPT_CAPS).expect("both");
+    // A run whose texts are gone by its prompt's step stops there: the step
+    // is not sent without them, nor with others.
+    let (mut run, _) = prompt_start(&e, PROMPT_CAPS).expect("start");
+    let claims = bare
+        .open_bound(&auth(), &run.sealed, NOW + 1)
+        .expect("open");
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: ok(&[DocumentKind::Plan]),
+    };
+    assert!(matches!(
+        bare.advance(claims, &req, NOW + 1),
+        Err(CoreError::NotAvailable(_))
+    ));
+    assert!(matches!(
+        step(&e, &mut run, ok(&[DocumentKind::Plan])),
+        Decision::Execute(_)
+    ));
+}
+
+/// Over the bounds a prompt is never cut: the flow is not offered, and a
+/// step that would go over them is not sent.
+#[test]
+fn a_prompt_over_its_bounds_makes_the_flow_unavailable() {
+    use tamma_brain_protocol::limits as PL;
+    let bare = prompt_engine();
+    let at = |role: usize, action: usize| {
+        bare.with_prompts(prompt_texts(&"r".repeat(role), &"a".repeat(action)))
+    };
+    // One text over 64 KiB.
+    let err = prompt_start(&at(PL::MAX_PROMPT_PART_TEXT_BYTES + 1, 1), PROMPT_CAPS)
+        .err()
+        .expect("too long");
+    assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
+    // Both at 64 KiB: with any step text, over 128 KiB in all.
+    let full = PL::MAX_PROMPT_PART_TEXT_BYTES;
+    let err = prompt_start(&at(full, full), PROMPT_CAPS)
+        .err()
+        .expect("128 KiB");
+    assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
+    // Room for one byte of step text: offered, but the step, whose brief
+    // is longer, is not sent.
+    let e = at(full, full - 1);
+    let (run, _) = prompt_start(&e, PROMPT_CAPS).expect("offered");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: ok(&[DocumentKind::Plan]),
+    };
+    assert!(matches!(
+        e.advance(claims, &req, NOW + 1),
+        Err(CoreError::NotAvailable(_))
+    ));
+    // Well within: sent whole.
+    let e = at(1000, 2000);
+    let (mut ok_run, _) = prompt_start(&e, PROMPT_CAPS).expect("start");
+    let Decision::Execute(dir) = step(&e, &mut ok_run, ok(&[DocumentKind::Plan])) else {
+        panic!("expected build");
+    };
+    let parts = dir.extras.prompt.expect("prompt").parts;
+    assert_eq!(parts[0].text().len(), 1000);
+    assert_eq!(parts[1].text().len(), 2000);
+}
+
+/// On a step whose stage names a prompt, a `failed` receipt may say
+/// `prompt.template_invalid`: it counts as a failed step. Anywhere else,
+/// and with any other status or code, it is refused as before.
+#[test]
+fn a_prompt_step_takes_prompt_template_invalid_on_a_failed_receipt() {
+    use tamma_brain_protocol::FillReasonCode;
+    let e = prompt_engine().with_prompts(prompt_texts("Role.", "Action."));
+    let at_build = || {
+        let (mut run, _) = prompt_start(&e, PROMPT_CAPS).expect("start");
+        assert_eq!(
+            stage_of(&step(&e, &mut run, ok(&[DocumentKind::Plan]))),
+            "build"
+        );
+        run
+    };
+    let attempt = |r: StepReceipt| -> CoreResult<(String, u8)> {
+        let run = at_build();
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: r,
+        };
+        let out = e.advance(claims, &req, NOW + 1)?;
+        let next = e
+            .open_bound(&auth(), &out.response.run_token, NOW + 2)
+            .expect("open");
+        Ok((
+            stage_of(&out.response.decision).to_string(),
+            next.retry_count,
+        ))
+    };
+    let mut invalid = failed();
+    invalid.reason_code = Some(FillReasonCode::PromptTemplateInvalid);
+    let taken = attempt(invalid).expect("taken");
+    assert_eq!(taken, attempt(failed()).expect("failed"));
+    assert_eq!(taken, ("build".to_string(), 1));
+    let code = |r: StepReceipt| match attempt(r) {
+        Err(CoreError::BadRequest(m)) => m,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    // Not with another status.
+    let mut succeeded = ok(&[DocumentKind::Patch]);
+    succeeded.reason_code = Some(FillReasonCode::PromptTemplateInvalid);
+    assert_eq!(code(succeeded), "invalid_reason_code");
+    let mut blocked = failed();
+    blocked.status = ReceiptStatus::Blocked;
+    blocked.reason_code = Some(FillReasonCode::PromptTemplateInvalid);
+    assert_eq!(code(blocked), "invalid_reason_code");
+    // Nor another code on a prompt step.
+    for other in [
+        FillReasonCode::FillTooLong,
+        FillReasonCode::MissingStageOutput,
+    ] {
+        let mut r = failed();
+        r.reason_code = Some(other);
+        assert_eq!(code(r), "invalid_reason_code");
+    }
+    // Nor on a stage without a prompt in the same flow.
+    let (run, _) = prompt_start(&e, PROMPT_CAPS).expect("start");
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let mut r = failed();
+    r.reason_code = Some(FillReasonCode::PromptTemplateInvalid);
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: r,
+    };
+    match e.advance(claims, &req, NOW + 1) {
+        Err(CoreError::BadRequest(m)) => assert_eq!(m, "invalid_reason_code"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("taken"),
     }
 }

@@ -20,6 +20,10 @@ pub const INDEX_SCHEMA: &str = "tamma.flow-index.v1";
 pub const SIGNING_DOMAIN: &[u8] = b"tamma-flow-index.v1\n";
 pub const MAX_INDEX_BYTES: usize = 1024 * 1024;
 pub const MAX_VERSION_BYTES: usize = 4 * 1024 * 1024;
+/// Largest prompt file, front matter included (engine 6).
+pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// The folder of prompt files, under the index's.
+pub const PROMPTS_DIR: &str = "prompts";
 
 /// Keys an index may be signed with, by key id.
 pub type TrustedKeys = [(String, VerifyingKey)];
@@ -47,6 +51,64 @@ pub struct FlowIndex {
     pub seq: u64,
     pub commit: String,
     pub flows: BTreeMap<String, IndexedFlow>,
+    /// Prompt texts stages may name (engine 6), by `<role>/<action>`;
+    /// `<role>/_system` is the role's own. An index without any is as it
+    /// was before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompts: BTreeMap<String, IndexedPrompt>,
+}
+
+/// One prompt file in the index. Its object never changes nor goes once
+/// listed: a run pins it by `sha256`. Unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedPrompt {
+    /// Under the index's folder: `prompts/<role>/<action>/<sha256>.md`.
+    pub path: String,
+    /// Of the file's bytes, front matter included.
+    pub sha256: String,
+    pub size: u64,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<Vec<String>>,
+}
+
+impl IndexedPrompt {
+    /// Whether `bytes` are the file the index lists.
+    pub fn check(&self, bytes: &[u8]) -> Result<(), String> {
+        check_prompt(bytes, &self.sha256, Some(self.size))
+    }
+}
+
+/// Whether `bytes` are the prompt file with hash `sha256` (and `size`, when
+/// known). Names no content.
+pub fn check_prompt(bytes: &[u8], sha256_hex: &str, size: Option<u64>) -> Result<(), String> {
+    let size_ok = size.map_or(true, |n| n == bytes.len() as u64);
+    if bytes.len() > MAX_PROMPT_BYTES || !size_ok || hex::encode(sha256(&[bytes])) != sha256_hex {
+        return Err("a prompt is not the file the index lists".into());
+    }
+    Ok(())
+}
+
+/// Where the prompt `key` (`<role>/<action>`) with hash `sha256` is, under
+/// the index's folder.
+pub fn prompt_path(key: &str, sha256_hex: &str) -> String {
+    format!("{PROMPTS_DIR}/{key}/{sha256_hex}.md")
+}
+
+/// Whether `key` and `entry` are a prompt an index may list: a key of two
+/// names, a path that is [`prompt_path`] of it, every segment [`safe`], a
+/// hash and a size within [`MAX_PROMPT_BYTES`].
+fn prompt_entry_ok(key: &str, entry: &IndexedPrompt) -> bool {
+    let Some((role, action)) = key.split_once('/') else {
+        return false;
+    };
+    let name_ok = tamma_brain_protocol::prompt_name_ok;
+    name_ok(role)
+        && name_ok(action)
+        && crate::util::is_hex_sha256(&entry.sha256)
+        && entry.size <= MAX_PROMPT_BYTES as u64
+        && entry.path.split('/').all(safe)
+        && entry.path == prompt_path(key, &entry.sha256)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +322,10 @@ pub fn verify_index(
             }
         }
     }
+    // Names no prompt: an index is refused as a whole.
+    if !index.prompts.iter().all(|(k, p)| prompt_entry_ok(k, p)) {
+        return Err("index: a prompt is not one it may list".into());
+    }
     Ok(Trusted {
         sha256: hex::encode(sha256(&[&payload])),
         index,
@@ -377,6 +443,7 @@ pub fn build_store(
         seq,
         commit: "0".repeat(40),
         flows: BTreeMap::new(),
+        prompts: BTreeMap::new(),
     };
     for (id, version, bytes, requires) in flows {
         let path = format!("flows/{id}/{version}.json");
@@ -587,6 +654,169 @@ mod tests {
         let payload = serde_json::to_vec(&v).expect("json");
         let file = sign_envelope(&payload, ENVELOPE_SCHEMA, SIGNING_DOMAIN, "now", &key(1));
         verify_index(&file, &keys(), "lite", "staging").expect_err("not a boolean");
+    }
+
+    fn signed_value(v: &serde_json::Value) -> Vec<u8> {
+        let payload = serde_json::to_vec(v).expect("json");
+        sign_envelope(&payload, ENVELOPE_SCHEMA, SIGNING_DOMAIN, "now", &key(1))
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn with_prompts(prompts: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::to_value(index(1)).expect("json");
+        v["prompts"] = prompts;
+        v
+    }
+
+    fn prompt(key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "path": format!("prompts/{key}/{SHA}.md"), "sha256": SHA, "size": 10, "version": 2,
+        })
+    }
+
+    #[test]
+    fn an_index_lists_prompts_and_without_them_is_as_before() {
+        let check =
+            |v: &serde_json::Value| verify_index(&signed_value(v), &keys(), "lite", "staging");
+        // Without `prompts`, and with an unknown top-level key: it verifies,
+        // and serialises without the key.
+        let mut v = serde_json::to_value(index(1)).expect("json");
+        assert!(v.get("prompts").is_none());
+        v["later"] = serde_json::json!({"anything": [1, 2]});
+        let t = check(&v).expect("unknown top-level key");
+        assert!(t.index.prompts.is_empty());
+        // Prompts with and without variables, and an unknown field in one.
+        let mut sys = prompt("reviewer/_system");
+        sys["variables"] = serde_json::json!(["role", "conventions"]);
+        let mut act = prompt("reviewer/threat-model");
+        act["later"] = serde_json::json!(true);
+        let t = check(&with_prompts(serde_json::json!({
+            "reviewer/_system": sys, "reviewer/threat-model": act,
+        })))
+        .expect("prompts");
+        let p = &t.index.prompts["reviewer/_system"];
+        assert_eq!((p.size, p.version), (10, 2));
+        assert_eq!(
+            p.variables.as_deref(),
+            Some(&["role".to_string(), "conventions".to_string()][..])
+        );
+        assert_eq!(t.index.prompts["reviewer/threat-model"].variables, None);
+        // At the size cap.
+        let mut big = prompt("a/b");
+        big["size"] = serde_json::json!(MAX_PROMPT_BYTES);
+        check(&with_prompts(serde_json::json!({"a/b": big}))).expect("64 KiB");
+    }
+
+    #[test]
+    fn a_prompt_entry_it_may_not_list_refuses_the_index() {
+        let check =
+            |v: &serde_json::Value| verify_index(&signed_value(v), &keys(), "lite", "staging");
+        let other = "f".repeat(64);
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("too large", {
+                let mut p = prompt("a/b");
+                p["size"] = serde_json::json!(MAX_PROMPT_BYTES + 1);
+                serde_json::json!({"a/b": p})
+            }),
+            ("key without action", serde_json::json!({"a": prompt("a")})),
+            (
+                "key of three names",
+                serde_json::json!({"a/b/c": prompt("a/b/c")}),
+            ),
+            ("upper case name", serde_json::json!({"A/b": prompt("A/b")})),
+            (
+                "dot in a name",
+                serde_json::json!({"a/b.c": prompt("a/b.c")}),
+            ),
+            (
+                "key and path differ",
+                serde_json::json!({"a/b": prompt("a/c")}),
+            ),
+            (
+                "role and path differ",
+                serde_json::json!({"x/b": prompt("a/b")}),
+            ),
+            (
+                "name is not the hash",
+                serde_json::json!({"a/b": {
+                    "path": format!("prompts/a/b/{other}.md"), "sha256": SHA, "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "not .md",
+                serde_json::json!({"a/b": {
+                    "path": format!("prompts/a/b/{SHA}.txt"), "sha256": SHA, "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "outside its folder",
+                serde_json::json!({"a/b": {
+                    "path": format!("../a/b/{SHA}.md"), "sha256": SHA, "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "not under prompts",
+                serde_json::json!({"a/b": {
+                    "path": format!("flows/a/b/{SHA}.md"), "sha256": SHA, "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "upper-case hash",
+                serde_json::json!({"a/b": {
+                    "path": format!("prompts/a/b/{}.md", SHA.to_uppercase()),
+                    "sha256": SHA.to_uppercase(), "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "short hash",
+                serde_json::json!({"a/b": {
+                    "path": "prompts/a/b/abc.md", "sha256": "abc", "size": 1, "version": 1,
+                }}),
+            ),
+            (
+                "no version",
+                serde_json::json!({"a/b": {
+                    "path": format!("prompts/a/b/{SHA}.md"), "sha256": SHA, "size": 1,
+                }}),
+            ),
+            (
+                "variables not strings",
+                serde_json::json!({"a/b": {
+                    "path": format!("prompts/a/b/{SHA}.md"), "sha256": SHA, "size": 1, "version": 1,
+                    "variables": [1],
+                }}),
+            ),
+            ("not an object", serde_json::json!([prompt("a/b")])),
+            ("entry not an object", serde_json::json!({"a/b": "x"})),
+        ];
+        for (what, prompts) in cases {
+            check(&with_prompts(prompts)).expect_err(what);
+        }
+    }
+
+    #[test]
+    fn a_prompt_file_is_checked_by_size_and_hash() {
+        let bytes = b"---\nversion: 1\n---\nText\n";
+        let sha = hex::encode(sha256(&[bytes]));
+        let entry = IndexedPrompt {
+            path: prompt_path("a/b", &sha),
+            sha256: sha.clone(),
+            size: bytes.len() as u64,
+            version: 1,
+            variables: None,
+        };
+        entry.check(bytes).expect("the file");
+        entry
+            .check(b"---\nversion: 1\n---\nText \n")
+            .expect_err("other bytes");
+        let mut wrong_size = entry.clone();
+        wrong_size.size += 1;
+        wrong_size.check(bytes).expect_err("other size");
+        check_prompt(bytes, &sha, None).expect("by hash alone");
+        let big = vec![b'x'; MAX_PROMPT_BYTES + 1];
+        let big_sha = hex::encode(sha256(&[&big]));
+        check_prompt(&big, &big_sha, None).expect_err("over the cap");
     }
 
     #[test]
