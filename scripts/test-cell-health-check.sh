@@ -29,6 +29,9 @@ line() {
 
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
+# Options given to the check before the cells (--pending-ok).
+OPTS=()
+
 # expect <name> <want exit> <grep -E pattern on the output> <input> [expected cells...]
 # With no expected cells, the cells are the services in the input.
 expect() {
@@ -37,7 +40,7 @@ expect() {
   if [ "${#cells[@]}" -eq 0 ]; then
     while IFS=$'\t' read -r s p _; do [ -n "$s" ] && cells+=("$s=$p"); done <<<"$input"
   fi
-  out="$(printf '%s' "$input" | bash "$check" ${cells[@]+"${cells[@]}"} 2>&1)" || status=$?
+  out="$(printf '%s' "$input" | bash "$check" ${OPTS[@]+"${OPTS[@]}"} ${cells[@]+"${cells[@]}"} 2>&1)" || status=$?
   printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$out"
   if [ "$status" -ne "$want" ]; then
     fail "$name: exit $status, want $want"
@@ -78,8 +81,67 @@ expect "old image, not ready" 1 \
   "$(line saas-cell-1 saas "$old_image" 0 "$(jq -c '.ready = false' "$fixtures/old-image-no-flows.json")" "")"
 
 expect "seq missing" 1 \
-  "^::error title=Elsa cell health::saas-cell-2: no flows from the flow store \(no seq\)\. $hint$" \
+  "^::error title=Elsa cell health::saas-cell-2: no flows from the flow store \(no seq\); the first flow store check has not finished \(no checked_at\)\. $hint$" \
   "$(line saas-cell-2 saas "$new_image" 1 "$(fx seq-missing.json)" "")"
+expect "seq missing, checked" 1 \
+  "^::error title=Elsa cell health::saas-cell-2: no flows from the flow store \(no seq\)\. $hint$" \
+  "$(line saas-cell-2 saas "$new_image" 1 "$(jq -c '.flows.checked_at = "2026-12-22T10:00:00+00:00"' "$fixtures/seq-missing.json")" "")"
+
+# Right after a start a cell serves from its database index and is ready
+# before its first flow store check ends: checked_at is null until then.
+# Strict, that fails; with --pending-ok it exits 3, unless anything else
+# is wrong (then 1).
+pending="the first flow store check has not finished \(no checked_at\)"
+expect "checked_at null" 1 \
+  "^::error title=Elsa cell health::desktop-cell-1: $pending\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx checked-at-pending.json)" "")"
+grep -qE '^desktop-cell-1 .* flows=\{"channel":"production","seq":42,.*"checked_at":null,"last_failure":null\}$' <<<"$LAST_OUT" \
+  || fail "checked_at null: cell line"
+expect "checked_at missing" 1 \
+  "^::error title=Elsa cell health::desktop-cell-1: $pending\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(jq -c 'del(.flows.checked_at)' "$fixtures/checked-at-pending.json")" "")"
+expect "manifest flow_store, checked_at null" 1 \
+  "^::error title=Elsa cell health::saas-cell-1: $pending\. $hint$" \
+  "$(line saas-cell-1 saas "$mid_image" 1 "$(fx old-image-no-flows.json)" "$(fx manifest-checked-at-pending.json)")"
+
+OPTS=(--pending-ok)
+expect "pending ok: checked_at null" 3 \
+  "^desktop-cell-1: waiting: $pending$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx checked-at-pending.json)" "")"
+if grep -q '::error' <<<"$LAST_OUT"; then fail "pending ok: checked_at null printed an error"; fi
+expect "pending ok: manifest flow_store, checked_at null" 3 \
+  "^saas-cell-1: waiting: $pending$" \
+  "$(line saas-cell-1 saas "$mid_image" 1 "$(fx old-image-no-flows.json)" "$(fx manifest-checked-at-pending.json)")"
+expect "pending ok: checked_at set" 0 '^desktop-cell-1 .*"checked_at":"2026-12-22T10:00:00\+00:00"' \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")"
+expect "pending ok: old image, no flows" 0 '^saas-cell-1 .* flows: not reported \(old image\)$' \
+  "$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "$(fx old-image-manifest.json)")"
+expect "pending ok: old image in a pool that reads the store" 1 \
+  "^::error title=Elsa cell health::saas-cell-1: reports no flow store\. $hint$" \
+  "$(line saas-cell-1 saas "$old_image" 1 "$(fx old-image-no-flows.json)" "$(fx old-image-manifest.json)")"
+expect "pending ok: checked_at null and not ready" 1 \
+  "^::error title=Elsa cell health::desktop-cell-1: not ready \(reason: none given\); $pending\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(jq -c '.ready = false' "$fixtures/checked-at-pending.json")" "")"
+expect "pending ok: checked_at null and a failed read" 1 \
+  "desktop-cell-1: last read of the flow store failed: store_unreachable; $pending\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(jq -c '.flows.last_failure = "store_unreachable"' "$fixtures/checked-at-pending.json")" "")"
+expect "pending ok: seq missing" 1 \
+  "saas-cell-2: no flows from the flow store \(no seq\); $pending\. $hint$" \
+  "$(line saas-cell-2 saas "$new_image" 1 "$(fx seq-missing.json)" "")"
+# One cell waiting and another failing: the failure wins.
+expect "pending ok: one waiting, one not ready" 1 \
+  "^::error title=Elsa cell health::desktop-cell-2: not ready \(reason: seeding\)\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx checked-at-pending.json)" "")
+$(line desktop-cell-2 desktop "$new_image" 1 "$(fx not-ready.json)" "")"
+grep -q '^desktop-cell-1: waiting: ' <<<"$LAST_OUT" || fail "one waiting, one not ready: waiting cell not printed"
+expect "pending ok: one waiting, one missing" 1 \
+  "^::error title=Elsa cell health::desktop-cell-2: no answer was collected\." \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx checked-at-pending.json)" "")" desktop-cell-1=desktop desktop-cell-2=desktop
+expect "pending ok: one waiting, one healthy" 3 '^desktop-cell-1: waiting: ' \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx checked-at-pending.json)" "")
+$(line desktop-cell-2 desktop "$new_image" 1 "$(fxc new-image-healthy.json desktop-cell-2)" "")"
+expect "pending ok: no cells expected" 1 'no Elsa cells to check' ""
+OPTS=()
 
 expect "last failure set" 1 \
   "^::error title=Elsa cell health::desktop-cell-1: last read of the flow store failed: bad_signature\. $hint$" \

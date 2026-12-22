@@ -256,9 +256,10 @@ wf=".github/workflows/deploy-hetzner.yml"
 block="$(awk '
   /^          read -r -a CELL_LIST <<<"\$CELLS"$/ { on = 1 }
   on { print substr($0, 11) }
-  on && /^          printf .*cell-health-check\.sh "\$\{CELL_LIST\[@\]\}"$/ { exit }
+  on && /^            ssh .*timeout --kill-after=5s 30s bash -s"$/ { exit }
 ' "$wf")"
 grep -q 'cell-log-summary.sh' <<<"$block" || fail "workflow: no log summary in the runner block"
+grep -q 'bash deploy/hetzner/cell-health-wait.sh ' <<<"$block" || fail "workflow: no health wait in the runner block"
 cat > "$tmp/bin/ssh" <<'STUB'
 #!/usr/bin/env bash
 cmd="${*: -1}"
@@ -281,14 +282,27 @@ cat >/dev/null
 echo "HEALTH CHECK"
 exit "${STUB_HEALTH:-0}"
 STUB
+# The wait (deploy/hetzner/cell-health-wait.sh) ends with the strict check:
+# its stub gets the rows the block read, and the ssh command to collect with.
+cat > "$tmp/wf/deploy/hetzner/cell-health-wait.sh" <<'STUB'
+#!/usr/bin/env bash
+[ "$(cat "$1")" = "rows" ] || { echo "wait: rows $(cat "$1")"; exit 9; }
+[ "$2" = deploy/hetzner/cell-collect-again.sh ] || { echo "wait: stdin $2"; exit 9; }
+shift 2
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "${2-}" = ssh ] || { echo "wait: command ${2-}"; exit 9; }
+echo "HEALTH CHECK"
+exit "${STUB_HEALTH:-0}"
+STUB
 chmod +x "$tmp/bin/ssh"
+mkdir -p "$tmp/ssh-dir"
 root="$PWD"
 for mode in ok hang fail; do
   for deploy_status in 0 1; do
     status=0
     OUT="$(cd "$tmp/wf" && PATH="$tmp/bin:$PATH" STUB_SSH="$mode" STUB_FIXTURE="$root/$fixtures/skip.txt" \
       CELL_LOG_TIMEOUT=2s CELLS="desktop-cell-1=desktop saas-cell-1=saas " DEPLOY_STATUS="$deploy_status" \
-      TARGET=host bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
+      TARGET=host SSH_DIR="$tmp/ssh-dir" bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
     name="workflow block, ssh $mode, deploy status $deploy_status"
     printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$OUT"
     [ "$status" -eq "$deploy_status" ] || fail "$name: exit $status"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks the Elsa cells after a deploy and prints one line per cell.
 #
-#   cell-health-check.sh <service>=<pool>... < rows
+#   cell-health-check.sh [--pending-ok] <service>=<pool>... < rows
 #
 # The arguments are the cells the compose file lists; each must have
 # exactly one row. Rows come on stdin, one per cell, seven tab-separated
@@ -32,13 +32,24 @@
 # or names another cell or pool, or it is not ready. When it reports a flow store it also fails on a
 # missing seq or a last failure; in a pool that reads the store it must
 # report one. Any malformed or unexpected row fails too. Needs jq.
+#
+# A cell that reports a flow store with no checked_at (null or missing) has
+# not finished its first store check yet: it serves from its database index
+# and is ready, and checked_at is set once that check ends, normally seconds
+# after the start. That fails the cell too, unless --pending-ok is given:
+# then such a cell is printed as waiting and, if nothing else is wrong with
+# any cell, the script exits 3 instead of 1 (0 when no cell is waiting), so
+# the deploy can ask again. A cell with any other problem fails either way.
 set -euo pipefail
 
 hint="To go back, set the pool's previous image tag and deploy."
 err() { echo "::error title=Elsa cell health::$1"; failed=1; }
 decode() { jq -cn --arg b "$1" '$b | @base64d | fromjson | select(type == "object")' 2>/dev/null || true; }
 
+pending_ok=0
+if [ "${1-}" = "--pending-ok" ]; then pending_ok=1; shift; fi
 failed=0
+pending=0
 if [ "$#" -eq 0 ]; then
   err "no Elsa cells to check"
   exit 1
@@ -103,6 +114,7 @@ while IFS= read -r row || [ -n "$row" ]; do
          else "flows: not reported (old image)"
               + (if $store != null then "; manifest flow_store=\($store | tojson)" else "" end)
          end),
+      (if $store != null and $store.checked_at == null then "1" else "0" end),
       ([ (if .cell_id != $service or .pool != $pool
           then "reports cell_id \(.cell_id | s), pool \(.pool | s)" else empty end),
          (if .ready != true then "not ready (reason: \(if .reason == null then "none given" else .reason | s end))" else empty end),
@@ -113,9 +125,25 @@ while IFS= read -r row || [ -n "$row" ]; do
           else empty end)
        ] | join("; "))
   ' <<<"$health")"
-  # Two lines: what to print, then the problems (empty, so dropped by $(...)).
+  # Three lines: what to print, whether the first store check is pending,
+  # then the other problems (empty, so dropped by $(...)).
   echo "${result%%$'\n'*}"
-  if [[ "$result" == *$'\n'* ]]; then err "$service: ${result#*$'\n'}. $hint"; fi
+  rest="${result#*$'\n'}"
+  waiting="${rest%%$'\n'*}"
+  problems=""
+  if [[ "$rest" == *$'\n'* ]]; then problems="${rest#*$'\n'}"; fi
+  first_check="the first flow store check has not finished (no checked_at)"
+  if [ -n "$problems" ]; then
+    if [ "$waiting" = 1 ]; then problems+="; $first_check"; fi
+    err "$service: $problems. $hint"
+  elif [ "$waiting" = 1 ]; then
+    if [ "$pending_ok" = 1 ]; then
+      echo "$service: waiting: $first_check"
+      pending=1
+    else
+      err "$service: $first_check. $hint"
+    fi
+  fi
 done
 
 for entry in $expected; do
@@ -124,4 +152,5 @@ for entry in $expected; do
     err "$service: no answer was collected. $hint"
   fi
 done
+if [ "$failed" -eq 0 ] && [ "$pending" -eq 1 ]; then exit 3; fi
 exit "$failed"
