@@ -192,6 +192,52 @@ jobs:
             || { echo "::error::KV namespace $ns (ERASURE_LOG) not found in this account"; exit 1; }
           echo "ERASURE_LOG_NS=$ns" >> "$GITHUB_ENV"
 
+      # The flow-store relay serves the brain flow store (tamma-flows-brain)
+      # through the BRAIN_FLOWS binding. Read only, here and in the Worker. A
+      # token or binding that cannot read it fails the deploy before anything
+      # changes, naming what is missing. FLOW_RELAY_KEYS belongs to the Hetzner
+      # deploy: this one must keep it.
+      - name: Check the brain flow store and the relay keys
+        if: env.ROUTE == 'on'
+        working-directory: crates/tamma-brain-lite-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          brain=tamma-flows-brain
+          if grep -qE '^[[:space:]]*FLOW_RELAY_KEYS[[:space:]]*=' wrangler.toml; then
+            echo "::error::wrangler.toml sets FLOW_RELAY_KEYS: it is a secret the Hetzner deploy sets"; exit 1
+          fi
+          j=$(sed -n '/^binding = "BRAIN_FLOWS"/,/^$/s/^jurisdiction = "\(.*\)"/\1/p' wrangler.toml)
+          on() { if [ -n "$1" ]; then echo "--jurisdiction $1"; fi; }
+          # shellcheck disable=SC2046
+          if ! $WRANGLER r2 bucket info "$brain" $(on "$j") </dev/null >/dev/null 2>"$RUNNER_TEMP/r2.err"; then
+            for other in "" eu fedramp; do
+              [ "$other" != "$j" ] || continue
+              # shellcheck disable=SC2046
+              if $WRANGLER r2 bucket info "$brain" $(on "$other") </dev/null >/dev/null 2>&1; then
+                echo "::error::$brain is in jurisdiction '${other:-default}': set jurisdiction = \"$other\" on the BRAIN_FLOWS binding in wrangler.toml (empty: none)"
+                exit 1
+              fi
+            done
+            sed 's/^/  /' "$RUNNER_TEMP/r2.err" | head -20
+            echo "::error::The CI token cannot see the R2 bucket $brain. It needs the account permission \"Workers R2 Storage: Read\" on this account (or the bucket does not exist here)."
+            exit 1
+          fi
+          # shellcheck disable=SC2046
+          if ! $WRANGLER r2 object get "$brain/production/index.json" --file "$RUNNER_TEMP/brain-index.json" --remote $(on "$j") </dev/null >/dev/null 2>&1; then
+            echo "::error::The CI token sees $brain but cannot read production/index.json in it (\"Workers R2 Storage: Read\" scoped to this bucket, or the index is not published)."
+            exit 1
+          fi
+          jq -e '.schema == "tamma.signed-flow-index.v1"' "$RUNNER_TEMP/brain-index.json" >/dev/null \
+            || { echo "::error::$brain/production/index.json is not a signed flow index"; exit 1; }
+          rm -f "$RUNNER_TEMP/brain-index.json"
+          echo "brain flow store: readable (jurisdiction ${j:-default})"
+          had=$($WRANGLER secret list --format json </dev/null | jq 'any(.[]; .name == "FLOW_RELAY_KEYS")')
+          echo "RELAY_KEYS_BEFORE=$had" >> "$GITHUB_ENV"
+          echo "FLOW_RELAY_KEYS set before this deploy: $had"
+
       # The CI of Tam-ma/flows alone writes this bucket. Here it is only read:
       # the Worker about to be deployed must accept what is in it.
       - name: Check the flow store
@@ -268,6 +314,11 @@ jobs:
           jq -n --arg t "$LITE_TOKEN_KEYS" --arg w "$LITE_WATERMARK_KEY" --arg a "$hash" \
             '{TOKEN_KEYS: $t, WATERMARK_KEY: $w, ADMIN_TOKEN_SHA256: $a}' > "$f"
           $WRANGLER secret bulk "$f"
+          # The relay's keys are not this deploy's to change: still there?
+          if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
+            $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
+              || { echo "::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy to set it again"; exit 1; }
+          fi
 
       - name: Deploy the router
         if: env.ROUTE == 'on'
