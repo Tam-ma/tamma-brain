@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+# Tests the Lite deploy's failure path with a fake curl, gh, wrangler,
+# timeout, clock and sleep:
+#   deploy/lite/contract-retry.sh   the router contract, run again only on a
+#                                   401 "invalid bearer", within its budget
+#   deploy/lite/record-version.sh   the clean version a failed deploy goes
+#                                   back to
+#   deploy/lite/rollback.sh         roll back, check through the route, and
+#                                   say whether the route stays
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+failures=0
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+mkdir "$T/bin"
+
+# The fake clock is a file of whole seconds; the fake sleep adds to it.
+# shellcheck disable=SC2016 # expanded by the fake sleep, not here
+printf '#!/usr/bin/env bash\necho "$1" >>"%s/sleeps"\necho $(( $(cat "%s/clock") + $1 )) >"%s/clock"\n' "$T" "$T" "$T" >"$T/bin/fake-sleep"
+# The fake timeout, on the fake clock: timeout --kill-after=<k>s <n>s cmd...
+# runs cmd; if the clock moved more than n seconds, it is set back to the
+# moment of the kill and the exit is 124. FAKE_TIMEOUT_LATE=1 lets a command
+# finish late instead (a timeout that did not bite).
+cat >"$T/bin/fake-timeout" <<EOF
+#!/usr/bin/env bash
+echo "\$2" >>"$T/limits"
+n="\${2%s}"; shift 2
+start=\$(cat "$T/clock"); status=0
+"\$@" || status=\$?
+if [ -z "\${FAKE_TIMEOUT_LATE:-}" ] && [ \$(( \$(cat "$T/clock") - start )) -gt "\$n" ]; then
+  echo \$(( start + n )) >"$T/clock"; exit 124
+fi
+exit "\$status"
+EOF
+chmod +x "$T/bin/fake-sleep" "$T/bin/fake-timeout"
+reset() { echo 1000 >"$T/clock"; : >"$T/sleeps"; : >"$T/calls"; : >"$T/summary"; : >"$T/limits"; rm -f "$T"/n.*; }
+
+# ---------------------------------------------------------------------------
+# contract-retry.sh
+# ---------------------------------------------------------------------------
+BEARER='{"code":"unauthorized","message":"unauthorized: invalid bearer"}'
+# The fake contract: answer k (counted) per FAKE_<k> or FAKE_DEFAULT; each
+# attempt costs FAKE_COST seconds (default 10) on the fake clock.
+#   pass                  16 PASS lines, exit 0
+#   bearer                fails like run 51113603515 (register: 401 BEARER)
+#   bearer-later          passes 3 checks, then 401 BEARER on a later check
+#   expired               401, but "bearer expired"
+#   bearer-403            BEARER body but status 403
+#   other                 a 500 on register
+#   two                   two panics, one of them BEARER
+cat >"$T/bin/fake-contract" <<EOF
+#!/usr/bin/env bash
+k=\$(( \$(cat "$T/n.contract" 2>/dev/null || echo 0) + 1 )); echo "\$k" >"$T/n.contract"
+var="FAKE_COST_\$k"; cost="\${!var:-\${FAKE_COST:-10}}"
+echo \$(( \$(cat "$T/clock") + cost )) >"$T/clock"
+var="FAKE_\$k"; a="\${!var:-\$FAKE_DEFAULT}"
+panic() { # <label> <body> <left> <right>
+  echo "thread 'router_over_http' (3682) panicked at crates/tamma-brain-lite/tests/common/mod.rs:869:5:" >&2
+  echo "assertion \\\`left == right\\\` failed: \$1: \$2" >&2
+  echo "router_over_http --- FAILED"
+  echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.21s"
+  echo "  left: \$3" >&2
+  echo " right: \$4" >&2
+  exit 101
+}
+echo "running 1 test"
+case "\$a" in
+  pass) for i in \$(seq 1 16); do echo "PASS via router: check \$i"; done
+        echo "ERASURE_LOG_PROBE t/s-\$k"; exit 0 ;;
+  bearer) panic register '$BEARER' 401 201 ;;
+  bearer-later) for i in 1 2 3; do echo "PASS via router: check \$i"; done
+                panic "start v2" '$BEARER' 401 200 ;;
+  expired) panic register '{"code":"unauthorized","message":"unauthorized: bearer expired"}' 401 201 ;;
+  bearer-403) panic register '$BEARER' 403 201 ;;
+  other) panic register '{"code":"internal","message":"boom"}' 500 201 ;;
+  two) echo "thread 'x' panicked at a.rs:1:1:" >&2; panic register '$BEARER' 401 201 ;;
+esac
+EOF
+chmod +x "$T/bin/fake-contract"
+
+# retry <name> <want exit> <want attempts> <want sleeps> [env...]
+retry() {
+  local name="$1" want="$2" attempts="$3" sleeps="$4"; shift 4
+  local status=0 out got_sleeps
+  reset
+  out="$(env CONTRACT_RETRY_CLOCK="cat $T/clock" CONTRACT_RETRY_SLEEP="$T/bin/fake-sleep" \
+    CONTRACT_RETRY_TIMEOUT="$T/bin/fake-timeout" "$@" \
+    bash deploy/lite/contract-retry.sh "$T/contract.log" -- "$T/bin/fake-contract" 2>&1)" || status=$?
+  got_sleeps="$(paste -sd' ' "$T/sleeps")"
+  printf -- '--- %s (exit %s, %s attempts, sleeps [%s], limits [%s], clock %s)\n%s\n' "$name" "$status" \
+    "$(cat "$T/n.contract" 2>/dev/null || echo 0)" "$got_sleeps" "$(paste -sd' ' "$T/limits")" "$(cat "$T/clock")" "$out"
+  [ "$status" = "$want" ] || fail "$name: exit $status, want $want"
+  [ "$(cat "$T/n.contract" 2>/dev/null || echo 0)" = "$attempts" ] || fail "$name: $(cat "$T/n.contract") attempts, want $attempts"
+  [ "$got_sleeps" = "$sleeps" ] || fail "$name: sleeps [$got_sleeps], want [$sleeps]"
+  [ "$(cat "$T/clock")" -le $((1000 + ${BUDGET:-120})) ] || fail "$name: ran to $(cat "$T/clock"), past the budget"
+  LAST_OUT="$out"
+}
+
+retry "passes at once" 0 1 "" FAKE_DEFAULT=pass
+grep -qx '120s' "$T/limits" || fail "passes at once: the attempt did not run under a 120s timeout"
+retry "401 invalid bearer, then passes" 0 3 "5 10" FAKE_DEFAULT=pass FAKE_1=bearer FAKE_2=bearer
+grep -q '^router contract passed on attempt 3$' <<<"$LAST_OUT" || fail "retry then pass: not said"
+[ "$(grep -c '^PASS via router' "$T/contract.log")" = 16 ] || fail "retry then pass: the log is not the last attempt's"
+grep -q '^ERASURE_LOG_PROBE t/s-3$' "$T/contract.log" || fail "retry then pass: the erase probe is not the last attempt's"
+[ "$(paste -sd' ' "$T/limits")" = "120s 105s 85s" ] || fail "retry then pass: limits [$(paste -sd' ' "$T/limits")], want the time left"
+retry "401 invalid bearer on a later check, then passes" 0 2 "5" FAKE_DEFAULT=pass FAKE_1=bearer-later
+retry "another 401 is not retried" 101 1 "" FAKE_DEFAULT=expired
+retry "the bearer body with another status is not retried" 101 1 "" FAKE_DEFAULT=bearer-403
+retry "a 500 is not retried" 101 1 "" FAKE_DEFAULT=other
+retry "two panics are not retried" 101 1 "" FAKE_DEFAULT=two
+# Attempts cost 10s: 1010 +5 1025 +10 1045 +20 1075; 45s left, more than
+# the next 40s wait: 1115 (5s left) and the fifth attempt is killed at 1120.
+retry "still 401 at the bound: nothing runs past 120s" 124 5 "5 10 20 40" FAKE_DEFAULT=bearer
+[ "$(cat "$T/clock")" = 1120 ] || fail "bound: the clock is $(cat "$T/clock"), want 1120"
+grep -q 'ran past the 120s budget' <<<"$LAST_OUT" || fail "bound: not said"
+# Attempts cost 5s: 1005 +5 1015 +10 1030 +20 1055; 5s left is not more than
+# the next 40s wait, so no fifth attempt.
+retry "no wait into a spent budget" 101 4 "5 10 20" FAKE_DEFAULT=bearer FAKE_COST=5 BUDGET=60 CONTRACT_RETRY_BUDGET=60
+grep -q '^::error::router contract: still 401 invalid bearer after 60s (4 attempts)$' <<<"$LAST_OUT" || fail "spent: not said"
+retry "an attempt killed at the budget is not retried" 124 1 "" FAKE_DEFAULT=pass FAKE_COST=500
+BUDGET=400 retry "a pass that ends past the budget fails" 124 1 "" FAKE_DEFAULT=pass FAKE_COST=130 FAKE_TIMEOUT_LATE=1 BUDGET=400
+
+# ---------------------------------------------------------------------------
+# record-version.sh
+# ---------------------------------------------------------------------------
+V1=11111111-2222-4333-8444-555555555555
+V2=66666666-7777-4888-9999-aaaaaaaaaaaa
+R1=bbbbbbbb-cccc-4ddd-8eee-ffffffffffff
+FP=0123456789abcdef
+# FAKE_STATUS: the deployment status; FAKE_VIEW: the version's bindings.
+cat >"$T/bin/fake-wrangler" <<'EOF'
+#!/usr/bin/env bash
+echo "▲ [WARNING] Multiple environments are defined" >&2
+if [ "$1 $2" = "versions view" ]; then
+  [ "$3" = "$V" ] && [ "$4" = --json ] || { echo "bad view args: $*" >&2; exit 2; }
+  seat='{"type":"plain_text","name":"SEAT_PUBKEYS","text":"seat-2026-11:abc"}'
+  fp='{"type":"plain_text","name":"ADMIN_HASH_FP","text":"0123456789abcdef"}'
+  sec='{"type":"secret_text","name":"ADMIN_TOKEN_SHA256"}'
+  case "$FAKE_VIEW" in
+    clean) b="[$seat,$fp,$sec]" ;;
+    no-fp) b="[$seat,$sec]" ;;
+    contract) b='[{"type":"plain_text","name":"SEAT_PUBKEYS","text":"seat-2026-11:abc, contract-51113603515:def"},'"$fp]" ;;
+    no-seat) b="[$fp]" ;;
+    two-seat) b="[$seat,$seat,$fp]" ;;
+    fail) echo "✘ [ERROR] internal [code: 10013]" >&2; exit 1 ;;
+  esac
+  printf '{"id":"%s","resources":{"bindings":%s}}\n' "$V" "$b"
+  exit 0
+fi
+[ "$*" = "deployments status --json" ] || { echo "bad args: $*" >&2; exit 2; }
+case "$FAKE_STATUS" in
+  one) printf '{\n  "id": "d",\n  "versions": [{"version_id": "%s", "percentage": 100}]\n}\n' "$V" ;;
+  split) printf '{"versions": [{"version_id": "%s", "percentage": 90}, {"version_id": "x", "percentage": 10}]}\n' "$V" ;;
+  none) echo "✘ [ERROR] The Worker tamma-brain-lite has no deployments." >&2; exit 1 ;;
+  missing) echo "✘ [ERROR] A request to the Cloudflare API failed. This Worker does not exist on your account. [code: 10007]" >&2; exit 1 ;;
+  down) echo "✘ [ERROR] A request to the Cloudflare API failed. Internal error [code: 10013]" >&2; exit 1 ;;
+  junk) echo "not json" ;;
+esac
+EOF
+chmod +x "$T/bin/fake-wrangler"
+record() { # <name> <want exit> <want stdout> <status> [view [--lite]]
+  local status=0 out
+  out="$(V="$V1" FAKE_STATUS="$4" FAKE_VIEW="${5:-}" bash deploy/lite/record-version.sh ${6:+"$6"} -- "$T/bin/fake-wrangler" 2>"$T/err")" || status=$?
+  printf -- '--- record: %s (exit %s) [%s] %s\n' "$1" "$status" "$out" "$(tr '\n' ' ' <"$T/err")"
+  [ "$status" = "$2" ] || fail "record $1: exit $status, want $2"
+  [ "$out" = "$3" ] || fail "record $1: printed [$out], want [$3]"
+}
+record "router: one version at 100%" 0 "$V1" one
+record "split traffic: nothing" 0 "" split
+record "never deployed: nothing" 0 "" none
+record "no such Worker: nothing" 0 "" missing
+record "an API failure stops the deploy" 1 "" down
+record "not JSON stops the deploy" 1 "" junk
+record "Lite: a clean version and its admin fingerprint" 0 "$V1	$FP" one clean --lite
+record "Lite: a clean version with no fingerprint" 0 "$V1	" one no-fp --lite
+record "Lite: a version still trusting a contract key: nothing" 0 "" one contract --lite
+grep -q 'contract-51113603515' "$T/err" || fail "record contract: the key is not named"
+record "Lite: no SEAT_PUBKEYS: nothing" 0 "" one no-seat --lite
+record "Lite: two SEAT_PUBKEYS: nothing" 0 "" one two-seat --lite
+record "Lite: versions view fails: the deploy stops" 1 "" one fail --lite
+record "Lite: never deployed: nothing" 0 "" none clean --lite
+
+# ---------------------------------------------------------------------------
+# rollback.sh
+# ---------------------------------------------------------------------------
+TOKEN="cf-token-not-in-argv-0123456789"
+# The fake curl: logs its argv (one call per line), answers from the
+# scenario. Cloudflare API calls are answered per FAKE_<method>_<worker>_
+# <what>_<k> or FAKE_<method>_<worker>_<what> ("<status> <body file>"); the
+# route checks by FAKE_PROBE_<round>/FAKE_PROBE ("<revoke status> <flows
+# file or ->"), each request costing FAKE_PROBE_COST seconds (default 0)
+# or, if more, its --max-time (exit 28).
+cat >"$T/bin/fake-curl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/calls"
+method=GET url= fmt= data= f=0 header= mt=
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -X) method="\$2"; shift 2 ;;
+    -o) shift 2 ;;
+    -w) fmt="\$2"; shift 2 ;;
+    -d) data="\$2"; shift 2 ;;
+    -H) case "\$2" in @*) header="\${2#@}" ;; esac; shift 2 ;;
+    --max-time) mt="\$2"; shift 2 ;;
+    -*) case "\$1" in *f*) f=1 ;; esac; shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+count() { k=\$(( \$(cat "$T/n.\$1" 2>/dev/null || echo 0) + 1 )); echo "\$k" >"$T/n.\$1"; echo "\$k"; }
+spend() {
+  c="\${FAKE_PROBE_COST:-0}"
+  if [ "\$c" -gt "\$mt" ]; then echo \$(( \$(cat "$T/clock") + mt )) >"$T/clock"; exit 28; fi
+  echo \$(( \$(cat "$T/clock") + c )) >"$T/clock"
+}
+case "\$url" in
+  https://api.test/*)
+    [ -n "\$header" ] && grep -qx "Authorization: Bearer $TOKEN" "\$header" || { echo "no auth header file" >&2; exit 2; }
+    path="\${url#https://api.test/accounts/acct/workers/scripts/}"
+    worker="\${path%%/*}"; what="\${path#*/}"; what="\${what%%\?*}"
+    case "\$url" in *force=true) what="\$what"_force ;; esac
+    [ -z "\$data" ] || printf '%s %s %s\n' "\$worker" "\$what" "\$data" >>"$T/posts"
+    key="FAKE_\${method}_\${worker//-/_}_\${what}"; k=\$(count "\$key")
+    var="\${key}_\$k"; a="\${!var:-}"; [ -n "\$a" ] || { var="\$key"; a="\${!var:-}"; }
+    [ -n "\$a" ] || { echo "no answer for \$key" >&2; exit 2; }
+    code="\${a%% *}"; file="\${a#* }"
+    if [ "\$code" = 000 ]; then exit 7; fi
+    cat "$T/\$file"
+    [ -z "\$fmt" ] || printf '\n%s' "\$code" ;;
+  https://brain.test/v1/devices/revoke)
+    k=\$(count probe); spend; var="FAKE_PROBE_\$k"; a="\${!var:-\$FAKE_PROBE}"
+    printf '%s' "\${a%% *}" ;;
+  https://brain.test/v1/lite/flows)
+    spend; k=\$(cat "$T/n.probe"); var="FAKE_PROBE_\$k"; a="\${!var:-\$FAKE_PROBE}"
+    file="\${a#* }"
+    if [ "\$file" = - ]; then [ "\$f" = 1 ] && exit 22; exit 0; fi
+    cat "$T/\$file" ;;
+  *) echo "unexpected url \$url" >&2; exit 2 ;;
+esac
+EOF
+# The fake gh: FAKE_GH_<k> or FAKE_GH is the number of running Hetzner
+# deploys, or "fail".
+cat >"$T/bin/fake-gh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/gh-calls"
+k=\$(( \$(cat "$T/n.gh" 2>/dev/null || echo 0) + 1 )); echo "\$k" >"$T/n.gh"
+var="FAKE_GH_\$k"; a="\${!var:-\${FAKE_GH:-0}}"
+[ "\$a" != fail ] || { echo "HTTP 502" >&2; exit 1; }
+echo "\$a"
+EOF
+chmod +x "$T/bin/fake-curl" "$T/bin/fake-gh"
+
+c10220() { # <file> <message>
+  jq -nc --arg m "$2" '{success: false, errors: [{code: 10220, message: $m}]}' >"$T/$1"
+}
+MSG='Cannot deploy: secrets have changed. The following secrets have changed:'
+echo '{"success":true,"result":{}}' >"$T/ok.json"
+echo '{"success":false,"errors":[{"code":10013,"message":"internal"}]}' >"$T/err.json"
+c10220 ours.json "$MSG TOKEN_KEYS, WATERMARK_KEY"
+c10220 admin.json "$MSG TOKEN_KEYS, WATERMARK_KEY, ADMIN_TOKEN_SHA256"
+c10220 relay.json "$MSG TOKEN_KEYS, FLOW_RELAY_KEYS"
+c10220 unnamed.json "Cannot deploy: secrets have changed."
+c10220 empty-list.json "$MSG "
+c10220 gap.json "$MSG TOKEN_KEYS, , WATERMARK_KEY"
+c10220 twice.json "$MSG TOKEN_KEYS $MSG FLOW_RELAY_KEYS"
+c10220 coded.json "$MSG TOKEN_KEYS [code: 10220]"
+jq -nc --arg m "$MSG TOKEN_KEYS" '{success: false, errors: [{code: 10220, message: $m},
+  {code: 10220, message: "The following secrets have changed: FLOW_RELAY_KEYS"}]}' >"$T/two-errors.json"
+jq -nc --arg m "$MSG TOKEN_KEYS" '{success: false, errors: [{code: 10220, message: $m}, {code: 10021, message: "other"}]}' >"$T/mixed.json"
+deployments() { printf '{"success":%s,"result":{"deployments":[{"versions":[{"version_id":"%s","percentage":100}]}]}}' "$2" "$3" >"$T/$1"; }
+deployments lite-v1.json true "$V1"
+deployments lite-v2.json true "$V2"
+deployments lite-v1-unsure.json false "$V1"
+deployments router-r1.json true "$R1"
+echo '{"success":true,"result":[{"name":"TOKEN_KEYS"},{"name":"FLOW_RELAY_KEYS"}]}' >"$T/secrets.json"
+echo '{"success":false,"result":[{"name":"TOKEN_KEYS"},{"name":"FLOW_RELAY_KEYS"}]}' >"$T/secrets-unsure.json"
+echo '{"success":true,"result":[{"name":"TOKEN_KEYS"}]}' >"$T/no-relay.json"
+echo '{"channel":"production","seq":36,"packs":{"reference":"2.0.0"}}' >"$T/flows.json"
+
+LITE_OK=(FAKE_POST_tamma_brain_lite_deployments="200 ok.json" FAKE_GET_tamma_brain_lite_deployments="200 lite-v1.json"
+         FAKE_GET_tamma_brain_lite_secrets="200 secrets.json")
+ROUTER_OK=(FAKE_POST_tamma_brain_router_deployments="200 ok.json" FAKE_GET_tamma_brain_router_deployments="200 router-r1.json")
+HEALTHY=(FAKE_PROBE="503 flows.json")
+refused() { echo "FAKE_POST_tamma_brain_lite_deployments=409 $1"; }
+FORCE_OK="FAKE_POST_tamma_brain_lite_deployments_force=200 ok.json"
+
+# rb <name> <want exit> <want summary pattern> [env...]
+rb() {
+  local name="$1" want="$2" pattern="$3"; shift 3
+  local status=0 out
+  reset; : >"$T/posts"; : >"$T/gh-calls"
+  out="$(env -i PATH="$PATH" HOME="$HOME" GITHUB_STEP_SUMMARY="$T/summary" \
+    CLOUDFLARE_API_TOKEN="$TOKEN" CLOUDFLARE_ACCOUNT_ID=acct CF_API=https://api.test HOST=https://brain.test \
+    LITE_SCRIPT=tamma-brain-lite ROUTER_SCRIPT=tamma-brain-router \
+    LITE_SECRETS="TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256" \
+    LITE_PREV="$V1" LITE_PREV_ADMIN_FP="$FP" ADMIN_FP="$FP" ROUTE_LIVE=1 RELAY_KEYS_BEFORE=true \
+    REPO=o/r GH_TOKEN=gh-token ROLLBACK_GH="$T/bin/fake-gh" \
+    ROLLBACK_CURL="$T/bin/fake-curl" ROLLBACK_CLOCK="cat $T/clock" ROLLBACK_SLEEP="$T/bin/fake-sleep" \
+    "$@" bash deploy/lite/rollback.sh 2>&1)" || status=$?
+  printf -- '--- rollback: %s (exit %s, clock %s)\n%s\n%s\n' "$name" "$status" "$(cat "$T/clock")" "$out" "$(cat "$T/summary")"
+  [ "$status" = "$want" ] || fail "rollback $name: exit $status, want $want"
+  grep -qE -- "$pattern" "$T/summary" || fail "rollback $name: summary does not match: $pattern"
+  if grep -qF -- "$TOKEN" "$T/calls"; then fail "rollback $name: the token was in curl's argv"; fi
+  if grep -qF -- "$TOKEN" <<<"$out$(cat "$T/summary")"; then fail "rollback $name: the token was printed"; fi
+  [ "$(cat "$T/clock")" -le 1120 ] || fail "rollback $name: the check ran to $(cat "$T/clock"), past 120s"
+  LAST_OUT="$out"
+}
+posted() { grep -c "^$1 $2 " "$T/posts" || true; }
+forced() { posted tamma-brain-lite deployments_force; }
+
+rb "rolled back and checked: route kept" 0 '^### Deploy failed: rolled back, route kept$' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}"
+grep -qx -- "- rolled back Lite to $V1" "$T/summary" || fail "kept: the summary does not name the version"
+grep -q "\"version_id\":\"$V1\",\"percentage\":100" "$T/posts" || fail "kept: did not deploy $V1 at 100%"
+[ "$(posted tamma-brain-router deployments)" = 0 ] || fail "kept: rolled back a router it did not deploy"
+[ "$(cat "$T/n.probe")" = 3 ] || fail "kept: $(cat "$T/n.probe") check rounds, want 3"
+[ ! -s "$T/gh-calls" ] || fail "kept: asked GitHub without forcing anything"
+
+rb "router deployed too: both rolled back" 0 "^- rolled back the router to $R1\$" \
+  "${LITE_OK[@]}" "${ROUTER_OK[@]}" "${HEALTHY[@]}" ROUTER_DEPLOYED=1 ROUTER_PREV="$R1"
+
+# -- forcing past 10220 (review items 1-3) -----------------------------------
+rb "this deploy's secrets changed: asked twice, forced once" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK"
+[ "$(forced)" = 1 ] || fail "forced: $(forced) forced deployments, want 1"
+[ "$(posted tamma-brain-lite deployments)" = 2 ] || fail "forced: $(posted tamma-brain-lite deployments) unforced asks, want 2"
+grep -q 'actions/workflows/deploy-hetzner.yml/runs?status=in_progress' "$T/gh-calls" || fail "forced: did not ask about Hetzner deploys"
+
+rb "a Hetzner deploy is running: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH=1
+[ "$(forced)" = 0 ] || fail "hetzner running: forced"
+grep -q 'a Hetzner deploy is running' <<<"$LAST_OUT" || fail "hetzner running: not said"
+
+rb "GitHub cannot say: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH=fail
+[ "$(forced)" = 0 ] || fail "gh fails: forced"
+
+rb "relay key rotated between the two asks: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "FAKE_POST_tamma_brain_lite_deployments_1=409 ours.json" \
+  "FAKE_POST_tamma_brain_lite_deployments_2=409 relay.json" "$FORCE_OK"
+[ "$(forced)" = 0 ] || fail "rotated between asks: forced"
+grep -q 'secret FLOW_RELAY_KEYS changed since' <<<"$LAST_OUT" || fail "rotated between asks: not said"
+
+rb "the second ask deploys: no force" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "FAKE_POST_tamma_brain_lite_deployments_1=409 ours.json" \
+  "FAKE_POST_tamma_brain_lite_deployments_2=200 ok.json"
+[ "$(forced)" = 0 ] || fail "second ask deploys: forced"
+
+rb "a forced deployment that fails is not sent again" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "FAKE_POST_tamma_brain_lite_deployments_force=503 err.json"
+[ "$(forced)" = 1 ] || fail "force 5xx: $(forced) forced deployments, want 1"
+rb "a forced deployment with no answer is not sent again" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "FAKE_POST_tamma_brain_lite_deployments_force=000 -"
+[ "$(forced)" = 1 ] || fail "force 000: $(forced) forced deployments, want 1"
+
+rb "a relay key changed: not put back" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused relay.json)" "$FORCE_OK"
+[ "$(forced)" = 0 ] || fail "relay: forced anyway"
+
+rb "admin hash changed, same fingerprint: forced" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused admin.json)" "$FORCE_OK"
+[ "$(forced)" = 1 ] || fail "admin same fp: not forced"
+rb "admin hash changed, another fingerprint: not put back" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused admin.json)" "$FORCE_OK" ADMIN_FP=fedcba9876543210
+[ "$(forced)" = 0 ] || fail "admin other fp: forced"
+grep -q 'ADMIN_TOKEN_SHA256 changed' <<<"$LAST_OUT" || fail "admin other fp: not said"
+rb "admin hash changed, fingerprint unknown: not put back" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused admin.json)" "$FORCE_OK" LITE_PREV_ADMIN_FP=
+[ "$(forced)" = 0 ] || fail "admin no fp: forced"
+
+for shape in unnamed empty-list gap twice two-errors mixed; do
+  rb "10220 shaped '$shape': not forced" 1 'could not roll Lite back' \
+    "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused "$shape.json")" "$FORCE_OK"
+  [ "$(forced)" = 0 ] || fail "$shape: forced"
+done
+rb "10220 list with a [code] suffix: forced" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused coded.json)" "$FORCE_OK"
+rb "10220 as a 200: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "FAKE_POST_tamma_brain_lite_deployments=200 ours.json" "$FORCE_OK"
+[ "$(forced)" = 0 ] || fail "10220 as 200: forced"
+
+rb "router 10220: never forced" 1 "could not roll the router back to $R1" \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" ROUTER_DEPLOYED=1 ROUTER_PREV="$R1" \
+  FAKE_POST_tamma_brain_router_deployments="409 ours.json"
+[ "$(posted tamma-brain-router deployments_force)" = 0 ] || fail "router: forced"
+
+rb "rollback refused: route off" 1 "^- could not roll Lite back to $V1\$" \
+  "${LITE_OK[@]}" FAKE_POST_tamma_brain_lite_deployments="400 err.json"
+
+rb "an unforced 5xx is tried again" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_POST_tamma_brain_lite_deployments_1="503 err.json" \
+  FAKE_POST_tamma_brain_lite_deployments_2="000 -"
+[ "$(posted tamma-brain-lite deployments)" = 3 ] || fail "5xx: $(posted tamma-brain-lite deployments) posts, want 3"
+
+# -- verification (review item 6) --------------------------------------------
+rb "still another version after the rollback: route off" 1 'is not .* at 100% after the rollback' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_deployments="200 lite-v2.json"
+rb "deployments answer without success: route off" 1 'is not .* at 100% after the rollback' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_deployments="200 lite-v1-unsure.json"
+rb "relay keys gone after the rollback: route off" 1 'FLOW_RELAY_KEYS is not on Lite' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_secrets="200 no-relay.json"
+rb "secrets answer without success: route off" 1 'FLOW_RELAY_KEYS is not on Lite' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_secrets="200 secrets-unsure.json"
+
+# -- the check through the route (review item 4) -----------------------------
+rb "rollback check fails: route off" 1 'did not pass the check through https://brain.test within 120s' \
+  "${LITE_OK[@]}" FAKE_PROBE="401 -"
+grep -q "^- rolled back Lite to $V1\$" "$T/summary" || fail "check fails: the rollback is not in the summary"
+rb "slow answers: no request runs past 120s" 1 'did not pass the check' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_PROBE_COST=30
+grep -qE -- '--max-time (10|[1-9]) ' "$T/calls" || fail "slow: requests not cut to the time left"
+rb "a good round between bad ones is not enough" 1 'did not pass the check' \
+  "${LITE_OK[@]}" FAKE_PROBE="503 -" FAKE_PROBE_2="503 flows.json" FAKE_PROBE_3="503 flows.json"
+rb "a short blip, then three good rounds" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_PROBE_1="401 -" FAKE_PROBE_2="503 -"
+[ "$(cat "$T/n.probe")" = 5 ] || fail "blip: $(cat "$T/n.probe") rounds, want 5"
+
+# -- nothing to go back to ----------------------------------------------------
+rb "first deploy (nothing recorded): route off" 1 'no clean previous Lite version was recorded' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" LITE_PREV=
+[ ! -s "$T/calls" ] || fail "first deploy: called the API"
+rb "router deployed, no previous router: Lite back, route off" 1 'no previous router version' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" ROUTER_DEPLOYED=1 ROUTER_PREV=
+grep -q "^- rolled back Lite to $V1\$" "$T/summary" || fail "no router prev: Lite was not rolled back"
+rb "route was off before the run: back, then route off" 1 'the route was not on before this run' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" ROUTE_LIVE=
+[ "$(cat "$T/n.probe" 2>/dev/null || echo 0)" = 0 ] || fail "route was off: checked through the route"
+
+if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "all Lite rollback checks passed"
