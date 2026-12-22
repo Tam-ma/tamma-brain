@@ -191,14 +191,15 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma e9c4838 (engine 13: a stage can name a stored prompt,
-          # #812 and #813; plus #816, no crash on a wait that is overdue at start).
-          # Production's image of it is ghcr.io/tam-ma/tamma-elsa:sha-e9c4838. Built here
-          # from the same commit with the test store build arg, so run.sh signs a flow
-          # store (flows and prompts) of its own per run.
-          - name: engine 13, e9c4838
-            ref: e9c4838bf30cb839cadb8485bfd30ac8817df80b
-            # S1 upgrade check: from the cells in production (bff40d0, below).
+          # The next cell: Tamma 69db5bf (engine 14: calls on an earlier stage's list,
+          # `from` params and the `data_calls` capability, #815; a flow's own file says
+          # in which pools it starts and `tamma:subflow` keeps it from clients, #817;
+          # with engine 13's stored prompts and #816, no crash on a wait that is overdue
+          # at start). Built here with the test store build arg, so run.sh signs a flow
+          # store (flows and prompts) of its own per run. SaaS runs e9c4838 (engine 13).
+          - name: engine 14, 69db5bf
+            ref: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
+            # S1 upgrade check: from the Desktop cells in production (bff40d0, below).
             upgrade_from: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
@@ -209,6 +210,11 @@ jobs:
             # The stage prompt case must run (real_cell_contract 4.7): run.sh
             # fails, rather than skips it, if it does not find the capability.
             stage_prompts: "1"
+            # The engine 14 cases must run too: each pool's catalog from the flow
+            # files' pools (#817) and the data call case (#815). run.sh fails if it
+            # does not find either in the source.
+            file_pools: "1"
+            data_calls: "1"
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bff40d0 on both
           # pools (Tamma #811, engine 12, the cell's workflow catalog). Built here from
           # the same commit, with the test store build arg as above: production's image
@@ -235,6 +241,8 @@ jobs:
           ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
           UPGRADE_RUNS: ${{ matrix.cell.upgrade_runs }}
           REQUIRE_STAGE_PROMPTS: ${{ matrix.cell.stage_prompts }}
+          REQUIRE_FILE_POOLS: ${{ matrix.cell.file_pools }}
+          REQUIRE_DATA_CALLS: ${{ matrix.cell.data_calls }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.
