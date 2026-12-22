@@ -131,6 +131,28 @@ fn provider_turn_null_max_turns_means_no_limit() {
     );
 }
 
+/// A catalog's `workflows` is bounded in the committed schemas as the gateway
+/// bounds it: [`MAX_CATALOG_WORKFLOWS`] (512) items, public and internal.
+#[test]
+fn committed_catalog_schemas_bound_the_workflows() {
+    use tamma_brain_protocol::MAX_CATALOG_WORKFLOWS;
+    assert_eq!(MAX_CATALOG_WORKFLOWS, 512);
+    for schema in [
+        "workflow_catalog_response.json",
+        "internal_cell_catalog_response.json",
+    ] {
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(schema_dir().join(schema)).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(
+            v["properties"]["workflows"]["maxItems"],
+            serde_json::json!(MAX_CATALOG_WORKFLOWS),
+            "{schema}"
+        );
+    }
+}
+
 /// The committed schemas take the Full gateway's examples in the shared
 /// contract fixture: the cell's catalog request and answer, a start answer
 /// with `delivers_changes`, and the public catalog.

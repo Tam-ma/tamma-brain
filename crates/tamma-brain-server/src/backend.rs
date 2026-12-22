@@ -33,14 +33,14 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
         InternalCatalogWorkflow, InternalCellActiveRequest, InternalCellCancelRequest,
-        InternalCellCatalogRequest, InternalCellCatalogResponse, InternalCellDecision,
-        InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
-        InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
-        InternalCellRespondRequest, InternalCellStartRequest, InternalChildResult,
-        InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
-        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
-        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        InternalCellCatalogRequest, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEraseSeatRequest, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
+        InternalCellStartRequest, InternalChildResult, InternalCompleteBody,
+        InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL,
+        HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT,
+        PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
+        PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -54,8 +54,9 @@ use tamma_brain_protocol::{
     RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion,
     WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
+    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS,
+    MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, MAX_FOR_EACH_FLOWS,
@@ -1555,64 +1556,118 @@ fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
     }
 }
 
-/// A cell catalog entry within the contract's bounds: an id, a title of 1 to
-/// [`L::MAX_TITLE_CHARS`] characters with no control character, an opaque
-/// version, and roles each named once.
-fn catalog_entry_ok(w: &InternalCatalogWorkflow) -> bool {
-    let title_ok = !w.title.trim().is_empty()
-        && w.title.chars().count() <= L::MAX_TITLE_CHARS
-        && !w.title.chars().any(char::is_control);
-    let roles_ok = w
-        .roles
-        .iter()
-        .enumerate()
-        .all(|(i, r)| !w.roles[..i].contains(r));
-    is_valid_id(&w.id)
-        && title_ok
-        && w.workflow_version
-            .as_deref()
-            .map_or(true, |v| opaque_ok(v, MAX_VERSION_CHARS))
-        && roles_ok
+/// A cell's catalog answer as the gateway reads it: the answer as a whole
+/// typed (a `pack_version` string, a list), each entry still JSON, so one
+/// entry out of bounds is left out rather than refusing the rest.
+/// [`InternalCellCatalogResponse`] is the contract.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct CellCatalogWire {
+    pack_version: String,
+    workflows: Vec<serde_json::Value>,
 }
 
-/// The public catalog from a cell's: bounded, each id once, sorted by id,
-/// `tier: "full"`, and the neutral reason on what is not available. A cell
-/// answer out of bounds is refused whole, never cut short.
+/// Why one catalog entry was left out, for the log (never its text).
+fn catalog_entry_fault(w: &InternalCatalogWorkflow) -> Option<&'static str> {
+    if !is_valid_id(&w.id) {
+        return Some("id");
+    }
+    if w.title.trim().is_empty()
+        || w.title.chars().count() > L::MAX_TITLE_CHARS
+        || w.title.chars().any(char::is_control)
+    {
+        return Some("title");
+    }
+    if !opaque_ok(&w.workflow_version, MAX_VERSION_CHARS) {
+        return Some("workflow_version");
+    }
+    if w.roles
+        .iter()
+        .enumerate()
+        .any(|(i, r)| w.roles[..i].contains(r))
+    {
+        return Some("roles");
+    }
+    None
+}
+
+/// The public catalog from a cell's: each id once, sorted by id,
+/// `tier: "full"`, and the neutral reason on what is not available.
+///
+/// The answer as a whole out of bounds (more than [`MAX_CATALOG_WORKFLOWS`]
+/// entries, a `pack_version` out of bounds, an id twice) is refused whole.
+/// An entry out of bounds (its shape, id, title, version or roles) is left
+/// out and logged by index and reason, with its id only when that is a
+/// valid id; the rest is listed.
 fn public_catalog(
-    resp: InternalCellCatalogResponse,
+    resp: CellCatalogWire,
+    cell_id: &str,
     protocol_version: &str,
 ) -> CoreResult<WorkflowCatalogResponse> {
-    let invalid = || upstream("cell returned an invalid workflow catalog");
+    let invalid = || {
+        tracing::warn!(
+            cell_id,
+            endpoint = PATH_WORKFLOW_CATALOG,
+            "elsa cell workflow catalog out of bounds"
+        );
+        upstream("cell returned an invalid workflow catalog")
+    };
     if resp.workflows.len() > MAX_CATALOG_WORKFLOWS
-        || resp
-            .pack_version
-            .as_deref()
-            .is_some_and(|v| !opaque_ok(v, MAX_VERSION_CHARS))
-        || !resp.workflows.iter().all(catalog_entry_ok)
+        || !opaque_ok(&resp.pack_version, MAX_VERSION_CHARS)
     {
         return Err(invalid());
     }
-    let mut workflows: Vec<WorkflowCatalogEntry> = resp
+    // An id twice is the answer's fault, whatever else is wrong with
+    // either entry.
+    let mut ids: Vec<&str> = resp
         .workflows
-        .into_iter()
-        .map(|w| WorkflowCatalogEntry {
-            unavailable_reason: (!w.available).then(|| WORKFLOW_UNAVAILABLE_REASON.to_string()),
-            id: w.id,
-            title: w.title,
-            workflow_version: w.workflow_version,
-            tier: WorkflowTier::Full,
-            delivers_changes: w.delivers_changes,
-            roles: w.roles,
-            available: w.available,
-        })
+        .iter()
+        .filter_map(|v| v.get("id").and_then(serde_json::Value::as_str))
+        .filter(|id| is_valid_id(id))
         .collect();
-    workflows.sort_by(|a, b| a.id.cmp(&b.id));
-    if workflows.windows(2).any(|p| p[0].id == p[1].id) {
+    ids.sort_unstable();
+    if ids.windows(2).any(|p| p[0] == p[1]) {
         return Err(invalid());
     }
+    let mut workflows = Vec::with_capacity(resp.workflows.len());
+    for (index, raw) in resp.workflows.into_iter().enumerate() {
+        let valid_id = raw
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| is_valid_id(id))
+            .map(str::to_string);
+        let fault = match serde_json::from_value::<InternalCatalogWorkflow>(raw) {
+            Ok(w) => match catalog_entry_fault(&w) {
+                None => {
+                    workflows.push(WorkflowCatalogEntry {
+                        unavailable_reason: (!w.available)
+                            .then(|| WORKFLOW_UNAVAILABLE_REASON.to_string()),
+                        id: w.id,
+                        title: w.title,
+                        workflow_version: Some(w.workflow_version),
+                        tier: WorkflowTier::Full,
+                        delivers_changes: w.delivers_changes,
+                        roles: w.roles,
+                        available: w.available,
+                    });
+                    continue;
+                }
+                Some(fault) => fault,
+            },
+            Err(_) => "shape",
+        };
+        tracing::warn!(
+            cell_id,
+            endpoint = PATH_WORKFLOW_CATALOG,
+            index,
+            reason = fault,
+            workflow_id = valid_id.as_deref().unwrap_or("-"),
+            "elsa cell workflow catalog entry left out"
+        );
+    }
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(WorkflowCatalogResponse {
         protocol_version: protocol_version.into(),
-        pack_version: resp.pack_version.filter(|_| !workflows.is_empty()),
+        pack_version: (!workflows.is_empty()).then_some(resp.pack_version),
         workflows,
     })
 }
@@ -1714,8 +1769,15 @@ impl ElsaCellBackend {
                 return Err(upstream("cell returned an error status"));
             }
         }
+        // A catalog answer may list 512 workflows: it has its own, larger
+        // bound. Every other answer keeps `max_response_bytes`.
+        let max = if path == PATH_WORKFLOW_CATALOG {
+            self.s.max_response_bytes.max(MAX_CATALOG_RESPONSE_BYTES)
+        } else {
+            self.s.max_response_bytes
+        };
         let buf = self
-            .read_body(resp)
+            .read_body_max(resp, max)
             .await
             .inspect_err(|e| log_unread_body(cell, path, status, e))?;
         // A `not_delivered` body is typed (Tamma #803), so it decodes as
@@ -1803,18 +1865,20 @@ impl ElsaCellBackend {
     }
 
     /// Read a success body, bounded by `max_response_bytes`.
-    async fn read_body(&self, mut resp: reqwest::Response) -> CoreResult<Vec<u8>> {
-        if resp
-            .content_length()
-            .is_some_and(|n| n > self.s.max_response_bytes as u64)
-        {
+    async fn read_body(&self, resp: reqwest::Response) -> CoreResult<Vec<u8>> {
+        self.read_body_max(resp, self.s.max_response_bytes).await
+    }
+
+    /// Read a success body of at most `max` bytes.
+    async fn read_body_max(&self, mut resp: reqwest::Response, max: usize) -> CoreResult<Vec<u8>> {
+        if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(upstream("cell response too large"));
         }
         let mut buf = Vec::new();
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    if buf.len() + chunk.len() > self.s.max_response_bytes {
+                    if buf.len() + chunk.len() > max {
                         return Err(upstream("cell response too large"));
                     }
                     buf.extend_from_slice(&chunk);
@@ -2777,8 +2841,8 @@ impl ElsaCellBackend {
             protocol_version: Some(negotiated.into()),
             capabilities: probe.capabilities.clone(),
         };
-        let resp = match self
-            .call::<_, InternalCellCatalogResponse>(
+        match self
+            .call::<_, CellCatalogWire>(
                 &cell,
                 ctx.pool,
                 PATH_WORKFLOW_CATALOG,
@@ -2788,24 +2852,17 @@ impl ElsaCellBackend {
             )
             .await
         {
-            Ok(r) => r,
-            // An older cell image without the route.
+            Ok(resp) => public_catalog(resp, &cell.cell_id, negotiated),
+            // An older cell image without the route lists nothing.
             Err(CoreError::NotFound(_) | CoreError::UnknownInstance) => {
-                InternalCellCatalogResponse {
+                Ok(WorkflowCatalogResponse {
+                    protocol_version: negotiated.into(),
                     pack_version: None,
                     workflows: Vec::new(),
-                }
+                })
             }
-            Err(e) => return Err(e),
-        };
-        public_catalog(resp, negotiated).inspect_err(|_| {
-            // Never the body: only which cell and route.
-            tracing::warn!(
-                cell_id = %cell.cell_id,
-                endpoint = PATH_WORKFLOW_CATALOG,
-                "elsa cell workflow catalog out of bounds"
-            );
-        })
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn advance(

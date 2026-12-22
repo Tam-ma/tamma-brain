@@ -179,6 +179,11 @@ struct Inner {
     /// How `/workflows/catalog` answers: `(status, body)`. `None`: `404`
     /// with no body, as a cell image without the route.
     catalog_reply: Mutex<Option<(u16, Value)>>,
+    /// When set, `/workflows/catalog` answers `(status, text)` as written,
+    /// before `catalog_reply`.
+    catalog_text: Mutex<Option<(u16, String)>>,
+    /// Per tenant, before `catalog_reply`.
+    catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -255,6 +260,8 @@ impl MockCell {
             duplicate_instance_id: Mutex::new(None),
             start_delivers_changes: Mutex::new(None),
             catalog_reply: Mutex::new(None),
+            catalog_text: Mutex::new(None),
+            catalog_by_tenant: Mutex::new(HashMap::new()),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -339,6 +346,22 @@ impl MockCell {
     /// `/workflows/catalog` answers `status` with `body` (`None`: `404`).
     pub fn catalog_reply(&self, reply: Option<(u16, Value)>) {
         *self.inner.catalog_reply.lock().expect("lock") = reply;
+    }
+
+    /// `/workflows/catalog` answers `tenant` with `status` and `body`
+    /// (`None`: as for every tenant).
+    pub fn catalog_reply_for(&self, tenant: &str, reply: Option<(u16, Value)>) {
+        let mut m = self.inner.catalog_by_tenant.lock().expect("lock");
+        match reply {
+            Some(r) => m.insert(tenant.to_string(), r),
+            None => m.remove(tenant),
+        };
+    }
+
+    /// `/workflows/catalog` answers `status` with `text` as written (JSON
+    /// the stand-in would not write itself, such as escaped characters).
+    pub fn catalog_reply_text(&self, reply: Option<(u16, String)>) {
+        *self.inner.catalog_text.lock().expect("lock") = reply;
     }
 
     /// The next `next-step` answers with `decision`.
@@ -835,7 +858,21 @@ async fn workflow_catalog(
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match inner.catalog_reply.lock().expect("lock").clone() {
+    if let Some((status, text)) = inner.catalog_text.lock().expect("lock").clone() {
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            text,
+        )
+            .into_response();
+    }
+    let own = inner
+        .catalog_by_tenant
+        .lock()
+        .expect("lock")
+        .get(&tenant)
+        .cloned();
+    match own.or_else(|| inner.catalog_reply.lock().expect("lock").clone()) {
         Some((status, body)) => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(body),

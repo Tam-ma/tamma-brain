@@ -24,7 +24,8 @@
       "type": "array",
       "items": {
         "$ref": "#/definitions/WorkflowCatalogEntry"
-      }
+      },
+      "maxItems": 512
     }
   },
   "definitions": {

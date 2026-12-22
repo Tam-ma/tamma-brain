@@ -1,25 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "InternalCellCatalogResponse",
-  "description": "The cell's catalog. The gateway checks its bounds, sorts it by `id` and adds `tier` and the neutral `unavailable_reason`.",
+  "description": "The cell's catalog. The gateway checks its bounds, sorts it by `id` and adds `tier` and the neutral `unavailable_reason`. Out of bounds as a whole (too many entries, `pack_version`, an id twice) it is refused; an entry out of bounds is left out and the rest listed.",
   "type": "object",
   "required": [
+    "pack_version",
     "workflows"
   ],
   "properties": {
     "pack_version": {
-      "description": "The pack version (`pack_id@version`) a new run pins.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "The pack version (`pack_id@version`) a new run pins. Required; missing or null, the answer is refused whole.",
+      "type": "string"
     },
     "workflows": {
       "description": "At most [`super::MAX_CATALOG_WORKFLOWS`].",
       "type": "array",
       "items": {
         "$ref": "#/definitions/InternalCatalogWorkflow"
-      }
+      },
+      "maxItems": 512
     }
   },
   "definitions": {
@@ -31,7 +30,8 @@
         "delivers_changes",
         "id",
         "roles",
-        "title"
+        "title",
+        "workflow_version"
       ],
       "properties": {
         "available": {
@@ -55,10 +55,8 @@
           "type": "string"
         },
         "workflow_version": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Required; missing or null, the entry is left out.",
+          "type": "string"
         }
       }
     },

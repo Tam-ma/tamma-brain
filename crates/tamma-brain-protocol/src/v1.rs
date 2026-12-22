@@ -61,7 +61,14 @@ pub const WORKFLOW_CATALOG_PATH: &str = "/v1/workflows/catalog";
 /// whether the workflow is turned off or held, on Lite and on Full.
 pub const WORKFLOW_UNAVAILABLE_REASON: &str = "This workflow is not available right now.";
 /// Most workflows one catalog lists; a cell that sends more is refused.
-pub const MAX_CATALOG_WORKFLOWS: usize = 128;
+/// The schemas' `maxItems` on `workflows` says the same (kept equal by a
+/// test).
+pub const MAX_CATALOG_WORKFLOWS: usize = 512;
+/// Most bytes of a cell's catalog answer the gateway reads. The largest
+/// catalog in bounds (512 workflows, ids of 128, titles of 256 characters
+/// written as `\uXXXX` surrogate pairs, versions of 64, every role, indented)
+/// is about 1.9 MiB; this leaves twice that.
+pub const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Whether an `If-None-Match` field value names `etag` (RFC 9110 §13.1.2):
 /// `*` only as the whole value, otherwise a list of entity tags, each
@@ -709,6 +716,7 @@ pub struct WorkflowCatalogResponse {
     /// protocol, none that needs a capability the client does not declare
     /// (such as `reads_stages`). A start of a workflow left out is refused
     /// as it would be without the catalog.
+    #[schemars(length(max = 512))]
     pub workflows: Vec<WorkflowCatalogEntry>,
 }
 
@@ -3094,13 +3102,16 @@ pub mod internal {
     }
 
     /// The cell's catalog. The gateway checks its bounds, sorts it by `id`
-    /// and adds `tier` and the neutral `unavailable_reason`.
+    /// and adds `tier` and the neutral `unavailable_reason`. Out of bounds as
+    /// a whole (too many entries, `pack_version`, an id twice) it is refused;
+    /// an entry out of bounds is left out and the rest listed.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellCatalogResponse {
-        /// The pack version (`pack_id@version`) a new run pins.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub pack_version: Option<String>,
+        /// The pack version (`pack_id@version`) a new run pins. Required;
+        /// missing or null, the answer is refused whole.
+        pub pack_version: String,
         /// At most [`super::MAX_CATALOG_WORKFLOWS`].
+        #[schemars(length(max = 512))]
         pub workflows: Vec<InternalCatalogWorkflow>,
     }
 
@@ -3109,8 +3120,8 @@ pub mod internal {
     pub struct InternalCatalogWorkflow {
         pub id: String,
         pub title: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub workflow_version: Option<String>,
+        /// Required; missing or null, the entry is left out.
+        pub workflow_version: String,
         pub delivers_changes: bool,
         /// Each once, in stage order.
         pub roles: Vec<Role>,
