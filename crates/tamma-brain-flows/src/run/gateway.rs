@@ -25,10 +25,10 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
-    flow_store::build_store,
+    flow_store::{build_store, sign_index, FlowIndex, IndexedWorkflow, INDEX_FILE},
     now_ms,
     requires::GATEWAY_VERSION,
-    util::b64e,
+    util::{b64d, b64e},
 };
 use tamma_brain_lite::packs::TARGET;
 use tamma_brain_protocol::{CellPool, SeatTier, DPOP_HEADER, LITE_FLOWS_PATH};
@@ -57,6 +57,8 @@ pub trait Gateway {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(u16, Value), String>;
+
+    fn get(&self, path: &str, headers: &[(String, String)]) -> Result<(u16, Value), String>;
 }
 
 /// The keys of one run. Never written anywhere but the run's own directory.
@@ -103,13 +105,45 @@ impl Keys {
     /// The flow store that has `pack_json` as its only pack, `tag`. The local
     /// Worker trusts this run's key alone, and no other Worker trusts it.
     pub fn objects(&self, tag: &str, pack_json: &str) -> Vec<(String, Vec<u8>)> {
+        self.objects_turning_off(tag, pack_json, &[])
+    }
+
+    /// The same, with the index turning off the pack's workflows `off`
+    /// (`"workflows": {"<id>": {"enabled": false}}`).
+    pub fn objects_turning_off(
+        &self,
+        tag: &str,
+        pack_json: &str,
+        off: &[&str],
+    ) -> Vec<(String, Vec<u8>)> {
         let (id, version) = tag.split_once('@').unwrap_or((tag, ""));
         let flows = [(id, version, pack_json.as_bytes(), BTreeMap::new())];
-        build_store(TARGET, CHANNEL, 1, &flows, KEY_ID, &self.pack)
+        let mut files = build_store(TARGET, CHANNEL, 1, &flows, KEY_ID, &self.pack);
+        if !off.is_empty() {
+            let mut index = signed_index(&files[INDEX_FILE]);
+            if let Some(flow) = index.flows.get_mut(id) {
+                for w in off {
+                    flow.workflows
+                        .insert(w.to_string(), IndexedWorkflow { enabled: false });
+                }
+            }
+            files.insert(INDEX_FILE.into(), sign_index(&index, KEY_ID, &self.pack));
+        }
+        files
             .into_iter()
             .map(|(path, bytes)| (format!("{CHANNEL}/{path}"), bytes))
             .collect()
     }
+}
+
+/// The index in an envelope [`build_store`] made.
+fn signed_index(envelope: &[u8]) -> FlowIndex {
+    let envelope: Value = serde_json::from_slice(envelope).unwrap_or_default();
+    let payload = envelope["payload"]
+        .as_str()
+        .and_then(b64d)
+        .unwrap_or_default();
+    serde_json::from_slice(&payload).expect("build_store signs an index")
 }
 
 /// A signed-in seat with one registered device.
@@ -144,6 +178,21 @@ impl<'a> Seat<'a> {
     }
 
     pub fn post(&mut self, path: &str, body: &Value) -> Result<(u16, Value), String> {
+        let mut headers = self.signed_in("POST", path);
+        headers.push(("content-type".into(), "application/json".into()));
+        let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        self.gateway.post(path, &headers, &body)
+    }
+
+    /// A GET with the seat's bearer and a DPoP proof, and `extra` headers.
+    pub fn get(&mut self, path: &str, extra: &[(&str, &str)]) -> Result<(u16, Value), String> {
+        let mut headers = self.signed_in("GET", path);
+        headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        self.gateway.get(path, &headers)
+    }
+
+    /// The bearer and a DPoP proof for `method` on `path`.
+    fn signed_in(&mut self, method: &str, path: &str) -> Vec<(String, String)> {
         let now = now_ms();
         // A run paused at a breakpoint can outlive its sign-in.
         if now.saturating_sub(self.minted_ms) > BEARER_MS / 2 {
@@ -166,14 +215,11 @@ impl<'a> Seat<'a> {
             };
             self.bearer = client::mint_seat_jwt(self.issuer, "local", &claims);
         }
-        let proof = client::dpop_proof(&self.device, DEVICE, "POST", path, &self.bearer, now);
-        let headers = [
+        let proof = client::dpop_proof(&self.device, DEVICE, method, path, &self.bearer, now);
+        vec![
             ("authorization".into(), format!("Bearer {}", self.bearer)),
-            ("content-type".into(), "application/json".into()),
             (DPOP_HEADER.to_string(), proof),
-        ];
-        let body = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-        self.gateway.post(path, &headers, &body)
+        ]
     }
 }
 
@@ -418,8 +464,24 @@ impl Workerd {
         objects: &[(String, Vec<u8>)],
         stop: Arc<AtomicBool>,
     ) -> Result<Self, Stop> {
+        let runner = std::env::current_exe()
+            .map_err(|e| Stop::failed("RUNNER.GATEWAY", format!("local gateway: {e}")))?;
+        Self::start_with(&runner, worker, wrangler, vars, objects, stop)
+    }
+
+    /// The same, with `runner`, a `tamma-brain-flows` program, as the
+    /// supervisor: for tests, where this process is the test harness.
+    pub fn start_with(
+        runner: &Path,
+        worker: &Path,
+        wrangler: &[String],
+        vars: &Value,
+        objects: &[(String, Vec<u8>)],
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, Stop> {
         let failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
-        let mut gateway = Self::spawn(worker, wrangler, vars, objects, stop).map_err(failed)?;
+        let mut gateway =
+            Self::spawn(runner, worker, wrangler, vars, objects, stop).map_err(failed)?;
         let mut until = Instant::now() + INSTALL_TIMEOUT;
         let mut installed = false;
         loop {
@@ -443,7 +505,13 @@ impl Workerd {
         self.starting.set(false);
     }
 
+    /// Where workerd keeps the run's Durable Objects and R2 (`--persist-to`).
+    pub fn state_dir(&self) -> PathBuf {
+        self.dir.join(supervisor::STATE)
+    }
+
     fn spawn(
+        runner: &Path,
         worker: &Path,
         wrangler: &[String],
         vars: &Value,
@@ -461,7 +529,7 @@ impl Workerd {
 
         // The supervisor makes the directory, so that there is none without
         // someone to delete it.
-        let mut c = supervisor::command(wrangler).map_err(io)?;
+        let mut c = supervisor::command_of(runner, wrangler);
         offline(&mut c);
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -600,11 +668,26 @@ impl Gateway for Workerd {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(u16, Value), String> {
-        let mut r = self.http.post(format!("{}{path}", self.base));
+        let r = self.http.post(format!("{}{path}", self.base));
+        self.answer(r.body(body.to_vec()), headers)
+    }
+
+    fn get(&self, path: &str, headers: &[(String, String)]) -> Result<(u16, Value), String> {
+        let r = self.http.get(format!("{}{path}", self.base));
+        self.answer(r, headers)
+    }
+}
+
+impl Workerd {
+    fn answer(
+        &self,
+        mut r: reqwest::blocking::RequestBuilder,
+        headers: &[(String, String)],
+    ) -> Result<(u16, Value), String> {
         for (k, v) in headers {
             r = r.header(k, v);
         }
-        let (status, bytes) = self.send(r.body(body.to_vec()))?;
+        let (status, bytes) = self.send(r)?;
         Ok((
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),

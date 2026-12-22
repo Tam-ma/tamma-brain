@@ -24,17 +24,20 @@ pub const LOG: &str = "wrangler.log";
 pub const STOPPED: &str = "stopped";
 /// Appears once wrangler has run, so it is installed.
 pub const INSTALLED: &str = "installed";
+/// Where wrangler keeps local state, in the run's directory.
+pub const STATE: &str = "state";
 /// The objects to store, one `<file> <bucket>/<key>` per line.
 pub const OBJECTS: &str = "objects";
 
-/// The supervisor of a new run.
-pub fn command(wrangler: &[String]) -> std::io::Result<Command> {
-    let mut c = Command::new(std::env::current_exe()?);
+/// The supervisor of a new run: `runner`, a `tamma-brain-flows` program. The
+/// CLI passes itself; in a test this process is the harness, so not that.
+pub fn command_of(runner: &Path, wrangler: &[String]) -> Command {
+    let mut c = Command::new(runner);
     c.args(["run", SUPERVISE]).args(wrangler);
     // Windows does not delete a directory someone is in.
     c.current_dir(std::env::temp_dir());
     apart(&mut c);
-    Ok(c)
+    c
 }
 
 /// Away from the terminal's group, so that Ctrl-C does not end it.
@@ -266,7 +269,7 @@ fn call(wrangler: &[String], args: &[&str]) -> Result<ExitStatus, String> {
     Command::new(program(name))
         .args(words)
         .args(args)
-        .args(["--local", "--persist-to", "state"])
+        .args(["--local", "--persist-to", STATE])
         .args(["--config", "wrangler.json"])
         .stdin(Stdio::null())
         .status()
