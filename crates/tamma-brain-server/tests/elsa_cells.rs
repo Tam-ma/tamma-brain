@@ -7767,6 +7767,15 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     // At the cell's caps, counted in UTF-16 units as the cell counts them,
     // and with any character the cell's template check lets through.
     let emoji = "\u{1F600}"; // two UTF-16 units
+
+    // A literal param text as `file_issue` takes it: line breaks, a tab,
+    // and the cap in UTF-16 units.
+    let literal_at_cap = |cap: usize| {
+        let head = "Line one\r\nLine two\n\tindented\n";
+        let rest = cap - head.len();
+        format!("{head}{}{}", emoji.repeat(rest / 2), "x".repeat(rest % 2))
+    };
+    assert_eq!(literal_at_cap(4000).encode_utf16().count(), 4000);
     let at_cap = |cap: usize| {
         format!(
             "{{plan.files}}{}{}",
@@ -7795,6 +7804,23 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
                     json!({"labels": [{"fill": "{input.label}"}, {"fill": "{triage.kind}"}]})
             }),
         ),
+        (
+            "a multi-line literal body at the cap",
+            Box::new(move |s| {
+                s["exact_calls"][2]["params"] = json!({
+                    "title": "Fixed title",
+                    "body": literal_at_cap(4000),
+                    "labels": ["tamma:docs"],
+                })
+            }),
+        ),
+        (
+            "a multi-line literal in a list at the cap",
+            Box::new(move |s| {
+                s["exact_calls"][2]["params"] =
+                    json!({"labels": [literal_at_cap(4000), {"fill": "{triage.kind}"}]})
+            }),
+        ),
     ];
     for (what, edit) in passing {
         let mut s = good.clone();
@@ -7803,6 +7829,10 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
         assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
         assert_eq!(
             r.body["decision"]["body"]["brief_fill"], s["brief_fill"],
+            "{what}"
+        );
+        assert_eq!(
+            r.body["decision"]["body"]["exact_calls"], s["exact_calls"],
             "{what}"
         );
     }
@@ -7895,6 +7925,21 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
             json!({"labels": (0..17).map(|i| format!("l{i}")).collect::<Vec<_>>()}),
         ),
         ("params empty list", json!({"labels": []})),
+        ("params long literal", json!({"body": literal_at_cap(4001)})),
+        (
+            "params long literal in a list",
+            json!({"labels": [literal_at_cap(4001)]}),
+        ),
+        ("params empty literal", json!({"body": ""})),
+        ("params empty literal in a list", json!({"labels": [""]})),
+        (
+            "params literal with a bell",
+            json!({"body": "Line one\n\u{7} ring"}),
+        ),
+        (
+            "params literal in a list with a bell",
+            json!({"labels": ["ring \u{7}"]}),
+        ),
         ("params number", json!({"labels": 3})),
         ("params nested list", json!({"labels": [["x"]]})),
         (
