@@ -15,7 +15,7 @@
       ]
     },
     "answered_by": {
-      "description": "Audit-only attribution: `\"auto\"` (Desktop orchestrator within user's automation level) or `\"user\"` (human answered). Accepted identically.",
+      "description": "`\"auto\"` (Desktop answered within the user's automation level) or `\"user\"` (a person answered). Passed to the cell as sent, never filled in. An ask or a named choice needs `\"user\"`: the cell refuses others.",
       "anyOf": [
         {
           "$ref": "#/definitions/AnsweredBy"
@@ -64,7 +64,7 @@
   "additionalProperties": false,
   "definitions": {
     "AnsweredBy": {
-      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both.",
       "type": "string",
       "enum": [
         "auto",

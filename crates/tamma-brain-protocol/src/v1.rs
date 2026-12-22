@@ -1061,6 +1061,23 @@ pub struct StepReceipt {
     /// omitted (`None`) on deterministic/bookkeeping steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_role: Option<Role>,
+    /// The step's result, a closed id the flow routes on (Elsa engine 5,
+    /// R1): `^[a-z][a-z0-9_-]{0,31}$`. Passed to the cell unchanged; a
+    /// malformed value is refused (see [`receipt_result_ok`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// Whether `s` is a well-formed [`StepReceipt::result`]:
+/// `^[a-z][a-z0-9_-]{0,31}$`.
+pub fn receipt_result_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
 
 /// One issue a review left open. Each field is optional on the wire, as on
@@ -1244,8 +1261,9 @@ impl WaitQuestion {
     }
 }
 
-/// Who answered a paused decision/approval request (recorded for audit only;
-/// workflows accept both identically).
+/// Who answered a paused decision/approval request. The gateway passes it
+/// on exactly as the client sent it. Elsa engine 5 refuses an answer to an
+/// ask or a named choice unless it is `user`; other waits accept both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AnsweredBy {
@@ -1279,8 +1297,9 @@ pub struct RespondRequest {
     /// Optional guidance or answer (up to `MAX_ANSWER_CHARS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Audit-only attribution: `"auto"` (Desktop orchestrator within user's
-    /// automation level) or `"user"` (human answered). Accepted identically.
+    /// `"auto"` (Desktop answered within the user's automation level) or
+    /// `"user"` (a person answered). Passed to the cell as sent, never filled
+    /// in. An ask or a named choice needs `"user"`: the cell refuses others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within
@@ -2177,9 +2196,9 @@ pub mod internal {
         pub assumption_reason: Option<String>,
         /// `None` (or `0`): the wait has no deadline of its own and lasts
         /// until the run deadline.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at_ms: Option<u64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub questions: Option<Vec<WaitQuestion>>,
     }
 

@@ -550,6 +550,13 @@
             }
           ]
         },
+        "result": {
+          "description": "The step's result, a closed id the flow routes on (Elsa engine 5, R1): `^[a-z][a-z0-9_-]{0,31}$`. Passed to the cell unchanged; a malformed value is refused (see [`receipt_result_ok`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "review_approved": {
           "type": [
             "boolean",
