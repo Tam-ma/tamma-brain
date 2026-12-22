@@ -1187,10 +1187,12 @@ async fn next(
                     WaitOption {
                         id: "approve".into(),
                         label: "Approve".into(),
+                        orchestrator: false,
                     },
                     WaitOption {
                         id: "deny".into(),
                         label: "Deny".into(),
+                        orchestrator: false,
                     },
                 ],
                 action_key: req.receipt.action_key,
@@ -1301,10 +1303,12 @@ async fn next(
                         WaitOption {
                             id: "more_info".into(),
                             label: "Add more information".into(),
+                            orchestrator: false,
                         },
                         WaitOption {
                             id: "no_repro".into(),
                             label: "Go on without a reproduction".into(),
+                            orchestrator: false,
                         },
                     ],
                     action_key: None,
@@ -1384,10 +1388,12 @@ async fn next(
                         WaitOption {
                             id: "retry".into(),
                             label: "Retry with the root cause".into(),
+                            orchestrator: false,
                         },
                         WaitOption {
                             id: "abort".into(),
                             label: "Stop".into(),
+                            orchestrator: false,
                         },
                     ],
                     action_key: None,

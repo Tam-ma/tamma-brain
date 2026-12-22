@@ -4818,10 +4818,12 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                 WaitOption {
                     id: "retry".into(),
                     label: "Retry".into(),
+                    orchestrator: false,
                 },
                 WaitOption {
                     id: "abort".into(),
                     label: "Cancel".into(),
+                    orchestrator: false,
                 },
             ],
             questions: None,
@@ -5847,10 +5849,12 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
             WaitOption {
                 id: "approve".into(),
                 label: "Approve".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "change".into(),
                 label: "Ask for a change".into(),
+                orchestrator: false,
             },
         ],
         action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -5914,6 +5918,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         options: vec![WaitOption {
             id: "answer".into(),
             label: "Answer".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,
@@ -5968,10 +5973,12 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
                 WaitOption {
                     id: "approve".into(),
                     label: "Approve".into(),
+                    orchestrator: false,
                 },
                 WaitOption {
                     id: "change".into(),
                     label: "Ask for a change".into(),
+                    orchestrator: false,
                 },
             ],
             action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -6116,10 +6123,12 @@ async fn cell_400_error_code_passes_through_on_respond() {
             WaitOption {
                 id: "answer".into(),
                 label: "Answer".into(),
+                orchestrator: false,
             },
             WaitOption {
                 id: "proceed".into(),
                 label: "Proceed".into(),
+                orchestrator: false,
             },
         ],
         action_key: None,
@@ -9079,6 +9088,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
         options: vec![WaitOption {
             id: "go".into(),
             label: "Go on".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,
@@ -9203,6 +9213,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
         options: vec![WaitOption {
             id: "go".into(),
             label: "Go on".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,
@@ -9526,6 +9537,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
         options: vec![WaitOption {
             id: "go".into(),
             label: "Go on".into(),
+            orchestrator: false,
         }],
         action_key: None,
         assumed: None,
@@ -13123,4 +13135,246 @@ async fn a_start_declaring_stage_prompts_passes_it_to_the_cell() {
         "{}",
         hit.body
     );
+}
+
+/// The engine 15 example wait from the contract fixture: an option the
+/// Orchestrator may pick and one only the person may.
+fn orchestrator_wait(f: &Value) -> Value {
+    f["waits"]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|w| {
+            w["options"]
+                .as_array()
+                .is_some_and(|o| o.iter().any(|o| o.get("orchestrator").is_some()))
+        })
+        .expect("a wait with an orchestrator option")
+        .clone()
+}
+
+/// Tamma engine 15: an option's `orchestrator` flag reaches the client as
+/// the cell sent it, on the wait, on its idempotent replay and on
+/// `/v1/workflows/active`. An option without it, and a wait with none, are
+/// on the wire byte for byte as before: no `orchestrator` key at all.
+#[tokio::test]
+async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
+    use tamma_brain_protocol::internal::InternalAwaitHuman;
+    let f = contract_fixture();
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-oo", "seat-oo").await;
+    let example = orchestrator_wait(&f);
+    let start = |thread: &str| {
+        owner.post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {"device_id": "dev-1", "thread_id": thread, "origin": "chat"}
+            }),
+        )
+    };
+    let started = start("thread-orch").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let cur = Cursor::from_start(&started);
+    let wait: InternalAwaitHuman = serde_json::from_value(example.clone()).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let first = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["decision"]["kind"], "await_human");
+    assert_eq!(
+        first.body["decision"]["body"]["options"], example["options"],
+        "{}",
+        first.body
+    );
+    let raw = String::from_utf8_lossy(&first.raw).into_owned();
+    assert!(
+        raw.contains(r#"{"id":"try_again","label":"Try again","orchestrator":true}"#),
+        "{raw}"
+    );
+    assert!(
+        raw.contains(r#"{"id":"stop","label":"Stop here"}"#),
+        "{raw}"
+    );
+
+    // The same step sent again is served from the cache, flag and all.
+    let again = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert!(replayed(&again), "a replay");
+    assert!(again.raw == first.raw, "the cached answer");
+
+    let active = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-orch"}),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", active.body);
+    assert_eq!(
+        runs[0]["wait"]["options"], example["options"],
+        "{}",
+        active.body
+    );
+
+    // A wait with no flagged option: exactly today's bytes. An explicit
+    // `false` from the cell is left out, as an absent flag is.
+    let started = start("thread-person").await;
+    let cur = Cursor::from_start(&started);
+    let mut plain = example.clone();
+    plain["wait_id"] = json!("wait-person-only");
+    plain["options"] = json!([
+        {"id": "try_again", "label": "Try again", "orchestrator": false},
+        {"id": "stop", "label": "Stop here"}
+    ]);
+    let wait: InternalAwaitHuman = serde_json::from_value(plain).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let raw = String::from_utf8_lossy(&next.raw).into_owned();
+    assert!(
+        raw.contains(
+            r#""options":[{"id":"try_again","label":"Try again"},{"id":"stop","label":"Stop here"}]"#
+        ),
+        "{raw}"
+    );
+    assert!(!raw.contains("orchestrator"), "{raw}");
+    let active = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-person"}),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    assert!(
+        !String::from_utf8_lossy(&active.raw).contains("orchestrator"),
+        "{}",
+        active.body
+    );
+}
+
+/// An `orchestrator` that is not a JSON boolean is a malformed cell answer:
+/// `502 CELL.UPSTREAM_ERROR`, as any other.
+#[tokio::test]
+async fn orchestrator_wait_option_that_is_not_a_boolean_is_the_cells_fault() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ob", "seat-ob", CellPool::Desktop)
+            .await;
+    for bad in [json!("true"), json!(1), Value::Null, json!({})] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let cur = Cursor::from_start(&start);
+        let mut wait = orchestrator_wait(&f);
+        wait["options"][0]["orchestrator"] = bad.clone();
+        t.desktop[0].fail_next_with_body(
+            200,
+            json!({
+                "elsa_instance_id": "inst-ob",
+                "bookmark_token": "bm-ob",
+                "workflow_version": start.body["workflow_version"],
+                "pack_version": start.body["pack_version"],
+                "decision": {"kind": "await_human", "body": wait},
+            }),
+        );
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(next.status, StatusCode::BAD_GATEWAY, "{bad}: {}", next.body);
+        assert_eq!(next.body["code"], "CELL.UPSTREAM_ERROR", "{}", next.body);
+    }
+    // The same answer with a boolean passes: only the value was wrong.
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": "inst-ob",
+            "bookmark_token": "bm-ob",
+            "workflow_version": start.body["workflow_version"],
+            "pack_version": start.body["pack_version"],
+            "decision": {"kind": "await_human", "body": orchestrator_wait(&f)},
+        }),
+    );
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    assert_eq!(
+        next.body["decision"]["kind"], "await_human",
+        "{}",
+        next.body
+    );
+}
+
+/// `answered_by: auto` goes to the cell, which decides: the gateway never
+/// refuses it itself. On an option without the flag the cell's
+/// `400 approval_requires_user` reaches the client unchanged; on a flagged
+/// one the cell takes it.
+#[tokio::test]
+async fn auto_answer_goes_to_the_cell_and_its_approval_requires_user_passes_through() {
+    use tamma_brain_protocol::internal::InternalAwaitHuman;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-oa", "seat-oa", CellPool::Desktop)
+            .await;
+    let wait: InternalAwaitHuman = serde_json::from_value(orchestrator_wait(&f)).expect("wait");
+
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait.clone()));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+
+    // `stop` is the person's: the cell refuses the Orchestrator's answer.
+    let before = t.desktop[0].hits_on(PATH_RESPOND).len();
+    t.desktop[0].fail_next_with_error(400, "approval_requires_user");
+    let r = owner
+        .respond(json!({
+            "run_token": cur.run_token,
+            "wait_id": wait.wait_id,
+            "choice": "stop",
+            "answered_by": "auto",
+            "client_request_id": "cid-auto-stop"
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.body["code"], "bad_request", "{}", r.body);
+    assert_eq!(
+        r.body["message"], "bad request: approval_requires_user",
+        "{}",
+        r.body
+    );
+    let hits = t.desktop[0].hits_on(PATH_RESPOND);
+    assert_eq!(hits.len(), before + 1, "forwarded to the cell");
+    let fwd = hits.last().expect("respond forwarded");
+    assert_eq!(fwd.body["choice"], "stop", "{}", fwd.body);
+    assert_eq!(fwd.body["answered_by"], "auto", "{}", fwd.body);
+
+    // `try_again` is flagged: the same kind of answer goes through.
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait.clone()));
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human");
+    let mut answer = f["waits"]["answer_by_orchestrator"].clone();
+    answer["run_token"] = json!(cur.run_token);
+    let r = owner.respond(answer.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fwd = t.desktop[0]
+        .hits_on(PATH_RESPOND)
+        .pop()
+        .expect("respond forwarded");
+    assert_eq!(fwd.body["choice"], answer["choice"], "{}", fwd.body);
+    assert_eq!(fwd.body["answered_by"], "auto", "{}", fwd.body);
 }

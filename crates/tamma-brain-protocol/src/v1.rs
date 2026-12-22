@@ -2430,6 +2430,11 @@ pub enum HumanWaitKind {
 pub struct WaitOption {
     pub id: String,
     pub label: String,
+    /// Tamma engine 15: the Orchestrator may pick this option
+    /// (`answered_by: auto`). Left out when false, and left out means only
+    /// the person may pick it; the cell decides. Must be a JSON boolean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestrator: bool,
 }
 
 /// Non-terminal human wait directive with question, options and expiry.
