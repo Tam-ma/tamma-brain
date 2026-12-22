@@ -33,6 +33,10 @@ pub enum CoreError {
     /// a provider turn without a turn limit (Tamma Desktop before 0.1.67).
     #[error("this gateway needs a client that declares optional_max_turns (Tamma Desktop 0.1.67 or later); update the client")]
     ClientUpdateRequired,
+    /// The flow is held back in the signed holds document; the text is its
+    /// reason.
+    #[error("{0}")]
+    NotAvailable(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("workflow run instance not found")]
@@ -82,6 +86,7 @@ impl CoreError {
             CoreError::UpdateRequired | CoreError::ClientUpdateRequired => {
                 ErrorCode::ProtocolUpdateRequired
             }
+            CoreError::NotAvailable(_) => ErrorCode::WorkflowNotAvailable,
             CoreError::NotFound(_) => ErrorCode::NotFound,
             CoreError::UnknownInstance => ErrorCode::UnknownInstance,
             CoreError::InvalidRunToken => ErrorCode::InvalidRunToken,
@@ -115,6 +120,7 @@ impl CoreError {
             CoreError::VersionRetired => 410,
             CoreError::UpdateRequired | CoreError::ClientUpdateRequired => 426,
             CoreError::StaleStep
+            | CoreError::NotAvailable(_)
             | CoreError::Conflict(_)
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,

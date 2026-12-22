@@ -362,11 +362,16 @@ fn a_slow_request_does_not_undo_a_newer_choice() {
     slow.hold.borrow_mut().push("index.json");
     let mut a = std::pin::pin!(ask(1 + 2 * MINUTE));
     assert!(poll(a.as_mut()).is_none(), "waits for the index");
-    // Meanwhile others go on with what is there, and read nothing.
-    let before = slow.reads.borrow().len();
+    // Meanwhile others go on with what is there, and read no flows (the
+    // holds document has its own minute).
+    let flows_read = || {
+        let r = slow.reads.borrow();
+        r.iter().filter(|k| !k.ends_with("holds.json")).count()
+    };
+    let before = flows_read();
     let mut b = std::pin::pin!(ask(2 + 2 * MINUTE));
     assert!(poll(b.as_mut()).expect("done").is_ok());
-    assert_eq!(slow.reads.borrow().len(), before);
+    assert_eq!(flows_read(), before);
     publish(&f, 13, &[v("1.1.0"), v("1.3.0"), v("1.4.0")]);
     let mut c = std::pin::pin!(ask(1 + 3 * MINUTE));
     assert!(poll(c.as_mut()).is_none());

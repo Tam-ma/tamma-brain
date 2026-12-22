@@ -159,6 +159,48 @@ tables or (non-unique) indexes under new names, or `INSERT OR IGNORE` into a tab
 that is itself new. `scripts/check-storage-upgrade.py` then runs the upgrade and a
 rollback on a real SQLite and checks that existing rows are unchanged.
 
+## Holding a flow back
+
+The flows repository can hold flows back from new runs without changing them.
+It publishes a small signed document beside each channel's index,
+`<channel>/holds.json` in the Lite bucket:
+
+```json
+{"schema": "tamma.signed-flow-holds.v1", "payload": "<base64url>",
+ "signatures": [{"key_id": "…", "sig": "…"}]}
+```
+
+The signature covers `tamma-flow-holds.v1\n` followed by the payload, with the
+same keys as the index. The payload:
+
+```json
+{"schema": "tamma.flow-holds.v1", "channel": "production", "seq": 42,
+ "commit": "<40 hex>", "reason": "being rewritten",
+ "held": {"brain": {"<id>": {}}, "lite": {"<id>": {"until_version": "1.6.0"}}}}
+```
+
+- **Who refuses.** Lite refuses ids in `held.lite`, and the Full gateway refuses
+  ids in `held.brain`, on their start routes with `409 WORKFLOW.NOT_AVAILABLE`.
+  The message is the document's `reason`: one neutral phrase, 1 to 64 printable
+  characters, never what is wrong with the flow. No other flow is chosen. Runs
+  already going carry on, and a replayed start answers as before.
+- **Before the flow is looked up.** An id that does not exist is refused as held,
+  not as unknown.
+- **`until_version`.** It is optional, and applies only in Lite: the hold lapses
+  once the pack version a new run would start on is at or above it. The Full
+  gateway cannot see the version a cell would start on, so its holds last until
+  the entry is removed.
+- **Never back.** A reader refuses a document with a lower `seq` than the last it
+  trusted, or another document with the same `seq`. It keeps the last verified
+  copy: Lite seats in their storage, the gateway on disk. Deleting the file lifts
+  nothing; to lift a hold, publish a newer document without the entry.
+- **Lists.** `GET /v1/lite/flows` shows the held ids under `held`, while the
+  flows themselves stay listed.
+- **Relay.** The gateway cannot read the store. Lite relays the file byte for byte
+  at `GET /v1/lite/flows/holds` (no sign-in, `no-store`, 404 when there is none),
+  and the gateway verifies it itself. See `docs/HETZNER-DEPLOYMENT.md`, "Flow
+  holds".
+
 ## Running a playbook locally
 
 `tamma-brain-flows run` does a dry run, a scripted run or a replay on a local

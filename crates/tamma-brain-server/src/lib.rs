@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod extract;
 pub mod github;
+pub mod holds;
 pub mod metrics;
 pub mod replay;
 pub mod routes;
