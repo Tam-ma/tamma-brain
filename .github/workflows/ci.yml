@@ -148,6 +148,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Mapping, what each pool gets, and the only way out
         run: scripts/test-flow-store-env.sh --network
+      - name: Relay key rotation, failed at every step
+        run: scripts/test-flow-relay-keys.sh
 
   guard:
     name: no-secret / no-instance guard

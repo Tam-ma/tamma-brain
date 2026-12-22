@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod flow_relay;
 pub mod front;
 pub mod http;
 pub mod packs;

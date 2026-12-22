@@ -7,12 +7,19 @@
 # Secrets (never in this file): TOKEN_KEYS, WATERMARK_KEY and ADMIN_TOKEN_SHA256
 # (the gateway's admin hash). Production sets them from
 # .github/workflows/deploy-lite.yml; staging uses `wrangler secret put <NAME> --env staging`.
+# FLOW_RELAY_KEYS (the flow-store relay's keys) is set by the Hetzner deploy
+# alone (.github/workflows/deploy-hetzner.yml), never here or by the Lite
+# deploy; without it the relay serves nothing.
 # Public keys and limits are plain vars below.
 
 name = "tamma-brain-lite"
 main = "build/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = false
+# The flow-store relay alone is routed to this Worker directly. It is more
+# specific than the router's brain.tamma.dev/*, so it wins, and a Lite rollback
+# (which deletes only the router's route) never cuts the Elsa cells off.
+routes = [{ pattern = "brain.tamma.dev/v1/lite/flow-store/*", zone_name = "tamma.dev" }]
 
 [build]
 command = "worker-build --release"
@@ -29,6 +36,13 @@ new_sqlite_classes = ["SeatObject"]
 # Written by the CI of Tam-ma/flows alone (docs/STORE.md there).
 binding = "FLOWS"
 bucket_name = "tamma-flows-lite"
+
+[[r2_buckets]]
+# The brain flow store, written by the CI of Tam-ma/flows alone. The Worker
+# only reads it, for Elsa cells, through the relay (/v1/lite/flow-store/).
+# Production only: staging has no relay.
+binding = "BRAIN_FLOWS"
+bucket_name = "tamma-flows-brain"
 
 # Keep Workers Logs for our own console output, but no per-request invocation
 # logs: those would record callers' IP addresses (privacy policy: "not logged").
@@ -54,6 +68,8 @@ DAILY_RUN_STARTS = "0" # 0 = no daily cap (owner decision)
 [env.staging]
 name = "tamma-brain-lite-staging"
 workers_dev = true
+# Not inherited: the relay route is production's alone.
+routes = []
 
 [[env.staging.durable_objects.bindings]]
 name = "SEATS"

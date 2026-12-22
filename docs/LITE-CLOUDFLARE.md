@@ -136,6 +136,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite. The DPoP proof binds the path, so the choice is signed. No fallback: if Lite is down the caller gets `503 CELL.UNAVAILABLE` |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
+| `/v1/lite/flow-store/*` (the flow-store relay) | Not through the router: the Lite Worker has its own, more specific route for it (`wrangler.toml`), so a Lite rollback, which deletes only the router's route, never cuts the cells off. Were the router to see one: Lite alone, every status passed through, a query refused with `400`, `503` if Lite is unreachable |
 | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
 | anything else | Hetzner, untouched |
 
@@ -274,6 +275,41 @@ each seat reads the store by itself.
 seat refuses those ids at start (`docs/FLOWS.md`, "Holding a flow back").
 `GET https://brain.tamma.dev/v1/lite/flows/holds` relays the signed file unchanged, for the
 Full gateway.
+
+**The brain flow store relay.** Elsa cells read the brain flow store (bucket
+`tamma-flows-brain`, binding `BRAIN_FLOWS`, production only) through
+`GET https://brain.tamma.dev/v1/lite/flow-store/<channel>/<key>` (a route of the Lite
+Worker itself, not the router's). It is read-only: one
+object per request, from a channel in `BRAIN_FLOW_CHANNELS` (default `production`), never a
+listing. The Worker does not check the object: the cells check the index's signature
+and every file's hash themselves.
+
+Each request is signed with a relay key:
+
+| Header | Value |
+|---|---|
+| `x-tamma-flow-relay-kid` | the key's id, `[a-z0-9-]{1,32}` |
+| `x-tamma-flow-relay-ts` | Unix time in milliseconds, within 2 minutes of the Worker's |
+| `x-tamma-flow-relay-sig` | lowercase hex HMAC-SHA256 with the 32-byte key over `tamma-flow-relay:v1\nGET\n<path>\n<ts>\n<kid>\n` |
+
+`<path>` is the URL path as sent. Test vector: key bytes `0..31`, id `r-test`,
+ts `1800000000000`, path `/v1/lite/flow-store/production/index.json` gives
+`bc6de0133c46585a88b0ecdbb2075bf75669d864c09a787344005ed8afc7d9a8`.
+
+Answers:
+- `200`: the object's bytes.
+- `401`: a bad or missing signature.
+- `400`: a malformed key or a query.
+- `404`: no such object, or another channel.
+- `405`: any method but GET.
+- `502` `TOO_LARGE`: over 8 MiB.
+- `503`: no keys set, or the bucket failed; `Retry-After: 30`.
+
+Every answer is `no-store`. The secret `FLOW_RELAY_KEYS` (`kid:base64url[,kid:base64url]`)
+is set by the Hetzner deploy alone (`docs/HETZNER-DEPLOYMENT.md`, "The flow-store relay
+key"). Without it the relay serves nothing. The Lite deploy checks first that its token
+can read `tamma-flows-brain`: the error names a missing right or the bucket's
+jurisdiction. It also checks afterwards that `FLOW_RELAY_KEYS` is still set.
 
 **Check a store folder** with the Worker's own code and keys, before or after
 publishing:

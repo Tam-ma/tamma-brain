@@ -61,8 +61,7 @@ Provision a single **Ubuntu 24.04 (x86_64)** server in Hetzner Dedicated (`robot
    | `GH_APP_WEBHOOK_SECRET` | for the GitHub App | Webhook secret of the Tamma Desktop GitHub App ([`GITHUB-APP.md`](GITHUB-APP.md)) |
    | `GH_APP_ID` / `GH_APP_CLIENT_ID` / `GH_APP_CLIENT_SECRET` / `GH_APP_PRIVATE_KEY` | for the GitHub App | App id, OAuth client id and secret, and the app's PEM private key (paste the whole PEM) |
    | `GH_APP_WEBHOOK_SECRET_PREVIOUS` | optional | The old webhook secret during a rotation |
-   | `FLOWS_STORE_ACCESS_KEY_ID` / `FLOWS_STORE_SECRET_ACCESS_KEY` | for the flow store | Read-only R2 key pair ([below](#cell-images-and-the-flow-store)) |
-   | `CLOUDFLARE_ACCOUNT_ID` | for the flow store | The account that holds the store. An organization secret |
+   | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | production | Organization secrets. The deploy uses them only to set the Lite Worker's `FLOW_RELAY_KEYS` ([below](#the-flow-store-relay-key)) |
 
    The `GH_APP_*` values are optional: each GitHub endpoint answers `503` until the secrets it needs are set. The workflow writes the secret values into `.env` as `base64:…`, so a PEM's newlines survive. Optional environment variable (or secret) `GH_APP_SLUG` skips the `GET /app` slug lookup.
 
@@ -78,13 +77,27 @@ The deploy never follows `tamma-elsa:main`. Each cell pool runs the image tag in
 | `TAMMA_ELSA_TAG_SAAS` | `sha-65fa001` |
 | `TAMMA_ELSA_TAG_DESKTOP` | `sha-65fa001` |
 
-`sha-65fa001` is the last image with its flows built in. Every other tag gets the settings to read them from the signed flow store in R2, which needs `FLOWS_STORE_ACCESS_KEY_ID`, `FLOWS_STORE_SECRET_ACCESS_KEY` and `CLOUDFLARE_ACCOUNT_ID`. If one is missing, or the key cannot read the cells' index and every file it lists in `tamma-flows-brain`, the deploy stops before it touches the server. A cell answers its health check with `503` until it has flows. It asks the store once a minute, and the deploy keeps waiting for at least 4 minutes. After the rollout it asks each of those cells which index of the store it runs on, and fails if a cell has none.
+`sha-65fa001` is the last image with its flows built in. Every other tag reads them from the signed brain flow store (`tamma-flows-brain` in R2). It reads through the Lite Worker's relay, `https://brain.tamma.dev/v1/lite/flow-store/`, and signs each read with the relay key. The relay is read-only: one object of the `production` channel per request, no listing.
 
-After setting the two `FLOWS_STORE_*` secrets, run **Actions → Check the cells' flow store key**. It reads the index and its files with them and changes nothing.
+Each cell on such a tag gets these settings: `TAMMA_BRAIN_FLOWS_RELAY_URL`, `TAMMA_BRAIN_FLOWS_RELAY_KEY_ID`, `TAMMA_BRAIN_FLOWS_RELAY_KEY`, plus the channel and refresh settings. Only the production deploy has a relay key. If the relay did not answer the deploy's signed probe, a pool on such a tag stops the deploy before it touches the cells.
+
+A cell answers its health check with `503` until it has flows. It asks the store once a minute, and the deploy keeps waiting for at least 4 minutes. After the rollout, the deploy asks each of those cells which index of the store it runs on, and fails if a cell has none.
+
+#### The flow-store relay key
+
+The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flow-relay-keys.sh`). Nobody creates it by hand. It is kept in `/opt/tamma-brain/deploy/flow-relay.state` (0600) on the server, set on the Lite Worker as the secret `FLOW_RELAY_KEYS` (up to two keys), and written into the cells' settings. It passes only through stdin and 0600 files, never argv or a log. The Lite deploy never sets it and checks that it is still there afterwards.
+
+- **First deploy.** The deploy makes a key, sets it on the Worker, and reads the index through the relay with it.
+- **Rotation.** Run the deploy with `rotate_flow_relay_key: true`. The new key is saved as pending on the server first, and the Worker then accepts both keys. The deploy probes the relay with the new key, gives it to the cells, and waits until every cell is healthy. Only then does the new key become current and the old one leave the Worker.
+- **A deploy that fails part-way** leaves the pending key in place, and the Worker still accepts both keys, so a cell holding either one is served. The next deploy takes the pending key up again, rotation asked or not. If the relay refuses the new key, the cells keep the current one.
+- **A state file that cannot be read, is malformed, or is missing while the cells hold a key** stops the deploy before anything changes. A fresh key alone would lock the cells out. Fix the file by hand from the cells' `.env`.
+- **While both pools run `sha-65fa001`**, none of this can hold a deploy up. A failure in the key step, the Worker secret or the probe is a warning, so a rollback to the built-in image never waits on Cloudflare.
+
+`scripts/test-flow-relay-keys.sh` fails a rotation at every step in turn and checks both rules.
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
-The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the store's host and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
+The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 
 `scripts/test-flow-store-env.sh --network` checks all of this with made-up values.
 
