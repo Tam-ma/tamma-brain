@@ -202,6 +202,36 @@ if [[ -n "$STORE_DIR" ]]; then
   done
 fi
 
+# Paused runs across the upgrade (UPGRADE_RUNS=1): all four cells first run the S1
+# baseline image, as production runs it (no flow store settings); real_cell_upgrade
+# leaves a run at a person's answer and one at a client step on them, puts the cells
+# under test in their place on the same databases, and carries both runs on.
+if [[ "${UPGRADE_RUNS:-0}" == "1" ]]; then
+  if [[ -z "$PRE_UPGRADE_IMAGE" ]]; then
+    echo "::error::Upgrade check: UPGRADE_RUNS needs the S1 baseline image, and the S1 check did not run" >&2
+    exit 1
+  fi
+  baseline_files=()
+  for f in "${compose_files[@]}"; do
+    [[ "$f" == tests/cell-contract/flow-store.yml ]] || baseline_files+=("$f")
+  done
+  baseline_dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT")
+  for f in "${baseline_files[@]}"; do baseline_dc+=(-f "$f"); done
+  echo ">>> Upgrade check: the four cells on the baseline '$BASE_REF', without flow store settings"
+  env -u FLOWS_DESKTOP_RELAY_URL -u FLOWS_DESKTOP_RELAY_KEY_ID -u FLOWS_DESKTOP_RELAY_KEY \
+    -u FLOWS_SAAS_RELAY_URL -u FLOWS_SAAS_RELAY_KEY_ID -u FLOWS_SAAS_RELAY_KEY \
+    TAMMA_ELSA_SERVER_IMAGE="$PRE_UPGRADE_IMAGE" \
+    "${baseline_dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
+  export DESKTOP_CELL_URL="http://127.0.0.1:$DESKTOP_CELL_1_PORT"
+  export DESKTOP_CELL_2_URL="http://127.0.0.1:$DESKTOP_CELL_2_PORT"
+  export SAAS_CELL_URL="http://127.0.0.1:$SAAS_CELL_1_PORT"
+  export SAAS_CELL_2_URL="http://127.0.0.1:$SAAS_CELL_2_PORT"
+  export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
+  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    cargo test -p tamma-brain-server --test elsa_cells real_cell_upgrade -- --ignored --exact --nocapture
+  echo ">>> Upgrade check: passed"
+fi
+
 # S2 multi-cell check: start BOTH cells per pool concurrently against the shared pool DBs.
 "${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
 

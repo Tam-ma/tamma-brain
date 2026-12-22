@@ -2506,8 +2506,8 @@ fn compose(files: &str) -> std::process::Command {
 
 /// Recreate the four cells on `image`, on the same database volumes, with the
 /// flow store settings or without them, and wait until compose sees them healthy.
-fn swap_cells(label: &str, image: &str, files: &str, store: bool) {
-    eprintln!(">>> Rollback check: swapping the four cells to {label} ({image})");
+fn swap_cells(check: &str, label: &str, image: &str, files: &str, store: bool) {
+    eprintln!(">>> {check}: swapping the four cells to {label} ({image})");
     let mut up = compose(files);
     up.args([
         "up",
@@ -2542,14 +2542,14 @@ fn swap_cells(label: &str, image: &str, files: &str, store: bool) {
             .output()
             .expect("docker inspect");
         eprintln!(
-            ">>> Rollback check: {svc} on {label} runs {}",
+            ">>> {check}: {svc} on {label} runs {}",
             String::from_utf8_lossy(&image.stdout).trim()
         );
     }
 }
 
 /// Every cell answers its health route 200: ready, its definitions seeded.
-async fn all_cells_ready(http: &reqwest::Client, label: &str) {
+async fn all_cells_ready(check: &str, http: &reqwest::Client, label: &str) {
     for (svc, url_env) in CONTRACT_CELLS {
         let url = std::env::var(url_env).expect("cell URL");
         let mut last = String::from("no answer");
@@ -2570,14 +2570,14 @@ async fn all_cells_ready(http: &reqwest::Client, label: &str) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         assert!(ready, "{svc} is not ready on {label}: {last}");
-        eprintln!(">>> Rollback check: {svc} ready on {label}");
+        eprintln!(">>> {check}: {svc} ready on {label}");
     }
 }
 
 /// A gateway call right after a swap may meet a connection to the old
 /// container: a 502 or 503 is tried again, at most 20 times in 10 s, each one
 /// printed. Anything else, or a 5xx that persists, is the answer.
-async fn after_swap<F, Fut>(what: &str, call: F) -> Resp
+async fn after_swap<F, Fut>(check: &str, what: &str, call: F) -> Resp
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Resp>,
@@ -2591,7 +2591,7 @@ where
         }
         tries += 1;
         eprintln!(
-            ">>> Rollback check: {what}: transient HTTP {} {}, trying again",
+            ">>> {check}: {what}: transient HTTP {} {}, trying again",
             r.status.as_u16(),
             r.body["code"]
         );
@@ -2610,28 +2610,36 @@ fn cycle_receipt(stage: &str) -> Value {
     }
 }
 
-/// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
-/// cells in production before the switch (ROLLBACK image) start on the databases
-/// the new cells have used, start and step a new run, and answer a run the new
-/// cells left at a client step without a 5xx; the new cells then take that run
-/// on again as if nothing had happened.
-#[tokio::test]
-#[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
-async fn real_cell_rollback() {
+/// Every cell has logged the store index it took (after a swap: the new
+/// containers' logs only).
+async fn store_in_use(check: &str, files: &str) {
+    for (svc, _) in CONTRACT_CELLS {
+        let mut in_use = false;
+        for _ in 0..60 {
+            let log = compose(files)
+                .args(["logs", "--no-color", svc])
+                .output()
+                .expect("docker compose logs");
+            let log = String::from_utf8_lossy(&log.stdout).into_owned();
+            if log
+                .lines()
+                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
+            {
+                in_use = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(in_use, "{svc} took no store index");
+        eprintln!(">>> {check}: {svc} has the store index in use");
+    }
+}
+
+/// The test's own gateway (as real_cell_contract builds it) on the compose
+/// cells, and the HTTP client for their health routes.
+fn contract_gateway() -> (Harness, reqwest::Client) {
     use std::env::var;
     use tamma_brain_core::util::b64d;
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .try_init();
-
-    let rollback_image = var("CELL_CONTRACT_ROLLBACK_IMAGE").expect("rollback image");
-    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
-    let rollback_files =
-        var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("rollback compose files");
-    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
-
     let directory = Arc::new(CellDirectory::default());
     let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
         .expect("cell HTTP/2 client");
@@ -2665,13 +2673,152 @@ async fn real_cell_rollback() {
         cells: directory,
         ..Options::default()
     });
+    (h, http)
+}
+
+/// A start of the Desktop cycle for a made-up `docs` task with `labels`.
+fn made_up_cycle(title: &str, labels: &[&str]) -> Value {
+    let mut i = issue();
+    i["title"] = json!(title);
+    let mut l = vec!["docs"];
+    l.extend_from_slice(labels);
+    i["labels"] = json!(l);
+    json!({"workflow_id": "desktop-issue-cycle", "issue": i, "protocol_version": "v2"})
+}
+
+const RB: &str = "Rollback check";
+const UP: &str = "Upgrade check";
+
+/// Paused runs across the upgrade (run.sh, engine 12 entry, before
+/// real_cell_contract): on the cells in production before the switch (the S1
+/// baseline image, as production runs them), (a) a run paused at a person's
+/// plan approval and (b) a run paused at a client step; the new cells then
+/// take their place on the same databases, and the answer to (a) and the
+/// receipt of (b) must carry both on.
+#[tokio::test]
+#[ignore = "requires the compose cells on the S1 baseline image (run.sh)"]
+async fn real_cell_upgrade() {
+    use std::env::var;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
+    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let (h, http) = contract_gateway();
+    let c = h.client_on("upgrade", "seat", CellPool::Desktop).await;
+    all_cells_ready(UP, &http, "the baseline cells").await;
+
+    // (a) Paused at a person's plan approval (no wait timeout: it waits).
+    let start_a = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle("Upgrade check: paused at plan approval", &["plan-approval"]),
+        )
+        .await;
+    assert_eq!(start_a.status, StatusCode::OK, "{}", shown(&start_a.body));
+    let mut a = Cursor::from_start(&start_a);
+    let (kind, wait) = a.step(&c, cycle_receipt(&a.stage.clone())).await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_string();
+    eprintln!(">>> {UP}: run (a) paused at a human wait ({wait_id}) on the baseline cells");
+
+    // (b) Paused at a client step.
+    let start_b = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle("Upgrade check: paused at a client step", &[]),
+        )
+        .await;
+    assert_eq!(start_b.status, StatusCode::OK, "{}", shown(&start_b.body));
+    let mut b = Cursor::from_start(&start_b);
+    eprintln!(
+        ">>> {UP}: run (b) paused at a client step (stage '{}') on the baseline cells",
+        b.stage
+    );
+
+    // The new cells, with their store, on the same databases.
+    swap_cells(UP, "the new cells", &forward_image, &forward_files, true);
+    all_cells_ready(UP, &http, "the new cells").await;
+    store_in_use(UP, &forward_files).await;
+
+    let answered = after_swap(UP, "the answer to (a)", || {
+        c.post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": a.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> {UP}: the answer to (a) on the new cells: HTTP {}, code {}, decision {}",
+        answered.status.as_u16(),
+        answered.body["code"],
+        answered.body["decision"]["kind"]
+    );
+    assert_eq!(
+        answered.status,
+        StatusCode::OK,
+        "the new cells did not take (a) on: {}",
+        shown(&answered.body)
+    );
+    let kind = a.apply(&answered);
+    assert_eq!(kind, "execute", "{}", shown(&answered.body));
+    eprintln!(">>> {UP}: (a) went on to stage '{}'", a.stage);
+
+    let receipted = after_swap(UP, "the receipt of (b)", || {
+        c.next(&b.run_token, b.step_seq, &b.stage, cycle_receipt(&b.stage))
+    })
+    .await;
+    eprintln!(
+        ">>> {UP}: the receipt of (b) on the new cells: HTTP {}, code {}, decision {}",
+        receipted.status.as_u16(),
+        receipted.body["code"],
+        receipted.body["decision"]["kind"]
+    );
+    assert_eq!(
+        receipted.status,
+        StatusCode::OK,
+        "the new cells did not take (b) on: {}",
+        shown(&receipted.body)
+    );
+    let kind = b.apply(&receipted);
+    assert_eq!(kind, "execute", "{}", shown(&receipted.body));
+    eprintln!(">>> {UP}: (b) went on to stage '{}'", b.stage);
+}
+
+/// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
+/// cells in production before the switch (ROLLBACK image) start on the databases
+/// the new cells have used, start and step a new run, and answer a run the new
+/// cells left at a client step without a 5xx; the new cells then take that run
+/// on again as if nothing had happened.
+#[tokio::test]
+#[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
+async fn real_cell_rollback() {
+    use std::env::var;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let rollback_image = var("CELL_CONTRACT_ROLLBACK_IMAGE").expect("rollback image");
+    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
+    let rollback_files =
+        var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("rollback compose files");
+    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let (h, http) = contract_gateway();
     let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
-    let made_up = |title: &str| {
-        let mut i = issue();
-        i["title"] = json!(title);
-        i["labels"] = json!(["docs"]);
-        json!({"workflow_id": "desktop-issue-cycle", "issue": i, "protocol_version": "v2"})
-    };
+    let made_up = |title: &str| made_up_cycle(title, &[]);
 
     // 1. On the new cells: a run left at its first client step.
     let start = c
@@ -2690,14 +2837,15 @@ async fn real_cell_rollback() {
 
     // 2. Back: the old cells on the same databases, as production runs them.
     swap_cells(
+        RB,
         "the rollback cells",
         &rollback_image,
         &rollback_files,
         false,
     );
-    all_cells_ready(&http, "the rollback cells").await;
+    all_cells_ready(RB, &http, "the rollback cells").await;
 
-    let fresh = after_swap("a new run on the rollback cells", || {
+    let fresh = after_swap(RB, "a new run on the rollback cells", || {
         c.post(
             "/v1/workflows/start",
             made_up("Rollback check: a new run on the rollback cells"),
@@ -2706,7 +2854,7 @@ async fn real_cell_rollback() {
     .await;
     assert_eq!(fresh.status, StatusCode::OK, "{}", shown(&fresh.body));
     let mut fresh_cur = Cursor::from_start(&fresh);
-    let stepped = after_swap("its first step", || {
+    let stepped = after_swap(RB, "its first step", || {
         c.next(
             &fresh_cur.run_token,
             fresh_cur.step_seq,
@@ -2722,7 +2870,7 @@ async fn real_cell_rollback() {
         fresh_cur.stage
     );
 
-    let old = after_swap("the left run on the rollback cells", || {
+    let old = after_swap(RB, "the left run on the rollback cells", || {
         c.next(
             &left.run_token,
             left.step_seq,
@@ -2751,29 +2899,10 @@ async fn real_cell_rollback() {
     }
 
     // 3. Forward again: the new cells, with their store, take the left run on.
-    swap_cells("the new cells", &forward_image, &forward_files, true);
-    all_cells_ready(&http, "the new cells").await;
-    for (svc, _) in CONTRACT_CELLS {
-        let mut in_use = false;
-        for _ in 0..60 {
-            let log = compose(&forward_files)
-                .args(["logs", "--no-color", svc])
-                .output()
-                .expect("docker compose logs");
-            let log = String::from_utf8_lossy(&log.stdout).into_owned();
-            if log
-                .lines()
-                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
-            {
-                in_use = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        assert!(in_use, "{svc} took no store index after the way back");
-        eprintln!(">>> Rollback check: {svc} has the store index in use again");
-    }
-    let resumed = after_swap("the left run on the new cells", || {
+    swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
+    all_cells_ready(RB, &http, "the new cells").await;
+    store_in_use(RB, &forward_files).await;
+    let resumed = after_swap(RB, "the left run on the new cells", || {
         c.next(
             &left.run_token,
             left.step_seq,
