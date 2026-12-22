@@ -379,7 +379,7 @@ jobs:
           ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
-          rm -f cell-health.tsv
+          rm -f cell-health.tsv cell-collect.sh
           PROFILES=(--profile shared-stores)
           if [ "$USE_TUNNEL" = "true" ]; then
             PROFILES+=(--profile tunnel)
@@ -540,12 +540,16 @@ jobs:
           for entry in $CELLS; do
             collect_cell "$entry" 15
           done
+          # The runner asks again for cells still on their first flow store
+          # check (below): it sources this to collect the same rows.
+          { declare -p PROFILES FLOWS_ON; declare -f b64 collect_cell; } > cell-collect.sh
           REMOTE_DEPLOY
 
           # One line per cell: cell_id, pool, ready, its flows, its image and digest,
           # from the rows the host collected. Fails for a cell that is missing,
-          # not ready or, where it reports a flow store, has no seq or a failed
-          # last read. After a failed rollout, the rows (if any) say why.
+          # not ready or, where it reports a flow store, has no seq, a failed
+          # last read or (after up to 60s, below) no checked_at yet. After a
+          # failed rollout, the rows (if any) say why.
           read -r -a CELL_LIST <<<"$CELLS"
           ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/cell-health.tsv 2>/dev/null" || true)"
 
@@ -568,6 +572,35 @@ jobs:
             fi
             exit "$DEPLOY_STATUS"
           fi
+
+          # A cell is ready before its first flow store check ends, and its
+          # checked_at is null until then (normally seconds). While that is
+          # the only problem (exit 3), collect every cell again every 5s, up
+          # to 60s from the first check; then the check below fails such a
+          # cell. Each collection is bounded (30s on the host); an empty one
+          # keeps the last rows.
+          wait_start=$SECONDS
+          while :; do
+            check_status=0
+            printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh --pending-ok "${CELL_LIST[@]}" >/dev/null 2>&1 \
+              || check_status=$?
+            waited=$((SECONDS - wait_start))
+            if [ "$check_status" -ne 3 ] || [ "$waited" -ge 60 ]; then break; fi
+            echo "Waiting for the first flow store check of a cell (${waited}s of 60s)"
+            sleep 5
+            NEW_ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "CELLS='$CELLS' timeout --kill-after=5s 30s bash -s" <<'RECOLLECT' 2>/dev/null || true
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          . ./cell-collect.sh
+          rm -f cell-health.tsv
+          for entry in $CELLS; do
+            collect_cell "$entry" 1
+          done
+          cat cell-health.tsv
+          RECOLLECT
+            )"
+            if [ -n "$NEW_ROWS" ]; then ROWS="$NEW_ROWS"; fi
+          done
           printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}"
 
           # Every cell is healthy with the key: make it current and drop the old.
