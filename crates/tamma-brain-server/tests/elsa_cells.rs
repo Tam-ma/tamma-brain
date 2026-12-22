@@ -1273,7 +1273,8 @@ async fn real_cell_contract() {
             .unwrap_or_else(|_| json!({}));
     assert!(
         default_login_status == 401 || default_login_body["isAuthenticated"] == json!(false),
-        "default admin/password must be rejected: status={default_login_status} body={default_login_body}"
+        "default admin/password must be rejected: status={default_login_status} body={}",
+        shown(&default_login_body)
     );
 
     let login = http
@@ -1286,7 +1287,12 @@ async fn real_cell_contract() {
     assert_eq!(login.status().as_u16(), 200);
     let login_body: Value =
         serde_json::from_slice(&login.bytes().await.expect("login bytes")).expect("login json");
-    assert_eq!(login_body["isAuthenticated"], json!(true), "{login_body}");
+    assert_eq!(
+        login_body["isAuthenticated"],
+        json!(true),
+        "{}",
+        shown(&login_body)
+    );
     let desktop_admin_jwt = login_body["accessToken"]
         .as_str()
         .expect("accessToken")
@@ -1401,12 +1407,18 @@ async fn real_cell_contract() {
     // 2. Pool capability gating: SaaS can start desktop-issue-cycle; Desktop rejects
     //    classic SaaS-only single-issue-cycle with CELL.UNSUPPORTED_IN_POOL.
     let saas_start = saas.start("desktop-issue-cycle").await;
-    assert_eq!(saas_start.status, StatusCode::OK, "{}", saas_start.body);
+    assert_eq!(
+        saas_start.status,
+        StatusCode::OK,
+        "{}",
+        shown(&saas_start.body)
+    );
     let unsupported = c.start("single-issue-cycle").await;
     assert_eq!(
-        unsupported.body["code"], "CELL.UNSUPPORTED_IN_POOL",
+        unsupported.body["code"],
+        "CELL.UNSUPPORTED_IN_POOL",
         "{}",
-        unsupported.body
+        shown(&unsupported.body)
     );
 
     // 2.5. Strict v1 backward compatibility: a v1 client (omitting protocol_version)
@@ -1418,7 +1430,7 @@ async fn real_cell_contract() {
             json!({"workflow_id": "desktop-issue-cycle", "issue": task(&["bug"])}),
         )
         .await;
-    assert_eq!(v1_start.status, StatusCode::OK, "{}", v1_start.body);
+    assert_eq!(v1_start.status, StatusCode::OK, "{}", shown(&v1_start.body));
     assert_eq!(v1_start.body["protocol_version"], "v1");
     let mut v1_cur = Cursor::from_start(&v1_start);
     assert_eq!(v1_cur.stage, "plan");
@@ -1433,7 +1445,7 @@ async fn real_cell_contract() {
     past_sync(&mut v1_cur, &c).await;
     assert_eq!(v1_cur.stage, "review");
     let (v1_end_kind, v1_end) = v1_cur.step(&c, receipt(&["review"])).await;
-    assert_eq!(v1_end_kind, "complete", "{}", v1_end.body);
+    assert_eq!(v1_end_kind, "complete", "{}", shown(&v1_end.body));
     assert_eq!(v1_end.body["protocol_version"], "v1");
 
     // 2.6. A code task (no kind label), the common Desktop case: implement runs one
@@ -1455,7 +1467,7 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
     assert_eq!(start.body["protocol_version"], "v2");
     let mut root = Cursor::from_start(&start);
     assert_eq!(root.stage, "plan");
@@ -1464,7 +1476,12 @@ async fn real_cell_contract() {
     assert_eq!(wrong_pool.status, StatusCode::FORBIDDEN);
     assert_eq!(wrong_pool.body["code"], "CELL.POOL_MISMATCH");
     let evaluated = c.post("/v1/workflows/evaluate", evaluate).await;
-    assert_eq!(evaluated.status, StatusCode::OK, "{}", evaluated.body);
+    assert_eq!(
+        evaluated.status,
+        StatusCode::OK,
+        "{}",
+        shown(&evaluated.body)
+    );
 
     // Client-interrupted resume (no wait_id) re-issues the active step cleanly.
     let interrupted_resume = c
@@ -1481,7 +1498,7 @@ async fn real_cell_contract() {
         interrupted_resume.status,
         StatusCode::OK,
         "{}",
-        interrupted_resume.body
+        shown(&interrupted_resume.body)
     );
     assert_eq!(root.apply(&interrupted_resume), "execute");
     assert_eq!(root.stage, "plan");
@@ -1523,7 +1540,7 @@ async fn real_cell_contract() {
     push_needs_approval["action_key"] = json!("push");
     push_needs_approval["action_outcome"] = json!("needs_approval");
     let (push_wait_kind, push_wait) = root.step(&c, push_needs_approval).await;
-    assert_eq!(push_wait_kind, "await_human", "{}", push_wait.body);
+    assert_eq!(push_wait_kind, "await_human", "{}", shown(&push_wait.body));
     let push_wait_body = &push_wait.body["decision"]["body"];
     let push_wait_id = push_wait_body["wait_id"]
         .as_str()
@@ -1568,7 +1585,12 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(push_resumed.status, StatusCode::OK, "{}", push_resumed.body);
+    assert_eq!(
+        push_resumed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&push_resumed.body)
+    );
     assert_eq!(root.apply(&push_resumed), "execute");
     assert_eq!(root.stage, "push");
 
@@ -1583,7 +1605,7 @@ async fn real_cell_contract() {
     pr_needs_approval["action_key"] = json!("open_pull_request");
     pr_needs_approval["action_outcome"] = json!("needs_approval");
     let (pr_wait_kind, pr_wait) = root.step(&c, pr_needs_approval).await;
-    assert_eq!(pr_wait_kind, "await_human", "{}", pr_wait.body);
+    assert_eq!(pr_wait_kind, "await_human", "{}", shown(&pr_wait.body));
     let pr_wait_id = pr_wait.body["decision"]["body"]["wait_id"]
         .as_str()
         .expect("pr wait_id")
@@ -1600,7 +1622,12 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(pr_resumed.status, StatusCode::OK, "{}", pr_resumed.body);
+    assert_eq!(
+        pr_resumed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&pr_resumed.body)
+    );
     assert_eq!(root.apply(&pr_resumed), "execute");
     assert_eq!(root.stage, "merge");
 
@@ -1615,7 +1642,12 @@ async fn real_cell_contract() {
     let events_resp = c
         .post("/v1/workflows/events", json!({"run_token": root.run_token}))
         .await;
-    assert_eq!(events_resp.status, StatusCode::OK, "{}", events_resp.body);
+    assert_eq!(
+        events_resp.status,
+        StatusCode::OK,
+        "{}",
+        shown(&events_resp.body)
+    );
     let events = events_resp.body["events"].as_array().expect("events");
     let event_kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
     assert!(event_kinds.contains(&"run.started"), "{event_kinds:?}");
@@ -1646,7 +1678,12 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(start_denied.status, StatusCode::OK, "{}", start_denied.body);
+    assert_eq!(
+        start_denied.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_denied.body)
+    );
     let mut denied_cur = Cursor::from_start(&start_denied);
     assert_eq!(denied_cur.step(&c, receipt(&["plan"])).await.0, "execute");
     assert_eq!(denied_cur.step(&c, receipt(&["patch"])).await.0, "execute");
@@ -1667,7 +1704,7 @@ async fn real_cell_contract() {
     denied_merge["action_key"] = json!("merge");
     denied_merge["action_outcome"] = json!("denied");
     let (denied_kind, denied_resp) = denied_cur.step(&c, denied_merge).await;
-    assert_eq!(denied_kind, "complete", "{}", denied_resp.body);
+    assert_eq!(denied_kind, "complete", "{}", shown(&denied_resp.body));
     assert_eq!(
         denied_resp.body["decision"]["body"]["outcome"],
         "not_delivered"
@@ -1690,10 +1727,15 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(start_timed.status, StatusCode::OK, "{}", start_timed.body);
+    assert_eq!(
+        start_timed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_timed.body)
+    );
     let mut timed_cur = Cursor::from_start(&start_timed);
     let (plan_wait_kind, plan_wait) = timed_cur.step(&c, receipt(&["plan"])).await;
-    assert_eq!(plan_wait_kind, "await_human", "{}", plan_wait.body);
+    assert_eq!(plan_wait_kind, "await_human", "{}", shown(&plan_wait.body));
     let plan_wait_id = plan_wait.body["decision"]["body"]["wait_id"]
         .as_str()
         .expect("plan wait_id")
@@ -1709,7 +1751,7 @@ async fn real_cell_contract() {
                 json!({"run_token": timed_cur.run_token}),
             )
             .await;
-        assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+        assert_eq!(poll.status, StatusCode::OK, "{}", shown(&poll.body));
         let kinds: Vec<&str> = poll.body["events"]
             .as_array()
             .expect("poll events")
@@ -1738,12 +1780,18 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(late_respond.status, StatusCode::OK, "{}", late_respond.body);
+    assert_eq!(
+        late_respond.status,
+        StatusCode::OK,
+        "{}",
+        shown(&late_respond.body)
+    );
     assert_eq!(late_respond.body["decision"]["kind"], "halt");
     assert_eq!(
-        late_respond.body["decision"]["body"]["code"], "wait_expired",
+        late_respond.body["decision"]["body"]["code"],
+        "wait_expired",
         "{}",
-        late_respond.body
+        shown(&late_respond.body)
     );
     let expired_events = c
         .post(
@@ -1755,7 +1803,7 @@ async fn real_cell_contract() {
         expired_events.status,
         StatusCode::OK,
         "{}",
-        expired_events.body
+        shown(&expired_events.body)
     );
     let expired_kinds: Vec<&str> = expired_events.body["events"]
         .as_array()
@@ -1798,11 +1846,11 @@ async fn real_cell_contract() {
             start_restart.status,
             StatusCode::OK,
             "{}",
-            start_restart.body
+            shown(&start_restart.body)
         );
         let mut restart_cur = Cursor::from_start(&start_restart);
         let (rw_kind, rw_resp) = restart_cur.step(&c, receipt(&["plan"])).await;
-        assert_eq!(rw_kind, "await_human", "{}", rw_resp.body);
+        assert_eq!(rw_kind, "await_human", "{}", shown(&rw_resp.body));
         let rw_id = rw_resp.body["decision"]["body"]["wait_id"]
             .as_str()
             .expect("restart wait_id")
@@ -1873,7 +1921,7 @@ async fn real_cell_contract() {
                 continue;
             }
             polls += 1;
-            assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+            assert_eq!(poll.status, StatusCode::OK, "{}", shown(&poll.body));
             let kinds: Vec<&str> = poll.body["events"]
                 .as_array()
                 .expect("post-restart poll events")
@@ -1905,7 +1953,7 @@ async fn real_cell_contract() {
             late_after_restart.status,
             StatusCode::OK,
             "{}",
-            late_after_restart.body
+            shown(&late_after_restart.body)
         );
         assert_eq!(late_after_restart.body["decision"]["kind"], "halt");
         assert_eq!(
@@ -1930,10 +1978,15 @@ async fn real_cell_contract() {
                     }),
                 )
                 .await;
-            assert_eq!(start_race.status, StatusCode::OK, "{}", start_race.body);
+            assert_eq!(
+                start_race.status,
+                StatusCode::OK,
+                "{}",
+                shown(&start_race.body)
+            );
             let mut race_cur = Cursor::from_start(&start_race);
             let (race_kind, race_wait) = race_cur.step(&c, receipt(&["plan"])).await;
-            assert_eq!(race_kind, "await_human", "{}", race_wait.body);
+            assert_eq!(race_kind, "await_human", "{}", shown(&race_wait.body));
             let race_wait_id = race_wait.body["decision"]["body"]["wait_id"]
                 .as_str()
                 .expect("race wait_id")
@@ -1968,14 +2021,19 @@ async fn real_cell_contract() {
                     }),
                 )
                 .await;
-            assert_eq!(race_resp.status, StatusCode::OK, "{}", race_resp.body);
+            assert_eq!(
+                race_resp.status,
+                StatusCode::OK,
+                "{}",
+                shown(&race_resp.body)
+            );
             let race_decision = race_resp.body["decision"]["kind"]
                 .as_str()
                 .expect("race decision kind");
             assert!(
                 race_decision == "execute" || race_decision == "halt",
                 "unexpected two-cell race outcome: {}",
-                race_resp.body
+                shown(&race_resp.body)
             );
 
             // Allow any losing timer on either cell to finish attempting its post-lock check.
@@ -1988,7 +2046,12 @@ async fn real_cell_contract() {
                     json!({"run_token": race_resp.body["run_token"]}),
                 )
                 .await;
-            assert_eq!(race_events.status, StatusCode::OK, "{}", race_events.body);
+            assert_eq!(
+                race_events.status,
+                StatusCode::OK,
+                "{}",
+                shown(&race_events.body)
+            );
             let race_kinds: Vec<&str> = race_events.body["events"]
                 .as_array()
                 .expect("race events")
@@ -2037,8 +2100,32 @@ async fn past_sync(cur: &mut Cursor, c: &Client<'_>) {
     if cur.stage == "sync" {
         let synced = json!({"status": "succeeded", "documents": [], "action_outcome": "done", "changed": false});
         let (kind, r) = cur.step(c, synced).await;
-        assert_eq!(kind, "execute", "{}", r.body);
+        assert_eq!(kind, "execute", "{}", shown(&r.body));
     }
+}
+
+/// `body` without its tokens (any key ending in `token`, at any depth), for an
+/// assertion message: a failing run prints the body, never a token in it.
+fn shown(body: &Value) -> Value {
+    match body {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !k.to_ascii_lowercase().ends_with("token"))
+                .map(|(k, v)| (k.clone(), shown(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(shown).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `receipt` for a catalog flow's AI stage: its `executed_role` is the role
+/// the step asked for (the cell escalates `role_mismatch` otherwise).
+fn as_role(mut receipt: Value, directive: &Value) -> Value {
+    let role = &directive["role"];
+    assert!(role.is_string(), "no role in {}", shown(directive));
+    receipt["executed_role"] = role.clone();
+    receipt
 }
 
 /// A `desktop-coding` receipt for `stage`: every checklist item of the stage done,
@@ -2130,17 +2217,17 @@ async fn coding_child_case(c: &Client<'_>) {
             json!({"workflow_id": "desktop-issue-cycle", "issue": code_task}),
         )
         .await;
-    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
     let mut root = Cursor::from_start(&start);
     assert_eq!(root.stage, "plan");
     let (kind, spawn) = root.step(c, receipt(&["plan"])).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
     let body = &spawn.body["decision"]["body"];
-    assert_eq!(body["stage_id"], "implement", "{body}");
+    assert_eq!(body["stage_id"], "implement", "{}", shown(body));
     let children = body["children"].as_array().expect("spawned children");
-    assert_eq!(children.len(), 1, "{body}");
+    assert_eq!(children.len(), 1, "{}", shown(body));
     let child = &children[0];
-    assert_eq!(child["workflow_id"], "desktop-coding", "{child}");
+    assert_eq!(child["workflow_id"], "desktop-coding", "{}", shown(child));
     let mut cur = Cursor {
         run_token: child["child_run_token"].clone(),
         step_seq: child["directive"]["step_seq"]
@@ -2167,7 +2254,7 @@ async fn coding_child_case(c: &Client<'_>) {
         } else {
             "execute"
         };
-        assert_eq!(kind, want, "after {stage}: {}", r.body);
+        assert_eq!(kind, want, "after {stage}: {}", shown(&r.body));
     }
     let mut join = receipt(&[]);
     join["child_summaries"] = json!([{
@@ -2176,13 +2263,13 @@ async fn coding_child_case(c: &Client<'_>) {
         "completion_proof": cur.run_token,
     }]);
     let (kind, r) = root.step(c, join).await;
-    assert_eq!(kind, "execute", "{}", r.body);
+    assert_eq!(kind, "execute", "{}", shown(&r.body));
     assert_eq!(root.stage, "verify");
     assert_eq!(root.step(c, receipt(&["test_report"])).await.0, "execute");
     past_sync(&mut root, c).await;
     assert_eq!(root.stage, "review");
     let (kind, end) = root.step(c, receipt(&["review"])).await;
-    assert_eq!(kind, "complete", "{}", end.body);
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
 }
 
 /// Start `workflow` as a v2 client that declares `capabilities`.
@@ -2201,7 +2288,7 @@ async fn start_declaring(c: &Client<'_>, workflow: &str, capabilities: &str) -> 
 /// The workflow (and flow) ids of the seat's active runs on the Desktop pool.
 async fn active_workflows(c: &Client<'_>) -> Vec<String> {
     let active = c.post("/v1/workflows/active", json!({})).await;
-    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    assert_eq!(active.status, StatusCode::OK, "{}", shown(&active.body));
     let runs = active.body["runs"].as_array().expect("runs");
     runs.iter()
         .flat_map(|r| [&r["workflow_id"], &r["flow_id"]])
@@ -2219,8 +2306,13 @@ async fn store_flow_cases(c: &Client<'_>) {
     // the refusal starts nothing: no run id, no token, no step, and the seat's
     // active runs list no `research` run.
     let off = start_declaring(c, "research", BASE).await;
-    assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.body);
-    assert_eq!(off.body["code"], "WORKFLOW.NOT_AVAILABLE", "{}", off.body);
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", shown(&off.body));
+    assert_eq!(
+        off.body["code"],
+        "WORKFLOW.NOT_AVAILABLE",
+        "{}",
+        shown(&off.body)
+    );
     for key in [
         "run_id",
         "run_token",
@@ -2229,7 +2321,7 @@ async fn store_flow_cases(c: &Client<'_>) {
         "directive",
         "decision",
     ] {
-        assert!(off.body.get(key).is_none(), "{key} in {}", off.body);
+        assert!(off.body.get(key).is_none(), "{key} in {}", shown(&off.body));
     }
     let active = active_workflows(c).await;
     assert!(!active.contains(&"research".to_string()), "{active:?}");
@@ -2237,88 +2329,122 @@ async fn store_flow_cases(c: &Client<'_>) {
     // Engine 9: a step with two calls after the model's turn, and a receipt
     // that says how each went. Without `calls_and_fill` no run is made.
     let old = start_declaring(c, "plan", BASE).await;
-    assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
-    assert_eq!(old.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", old.body);
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
     let calls = start_declaring(c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
-    assert_eq!(calls.status, StatusCode::OK, "{}", calls.body);
+    assert_eq!(calls.status, StatusCode::OK, "{}", shown(&calls.body));
     // The on-flow half of the off-flow proof: an enabled flow of the same signed
     // store starts (200) in the same run, and the active list shows it, so the
     // list check above would have seen a `research` run had one started.
-    assert!(calls.body["run_token"].is_string(), "{}", calls.body);
+    assert!(
+        calls.body["run_token"].is_string(),
+        "{}",
+        shown(&calls.body)
+    );
     let active = active_workflows(c).await;
     assert!(active.contains(&"plan".to_string()), "{active:?}");
     assert!(!active.contains(&"research".to_string()), "{active:?}");
     let step = &calls.body["directive"];
-    assert_eq!(step["stage_id"], "tidy", "{step}");
-    assert_eq!(step["after_calls"], 2, "{step}");
+    assert_eq!(step["stage_id"], "tidy", "{}", shown(step));
+    assert_eq!(step["after_calls"], 2, "{}", shown(step));
     let exact = step["exact_calls"].as_array().expect("exact_calls");
-    assert_eq!(exact.len(), 3, "{step}");
-    assert_eq!(exact[1]["type"], "verify_gate", "{step}");
+    assert_eq!(exact.len(), 3, "{}", shown(step));
+    assert_eq!(exact[1]["type"], "verify_gate", "{}", shown(step));
     assert_eq!(
         exact[1]["required_checks"],
         json!(["tests", "lint"]),
-        "{step}"
+        "{}",
+        shown(step)
     );
-    assert_eq!(exact[2]["type"], "git_action", "{step}");
-    assert_eq!(exact[2]["action_key"], "commit", "{step}");
+    assert_eq!(exact[2]["type"], "git_action", "{}", shown(step));
+    assert_eq!(exact[2]["action_key"], "commit", "{}", shown(step));
     let mut cur = Cursor::from_start(&calls);
-    let mut done = receipt(&[]);
+    let mut done = as_role(receipt(&[]), step);
     done["calls"] = json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]);
     let (kind, end) = cur.step(c, done).await;
-    assert_eq!(kind, "complete", "{}", end.body);
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
 
     // Engine 10: a panel of three seats that passes by majority.
     let old = start_declaring(c, "spec", BASE).await;
-    assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
     let seats = start_declaring(c, "spec", "optional_max_turns, for_each, seats").await;
-    assert_eq!(seats.status, StatusCode::OK, "{}", seats.body);
+    assert_eq!(seats.status, StatusCode::OK, "{}", shown(&seats.body));
     let mut cur = Cursor::from_start(&seats);
     assert_eq!(cur.stage, "draft");
-    let (kind, vote) = cur.step(c, receipt(&[])).await;
-    assert_eq!(kind, "execute", "{}", vote.body);
+    let (kind, vote) = cur
+        .step(c, as_role(receipt(&[]), &seats.body["directive"]))
+        .await;
+    assert_eq!(kind, "execute", "{}", shown(&vote.body));
     let body = &vote.body["decision"]["body"];
-    assert_eq!(body["stage_id"], "vote", "{body}");
-    assert_eq!(body["seats"], json!(["tester", "devops", "sre"]), "{body}");
-    assert_eq!(body["pass"], "majority", "{body}");
-    let mut voted = receipt(&[]);
+    assert_eq!(body["stage_id"], "vote", "{}", shown(body));
+    assert_eq!(
+        body["seats"],
+        json!(["tester", "devops", "sre"]),
+        "{}",
+        shown(body)
+    );
+    assert_eq!(body["pass"], "majority", "{}", shown(body));
+    let mut voted = as_role(receipt(&[]), body);
     voted["result"] = json!("approved");
     voted["votes"] = json!({"approved": 2, "rejected": 1, "undecided": 0});
     let (kind, end) = cur.step(c, voted).await;
-    assert_eq!(kind, "complete", "{}", end.body);
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
 
     // Engine 11: the first step lists two targets; the next stage runs one child
     // flow per target, in parallel, and the report on them ends the run.
     let old = start_declaring(c, "split-work", BASE).await;
-    assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
     let each = start_declaring(
         c,
         "split-work",
         "optional_max_turns, for_each, for_each_flows",
     )
     .await;
-    assert_eq!(each.status, StatusCode::OK, "{}", each.body);
+    assert_eq!(each.status, StatusCode::OK, "{}", shown(&each.body));
     let mut parent = Cursor::from_start(&each);
     assert_eq!(parent.stage, "list");
     assert_eq!(
-        each.body["directive"]["count_targets"], true,
+        each.body["directive"]["count_targets"],
+        true,
         "{}",
-        each.body
+        shown(&each.body)
     );
-    let mut listed = receipt(&[]);
+    let mut listed = as_role(receipt(&[]), &each.body["directive"]);
     listed["targets"] = json!(2);
     let (kind, spawn) = parent.step(c, listed).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
     let body = &spawn.body["decision"]["body"];
-    assert_eq!(body["for_each"]["mode"], "parallel", "{body}");
+    assert_eq!(body["for_each"]["mode"], "parallel", "{}", shown(body));
     let children = children_of(&spawn);
-    assert_eq!(children.len(), 2, "{body}");
+    assert_eq!(children.len(), 2, "{}", shown(body));
     let mut proofs = Vec::new();
     let mut targets = Vec::new();
     for (n, (id, target, mut child)) in children.into_iter().enumerate() {
-        assert_eq!(target, json!(format!("target-{n}")), "{body}");
+        assert_eq!(target, json!(format!("target-{n}")), "{}", shown(body));
         assert_eq!(child.stage, "part");
-        let (kind, end) = child.step(c, receipt(&[])).await;
-        assert_eq!(kind, "complete", "{}", end.body);
+        let directive = &body["children"][n]["directive"];
+        let (kind, end) = child.step(c, as_role(receipt(&[]), directive)).await;
+        assert_eq!(kind, "complete", "{}", shown(&end.body));
         proofs.push((id, end.body["run_token"].clone()));
         targets.push(target);
     }
@@ -2329,7 +2455,7 @@ async fn store_flow_cases(c: &Client<'_>) {
         succeeded(&targets.iter().collect::<Vec<_>>()),
     )
     .await;
-    assert_eq!(parent.apply(&report), "complete", "{}", report.body);
+    assert_eq!(parent.apply(&report), "complete", "{}", shown(&report.body));
 }
 
 /// Tamma #626: `run_context`, wait `questions`, the `complete` body,
