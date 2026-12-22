@@ -1,0 +1,6 @@
+saas-cell-2  | [10:03:00 ERR] Unhandled exception in workflow runner: System.InvalidOperationException: state-body-must-not-print
+saas-cell-2  | System.InvalidOperationException: state-body-must-not-print
+saas-cell-2  |    at Tamma.Elsa.Runner.Step(String input-must-not-print) in /src/Runner.cs:line 42
+saas-cell-2  |    at Tamma.Elsa.Runner.RunAsync()
+saas-cell-2  | --- End of stack trace from previous location ---
+saas-cell-2  | [10:03:01 INF] Recovered
