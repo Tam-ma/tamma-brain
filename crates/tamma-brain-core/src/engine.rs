@@ -1340,6 +1340,7 @@ impl Engine {
                 review_vote: None,
                 labels: labels.as_deref(),
                 reads_stages: &reads_to_send(wf, claims),
+                extras: &NO_EXTRAS,
             },
             now_ms,
         )
@@ -1573,6 +1574,9 @@ pub fn derive_step_id(claims: &RunClaims, stage_id: &str) -> String {
     )
 }
 
+/// Pack steps set no extras.
+pub static NO_EXTRAS: tamma_brain_protocol::StepExtras = tamma_brain_protocol::StepExtras::NONE;
+
 /// Content of a step before server-side watermarking and hashing.
 pub struct DirectiveParts<'a> {
     pub step_id: String,
@@ -1591,6 +1595,8 @@ pub struct DirectiveParts<'a> {
     pub labels: Option<&'a [String]>,
     /// Earlier stages whose output the client adds; empty for none.
     pub reads_stages: &'a [String],
+    /// Optional step fields a cell set; passed on unchanged.
+    pub extras: &'a tamma_brain_protocol::StepExtras,
 }
 
 /// Refuse a run from a client that does not declare `optional_max_turns`:
@@ -1642,6 +1648,7 @@ pub fn finalize_directive(
         review_vote,
         labels,
         reads_stages,
+        extras,
     } = parts;
     let unlimited = exact_calls.iter().any(|call| {
         matches!(
@@ -1709,6 +1716,16 @@ pub fn finalize_directive(
             hash_parts.push(reads_joined.as_bytes());
         }
     }
+    // Hashed only when set, so steps without extras keep their hash.
+    let extras_json = if extras.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_vec(extras).map_err(|e| CoreError::Internal(e.to_string()))?)
+    };
+    if let Some(json) = extras_json.as_deref() {
+        hash_parts.push(b"\0extras\0");
+        hash_parts.push(json);
+    }
     let directive_hash = hex::encode(sha256(&hash_parts));
     Ok(StepDirective {
         step_id,
@@ -1729,6 +1746,7 @@ pub fn finalize_directive(
         review_vote,
         labels: labels.map(<[String]>::to_vec),
         reads_stages: (!reads_stages.is_empty()).then(|| reads_stages.to_vec()),
+        extras: extras.clone(),
     })
 }
 

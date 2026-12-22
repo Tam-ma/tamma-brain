@@ -92,6 +92,8 @@ fn provider_turn_max_turns_is_optional() {
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: None,
+            timeout_ms: None,
+            skill: None,
         }
     );
     let wire = serde_json::to_value(&omitted).expect("serialize");

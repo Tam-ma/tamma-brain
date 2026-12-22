@@ -619,6 +619,9 @@ pub struct StepDirective {
     /// that output. Omitted when the stage reads none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads_stages: Option<Vec<String>>,
+    /// Optional step fields a cell set (narration, timeouts, policies).
+    #[serde(flatten)]
+    pub extras: StepExtras,
 }
 
 /// A typed, governed operation the client executes exactly as specified.
@@ -633,15 +636,30 @@ pub enum ExactCall {
         allowed_tools: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_turns: Option<u16>,
+        /// Wall-clock budget for the turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// A client skill the turn runs with, by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
     },
     /// Run a verification gate; every listed check must be reported.
     VerifyGate {
         gate_id: String,
         required_checks: Vec<String>,
+        /// How each check is found and whether it must pass.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks: Option<Vec<CheckSpec>>,
     },
     /// Perform a pre-approved git action identified by key (e.g. `commit`,
     /// `open_pull_request`).
-    GitAction { action_key: String },
+    GitAction {
+        action_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_detached: Option<bool>,
+    },
     /// Invoke one MCP tool whose arguments must validate against the
     /// referenced schema.
     McpTool {
@@ -649,6 +667,189 @@ pub enum ExactCall {
         tool: String,
         args_schema_ref: String,
     },
+    /// File (or reuse, by exact title) a tracker issue for review findings
+    /// deferred as a known issue or tech debt, and note it where the project
+    /// keeps such notes. Clients that declared `file_issue` only.
+    FileIssue {
+        /// `known-issue` | `tech-debt`.
+        kind: String,
+        title: String,
+        body: String,
+        labels: Vec<String>,
+        doc_location_hint: String,
+        code_comment: FileIssueCodeComment,
+        /// `backlog` | `fix_next`.
+        when: String,
+        finding_ids: Vec<String>,
+    },
+    /// Report facts about the project (protocol v3).
+    ProjectProbe { probes: Vec<ProjectProbeKind> },
+    /// One repository hygiene operation (protocol v3).
+    HygieneAction { action: HygieneOp },
+    /// Report the done checks' facts (protocol v3).
+    DoneFacts { checks: Vec<String> },
+    /// One governed tracker operation, by key (e.g. `close_issue`).
+    TrackerAction { action: String },
+}
+
+impl ExactCall {
+    /// Every `type` the gateway reads. A cell that sends another is refused
+    /// with `CELL.UNKNOWN_CALL_TYPE`, never dropped.
+    pub const TYPES: [&'static str; 9] = [
+        "provider_turn",
+        "verify_gate",
+        "git_action",
+        "mcp_tool",
+        "file_issue",
+        "project_probe",
+        "hygiene_action",
+        "done_facts",
+        "tracker_action",
+    ];
+}
+
+/// A check of a verify gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckSpec {
+    pub check_id: String,
+    pub source: CheckSource,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSource {
+    Confirmed,
+    ManifestDiscovered,
+    Declared,
+}
+
+/// Where `file_issue` leaves a comment in the code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileIssueCodeComment {
+    pub prefix: String,
+    pub sites: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectProbeKind {
+    GitStatus,
+    GitRemote,
+    ProjectType,
+    AgentInstructions,
+    CheckDiscovery,
+    HygieneScan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HygieneOp {
+    Scan,
+    Propose,
+    Apply,
+}
+
+/// Optional step fields a cell may set, passed to the client unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StepExtras {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_kind: Option<StepKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<StepRetryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<StepApprovalPolicy>,
+}
+
+impl StepExtras {
+    /// No extras.
+    pub const NONE: Self = Self {
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    ProviderTurn,
+    VerifyGate,
+    GitAction,
+    McpTool,
+    ProjectProbe,
+    HygieneAction,
+    DoneFacts,
+    TrackerAction,
+    ComposeInstructions,
+}
+
+/// A short line the client shows while the step runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NarrationCue {
+    pub label: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub importance: ImportanceLevel,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportanceLevel {
+    #[default]
+    Normal,
+    Important,
+    Critical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepRetryPolicy {
+    #[serde(default)]
+    pub max_retries: u8,
+    #[serde(default)]
+    pub backoff_base_ms: u64,
+    #[serde(default)]
+    pub backoff_max_ms: u64,
+    #[serde(default)]
+    pub max_turn_resumes: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepApprovalPolicy {
+    pub mode: StepApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_level: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepApprovalMode {
+    Auto,
+    AlwaysAsk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1517,6 +1718,10 @@ pub enum ErrorCode {
     /// The Elsa cell returned an invalid or failed response.
     #[serde(rename = "CELL.UPSTREAM_ERROR")]
     CellUpstreamError,
+    /// The Elsa cell sent an exact call `type` this gateway does not read;
+    /// the message names the type. HTTP 502.
+    #[serde(rename = "CELL.UNKNOWN_CALL_TYPE")]
+    CellUnknownCallType,
     /// `cancel`: the run has already finished. HTTP 409.
     InstanceFinished,
     /// Upstream workflow instance was pruned or does not exist. HTTP 404.
@@ -1869,6 +2074,34 @@ pub mod internal {
         /// [`crate::StepDirective::reads_stages`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reads_stages: Option<Vec<String>>,
+        /// Passed to the client unchanged.
+        #[serde(flatten)]
+        pub extras: super::StepExtras,
+    }
+
+    impl InternalStep {
+        /// Every key the gateway reads on a step. The gateway logs any other
+        /// key a cell sends; the contract fixture test keeps this list equal
+        /// to the fields above.
+        pub const KEYS: [&'static str; 17] = [
+            "stage_id",
+            "role",
+            "recommended_tier",
+            "brief",
+            "acceptance_checks",
+            "exact_calls",
+            "max_retries",
+            "output_schema",
+            "review_vote",
+            "labels",
+            "reads_stages",
+            "step_kind",
+            "narration",
+            "timeout_ms",
+            "poll_interval_ms",
+            "retry_policy",
+            "approval_policy",
+        ];
     }
 
     /// A child instance started by the cell for a fan-out.

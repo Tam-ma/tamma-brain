@@ -1,0 +1,141 @@
+{
+  "format": "tamma.brain-protocol-contract.v1",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI.",
+  "exact_calls": [
+    {
+      "type": "provider_turn",
+      "role": "implementer",
+      "tier": "balanced",
+      "allowed_tools": ["read", "edit"],
+      "max_turns": 40,
+      "timeout_ms": 600000,
+      "skill": "sample-skill"
+    },
+    {
+      "type": "provider_turn",
+      "role": "planner",
+      "tier": "fast",
+      "allowed_tools": []
+    },
+    {
+      "type": "verify_gate",
+      "gate_id": "sample-gate",
+      "required_checks": ["tests", "lint"],
+      "checks": [
+        { "check_id": "tests", "source": "confirmed", "required": true, "timeout_ms": 900000 },
+        { "check_id": "lint", "source": "manifest_discovered", "required": true },
+        { "check_id": "docs", "source": "declared", "required": false }
+      ]
+    },
+    {
+      "type": "verify_gate",
+      "gate_id": "plain-gate",
+      "required_checks": []
+    },
+    {
+      "type": "git_action",
+      "action_key": "open_pull_request",
+      "base_ref": "main",
+      "allow_detached": false
+    },
+    {
+      "type": "git_action",
+      "action_key": "commit"
+    },
+    {
+      "type": "mcp_tool",
+      "server": "sample-server",
+      "tool": "sample_tool",
+      "args_schema_ref": "sample-args.v1"
+    },
+    {
+      "type": "file_issue",
+      "kind": "tech-debt",
+      "title": "Sample: tidy the widget loader",
+      "body": "Found during review.\n\n- the loader reads the file twice",
+      "labels": ["tech-debt", "sample"],
+      "doc_location_hint": "docs/KNOWN-ISSUES.md",
+      "code_comment": { "prefix": "TODO(tech-debt)", "sites": ["src/widget.rs:42"] },
+      "when": "backlog",
+      "finding_ids": ["f-1", "f-2"]
+    },
+    {
+      "type": "project_probe",
+      "probes": ["git_status", "git_remote", "project_type", "agent_instructions", "check_discovery", "hygiene_scan"]
+    },
+    { "type": "hygiene_action", "action": "scan" },
+    { "type": "hygiene_action", "action": "propose" },
+    { "type": "hygiene_action", "action": "apply" },
+    { "type": "done_facts", "checks": ["tests", "lint"] },
+    { "type": "tracker_action", "action": "close_issue" }
+  ],
+  "steps": [
+    {
+      "stage_id": "build",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "Build the sample widget.",
+      "acceptance_checks": ["widget builds"],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": ["read", "edit"],
+          "skill": "sample-skill"
+        },
+        { "type": "tracker_action", "action": "close_issue" }
+      ],
+      "max_retries": 2,
+      "output_schema": "review_vote",
+      "review_vote": true,
+      "labels": ["sample"],
+      "reads_stages": ["outline", "look"],
+      "step_kind": "provider_turn",
+      "narration": {
+        "label": "Building",
+        "message": "Building the sample widget.",
+        "why": "The plan was approved.",
+        "importance": "important"
+      },
+      "timeout_ms": 1200000,
+      "poll_interval_ms": 5000,
+      "retry_policy": {
+        "max_retries": 3,
+        "backoff_base_ms": 1000,
+        "backoff_max_ms": 30000,
+        "max_turn_resumes": 2
+      },
+      "approval_policy": { "mode": "always_ask", "action_id": "sample-action", "action_level": 2 }
+    },
+    {
+      "stage_id": "plain",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "A step with no optional fields.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0
+    },
+    {
+      "stage_id": "narrated",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "Narration with the default importance and auto approval.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "step_kind": "compose_instructions",
+      "narration": { "label": "Planning", "message": "Writing the plan.", "importance": "normal" },
+      "approval_policy": { "mode": "auto" }
+    }
+  ],
+  "escalations": [
+    { "stage_id": "deliver", "reason_code": "failed_and_undone", "message": "The change failed and was undone." },
+    { "stage_id": "deliver", "reason_code": "undo_failed", "message": "The change failed and could not be undone." }
+  ],
+  "unknown_exact_call": {
+    "call": { "type": "sample_future_call", "anything": 1 },
+    "error_code": "CELL.UNKNOWN_CALL_TYPE"
+  }
+}
