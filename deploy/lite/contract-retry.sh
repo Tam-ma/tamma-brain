@@ -4,15 +4,17 @@
 # edge machine fails: one assertion that got a 401 whose body is exactly
 # {"code":"unauthorized","message":"unauthorized: invalid bearer"} (an edge
 # still serving the previous Lite version, which does not trust this run's
-# contract seat key). Any other failure, or that one still there once
-# CONTRACT_RETRY_BUDGET seconds (default 120) have passed since the first
-# attempt began, is returned as it is. LOG holds the last attempt's output
-# (stdout and stderr).
+# contract seat key). Any other failure is returned as it is.
+#
+# Everything happens within CONTRACT_RETRY_BUDGET seconds (default 120) of
+# the start: each attempt runs under `timeout` set to the time left, no
+# attempt starts once it is spent, and an attempt that ends past it fails,
+# even if it passed. LOG holds the last attempt's output (stdout and stderr).
 #
 #   contract-retry.sh LOG -- cargo test ... router_over_http ...
 #
-# CONTRACT_RETRY_CLOCK and CONTRACT_RETRY_SLEEP replace `date +%s` and
-# `sleep` (tests).
+# CONTRACT_RETRY_CLOCK, CONTRACT_RETRY_SLEEP and CONTRACT_RETRY_TIMEOUT
+# replace `date +%s`, `sleep` and `timeout` (tests).
 set -uo pipefail
 
 log="${1:-}"
@@ -23,6 +25,7 @@ shift 2
 budget="${CONTRACT_RETRY_BUDGET:-120}"
 clock="${CONTRACT_RETRY_CLOCK:-date +%s}"
 nap="${CONTRACT_RETRY_SLEEP:-sleep}"
+limit="${CONTRACT_RETRY_TIMEOUT:-timeout}"
 now() { $clock; }
 
 BODY='{"code":"unauthorized","message":"unauthorized: invalid bearer"}'
@@ -35,25 +38,33 @@ edge_lag() {
   grep -F "$BODY" "$log" | grep -qE "^assertion .left == right. failed: [^{}]*: \\{\"code\":\"unauthorized\",\"message\":\"unauthorized: invalid bearer\"\\}\$"
 }
 
-start="$(now)"
-deadline=$((start + budget))
+deadline=$(( $(now) + budget ))
 wait_s=5
 attempt=0
 while :; do
+  left=$(( deadline - $(now) ))
+  if [ "$left" -le 0 ]; then
+    echo "::error::router contract: still 401 invalid bearer after ${budget}s ($attempt attempts)"
+    exit 1
+  fi
   attempt=$((attempt + 1))
-  "$@" 2>&1 | tee "$log"
+  $limit --kill-after=5s "${left}s" "$@" 2>&1 | tee "$log"
   status="${PIPESTATUS[0]}"
+  if [ "$(( deadline - $(now) ))" -lt 0 ] || [ "$status" = 124 ] || [ "$status" = 137 ]; then
+    echo "::error::router contract: attempt $attempt ran past the ${budget}s budget (exit $status)"
+    [ "$status" = 0 ] && exit 124
+    exit "$status"
+  fi
   if [ "$status" = 0 ]; then
     [ "$attempt" = 1 ] || echo "router contract passed on attempt $attempt"
     exit 0
   fi
   if ! edge_lag; then exit "$status"; fi
-  left=$((deadline - $(now)))
-  if [ "$left" -le 0 ]; then
+  left=$(( deadline - $(now) ))
+  if [ "$left" -le "$wait_s" ]; then
     echo "::error::router contract: still 401 invalid bearer after ${budget}s ($attempt attempts)"
     exit "$status"
   fi
-  [ "$wait_s" -le "$left" ] || wait_s="$left"
   echo "::warning::router contract: 401 invalid bearer on attempt $attempt (an edge still on the previous Lite version?); again in ${wait_s}s"
   $nap "$wait_s"
   wait_s=$((wait_s * 2))

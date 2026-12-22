@@ -50,6 +50,8 @@ on:
 
 permissions:
   contents: read
+  # The rollback asks whether a Hetzner deploy (FLOW_RELAY_KEYS' writer) runs.
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -167,6 +169,11 @@ jobs:
             echo "::error::LITE_CONTRACT_ADMIN_TOKEN does not match TAMMA_BRAIN_ADMIN_TOKEN_SHA256"
             exit 1
           fi
+          # Which admin hash a Lite version holds, without holding it: the last
+          # deploy of a run carries it as the var ADMIN_HASH_FP, so a rollback
+          # can tell whether it would put an older admin hash back.
+          fp=$(printf 'tamma-lite-admin-fp:%s' "$hash" | sha256sum | cut -c1-16)
+          echo "ADMIN_FP=$fp" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         if: env.ROUTE == 'on'
@@ -281,11 +288,14 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2086 # WRANGLER is a command line
-          lite=$(cd crates/tamma-brain-lite-worker && bash ../../deploy/lite/record-version.sh -- $WRANGLER deployments status --json)
+          rec=$(cd crates/tamma-brain-lite-worker && bash ../../deploy/lite/record-version.sh --lite -- $WRANGLER)
+          lite=${rec%%$'\t'*}
+          fp=""; [ "$rec" = "$lite" ] || fp=${rec#*$'\t'}
           # shellcheck disable=SC2086
-          router=$(cd crates/tamma-brain-router && bash ../../deploy/lite/record-version.sh -- $WRANGLER deployments status --json)
+          router=$(cd crates/tamma-brain-router && bash ../../deploy/lite/record-version.sh -- $WRANGLER)
           {
             echo "LITE_PREV=$lite"
+            echo "LITE_PREV_ADMIN_FP=$fp"
             echo "ROUTER_PREV=$router"
           } >> "$GITHUB_ENV"
           echo "Lite before: ${lite:-none}; router before: ${router:-none}"
@@ -340,6 +350,7 @@ jobs:
           jq -n --arg t "$LITE_TOKEN_KEYS" --arg w "$LITE_WATERMARK_KEY" --arg a "$hash" \
             '{TOKEN_KEYS: $t, WATERMARK_KEY: $w, ADMIN_TOKEN_SHA256: $a}' > "$f"
           $WRANGLER secret bulk "$f"
+          echo "SECRETS_SET=1" >> "$GITHUB_ENV"
           # The relay's keys are not this deploy's to change: still there?
           if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
             $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
@@ -465,7 +476,12 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          $WRANGLER deploy
+          # Marks the admin hash it holds only when this run set it.
+          if [ "${SECRETS_SET:-}" = 1 ] && [[ "${ADMIN_FP:-}" =~ ^[0-9a-f]{16}$ ]]; then
+            $WRANGLER deploy --var "ADMIN_HASH_FP:$ADMIN_FP"
+          else
+            $WRANGLER deploy
+          fi
           # The last deploy of the run must keep the relay's keys too.
           if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
             $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
@@ -482,6 +498,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           LITE_SCRIPT: tamma-brain-lite
           LITE_SECRETS: TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           if bash deploy/lite/rollback.sh; then
             echo "LITE_ROLLED_BACK=1" >> "$GITHUB_ENV"

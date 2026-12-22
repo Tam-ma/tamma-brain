@@ -400,22 +400,32 @@ Run **Deploy Tamma AI Lite** by hand with:
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
   checks that `/v1/lite/flows` shows the store it checked, then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
   and checks that the contract's erase is in the erasure log. The contract is run
-  again (backoff, two minutes at most) only when it fails with a 401 whose body is
-  exactly `{"code":"unauthorized","message":"unauthorized: invalid bearer"}`: an
-  edge still serving the previous Lite version, which does not trust the run's
-  contract key, after the warm-up passed (run 51113603515). Before deploying, the
-  run records the Lite and router versions serving all traffic. Any failure or
-  cancellation once Lite was deployed rolls Lite (and the router, if this run
-  deployed it) back to those versions (`deploy/lite/rollback.sh`). A version
-  carries its secrets and vars, so this also puts back the secrets the run set and
-  never trusts the run's contract key; if Cloudflare reports a changed secret the run
-  does not set (a relay key the Hetzner deploy rotated meanwhile), it does not roll
-  back. The route then stays only if it was on before the run and the rolled-back
-  versions pass a check through it (the router answers, `/v1/lite/flows` is served,
-  three times in a row, within two minutes). Otherwise the route is deleted: no
-  version recorded (first deploy, split traffic), rollback refused or failed, or the
-  check failed. The run summary says which ("rolled back, route kept" or "route
-  off") and the job stays red either way. A failure in the checks before the Lite
+  again (backoff) only when it fails with a 401 whose body is exactly
+  `{"code":"unauthorized","message":"unauthorized: invalid bearer"}`: an edge still
+  serving the previous Lite version, which does not trust the run's contract key,
+  after the warm-up passed (run 51113603515). All attempts fit in two minutes: each
+  runs under `timeout` set to the time left, and one that ends past it fails.
+
+  A failed deploy rolls back rather than turning the route off, but never leaves
+  production worse than the route off; in doubt, the route goes off. Before
+  deploying, the run records the Lite and router versions serving all traffic
+  (`deploy/lite/record-version.sh`). A Lite version is recorded only if it is clean:
+  its `SEAT_PUBKEYS` holds no `contract-<run>` key (a run that died before dropping
+  it). Any failure or cancellation once Lite was deployed deploys those versions
+  again (`deploy/lite/rollback.sh`). A version carries its secrets and vars, so this
+  puts back the run's secrets and never trusts its contract key. Cloudflare refuses
+  such a deployment (code 10220) and names the changed secrets; it is forced, once,
+  only if the answer is exactly one 10220 error with a non-empty list of secrets
+  this deploy sets; `ADMIN_TOKEN_SHA256` only if the recorded version's
+  `ADMIN_HASH_FP` var (a fingerprint the run's last deploy sets) matches this run's
+  admin hash, so admin erasures keep working; and only if no Hetzner deploy (the
+  writer of `FLOW_RELAY_KEYS`) is running and a second refusal, asked right after
+  that check, names the same kind of list. The route then stays only if it was on
+  before the run and the rolled-back versions pass a check through it (the router
+  answers, `/v1/lite/flows` is served, three times in a row, within two minutes).
+  Otherwise the route is deleted. The run summary says which ("rolled back, route
+  kept" or "route off") and the job stays red either way. A failure in the checks
+  before the Lite
   deploy leaves the live route and Workers as they were. It refuses to start while the
   erasure-log namespace id in the router's `wrangler.toml` is a placeholder or
   missing from the account. Lite is redeployed without the
