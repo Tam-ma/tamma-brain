@@ -2870,17 +2870,29 @@ async fn stage_prompt_cases(c: &Client<'_>) {
     assert!(
         PROMPT_ROLE_TEXT.contains("{{role}}") && PROMPT_ACTION_TEXT.contains("{{conventions}}")
     );
+    // The step part is the brief the client gets, byte for byte: Desktop
+    // fails a step where they differ. The wire brief is `compiled_brief`.
     let brief = step["compiled_brief"].as_str().expect("compiled_brief");
-    assert!(
-        brief.starts_with(SPIKE_BRIEF),
-        "the brief the client gets is the stage's: {}",
-        shown(step)
-    );
+    let step_text = parts[2]["text"].as_str().expect("step part text");
     eprintln!(
         ">>> Prompt check: role and action texts as the files (front matter and the standalone part gone, \
-         {{{{role}}}} and {{{{conventions}}}} unfilled); step part == the brief ({} bytes): {}",
-        SPIKE_BRIEF.len(),
-        parts[2]["text"] == SPIKE_BRIEF
+         {{{{role}}}} and {{{{conventions}}}} unfilled); step part {} bytes, compiled_brief {} bytes, equal: {}",
+        step_text.len(),
+        brief.len(),
+        brief == step_text
+    );
+    if brief != step_text {
+        eprintln!(
+            ">>> Prompt check: compiled_brief != step part: {}",
+            text_difference(step_text, brief)
+        );
+    }
+    assert!(
+        brief == step_text,
+        "compiled_brief ({} bytes) != the step part ({} bytes): {}",
+        brief.len(),
+        step_text.len(),
+        text_difference(step_text, brief)
     );
 
     // The client could not complete the prompt: a failed receipt with
@@ -2914,6 +2926,42 @@ async fn stage_prompt_cases(c: &Client<'_>) {
         ">>> Prompt check: after the escalation the seat's active runs list spike: {}",
         active.contains(&"spike".to_string())
     );
+}
+
+/// How `got` differs from `want`, by structure only (never the text: a
+/// brief may carry a watermark): where they part, and the shape of what is
+/// before and after it, with letters as `a` and digits as `0`.
+fn text_difference(want: &str, got: &str) -> String {
+    let common = want
+        .bytes()
+        .zip(got.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let shape = |t: &str| -> String {
+        let t: String = t
+            .chars()
+            .take(120)
+            .map(|c| match c {
+                c if c.is_alphabetic() => 'a',
+                c if c.is_ascii_digit() => '0',
+                c => c,
+            })
+            .collect();
+        format!(
+            "{} bytes, {} lines, shape {t:?}",
+            t.len(),
+            t.lines().count()
+        )
+    };
+    let tail = |t: &str| {
+        t.get(common..)
+            .map_or("(not on a char boundary)".into(), shape)
+    };
+    format!(
+        "{common} bytes in common; then the step part has {}; the brief has {}",
+        tail(want),
+        tail(got)
+    )
 }
 
 /// The same gateway on cells without the cell's catalog route (before Tamma
