@@ -162,3 +162,18 @@ write(catalog("file-issues", 14, {"stages": [
     stage("draft"),
     stage("create", kind="bookkeeping", reads_stages=["draft"],
           call={"type": "tracker_action", "key": "tracker.issue.create", "params": {"items": {"from": "draft.issues"}}})]}))
+# Engine 15 (Tamma #826): an ask the client's Orchestrator may answer ("answers": "orchestrator").
+# When `try` fails, its wait marks the choice that keeps the run going ("retry") for the
+# Orchestrator; "escalate" stays the person's. When `tidy` fails, a plain ask: no mark at all.
+write(catalog("sort-out", 15, {"stages": [
+    stage("try", max_retries=0, routes={"failed": {"ask": {
+        "answers": "orchestrator", "timeout": "none", "choices": {"again": "retry", "stop": "escalate"}}}}),
+    stage("tidy", max_retries=0, routes={"failed": {"ask": {
+        "timeout": "none", "choices": {"again": "retry", "stop": "escalate"}}}})]}))
+# Tamma #821: a step that edits (`bash` is not a read-only tool) names a later stage in
+# reads_stages, the check that sends the run back to it. The first time round the step
+# does not read it (it has not run); after the check sent the run back, it does.
+write(catalog("fix-and-check", 5, {"stages": [
+    stage("fix", max_retries=0, allowed_tools=["read", "bash"], reads_stages=["check"]),
+    stage("check", max_retries=0, routes={"revise": {"goto": "fix", "loop": "redo"}})],
+    "loops": {"redo": {"max": 2}}}))

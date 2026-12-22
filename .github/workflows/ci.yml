@@ -191,36 +191,40 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 55b7cb1 (engine 14, wire unchanged: no prompts
-          # folder or built-in system prompts on the server, #814/#818/#820; #820
-          # also drops the AgentSeeder service and llm-call's ResolveAgentConfig
-          # step; an editing step may name a later stage in reads_stages, #821).
+          # The next cell: Tamma 5444175 (engine 15, #826: an ask may carry
+          # "answers": "orchestrator", and its wait marks each option the client's
+          # Orchestrator may pick with "orchestrator": true; the cell takes
+          # answered_by auto for a marked option only). With #821 (from 55b7cb1):
+          # a step that edits may name a later stage in reads_stages.
           # Built here with the test store build arg, so run.sh signs a flow store
           # (flows and prompts) of its own per run.
-          - name: engine 14, 55b7cb1
-            ref: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
-            # S1 upgrade check: from the cells in production (69db5bf, below).
-            upgrade_from: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
+          - name: engine 15, 5444175
+            ref: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
+            # S1 upgrade check: from the cells in production (55b7cb1, below).
+            upgrade_from: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
+            rollback_to: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
-            # The stage prompt, pool and data call cases must run: run.sh fails,
-            # rather than skips them, if it does not find them in the source.
+            # The stage prompt, pool, data call, Orchestrator ask and later stage
+            # read cases must run: run.sh fails, rather than skips them, if it
+            # does not find them in the source.
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-69db5bf on both
-          # pools (Tamma #817, engine 14). Built here from the same commit, with the
-          # test store build arg as above: production's image trusts production's
-          # flow store, this one the run's own.
-          - name: live sha-69db5bf
-            ref: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
-            # S1 upgrade check: from the cells before (sha-e9c4838), on whose
+            orchestrator_asks: "1"
+            later_reads: "1"
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-55b7cb1 (Tamma
+          # #821, engine 14). Built here from the same commit, with the test store
+          # build arg as above: production's image trusts production's flow store,
+          # this one the run's own.
+          - name: live sha-55b7cb1
+            ref: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
+            # S1 upgrade check: from the cells before (sha-69db5bf), on whose
             # databases the production cells now run.
-            upgrade_from: e9c4838bf30cb839cadb8485bfd30ac8817df80b
+            upgrade_from: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
@@ -243,6 +247,8 @@ jobs:
           REQUIRE_STAGE_PROMPTS: ${{ matrix.cell.stage_prompts }}
           REQUIRE_FILE_POOLS: ${{ matrix.cell.file_pools }}
           REQUIRE_DATA_CALLS: ${{ matrix.cell.data_calls }}
+          REQUIRE_ORCHESTRATOR_ASKS: ${{ matrix.cell.orchestrator_asks }}
+          REQUIRE_LATER_READS: ${{ matrix.cell.later_reads }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.
