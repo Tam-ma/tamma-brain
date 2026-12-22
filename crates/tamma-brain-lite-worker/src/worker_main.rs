@@ -45,9 +45,14 @@ fn to_response(r: LiteResponse) -> Result<Response> {
     for (k, v) in &r.headers {
         headers.set(k, v)?;
     }
-    Ok(Response::from_bytes(r.body)?
-        .with_status(r.status)
-        .with_headers(headers))
+    // A 304 (the workflow catalog's ETag) may carry no body, not even an
+    // empty one: the runtime refuses to build it.
+    let response = if matches!(r.status, 101 | 204 | 205 | 304) {
+        Response::empty()?
+    } else {
+        Response::from_bytes(r.body)?
+    };
+    Ok(response.with_status(r.status).with_headers(headers))
 }
 
 fn unavailable(detail: &str) -> Result<Response> {
@@ -182,10 +187,13 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     for (k, v) in &lreq.headers {
         headers.set(k, v)?;
     }
+    let method = Method::from(lreq.method.clone());
     let mut init = RequestInit::new();
-    init.with_method(Method::from(lreq.method.clone()))
-        .with_headers(headers)
-        .with_body(Some(js_sys::Uint8Array::from(lreq.body.as_slice()).into()));
+    init.with_method(method.clone()).with_headers(headers);
+    // A GET (the workflow catalog) cannot carry a body, not even an empty one.
+    if method != Method::Get && method != Method::Head {
+        init.with_body(Some(js_sys::Uint8Array::from(lreq.body.as_slice()).into()));
+    }
     let fwd = Request::new_with_init(&format!("https://seat.internal{}", lreq.path), &init)?;
     env.durable_object(SEATS)?
         .id_from_name(&seat)?

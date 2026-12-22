@@ -11,6 +11,13 @@
     "workflow_version"
   ],
   "properties": {
+    "delivers_changes": {
+      "description": "Whether the pinned workflow version has a stage that delivers the change (push, pull request, merge). Set by Tamma AI Lite; the Full gateway leaves it out.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "directive": {
       "$ref": "#/definitions/StepDirective"
     },

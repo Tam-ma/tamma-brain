@@ -492,6 +492,7 @@ impl Engine {
             workflow_version: wf.version.clone(),
             run_token: self.tokens.seal(&claims)?,
             directive,
+            delivers_changes: Some(wf.delivers_changes()),
         })
     }
 
@@ -1226,6 +1227,8 @@ impl Engine {
                 role: sp.role,
                 depth: child_depth,
                 directive,
+                inputs: None,
+                reads_stages: None,
             });
             ids.push(child_id);
         }
@@ -1243,6 +1246,7 @@ impl Engine {
                     stage_id: stage.stage_id.clone(),
                     await_all: stage.await_all,
                     children,
+                    child_states: None,
                 }),
             },
             next_stage_id: Some(stage.stage_id.clone()),

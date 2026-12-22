@@ -1,0 +1,117 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "WorkflowCatalogResponse",
+  "description": "`GET` [`LITE_WORKFLOW_CATALOG_PATH`]: what this client may start. It names workflows and what they do in outline, never their steps, briefs, limits, gates or thresholds.",
+  "type": "object",
+  "required": [
+    "protocol_version",
+    "workflows"
+  ],
+  "properties": {
+    "pack_version": {
+      "description": "The pack version (`pack_id@version`) a new run from this client pins, as a start resolves it. Every listed workflow pins to it. Left out when nothing is listed, or when the listed workflows pin to more than one pack (each workflow then pins to its own pack's active version).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "protocol_version": {
+      "description": "The protocol negotiated for this request.",
+      "type": "string"
+    },
+    "workflows": {
+      "description": "Sorted by `id`. Only workflows a start from this client would pin: none a parent run alone starts, none above its protocol.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WorkflowCatalogEntry"
+      }
+    }
+  },
+  "definitions": {
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    },
+    "WorkflowCatalogEntry": {
+      "description": "One workflow in a [`WorkflowCatalogResponse`].",
+      "type": "object",
+      "required": [
+        "available",
+        "delivers_changes",
+        "id",
+        "roles",
+        "tier",
+        "title"
+      ],
+      "properties": {
+        "available": {
+          "description": "Whether a start would be accepted now. `false`: it is turned off for now, and a start answers `WORKFLOW.NOT_AVAILABLE`.",
+          "type": "boolean"
+        },
+        "delivers_changes": {
+          "description": "Whether a stage of it delivers the change (push, pull request, merge).",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "The `workflow_id` to start.",
+          "type": "string"
+        },
+        "roles": {
+          "description": "The roles its stages run as, each once, in stage order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Role"
+          }
+        },
+        "tier": {
+          "$ref": "#/definitions/WorkflowTier"
+        },
+        "title": {
+          "type": "string"
+        },
+        "unavailable_reason": {
+          "description": "Why it is not available; left out when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow_version": {
+          "description": "The workflow version a start pins.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "WorkflowTier": {
+      "description": "Which engine serves a workflow in a [`WorkflowCatalogResponse`].",
+      "type": "string",
+      "enum": [
+        "lite",
+        "full"
+      ]
+    }
+  }
+}

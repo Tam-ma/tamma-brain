@@ -53,6 +53,40 @@
       },
       "additionalProperties": false
     },
+    "ChildRunState": {
+      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        },
+        {
+          "description": "Also when a flow the child started waits for a person.",
+          "type": "string",
+          "enum": [
+            "waiting_for_person"
+          ]
+        }
+      ]
+    },
+    "ChildState": {
+      "description": "One unfinished child of a `sub_flow` stage.",
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "state"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/ChildRunState"
+        }
+      }
+    },
     "DocumentKind": {
       "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
       "type": "string",
@@ -526,6 +560,16 @@
             "type": "string"
           }
         },
+        "child_states": {
+          "description": "While a `sub_flow` stage runs its child: where that child stands, by its `elsa_instance_id`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ChildState"
+          }
+        },
         "children": {
           "type": [
             "array",
@@ -782,6 +826,16 @@
                 "await_all": {
                   "type": "boolean"
                 },
+                "child_states": {
+                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`. `children` then holds only those at a step.",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/definitions/ChildState"
+                  }
+                },
                 "children": {
                   "type": "array",
                   "items": {
@@ -838,6 +892,26 @@
         },
         "elsa_instance_id": {
           "type": "string"
+        },
+        "inputs": {
+          "description": "Of a `sub_flow`: the child's inputs, fixed text from the parent's flow file.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "reads_stages": {
+          "description": "Of a `sub_flow`: earlier stages of the parent whose outputs the client hands to the child.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "role": {
           "$ref": "#/definitions/Role"

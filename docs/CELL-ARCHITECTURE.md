@@ -126,8 +126,27 @@ already terminal, and also when an older cell answers `409`.
 
 `InternalCellDecision` is one of `execute(InternalStep)`, `await_human(InternalAwaitHuman)`,
 `complete`, `not_delivered`, `escalate(EscalationDirective)`, `halt(HaltReason)`, or
-`spawn_sub_workflows{stage_id, await_all, children[]}`. Each child carries its own
+`spawn_sub_workflows{stage_id, await_all, children[], child_states?}`. Each child carries its own
 `elsa_instance_id`, `bookmark_token` and first `InternalStep`.
+
+**A flow runs another flow (`sub_flow`, Elsa engine 6, Tamma #798).** The stage answers
+`spawn_sub_workflows` with one child, which the client drives like a fan-out child. New
+optional fields, each left out when not set:
+
+* On a child: `inputs` (`{name: text}`, at most 16, names `[a-z][a-z0-9_]{0,63}`, values one
+  line of at most 500 characters) and `reads_stages` (the parent's earlier stages whose
+  outputs the client hands to the child). The gateway passes both to the client unchanged on
+  `SubWorkflowSpawn`, and refuses an answer outside those bounds (`502`).
+* `child_states: [{child_run_id, state}]`, `state` one of `running` and
+  `waiting_for_person` (a closed set; anything else refuses the answer), on the spawn answer
+  and on each run of `/workflows/active`. The cell names a child by its `elsa_instance_id`,
+  which no client ever sees. The gateway renames each child of the same spawn answer to the
+  `child_run_id` it gives the client, and leaves out the rest; on `/workflows/active` it
+  leaves `child_states` out, as it does the cell's child entries, until cells and gateway
+  share child ids.
+* A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
+  keeps what the child wrote. That text never leaves the computer, and the gateway sends the
+  cell only each child's instance and outcome, as before.
 
 ### Pause/resume, per-action outcomes, version gating, and run events
 
@@ -150,7 +169,9 @@ already terminal, and also when an older cell answers `409`.
   (`answered_by: "auto"`) or after asking the user (`answered_by: "user"`). The gateway
   passes `answered_by` on exactly as the client sent it and never fills one in. Elsa
   engine 5 refuses an answer to an ask or a named choice unless it is explicitly
-  `"user"`. Option ids are the cell's own (not only approve/deny/retry/abort) and pass
+  `"user"`. In a child run (engine 6, `sub_flow`) every approval needs
+  `answered_by: "user"`: without it, or with `"auto"`, the cell answers
+  `400 approval_requires_user`. So clients always send `answered_by`. Option ids are the cell's own (not only approve/deny/retry/abort) and pass
   through both ways unchanged. A client-suspended or
   interrupted run (with no active `wait_id`) can also resume within its bounded suspension
   window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
@@ -190,8 +211,10 @@ one to the cell unchanged.
 
 The shared fixture `schemas/contract/brain-protocol-contract.v1.json` has a
 made-up example of every call type and step field, receipts (with `result`), a wait
-with named choices and its answers, a decision of every kind, run contexts, and every
-enum value a cell can send (checked against the types). The gateway (and Elsa and
+with named choices and its answers, a decision of every kind (a `sub_flow` spawn too),
+run contexts, active runs, and every enum value a cell can send (checked against the
+types). Under `lite` it also has Tamma AI Lite's workflow catalog and a start answer with
+`delivers_changes`. The gateway (and Elsa and
 Desktop, each in its own CI) checks that every example round-trips exactly. A
 field one side does not read fails that side's CI, not a run. Lite packs
 cannot use the cell-only call types and fields yet; the Lite pack schema and

@@ -45,8 +45,8 @@ use tamma_brain_protocol::{
         is_closed_vocabulary_workflow, needs_run_context,
     },
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
-    Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall,
-    Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
+    ChildState, Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse,
+    ExactCall, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
     OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
@@ -182,6 +182,66 @@ pub struct ElsaCellBackend {
 
 fn opaque_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Most inputs a `sub_flow` child takes, and the longest value (as the cell
+/// checks a flow file).
+const MAX_SUB_FLOW_INPUTS: usize = 16;
+const MAX_SUB_FLOW_INPUT_CHARS: usize = 500;
+
+/// A `sub_flow` child's `inputs` and `reads_stages` within the cell's own
+/// bounds: they reach the client unchanged, or the answer is refused.
+fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn) -> bool {
+    let name_ok = |n: &str| {
+        n.len() <= 64
+            && n.starts_with(|c: char| c.is_ascii_lowercase())
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let value_ok =
+        |v: &str| v.chars().count() <= MAX_SUB_FLOW_INPUT_CHARS && !v.chars().any(char::is_control);
+    let inputs_ok = ch.inputs.as_ref().map_or(true, |m| {
+        m.len() <= MAX_SUB_FLOW_INPUTS && m.iter().all(|(n, v)| name_ok(n) && value_ok(v))
+    });
+    let reads_ok = ch.reads_stages.as_ref().map_or(true, |rs| {
+        rs.len() <= tamma_brain_core::catalog::floors::MAX_READS_STAGES
+            && rs
+                .iter()
+                .enumerate()
+                .all(|(i, r)| is_valid_id(r) && !rs[..i].contains(r))
+    });
+    inputs_ok && reads_ok
+}
+
+/// A spawn answer's `child_states` as the client may see them: each child
+/// named by the run id the client holds for it, never by its
+/// `elsa_instance_id`. Only children of this same answer can be named so;
+/// the others are left out, and with none left the field is too.
+fn public_child_states(
+    states: Option<Vec<ChildState>>,
+    by_instance: &[(String, Uuid)],
+) -> CoreResult<Option<Vec<ChildState>>> {
+    let Some(states) = states else {
+        return Ok(None);
+    };
+    if states.len() > MAX_PENDING_CHILDREN
+        || states
+            .iter()
+            .any(|s| !opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
+    {
+        return Err(upstream("cell returned invalid child states"));
+    }
+    let named: Vec<ChildState> = states
+        .into_iter()
+        .filter_map(|s| {
+            let (_, id) = by_instance.iter().find(|(i, _)| *i == s.child_run_id)?;
+            Some(ChildState {
+                child_run_id: id.to_string(),
+                state: s.state,
+            })
+        })
+        .collect();
+    Ok((!named.is_empty()).then_some(named))
 }
 
 fn unavailable() -> CoreError {
@@ -472,6 +532,9 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
     // Cells report child entries under the root's run id, which matches no
     // child token the client holds, so they are left out until cells and
     // gateway share child ids. `waiting_for: children` still says why.
+    // `child_states` too: they name children by `elsa_instance_id`, which a
+    // client never sees, and only a spawn answer pairs one with the child
+    // run id the client holds.
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -481,6 +544,7 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
         waiting_for,
         wait,
         children: Vec::new(),
+        child_states: None,
         round: r.round,
         run_context: bounded_context(r.run_context),
         started_at_ms: r.started_at_ms,
@@ -1244,8 +1308,16 @@ impl ElsaCellBackend {
                 stage_id,
                 await_all,
                 children,
+                child_states,
             } => self.spawn(
-                next, instance, bookmark, stage_id, await_all, children, now_ms,
+                next,
+                instance,
+                bookmark,
+                stage_id,
+                await_all,
+                children,
+                child_states,
+                now_ms,
             ),
         }
     }
@@ -1259,6 +1331,7 @@ impl ElsaCellBackend {
         stage_id: String,
         await_all: bool,
         children: Vec<tamma_brain_protocol::internal::InternalChildSpawn>,
+        child_states: Option<Vec<ChildState>>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         if !is_valid_id(&stage_id) || children.is_empty() || children.len() > MAX_PENDING_CHILDREN {
@@ -1274,15 +1347,19 @@ impl ElsaCellBackend {
         }
         let mut out = Vec::with_capacity(children.len());
         let mut ids = Vec::with_capacity(children.len());
+        // `elsa_instance_id` → the child run id the client gets.
+        let mut by_instance = Vec::with_capacity(children.len());
         let mut watermark_ids = Vec::with_capacity(children.len());
         for ch in children {
             if !opaque_ok(&ch.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
                 || !opaque_ok(&ch.bookmark_token, MAX_BOOKMARK_CHARS)
                 || !is_valid_id(&ch.workflow_id)
+                || !valid_sub_flow_fields(&ch)
             {
                 return Err(upstream("cell returned an invalid child"));
             }
             let child_id = Uuid::new_v4();
+            by_instance.push((ch.elsa_instance_id.clone(), child_id));
             // Parent → child routing: same pool, same pinned cell.
             let mut child = RunClaims {
                 run_id: child_id,
@@ -1330,6 +1407,8 @@ impl ElsaCellBackend {
                 role: ch.role,
                 depth,
                 directive,
+                inputs: ch.inputs,
+                reads_stages: ch.reads_stages,
             });
             ids.push(child_id);
         }
@@ -1352,6 +1431,7 @@ impl ElsaCellBackend {
                     stage_id: stage_id.clone(),
                     await_all,
                     children: out,
+                    child_states: public_child_states(child_states, &by_instance)?,
                 }),
             },
             next_stage_id: Some(stage_id),
@@ -1468,6 +1548,8 @@ impl ElsaCellBackend {
             workflow_version: claims.workflow_version.clone(),
             run_token: self.engine.tokens().seal(&claims)?,
             directive,
+            // The Full gateway does not say it (yet).
+            delivers_changes: None,
         })
     }
 

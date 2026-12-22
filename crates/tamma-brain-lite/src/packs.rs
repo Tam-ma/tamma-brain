@@ -13,7 +13,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     rc::Rc,
     sync::Arc,
@@ -31,7 +31,7 @@ use tamma_brain_core::{
     requires::GATEWAY_VERSION,
     CoreError, CoreResult,
 };
-use tamma_brain_protocol::{LITE_FLOWS_PATH, LITE_START_PATH};
+use tamma_brain_protocol::{LITE_FLOWS_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH};
 
 use crate::{
     http::{LiteRequest, LiteResponse},
@@ -46,6 +46,9 @@ const RETRY_MS: u64 = 10_000;
 pub(crate) const UNAVAILABLE: CoreError = CoreError::CellUnavailable {
     retry_after_ms: 30_000,
 };
+/// What a start of a workflow the index turns off answers, and why the
+/// catalog lists it as unavailable. Names nothing about the flow.
+pub const WORKFLOW_DISABLED: &str = "This workflow is not available right now.";
 
 /// Reads a store: an R2 bucket, or a folder or map in tests and tools.
 pub trait StoreReader {
@@ -74,7 +77,10 @@ impl Need {
             run_token: String,
         }
         match req.path.as_str() {
-            "/v1/workflows/start" | LITE_START_PATH | LITE_FLOWS_PATH => Self::NewRun,
+            "/v1/workflows/start"
+            | LITE_START_PATH
+            | LITE_FLOWS_PATH
+            | LITE_WORKFLOW_CATALOG_PATH => Self::NewRun,
             // Read from the seat's storage alone.
             "/v1/workflows/events" => Self::Nothing,
             p if p.starts_with("/v1/workflows/") || p == "/v1/orc/decide" => {
@@ -97,6 +103,17 @@ pub struct LitePacks {
     pub incomplete: bool,
     /// The last trusted holds document, if one has ever been read.
     pub holds: Option<Rc<TrustedHolds>>,
+    /// `(pack_id, workflow_id)` that the trusted index turns off for new
+    /// runs (`workflows.<id>.enabled: false`).
+    pub disabled: BTreeSet<(String, String)>,
+}
+
+impl LitePacks {
+    /// Whether the index turns `workflow_id` off in `pack_id`.
+    pub fn is_disabled(&self, pack_id: &str, workflow_id: &str) -> bool {
+        self.disabled
+            .contains(&(pack_id.to_string(), workflow_id.to_string()))
+    }
 }
 
 /// A listed version, read and checked.
@@ -449,6 +466,18 @@ impl PackCache {
             ),
             incomplete: chosen.incomplete,
             holds: self.holds.borrow().clone(),
+            disabled: trusted
+                .as_ref()
+                .map(|t| {
+                    let flows = t.index.flows.iter();
+                    flows
+                        .flat_map(|(pack, f)| {
+                            f.disabled_workflows()
+                                .map(move |w| (pack.clone(), w.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         *self.built.borrow_mut() = Some(built.clone());
         Ok(built)

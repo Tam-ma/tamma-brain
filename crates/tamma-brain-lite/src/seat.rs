@@ -35,17 +35,18 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, CancelRunRequest, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
-    NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
-    RevokeDeviceResponse, RunEventsRequest, RunEventsResponse, StartRunRequest,
+    IssueContext, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest,
+    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
+    StartRunRequest, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH,
-    LITE_START_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
-    PROTOCOL_VERSION_V3,
+    LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 
 use crate::{
     adapters::{SeatDevices, SeatIdempotency, SeatReplay},
     http::{LiteRequest, LiteResponse},
-    packs::LitePacks,
+    packs::{LitePacks, WORKFLOW_DISABLED},
     retention::RETENTION,
     settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
     storage::SeatStorage,
@@ -131,6 +132,51 @@ fn token_error(e: &CoreError) -> bool {
     )
 }
 
+/// Read the protocol and capability headers into a start, as every start
+/// does, then refuse a client below the floor (`426`).
+fn negotiate(req: &LiteRequest, body: &mut StartRunRequest) -> CoreResult<()> {
+    if let Some(hdr) = req.header(PROTOCOL_VERSION_HEADER) {
+        if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 && hdr != PROTOCOL_VERSION_V3 {
+            return Err(CoreError::BadRequest(
+                "unsupported x-tamma-protocol-version".into(),
+            ));
+        }
+        match body.protocol_version.as_deref() {
+            None => body.protocol_version = Some(hdr.to_string()),
+            Some(v) if v == hdr => {}
+            Some(_) => {
+                return Err(CoreError::BadRequest(
+                    "protocol_version in body disagrees with x-tamma-protocol-version header"
+                        .into(),
+                ))
+            }
+        }
+    }
+    if let Some(v) = body.protocol_version.as_deref() {
+        if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 && v != PROTOCOL_VERSION_V3 {
+            return Err(CoreError::BadRequest(
+                "protocol_version must be 'v1', 'v2', or 'v3'".into(),
+            ));
+        }
+    }
+    tamma_brain_protocol::merge_header_capabilities_all(
+        body,
+        req.headers_all(CLIENT_CAPABILITIES_HEADER),
+    )
+    .map_err(|m| CoreError::BadRequest(m.into()))?;
+    tamma_brain_core::engine::require_current_client(body)
+}
+
+/// Whether an `If-None-Match` value names `etag` (weak comparison, as
+/// RFC 9110 has it for this header).
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let etag = etag.trim_start_matches("W/");
+    if_none_match
+        .split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t.trim_start_matches("W/") == etag)
+}
+
 impl<S: SeatStorage> SeatService<S> {
     pub fn new(store: Arc<S>, settings: &LiteSettings) -> Self {
         let devices = Arc::new(SeatDevices::new(store.clone(), settings.max_devices));
@@ -175,10 +221,13 @@ impl<S: SeatStorage> SeatService<S> {
         if req.body.len() > MAX_BODY_BYTES {
             return LiteResponse::payload_too_large();
         }
-        if req.method != "POST" {
+        // GET serves the catalog alone.
+        let catalog = req.method == "GET" && req.path == LITE_WORKFLOW_CATALOG_PATH;
+        if req.method != "POST" && !catalog {
             return CoreError::NotFound("route".into()).into();
         }
         let res = match req.path.as_str() {
+            LITE_WORKFLOW_CATALOG_PATH if catalog => self.catalog(packs, req, now),
             "/v1/devices/register" | LITE_REGISTER_DEVICE_PATH => self.register_device(req, now),
             "/v1/devices/revoke" => self.revoke_device(req, now),
             ERASE_PATH => self.erase_seat(req, now),
@@ -528,37 +577,8 @@ impl<S: SeatStorage> SeatService<S> {
         let ctx = self.authed(req, now)?;
         let seat = ctx.seat_key();
         let mut body: StartRunRequest = parse(&req.body)?;
-        if let Some(hdr) = req.header(PROTOCOL_VERSION_HEADER) {
-            if hdr != PROTOCOL_VERSION && hdr != PROTOCOL_VERSION_V2 && hdr != PROTOCOL_VERSION_V3 {
-                return Err(CoreError::BadRequest(
-                    "unsupported x-tamma-protocol-version".into(),
-                ));
-            }
-            match body.protocol_version.as_deref() {
-                None => body.protocol_version = Some(hdr.to_string()),
-                Some(v) if v == hdr => {}
-                Some(_) => {
-                    return Err(CoreError::BadRequest(
-                        "protocol_version in body disagrees with x-tamma-protocol-version header"
-                            .into(),
-                    ))
-                }
-            }
-        }
-        if let Some(v) = body.protocol_version.as_deref() {
-            if v != PROTOCOL_VERSION && v != PROTOCOL_VERSION_V2 && v != PROTOCOL_VERSION_V3 {
-                return Err(CoreError::BadRequest(
-                    "protocol_version must be 'v1', 'v2', or 'v3'".into(),
-                ));
-            }
-        }
-        tamma_brain_protocol::merge_header_capabilities_all(
-            &mut body,
-            req.headers_all(CLIENT_CAPABILITIES_HEADER),
-        )
-        .map_err(|m| CoreError::BadRequest(m.into()))?;
         // Before any replay, limit or count.
-        tamma_brain_core::engine::require_current_client(&body)?;
+        negotiate(req, &mut body)?;
         let fp = sha256(&[&encode(&body)?]);
         let idem = match &body.client_request_id {
             Some(cid) => {
@@ -601,6 +621,25 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(CoreError::NotAvailable(reason.to_string()));
             }
         }
+        // A workflow the index turns off in the pack a new run would pin
+        // starts nowhere; the same id in another pack is another flow. Before
+        // any count; a replay above answers a start made before the flag.
+        if !packs.disabled.is_empty() {
+            let pv = tamma_brain_core::engine::parse_protocol_version(
+                body.protocol_version.as_deref(),
+                None,
+            )?;
+            let pinned = packs.engine.registry().resolve_new_for_protocol(
+                &ctx.tenant_id,
+                &body.workflow_id,
+                pv,
+            );
+            if let Ok((pack, wf)) = pinned {
+                if packs.is_disabled(&pack.pack_id, &wf.workflow_id) {
+                    return Err(CoreError::NotAvailable(WORKFLOW_DISABLED.into()));
+                }
+            }
+        }
         // Optional daily cap (UTC day); 0 (the default) means none. Replays
         // above do not count.
         let started_today = self.daily_starts(now)?;
@@ -640,6 +679,89 @@ impl<S: SeatStorage> SeatService<S> {
         }
         self.record(run_events::on_start(&resp, &body.workflow_id, now), now);
         Ok(LiteResponse::json_bytes(200, out))
+    }
+
+    /// `GET` [`LITE_WORKFLOW_CATALOG_PATH`]: the workflows a start from this
+    /// client would pin, in outline. Authenticated, limited and negotiated as
+    /// a start, from the headers alone.
+    fn catalog(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let mut probe = StartRunRequest {
+            workflow_id: String::new(),
+            issue: IssueContext {
+                title: String::new(),
+                summary: String::new(),
+                labels: Vec::new(),
+                language: None,
+            },
+            client_request_id: None,
+            protocol_version: None,
+            run_context: None,
+            capabilities: None,
+        };
+        negotiate(req, &mut probe)?;
+        let pv = tamma_brain_core::engine::parse_protocol_version(
+            probe.protocol_version.as_deref(),
+            None,
+        )?;
+        let registry = packs.engine.registry();
+        registry.can_start()?;
+        // A pack could not be read: the list could be short. Never hand
+        // one out (nor its tag), as a start would not refuse those flows.
+        if packs.incomplete {
+            return Err(crate::packs::UNAVAILABLE);
+        }
+        let mut workflows = Vec::new();
+        let mut pinned = std::collections::BTreeSet::new();
+        for id in registry.new_run_workflow_ids(&ctx.tenant_id) {
+            let Ok((pack, wf)) = registry.resolve_new_for_protocol(&ctx.tenant_id, &id, pv) else {
+                continue;
+            };
+            if wf.child_only {
+                continue;
+            }
+            pinned.insert(pack.version_tag.clone());
+            let available = !packs.is_disabled(&pack.pack_id, &wf.workflow_id);
+            workflows.push(WorkflowCatalogEntry {
+                id: wf.workflow_id.clone(),
+                title: wf.title.clone(),
+                workflow_version: Some(wf.version.clone()),
+                tier: WorkflowTier::Lite,
+                delivers_changes: wf.delivers_changes(),
+                roles: wf.roles(),
+                available,
+                unavailable_reason: (!available).then(|| WORKFLOW_DISABLED.to_string()),
+            });
+        }
+        workflows.sort_by(|a, b| a.id.cmp(&b.id));
+        let resp = WorkflowCatalogResponse {
+            protocol_version: match pv {
+                1 => PROTOCOL_VERSION,
+                2 => PROTOCOL_VERSION_V2,
+                _ => PROTOCOL_VERSION_V3,
+            }
+            .into(),
+            pack_version: (pinned.len() == 1).then(|| pinned.pop_first()).flatten(),
+            workflows,
+        };
+        let out = encode(&resp)?;
+        let etag = format!("\"{}\"", hex::encode(sha256(&[&out])));
+        let fresh = req
+            .headers_all("if-none-match")
+            .any(|h| etag_matches(h, &etag));
+        let mut r = if fresh {
+            LiteResponse {
+                status: 304,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        } else {
+            LiteResponse::json_bytes(200, out)
+        };
+        r.headers.push(("etag".into(), etag));
+        r.headers
+            .push(("cache-control".into(), "private, no-cache".into()));
+        Ok(r)
     }
 
     fn next_step(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {

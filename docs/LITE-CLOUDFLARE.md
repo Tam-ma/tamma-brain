@@ -134,6 +134,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
 | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite. The DPoP proof binds the path, so the choice is signed. No fallback: if Lite is down the caller gets `503 CELL.UNAVAILABLE` |
+| `GET lite/workflows/catalog` | Lite, whatever the tier, as `lite/workflows/start` (no body; the proof binds `GET` and the path). No fallback |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
@@ -274,6 +275,37 @@ each seat reads the store by itself.
 seat refuses those ids at start (`docs/FLOWS.md`, "Holding a flow back").
 `GET https://brain.tamma.dev/v1/lite/flows/holds` relays the signed file unchanged, for the
 Full gateway.
+
+**Turning a workflow off:** a pack's entry in the signed index may carry
+`"workflows": {"<workflow_id>": {"enabled": false}}`. New runs of that workflow, where
+they would pin that pack, are refused with `409 WORKFLOW.NOT_AVAILABLE` and the neutral
+message "This workflow is not available right now."; the same id in another pack is
+another flow. A missing map, workflow or flag means enabled; `enabled` must be a JSON
+boolean, or the whole index is refused and the seat keeps its last good one. Runs already
+going carry on, and a replayed start answers as before. Turning it back on is a newer
+index without the flag. Lite only; there is no pack-level flag.
+
+**The workflow catalog:** `GET /v1/lite/workflows/catalog` answers what a start from
+this client would pin, signed in and limited exactly as `POST /v1/lite/workflows/start`
+(seat bearer, Tamma AI, a DPoP proof bound to `GET` and the path), and negotiated from the
+same headers (`x-tamma-protocol-version`, `x-tamma-client-capabilities`; `426` below the
+client floor). No body:
+
+```json
+{"protocol_version": "v2", "pack_version": "reference@2.0.0",
+ "workflows": [{"id": "…", "title": "…", "workflow_version": "2.0.0", "tier": "lite",
+   "delivers_changes": true, "roles": ["planner", "developer"], "available": true}]}
+```
+
+Workflows are sorted by `id`. It leaves out flows only a parent run starts and flows above
+the client's protocol (a v1 client gets an empty list). `delivers_changes` says a stage
+delivers the change (a start's answer says it too); `roles` are the stages' roles, each
+once, in stage order; `available: false` comes with `unavailable_reason` for a workflow
+turned off as above. `pack_version` is the pack every listed workflow pins, left out when
+they pin more than one. Never steps, briefs, limits, gates or thresholds. A strong `ETag`
+(the body's SHA-256) comes with `cache-control: private, no-cache`; a matching
+`If-None-Match` gets `304`. Without a readable index it is `503` with a retry, as a start
+is.
 
 **Check a store folder** with the Worker's own code and keys, before or after
 publishing:

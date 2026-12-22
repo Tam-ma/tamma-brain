@@ -141,6 +141,40 @@
       },
       "additionalProperties": false
     },
+    "ChildRunState": {
+      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        },
+        {
+          "description": "Also when a flow the child started waits for a person.",
+          "type": "string",
+          "enum": [
+            "waiting_for_person"
+          ]
+        }
+      ]
+    },
+    "ChildState": {
+      "description": "One unfinished child of a `sub_flow` stage.",
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "state"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/ChildRunState"
+        }
+      }
+    },
     "Decision": {
       "description": "What the client must do next.",
       "oneOf": [
@@ -953,6 +987,16 @@
           "description": "Whether every child must finish before fan-in.",
           "type": "boolean"
         },
+        "child_states": {
+          "description": "Of a `sub_flow`: every unfinished child. `children` then holds only those at a step.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ChildState"
+          }
+        },
         "children": {
           "type": "array",
           "items": {
@@ -1245,6 +1289,26 @@
         },
         "directive": {
           "$ref": "#/definitions/StepDirective"
+        },
+        "inputs": {
+          "description": "Of a `sub_flow`: the child's inputs, fixed text from the parent's flow file.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "reads_stages": {
+          "description": "Of a `sub_flow`: earlier stages of the parent whose outputs the client hands to the child.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         },
         "role": {
           "$ref": "#/definitions/Role"

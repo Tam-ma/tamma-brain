@@ -39,7 +39,8 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use tamma_brain_protocol::{
-    erasure_log, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    erasure_log, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH, LITE_REGISTER_DEVICE_PATH,
+    LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -90,7 +91,12 @@ pub fn is_github_app(path: &str) -> bool {
 }
 
 pub fn need(method: &str, path: &str) -> Need {
-    if method == "GET" && (path == LITE_FLOWS_PATH || path == LITE_FLOWS_HOLDS_PATH) {
+    if method == "GET"
+        && matches!(
+            path,
+            LITE_FLOWS_PATH | LITE_FLOWS_HOLDS_PATH | LITE_WORKFLOW_CATALOG_PATH
+        )
+    {
         return Need::Lite;
     }
     if method != "POST" || is_github_app(path) {
@@ -421,9 +427,11 @@ pub enum OnRouterError {
 pub fn on_router_error(path: &str) -> OnRouterError {
     match path {
         ERASE_PATH => OnRouterError::RetryErase,
-        LITE_START_PATH | LITE_REGISTER_DEVICE_PATH | LITE_FLOWS_PATH | LITE_FLOWS_HOLDS_PATH => {
-            OnRouterError::RetryLite
-        }
+        LITE_START_PATH
+        | LITE_REGISTER_DEVICE_PATH
+        | LITE_FLOWS_PATH
+        | LITE_FLOWS_HOLDS_PATH
+        | LITE_WORKFLOW_CATALOG_PATH => OnRouterError::RetryLite,
         _ => OnRouterError::Hetzner,
     }
 }
@@ -538,6 +546,8 @@ mod tests {
         assert_eq!(need("POST", LITE_FLOWS_PATH), Need::Nothing);
         assert_eq!(need("GET", LITE_FLOWS_HOLDS_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_FLOWS_HOLDS_PATH), Need::Nothing);
+        assert_eq!(need("GET", LITE_WORKFLOW_CATALOG_PATH), Need::Lite);
+        assert_eq!(need("POST", LITE_WORKFLOW_CATALOG_PATH), Need::Nothing);
         assert_eq!(need("POST", "/v1/lite/workflows/next-step"), Need::Nothing);
         assert_eq!(need("POST", "/v1/devices/revoke"), Need::Both);
         assert_eq!(need("POST", "/v1/seats/erase"), Need::Both);
@@ -921,6 +931,10 @@ mod tests {
         assert_eq!(after_lite(LiteReason::Chosen, None), AfterLite::Unavailable);
         assert_eq!(on_router_error(LITE_START_PATH), OnRouterError::RetryLite);
         assert_eq!(on_router_error(LITE_FLOWS_PATH), OnRouterError::RetryLite);
+        assert_eq!(
+            on_router_error(LITE_WORKFLOW_CATALOG_PATH),
+            OnRouterError::RetryLite
+        );
         assert_eq!(
             on_router_error(LITE_REGISTER_DEVICE_PATH),
             OnRouterError::RetryLite
