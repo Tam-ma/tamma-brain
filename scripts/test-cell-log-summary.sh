@@ -16,7 +16,7 @@ failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
 # Every fixture must be committed (.txt: .gitignore ignores *.log).
-for f in skip platform-events secret-tail stack-trace empty inject categories; do
+for f in skip platform-events secret-tail stack-trace empty inject categories http brain-cell poller exception-type restart; do
   if [ ! -f "$fixtures/$f.txt" ]; then
     echo "fixture missing: $fixtures/$f.txt" >&2
     exit 1
@@ -26,7 +26,7 @@ command -v timeout >/dev/null || { echo "needs timeout (GNU coreutils)" >&2; exi
 
 # Never in any output: synthetic secrets, message text, workflow commands
 # taken from a log.
-FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' InvalidOperationException Runner.cs)
+FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' Runner.cs /internal GET POST 'in 1')
 
 # run <name> <cell> <file> [env...]: prints and keeps the output in OUT.
 run() {
@@ -49,28 +49,74 @@ want() { [ "$OUT" = "$2" ] || fail "$1: unexpected output"; }
 run "skip line (coloured)" desktop-cell-1 "$fixtures/skip.txt"
 want "skip line (coloured)" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
 ::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
-log summary: desktop-cell-1 skipped=1 errors=0"
+log summary: desktop-cell-1 skipped=1 errors=0 errors_since_start=0 last start not in window"
 
 run "known platform_events errors" saas-cell-1 "$fixtures/platform-events.txt"
-want "known platform_events errors" "errors: saas-cell-1 3 x platform_events (known)
-log summary: saas-cell-1 skipped=0 errors=3"
+want "known platform_events errors" "errors (since last start): saas-cell-1 3 x platform_events (known)
+log summary: saas-cell-1 skipped=0 errors=3 errors_since_start=3 last start not in window"
 
 run "secret-looking text" desktop-cell-2 "$fixtures/secret-tail.txt"
-want "secret-looking text" "errors: desktop-cell-2 4 x other
-log summary: desktop-cell-2 skipped=0 errors=4"
+want "secret-looking text" "errors (since last start): desktop-cell-2 4 x other (no type)
+log summary: desktop-cell-2 skipped=0 errors=4 errors_since_start=4 last start not in window"
 
 run "stack trace" saas-cell-2 "$fixtures/stack-trace.txt"
-want "stack trace" "errors: saas-cell-2 1 x other
-log summary: saas-cell-2 skipped=0 errors=1"
+want "stack trace" "errors (since last start): saas-cell-2 1 x other (System.InvalidOperationException)
+log summary: saas-cell-2 skipped=0 errors=1 errors_since_start=1 last start not in window"
 
 run "fixed categories" saas-cell-1 "$fixtures/categories.txt"
-want "fixed categories" "errors: saas-cell-1 2 x DbCommand failed
-errors: saas-cell-1 1 x Brain flow store
-errors: saas-cell-1 1 x TenantCleanupRequestedTrigger
-errors: saas-cell-1 1 x TenantDeleteRequestedTrigger
-errors: saas-cell-1 1 x analytics rollup
-errors: saas-cell-1 1 x other
-log summary: saas-cell-1 skipped=0 errors=7"
+want "fixed categories" "errors (since last start): saas-cell-1 2 x DbCommand failed
+errors (since last start): saas-cell-1 1 x Brain flow store
+errors (since last start): saas-cell-1 1 x TenantCleanupRequestedTrigger
+errors (since last start): saas-cell-1 1 x TenantDeleteRequestedTrigger
+errors (since last start): saas-cell-1 1 x analytics rollup
+errors (since last start): saas-cell-1 1 x other (no type)
+log summary: saas-cell-1 skipped=0 errors=7 errors_since_start=7 last start not in window"
+
+run "HTTP 5xx" c "$fixtures/http.txt"
+want "HTTP 5xx" "errors (since last start): c 2 x HTTP 5xx health 503
+errors (since last start): c 2 x HTTP not 5xx
+errors (since last start): c 1 x HTTP 5xx other-route 500
+errors (since last start): c 1 x HTTP 5xx other-route 502
+log summary: c skipped=0 errors=6 errors_since_start=6 last start not in window"
+
+run "Brain cell, sweeps, store and seeding" c "$fixtures/brain-cell.txt"
+want "Brain cell, sweeps, store and seeding" "errors (since last start): c 2 x other (no type)
+errors (since last start): c 1 x Brain cell cannot start
+errors (since last start): c 1 x Brain cell fan-out
+errors (since last start): c 1 x Brain cell faulted on resume
+errors (since last start): c 1 x Brain cell start
+errors (since last start): c 1 x Brain cell sub-flow start
+errors (since last start): c 1 x Brain flow store check
+errors (since last start): c 1 x JSON workflow seed
+errors (since last start): c 1 x parked-run sweep
+errors (since last start): c 1 x retention sweep
+errors (since last start): c 1 x workflow seeding
+log summary: c skipped=0 errors=12 errors_since_start=12 last start not in window"
+
+# platform_events 3 lines after the poller's error, and 4 after the DbCommand
+# one: known. Without it: their own labels.
+run "poller" c "$fixtures/poller.txt"
+want "poller" "errors (since last start): c 2 x platform_events (known)
+errors (since last start): c 1 x DbCommand failed
+errors (since last start): c 1 x exception while iterating
+log summary: c skipped=0 errors=4 errors_since_start=4 last start not in window"
+
+# The type at the start of one of the next 5 lines (or after "---> "),
+# within the same entry; never the message after it.
+run "exception type" c "$fixtures/exception-type.txt"
+want "exception type" "errors (since last start): c 3 x other (no type)
+errors (since last start): c 1 x other (Microsoft.EntityFrameworkCore.DbUpdateException)
+errors (since last start): c 1 x other (System.AggregateException)
+errors (since last start): c 1 x other (System.InvalidOperationException)
+log summary: c skipped=0 errors=6 errors_since_start=6 last start not in window"
+
+# Split around the last start marker (the second "Now listening on:").
+run "before and since the last start" c "$fixtures/restart.txt"
+want "before and since the last start" "errors (before last start): c 3 x HTTP 5xx health 503
+errors (before last start): c 1 x Brain cell cannot start
+errors (since last start): c 1 x Brain cell start
+errors (since last start): c 1 x retention sweep
+log summary: c skipped=0 errors=6 errors_since_start=2"
 
 # The skip phrase inside an ERR message, a bad id, version, prefix or
 # reason, "##[error]" and "::warning::" in the text: counts only. Only the
@@ -79,14 +125,14 @@ run "injection and near misses" desktop-cell-1 "$fixtures/inject.txt"
 want "injection and near misses" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
 ::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
 skipped: desktop-cell-1 7 x skipped (unparsed)
-errors: desktop-cell-1 2 x other
-log summary: desktop-cell-1 skipped=8 errors=2"
+errors (since last start): desktop-cell-1 2 x other (no type)
+log summary: desktop-cell-1 skipped=8 errors=2 errors_since_start=2 last start not in window"
 
 run "empty log" desktop-cell-1 "$fixtures/empty.txt"
-want "empty log" "log summary: desktop-cell-1 skipped=0 errors=0"
+want "empty log" "log summary: desktop-cell-1 skipped=0 errors=0 errors_since_start=0 last start not in window"
 
 run "no log at all" desktop-cell-1 /dev/null
-want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0"
+want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0 errors_since_start=0 last start not in window"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -99,7 +145,15 @@ run "25 skips" c "$tmp/many-skips.txt"
 [ "$(grep -c '^skipped: c Brain flow ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
 [ "$(grep -c '^::warning ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 warnings"
 grep -q '^skipped: c 5 x skipped (not shown)$' <<<"$OUT" || fail "25 skips: rest not counted"
-grep -q '^log summary: c skipped=25 errors=0$' <<<"$OUT" || fail "25 skips: total"
+grep -q '^log summary: c skipped=25 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "25 skips: total"
+
+# More than 15 labels in a section: the rest in one line.
+for i in $(seq 1 18); do
+  printf 'c  | [10:00:00 ERR] New thing %s\nc  | Tamma.Type%sException: FAKE\n' "$i" "$i"
+done > "$tmp/many-types.txt"
+run "18 exception types" c "$tmp/many-types.txt"
+[ "$(grep -c '^errors (since last start): c 1 x other (Tamma\.Type[0-9]*Exception)$' <<<"$OUT")" -eq 15 ] || fail "18 types: not 15 shown"
+grep -q '^errors (since last start): c 3 x (3 more labels)$' <<<"$OUT" || fail "18 types: rest not counted"
 
 # 20k lines through a pipe under pipefail: the writer must not get SIGPIPE.
 {
@@ -116,8 +170,8 @@ status=0
 OUT="$(cat "$tmp/big.txt" | bash "$script" c)" || status=$?
 printf -- '--- 20k lines (exit %s)\n%s\n' "$status" "$(tail -n 3 <<<"$OUT")"
 [ "$status" -eq 0 ] || fail "20k lines: pipeline exit $status"
-grep -q '^log summary: c skipped=20 errors=20$' <<<"$OUT" || fail "20k lines: wrong summary"
-grep -q '^errors: c 20 x DbCommand failed$' <<<"$OUT" || fail "20k lines: wrong category"
+grep -q '^log summary: c skipped=20 errors=20 errors_since_start=20 last start not in window$' <<<"$OUT" || fail "20k lines: wrong summary"
+grep -q '^errors (since last start): c 20 x DbCommand failed$' <<<"$OUT" || fail "20k lines: wrong category"
 
 # Oversized input: "truncated", nothing else.
 run "oversized input" c "$tmp/big.txt" CELL_LOG_MAX_BYTES=100000
@@ -133,7 +187,7 @@ printf -- '--- hung command (exit %s, %ss)\n%s\n' "$status" "$SECONDS" "$OUT"
 OUT="$(bash "$script" c -- false)" || fail "failed command: exit status"
 [ "$OUT" = "log summary: c unknown" ] || fail "failed command: $OUT"
 OUT="$(bash "$script" c -- cat "$fixtures/skip.txt")" || fail "command: exit status"
-grep -q '^log summary: c skipped=1 errors=0$' <<<"$OUT" || fail "command: $OUT"
+grep -q '^log summary: c skipped=1 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "command: $OUT"
 
 run "bad cell name" 'x;echo hi' "$fixtures/empty.txt"
 want "bad cell name" "log summary: invalid-cell unknown"
@@ -195,7 +249,7 @@ for mode in ok hang fail; do
     [ "$(tail -n1 <<<"$OUT")" = "HEALTH CHECK" ] || fail "$name: health check not last"
     for c in desktop-cell-1 saas-cell-1; do
       if [ "$mode" = ok ]; then
-        grep -q "^log summary: $c skipped=1 errors=0$" <<<"$OUT" || fail "$name: no summary for $c"
+        grep -q "^log summary: $c skipped=1 errors=0 errors_since_start=0 last start not in window$" <<<"$OUT" || fail "$name: no summary for $c"
       else
         grep -q "^log summary: $c unknown$" <<<"$OUT" || fail "$name: no unknown for $c"
       fi

@@ -1,0 +1,21 @@
+c  | [10:04:00 ERR] Something new happened: FAKE-message
+c  | System.InvalidOperationException: FAKE-must-not-print Bearer FAKE_123
+c  |    at Tamma.Elsa.Runner.Step() in /src/Runner.cs:line 42
+c  | [10:04:01 ERR] Wrapped failure FAKE
+c  | System.AggregateException: One or more errors occurred. (FAKE-inner)
+c  |  ---> Npgsql.NpgsqlException (0x80004005): FAKE-inner-message
+c  | [10:04:02 ERR] Inner only FAKE
+c  |  ---> Microsoft.EntityFrameworkCore.DbUpdateException: FAKE
+c  | [10:04:03 ERR] Not a type FAKE
+c  | Exception: FAKE-bare-exception-message
+c  | some text System.FormatException inside FAKE
+c  | [10:04:04 ERR] Type in the next entry FAKE
+c  | [10:04:05 INF] Next entry
+c  | System.ArgumentException: FAKE belongs to the next entry
+c  | [10:04:06 ERR] Type too far away FAKE
+c  | line 1
+c  | line 2
+c  | line 3
+c  | line 4
+c  | line 5
+c  | System.ArgumentException: FAKE six lines later
