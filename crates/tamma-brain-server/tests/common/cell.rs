@@ -148,6 +148,13 @@ struct Inner {
     /// The next `respond` is answered at once and its reply held back this
     /// long (milliseconds): a reply still on its way while others go on.
     respond_reply_delay_ms: AtomicU64,
+    /// Requests still to hold at the rendezvous, and the barrier they meet
+    /// at: each waits there until all have arrived, so they provably run
+    /// at the same time.
+    rendezvous: Mutex<Option<(u32, Arc<tokio::sync::Barrier>)>>,
+    /// The next owner cancel that answers `not_delivered` carries this body
+    /// (as newer cells send it).
+    not_delivered_body: Mutex<Option<Value>>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -218,6 +225,8 @@ impl MockCell {
             delay_ms: AtomicU64::new(0),
             replay_endings: std::sync::atomic::AtomicBool::new(false),
             respond_reply_delay_ms: AtomicU64::new(0),
+            rendezvous: Mutex::new(None),
+            not_delivered_body: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -354,6 +363,30 @@ impl MockCell {
             .store(ms, Ordering::Relaxed);
     }
 
+    /// The next `n` requests wait inside the cell until all `n` have
+    /// arrived (at most 5 s; one that waits longer is answered `500`), so
+    /// they provably overlap.
+    pub fn rendezvous(&self, n: u32) {
+        *self.inner.rendezvous.lock().expect("lock") =
+            Some((n, Arc::new(tokio::sync::Barrier::new(n as usize))));
+    }
+
+    /// Every unfinished child instance ends on its own with `decision` (a
+    /// wait timer or the parked-run sweep, as the cell ends a run).
+    pub fn end_children_with(&self, decision: InternalCellDecision) {
+        let mut m = self.inner.instances.lock().expect("lock");
+        for i in m.values_mut().filter(|i| i.parent.is_some() && !i.finished) {
+            i.finished = true;
+            i.pending_wait = None;
+            i.outcome = Some(decision.clone());
+        }
+    }
+
+    /// The next owner cancel that answers `not_delivered` sends `body` with it.
+    pub fn not_delivered_body(&self, body: Value) {
+        *self.inner.not_delivered_body.lock().expect("lock") = Some(body);
+    }
+
     /// Every request takes `delay` from now on.
     pub fn slow_down(&self, delay: Duration) {
         let ms = delay.as_millis() as u64;
@@ -430,6 +463,24 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
     let delay = inner.delay_ms.load(Ordering::Relaxed);
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let meet = {
+        let mut r = inner.rendezvous.lock().expect("lock");
+        match r.as_mut() {
+            Some((left, barrier)) if *left > 0 => {
+                *left -= 1;
+                Some(barrier.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(barrier) = meet {
+        if tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .is_err()
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
     let (mut parts, body) = req.into_parts();
     let h = |n: &str| {
@@ -1261,9 +1312,10 @@ async fn respond_now(
         )
             .into_response();
     };
-    // The bridge replays a replayable ending to any resume, whatever its
-    // bookmark: the instance has finished.
-    if req.resume_state.is_some() && inst.finished && inner.replay_endings.load(Ordering::Relaxed) {
+    // The bridge replays a replayable ending to any respond (a resume or a
+    // late answer to a wait), whatever its bookmark: the instance has
+    // finished.
+    if inst.finished && inner.replay_endings.load(Ordering::Relaxed) {
         if let Some(ended) = inst.outcome.clone() {
             return respond(req.elsa_instance_id, inst.bookmark, ended);
         }
@@ -1543,6 +1595,21 @@ async fn cancel(
     let bookmark = i.bookmark.clone();
     let children = i.children.clone();
     if let Some(d) = inner.cancel_reply.lock().expect("lock").take() {
+        if matches!(d, InternalCellDecision::NotDelivered) {
+            if let Some(body) = inner.not_delivered_body.lock().expect("lock").take() {
+                let mut v = serde_json::to_value(InternalCellDirectiveResponse {
+                    run_context: ctx,
+                    elsa_instance_id: req.elsa_instance_id.clone(),
+                    bookmark_token: bookmark,
+                    workflow_version: "2.3.0".into(),
+                    pack_version: "tamma-elsa@46".into(),
+                    decision: d,
+                })
+                .expect("json");
+                v["decision"]["body"] = body;
+                return Json(v).into_response();
+            }
+        }
         return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
     }
     if i.finished {

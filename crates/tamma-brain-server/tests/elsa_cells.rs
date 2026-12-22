@@ -2490,7 +2490,8 @@ async fn child_runs_can_be_cancelled() {
     );
 
     // A child that already completed through a receipt: a cancel with the
-    // token before it is `instance_finished`, and seals no second proof.
+    // token before it gets the record that receipt claimed, the very same
+    // answer and proof, and seals no second one.
     let (_, ch) = spawn().await;
     let mut ccur = Cursor {
         run_token: ch["child_run_token"].clone(),
@@ -2500,12 +2501,16 @@ async fn child_runs_can_be_cancelled() {
             .expect("stage")
             .to_string(),
     };
-    let (kind, _) = ccur.step(&owner, receipt(&["test_report"])).await;
+    let (kind, completed) = ccur.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete");
     let late = cancel(&owner, &ch["child_run_token"]).await;
-    assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.body);
-    assert_eq!(late.body["code"], "instance_finished", "{}", late.body);
-    assert!(late.body.get("run_token").is_none(), "{}", late.body);
+    assert_eq!(late.status, StatusCode::OK, "{}", late.body);
+    assert!(
+        late.raw == completed.raw,
+        "{} {}",
+        late.body,
+        completed.body
+    );
 
     // Cancelling the parent halts its children; a later child cancel says so.
     let (pcur, ch) = spawn().await;
@@ -6057,9 +6062,15 @@ use tamma_brain_core::store::{
     RunPosition, StoreUnavailable,
 };
 
-/// A step write held back: the cell has moved, the store not yet. The
-/// position is `None` for a run's last answer, which clears it.
-type HeldWrite = (IdemKey, [u8; 32], Arc<[u8]>, Option<RunPosition>, u64);
+/// What a held step write does to the run's position.
+enum Held {
+    Set(RunPosition),
+    Clear,
+    End,
+}
+
+/// A step write held back: the cell has moved, the store not yet.
+type HeldWrite = (IdemKey, [u8; 32], Arc<[u8]>, Held, u64);
 
 /// The in-memory store, scripted to fail or lag as Redis can: reads of a
 /// run's mark that fail, step writes that fail or land late, and a read
@@ -6094,9 +6105,11 @@ impl ScriptedStore {
     fn release(&self) {
         self.hold_writes.store(false, Relaxed);
         for (key, fp, body, pos, now) in std::mem::take(&mut *self.held.lock().expect("lock")) {
-            let write = pos
-                .as_ref()
-                .map_or(PositionWrite::Clear, PositionWrite::Set);
+            let write = match &pos {
+                Held::Set(p) => PositionWrite::Set(p),
+                Held::Clear => PositionWrite::Clear,
+                Held::End => PositionWrite::End,
+            };
             assert_eq!(
                 self.inner.store_at(key, fp, body, write, now),
                 IdemOutcome::Miss,
@@ -6127,8 +6140,9 @@ impl IdempotencyStore for ScriptedStore {
         }
         if self.hold_writes.load(Relaxed) {
             let held = match position {
-                PositionWrite::Set(p) => Some(Some(p.clone())),
-                PositionWrite::Clear => Some(None),
+                PositionWrite::Set(p) => Some(Held::Set(p.clone())),
+                PositionWrite::Clear => Some(Held::Clear),
+                PositionWrite::End => Some(Held::End),
                 PositionWrite::Keep => None,
             };
             if let Some(pos) = held {
@@ -6159,6 +6173,16 @@ impl IdempotencyStore for ScriptedStore {
     }
     fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
         self.inner.clear_positions(scopes)
+    }
+    fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        self.inner.terminal(scope)
+    }
+    fn claim_terminal(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, StoreUnavailable> {
+        self.inner.claim_terminal(scope, record)
     }
     fn purge_expired(&self, now_ms: u64) -> usize {
         self.inner.purge_expired(now_ms)
@@ -6703,10 +6727,9 @@ async fn a_reask_names_a_child_running_its_own_children_with_no_token() {
 /// A child completed through its receipt, and a cancel comes with its
 /// token from before that step while the receipt's write has not landed.
 /// `complete` is an ending only a receipt produces, so the cancel is
-/// `409 instance_finished` and seals nothing, whatever the store says yet:
-/// only the receipt's proof passes fan-in. A run the cell ended on its own
-/// (`wait_expired`, `run_expired`), cancelled with its newest token, gets
-/// its one proof; with an older token it gets none either.
+/// `409 instance_finished` and seals nothing: only the receipt's proof
+/// passes fan-in. A run the cell ended on its own gets one proof, sealed
+/// from its kept position, whichever of its tokens asks.
 #[tokio::test]
 async fn a_cancel_never_seals_a_second_proof_for_a_finished_child() {
     let store = ScriptedStore::new();
@@ -6731,20 +6754,19 @@ async fn a_cancel_never_seals_a_second_proof_for_a_finished_child() {
     let joined = fan_in(&owner, &parent, &child_id, &completed.body["run_token"]).await;
     assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
 
-    // The cell's own ending, but sent with a token from before a step that
-    // was answered: not the newest token, so no proof either.
+    // The cell's own ending, sent with a token from before a step that was
+    // answered: the run's one proof, sealed from its kept position, the
+    // same as its newest token gets.
     let (_parent, _, child) = child_one_step_on(&t, &owner).await;
     child_stays_at_a_step(&t);
     let mut moved = child.clone();
     let (kind, r) = moved.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "execute", "{}", r.body);
-    t.desktop[0].cancel_next_with(InternalCellDecision::Halt(HaltReason {
-        code: HaltCode::WaitExpired,
-        message: "the wait expired".into(),
-    }));
+    t.desktop[0].end_children_with(halt(HaltCode::WaitExpired));
     let old = cancel(&owner, &child.run_token).await;
-    assert_eq!(old.status, StatusCode::CONFLICT, "{}", old.body);
-    assert_eq!(old.body["code"], "instance_finished", "{}", old.body);
+    assert_eq!(old.status, StatusCode::OK, "{}", old.body);
+    let newest = cancel(&owner, &moved.run_token).await;
+    assert!(old.raw == newest.raw, "{} {}", old.body, newest.body);
 
     // The cell's own ending (here its wait timer), cancelled with the
     // newest token: the ending and its proof.
@@ -6793,9 +6815,10 @@ async fn concurrent_resumes_with_one_request_id_are_each_answered() {
         json!({"run_token": child.run_token, "resume_state": state,
                "client_request_id": "resume-1"})
     };
-    t.desktop[0].slow_down(Duration::from_millis(200));
     for (a, b) in [("suspended", "suspended"), ("suspended", "interrupted")] {
         let asked = t.desktop[0].hits_on(PATH_RESPOND).len();
+        // Both wait in the cell until both have arrived: they overlap.
+        t.desktop[0].rendezvous(2);
         let (x, y) = tokio::join!(owner.respond(resume(a)), owner_b.respond(resume(b)));
         assert_eq!(
             t.desktop[0].hits_on(PATH_RESPOND).len(),
@@ -6808,7 +6831,6 @@ async fn concurrent_resumes_with_one_request_id_are_each_answered() {
             assert!(!replayed(r), "{}", r.body);
         }
     }
-    t.desktop[0].slow_down(Duration::ZERO);
 }
 /// A parent's re-ask is a resume, so it is never cached: asked again with
 /// the same `client_request_id` after its child moved on, it mints the
@@ -6936,6 +6958,233 @@ async fn a_lost_request_id_write_is_a_503_and_the_retry_replays() {
     assert_eq!(again.body["decision"]["kind"], "execute", "{}", again.body);
     assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), asked);
 }
+fn halt(code: HaltCode) -> InternalCellDecision {
+    InternalCellDecision::Halt(HaltReason {
+        code,
+        message: "ended by the cell".into(),
+    })
+}
+
+/// A `sub_flow` child with its first token (older) and its token after
+/// one step (newest).
+async fn child_with_two_tokens(
+    t: &Topology,
+    owner: &Client<'_>,
+) -> (Cursor, Value, Cursor, Cursor) {
+    let start = owner.start_v2("subflow-parent").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut parent = Cursor::from_start(&start);
+    let (kind, spawn) = parent.step(owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (child_id, older) = child_of(&spawn);
+    child_stays_at_a_step(t);
+    let mut newest = older.clone();
+    let (kind, moved) = newest.step(owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "execute", "{}", moved.body);
+    (parent, child_id, older, newest)
+}
+
+/// A `sub_flow` child moved into a wait for a person; the wait's token.
+async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Value) {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
+    let start = owner.start_v2("subflow-parent").await;
+    let mut parent = Cursor::from_start(&start);
+    let (_, spawn) = parent.step(owner, receipt(&["plan"])).await;
+    let (child_id, child) = child_of(&spawn);
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-child-1".into(),
+        stage_id: child.stage.clone(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: None,
+        question: "Go on?".into(),
+        options: vec![WaitOption {
+            id: "go".into(),
+            label: "Go on".into(),
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+        binds: None,
+    }));
+    let waiting = owner
+        .next(
+            &child.run_token,
+            child.step_seq,
+            &child.stage,
+            receipt(&["test_report"]),
+        )
+        .await;
+    assert_eq!(waiting.status, StatusCode::OK, "{}", waiting.body);
+    assert_eq!(waiting.body["decision"]["kind"], "await_human");
+    (parent, child_id, waiting.body["run_token"].clone())
+}
+
+/// Fan-in of one child with `proof` as its outcome.
+async fn fan_in_as(
+    owner: &Client<'_>,
+    parent: &Cursor,
+    child_id: &Value,
+    outcome: &str,
+    proof: &Value,
+) -> Resp {
+    let mut r = receipt(&[]);
+    r["child_summaries"] = json!([{
+        "child_run_id": child_id,
+        "outcome": outcome,
+        "completion_proof": proof,
+    }]);
+    owner
+        .next(&parent.run_token, parent.step_seq, &parent.stage, r)
+        .await
+}
+
+/// A child's wait timer ended it. A late answer to the wait (the cell
+/// replays the ending) and a cancel race, at once in the cell, or with the
+/// answer's write landing after the cancel: one proof, sealed once from
+/// the run's kept position, and both answers are the same bytes. Every
+/// later request gets it again, and it passes fan-in.
+#[tokio::test]
+async fn a_cancel_racing_a_late_answer_on_a_timer_ended_child_gives_one_proof() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-tr", "seat-tr", CellPool::Desktop)
+            .await;
+    t.desktop[0].replay_endings(true);
+    for held in [false, true] {
+        let (parent, child_id, wait) = child_at_a_wait(&t, &owner).await;
+        t.desktop[0].end_children_with(halt(HaltCode::WaitExpired));
+        let answer = owner.respond(json!({"run_token": wait, "wait_id": "wait-child-1",
+                                          "choice": "go", "answered_by": "user"}));
+        let stop = cancel(&owner, &wait);
+        let (a, c) = if held {
+            store.hold_writes.store(true, Relaxed);
+            let a = answer.await;
+            let c = stop.await;
+            store.release();
+            (a, c)
+        } else {
+            t.desktop[0].rendezvous(2);
+            tokio::join!(answer, stop)
+        };
+        for r in [&a, &c] {
+            assert_eq!(r.status, StatusCode::OK, "held {held}: {}", r.body);
+            assert_eq!(
+                r.body["decision"]["body"]["code"], "wait_expired",
+                "{}",
+                r.body
+            );
+        }
+        assert!(a.raw == c.raw, "one proof: {} {}", a.body, c.body);
+        let again = cancel(&owner, &wait).await;
+        assert!(again.raw == a.raw, "{}", again.body);
+        let joined = fan_in_as(&owner, &parent, &child_id, "halted", &a.body["run_token"]).await;
+        assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    }
+}
+
+/// The cell ended a child on its own, and the 48 h mark has expired. Its
+/// older token gets the very proof its newest token gets: sealed once,
+/// from the kept position, never from the token that asks.
+#[tokio::test]
+async fn an_older_token_after_the_mark_expires_gets_the_same_proof() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-ox", "seat-ox", CellPool::Desktop)
+            .await;
+    let (_parent, _child_id, older, newest) = child_with_two_tokens(&t, &owner).await;
+    t.desktop[0].end_children_with(halt(HaltCode::RunExpired));
+    t.h.advance(49 * 3_600_000);
+    store.purge_expired(t.h.now());
+    let owner = owner.refreshed();
+    let old = cancel(&owner, &older.run_token).await;
+    assert_eq!(old.status, StatusCode::OK, "{}", old.body);
+    assert_eq!(
+        old.body["decision"]["body"]["code"], "run_expired",
+        "{}",
+        old.body
+    );
+    let new = cancel(&owner, &newest.run_token).await;
+    assert!(old.raw == new.raw, "{} {}", old.body, new.body);
+}
+
+/// A child's timer ended it, and the client holds only its older token:
+/// a cancel with it gets the run's proof, and the parent's fan-in takes
+/// it, so the parent is never stuck.
+#[tokio::test]
+async fn a_fan_in_completes_with_only_an_older_child_token_after_a_timer_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-fo", "seat-fo", CellPool::Desktop)
+            .await;
+    let (parent, child_id, older, _newest) = child_with_two_tokens(&t, &owner).await;
+    t.desktop[0].end_children_with(halt(HaltCode::WaitExpired));
+    let ended = cancel(&owner, &older.run_token).await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    let joined = fan_in_as(
+        &owner,
+        &parent,
+        &child_id,
+        "halted",
+        &ended.body["run_token"],
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+}
+
+/// A flow with routes can end any way after its wait timer; here the
+/// route escalates with `wait_expired`. That is the cell's own ending: one
+/// proof, from the kept position, for any of the run's tokens.
+#[tokio::test]
+async fn a_routed_wait_expired_ending_gets_one_proof() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-rw", "seat-rw", CellPool::Desktop)
+            .await;
+    let (parent, child_id, older, newest) = child_with_two_tokens(&t, &owner).await;
+    t.desktop[0].end_children_with(InternalCellDecision::Escalate(EscalationDirective {
+        stage_id: "red".into(),
+        reason_code: "wait_expired".into(),
+        message: "nobody answered in time".into(),
+    }));
+    let old = cancel(&owner, &older.run_token).await;
+    assert_eq!(old.status, StatusCode::OK, "{}", old.body);
+    assert_eq!(old.body["decision"]["kind"], "escalate", "{}", old.body);
+    let new = cancel(&owner, &newest.run_token).await;
+    assert!(old.raw == new.raw, "{} {}", old.body, new.body);
+    let joined = fan_in_as(
+        &owner,
+        &parent,
+        &child_id,
+        "escalated",
+        &old.body["run_token"],
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+}
+
+/// Newer cells send `not_delivered` with a body (`reason_code`). The
+/// gateway decodes it (and ignores the body here): a cancel of a run that
+/// ended so is `409 instance_finished`, not a `502`.
+#[tokio::test]
+async fn a_not_delivered_with_a_body_decodes_on_cancel() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-nd", "seat-nd", CellPool::Desktop)
+            .await;
+    let (_parent, _child_id, child) = child_one_step_on(&t, &owner).await;
+    t.desktop[0].cancel_next_with(InternalCellDecision::NotDelivered);
+    t.desktop[0].not_delivered_body(json!({"reason_code": "undo_failed"}));
+    let r = cancel(&owner, &child.run_token).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.body["code"], "instance_finished", "{}", r.body);
+}
+
 /// After the mark expires, a token from behind the child's kept position
 /// (here one sealed at an earlier step, at the cell's current bookmark, as
 /// a re-emission from before this fix made) cannot answer: the kept

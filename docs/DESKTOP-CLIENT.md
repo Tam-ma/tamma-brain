@@ -154,12 +154,16 @@ Full Brain only (Desktop pool).
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
-  `404`. The answer is `halt` with code `cancelled` when this call (or an earlier cancel)
-  ended the run, so a repeat cancel with a token you kept is safe. A run the cell ended on
-  its own (`halt` with `wait_expired` or `run_expired`) answers that ending, with a token,
-  when you send its newest token. A run that ended any other way (`complete`, `escalate`,
-  another `halt`) answers `409` with `code: "instance_finished"` and no token: the answer
-  that ended it holds the only proof, so keep it. A token that is itself terminal answers
+  `404`. A run ends once: every request that finds it ended gets the same answer, the same
+  bytes and the same `run_token` (its one proof). The answer is `halt` with code
+  `cancelled` when this call (or an earlier cancel) ended the run, so a repeat cancel with
+  any token you kept is safe. A run the cell ended on its own (`halt` with `wait_expired`
+  or `run_expired`, or a flow's `escalate` with one of those codes) answers that ending,
+  whichever of the run's tokens you send; so does a late answer to its wait. A run that
+  ended through a step's answer (`complete`, `escalate`, another `halt`) answers with that
+  step's answer; until it is recorded, the cancel is `409` with
+  `code: "instance_finished"` and no token (retry, or keep the answer that ended it). A
+  `503` with `retry_after_ms` means the gateway cannot tell yet; retry. A token that is itself terminal answers
   `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`

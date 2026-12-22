@@ -650,14 +650,18 @@ async fn start_run(
     Ok(json_bytes(body, false))
 }
 
-/// What a child's answered step does to its position.
+/// What a cell run's answered step does to its position.
 enum ChildWrite {
-    /// A root run: no re-ask ever asks for it.
+    /// Not a cell run: it keeps no position.
     Keep,
-    /// Where the child now stands, and the bookmark the cell left it at.
+    /// Where the run now stands, and the bookmark the cell left it at.
     Set(RunPosition),
-    /// The child has ended.
+    /// The run has ended, and its terminal record is already claimed (the
+    /// cell's own ending).
     Clear,
+    /// The run ends with this answer: the answer is claimed as its
+    /// terminal record with the step, once.
+    End,
 }
 
 impl ChildWrite {
@@ -666,6 +670,7 @@ impl ChildWrite {
             ChildWrite::Keep => PositionWrite::Keep,
             ChildWrite::Set(p) => PositionWrite::Set(p),
             ChildWrite::Clear => PositionWrite::Clear,
+            ChildWrite::End => PositionWrite::End,
         }
     }
 }
@@ -707,12 +712,16 @@ fn store_unavailable() -> CoreError {
 
 const STORE_RETRY_MS: u64 = 1_000;
 
-/// Where a child run stands after `advanced` answered its step `answered`,
-/// written with its high-water mark so a re-ask of its parent can mint its
-/// token there again, while the cell still reports the same bookmark.
-fn child_position(st: &AppState, is_child: bool, advanced: &Advanced, answered: u32) -> ChildWrite {
-    if !is_child {
+/// Where a cell run stands after `advanced` answered its step `answered`,
+/// written with its high-water mark: so a re-ask of a child's parent can
+/// mint its token there again while the cell still reports the same
+/// bookmark, and so the cell's own ending of any run is sealed from there.
+fn child_position(st: &AppState, is_cell: bool, advanced: &Advanced, answered: u32) -> ChildWrite {
+    if !is_cell {
         return ChildWrite::Keep;
+    }
+    if advanced.stored.is_some() {
+        return ChildWrite::Clear;
     }
     let Ok(c) = st
         .engine
@@ -733,6 +742,7 @@ fn child_position(st: &AppState, is_child: bool, advanced: &Advanced, answered: 
             run_started_ms: c.run_started_ms,
             bookmark: bookmark_tag(&cur.bookmark_token),
         }),
+        _ if c.is_terminal() => ChildWrite::End,
         _ => ChildWrite::Clear,
     }
 }
@@ -796,7 +806,7 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let is_child = claims.parent_run_id.is_some();
+    let is_cell = claims.cell.is_some();
     let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -807,8 +817,11 @@ async fn next_step(
             return Err(e.into());
         }
     };
-    let body = encode(&advanced.response)?;
-    let position = child_position(&st, is_child, &advanced, req.step_seq);
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
+    let position = child_position(&st, is_cell, &advanced, req.step_seq);
     match st
         .idem
         .store_at(key, fp, body.clone(), position.as_write(), now)
@@ -960,7 +973,6 @@ async fn respond(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let is_child = claims.parent_run_id.is_some();
     let is_cell = claims.cell.is_some();
     let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
         Ok(a) => a,
@@ -972,7 +984,10 @@ async fn respond(
             return Err(e.into());
         }
     };
-    let body = encode(&advanced.response)?;
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
     // The cell answered a resume with the step it was at, under the same
     // bookmark: nothing moved, so nothing is claimed. The step stays open
     // for the receipt that answers it, and the run's position stays where
@@ -984,7 +999,7 @@ async fn respond(
             return Err(moved_on().into());
         }
     } else {
-        let position = child_position(&st, is_child, &advanced, step_seq);
+        let position = child_position(&st, is_cell, &advanced, step_seq);
         match st
             .idem
             .store_at(key, fp, body.clone(), position.as_write(), now)
@@ -1134,27 +1149,18 @@ async fn cancel_run(
         };
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
-    // A cell run and the children it waits for end here: nothing will ask
-    // for their positions again.
-    let ended: Vec<[u8; 16]> = if claims.cell.is_some() {
-        std::iter::once(&claims.run_id)
-            .chain(&claims.pending_children)
-            .map(|id| *id.as_bytes())
-            .collect()
-    } else {
-        Vec::new()
-    };
     let advanced = st
         .backend
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    if !ended.is_empty() && st.idem.clear_positions(&ended).is_err() {
-        // Only space: a position is used only while the cell reports its
-        // bookmark, and an ended run reports none.
-        tracing::warn!("could not delete the positions of a cancelled run");
-    }
-    let body = encode(&advanced.response)?;
+    // The run's position went with its terminal record (or stays until a
+    // receipt's ending lands). Its children keep theirs: a child the cell
+    // cancelled with it is sealed from its own position when it is asked.
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.
     let kind = match &advanced.response.decision {

@@ -90,6 +90,9 @@ pub struct Advanced {
     pub response: NextStepResponse,
     pub next_stage_id: Option<String>,
     pub watermark_ids: Vec<String>,
+    /// The run's terminal record as stored, when this answer is it (a cell
+    /// run's one ending): sent as these bytes, never encoded again.
+    pub stored: Option<std::sync::Arc<[u8]>>,
 }
 
 fn genesis(run_id: &Uuid) -> [u8; 32] {
@@ -1040,6 +1043,7 @@ impl Engine {
             },
             next_stage_id: Some(stage_id),
             watermark_ids: vec![wm],
+            stored: None,
         })
     }
 
@@ -1122,6 +1126,7 @@ impl Engine {
             },
             next_stage_id: Some(stage_id),
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1207,6 +1212,7 @@ impl Engine {
             },
             next_stage_id: None,
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1305,6 +1311,7 @@ impl Engine {
             },
             next_stage_id: Some(stage.stage_id.clone()),
             watermark_ids,
+            stored: None,
         })
     }
 
