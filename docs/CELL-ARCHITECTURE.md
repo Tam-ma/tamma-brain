@@ -344,7 +344,9 @@ with the cell's code for a client value outside them):
   the client as the run summary's `next_flow`; without one there is none. Nothing starts it:
   the client may offer it, and a start takes the newest version, so the version is
   information. It is not `next_workflow_id`, which a client may act on by itself. Only a
-  `v2` run gets the complete body, as for the other body fields.
+  `v2` run gets the complete body, as for the other body fields. Only a root run is offered
+  one: the cell drops it below one, so a child's `complete` with `next_flow` is `502`, and so
+  is a `next_flow` that is not an object (a list of its two values, say).
 * A flow with seats, or one it starts, needs the start capability `seats`, which a client can
   declare in the header; without it the cell answers `422 client_update_required`
   (`PROTOCOL.UPDATE_REQUIRED`). `next_flow` needs no capability: an older client only misses
@@ -360,7 +362,9 @@ as above: `502` for a cell answer outside the cell's bounds, `400` with the cell
 client value outside them.
 
 * A step that lists the targets has `count_targets: true` (never `false`), and its receipt
-  says how many in `targets`, 0 to 1,000,000. The shared receipt check refuses any other
+  says how many in `targets`, 0 to 1,000,000. When an ordinary child flow makes the list, its
+  spawn answer (no `for_each`) carries `count_targets` and the fan-in's receipt says how
+  many; a flow per target never counts. The shared receipt check refuses any other
   number with `400 invalid_targets`, on next-step and on evaluate; the cell refuses `targets`
   where nothing asked for them (`unexpected_targets`). Zero targets, or more than the stage's
   `max`, is not a `400`: the stage fails as `no_targets` or `too_many_items`, which reach the
@@ -369,8 +373,11 @@ client value outside them.
   `on_error` `stop` or `continue`), an `output` with `local` caps only, and `count_targets`
   when a later stage runs a flow per target over what this one lists. Each child, and each
   `child_states` entry, names its `target` (`target-0` up, below `max`, one child per target).
-  `child_states` lists every child of the round, ended ones too, as `ended`; a child at a step
-  is never `ended`. A sequential stage names one child per answer. Without `for_each` there
+  `child_states` lists every child of the round, ended ones too, as `ended`; the bridge builds
+  both lists from the same records, so each child at a step is listed once and is `running`
+  there. A sequential stage names one child per answer; a round that starts again names only
+  the targets left (`target-1` and `target-4`, say). Any answer that lists a child at a step
+  twice is `502`, with or without `for_each`. Without `for_each` there
   is no `target`, no `ended` and no `output`. A step's own `for_each` stays `sequential` and
   `stop` (`max` up to 32). Anything else is `502`.
 * A child's `inputs` may hold `index` (its target's number) and `count` (how many targets),
@@ -383,9 +390,10 @@ client value outside them.
   builds the stage's result from its own record of each child and takes one thing from the
   client: `merge_conflict` (with `failed`), for a child that completed whose part could not
   be brought together with the others. The gateway passes the items on; the cell checks them
-  (`400 invalid_items`, and `409 child_outcome_mismatch` for `merge_conflict` on a child that
-  did not complete, which reaches the client as the gateway's `409`, as any step the cell
-  rejects).
+  (`400 invalid_items`, and `409 child_outcome_mismatch` when an item does not fit how its
+  child ended, which reaches the client as `conflict: child_outcome_mismatch`).
+* The fan-in of a sequential round answers the next child at the same stage. The parent then
+  waits for that child alone, so a proof from the round before is refused.
 * Active runs keep each child state's `target` and list ended children, named by the client's
   run ids; a run whose states the cell could not have made is not shown.
 * A flow that runs a flow per target, or one it starts, needs the start capability
@@ -394,6 +402,17 @@ client value outside them.
 * Lite's pack engine runs no such stage. It refuses `targets` with the cell's code for a step
   that asked for none (`unexpected_targets`, after the shared bounds check) and an item with
   `merge_conflict` with `invalid_items`, on next-step and on evaluate alike.
+
+**The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
+cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
+`awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
+`fan_in_mismatch`, `instance_finished`, `instance_state_not_ready`, `needs_newer_cell`,
+`no_pending_step`, `not_awaiting_human`, `not_resumable`, `run_id_conflict`, `stage_mismatch`,
+`stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
+`instance_finished` as the public codes of the same name, every other as `conflict` with the
+message `conflict: <code>`, as the cell's `400` codes do. Any other `409`, or one without a
+code, stays the generic `conflict: workflow cell rejected the step`. A cancel still reads any
+cell conflict as the run having finished (`instance_finished`).
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
 object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and

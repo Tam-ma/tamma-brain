@@ -557,6 +557,9 @@ fn cell_error_codes_are_listed() {
     ] {
         assert!(codes.contains(&want), "{want:?}");
     }
+    for want in tamma_brain_protocol::CELL_CONFLICT_CODES {
+        assert!(codes.contains(&(409, want)), "409 {want}");
+    }
 }
 
 /// Every reason a `for_each` stage fails with has an escalation example.
@@ -927,6 +930,7 @@ fn engine_10_fields_round_trip_and_refuse_unknown_values() {
         ),
         ("no version", serde_json::json!({"workflow_id": "a"})),
         ("a text", Value::from("sample-release")),
+        ("a list", serde_json::json!(["sample-release", "1.0.0"])),
     ] {
         let mut bad = offer.clone();
         bad["body"]["next_flow"] = next;
@@ -990,9 +994,49 @@ fn engine_11_fields_round_trip_and_refuse_unknown_values() {
         .iter()
         .find(|d| d["body"]["for_each"]["mode"] == "parallel")
         .expect("a parallel spawn");
-    assert!(spawns.iter().any(
-        |d| d["body"]["count_targets"] == true && d["body"]["for_each"]["mode"] == "sequential"
-    ));
+    // `count_targets` only on the ordinary child that makes the list
+    // (`SubFlowJson`), whose fan-in then says how many; never on a flow
+    // per target.
+    assert!(spawns
+        .iter()
+        .all(|d| d["body"].get("count_targets").is_none()));
+    assert!(spawns
+        .iter()
+        .any(|d| d["body"]["for_each"]["mode"] == "sequential"));
+    let decisions = items(&f, "decisions");
+    let lister = decisions
+        .iter()
+        .find(|d| d["body"]["count_targets"] == true)
+        .expect("a child that makes the list");
+    assert!(lister["body"].get("for_each").is_none());
+    assert!(lister["body"]["children"][0].get("target").is_none());
+    assert!(items(&f, "receipts")
+        .iter()
+        .any(|r| r.get("targets").is_some() && r.get("child_summaries").is_some()));
+    // A round that starts again names only the targets left.
+    let numbers = |d: &Value| -> Vec<String> {
+        d["body"]["children"]
+            .as_array()
+            .expect("children")
+            .iter()
+            .map(|c| c["target"].as_str().expect("target").to_string())
+            .collect()
+    };
+    assert!(spawns
+        .iter()
+        .any(|d| numbers(d) == ["target-1", "target-4"]));
+    for want in [vec!["target-1", "target-4"], vec!["target-3"]] {
+        assert!(
+            items(&f, "receipts")
+                .iter()
+                .any(|r| r["items"].as_array().is_some_and(|i| i
+                    .iter()
+                    .map(|i| i["id"].as_str())
+                    .collect::<Vec<_>>()
+                    == want.iter().map(|w| Some(*w)).collect::<Vec<_>>())),
+            "{want:?}"
+        );
+    }
     let body = &parallel["body"];
     assert_eq!(body["for_each"]["on_error"], "continue");
     assert!(body["output"]["local"].is_object());
@@ -1066,6 +1110,13 @@ fn engine_11_fields_round_trip_and_refuse_unknown_values() {
         .expect("an active run with an ended child");
     let r: InternalActiveRun = parse(ended);
     assert!(r.child_states.iter().flatten().all(|s| s.target.is_some()));
+    // The cell keeps every id of the round, ended ones too.
+    let ids = r.child_instance_ids.clone().unwrap_or_default();
+    assert!(r
+        .child_states
+        .iter()
+        .flatten()
+        .all(|s| ids.contains(&s.child_run_id)));
 
     assert!(items(&f, "start_requests").iter().any(|s| {
         parse::<StartRunRequest>(s).capabilities.is_some_and(|c| {

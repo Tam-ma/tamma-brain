@@ -1367,7 +1367,7 @@
       "additionalProperties": false
     },
     "NextFlow": {
-      "description": "The flow a finished run offers the person next (Tamma #805): a flow id and the version the run pinned at its start. The cell never starts it, and a start always takes the newest version, so the version is information, not a promise. Not `next_workflow_id`, which a client may act on by itself.",
+      "description": "The flow a finished run offers the person next (Tamma #805): a flow id and the version the run pinned at its start. The cell never starts it, and a start always takes the newest version, so the version is information, not a promise. Not `next_workflow_id`, which a client may act on by itself. Only an object parses, as the cell writes it, never a list of its two values.",
       "type": "object",
       "required": [
         "version",

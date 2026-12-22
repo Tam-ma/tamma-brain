@@ -1009,11 +1009,16 @@ pub enum ForEachOnError {
     Continue,
 }
 
-/// How one target of a `for_each` step ended.
+/// How one target of a `for_each` step ended, or one child flow of a stage
+/// that runs a flow per target (Tamma #806).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepReceiptItem {
-    /// `target-0`, `target-1`, … without a gap.
+    /// The target: `target-0` up. A `for_each` step lists `target-0`,
+    /// `target-1`, … without a gap. The fan-in of a flow per target lists
+    /// exactly the children of the answer it ends, whatever their numbers:
+    /// a sequential round only `target-3`, say, and a round that starts
+    /// again the targets that did not finish `target-1` and `target-4`.
     pub id: String,
     pub status: TargetStatus,
     /// Left out on `succeeded`, required otherwise (the cell checks it).
@@ -1531,6 +1536,36 @@ pub const CELL_ERROR_UNEXPECTED_TARGETS: &str = "unexpected_targets";
 /// `targets` below zero or above [`MAX_REPORT_COUNT`].
 pub const CELL_ERROR_INVALID_TARGETS: &str = "invalid_targets";
 
+/// The cell's documented `409` codes (Tamma #806 and before). The client
+/// sees `409` with the code: [`CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE`] as
+/// `WORKFLOW.NOT_AVAILABLE`, [`CELL_CONFLICT_INSTANCE_FINISHED`] as
+/// `instance_finished`, any other as the message's code (`conflict:
+/// child_outcome_mismatch`). A code not listed here is the generic
+/// conflict.
+pub const CELL_CONFLICT_CODES: [&str; 17] = [
+    CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
+    "awaiting_children",
+    "awaiting_human",
+    "bookmark_claimed",
+    "child_not_finished",
+    "child_outcome_mismatch",
+    "fan_in_mismatch",
+    CELL_CONFLICT_INSTANCE_FINISHED,
+    "instance_state_not_ready",
+    "needs_newer_cell",
+    "no_pending_step",
+    "not_awaiting_human",
+    "not_resumable",
+    "run_id_conflict",
+    "stage_mismatch",
+    "stale_bookmark",
+    "wait_id_mismatch",
+];
+/// The flow is held back at the cell.
+pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+/// The run has already finished.
+pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
+
 /// Reasons a stage that runs a flow per target fails with before it starts
 /// one (Tamma #806), besides `items_missing` and `no_targets` of
 /// [`FOR_EACH_FAILURE_REASONS`]: more targets than its `max`. They reach the
@@ -1541,12 +1576,39 @@ pub const FOR_EACH_FLOWS_FAILURE_REASONS: [&str; 1] = ["too_many_items"];
 /// and the version the run pinned at its start. The cell never starts it,
 /// and a start always takes the newest version, so the version is
 /// information, not a promise. Not `next_workflow_id`, which a client may
-/// act on by itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// act on by itself. Only an object parses, as the cell writes it, never a
+/// list of its two values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NextFlow {
     pub workflow_id: String,
     pub version: String,
+}
+
+impl<'de> Deserialize<'de> for NextFlow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            workflow_id: String,
+            version: String,
+        }
+        struct OnlyAnObject;
+        impl<'de> serde::de::Visitor<'de> for OnlyAnObject {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of workflow_id and version")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let f = d.deserialize_map(OnlyAnObject)?;
+        Ok(Self {
+            workflow_id: f.workflow_id,
+            version: f.version,
+        })
+    }
 }
 
 /// Longest flow id (the cell's `IsFlowId`).
@@ -1850,10 +1912,16 @@ pub struct StepReceipt {
     /// malformed value is refused (see [`receipt_result_ok`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// A `for_each` step's targets, and only there (Tamma #799). An empty
-    /// list is sent and kept as `[]`; left out means "not reported", which
-    /// is never a success. Passed to the cell unchanged; the cell checks
-    /// the list (`400 invalid_items`, `400 unexpected_items`).
+    /// A `for_each` step's targets (Tamma #799), or the fan-in of a stage
+    /// that runs a flow per target (Tamma #806), and only there. A step
+    /// lists every target from `target-0` without a gap; an empty list is
+    /// sent and kept as `[]`, and left out means "not reported", which is
+    /// never a success. A fan-in has one item for each child of the answer
+    /// it ends, by its `target` (a sequential round only `target-3`, a
+    /// round that starts again only `target-1` and `target-4`), and only
+    /// it may fail a child that completed with `merge_conflict`. Passed to
+    /// the cell unchanged; the cell checks the list (`400 invalid_items`,
+    /// `400 unexpected_items`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<StepReceiptItem>>,
     /// Of a step with `output` (Tamma #800): the values it declares, each an

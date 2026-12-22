@@ -320,19 +320,30 @@ impl PerTarget {
     /// The answer as the cell makes it (`CatalogFlowPolicy.EachChild.cs`,
     /// `ValidateForEach`, `ValidateSubFlows`):
     ///
+    /// * Each child at a step listed once.
     /// * With `for_each`: 1 to [`MAX_FOR_EACH_FLOWS`] targets, an `output`
-    ///   of `local` caps only, and every child and child state for one
-    ///   target below `max`, each target for one child. `ended` never for
-    ///   a child at a step, and a sequential stage runs one child at a time.
+    ///   of `local` caps only, every child and child state for one target
+    ///   below `max`, each target for one child, and each child at a step
+    ///   `running` in `child_states` (so never `ended`). A sequential stage
+    ///   runs one child at a time, and no `count_targets`.
     /// * Without it: no `output`, and no child with a target (so none
     ///   `ended`, [`child_states_ok`]).
-    /// * `count_targets` only ever `true`.
+    /// * `count_targets` only ever `true`: on the ordinary child that makes
+    ///   the list.
     fn fits(
         &self,
         children: &[tamma_brain_protocol::internal::InternalChildSpawn],
         states: &[ChildState],
     ) -> bool {
         if self.count_targets == Some(false) {
+            return false;
+        }
+        // The bridge lists each child once, from one record per child.
+        if children.iter().enumerate().any(|(i, c)| {
+            children[..i]
+                .iter()
+                .any(|o| o.elsa_instance_id == c.elsa_instance_id)
+        }) {
             return false;
         }
         let Some(e) = &self.for_each else {
@@ -369,15 +380,19 @@ impl PerTarget {
                 None => targets.push((inst, n)),
             }
         }
-        let ended_at_step = states.iter().any(|s| {
-            s.state == ChildRunState::Ended
-                && children
-                    .iter()
-                    .any(|c| c.elsa_instance_id == s.child_run_id)
+        // The bridge builds both lists from the same records
+        // (`SubFlowEnvelopeAsync`): a child at a step is `running`.
+        let states_match = children.iter().all(|c| {
+            states
+                .iter()
+                .any(|s| s.child_run_id == c.elsa_instance_id && s.state == ChildRunState::Running)
         });
+        // Only an ordinary child that makes the list counts its targets
+        // (`SubFlowJson`); a flow per target never does.
         for_each_in_bounds(e, MAX_FOR_EACH_FLOWS)
             && output_ok
-            && !ended_at_step
+            && states_match
+            && self.count_targets.is_none()
             && (e.mode == ForEachMode::Parallel || targets.len() <= 1)
     }
 
@@ -612,6 +627,28 @@ impl CellErrorCodeBody {
     /// Whether either `error` or `code` matches `expected`.
     fn has_code(&self, expected: &str) -> bool {
         self.error.as_deref() == Some(expected) || self.code.as_deref() == Some(expected)
+    }
+}
+
+/// A cell's `409` as the client sees it (Tamma #806): status 409 always.
+/// `WORKFLOW.NOT_AVAILABLE` and `instance_finished` have public codes of
+/// their own; the cell's other documented conflict codes reach the client
+/// as the message's code, as its `400` codes do. Anything else is the
+/// generic conflict.
+fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
+    use tamma_brain_protocol::{
+        CELL_CONFLICT_CODES, CELL_CONFLICT_INSTANCE_FINISHED, CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
+    };
+    let Some(code) = body.and_then(|b| CELL_CONFLICT_CODES.iter().find(|c| b.has_code(c)).copied())
+    else {
+        return CoreError::Conflict("workflow cell rejected the step");
+    };
+    match code {
+        CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE => {
+            CoreError::NotAvailable("This workflow is not available right now.".into())
+        }
+        CELL_CONFLICT_INSTANCE_FINISHED => CoreError::InstanceFinished,
+        code => CoreError::Conflict(code),
     }
 }
 
@@ -1410,7 +1447,10 @@ impl ElsaCellBackend {
                 }
                 return Err(CoreError::NotFound("workflow".into()));
             }
-            409 => return Err(CoreError::Conflict("workflow cell rejected the step")),
+            409 => {
+                let body = read_cell_error_body(&mut resp).await;
+                return Err(cell_conflict(body.as_ref()));
+            }
             422 => {
                 // Tamma #799: a flow that uses `for_each` refuses a client
                 // that does not declare it. The client must see that code.
@@ -1870,6 +1910,13 @@ impl ElsaCellBackend {
                 })
             }
             InternalCellDecision::Complete(body) => {
+                // Tamma #805: the cell offers a next flow only when a root
+                // run ends (`NextFlowOfAsync` drops it below one).
+                if next.parent_run_id.is_some()
+                    && body.as_ref().is_some_and(|b| b.next_flow.is_some())
+                {
+                    return Err(upstream("cell offered a next flow below a root run"));
+                }
                 let parts = match body {
                     Some(b) if is_v2 => Some(complete_body(b)?),
                     _ => None,
