@@ -242,6 +242,19 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
+          # The paused-run count (a diagnostic) is copied on its own: if this
+          # fails the deploy goes on, and the host says the count is unknown.
+          PAUSED_RUNS_UPLOADED=""
+          if scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/paused-runs.sh "${TARGET}:/opt/tamma-brain/deploy/paused-runs.sh"; then
+            PAUSED_RUNS_UPLOADED=1
+          else
+            echo "::warning::Could not upload paused-runs.sh; the deploy goes on without the paused-run count."
+          fi
 
           # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
           # daily cleanup timer). Idempotent; re-applied on every deploy. Needs
@@ -365,7 +378,7 @@ jobs:
 
           # Pull, roll out, and verify /readyz locally over loopback.
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
           rm -f cell-health.tsv
@@ -422,7 +435,9 @@ jobs:
           # collect_cell <service>=<pool> <tries>: appends the cell's row to
           # cell-health.tsv for deploy/hetzner/cell-health-check.sh, which runs
           # on the runner (this host has no jq) and prints only known fields.
-          # The row: service, pool, image, whether the pool reads the store,
+          # The row: service, pool, image, the digest of the image the
+          # container runs (empty if there is none; the runner prints only a
+          # sha256:<64 hex>), whether the pool reads the store,
           # then the health and (when health has no flows and the pool reads
           # the store, as on some images after sha-65fa001) the manifest, in
           # base64. "-" is an empty field. It asks again, up to <tries> times
@@ -430,11 +445,18 @@ jobs:
           # store, names an index; whitespace in the answers does not matter.
           b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 -w0; else printf -- '-'; fi; }
           collect_cell() {
-            local cell="${1%%=*}" pool="${1#*=}" tries="$2" reads_store=0 p try image health manifest flat store
+            local cell="${1%%=*}" pool="${1#*=}" tries="$2" reads_store=0 p try image digest cid health manifest flat store
             for p in "${FLOWS_ON[@]}"; do
               if [ "$p" = "$pool" ]; then reads_store=1; fi
             done
             image="$(docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps --format '{{.Image}}' "$cell" </dev/null 2>/dev/null | head -n1 || true)"
+            digest=""
+            cid="$(docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps -q "$cell" </dev/null 2>/dev/null | head -n1 || true)"
+            if [ -n "$cid" ]; then
+              digest="$(docker image inspect --format '{{index .RepoDigests 0}}' \
+                "$(docker inspect --format '{{.Image}}' "$cid" </dev/null 2>/dev/null || true)" </dev/null 2>/dev/null | head -n1 || true)"
+              digest="${digest##*@}"
+            fi
             for ((try = 1; try <= tries; try++)); do
               # exec would read the rest of this script from stdin. A cell that
               # is not ready answers 503 with a body, so no -f.
@@ -456,9 +478,19 @@ jobs:
               fi
               if [ "$try" -lt "$tries" ]; then sleep 2; fi
             done
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "${image:--}" "$reads_store" \
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "${image:--}" "${digest:--}" "$reads_store" \
               "$(b64 "$health")" "$(b64 "$manifest")" >> cell-health.tsv
           }
+
+          # How many runs each pool holds as its cells are about to be
+          # recreated: counts only, "unknown" when a database cannot be read.
+          # Never stops the deploy (deploy/hetzner/paused-runs.sh). A copy left
+          # by an earlier deploy is not run.
+          if [ "$PAUSED_RUNS_UPLOADED" = 1 ]; then
+            bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true
+          else
+            echo "paused runs: unknown (script not uploaded)"
+          fi
 
           # A cell that reads the store is unhealthy until it has flows. If its
           # first read fails it asks again every minute, so keep waiting.
@@ -532,7 +564,7 @@ jobs:
           done
           REMOTE_DEPLOY
 
-          # One line per cell: cell_id, pool, ready, its flows and its image,
+          # One line per cell: cell_id, pool, ready, its flows, its image and digest,
           # from the rows the host collected. Fails for a cell that is missing,
           # not ready or, where it reports a flow store, has no seq or a failed
           # last read. After a failed rollout, the rows (if any) say why.

@@ -4,10 +4,11 @@
 #   cell-health-check.sh <service>=<pool>... < rows
 #
 # The arguments are the cells the compose file lists; each must have
-# exactly one row. Rows come on stdin, one per cell, six tab-separated
+# exactly one row. Rows come on stdin, one per cell, seven tab-separated
 # fields, none empty ("-" stands for an empty one):
 #
-#   <service> <pool> <image> <reads store: 1 or 0>
+#   <service> <pool> <image> <digest of the image the container runs>
+#   <reads store: 1 or 0>
 #   <base64 of GET /internal/brain/v1/health, or ->
 #   <base64 of GET /internal/brain/v1/manifest, or ->
 #
@@ -23,6 +24,7 @@
 # "flow_store" (same fields), which is used when health has no "flows".
 #
 # Only these fields are printed: cell_id, pool, ready, reason, the image,
+# its digest (only as sha256:<64 hex>, else "unknown"; never a failure),
 # and the store's channel, seq, commit, checked_at and last_failure. A value
 # that is not a string, number, boolean or null prints as <its type>.
 #
@@ -50,11 +52,12 @@ while IFS= read -r row || [ -n "$row" ]; do
   n=$((n + 1))
   [ -n "$row" ] || continue
   IFS=$'\t' read -r -a f <<<"$row"
-  if [ "${#f[@]}" -ne 6 ] || [[ ! "${f[3]}" =~ ^[01]$ ]] || [[ ! "${f[0]}" =~ ^[a-z0-9-]+$ ]]; then
-    err "a collected row is malformed (row $n, ${#f[@]} of 6 fields). $hint"
+  if [ "${#f[@]}" -ne 7 ] || [[ ! "${f[4]}" =~ ^[01]$ ]] || [[ ! "${f[0]}" =~ ^[a-z0-9-]+$ ]]; then
+    err "a collected row is malformed (row $n, ${#f[@]} of 7 fields). $hint"
     continue
   fi
-  service="${f[0]}" pool="${f[1]}" image="${f[2]}" reads_store="${f[3]}" health_b64="${f[4]}" manifest_b64="${f[5]}"
+  service="${f[0]}" pool="${f[1]}" image="${f[2]}" digest="${f[3]}" reads_store="${f[4]}" health_b64="${f[5]}" manifest_b64="${f[6]}"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || digest="unknown"
   want_pool="$(sed -n "s/.* $service=\([^ ]*\) .*/\1/p" <<<"$expected")"
   if [ -z "$want_pool" ]; then
     err "a collected row is for $service, not an expected cell. $hint"
@@ -74,7 +77,7 @@ while IFS= read -r row || [ -n "$row" ]; do
   health=""
   if [ "$health_b64" != "-" ]; then health="$(decode "$health_b64")"; fi
   if [ -z "$health" ]; then
-    echo "$service pool=$pool image=$image health: no JSON answer"
+    echo "$service pool=$pool image=$image digest=$digest health: no JSON answer"
     err "$service did not answer GET /internal/brain/v1/health with JSON. $hint"
     continue
   fi
@@ -82,7 +85,7 @@ while IFS= read -r row || [ -n "$row" ]; do
   if [ "$manifest_b64" != "-" ]; then manifest="$(decode "$manifest_b64")"; fi
   [ -n "$manifest" ] || manifest="{}"
 
-  result="$(jq -r --arg service "$service" --arg pool "$pool" --arg image "$image" --arg reads "$reads_store" \
+  result="$(jq -r --arg service "$service" --arg pool "$pool" --arg image "$image" --arg digest "$digest" --arg reads "$reads_store" \
     --argjson manifest "$manifest" '
     # A printable scalar, or <its type>.
     def v: if type == "string" then .[0:200] | gsub("[^ -~]"; "?")
@@ -95,7 +98,7 @@ while IFS= read -r row || [ -n "$row" ]; do
      else null end) as $store
     | "\($service) cell_id=\(.cell_id | s) pool=\(.pool | s) ready=\(.ready | s)"
       + (if has("reason") then " reason=\(.reason | s)" else "" end)
-      + " image=\($image | s) "
+      + " image=\($image | s) digest=\($digest) "
       + (if (.flows | type) == "object" then "flows=\($store | tojson)"
          else "flows: not reported (old image)"
               + (if $store != null then "; manifest flow_store=\($store | tojson)" else "" end)

@@ -11,6 +11,7 @@ fixtures="tests/cell-health"
 new_image="ghcr.io/tam-ma/tamma-elsa:sha-0123456"
 mid_image="ghcr.io/tam-ma/tamma-elsa:sha-89abcde"
 old_image="ghcr.io/tam-ma/tamma-elsa:sha-65fa001"
+digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 hint="To go back, set the pool's previous image tag and deploy\."
 failures=0
 
@@ -19,8 +20,12 @@ fx() { if [ -n "$1" ]; then tr -d '\n' < "$fixtures/$1"; fi; }
 # fxc <fixture> <cell>: the fixture as answered by another cell of its pool.
 fxc() { jq -c --arg c "$2" '.cell_id = $c' "$fixtures/$1"; }
 
-# line <service> <pool> <image> <reads store> <health body> <manifest body>
-line() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(b64 "$5")" "$(b64 "$6")"; }
+# line <service> <pool> <image> <reads store> <health body> <manifest body> [digest]
+# The digest is $digest unless given; "" stands for none collected ("-").
+line() {
+  local d="${7-$digest}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${d:--}" "$4" "$(b64 "$5")" "$(b64 "$6")"
+}
 
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
@@ -43,11 +48,11 @@ expect() {
 }
 
 expect "new image, healthy" 0 \
-  '^desktop-cell-1 cell_id=desktop-cell-1 pool=desktop ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-0123456 flows=\{"channel":"production","seq":42,"commit":"0123456789abcdef0123456789abcdef01234567","checked_at":"2026-12-22T10:00:00\+00:00","last_failure":null\}$' \
+  '^desktop-cell-1 cell_id=desktop-cell-1 pool=desktop ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-0123456 digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef flows=\{"channel":"production","seq":42,"commit":"0123456789abcdef0123456789abcdef01234567","checked_at":"2026-12-22T10:00:00\+00:00","last_failure":null\}$' \
   "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")"
 
 expect "rollback: sha-65fa001, ready, no flows, manifest without flow_store" 0 \
-  '^saas-cell-1 cell_id=saas-cell-1 pool=saas ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-65fa001 flows: not reported \(old image\)$' \
+  '^saas-cell-1 cell_id=saas-cell-1 pool=saas ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-65fa001 digest=sha256:[0-9a-f]{64} flows: not reported \(old image\)$' \
   "$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "$(fx old-image-manifest.json)")"
 
 expect "rollback: sha-65fa001 in a pool that reads the store" 1 \
@@ -118,14 +123,30 @@ expect "duplicated cell" 1 '^::error title=Elsa cell health::desktop-cell-1: rep
   "$healthy4
 $(head -n 1 <<<"$healthy4")" "${all[@]}"
 
-expect "truncated row" 1 '^::error title=Elsa cell health::a collected row is malformed \(row 4, 5 of 6 fields\)' \
+expect "truncated row" 1 '^::error title=Elsa cell health::a collected row is malformed \(row 4, 6 of 7 fields\)' \
   "$(head -n 3 <<<"$healthy4")
-$(printf 'saas-cell-2\tsaas\t%s\t0\t%s' "$old_image" "$(b64 "$(fx old-image-no-flows.json)")")" "${all[@]}"
+$(printf 'saas-cell-2\tsaas\t%s\t%s\t0\t%s' "$old_image" "$digest" "$(b64 "$(fx old-image-no-flows.json)")")" "${all[@]}"
 grep -q '::error title=Elsa cell health::saas-cell-2: no answer was collected' <<<"$LAST_OUT" \
   || fail "truncated row: the cell should count as missing"
 
-expect "row cut inside the health field" 1 'a collected row is malformed \(row 1, 4 of 6 fields\)' \
-  "$(printf 'desktop-cell-1\tdesktop\t%s\t1\t' "$new_image")" desktop-cell-1=desktop
+expect "row cut inside the health field" 1 'a collected row is malformed \(row 1, 5 of 7 fields\)' \
+  "$(printf 'desktop-cell-1\tdesktop\t%s\t%s\t1\t' "$new_image" "$digest")" desktop-cell-1=desktop
+
+expect "row in the old six-field form" 1 'a collected row is malformed \(row 1, 6 of 7 fields\)' \
+  "$(printf 'saas-cell-1\tsaas\t%s\t0\t%s\t-' "$old_image" "$(b64 "$(fx old-image-no-flows.json)")")" saas-cell-1=saas
+
+# The digest is printed only as sha256:<64 lowercase hex>; anything else is
+# "unknown", and never fails the cell.
+expect "no digest collected" 0 '^saas-cell-1 .* image=ghcr\.io/tam-ma/tamma-elsa:sha-65fa001 digest=unknown flows: ' \
+  "$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "" "")"
+for bad in "ghcr.io/tam-ma/tamma-elsa@sha256:${digest#sha256:}" "sha256:${digest#sha256:}0" "sha256:ABCDEF${digest:13}" \
+  "sha512:${digest#sha256:}" "sha256:\$(secret)" "<no value>"; do
+  expect "digest not allowed: $bad" 0 '^desktop-cell-1 .* digest=unknown flows=' \
+    "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "" "$bad")"
+  if grep -qF -- "$bad" <<<"$LAST_OUT"; then fail "digest not allowed, but printed: $bad"; fi
+done
+expect "no digest on a cell with no health" 1 '^saas-cell-2 pool=saas image=.* digest=unknown health: no JSON answer$' \
+  "$(line saas-cell-2 saas "$new_image" 1 "" "" "")"
 
 expect "unexpected cell" 1 '^::error title=Elsa cell health::a collected row is for desktop-cell-9, not an expected cell' \
   "$healthy4
