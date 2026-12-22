@@ -9,6 +9,11 @@ name: Backup restore test
 on:
   schedule:
     - cron: "0 4 * * 0"
+  # A change to this workflow runs it once right after it merges, so a
+  # broken step shows up at once (and Backup watch opens an issue).
+  push:
+    branches: [main]
+    paths: [".github/workflows/backup-restore-test.yml"]
   workflow_dispatch:
     inputs:
       date:
