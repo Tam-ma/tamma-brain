@@ -51,14 +51,14 @@ use tamma_brain_protocol::{
     admin::AdminRegisterCellRequest,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
-        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
-        InternalCellDirectiveResponse, InternalCellEraseSeatRequest, InternalCellEvaluateRequest,
-        InternalCellEventsRequest, InternalCellNextStepRequest, InternalCellOrcRequest,
-        InternalCellRespondRequest, InternalCellStartRequest, InternalChildSpawn,
-        InternalCompleteBody, InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY,
-        HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE,
-        PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
-        PATH_RESPOND, PATH_START,
+        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
+        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
+        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
+        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
+        InternalChildSpawn, InternalCompleteBody, InternalEraseSeatResponse, InternalStep,
+        ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
+        PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
+        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -174,6 +174,16 @@ struct Inner {
     /// (as newer cells send it).
     not_delivered_body: Mutex<Option<Value>>,
     duplicate_instance_id: Mutex<Option<String>>,
+    /// `delivers_changes` on every start answer (left out when `None`).
+    start_delivers_changes: Mutex<Option<bool>>,
+    /// How `/workflows/catalog` answers: `(status, body)`. `None`: `404`
+    /// with no body, as a cell image without the route.
+    catalog_reply: Mutex<Option<(u16, Value)>>,
+    /// When set, `/workflows/catalog` answers `(status, text)` as written,
+    /// before `catalog_reply`.
+    catalog_text: Mutex<Option<(u16, String)>>,
+    /// Per tenant, before `catalog_reply`.
+    catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -248,6 +258,10 @@ impl MockCell {
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
+            start_delivers_changes: Mutex::new(None),
+            catalog_reply: Mutex::new(None),
+            catalog_text: Mutex::new(None),
+            catalog_by_tenant: Mutex::new(HashMap::new()),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -259,6 +273,7 @@ impl MockCell {
             .route(PATH_ACTIVE, post(active))
             .route(PATH_CANCEL, post(cancel))
             .route(PATH_ERASE_SEAT, post(erase_seat))
+            .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(inner.clone());
@@ -321,6 +336,32 @@ impl MockCell {
     /// ended some other way, or a misbehaving cell).
     pub fn cancel_next_with(&self, decision: InternalCellDecision) {
         *self.inner.cancel_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// Every start answer carries `delivers_changes` (`None`: left out).
+    pub fn start_delivers_changes(&self, delivers: Option<bool>) {
+        *self.inner.start_delivers_changes.lock().expect("lock") = delivers;
+    }
+
+    /// `/workflows/catalog` answers `status` with `body` (`None`: `404`).
+    pub fn catalog_reply(&self, reply: Option<(u16, Value)>) {
+        *self.inner.catalog_reply.lock().expect("lock") = reply;
+    }
+
+    /// `/workflows/catalog` answers `tenant` with `status` and `body`
+    /// (`None`: as for every tenant).
+    pub fn catalog_reply_for(&self, tenant: &str, reply: Option<(u16, Value)>) {
+        let mut m = self.inner.catalog_by_tenant.lock().expect("lock");
+        match reply {
+            Some(r) => m.insert(tenant.to_string(), r),
+            None => m.remove(tenant),
+        };
+    }
+
+    /// `/workflows/catalog` answers `status` with `text` as written (JSON
+    /// the stand-in would not write itself, such as escaped characters).
+    pub fn catalog_reply_text(&self, reply: Option<(u16, String)>) {
+        *self.inner.catalog_text.lock().expect("lock") = reply;
     }
 
     /// The next `next-step` answers with `decision`.
@@ -723,15 +764,24 @@ fn respond_ctx(
     decision: InternalCellDecision,
     run_context: Option<RunContext>,
 ) -> Response {
-    Json(InternalCellDirectiveResponse {
+    Json(directive(id, bookmark, decision, run_context)).into_response()
+}
+
+fn directive(
+    id: String,
+    bookmark: String,
+    decision: InternalCellDecision,
+    run_context: Option<RunContext>,
+) -> InternalCellDirectiveResponse {
+    InternalCellDirectiveResponse {
         run_context,
         elsa_instance_id: id,
         bookmark_token: bookmark,
         workflow_version: "2.3.0".into(),
         pack_version: "tamma-elsa@46".into(),
         decision,
-    })
-    .into_response()
+        delivers_changes: None,
+    }
 }
 
 async fn start(
@@ -784,12 +834,52 @@ async fn start(
     } else {
         step("plan", &req.issue.title)
     };
-    respond_ctx(
-        id,
-        bookmark,
-        InternalCellDecision::Execute(first_step),
-        req.run_context,
-    )
+    let delivers_changes = *inner.start_delivers_changes.lock().expect("lock");
+    Json(InternalCellDirectiveResponse {
+        delivers_changes,
+        ..directive(
+            id,
+            bookmark,
+            InternalCellDecision::Execute(first_step),
+            req.run_context,
+        )
+    })
+    .into_response()
+}
+
+async fn workflow_catalog(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellCatalogRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_WORKFLOW_CATALOG, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some((status, text)) = inner.catalog_text.lock().expect("lock").clone() {
+        return (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            text,
+        )
+            .into_response();
+    }
+    let own = inner
+        .catalog_by_tenant
+        .lock()
+        .expect("lock")
+        .get(&tenant)
+        .cloned();
+    match own.or_else(|| inner.catalog_reply.lock().expect("lock").clone()) {
+        Some((status, body)) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(body),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// A `sub_flow` parent's spawn answer: its one child at its step, or, when
@@ -1971,6 +2061,7 @@ async fn cancel(
                     workflow_version: "2.3.0".into(),
                     pack_version: "tamma-elsa@46".into(),
                     decision: d,
+                    delivers_changes: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;

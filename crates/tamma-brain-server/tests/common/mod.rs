@@ -556,6 +556,44 @@ impl<'a> Client<'a> {
             .await
     }
 
+    /// `GET path` with the bearer, `proof` as the DPoP header (if any) and
+    /// `headers`, exactly as given.
+    pub async fn get_with(
+        &self,
+        path: &str,
+        proof: Option<String>,
+        headers: &[(&str, &str)],
+    ) -> Resp {
+        let mut b = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer));
+        if let Some(p) = proof {
+            b = b.header(DPOP_HEADER, p);
+        }
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        self.h.send(b.body(Body::empty()).expect("req")).await
+    }
+
+    /// `GET /v1/workflows/catalog` as a current protocol v2 client, with
+    /// `headers` added.
+    pub async fn catalog_with(&self, headers: &[(&str, &str)]) -> Resp {
+        let path = tamma_brain_protocol::WORKFLOW_CATALOG_PATH;
+        let mut all = vec![
+            ("x-tamma-protocol-version", "v2"),
+            (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+        ];
+        all.extend_from_slice(headers);
+        self.get_with(path, Some(self.proof("GET", path)), &all)
+            .await
+    }
+
+    pub async fn catalog(&self) -> Resp {
+        self.catalog_with(&[]).await
+    }
+
     pub async fn start(&self, workflow: &str) -> Resp {
         self.post(
             "/v1/workflows/start",

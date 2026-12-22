@@ -18,6 +18,13 @@
     "decision": {
       "$ref": "#/definitions/InternalCellDecision"
     },
+    "delivers_changes": {
+      "description": "On a start: whether the pinned workflow version has a stage that delivers the change. Passed to the client's [`super::StartRunResponse::delivers_changes`]; left out, unknown.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "elsa_instance_id": {
       "description": "Elsa workflow instance id (sealed into the run token; never shown to clients).",
       "type": "string"

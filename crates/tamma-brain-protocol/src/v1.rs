@@ -49,6 +49,61 @@ pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
 /// from the same headers: `x-tamma-protocol-version` and
 /// `x-tamma-client-capabilities`. Strong `ETag`; `If-None-Match` gives `304`.
 pub const LITE_WORKFLOW_CATALOG_PATH: &str = "/v1/lite/workflows/catalog";
+/// `GET`: the workflows this client may start on the Full gateway
+/// ([`WorkflowCatalogResponse`], every entry `tier: "full"`). Authenticated,
+/// limited and negotiated as `/v1/workflows/start` (seat bearer, Tamma AI,
+/// a DPoP proof bound to `GET` and this path, `x-tamma-protocol-version`,
+/// `x-tamma-client-capabilities`). The gateway asks the cell a start would
+/// go to ([`internal::PATH_WORKFLOW_CATALOG`]). Strong `ETag`;
+/// `If-None-Match` gives `304`.
+pub const WORKFLOW_CATALOG_PATH: &str = "/v1/workflows/catalog";
+/// Why a [`WorkflowCatalogEntry`] is not available: the same neutral words
+/// whether the workflow is turned off or held, on Lite and on Full.
+pub const WORKFLOW_UNAVAILABLE_REASON: &str = "This workflow is not available right now.";
+/// Most workflows one catalog lists; a cell that sends more is refused.
+/// The schemas' `maxItems` on `workflows` says the same (kept equal by a
+/// test).
+pub const MAX_CATALOG_WORKFLOWS: usize = 512;
+/// Most bytes of a cell's catalog answer the gateway reads. The largest
+/// catalog in bounds (512 workflows, ids of 128, titles of 256 characters
+/// written as `\uXXXX` surrogate pairs, versions of 64, every role, indented)
+/// is about 1.9 MiB; this leaves twice that.
+pub const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether an `If-None-Match` field value names `etag` (RFC 9110 §13.1.2):
+/// `*` only as the whole value, otherwise a list of entity tags, each
+/// quoted (a comma inside the quotes is part of the tag) and compared
+/// weakly. A malformed list matches nothing.
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let field = if_none_match.trim_matches([' ', '\t']);
+    if field == "*" {
+        return true;
+    }
+    let want = etag.strip_prefix("W/").unwrap_or(etag);
+    let mut rest = field;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        if rest.is_empty() {
+            return false;
+        }
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let Some(body) = tag.strip_prefix('"') else {
+            return false;
+        };
+        let Some(end) = body.find('"') else {
+            return false;
+        };
+        if &tag[..end + 2] == want {
+            return true;
+        }
+        rest = &body[end + 1..];
+        // Only a separator may follow a tag.
+        let next = rest.trim_start_matches([' ', '\t']);
+        if !next.is_empty() && !next.starts_with(',') {
+            return false;
+        }
+    }
+}
 /// `GET`: the flow store index Lite has read and the pack versions new runs
 /// start on. Needs no sign-in and shows no flow content.
 pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
@@ -628,7 +683,8 @@ pub struct StartRunResponse {
     pub run_context: Option<RunContext>,
     /// Whether the pinned workflow version has a stage that delivers the
     /// change (push, pull request, merge). Set by Tamma AI Lite; the Full
-    /// gateway leaves it out.
+    /// gateway passes on what its cell says, and leaves it out when the cell
+    /// does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivers_changes: Option<bool>,
 }
@@ -641,7 +697,8 @@ pub enum WorkflowTier {
     Full,
 }
 
-/// `GET` [`LITE_WORKFLOW_CATALOG_PATH`]: what this client may start. It names
+/// `GET` [`LITE_WORKFLOW_CATALOG_PATH`] or [`WORKFLOW_CATALOG_PATH`]: what
+/// this client may start. It names
 /// workflows and what they do in outline, never their steps, briefs, limits,
 /// gates or thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -659,6 +716,7 @@ pub struct WorkflowCatalogResponse {
     /// protocol, none that needs a capability the client does not declare
     /// (such as `reads_stages`). A start of a workflow left out is refused
     /// as it would be without the catalog.
+    #[schemars(length(max = 512))]
     pub workflows: Vec<WorkflowCatalogEntry>,
 }
 
@@ -2986,6 +3044,10 @@ pub mod internal {
     pub const PATH_ACTIVE: &str = "/internal/brain/v1/workflows/active";
     pub const PATH_CANCEL: &str = "/internal/brain/v1/workflows/cancel";
     pub const PATH_ERASE_SEAT: &str = "/internal/brain/v1/seats/erase";
+    /// The workflows a start from this caller could pin
+    /// ([`InternalCellCatalogRequest`] → [`InternalCellCatalogResponse`]). A
+    /// cell without the route (`404`) has none to list.
+    pub const PATH_WORKFLOW_CATALOG: &str = "/internal/brain/v1/workflows/catalog";
 
     /// Hex HMAC-SHA256 over the canonical signing string.
     pub const HEADER_SIG: &str = "x-tamma-brain-sig";
@@ -3024,6 +3086,47 @@ pub mod internal {
         /// The start's `inputs` (Tamma #800), as the client sent them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub inputs: Option<BTreeMap<String, String>>,
+    }
+
+    /// What a start from this caller could pin: the start's caller, protocol
+    /// and capabilities, without a workflow.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellCatalogRequest {
+        pub caller: InternalCaller,
+        /// Negotiated wire protocol version, as on a start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub protocol_version: Option<String>,
+        /// The client's `capabilities`, as a start would send them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
+    }
+
+    /// The cell's catalog. The gateway checks its bounds, sorts it by `id`
+    /// and adds `tier` and the neutral `unavailable_reason`. Out of bounds as
+    /// a whole (too many entries, `pack_version`, an id twice) it is refused;
+    /// an entry out of bounds is left out and the rest listed.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellCatalogResponse {
+        /// The pack version (`pack_id@version`) a new run pins. Required;
+        /// missing or null, the answer is refused whole.
+        pub pack_version: String,
+        /// At most [`super::MAX_CATALOG_WORKFLOWS`].
+        #[schemars(length(max = 512))]
+        pub workflows: Vec<InternalCatalogWorkflow>,
+    }
+
+    /// One workflow in an [`InternalCellCatalogResponse`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCatalogWorkflow {
+        pub id: String,
+        pub title: String,
+        /// Required; missing or null, the entry is left out.
+        pub workflow_version: String,
+        pub delivers_changes: bool,
+        /// Each once, in stage order.
+        pub roles: Vec<Role>,
+        /// Decided by the same code as a start.
+        pub available: bool,
     }
 
     /// Verified completion of a child instance, forwarded at fan-in.
@@ -3336,6 +3439,11 @@ pub mod internal {
         pub decision: InternalCellDecision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub run_context: Option<RunContext>,
+        /// On a start: whether the pinned workflow version has a stage that
+        /// delivers the change. Passed to the client's
+        /// [`super::StartRunResponse::delivers_changes`]; left out, unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivers_changes: Option<bool>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).

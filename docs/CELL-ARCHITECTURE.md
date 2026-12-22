@@ -109,6 +109,29 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 | `/internal/brain/v1/workflows/active` | `InternalCellActiveRequest` | `InternalActiveRunsResponse` |
 | `/internal/brain/v1/workflows/cancel` | `InternalCellCancelRequest` | `InternalCellDirectiveResponse` (decision must be terminal) |
+| `/internal/brain/v1/workflows/catalog` | `InternalCellCatalogRequest` | `InternalCellCatalogResponse` |
+
+**Start answer.** The cell's start answer may carry `delivers_changes` (bool): whether the
+pinned workflow version has a stage that delivers the change. The gateway passes it to the
+client's `StartRunResponse.delivers_changes`; when the cell leaves it out (an older cell, or
+a replayed start of an old run), the client's is left out too.
+
+**Catalog.** `GET /v1/workflows/catalog` (seat bearer, Tamma AI, a DPoP proof bound to `GET`
+and the path, `x-tamma-protocol-version` and `x-tamma-client-capabilities`, as a start) asks
+the cell a start would go to, with the start's `caller`, negotiated `protocol_version` and
+`capabilities`. The cell decides `available` by the same code as a start. In its answer
+`pack_version` and each entry's `workflow_version` are required strings. The gateway refuses
+the answer whole (`502 CELL.UPSTREAM_ERROR`) when it is over 4 MiB (the largest catalog in
+bounds is about 1.9 MiB; every other cell answer keeps its 1 MiB bound), does not decode,
+lists more than 512 workflows, names an id twice, or has a `pack_version` missing, null or
+not 1–64 printable ASCII characters. An entry out of bounds is left out, logged by index and
+reason kind (its id only when it is a valid id), and the rest listed: a shape that does not
+decode (a field missing or null, an unknown role), an id not `[A-Za-z0-9._:-]{1,128}`, a
+title empty, over 256 characters or with a control character, a `workflow_version` not 1–64
+printable ASCII characters, or a role twice. The gateway sorts the rest by id, sets
+`tier: "full"` and gives what is not available the same neutral `unavailable_reason` as
+Lite. A `404` (a cell image without the route) lists nothing; any other failure maps as on a
+start (`503 {"error":"flow_unavailable"}` → `503 CELL.UNAVAILABLE`). The answer has a strong `ETag` (SHA-256 of the body) and `If-None-Match` gives `304`.
 
 **Cancel** works on root and child runs (Tamma #633). The gateway forwards the run's own
 token: a child token is pinned to the child's cell and Elsa instance, so the cell sees the

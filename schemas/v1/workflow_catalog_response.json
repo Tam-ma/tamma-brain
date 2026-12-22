@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "WorkflowCatalogResponse",
-  "description": "`GET` [`LITE_WORKFLOW_CATALOG_PATH`]: what this client may start. It names workflows and what they do in outline, never their steps, briefs, limits, gates or thresholds.",
+  "description": "`GET` [`LITE_WORKFLOW_CATALOG_PATH`] or [`WORKFLOW_CATALOG_PATH`]: what this client may start. It names workflows and what they do in outline, never their steps, briefs, limits, gates or thresholds.",
   "type": "object",
   "required": [
     "protocol_version",
@@ -24,7 +24,8 @@
       "type": "array",
       "items": {
         "$ref": "#/definitions/WorkflowCatalogEntry"
-      }
+      },
+      "maxItems": 512
     }
   },
   "definitions": {

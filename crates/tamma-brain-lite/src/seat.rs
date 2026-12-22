@@ -178,41 +178,6 @@ fn negotiate(req: &LiteRequest, body: &mut StartRunRequest) -> CoreResult<()> {
     tamma_brain_core::engine::require_current_client(body)
 }
 
-/// Whether an `If-None-Match` field value names `etag` (RFC 9110 §13.1.2):
-/// `*` only as the whole value, otherwise a list of entity tags, each
-/// quoted (a comma inside the quotes is part of the tag) and compared
-/// weakly. A malformed list matches nothing.
-fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    let field = if_none_match.trim_matches([' ', '\t']);
-    if field == "*" {
-        return true;
-    }
-    let want = etag.strip_prefix("W/").unwrap_or(etag);
-    let mut rest = field;
-    loop {
-        rest = rest.trim_start_matches([' ', '\t', ',']);
-        if rest.is_empty() {
-            return false;
-        }
-        let tag = rest.strip_prefix("W/").unwrap_or(rest);
-        let Some(body) = tag.strip_prefix('"') else {
-            return false;
-        };
-        let Some(end) = body.find('"') else {
-            return false;
-        };
-        if &tag[..end + 2] == want {
-            return true;
-        }
-        rest = &body[end + 1..];
-        // Only a separator may follow a tag.
-        let next = rest.trim_start_matches([' ', '\t']);
-        if !next.is_empty() && !next.starts_with(',') {
-            return false;
-        }
-    }
-}
-
 /// Whether a new run of `workflow_id` from this client would get past every
 /// check a start makes of the workflow itself, once resolved as a start
 /// resolves it: the engine's own ([`new_run_allowed`]) and the index's
@@ -811,7 +776,7 @@ impl<S: SeatStorage> SeatService<S> {
         let etag = format!("\"{}\"", hex::encode(sha256(&[&out])));
         let fresh = req
             .headers_all("if-none-match")
-            .any(|h| etag_matches(h, &etag));
+            .any(|h| tamma_brain_protocol::etag_matches(h, &etag));
         let mut r = if fresh {
             LiteResponse {
                 status: 304,

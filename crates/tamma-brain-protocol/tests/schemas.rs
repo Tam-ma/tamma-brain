@@ -131,6 +131,59 @@ fn provider_turn_null_max_turns_means_no_limit() {
     );
 }
 
+/// A catalog's `workflows` is bounded in the committed schemas as the gateway
+/// bounds it: [`MAX_CATALOG_WORKFLOWS`] (512) items, public and internal.
+#[test]
+fn committed_catalog_schemas_bound_the_workflows() {
+    use tamma_brain_protocol::MAX_CATALOG_WORKFLOWS;
+    assert_eq!(MAX_CATALOG_WORKFLOWS, 512);
+    for schema in [
+        "workflow_catalog_response.json",
+        "internal_cell_catalog_response.json",
+    ] {
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(schema_dir().join(schema)).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(
+            v["properties"]["workflows"]["maxItems"],
+            serde_json::json!(MAX_CATALOG_WORKFLOWS),
+            "{schema}"
+        );
+    }
+}
+
+/// The committed schemas take the Full gateway's examples in the shared
+/// contract fixture: the cell's catalog request and answer, a start answer
+/// with `delivers_changes`, and the public catalog.
+#[test]
+fn committed_schemas_take_the_full_fixture() {
+    let read = |path: PathBuf| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")
+    };
+    let fixture = read(schema_dir().join("../contract/brain-protocol-contract.v1.json"));
+    let full = &fixture["full"];
+    for (schema, example) in [
+        ("internal_cell_catalog_request.json", "cell_catalog_request"),
+        (
+            "internal_cell_catalog_response.json",
+            "cell_catalog_response",
+        ),
+        (
+            "internal_cell_directive_response.json",
+            "cell_start_response",
+        ),
+        ("workflow_catalog_response.json", "workflow_catalog"),
+    ] {
+        let v = jsonschema::validator_for(&read(schema_dir().join(schema))).expect(schema);
+        let errors: Vec<String> = v
+            .iter_errors(&full[example])
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{example}: {errors:?}");
+    }
+}
+
 /// The committed schemas take every decision of the shared contract
 /// fixture, on a directive answer and on an active run, a `not_delivered`
 /// or `complete` without a body included (Tamma #803).
