@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use tamma_brain_core::engine::Advanced;
 use tamma_brain_core::{
     auth::seat_key,
     limits::Signal,
@@ -19,11 +20,12 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
-    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, ChildRunState, ChildState,
+    Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest, NextStepRequest,
+    OrcDecideRequest, RegisterDeviceRequest, RespondRequest, RevokeDeviceRequest,
+    RevokeDeviceResponse, RunEventsRequest, StartRunRequest, CLIENT_CAPABILITIES_HEADER,
+    DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -646,6 +648,39 @@ async fn start_run(
     Ok(json_bytes(body, false))
 }
 
+/// Tamma #798's re-ask names each child at its newest step, but a child
+/// token minted now would start the child's count again (step 1, a new
+/// receipt chain), and the child's own token has gone past that once the
+/// child advanced: the new one could never be used. So a child with a
+/// high-water mark (it advanced, on any replica) is left out of `children`
+/// and named only in `child_states`: the client keeps using the token it
+/// holds for it. A child that has not advanced gets its token as before.
+fn keep_advanced_children(st: &AppState, advanced: &mut Advanced) {
+    let Decision::SpawnSubWorkflows(spawn) = &mut advanced.response.decision else {
+        return;
+    };
+    let mut at = 0;
+    while at < spawn.children.len() {
+        let advanced_child = uuid::Uuid::parse_str(&spawn.children[at].child_run_id)
+            .is_ok_and(|id| st.idem.high_water(id.as_bytes()).is_some());
+        if !advanced_child {
+            at += 1;
+            continue;
+        }
+        let child = spawn.children.remove(at);
+        if at < advanced.watermark_ids.len() {
+            advanced.watermark_ids.remove(at);
+        }
+        let states = spawn.child_states.get_or_insert_with(Vec::new);
+        if !states.iter().any(|s| s.child_run_id == child.child_run_id) {
+            states.push(ChildState {
+                child_run_id: child.child_run_id,
+                state: ChildRunState::Running,
+            });
+        }
+    }
+}
+
 async fn next_step(
     State(st): State<AppState>,
     Authed(ctx): Authed,
@@ -695,7 +730,7 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
+    let mut advanced = match st.backend.advance(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -705,6 +740,7 @@ async fn next_step(
             return Err(e.into());
         }
     };
+    keep_advanced_children(&st, &mut advanced);
     let body = encode(&advanced.response)?;
     match st.idem.store(key, fp, body.clone(), now) {
         IdemOutcome::Miss => {}
@@ -841,7 +877,7 @@ async fn respond(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
+    let mut advanced = match st.backend.respond(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -851,6 +887,7 @@ async fn respond(
             return Err(e.into());
         }
     };
+    keep_advanced_children(&st, &mut advanced);
     let body = encode(&advanced.response)?;
     match st.idem.store(key, fp, body.clone(), now) {
         IdemOutcome::Miss => {}

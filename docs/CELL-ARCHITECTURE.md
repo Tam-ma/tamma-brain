@@ -151,14 +151,36 @@ optional fields, each left out when not set:
   cell only each child's instance and outcome, as before.
 
 **Child run ids.** A new child's `child_run_id` is derived from the parent's run id and the
-child's Elsa instance id: an HMAC-SHA256 under a key of its own, derived from the run-token
-key material for this one purpose, over a domain-separated input, written as a UUID v8. The
-same parent and instance always give the same id, so asking the cell again for the same spawn
-(after a lost answer, or while a child runs) gives the client the ids it already has, and
-`/workflows/active` can name children without storing anything. The parent's run token keeps
-the id of each child it is waiting for; that id wins over the derived one, so runs started
-before this change, whose children have random ids, keep them. The instance ids never leave
-the gateway.
+child's Elsa instance id: an HMAC-SHA256 under a key of its own, derived for this one purpose
+from the watermark key (`TAMMA_BRAIN_WATERMARK_KEY`), over a domain-separated input, written
+as a UUID v8. The watermark key is one key that every replica shares and that a run-token key
+rotation leaves alone, so the same parent and instance give the same id on every replica,
+before and after a rotation: asking the cell again for the same spawn (after a lost answer, or
+while a child runs) gives the client the ids it already has, and `/workflows/active` names
+children without storing anything. Rotating the watermark key itself would rename children in
+`/workflows/active` (the parent's token still keeps their ids for a re-ask). The instance ids
+never leave the gateway.
+
+* The parent's run token keeps the id of each child it waits for, with the child's instance
+  (token plaintext v7). That id wins over the derived one. v7 is sealed only for a parent
+  whose waiting children all have a known instance; every other token, with or without
+  children, is sealed exactly as before, so a replica from before v7 still reads it. Replicas
+  from before v7 refuse a v7 token, and no Full flow runs children yet, so a rolling deploy
+  (readers first, use later) never hands one to an old pod.
+* A parent token from before v7 names its children by random ids only, and nothing says which
+  instance each is. The gateway never pairs them by position: it pairs the one child such a
+  token waits for with the one child an answer at the same stage names that the token does
+  not hold. In every other case it shows none of the children it cannot name, hands out no
+  new id, and the parent keeps its ids; the client keeps the child tokens it holds.
+* On `/workflows/active` such a child shows under its derived id, which the client never got:
+  the cell's state does not say which children an older gateway named, so the gateway cannot
+  tell. The client keeps the ids it holds and ignores a child id it does not know.
+* **Asking again after a child advanced.** The cell names the child at its newest step, but a
+  child token minted then would start the child's count again (step 1, a new receipt chain),
+  which the child's own token has already gone past. So a child that has advanced (it has a
+  high-water mark, on any replica) is left out of `children` and named only in
+  `child_states`: the client keeps using the token it holds for it. A child that has not
+  advanced gets its token as before.
 
 Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer
 always carries a step, so it cannot hold a spawn; the gateway answers `502`.
@@ -175,6 +197,17 @@ before the cell sees it:
   `hashes {name: sha256}`, at most 4.
 * On a start: `inputs {name: value}`, at most 16. On a wait: `binds {name, sha256}`, also
   on `/workflows/active`.
+* `items`, `report` and `hashes` are bounded by the shared receipt check, on next-step, on
+  evaluate and in the pack engine (Full and Lite) alike, with the cell's codes. A value the
+  typed parse refuses for being outside a closed set (an item `status` or `reason_code`, a
+  negative or fractional count) gets the cell's code too, not a parse error.
+* On a step, `output` and `hash` must be ones the cell's own checker would let a flow have:
+  `report` 1 to 16 fields, each exactly one of `enum` (1 to 16 different ids), `count`,
+  `bool`, `sha256`; `result_from` an enum of the report; `rules` 1 to 8, each one of `eq`,
+  `ne`, `gt`, `lte` (a count against a count), `is` (a bool against `true` or `false`), `in`
+  (an enum against some of its values); `local` 1 to 16 fields, `sections` and `documents`
+  listing 1 to 16 ids, any other with `max_items` 1 to 100 and/or `max_chars` 1 to 10000; a
+  `hash` with exactly one of `lock` and `match`, and a locked value only with `match`.
 * The cell's codes reach the client as they are: `400 invalid_items`, `unexpected_items`,
   `missing_inputs`, `invalid_inputs`, `unexpected_inputs`, `invalid_report`,
   `unexpected_report`, `invalid_hashes` and `unexpected_hashes`. A cell's `422
@@ -182,7 +215,11 @@ before the cell sees it:
   a capability a client can declare in the header.
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
-object key twice, at any depth.
+object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and
+`invalid_json` when the check cannot read it to its end (a part it did not read could still
+hold a repeat). That covers the bodies Lite reads before its seat service (admin erase and
+revocation, and the run token that picks the pack version) and the GitHub webhook, which is
+checked after its signature and before its delivery id is used up.
 
 ### Pause/resume, per-action outcomes, version gating, and run events
 

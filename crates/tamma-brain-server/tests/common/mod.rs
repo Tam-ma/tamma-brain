@@ -72,6 +72,9 @@ pub struct Options {
 pub struct ReplicaIdentity {
     pub issuer: SigningKey,
     pub run_token_material: Vec<u8>,
+    /// A rotation: this key (kid 1) still opens earlier tokens and
+    /// `run_token_material` (kid 2) seals.
+    pub previous_run_token_material: Option<Vec<u8>>,
     pub watermark_material: Vec<u8>,
 }
 
@@ -80,6 +83,7 @@ impl ReplicaIdentity {
         Self {
             issuer: SigningKey::generate(&mut OsRng),
             run_token_material: rand::random::<[u8; 32]>().to_vec(),
+            previous_run_token_material: None,
             watermark_material: rand::random::<[u8; 32]>().to_vec(),
         }
     }
@@ -158,7 +162,14 @@ impl Harness {
             .unwrap_or_else(|| SigningKey::generate(&mut OsRng));
         let (tokens, watermark) = match &opts.replica {
             Some(r) => (
-                TokenCodec::new(vec![(1, r.run_token_material.clone())], 1).expect("tokens"),
+                match &r.previous_run_token_material {
+                    None => TokenCodec::new(vec![(1, r.run_token_material.clone())], 1),
+                    Some(previous) => TokenCodec::new(
+                        vec![(1, previous.clone()), (2, r.run_token_material.clone())],
+                        2,
+                    ),
+                }
+                .expect("tokens"),
                 Watermarker::new(&r.watermark_material).expect("watermark"),
             ),
             None => (TokenCodec::generate(1), Watermarker::generate()),

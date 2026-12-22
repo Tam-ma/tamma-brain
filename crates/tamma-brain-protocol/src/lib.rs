@@ -15,5 +15,5 @@ pub mod schema;
 pub mod triage;
 pub mod v1;
 
-pub use json_keys::{refuse_duplicate_keys, ERROR_DUPLICATE_KEY};
+pub use json_keys::{refuse_duplicate_keys, ERROR_DUPLICATE_KEY, ERROR_INVALID_JSON};
 pub use v1::*;

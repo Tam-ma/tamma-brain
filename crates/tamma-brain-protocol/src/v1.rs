@@ -1110,6 +1110,53 @@ pub const FOR_EACH_FAILURE_REASONS: [&str; 5] = [
 /// `items` on a stage without `for_each`. The client sees them unchanged.
 pub const CELL_ERROR_INVALID_ITEMS: &str = "invalid_items";
 pub const CELL_ERROR_UNEXPECTED_ITEMS: &str = "unexpected_items";
+/// Cell `400` codes for a receipt's `report` and `hashes` out of the cell's
+/// bounds ([`report_ok`], [`hashes_ok`]).
+pub const CELL_ERROR_INVALID_REPORT: &str = "invalid_report";
+pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
+
+/// The cell's code for a client body whose `receipt` the typed parse
+/// refused because of a value the cell would take as JSON and refuse as
+/// out of its closed set: an item's `status` or `reason_code` that is not
+/// one of them ([`CELL_ERROR_INVALID_ITEMS`]), or a `report` value that is
+/// not an id, a SHA-256, a count from 0 to [`MAX_REPORT_COUNT`] or a bool
+/// ([`CELL_ERROR_INVALID_REPORT`]). `None` for anything else, which keeps
+/// the typed parse's own message (the cell's `invalid_body`). Read only
+/// after the typed parse failed.
+pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let receipt = body.get("receipt")?.as_object()?;
+    let not_one_of = |v: &serde_json::Value, closed: fn(serde_json::Value) -> bool| {
+        v.as_str()
+            .is_some_and(|s| !closed(serde_json::Value::String(s.to_owned())))
+    };
+    let bad_item = |item: &serde_json::Value| {
+        not_one_of(&item["status"], |v| {
+            serde_json::from_value::<TargetStatus>(v).is_ok()
+        }) || not_one_of(&item["reason_code"], |v| {
+            serde_json::from_value::<TargetReasonCode>(v).is_ok()
+        })
+    };
+    if receipt
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(bad_item))
+    {
+        return Some(CELL_ERROR_INVALID_ITEMS);
+    }
+    if receipt
+        .get("report")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|report| {
+            report
+                .values()
+                .any(|v| serde_json::from_value::<ReportValue>(v.clone()).is_err())
+        })
+    {
+        return Some(CELL_ERROR_INVALID_REPORT);
+    }
+    None
+}
 /// Cell `422` on start: the flow, or a child flow it pins, uses `for_each`
 /// and the client did not declare [`CAPABILITY_FOR_EACH`]. No run is made.
 /// The client sees the code unchanged.

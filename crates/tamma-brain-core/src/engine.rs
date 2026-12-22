@@ -195,6 +195,27 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad("result must match ^[a-z][a-z0-9_-]{0,31}$"));
     }
+    // The cell's own bounds on the closed values of Tamma #799 and #800,
+    // with the cell's codes. Whether the step asked for them, and the
+    // items' ids, are the cell's (or the pack's) to judge.
+    if r.items
+        .as_ref()
+        .is_some_and(|i| i.len() > tamma_brain_protocol::MAX_FOR_EACH_TARGETS)
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_ITEMS));
+    }
+    if r.report
+        .as_ref()
+        .is_some_and(|rep| !tamma_brain_protocol::report_ok(rep))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_REPORT));
+    }
+    if r.hashes
+        .as_ref()
+        .is_some_and(|h| !tamma_brain_protocol::hashes_ok(h))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_HASHES));
+    }
     Ok(())
 }
 
@@ -422,6 +443,13 @@ impl Engine {
 
     pub fn tokens(&self) -> &TokenCodec {
         &self.tokens
+    }
+
+    /// The run id of the Elsa child `instance` of `parent`
+    /// ([`Watermarker::child_run_id`]): stable across run-token key
+    /// rotations.
+    pub fn child_run_id(&self, parent: &uuid::Uuid, instance: &str) -> uuid::Uuid {
+        self.watermark.child_run_id(parent, instance)
     }
 
     // -----------------------------------------------------------------------

@@ -36,6 +36,44 @@ async fn every_endpoint_fails_closed_until_configured() {
     assert_eq!(r.body["gap"], json!(false));
 }
 
+/// A signed payload that names a key twice is refused (`400`,
+/// `duplicate_key`) after the signature check and before anything reads
+/// it: the delivery id is not used up, so GitHub's redelivery of a good
+/// payload still goes through. An unsigned one is still `401`.
+#[tokio::test]
+async fn webhook_refuses_a_repeated_key_after_the_signature() {
+    let (h, _) = harness().await;
+    let good = issue_event(INSTALLATION, REPO, 1).to_string();
+    let twice = good.replacen("\"installation\":{", "\"installation\":{\"id\":1,", 1);
+    assert_ne!(twice, good, "the installation object comes first");
+    let id = delivery();
+    let r = hook_raw(&h, "issues", &id, twice.as_bytes(), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    let r = hook_raw(
+        &h,
+        "issues",
+        &id,
+        twice.as_bytes(),
+        Some(sign(twice.as_bytes(), WEBHOOK_SECRET)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(
+        r.body["message"], "bad request: duplicate_key",
+        "{}",
+        r.body
+    );
+    let r = hook_raw(
+        &h,
+        "issues",
+        &id,
+        good.as_bytes(),
+        Some(sign(good.as_bytes(), WEBHOOK_SECRET)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+}
+
 #[tokio::test]
 async fn webhook_checks_the_signature_first_and_rejects_replays() {
     let (h, _) = harness().await;

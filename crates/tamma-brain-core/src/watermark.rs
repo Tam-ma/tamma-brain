@@ -22,9 +22,27 @@ use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use uuid::Uuid;
+
 use crate::util::b64e;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Label of the child-run-id key: its own purpose, derived from the
+/// watermark key, never the watermark key itself.
+const CHILD_RUN_ID_KEY_LABEL: &[u8] = b"tamma-brain:child-run-id-key:v1";
+/// Domain prefix of every child run id input.
+const CHILD_RUN_ID_DOMAIN: &str = "tamma-brain-child-run:v1\n";
+
+/// HMAC keyed with the child-run-id key: HMAC-SHA256 of a fixed label under
+/// the watermark key material.
+fn child_run_id_mac(material: &[u8]) -> HmacSha256 {
+    let mut kdf = HmacSha256::new_from_slice(material)
+        .unwrap_or_else(|_| unreachable!("hmac accepts any length"));
+    kdf.update(CHILD_RUN_ID_KEY_LABEL);
+    let key = kdf.finalize().into_bytes();
+    HmacSha256::new_from_slice(&key).unwrap_or_else(|_| unreachable!("hmac accepts any length"))
+}
 
 const LINES: [(&str, [&str; 4]); 8] = [
     (
@@ -115,6 +133,8 @@ pub struct Attribution {
 
 pub struct Watermarker {
     mac: HmacSha256,
+    /// Keyed with the child-run-id key ([`Watermarker::child_run_id`]).
+    child_ids: HmacSha256,
     ledger: DashMap<u32, Vec<Attribution>>,
     ledger_cap_per_tag: usize,
 }
@@ -135,6 +155,7 @@ impl Watermarker {
         }
         Some(Self {
             mac: HmacSha256::new_from_slice(material).ok()?,
+            child_ids: child_run_id_mac(material),
             ledger: DashMap::new(),
             ledger_cap_per_tag: 64,
         })
@@ -146,9 +167,36 @@ impl Watermarker {
         Self {
             mac: HmacSha256::new_from_slice(&material)
                 .unwrap_or_else(|_| unreachable!("hmac accepts any length")),
+            child_ids: child_run_id_mac(&material),
             ledger: DashMap::new(),
             ledger_cap_per_tag: 64,
         }
+    }
+
+    /// The run id a client gets for the Elsa child `instance` of the run
+    /// `parent`: HMAC-SHA256, under the child-run-id key, of
+    /// `"tamma-brain-child-run:v1\n" + parent + "\n" + instance + "\n"`
+    /// (`parent` as a lowercase hyphenated UUID). The first 16 bytes make a
+    /// UUID with version 8 (custom) and the RFC 9562 variant.
+    ///
+    /// The key is derived from the watermark key by its own label, never
+    /// from a run-token key: the watermark key is one key that every replica
+    /// shares and that a run-token key rotation leaves alone, so the same
+    /// child is named alike on every answer, every replica and before and
+    /// after a rotation, by a re-ask as by `/v1/workflows/active`.
+    pub fn child_run_id(&self, parent: &Uuid, instance: &str) -> Uuid {
+        let mut mac = self.child_ids.clone();
+        mac.update(CHILD_RUN_ID_DOMAIN.as_bytes());
+        mac.update(parent.hyphenated().to_string().as_bytes());
+        mac.update(b"\n");
+        mac.update(instance.as_bytes());
+        mac.update(b"\n");
+        let digest = mac.finalize().into_bytes();
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&digest[..16]);
+        b[6] = (b[6] & 0x0f) | 0x80;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(b)
     }
 
     fn digest(&self, domain: &[u8], tenant: &str, seat: &str, step: &str) -> [u8; 32] {
@@ -293,6 +341,44 @@ pub fn extract(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_run_ids_are_derived_per_parent_and_instance() {
+        let key = [7u8; 32];
+        let wm = Watermarker::new(&key).expect("key");
+        let parent = Uuid::new_v4();
+        let a = wm.child_run_id(&parent, "elsa-child-a");
+        assert_eq!(a, wm.child_run_id(&parent, "elsa-child-a"));
+        assert_eq!(a.get_version_num(), 8);
+        assert_eq!(a.get_variant(), uuid::Variant::RFC4122);
+        assert_ne!(a, wm.child_run_id(&parent, "elsa-child-b"));
+        assert_ne!(a, wm.child_run_id(&Uuid::new_v4(), "elsa-child-a"));
+        // Another replica with the same key names it alike; another key
+        // derives another id.
+        let again = Watermarker::new(&key).expect("key");
+        assert_eq!(a, again.child_run_id(&parent, "elsa-child-a"));
+        let other = Watermarker::new(&[9u8; 32]).expect("key");
+        assert_ne!(a, other.child_run_id(&parent, "elsa-child-a"));
+        // The key has its own purpose: the watermark key used raw gives
+        // another id.
+        let mut raw = HmacSha256::new_from_slice(&key).expect("mac");
+        raw.update(
+            format!(
+                "tamma-brain-child-run:v1\n{}\nelsa-child-a\n",
+                parent.hyphenated()
+            )
+            .as_bytes(),
+        );
+        let raw = raw.finalize().into_bytes();
+        let mut with_bits = [0u8; 16];
+        with_bits.copy_from_slice(&raw[..16]);
+        with_bits[6] = (with_bits[6] & 0x0f) | 0x80;
+        with_bits[8] = (with_bits[8] & 0x3f) | 0x80;
+        assert_ne!(a, Uuid::from_bytes(with_bits));
+        // Nothing of the key shows in Debug.
+        let shown = format!("{wm:?}");
+        assert!(!shown.contains("child_ids"), "{shown}");
+    }
 
     #[test]
     fn render_extract_roundtrip_all_bits() {

@@ -11,9 +11,6 @@
 
 use tamma_brain_protocol::{CellPool, HumanWaitKind};
 
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Key, XChaCha20Poly1305, XNonce,
@@ -52,9 +49,12 @@ const PLAINTEXT_VERSION_V6: u8 = 6;
 /// v5 plus, in order: `ran_stages` (u64) when the v5 flags byte has
 /// [`V5_FLAG_TRACKS_RAN`], and the Elsa instance id of each pending child
 /// (`u8` count, equal to the pending children's, then the ids). Sealed only
-/// for an Elsa parent waiting for children, so a child keeps the run id it
-/// was given whatever key later derives new ones. Gateways from before v7
-/// refuse it: every pod must run v7 before it seals one.
+/// only for an Elsa parent waiting for children whose instances it knows
+/// (each child's run id derived from it, or kept from the token before), so
+/// a child keeps the run id it was given whatever key later derives ids.
+/// Every other token is sealed exactly as before v7. Gateways from before
+/// v7 refuse it; no Full flow runs children until every replica reads v7,
+/// so a rolling deploy never meets one on an old pod.
 const PLAINTEXT_VERSION_V7: u8 = 7;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
@@ -226,22 +226,6 @@ impl RunClaims {
     }
 }
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// Label of the child-run-id key: its own purpose, derived from the token
-/// key, never the token key itself.
-const CHILD_RUN_ID_KEY_LABEL: &[u8] = b"tamma-brain:child-run-id-key:v1";
-/// Domain prefix of every child run id input.
-const CHILD_RUN_ID_DOMAIN: &str = "tamma-brain-child-run:v1\n";
-
-/// The child-run-id key: HMAC-SHA256 of a fixed label under the token key.
-fn child_run_id_key(token_key: &[u8]) -> [u8; 32] {
-    let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(token_key).expect("HMAC takes any key length");
-    mac.update(CHILD_RUN_ID_KEY_LABEL);
-    mac.finalize().into_bytes().into()
-}
-
 struct TokenKey {
     kid: u8,
     cipher: XChaCha20Poly1305,
@@ -252,9 +236,6 @@ struct TokenKey {
 pub struct TokenCodec {
     active: u8,
     keys: Vec<TokenKey>,
-    /// Derives child run ids ([`TokenCodec::child_run_id`]). From the active
-    /// key's material by its own label; never logged.
-    child_ids: [u8; 32],
 }
 
 impl std::fmt::Debug for TokenCodec {
@@ -270,7 +251,6 @@ impl TokenCodec {
     /// Build from `(kid, 32-byte key material)` pairs.
     pub fn new(material: Vec<(u8, Vec<u8>)>, active_kid: u8) -> CoreResult<Self> {
         let mut keys = Vec::with_capacity(material.len());
-        let mut child_ids = None;
         for (kid, bytes) in material {
             if bytes.len() != 32 {
                 return Err(CoreError::Internal("token key must be 32 bytes".into()));
@@ -278,23 +258,19 @@ impl TokenCodec {
             if keys.iter().any(|k: &TokenKey| k.kid == kid) {
                 return Err(CoreError::Internal("duplicate token key id".into()));
             }
-            if kid == active_kid {
-                child_ids = Some(child_run_id_key(&bytes));
-            }
             keys.push(TokenKey {
                 kid,
                 cipher: XChaCha20Poly1305::new(Key::from_slice(&bytes)),
             });
         }
-        let Some(child_ids) = child_ids else {
+        if !keys.iter().any(|k| k.kid == active_kid) {
             return Err(CoreError::Internal(
                 "active token key id not configured".into(),
             ));
-        };
+        }
         Ok(Self {
             active: active_kid,
             keys,
-            child_ids,
         })
     }
 
@@ -307,31 +283,7 @@ impl TokenCodec {
                 kid,
                 cipher: XChaCha20Poly1305::new(&generated),
             }],
-            child_ids: child_run_id_key(generated.as_slice()),
         }
-    }
-
-    /// The run id a client gets for the Elsa child `instance` of the run
-    /// `parent`: HMAC-SHA256, under a key of its own derived from the
-    /// active token key, of `"tamma-brain-child-run:v1\n" + parent + "\n" +
-    /// instance + "\n"` (`parent` as a lowercase hyphenated UUID). The first
-    /// 16 bytes make a UUID with version 8 (custom) and the RFC 9562
-    /// variant. The same child is named alike on every answer and every
-    /// replica, so a re-ask or `/v1/workflows/active` keeps its id.
-    pub fn child_run_id(&self, parent: &Uuid, instance: &str) -> Uuid {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.child_ids)
-            .expect("HMAC takes any key length");
-        mac.update(CHILD_RUN_ID_DOMAIN.as_bytes());
-        mac.update(parent.hyphenated().to_string().as_bytes());
-        mac.update(b"\n");
-        mac.update(instance.as_bytes());
-        mac.update(b"\n");
-        let digest = mac.finalize().into_bytes();
-        let mut b = [0u8; 16];
-        b.copy_from_slice(&digest[..16]);
-        b[6] = (b[6] & 0x0f) | 0x80;
-        b[8] = (b[8] & 0x3f) | 0x80;
-        Uuid::from_bytes(b)
     }
 
     fn aad(kid: u8) -> Vec<u8> {
@@ -1015,41 +967,37 @@ mod tests {
         assert!(cleared.pending_children.is_empty() && cleared.pending_child_instances.is_empty());
     }
 
+    /// v7 is sealed only for a parent whose pending children it can name by
+    /// instance. Any other token, with or without children, is sealed as
+    /// before v7, byte for byte, so replicas from before v7 still read it
+    /// during a rolling deploy.
     #[test]
-    fn child_run_ids_are_derived_per_parent_and_instance() {
-        let key = vec![7u8; 32];
-        let codec = TokenCodec::new(vec![(1, key.clone())], 1).expect("codec");
-        let parent = Uuid::new_v4();
-        let a = codec.child_run_id(&parent, "elsa-child-a");
-        assert_eq!(a, codec.child_run_id(&parent, "elsa-child-a"));
-        assert_eq!(a.get_version_num(), 8);
-        assert_eq!(a.get_variant(), uuid::Variant::RFC4122);
-        assert_ne!(a, codec.child_run_id(&parent, "elsa-child-b"));
-        assert_ne!(a, codec.child_run_id(&Uuid::new_v4(), "elsa-child-a"));
-        // Another replica with the same keys names it alike.
-        let again = TokenCodec::new(vec![(1, key.clone()), (2, vec![9u8; 32])], 1).expect("codec");
-        assert_eq!(a, again.child_run_id(&parent, "elsa-child-a"));
-        // Another active key derives another id.
-        let other = TokenCodec::new(vec![(1, key.clone()), (2, vec![9u8; 32])], 2).expect("codec");
-        assert_ne!(a, other.child_run_id(&parent, "elsa-child-a"));
-        // The key has its own purpose: the token key used raw gives another id.
-        let mut raw = <HmacSha256 as Mac>::new_from_slice(&key).expect("mac");
-        raw.update(
-            format!(
-                "tamma-brain-child-run:v1\n{}\nelsa-child-a\n",
-                parent.hyphenated()
-            )
-            .as_bytes(),
-        );
-        let raw = raw.finalize().into_bytes();
-        let mut with_bits = [0u8; 16];
-        with_bits.copy_from_slice(&raw[..16]);
-        with_bits[6] = (with_bits[6] & 0x0f) | 0x80;
-        with_bits[8] = (with_bits[8] & 0x3f) | 0x80;
-        assert_ne!(a, Uuid::from_bytes(with_bits));
-        // The derived key never shows in Debug.
-        let shown = format!("{codec:?}");
-        assert!(!shown.contains("child_ids"), "{shown}");
+    fn only_a_parent_with_mapped_children_is_sealed_as_v7() {
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        // No children at all, with each older extension in turn.
+        c.pending_children.clear();
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V2);
+        c.protocol_v3 = true;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);
+        c.tracks_ran = true;
+        c.ran_stages = 3;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        // Children named by run id only (a pack run, or a token from before
+        // v7): as before too.
+        let mut legacy = claims(1_000);
+        legacy.pending_wait = None;
+        legacy.user_decisions.clear();
+        assert_eq!(legacy.pending_children.len(), 2);
+        assert!(legacy.pending_child_instances.is_empty());
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V2);
+        legacy.tracks_ran = true;
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V6);
+        // Only a full map makes it v7.
+        legacy.pending_child_instances = vec!["elsa-a".into(), "elsa-b".into()];
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V7);
     }
 
     #[test]

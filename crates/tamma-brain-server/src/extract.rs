@@ -84,7 +84,15 @@ where
         })?;
         refuse_duplicate_keys(&bytes)
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, m))?;
-        let Json(v) = Json::<T>::from_bytes(&bytes)?;
+        // A receipt value outside a closed set gets the cell's code, as the
+        // cell's own refusal reaches the client; anything else keeps the
+        // parser's message.
+        let Json(v) = Json::<T>::from_bytes(&bytes).map_err(|r| {
+            match tamma_brain_protocol::malformed_receipt_code(&bytes) {
+                Some(code) => ApiError::from(CoreError::BadRequest(code.into())),
+                None => ApiError::from(r),
+            }
+        })?;
         Ok(WireJson(v))
     }
 }

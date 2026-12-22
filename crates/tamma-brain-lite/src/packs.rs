@@ -92,7 +92,11 @@ impl Need {
             // Read from the seat's storage alone.
             "/v1/workflows/events" => Self::Nothing,
             p if p.starts_with("/v1/workflows/") || p == "/v1/orc/decide" => {
-                let body: Option<Body> = serde_json::from_slice(&req.body).ok();
+                // Only a body the seat service will take: one that names a
+                // key twice is refused there, and picks no version here.
+                let body: Option<Body> = tamma_brain_protocol::refuse_duplicate_keys(&req.body)
+                    .ok()
+                    .and_then(|()| serde_json::from_slice(&req.body).ok());
                 let claims = body.and_then(|b| {
                     let codec = settings.token_codec().ok()?;
                     codec.open_unchecked_expiry(&b.run_token).ok()

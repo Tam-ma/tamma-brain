@@ -60,32 +60,124 @@ fn a_valid_receipt_passes() {
     }
 }
 
-/// Not JSON at all is for the typed parse to report, with its own message.
+/// A walk that does not reach the end of the body is refused: whatever
+/// stopped it (not JSON, a number out of range, trailing data), the typed
+/// parse could still take what the walk never looked at.
 #[test]
-fn malformed_json_is_left_to_the_parser() {
-    assert_eq!(check("{\"a\":"), Ok(()));
-    assert_eq!(check("not json"), Ok(()));
+fn a_walk_that_does_not_finish_is_refused() {
+    use tamma_brain_protocol::json_keys::ERROR_INVALID_JSON;
+    assert_eq!(check("{\"a\":"), Err(ERROR_INVALID_JSON));
+    assert_eq!(check("not json"), Err(ERROR_INVALID_JSON));
+    assert_eq!(check("{} {}"), Err(ERROR_INVALID_JSON));
+    // A number out of range in a field the typed parse ignores stops a
+    // walk; the map after it names a key twice.
+    let body = r#"{"receipt":{"x":1e400,"report":{"a":1,"a":2}}}"#;
+    assert_eq!(check(body), Err(ERROR_INVALID_JSON));
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Lenient {
+        receipt: Inner,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Inner {
+        report: std::collections::BTreeMap<String, u32>,
+    }
+    // Without the check, a typed parse keeps the last `a`.
+    assert!(serde_json::from_str::<Lenient>(body).is_ok());
 }
 
 #[test]
 fn nesting_is_bounded() {
     use tamma_brain_protocol::json_keys::{ERROR_TOO_DEEP, MAX_JSON_DEPTH};
-    let deep = format!(
-        "{}{}",
-        "[".repeat(MAX_JSON_DEPTH + 2),
-        "]".repeat(MAX_JSON_DEPTH + 2)
+    let nest = |open: &str, close: &str, n: usize, inner: &str| {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    };
+    assert_eq!(
+        check(&nest("[", "]", MAX_JSON_DEPTH + 2, "")),
+        Err(ERROR_TOO_DEEP)
     );
-    assert_eq!(check(&deep), Err(ERROR_TOO_DEEP));
-    let deep = format!(
-        "{}1{}",
-        r#"{"a":"#.repeat(MAX_JSON_DEPTH + 2),
-        "}".repeat(MAX_JSON_DEPTH + 2)
+    assert_eq!(
+        check(&nest(r#"{"a":"#, "}", MAX_JSON_DEPTH + 2, "1")),
+        Err(ERROR_TOO_DEEP)
     );
-    assert_eq!(check(&deep), Err(ERROR_TOO_DEEP));
-    let ok = format!(
-        "{}{}",
-        "[".repeat(MAX_JSON_DEPTH),
-        "]".repeat(MAX_JSON_DEPTH)
+    assert_eq!(check(&nest("[", "]", MAX_JSON_DEPTH, "")), Ok(()));
+    assert_eq!(check(&nest("[", "]", MAX_JSON_DEPTH - 1, "{}")), Ok(()));
+    // One more container is refused, empty or not, of either kind.
+    assert_eq!(
+        check(&nest("[", "]", MAX_JSON_DEPTH + 1, "")),
+        Err(ERROR_TOO_DEEP)
     );
-    assert_eq!(check(&ok), Ok(()));
+    assert_eq!(
+        check(&nest("[", "]", MAX_JSON_DEPTH, "{}")),
+        Err(ERROR_TOO_DEEP)
+    );
+    assert_eq!(
+        check(&nest(r#"{"a":"#, "}", MAX_JSON_DEPTH, "{}")),
+        Err(ERROR_TOO_DEEP)
+    );
+    assert_eq!(
+        check(&nest(r#"{"a":"#, "}", MAX_JSON_DEPTH, "[]")),
+        Err(ERROR_TOO_DEEP)
+    );
+    assert_eq!(
+        check(&nest(r#"{"a":"#, "}", MAX_JSON_DEPTH - 1, "{}")),
+        Ok(())
+    );
+}
+
+/// A receipt whose `items` or `report` the typed parse refuses gets the
+/// cell's code (Tamma #799, #800), as the cell would answer.
+#[test]
+fn malformed_receipt_values_get_the_cells_codes() {
+    use tamma_brain_protocol::malformed_receipt_code;
+    let body = |receipt: &str| {
+        format!(r#"{{"run_token":"t","step_seq":1,"stage_id":"s","receipt":{receipt}}}"#)
+    };
+    for (receipt, code) in [
+        (
+            r#"{"status":"succeeded","report":{"met":-1}}"#,
+            Some("invalid_report"),
+        ),
+        (
+            r#"{"status":"succeeded","report":{"met":1.5}}"#,
+            Some("invalid_report"),
+        ),
+        (
+            r#"{"status":"succeeded","report":{"met":4294967296}}"#,
+            Some("invalid_report"),
+        ),
+        (
+            r#"{"status":"succeeded","report":{"met":[1]}}"#,
+            Some("invalid_report"),
+        ),
+        (
+            r#"{"status":"succeeded","report":{"met":null}}"#,
+            Some("invalid_report"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":"done"}]}"#,
+            Some("invalid_items"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":"failed","reason_code":"oops"}]}"#,
+            Some("invalid_items"),
+        ),
+        // Not about a value: left to the typed parse's own message.
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":"succeeded","x":1}]}"#,
+            None,
+        ),
+        (r#"{"status":"succeeded","report":[]}"#, None),
+        (r#"{"status":"nope"}"#, None),
+        (r#"{"status":"succeeded","report":{"met":1}}"#, None),
+    ] {
+        assert_eq!(
+            malformed_receipt_code(body(receipt).as_bytes()),
+            code,
+            "{receipt}"
+        );
+    }
+    assert_eq!(malformed_receipt_code(b"not json"), None);
+    assert_eq!(malformed_receipt_code(br#"{"receipt":5}"#), None);
 }

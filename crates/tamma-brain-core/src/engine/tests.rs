@@ -2911,3 +2911,70 @@ fn new_run_workflow_ids_are_those_of_the_active_pack() {
     want.sort();
     assert_eq!(ids, want);
 }
+
+/// The cell's bounds on `items`, `report` and `hashes` are checked by the
+/// shared receipt check, so every path (Elsa advance, evaluate, and the
+/// pack engine of Full and Lite) refuses the same receipts with the cell's
+/// codes.
+#[test]
+fn receipt_bounds_are_checked_on_every_path_with_the_cells_codes() {
+    use tamma_brain_protocol::{ReportValue, StepReceiptItem, TargetStatus};
+    let item = |n: usize| StepReceiptItem {
+        id: format!("target-{n}"),
+        status: TargetStatus::Succeeded,
+        reason_code: None,
+    };
+    let code = |r: &StepReceipt| match validate_receipt(r) {
+        Err(CoreError::BadRequest(m)) => Some(m),
+        Err(e) => panic!("{e:?}"),
+        Ok(()) => None,
+    };
+    let mut r = ok(&[]);
+    r.items = Some((0..32).map(item).collect());
+    assert_eq!(code(&r), None);
+    r.items = Some((0..33).map(item).collect());
+    assert_eq!(code(&r).as_deref(), Some("invalid_items"));
+
+    let mut r = ok(&[]);
+    let sha = "a".repeat(64);
+    r.hashes = Some((0..4).map(|n| (format!("h{n}"), sha.clone())).collect());
+    assert_eq!(code(&r), None);
+    r.hashes = Some((0..5).map(|n| (format!("h{n}"), sha.clone())).collect());
+    assert_eq!(code(&r).as_deref(), Some("invalid_hashes"));
+    r.hashes = Some([("h".to_string(), sha.to_uppercase())].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_hashes"));
+
+    let mut r = ok(&[]);
+    r.report = Some([("met".to_string(), ReportValue::Count(1_000_000))].into());
+    assert_eq!(code(&r), None);
+    r.report = Some([("met".to_string(), ReportValue::Count(1_000_001))].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+    r.report = Some([("met".to_string(), ReportValue::Text("Free text".into()))].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+    r.report = Some(
+        (0..17)
+            .map(|n| (format!("f{n}"), ReportValue::Bool(true)))
+            .collect(),
+    );
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+
+    // The pack engine refuses it before anything else.
+    let e = engine();
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
+    let mut r = ok(&[]);
+    r.items = Some((0..33).map(item).collect());
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: r,
+    };
+    let Err(err) = e.advance(claims, &req, NOW + 1) else {
+        panic!("33 items were taken");
+    };
+    assert!(
+        matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
+        "{err:?}"
+    );
+}

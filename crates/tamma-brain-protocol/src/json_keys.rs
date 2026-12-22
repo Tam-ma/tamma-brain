@@ -13,6 +13,10 @@ use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess,
 pub const ERROR_DUPLICATE_KEY: &str = "duplicate_key";
 /// The bad-request message for a body nested deeper than [`MAX_JSON_DEPTH`].
 pub const ERROR_TOO_DEEP: &str = "nesting_too_deep";
+/// The bad-request message for a body the walk could not read to its end:
+/// not JSON, a number out of range, or data after the value. The typed
+/// parse could still take a part the walk never looked at, so it is refused.
+pub const ERROR_INVALID_JSON: &str = "invalid_json";
 /// Deepest nesting of arrays and objects a client body may have. Half of
 /// `serde_json`'s own recursion limit (128), so this check, not the parser,
 /// answers first; no client body comes near it.
@@ -21,8 +25,9 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// `Err(`[`ERROR_DUPLICATE_KEY`]`)` when some object in `body`, at any depth,
 /// names a key twice. Keys are compared after JSON unescaping, so `"a"` and
 /// `"\u0061"` are the same key. `Err(`[`ERROR_TOO_DEEP`]`)` past
-/// [`MAX_JSON_DEPTH`]. A body that is not JSON passes: the typed parse
-/// reports it, with its own message.
+/// [`MAX_JSON_DEPTH`] containers, empty or not. `Err(`[`ERROR_INVALID_JSON`]`)`
+/// for any body the walk does not finish: only a body read whole is known
+/// to have no repeat.
 pub fn refuse_duplicate_keys(body: &[u8]) -> Result<(), &'static str> {
     let found = Cell::new(None);
     let mut de = serde_json::Deserializer::from_slice(body);
@@ -30,20 +35,26 @@ pub fn refuse_duplicate_keys(body: &[u8]) -> Result<(), &'static str> {
         depth: 0,
         found: &found,
     }
-    .deserialize(&mut de);
+    .deserialize(&mut de)
+    .and_then(|()| de.end());
     match (walked, found.get()) {
         (_, Some(problem)) => Err(problem),
-        _ => Ok(()),
+        (Err(_), None) => Err(ERROR_INVALID_JSON),
+        (Ok(()), None) => Ok(()),
     }
 }
 
+/// The walk at one level: `depth` containers are open around it.
+#[derive(Clone, Copy)]
 struct Walk<'a> {
     depth: usize,
     found: &'a Cell<Option<&'static str>>,
 }
 
 impl<'a> Walk<'a> {
-    fn below<E: serde::de::Error>(&self) -> Result<Walk<'a>, E> {
+    /// The walk inside a container opened here: refused past
+    /// [`MAX_JSON_DEPTH`], whether or not the container holds anything.
+    fn enter<E: serde::de::Error>(self) -> Result<Walk<'a>, E> {
         if self.depth >= MAX_JSON_DEPTH {
             self.found.set(Some(ERROR_TOO_DEEP));
             return Err(E::custom(ERROR_TOO_DEEP));
@@ -90,11 +101,13 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(self.below()?)?.is_some() {}
+        let inside = self.enter()?;
+        while seq.next_element_seed(inside)?.is_some() {}
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let inside = self.enter()?;
         let mut keys = HashSet::new();
         // `String`: the key as unescaped, whatever its spelling in the body.
         while let Some(key) = map.next_key::<String>()? {
@@ -102,7 +115,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                 self.found.set(Some(ERROR_DUPLICATE_KEY));
                 return Err(A::Error::custom(ERROR_DUPLICATE_KEY));
             }
-            map.next_value_seed(self.below()?)?;
+            map.next_value_seed(inside)?;
         }
         Ok(())
     }
