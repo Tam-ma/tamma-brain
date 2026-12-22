@@ -541,6 +541,7 @@ impl Engine {
             depth: 0,
             pending_children: Vec::new(),
             pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
             expires_at_ms: step_expiry(&wf, now_ms),
@@ -1151,6 +1152,7 @@ impl Engine {
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1299,6 +1301,7 @@ impl Engine {
                 depth: child_depth,
                 pending_children: Vec::new(),
                 pending_child_instances: Vec::new(),
+                pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
                 expires_at_ms: step_expiry(child_wf, now_ms),

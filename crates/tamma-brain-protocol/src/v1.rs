@@ -1227,17 +1227,30 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
             return Some(CELL_ERROR_INVALID_ITEMS);
         }
     }
-    let bad_call = |call: &Value| {
-        not_one_of(&call["status"], |v| {
-            serde_json::from_value::<CallStatus>(v).is_ok()
-        })
-    };
-    if receipt
-        .get("calls")
-        .and_then(Value::as_array)
-        .is_some_and(|calls| calls.iter().any(bad_call))
-    {
-        return Some(CELL_ERROR_INVALID_CALLS);
+    // Tamma #803, as the cell's `CatalogCalls.AreWellFormed`: a call that is
+    // `null`, has no `id` or `status` (or `null` there), or a `status` out of
+    // the closed set. What the cell cannot read at all (a call that is not
+    // an object, a field of another kind or one it does not know) keeps the
+    // parse's own message, as the cell answers `invalid_body` first.
+    if let Some(calls) = receipt.get("calls").and_then(Value::as_array) {
+        const FIELDS: [&str; 2] = ["id", "status"];
+        let readable = calls.iter().all(|call| match call {
+            Value::Null => true,
+            Value::Object(m) => m
+                .iter()
+                .all(|(k, v)| FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())),
+            _ => false,
+        });
+        let bad_call = |call: &Value| {
+            !call.get("id").is_some_and(Value::is_string)
+                || !call.get("status").is_some_and(Value::is_string)
+                || not_one_of(&call["status"], |v| {
+                    serde_json::from_value::<CallStatus>(v).is_ok()
+                })
+        };
+        if readable && calls.iter().any(bad_call) {
+            return Some(CELL_ERROR_INVALID_CALLS);
+        }
     }
     if receipt
         .get("reason_code")
@@ -2001,6 +2014,11 @@ pub struct AwaitHumanDirective {
     /// Tamma #803: the stages whose output the two fields above need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads_stages: Option<Vec<String>>,
+    /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+    /// only the choice. The cell sets it on a wait with `questions_from`;
+    /// left out when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_stays_local: Option<bool>,
 }
 
 /// One question of a wait, with its suggested answers.
@@ -2212,6 +2230,11 @@ pub struct ActiveWait {
     /// Tamma #803: the stages whose output the two fields above need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads_stages: Option<Vec<String>>,
+    /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+    /// only the choice. The cell sets it on a wait with `questions_from`;
+    /// left out when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_stays_local: Option<bool>,
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -3049,6 +3072,11 @@ pub mod internal {
         /// Tamma #803: the stages whose output the two fields above need.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reads_stages: Option<Vec<String>>,
+        /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+        /// only the choice. The cell sets it on a wait with `questions_from`;
+        /// left out when not set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answer_stays_local: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -3251,3 +3251,46 @@ fn pack_runs_refuse_votes_on_advance_and_evaluate_with_the_cells_codes() {
         assert!(e.advance(claims, &req, NOW + 1).is_ok(), "{code}");
     }
 }
+
+#[test]
+fn evaluate_refuses_calls_and_fill_with_the_cells_codes() {
+    use tamma_brain_protocol::{
+        AutonomyLevel, CallStatus, EvaluateKind, FillReasonCode, StepReceiptCall,
+    };
+    let e = engine();
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let mut with_calls = ok(&[]);
+    with_calls.calls = Some(vec![StepReceiptCall {
+        id: "call-0".into(),
+        status: CallStatus::Done,
+    }]);
+    let mut with_reason = ok(&[]);
+    with_reason.reason_code = Some(FillReasonCode::FillTooLong);
+    let mut both = with_calls.clone();
+    both.reason_code = Some(FillReasonCode::MissingStageOutput);
+    for (r, code) in [
+        (with_calls, "unexpected_calls"),
+        (with_reason, "invalid_reason_code"),
+        (both, "invalid_reason_code"),
+    ] {
+        for kind in [
+            EvaluateKind::Ambiguity,
+            EvaluateKind::PlanCritique,
+            EvaluateKind::Gate,
+        ] {
+            let req = EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind,
+                autonomy: AutonomyLevel::Guided,
+                issue: None,
+                receipt: Some(r.clone()),
+            };
+            let err = e.evaluate(&claims, &req).expect_err("refused");
+            assert!(
+                matches!(&err, CoreError::BadRequest(m) if m == code),
+                "{kind:?}: {err:?}"
+            );
+        }
+    }
+}

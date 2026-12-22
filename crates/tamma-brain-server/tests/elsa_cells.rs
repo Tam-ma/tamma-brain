@@ -34,6 +34,15 @@ impl Topology {
     /// Another gateway replica in front of the same cells, with `replica`'s
     /// keys (a run-token key rotation, say).
     fn replica(&self, replica: ReplicaIdentity) -> Harness {
+        self.replica_with(replica, None)
+    }
+
+    /// [`Topology::replica`], sharing `idempotency` (as Redis is shared).
+    fn replica_with(
+        &self,
+        replica: ReplicaIdentity,
+        idempotency: Option<Arc<dyn tamma_brain_core::store::IdempotencyStore>>,
+    ) -> Harness {
         let http = build_cell_http_client(Duration::from_secs(1), Duration::from_secs(3), true)
             .expect("http");
         let mut settings = ElsaCellSettings::new(http);
@@ -43,6 +52,7 @@ impl Topology {
             cell_settings: Some(settings),
             cells: self.cells.clone(),
             replica: Some(replica),
+            idempotency,
             ..Options::default()
         })
     }
@@ -2637,6 +2647,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -3665,6 +3676,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3726,6 +3738,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -3784,6 +3797,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         })
     };
 
@@ -3931,6 +3945,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);
@@ -5055,7 +5070,9 @@ async fn a_sub_flow_reask_keeps_the_child_id_through_completion() {
 
 /// A parent token from before children were mapped to their instances
 /// (random child ids, no map) keeps its children's ids when asked again,
-/// and the re-asked token then carries the map.
+/// and the re-asked token then carries the map. Such a token keeps no
+/// spawn bookmark, so a child it names gets a token only from a position
+/// kept at the cell's bookmark.
 #[tokio::test]
 async fn a_reask_of_an_old_token_keeps_its_random_child_ids() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
@@ -5085,6 +5102,18 @@ async fn a_reask_of_an_old_token_keeps_its_random_child_ids() {
         ..child
     };
 
+    // The old token keeps no bookmark the child was spawned at, so the
+    // gateway cannot tell an unadvanced child from one whose records are
+    // gone: no first token, 503.
+    let refused = owner
+        .respond(json!({"run_token": parent.run_token, "resume_state": "interrupted"}))
+        .await;
+    assert_retry_later(&refused);
+    // Once the child's next step is answered, its position is kept, and
+    // the re-ask names it by its old id, minted where it is.
+    child_stays_at_a_step(&t);
+    let (kind, moved) = child.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "execute", "{}", moved.body);
     let again = owner
         .respond(json!({"run_token": parent.run_token, "resume_state": "interrupted"}))
         .await;
@@ -5093,6 +5122,11 @@ async fn a_reask_of_an_old_token_keeps_its_random_child_ids() {
     assert_eq!(
         body["children"][0]["child_run_id"],
         json!(legacy.to_string())
+    );
+    let (_, minted) = child_of(&again);
+    assert_eq!(
+        place_of(&t.h, &minted.run_token),
+        place_of(&t.h, &child.run_token)
     );
     assert_eq!(
         body["child_states"],
@@ -6020,49 +6054,340 @@ async fn a_lost_answer_is_recovered_by_a_reask() {
     assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
 }
 
-/// An idempotency store whose position reads can be made to fail, as Redis
-/// does when it cannot answer.
-struct FlakyPositions {
-    inner: tamma_brain_core::store::InMemoryIdempotencyStore,
-    fail: std::sync::atomic::AtomicBool,
+use std::sync::atomic::Ordering::Relaxed;
+use tamma_brain_core::store::{
+    IdemKey, IdemOutcome, IdempotencyStore, InMemoryIdempotencyStore, PositionWrite, RunMark,
+    RunPosition, StoreUnavailable,
+};
+
+/// A step write held back: the cell has moved, the store not yet.
+type HeldWrite = (IdemKey, [u8; 32], Arc<[u8]>, Option<RunPosition>, u64);
+
+/// The in-memory store, scripted to fail or lag as Redis can: reads of a
+/// run's mark that fail, step writes that fail or land late, and a read
+/// that returns what the test says (a torn read).
+struct ScriptedStore {
+    inner: InMemoryIdempotencyStore,
+    fail_marks: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+    hold_writes: std::sync::atomic::AtomicBool,
+    held: std::sync::Mutex<Vec<HeldWrite>>,
+    read_as: std::sync::Mutex<Option<RunMark>>,
 }
 
-impl tamma_brain_core::store::IdempotencyStore for FlakyPositions {
-    fn lookup(
-        &self,
-        key: &tamma_brain_core::store::IdemKey,
-        fingerprint: &[u8; 32],
-        now_ms: u64,
-    ) -> tamma_brain_core::store::IdemOutcome {
+impl ScriptedStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: InMemoryIdempotencyStore::new(15 * 60_000),
+            fail_marks: false.into(),
+            fail_writes: false.into(),
+            hold_writes: false.into(),
+            held: Default::default(),
+            read_as: Default::default(),
+        })
+    }
+
+    /// Lands the held writes, in order.
+    fn release(&self) {
+        self.hold_writes.store(false, Relaxed);
+        for (key, fp, body, pos, now) in std::mem::take(&mut *self.held.lock().expect("lock")) {
+            let write = pos.as_ref().map_or(PositionWrite::Keep, PositionWrite::Set);
+            assert_eq!(
+                self.inner.store_at(key, fp, body, write, now),
+                IdemOutcome::Miss
+            );
+        }
+    }
+}
+
+impl IdempotencyStore for ScriptedStore {
+    fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome {
         self.inner.lookup(key, fingerprint, now_ms)
     }
     fn store_at(
         &self,
-        key: tamma_brain_core::store::IdemKey,
+        key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
-        position: Option<&tamma_brain_core::store::RunPosition>,
+        position: PositionWrite<'_>,
         now_ms: u64,
-    ) -> tamma_brain_core::store::IdemOutcome {
+    ) -> IdemOutcome {
+        if self.fail_writes.load(Relaxed) {
+            return IdemOutcome::Unavailable;
+        }
+        if let (true, PositionWrite::Set(p)) = (self.hold_writes.load(Relaxed), position) {
+            self.held
+                .lock()
+                .expect("lock")
+                .push((key, fingerprint, body, Some(p.clone()), now_ms));
+            return IdemOutcome::Miss;
+        }
         self.inner
             .store_at(key, fingerprint, body, position, now_ms)
     }
-    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
-        self.inner.high_water(scope)
+    fn high_water(&self, scope: &[u8; 16], now_ms: u64) -> Option<u32> {
+        self.inner.high_water(scope, now_ms)
     }
-    fn run_mark(
-        &self,
-        scope: &[u8; 16],
-        now_ms: u64,
-    ) -> Result<tamma_brain_core::store::RunMark, tamma_brain_core::store::StoreUnavailable> {
-        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(tamma_brain_core::store::StoreUnavailable);
+    fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        if self.fail_marks.load(Relaxed) {
+            return Err(StoreUnavailable);
+        }
+        if let Some(m) = self.read_as.lock().expect("lock").take() {
+            return Ok(m);
         }
         self.inner.run_mark(scope, now_ms)
+    }
+    fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
+        self.inner.clear_positions(scopes)
     }
     fn purge_expired(&self, now_ms: u64) -> usize {
         self.inner.purge_expired(now_ms)
     }
+}
+
+/// A topology whose gateway uses `store`.
+async fn scripted_topology(store: &Arc<ScriptedStore>, id: Option<ReplicaIdentity>) -> Topology {
+    topology_opts(
+        &["desktop-cell-1"],
+        &["saas-cell-1"],
+        None,
+        true,
+        Options {
+            idempotency: Some(store.clone()),
+            replica: id,
+            ..Options::default()
+        },
+    )
+    .await
+}
+
+/// The parts of a child token a re-ask must get right.
+fn place_of(h: &Harness, token: &Value) -> (u32, [u8; 32], u32, u64) {
+    let c = h
+        .state
+        .engine
+        .tokens()
+        .open_unchecked_expiry(token.as_str().expect("token"))
+        .expect("token");
+    (
+        c.step_seq,
+        c.prev_receipt_hash,
+        c.total_steps,
+        c.run_started_ms,
+    )
+}
+
+fn scope_of(child_id: &Value) -> [u8; 16] {
+    *uuid::Uuid::parse_str(child_id.as_str().expect("id"))
+        .expect("uuid")
+        .as_bytes()
+}
+
+/// The child's next step, scripted to stay at a step (stage `red` again).
+fn child_stays_at_a_step(t: &Topology) {
+    let mut again_red = contract_fixture()["steps"][1].clone();
+    again_red["stage_id"] = json!("red");
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(
+        serde_json::from_value(again_red).expect("step"),
+    ));
+}
+
+/// Asserts a re-ask is the retryable 503 and carries no token at all.
+fn assert_retry_later(r: &Resp) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(r.body["code"], "unavailable", "{}", r.body);
+    assert!(r.body["retry_after_ms"].as_u64().is_some(), "{}", r.body);
+    assert!(r.body.get("run_token").is_none(), "{}", r.body);
+    assert!(
+        !r.body.to_string().contains("child_run_token"),
+        "{}",
+        r.body
+    );
+}
+
+/// Replica B steps a child on while replica A re-asks its parent, in both
+/// orders the two can interleave. Whenever the cell's bookmark and the
+/// stored position disagree, the re-ask is a retryable 503; once they
+/// agree, the minted token is exactly where B left the child, and works.
+#[tokio::test]
+async fn a_reask_racing_a_step_on_another_replica_never_mixes_two_positions() {
+    let id = ReplicaIdentity::generate();
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, Some(id.clone())).await;
+    let b = t.replica_with(id, Some(store.clone()));
+    let owner =
+        t.h.client_on("tenant-rc", "seat-rc", CellPool::Desktop)
+            .await;
+    let owner_b = Client {
+        h: &b,
+        bearer: owner.bearer.clone(),
+        device: owner.device.clone(),
+        device_id: owner.device_id.clone(),
+    };
+    assert_eq!(owner_b.register().await.status, StatusCode::CREATED);
+
+    // 1. B's step reaches the cell, and its write lands only later: the
+    // cell has the new bookmark, the store the old position.
+    let (mut parent, child_id, mut child) = child_one_step_on(&t, &owner).await;
+    child_stays_at_a_step(&t);
+    store.hold_writes.store(true, Relaxed);
+    let (kind, moved) = child.step(&owner_b, receipt(&["test_report"])).await;
+    assert_eq!(kind, "execute", "{}", moved.body);
+    assert_retry_later(&reask(&owner, &parent).await);
+    store.release();
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let (got_id, mut minted) = child_of(&again);
+    assert_eq!(got_id, child_id);
+    assert_eq!(
+        place_of(&t.h, &minted.run_token),
+        place_of(&t.h, &child.run_token)
+    );
+    parent.apply(&again);
+    let (kind, done) = minted.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let joined = fan_in(&owner, &parent, &child_id, &done.body["run_token"]).await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+
+    // 2. The cell answers A's re-ask from before B's step, and B's write
+    // lands before A reads the store: the old bookmark, the new position.
+    let (mut parent, child_id, mut child) = child_one_step_on(&t, &owner).await;
+    child_stays_at_a_step(&t);
+    let (kind, moved) = child.step(&owner_b, receipt(&["test_report"])).await;
+    assert_eq!(kind, "execute", "{}", moved.body);
+    t.desktop[0].stale_reask_once();
+    assert_retry_later(&reask(&owner, &parent).await);
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let (got_id, mut minted) = child_of(&again);
+    assert_eq!(got_id, child_id);
+    assert_eq!(
+        place_of(&t.h, &minted.run_token),
+        place_of(&t.h, &child.run_token)
+    );
+    parent.apply(&again);
+    let (kind, done) = minted.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+}
+
+/// A child parked past every TTL (a cell run can wait on a person with no
+/// deadline): its high-water mark has expired, its position has not, and a
+/// re-ask mints its token where it is. Should both records be gone, the
+/// re-ask is a 503, never the child's first step on a fresh chain.
+#[tokio::test]
+async fn a_child_parked_past_every_ttl_is_never_minted_at_its_first_step() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-pk", "seat-pk", CellPool::Desktop)
+            .await;
+    let (mut parent, child_id, child) = child_one_step_on(&t, &owner).await;
+    t.h.advance(49 * 3_600_000);
+    let owner = owner.refreshed();
+    store.purge_expired(t.h.now());
+    let scope = scope_of(&child_id);
+    assert_eq!(store.high_water(&scope, t.h.now()), None);
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let (_, minted) = child_of(&again);
+    assert_eq!(
+        place_of(&t.h, &minted.run_token),
+        place_of(&t.h, &child.run_token)
+    );
+    // Both records gone: no first token on a new chain (asked with the
+    // parent's newest token, which keeps the bookmark the child was
+    // spawned at).
+    parent.apply(&again);
+    store.clear_positions(&[scope]).expect("clear");
+    assert_retry_later(&reask(&owner, &parent).await);
+}
+
+/// What a read of the mark and the position may return when it is not one
+/// write's result: anything that does not put the child at the cell's
+/// bookmark is a 503, and no missing record counts as a fresh child.
+#[tokio::test]
+async fn a_torn_or_partial_read_never_counts_as_a_fresh_child() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-tr", "seat-tr", CellPool::Desktop)
+            .await;
+    let (parent, child_id, child) = child_one_step_on(&t, &owner).await;
+    let real = store
+        .inner
+        .run_mark(&scope_of(&child_id), t.h.now())
+        .expect("mark");
+    let pos = real.position.clone().expect("position");
+    let elsewhere = RunPosition {
+        bookmark: [9; 16],
+        ..pos.clone()
+    };
+    for (case, read) in [
+        ("nothing", RunMark::default()),
+        (
+            "a mark, no position",
+            RunMark {
+                high_water: real.high_water,
+                position: None,
+            },
+        ),
+        (
+            "a position at another bookmark",
+            RunMark {
+                high_water: None,
+                position: Some(elsewhere),
+            },
+        ),
+        (
+            "a mark past its position",
+            RunMark {
+                high_water: Some(pos.answered + 1),
+                position: Some(pos.clone()),
+            },
+        ),
+    ] {
+        *store.read_as.lock().expect("lock") = Some(read);
+        let r = reask(&owner, &parent).await;
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{case}: {}",
+            r.body
+        );
+        assert_retry_later(&r);
+    }
+    // The position alone, at the cell's bookmark, is where the child is.
+    *store.read_as.lock().expect("lock") = Some(RunMark {
+        high_water: None,
+        position: Some(pos),
+    });
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let (_, minted) = child_of(&again);
+    assert_eq!(
+        place_of(&t.h, &minted.run_token),
+        place_of(&t.h, &child.run_token)
+    );
+}
+
+/// The store failing to record an answer the cell gave is a retryable 503,
+/// not a 409 that claims another receipt won the step.
+#[tokio::test]
+async fn a_store_write_failure_is_a_retryable_503_not_a_conflict() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-wf", "seat-wf", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    store.fail_writes.store(true, Relaxed);
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(r.body["code"], "unavailable", "{}", r.body);
+    assert!(r.body["retry_after_ms"].as_u64().is_some(), "{}", r.body);
 }
 
 /// When the store cannot say where a child is, a spawn never answers
@@ -6071,21 +6396,9 @@ impl tamma_brain_core::store::IdempotencyStore for FlakyPositions {
 /// and goes through once the store answers again.
 #[tokio::test]
 async fn a_store_failure_never_answers_a_spawn_without_its_token() {
-    let store = Arc::new(FlakyPositions {
-        inner: tamma_brain_core::store::InMemoryIdempotencyStore::new(15 * 60_000),
-        fail: std::sync::atomic::AtomicBool::new(true),
-    });
-    let t = topology_opts(
-        &["desktop-cell-1"],
-        &["saas-cell-1"],
-        None,
-        true,
-        Options {
-            idempotency: Some(store.clone()),
-            ..Options::default()
-        },
-    )
-    .await;
+    let store = ScriptedStore::new();
+    store.fail_marks.store(true, Relaxed);
+    let t = scripted_topology(&store, None).await;
     let owner =
         t.h.client_on("tenant-sf", "seat-sf", CellPool::Desktop)
             .await;
@@ -6105,11 +6418,9 @@ async fn a_store_failure_never_answers_a_spawn_without_its_token() {
     );
 
     // A re-ask of a known child while the store fails: 503, no token.
-    store
-        .fail
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    store.fail_marks.store(false, Relaxed);
     let (parent, child_id, _) = child_one_step_on(&t, &owner).await;
-    store.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    store.fail_marks.store(true, Relaxed);
     let refused = reask(&owner, &parent).await;
     assert_eq!(
         refused.status,
@@ -6125,9 +6436,7 @@ async fn a_store_failure_never_answers_a_spawn_without_its_token() {
     );
     assert!(refused.body.get("run_token").is_none(), "{}", refused.body);
     // Asked again once the store answers: the token where the child is.
-    store
-        .fail
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    store.fail_marks.store(false, Relaxed);
     let again = reask(&owner, &parent).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(
@@ -6385,7 +6694,10 @@ async fn a_reask_of_an_old_token_with_two_children_never_guesses() {
 
 /// A step's `brief_fill` and `after_calls`, and a `tracker_action`'s
 /// `params`, reach the client as the cell sent them (templates unfilled).
-/// One past the cell's own bounds is the cell's fault (`502`).
+/// One the cell's own checker would never make is the cell's fault (`502`):
+/// calls after the turn that are not the last ones after a provider turn,
+/// `after_calls` with `for_each`, and a template that is not one (no
+/// placeholder, a stray brace, over the cap in UTF-16 units).
 #[tokio::test]
 async fn calls_and_fill_reach_the_client_within_bounds() {
     let f = contract_fixture();
@@ -6393,18 +6705,7 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     let owner =
         t.h.client_on("tenant-cf", "seat-cf", CellPool::Desktop)
             .await;
-    let with_params = f["exact_calls"]
-        .as_array()
-        .expect("calls")
-        .iter()
-        .find(|c| c["params"].is_object())
-        .expect("params")
-        .clone();
-    let good = {
-        let mut s = f["steps"][0].clone();
-        s["exact_calls"] = json!([f["exact_calls"][0], with_params]);
-        s
-    };
+    let good = fixture_where(&f, "steps", "after_calls");
     let (owner, t) = (&owner, &t);
     let send = |step: Value| async move {
         let step: tamma_brain_protocol::internal::InternalStep =
@@ -6421,64 +6722,154 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     let body = &r.body["decision"]["body"];
     assert_eq!(body["brief_fill"], good["brief_fill"]);
     assert_eq!(body["after_calls"], good["after_calls"]);
-    assert_eq!(body["exact_calls"][1], with_params);
+    assert_eq!(body["exact_calls"], good["exact_calls"]);
+    // A list param takes `{fill}` entries.
+    assert!(body["exact_calls"][2]["params"]["labels"][1]["fill"].is_string());
 
+    // At the cell's caps, counted in UTF-16 units as the cell counts them,
+    // and with any character the cell's template check lets through.
+    let emoji = "\u{1F600}"; // two UTF-16 units
+    let at_cap = |cap: usize| {
+        format!(
+            "{{plan.files}}{}{}",
+            emoji.repeat((cap - 12) / 2),
+            "x".repeat((cap - 12) % 2)
+        )
+    };
+    let passing: Vec<(&str, Edit)> = vec![
+        (
+            "brief at the cap",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": at_cap(4000)})),
+        ),
+        (
+            "form feed",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "Ship {plan.files}\u{c} now.\n\tDone."})),
+        ),
+        (
+            "input and dotted stage",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "{input.size} {plan.v2.files}"})),
+        ),
+        ("one call after", Box::new(|s| s["after_calls"] = json!(1))),
+        (
+            "a list of fills",
+            Box::new(|s| {
+                s["exact_calls"][2]["params"] =
+                    json!({"labels": [{"fill": "{input.label}"}, {"fill": "{triage.kind}"}]})
+            }),
+        ),
+    ];
+    for (what, edit) in passing {
+        let mut s = good.clone();
+        edit(&mut s);
+        let r = send(s.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["brief_fill"], s["brief_fill"],
+            "{what}"
+        );
+    }
+
+    let over_cap = format!("{{plan.files}}x{}", emoji.repeat(1994));
+    assert!(over_cap.chars().count() < 4000 && over_cap.encode_utf16().count() == 4001);
     let edits: Vec<(&str, Edit)> = vec![
         ("after_calls 0", Box::new(|s| s["after_calls"] = json!(0))),
         ("after_calls 5", Box::new(|s| s["after_calls"] = json!(5))),
         (
             "after_calls past the calls",
+            Box::new(|s| s["after_calls"] = json!(4)),
+        ),
+        (
+            "a provider turn after the turn",
             Box::new(|s| s["after_calls"] = json!(3)),
+        ),
+        (
+            "no provider turn before the calls",
+            Box::new(|s| {
+                let calls = s["exact_calls"].as_array().expect("calls")[1..].to_vec();
+                s["exact_calls"] = Value::Array(calls);
+            }),
+        ),
+        (
+            "only a provider turn",
+            Box::new(|s| {
+                s["exact_calls"] = json!([s["exact_calls"][0]]);
+                s["after_calls"] = json!(1);
+            }),
+        ),
+        (
+            "an mcp_tool after the turn",
+            Box::new(|s| {
+                s["exact_calls"][2] =
+                    json!({"type": "mcp_tool", "server": "s", "tool": "t", "args_schema_ref": "r"})
+            }),
+        ),
+        (
+            "with for_each",
+            Box::new(|s| {
+                s["for_each"] = json!({"from_stage": "find", "max": 3, "mode": "sequential", "on_error": "stop"})
+            }),
         ),
         (
             "empty brief_fill",
             Box::new(|s| s["brief_fill"] = json!({"fill": ""})),
         ),
         (
-            "long brief_fill",
-            Box::new(|s| s["brief_fill"] = json!({"fill": "x".repeat(4001)})),
+            "plain text brief_fill",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "Ship it."})),
         ),
         (
-            "params name",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"a b": true})),
+            "long brief_fill",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": over_cap.clone()})),
         ),
+    ];
+    let mut edits = edits;
+    for bad in [
+        "{plan.files",
+        "plan.files}",
+        "{plan}",
+        "{.files}",
+        "{plan.Files}",
+        "{plan.files}}",
+        "{{plan.files}}",
+        "{plan.a b}",
+    ] {
+        edits.push((
+            "malformed placeholder",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": format!("Ship {bad} now.")})),
+        ));
+    }
+    let params: Vec<(&str, Value)> = vec![
+        ("params name", json!({"a b": true})),
         (
             "params object without fill",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": {"text": "x"}})),
+            json!({"labels": {"text": "x"}}),
+        ),
+        (
+            "params fill without placeholder",
+            json!({"labels": [{"fill": "tamma:docs"}]}),
         ),
         (
             "params long fill",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] = json!({"labels": {"fill": "x".repeat(4001)}})
-            }),
+            json!({"labels": {"fill": format!("{{input.x}}{}", "x".repeat(3992))}}),
         ),
         (
             "params list too long",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] =
-                    json!({"labels": (0..17).map(|i| format!("l{i}")).collect::<Vec<_>>()})
-            }),
+            json!({"labels": (0..17).map(|i| format!("l{i}")).collect::<Vec<_>>()}),
         ),
-        (
-            "params empty list",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": []})),
-        ),
-        (
-            "params number",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": 3})),
-        ),
-        (
-            "params nested list",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": [["x"]]})),
-        ),
+        ("params empty list", json!({"labels": []})),
+        ("params number", json!({"labels": 3})),
+        ("params nested list", json!({"labels": [["x"]]})),
         (
             "params too many",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] =
-                    Value::Object((0..9).map(|i| (format!("p{i}"), json!(true))).collect())
-            }),
+            Value::Object((0..9).map(|i| (format!("p{i}"), json!(true))).collect()),
         ),
     ];
+    for (what, p) in params {
+        edits.push((
+            what,
+            Box::new(move |s| s["exact_calls"][2]["params"] = p.clone()),
+        ));
+    }
     for (what, edit) in edits {
         let mut s = good.clone();
         edit(&mut s);
@@ -6524,18 +6915,49 @@ async fn filled_wait_fields_reach_the_client_on_the_wait_and_active() {
     assert_eq!(active.status, StatusCode::OK, "{}", active.body);
     let runs = active.body["runs"].as_array().expect("runs");
     assert_eq!(runs.len(), 1, "{}", active.body);
-    for key in ["question_fill", "questions_from", "reads_stages"] {
+    for key in [
+        "question_fill",
+        "questions_from",
+        "reads_stages",
+        "answer_stays_local",
+    ] {
         assert_eq!(next.body["decision"]["body"][key], example[key], "{key}");
         assert_eq!(runs[0]["wait"][key], example[key], "active {key}");
     }
+
+    // At the cap in UTF-16 units, the cell's count: 1000 passes.
+    let emoji = "\u{1F600}";
+    let started = start("thread-cap").await;
+    let mut cur = Cursor::from_start(&started);
+    let mut w = example.clone();
+    w["question_fill"] = json!({"fill": format!("{{plan.files}}xx{}", emoji.repeat(493))});
+    let wait: tamma_brain_protocol::internal::InternalAwaitHuman =
+        serde_json::from_value(w.clone()).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    assert_eq!(
+        next.body["decision"]["body"]["question_fill"],
+        w["question_fill"]
+    );
 
     for (what, key, bad) in [
         (
             "long question_fill",
             "question_fill",
-            json!({"fill": "x".repeat(1001)}),
+            json!({"fill": format!("{{plan.files}}xxx{}", emoji.repeat(493))}),
         ),
         ("empty question_fill", "question_fill", json!({"fill": " "})),
+        (
+            "plain question_fill",
+            "question_fill",
+            json!({"fill": "Tidy the files?"}),
+        ),
+        (
+            "stray brace in question_fill",
+            "question_fill",
+            json!({"fill": "Tidy {plan.files} {files?"}),
+        ),
         (
             "questions_from stage",
             "questions_from",
@@ -6803,14 +7225,82 @@ async fn not_delivered_says_when_the_undo_failed() {
 }
 
 /// A refused delivery in a child flow ends the flow above it as
-/// `not_delivered` (Tamma #803): the child's `not_delivered` proof counts
-/// as `completed` at fan-in, and the parent's `not_delivered` reaches the
-/// client as the cell sent it, never as an escalation.
+/// `not_delivered` (Tamma #803), through a real fan-in: nothing is scripted.
+/// The child's `not_delivered` (with `undo_failed` or without) is sealed so
+/// its proof says `escalated`, which is how the cell classes such a child
+/// (`SubFlowResultOf`): a `completed` claim for it is refused by the gateway
+/// (it would be the cell's `409 child_outcome_mismatch`), an `escalated`
+/// one reaches the cell, and the parent ends `not_delivered`, carrying
+/// `undo_failed` when the child's undo failed.
 #[tokio::test]
 async fn a_refusal_in_a_child_ends_the_parent_not_delivered() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-cn", "seat-cn", CellPool::Desktop)
+            .await;
+    for undo_failed in [false, true] {
+        let parent = owner
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
+        let mut pcur = Cursor::from_start(&parent);
+        let (kind, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+        let (child_id, mut ccur) = child_of(&spawn);
+        let mut refused = receipt(&["test_report"]);
+        refused["action_key"] = json!("push");
+        refused["action_outcome"] = json!("denied");
+        if undo_failed {
+            refused["notes"] = json!("undo_failed");
+        }
+        let (kind, done) = ccur.step(&owner, refused).await;
+        assert_eq!(kind, "complete", "{}", done.body);
+        let summary = &done.body["decision"]["body"];
+        assert_eq!(summary["outcome"], "not_delivered", "{}", done.body);
+        assert_eq!(
+            summary.get("reason_code").is_some(),
+            undo_failed,
+            "{}",
+            done.body
+        );
+        let proof = &done.body["run_token"];
+        let fan_in_as = |outcome: &'static str| {
+            let mut r = receipt(&[]);
+            r["child_summaries"] = json!([{
+                "child_run_id": child_id,
+                "outcome": outcome,
+                "completion_proof": proof,
+            }]);
+            owner.next(&pcur.run_token, pcur.step_seq, &pcur.stage, r)
+        };
+        let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+        let wrong = fan_in_as("completed").await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+        let end = fan_in_as("escalated").await;
+        assert_eq!(end.status, StatusCode::OK, "{}", end.body);
+        assert_eq!(end.body["decision"]["kind"], "complete", "{}", end.body);
+        let summary = &end.body["decision"]["body"];
+        assert_eq!(summary["outcome"], "not_delivered", "{}", end.body);
+        if undo_failed {
+            assert_eq!(summary["reason_code"], "undo_failed", "{}", end.body);
+        } else {
+            assert!(summary.get("reason_code").is_none(), "{}", end.body);
+        }
+    }
+}
+
+/// A child that completes still fans in as `completed`, and one that the
+/// cell ended otherwise but a client claims completed is the cell's
+/// `409 child_outcome_mismatch` (the mock cell keeps the cell's rule).
+#[tokio::test]
+async fn the_mock_cell_keeps_the_cells_fan_in_outcome_rule() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fr", "seat-fr", CellPool::Desktop)
             .await;
     let parent = owner
         .post(
@@ -6818,24 +7308,14 @@ async fn a_refusal_in_a_child_ends_the_parent_not_delivered() {
             json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
         )
         .await;
-    assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
     let mut pcur = Cursor::from_start(&parent);
-    let (kind, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (_, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
     let (child_id, mut ccur) = child_of(&spawn);
-    t.desktop[0].next_step_with(InternalCellDecision::NotDelivered(None));
     let (kind, done) = ccur.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
-    assert_eq!(done.body["decision"]["body"]["outcome"], "not_delivered");
-    t.desktop[0].next_step_with(InternalCellDecision::NotDelivered(None));
     let end = fan_in(&owner, &pcur, &child_id, &done.body["run_token"]).await;
     assert_eq!(end.status, StatusCode::OK, "{}", end.body);
-    assert_eq!(end.body["decision"]["kind"], "complete", "{}", end.body);
-    assert_eq!(
-        end.body["decision"]["body"]["outcome"], "not_delivered",
-        "{}",
-        end.body
-    );
+    assert_eq!(end.body["decision"]["body"]["outcome"], "succeeded");
 }
 
 /// A start that declares `calls_and_fill` in the header passes it to the

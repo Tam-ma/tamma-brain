@@ -125,12 +125,12 @@
     },
     {
       "type": "tracker_action",
-      "action": "write_labels",
+      "action": "labels.write",
       "params": {
         "labels": [
-          "sample-label",
+          "tamma:docs",
           {
-            "fill": "{triage.label}"
+            "fill": "{input.label}"
           }
         ]
       }
@@ -280,7 +280,6 @@
         "match": "draft",
         "sha256": "abababababababababababababababababababababababababababababababab"
       },
-      "after_calls": 1,
       "seats": [
         "reviewer",
         "tester",
@@ -551,6 +550,48 @@
       "hash": {
         "lock": "draft"
       }
+    },
+    {
+      "stage_id": "ship",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "Ship the sample widget.",
+      "brief_fill": {
+        "fill": "Ship the sample widget in {plan.files} files."
+      },
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read",
+            "edit"
+          ]
+        },
+        {
+          "type": "git_action",
+          "action_key": "commit"
+        },
+        {
+          "type": "tracker_action",
+          "action": "labels.write",
+          "params": {
+            "labels": [
+              "tamma:docs",
+              {
+                "fill": "{input.label}"
+              }
+            ]
+          }
+        }
+      ],
+      "max_retries": 0,
+      "reads_stages": [
+        "plan"
+      ],
+      "after_calls": 2
     },
     {
       "stage_id": "panel",
@@ -1043,7 +1084,8 @@
             "id": "no",
             "label": "Leave them"
           }
-        ]
+        ],
+        "answer_stays_local": true
       }
     ],
     "answer_not_shown": {

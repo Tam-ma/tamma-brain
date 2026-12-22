@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{seat_key, DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, RunMark, RunPosition, StoreUnavailable},
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, StoreUnavailable},
     util::ct_eq,
     CoreError, CoreResult,
 };
@@ -186,7 +186,7 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
-        _position: Option<&RunPosition>,
+        _position: PositionWrite<'_>,
         now_ms: u64,
     ) -> IdemOutcome {
         let k = idem_key_string(&key);
@@ -231,15 +231,19 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         }
     }
 
-    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
+    fn high_water(&self, scope: &[u8; 16], _now_ms: u64) -> Option<u32> {
         self.store.hwm_get(&hex::encode(scope))
     }
 
-    fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+    fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable> {
         Ok(RunMark {
-            high_water: self.high_water(scope),
+            high_water: self.high_water(scope, now_ms),
             position: None,
         })
+    }
+
+    fn clear_positions(&self, _scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
+        Ok(())
     }
 
     fn purge_expired(&self, _now_ms: u64) -> usize {

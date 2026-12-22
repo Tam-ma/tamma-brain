@@ -153,6 +153,12 @@ pub struct RunClaims {
     /// [`RunClaims::pending_children`], in the same order. Empty in tokens
     /// from before v7, whose children are named by run id only.
     pub pending_child_instances: Vec<String>,
+    /// Elsa cell runs: [`crate::store::bookmark_tag`] of the bookmark each
+    /// of [`RunClaims::pending_children`] was spawned at, in the same order
+    /// (all zeros when the gateway never saw one). A re-ask mints a child's
+    /// first token only while the cell still reports that bookmark. Present
+    /// exactly when `pending_child_instances` is.
+    pub pending_child_spawns: Vec<[u8; 16]>,
     pub run_started_ms: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -223,6 +229,7 @@ impl RunClaims {
     pub fn clear_pending_children(&mut self) {
         self.pending_children.clear();
         self.pending_child_instances.clear();
+        self.pending_child_spawns.clear();
     }
 }
 
@@ -503,6 +510,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     // another child's instance.
     let needs_v7 = !c.pending_child_instances.is_empty()
         && c.pending_child_instances.len() == c.pending_children.len()
+        && c.pending_child_spawns.len() == c.pending_children.len()
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
     let needs_v6 = c.tracks_ran && !needs_v7;
     let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6 || needs_v7;
@@ -573,6 +581,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             w.u8(c.pending_child_instances.len() as u8);
             for i in &c.pending_child_instances {
                 w.str(i);
+            }
+            for t in &c.pending_child_spawns {
+                w.0.extend_from_slice(t);
             }
         }
     }
@@ -730,6 +741,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         ran_stages = r.u64()?;
     }
     let mut pending_child_instances = Vec::new();
+    let mut pending_child_spawns = Vec::new();
     if version == PLAINTEXT_VERSION_V7 {
         let n = r.u8()? as usize;
         if n == 0 || n != pending_children.len() {
@@ -737,6 +749,9 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         }
         for _ in 0..n {
             pending_child_instances.push(r.string()?);
+        }
+        for _ in 0..n {
+            pending_child_spawns.push(r.take(16)?.try_into().ok()?);
         }
     }
     if !r.0.is_empty() {
@@ -761,6 +776,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         depth,
         pending_children,
         pending_child_instances,
+        pending_child_spawns,
         run_started_ms,
         issued_at_ms,
         expires_at_ms,
@@ -806,6 +822,7 @@ mod tests {
             depth: 1,
             pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
             pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now,
             issued_at_ms: now,
             expires_at_ms: now + 60_000,
@@ -935,6 +952,7 @@ mod tests {
     fn v7_keeps_the_instance_of_each_pending_child() {
         let mut c = claims(1_000);
         c.pending_child_instances = vec!["elsa-child-a".into(), "elsa-child-b".into()];
+        c.pending_child_spawns = vec![[0xa1; 16], [0xb2; 16]];
         let bytes = encode_claims(&c);
         assert_eq!(bytes[0], PLAINTEXT_VERSION_V7);
         assert_eq!(decode_claims(&bytes), Some(c.clone()));
@@ -948,13 +966,21 @@ mod tests {
         assert_eq!(decode_claims(&bytes), Some(c.clone()));
         // A count that does not match the children is refused.
         let mut bad = bytes.clone();
-        // The count, then two ids of 2 + 12 bytes each.
-        let n_at = bad.len() - 2 * (2 + 12) - 1;
+        // The count, two ids of 2 + 12 bytes each, then two tags.
+        let n_at = bad.len() - 2 * (2 + 12) - 2 * 16 - 1;
         assert_eq!(bad[n_at], 2);
         bad[n_at] = 1;
         assert!(decode_claims(&bad).is_none());
+        // Cut short in the tags: refused.
+        assert!(decode_claims(&bytes[..bytes.len() - 1]).is_none());
+        // Tags that do not match the children: never sealed as v7.
+        let mut short = c.clone();
+        short.pending_child_spawns.pop();
+        let back = decode_claims(&encode_claims(&short)).expect("decode");
+        assert!(back.pending_child_instances.is_empty() && back.pending_child_spawns.is_empty());
         // No map: not v7, and an old token decodes with an empty map.
         c.pending_child_instances.clear();
+        c.pending_child_spawns.clear();
         let bytes = encode_claims(&c);
         assert_eq!(bytes[0], PLAINTEXT_VERSION_V6);
         assert_eq!(decode_claims(&bytes), Some(c.clone()));
@@ -965,6 +991,7 @@ mod tests {
         let mut cleared = c.clone();
         cleared.clear_pending_children();
         assert!(cleared.pending_children.is_empty() && cleared.pending_child_instances.is_empty());
+        assert!(cleared.pending_child_spawns.is_empty());
     }
 
     /// v7 is sealed only for a parent whose pending children it can name by
@@ -997,6 +1024,8 @@ mod tests {
         assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V6);
         // Only a full map makes it v7.
         legacy.pending_child_instances = vec!["elsa-a".into(), "elsa-b".into()];
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V6);
+        legacy.pending_child_spawns = vec![[1; 16], [2; 16]];
         assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V7);
     }
 

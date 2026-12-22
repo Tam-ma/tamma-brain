@@ -655,6 +655,13 @@
             "null"
           ]
         },
+        "answer_stays_local": {
+          "description": "Tamma #803: Desktop keeps free-text answers on the computer and sends only the choice. The cell sets it on a wait with `questions_from`; left out when not set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assumed": {
           "type": [
             "boolean",
@@ -804,7 +811,6 @@
           "description": "Verified change finished without delivery (all delivery actions denied, or one refused in a child flow, Tamma #803). The body only when the undo after a refusal failed; none otherwise.",
           "type": "object",
           "required": [
-            "body",
             "kind"
           ],
           "properties": {

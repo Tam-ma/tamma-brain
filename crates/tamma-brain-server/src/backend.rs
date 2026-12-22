@@ -19,7 +19,7 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
-    store::IdempotencyStore,
+    store::{bookmark_tag, IdempotencyStore},
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
@@ -688,6 +688,7 @@ fn public_run(
                 question_fill: w.question_fill,
                 questions_from: w.questions_from,
                 reads_stages: w.reads_stages,
+                answer_stays_local: w.answer_stays_local,
             })
         }
         _ => None,
@@ -767,11 +768,44 @@ fn text_ok(s: &str, max: usize) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
-/// A template the client fills (Tamma #803): not blank, at most `max`
-/// chars before filling (the cell's own caps), newlines and tabs allowed.
-/// Its placeholders the cell checked when the flow loaded.
+/// A template the client fills, checked as the cell checks it (Tamma #803
+/// `ValidateTemplate`): at most `max` UTF-16 units before filling, and at
+/// least one `{stage.field}` or `{input.field}` placeholder with no stray
+/// brace left over. The stage part may hold dots; the field is a result
+/// name. The cell has no control-character rule, so neither does this.
 fn fill_ok(t: &tamma_brain_protocol::FillTemplate, max: usize) -> bool {
-    !t.fill.trim().is_empty() && text_ok(&t.fill, max)
+    t.fill.encode_utf16().count() <= max && placeholders_ok(&t.fill)
+}
+
+/// The cell's placeholder read (`\{([^{}]*)\}`, then no brace may remain):
+/// true when there is at least one placeholder and every one is valid.
+fn placeholders_ok(s: &str) -> bool {
+    let mut found = 0usize;
+    let mut rest = s;
+    loop {
+        let Some(open) = rest.find(['{', '}']) else {
+            return found > 0;
+        };
+        if rest.as_bytes()[open] == b'}' {
+            return false;
+        }
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(['{', '}']) else {
+            return false;
+        };
+        if after.as_bytes()[close] == b'{' {
+            return false;
+        }
+        let inner = &after[..close];
+        let ok = inner.rfind('.').is_some_and(|dot| {
+            dot > 0 && tamma_brain_protocol::receipt_result_ok(&inner[dot + 1..])
+        });
+        if !ok {
+            return false;
+        }
+        found += 1;
+        rest = &after[close + 1..];
+    }
 }
 
 /// Most params one call names. The activity catalog's keys take two at
@@ -1086,6 +1120,34 @@ fn seats_in_bounds(step: &InternalStep) -> bool {
     }
 }
 
+/// Tamma #803: the last 1 to 4 calls run after the model's turn, so a
+/// provider turn comes before them, each is an action the cell lets run
+/// after (`CatalogCalls`), and a fan-out step has none.
+fn after_calls_ok(step: &InternalStep, n: u8) -> bool {
+    let n = usize::from(n);
+    let calls = &step.exact_calls;
+    if !(1..=tamma_brain_protocol::MAX_AFTER_CALLS).contains(&n)
+        || n >= calls.len()
+        || step.extras.for_each.is_some()
+    {
+        return false;
+    }
+    let (before, after) = calls.split_at(calls.len() - n);
+    before
+        .iter()
+        .any(|c| matches!(c, ExactCall::ProviderTurn { .. }))
+        && after.iter().all(|c| {
+            matches!(
+                c,
+                ExactCall::VerifyGate { .. }
+                    | ExactCall::GitAction { .. }
+                    | ExactCall::TrackerAction { .. }
+                    | ExactCall::HygieneAction { .. }
+                    | ExactCall::ProjectProbe { .. }
+            )
+        })
+}
+
 fn validate_step(step: &InternalStep) -> CoreResult<()> {
     let ok = is_valid_id(&step.stage_id)
         && step.brief.chars().count() <= MAX_BRIEF_CHARS
@@ -1097,11 +1159,10 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
         && step.exact_calls.len() <= L::MAX_EXACT_CALLS
         && step.exact_calls.iter().all(call_in_bounds)
         && extras_in_bounds(&step.extras)
-        // Tamma #803: 1 to 4 of the step's own calls come after its turn.
-        && step.extras.after_calls.map_or(true, |n| {
-            (1..=tamma_brain_protocol::MAX_AFTER_CALLS).contains(&usize::from(n))
-                && usize::from(n) <= step.exact_calls.len()
-        })
+        && step
+            .extras
+            .after_calls
+            .map_or(true, |n| after_calls_ok(step, n))
         && seats_in_bounds(step)
         && step.max_retries <= MAX_STEP_RETRIES
         && step.output_schema.as_deref().map_or(true, is_valid_id)
@@ -1651,6 +1712,7 @@ impl ElsaCellBackend {
                     question_fill: wait.question_fill,
                     questions_from: wait.questions_from,
                     reads_stages: wait.reads_stages,
+                    answer_stays_local: wait.answer_stays_local,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -1712,7 +1774,15 @@ impl ElsaCellBackend {
                     // Tamma #803: only when the undo after a refusal failed.
                     reason_code: body.map(|b| b.reason_code),
                 };
-                self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
+                // The cell counts a child's not_delivered as not completed
+                // (`SubFlowResultOf`), so its proof says escalated and the
+                // parent's fan-in claims it so; a root run reads completed.
+                let flag = if next.parent_run_id.is_some() {
+                    FLAG_ESCALATED
+                } else {
+                    FLAG_COMPLETED
+                };
+                self.terminal(next, flag, Decision::Complete(summary), now_ms)
             }
             InternalCellDecision::Escalate(e) => {
                 let d = Decision::Escalate(EscalationDirective {
@@ -1831,6 +1901,13 @@ impl ElsaCellBackend {
             return Err(upstream("cell returned an invalid fan-out"));
         }
         let id_of = |inst: &str| ids.named.iter().find(|(i, _)| i == inst).map(|(_, id)| *id);
+        // The bookmark each child the parent already waits for was spawned
+        // at (v7 only), and the one each new child is spawned at now.
+        let spawned_at = |id: &Uuid| {
+            let at = parent.pending_children.iter().position(|p| p == id)?;
+            parent.pending_child_spawns.get(at).copied()
+        };
+        let mut new_spawns: Vec<(Uuid, [u8; 16])> = Vec::new();
         let mut out = Vec::with_capacity(children.len());
         let mut watermark_ids = Vec::with_capacity(children.len());
         for ch in children {
@@ -1839,6 +1916,7 @@ impl ElsaCellBackend {
             let Some(child_id) = id_of(&ch.elsa_instance_id) else {
                 continue;
             };
+            let here = bookmark_tag(&ch.bookmark_token);
             // Parent → child routing: same pool, same pinned cell.
             let mut child = RunClaims {
                 run_id: child_id,
@@ -1859,6 +1937,7 @@ impl ElsaCellBackend {
                 depth,
                 pending_children: Vec::new(),
                 pending_child_instances: Vec::new(),
+                pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
                 expires_at_ms: 0,
@@ -1878,9 +1957,12 @@ impl ElsaCellBackend {
                 tracks_ran: false,
             };
             // A child the parent already waits for may have gone on since
-            // its first token: its token is minted where it is.
+            // its first token: its token is minted where it is, or not at
+            // all. A new child is never looked up.
             if parent.pending_children.contains(&child_id) {
-                self.at_position(&mut child, now_ms)?;
+                self.at_position(&mut child, here, spawned_at(&child_id), now_ms)?;
+            } else {
+                new_spawns.push((child_id, here));
             }
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
@@ -1897,6 +1979,17 @@ impl ElsaCellBackend {
             });
         }
         let public_states = child_states.and_then(|s| public_child_states(s, id_of));
+        // Kept for each child, known or new; all zeros where the gateway
+        // never saw it at its first step (it never gets a first token).
+        parent.pending_child_spawns = ids
+            .pending
+            .iter()
+            .map(|(_, id)| {
+                spawned_at(id)
+                    .or_else(|| new_spawns.iter().find(|(n, _)| n == id).map(|(_, t)| *t))
+                    .unwrap_or([0; 16])
+            })
+            .collect();
         parent.pending_children = ids.pending.iter().map(|(_, id)| *id).collect();
         // The map only when every child is in it; a token with any child
         // known by id alone is sealed as before (no v7).
@@ -1932,14 +2025,27 @@ impl ElsaCellBackend {
         })
     }
 
-    /// Puts `child` (a fresh token at the cell's current step) where the
-    /// child run stands: after its high-water mark, with its receipt chain
-    /// and its count, as kept with the mark when its last step was answered.
-    /// A child never answered keeps its first position. When the store
-    /// cannot say, or what it keeps does not follow the mark, nothing is
-    /// answered: `503`, retry later. A token that could not be used is never
-    /// handed out, and an answer is never given without it.
-    fn at_position(&self, child: &mut RunClaims, now_ms: u64) -> CoreResult<()> {
+    /// Puts `child`, a fresh token at the cell's current step (bookmark
+    /// tag `here`), where the child run stands, or refuses with a retryable
+    /// `503`; an answer is never given without the child's token, and never
+    /// with one the child could not use.
+    ///
+    /// * A position kept at this very bookmark: the token goes on from it
+    ///   (the step after it, its receipt chain, its count), if the mark, while
+    ///   it lives, is the step that position followed.
+    /// * Nothing kept at all, and the cell still at the bookmark the child was
+    ///   spawned at (`spawned`, from the parent's token): it never advanced,
+    ///   so it gets its first token again.
+    /// * Anything else is a step in flight, a write not yet made or lost, or
+    ///   records gone with the child advanced: `503`. A missing record never
+    ///   counts as a fresh child.
+    fn at_position(
+        &self,
+        child: &mut RunClaims,
+        here: [u8; 16],
+        spawned: Option<[u8; 16]>,
+        now_ms: u64,
+    ) -> CoreResult<()> {
         let unavailable = || CoreError::StoreUnavailable {
             retry_after_ms: STORE_RETRY_MS,
         };
@@ -1948,16 +2054,22 @@ impl ElsaCellBackend {
             .run_mark(child.run_id.as_bytes(), now_ms)
             .map_err(|_| unavailable())?;
         match (mark.high_water, mark.position) {
-            (None, _) => Ok(()),
-            (Some(h), Some(p)) if p.answered == h && p.step_seq > h => {
+            (h, Some(p))
+                if p.bookmark == here
+                    && p.step_seq > p.answered
+                    && h.map_or(true, |h| h == p.answered) =>
+            {
                 child.step_seq = p.step_seq;
                 child.prev_receipt_hash = p.prev_receipt_hash;
                 child.total_steps = p.total_steps;
                 child.run_started_ms = p.run_started_ms;
                 Ok(())
             }
+            (None, None) if spawned.is_some_and(|s| s == here && s != [0; 16]) => Ok(()),
             _ => {
-                tracing::warn!("child run has a high-water mark without its position");
+                tracing::info!(
+                    "re-ask of a child whose position does not match the cell's bookmark"
+                );
                 Err(unavailable())
             }
         }
@@ -2049,6 +2161,7 @@ impl ElsaCellBackend {
             depth: 0,
             pending_children: Vec::new(),
             pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
             expires_at_ms: 0,
