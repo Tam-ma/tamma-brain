@@ -130,17 +130,6 @@
           "memoryReference": {
             "id": "state"
           }
-        },
-        "waitTimeoutSeconds": {
-          "typeName": "Int32",
-          "expression": {
-            "type": "Variable",
-            "value": {
-              "id": "waitTimeoutSeconds",
-              "name": "waitTimeoutSeconds",
-              "typeName": "Int32"
-            }
-          }
         }
       },
       {

@@ -60,7 +60,10 @@ def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True):
         for p in CATALOG[t]["inputs"]:
             v = variable_of(t, p["name"])
             if p["name"] in literals.get(name, {}): o[p["name"]] = lit(p["type"], literals[name][p["name"]])
-            elif v in variables: o[p["name"]] = invar(p["type"], v)
+            # Init runs first: a variable it read could only be a later activity's output.
+            # Its inputs are literals or the activity's own defaults; a bounded one
+            # (BrainSafetyBounds) that is not a literal makes the cell skip the file.
+            elif name != "Init" and v in variables: o[p["name"]] = invar(p["type"], v)
         return o
     conns = [conn("Init", "Prepare")]
     for port in CATALOG[B + "PrepareStepActivity"]["outcomes"]:

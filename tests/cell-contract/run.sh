@@ -162,6 +162,30 @@ fi
 # S2 multi-cell check: start BOTH cells per pool concurrently against the shared pool DBs.
 "${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
 
+# A cell skips a store version that breaks one of its rules (schema, safety floors,
+# engine...), and every run that needs it then fails later with a 503. Every flow in
+# the store is one the test runs, so a skip fails the run here, with the cell's line.
+if [[ -n "$STORE_DIR" ]]; then
+  skipped=0
+  for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
+    # The cell reads the store once it is up: wait for the index it took.
+    for _ in $(seq 1 60); do
+      "${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index .* in use' && break
+      sleep 1
+    done
+    if ! "${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index .* in use'; then
+      echo "::error::$cell did not take the contract store's index within 60s" >&2
+      skipped=1
+    fi
+    if lines="$("${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped')"; then
+      echo "::error::$cell skipped a flow of the contract store:" >&2
+      echo "$lines" >&2
+      skipped=1
+    fi
+  done
+  [[ "$skipped" == 0 ]] || exit 1
+fi
+
 export DESKTOP_CELL_URL="http://$("${dc[@]}" port desktop-cell-1 8080)"
 export DESKTOP_CELL_2_URL="http://$("${dc[@]}" port desktop-cell-2 8080)"
 export SAAS_CELL_URL="http://$("${dc[@]}" port saas-cell-1 8080)"
