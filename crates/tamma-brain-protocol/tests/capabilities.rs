@@ -174,3 +174,45 @@ fn stage_prompts_is_negotiable_in_the_header_and_the_body() {
     merge_header_capabilities_all(&mut merged, ["stage_prompts"]).expect("merge");
     assert_eq!(merged.capabilities, Some(vec!["stage_prompts".to_string()]));
 }
+
+/// Tamma engine 14: Desktop declares `data_calls` in the header too, after
+/// the older ones. The token is within the capability bounds, and in the
+/// body it passes as any other.
+#[test]
+fn data_calls_is_negotiable_in_the_header_and_the_body() {
+    use tamma_brain_protocol::{
+        check_capabilities, limits, CAPABILITY_CALLS_AND_FILL, CAPABILITY_DATA_CALLS,
+        CAPABILITY_STAGE_PROMPTS,
+    };
+    assert_eq!(CAPABILITY_DATA_CALLS, "data_calls");
+    assert!(CAPABILITY_DATA_CALLS.chars().count() <= limits::MAX_CAPABILITY_CHARS);
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["data_calls, stage_prompts, calls_and_fill"])
+        .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_CALLS_AND_FILL.to_string(),
+            CAPABILITY_STAGE_PROMPTS.to_string(),
+            CAPABILITY_DATA_CALLS.to_string(),
+        ])
+    );
+    assert!(client_declares(
+        req.capabilities.as_deref(),
+        CAPABILITY_DATA_CALLS
+    ));
+    // Every header capability at once stays within the header's bounds.
+    let mut req = request(None);
+    merge_header_capabilities_all(
+        &mut req,
+        ["optional_max_turns, reads_stages, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls"],
+    )
+    .expect("merge all");
+    assert_eq!(req.capabilities.as_ref().map(Vec::len), Some(8));
+    // In the body, kept as sent.
+    let req = request(Some(vec!["data_calls".into()]));
+    check_capabilities(&req).expect("body");
+    let mut merged = req.clone();
+    merge_header_capabilities_all(&mut merged, ["data_calls"]).expect("merge");
+    assert_eq!(merged.capabilities, Some(vec!["data_calls".to_string()]));
+}

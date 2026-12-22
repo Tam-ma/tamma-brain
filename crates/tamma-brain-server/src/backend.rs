@@ -1174,8 +1174,9 @@ const MAX_CALL_PARAMS: usize = 8;
 
 /// A call's `params` as the cell's checker makes them (`ValidateParam`):
 /// each name an id; each value a bool, a literal text ([`param_text_ok`]),
-/// a fill, or a list of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`]
-/// texts or fills.
+/// a fill, a list of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`]
+/// texts or fills, or (Tamma engine 14) a `from` ([`data_from_ok`]), never
+/// inside a list.
 /// Which names and values a key takes is the activity catalog's: data the
 /// cell checks, never coded here.
 fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
@@ -1192,6 +1193,14 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
         })
     };
     let one = |v: &Value| v.as_str().is_some_and(param_text_ok) || fill(v);
+    let from = |v: &Value| {
+        v.as_object().is_some_and(|o| {
+            o.len() == 1
+                && o.get("from")
+                    .and_then(Value::as_str)
+                    .is_some_and(data_from_ok)
+        })
+    };
     params.len() <= MAX_CALL_PARAMS
         && params.iter().all(|(name, v)| {
             receipt_result_ok(name)
@@ -1201,9 +1210,22 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
                         (1..=tamma_brain_protocol::MAX_CALL_LIST_VALUES).contains(&list.len())
                             && list.iter().all(one)
                     }
-                    other => one(other),
+                    other => one(other) || from(other),
                 }
         })
+}
+
+/// A `{"from": "<stage_id>.<field>"}` path (Tamma engine 14): the list at
+/// `field` of an earlier stage's reply, which only the client has. Split at
+/// the last dot, as the cell's `CatalogPlaceholders.Split` and
+/// [`placeholders_ok`] do: the stage is a stage id ([`is_valid_id`], which
+/// may hold dots, as a `reads_stages` entry may), the field a result name
+/// ([`receipt_result_ok`], which never does). Neither side may be empty.
+/// The cell checks that the stage is one the step reads; the gateway only
+/// bounds the path and never logs it.
+fn data_from_ok(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(stage, field)| is_valid_id(stage) && receipt_result_ok(field))
 }
 
 fn wait_ok(ms: Option<u64>) -> bool {
@@ -1817,6 +1839,24 @@ impl ElsaCellBackend {
             .read_body_max(resp, max)
             .await
             .inspect_err(|e| log_unread_body(cell, path, status, e))?;
+        // A key named twice inside a free-form value (a call's `params`,
+        // such as two `from`) passes the typed decode, which keeps the last;
+        // the cell's checker never makes one, so the answer is refused
+        // whole. Only a repeat is refused here: a body that is not JSON
+        // fails the typed decode below, as before.
+        if tamma_brain_protocol::refuse_duplicate_keys(&buf)
+            == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+        {
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = path,
+                status,
+                body_bytes = buf.len(),
+                decode_kind = "duplicate_key",
+                "elsa cell response did not decode"
+            );
+            return Err(decode_error(&buf));
+        }
         // A `not_delivered` body is typed (Tamma #803), so it decodes as
         // it is and one out of bounds is malformed: no retry without it.
         // A field named twice fails the typed decode too.
