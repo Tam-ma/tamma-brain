@@ -15,8 +15,13 @@ name: Deploy Tamma AI Lite
 #   route=on   check the flow store, deploy both Workers, add
 #              brain.tamma.dev/* → tamma-brain-router, wait for the router to
 #              answer, run the router contract against the live host. Any
-#              failure or cancellation once the run has changed something
-#              live (Workers, route) deletes the route.
+#              failure or cancellation once Lite was deployed rolls Lite (and
+#              the router, if it was deployed) back to the versions recorded
+#              before the run, with their secrets, and checks them through
+#              the route: the route stays only if that check passes and the
+#              route was on before the run. Otherwise (no previous version,
+#              rollback refused, check failed) the route is deleted, as is
+#              any failure that changed the route alone. The run stays red.
 #   route=off  delete the route and nothing else. This is the rollback:
 #              traffic goes straight to Hetzner again.
 #
@@ -265,6 +270,27 @@ jobs:
           [[ "$seq" =~ ^[0-9]{1,15}$ ]] || { echo "::error::the store's seq is not a number"; exit 1; }
           echo "FLOWS_SEQ=$seq" >> "$GITHUB_ENV"
 
+      # What a failed deploy goes back to (deploy/lite/rollback.sh). Nothing
+      # recorded (first deploy, split traffic) means a failure turns the
+      # route off instead.
+      - name: Record the deployed Lite and router versions
+        if: env.ROUTE == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # WRANGLER is a command line
+          lite=$(cd crates/tamma-brain-lite-worker && bash ../../deploy/lite/record-version.sh -- $WRANGLER deployments status --json)
+          # shellcheck disable=SC2086
+          router=$(cd crates/tamma-brain-router && bash ../../deploy/lite/record-version.sh -- $WRANGLER deployments status --json)
+          {
+            echo "LITE_PREV=$lite"
+            echo "ROUTER_PREV=$router"
+          } >> "$GITHUB_ENV"
+          echo "Lite before: ${lite:-none}; router before: ${router:-none}"
+          echo "Versions before: Lite ${lite:-none}, router ${router:-none}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Generate the contract seat key
         if: env.ROUTE == 'on'
         run: |
@@ -326,7 +352,10 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: $WRANGLER deploy
+        run: |
+          # Set first: a deploy that fails half way may still have changed it.
+          echo "ROUTER_DEPLOYED=1" >> "$GITHUB_ENV"
+          $WRANGLER deploy
 
       - name: Route on
         if: env.ROUTE == 'on'
@@ -390,8 +419,11 @@ jobs:
         run: |
           set -o pipefail
           export LITE_CONTRACT_SEAT_KEY="$CONTRACT_SEAT_KEY" LITE_CONTRACT_SEAT_KID="$CONTRACT_SEAT_KID"
-          cargo test -q -p tamma-brain-lite --test contract router_over_http -- --nocapture --test-threads 1 \
-            | tee contract.log
+          # Run again (backoff, 2 minutes at most) only on a 401 "invalid
+          # bearer": an edge still on the previous Lite version, which does
+          # not trust this run's key, although the warm-up passed.
+          bash deploy/lite/contract-retry.sh contract.log -- \
+            cargo test -q -p tamma-brain-lite --test contract router_over_http -- --nocapture --test-threads 1
           passed=$(grep -c '^PASS via router' contract.log || true)
           {
             echo "### Router contract: $passed checks passed"
@@ -424,7 +456,7 @@ jobs:
           echo "::error::the contract's erase is not in the erasure log after 2 minutes"; exit 1
 
       # Runs on success, failure and cancellation. Its own failure fails the
-      # job, which then turns the route off below.
+      # job, which then rolls back (or turns the route off) below.
       - name: Drop the contract key from Lite
         if: always() && env.LITE_DEPLOYED == '1'
         working-directory: crates/tamma-brain-lite-worker
@@ -440,10 +472,28 @@ jobs:
               || { echo "::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy to set it again"; exit 1; }
           fi
 
+      # After "Drop the contract key", so a rollback is the last deploy. The
+      # recorded versions never trusted this run's contract key. The job is
+      # already red; this decides only whether the route stays.
+      - name: Roll back Lite and the router
+        if: always() && env.ROUTE == 'on' && env.LITE_DEPLOYED == '1' && job.status != 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LITE_SCRIPT: tamma-brain-lite
+          LITE_SECRETS: TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256
+        run: |
+          if bash deploy/lite/rollback.sh; then
+            echo "LITE_ROLLED_BACK=1" >> "$GITHUB_ENV"
+          else
+            exit 1
+          fi
+
       - name: Route off
         if: >-
           always() && env.ZONE_ID != '' &&
-          (env.ROUTE == 'off' || (env.ROUTE_TOUCHED == '1' && job.status != 'success'))
+          (env.ROUTE == 'off' ||
+           (env.ROUTE_TOUCHED == '1' && job.status != 'success' && env.LITE_ROLLED_BACK != '1'))
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |

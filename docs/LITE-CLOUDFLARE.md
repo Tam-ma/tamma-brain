@@ -399,11 +399,24 @@ Run **Deploy Tamma AI Lite** by hand with:
   existing routes in the run summary, adds `brain.tamma.dev/*` → `tamma-brain-router`,
   waits until an unauthenticated revoke answers 503 (the router, not Hetzner),
   checks that `/v1/lite/flows` shows the store it checked, then runs the 16-check router contract (including a seat erase on both engines) against `https://brain.tamma.dev`,
-  and checks that the contract's erase is in the erasure log. Any
-  failure or cancellation after the run has changed something live deletes the
-  route: from the Lite deploy on when the route was already live, otherwise from the
-  route step on. A failure in the checks before that leaves the live route and
-  Workers as they were. It refuses to start while the
+  and checks that the contract's erase is in the erasure log. The contract is run
+  again (backoff, two minutes at most) only when it fails with a 401 whose body is
+  exactly `{"code":"unauthorized","message":"unauthorized: invalid bearer"}`: an
+  edge still serving the previous Lite version, which does not trust the run's
+  contract key, after the warm-up passed (run 51113603515). Before deploying, the
+  run records the Lite and router versions serving all traffic. Any failure or
+  cancellation once Lite was deployed rolls Lite (and the router, if this run
+  deployed it) back to those versions (`deploy/lite/rollback.sh`). A version
+  carries its secrets and vars, so this also puts back the secrets the run set and
+  never trusts the run's contract key; if Cloudflare reports a changed secret the run
+  does not set (a relay key the Hetzner deploy rotated meanwhile), it does not roll
+  back. The route then stays only if it was on before the run and the rolled-back
+  versions pass a check through it (the router answers, `/v1/lite/flows` is served,
+  three times in a row, within two minutes). Otherwise the route is deleted: no
+  version recorded (first deploy, split traffic), rollback refused or failed, or the
+  check failed. The run summary says which ("rolled back, route kept" or "route
+  off") and the job stays red either way. A failure in the checks before the Lite
+  deploy leaves the live route and Workers as they were. It refuses to start while the
   erasure-log namespace id in the router's `wrangler.toml` is a placeholder or
   missing from the account. Lite is redeployed without the
   contract key at the end. The run refuses to take over a `brain.tamma.dev/*`
@@ -418,8 +431,8 @@ To roll back:
 
 1. Set the repository variable `LITE_AUTO_DEPLOY` to `off`, so no automatic
    deploy joins the queue.
-2. Cancel any running or waiting deploy (cancelling a running one also turns the
-   route off).
+2. Cancel any running or waiting deploy (cancelling a running one rolls back to
+   the versions it replaced, and keeps the route only if they pass the check).
 3. Run `route=off` if the route is still there.
 
 To go live again, delete the variable (or set it to anything else) and run
