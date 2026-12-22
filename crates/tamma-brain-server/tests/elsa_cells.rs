@@ -1734,6 +1734,18 @@ async fn real_cell_contract() {
         no_catalog_route_cases(&catalog_seat).await;
     }
 
+    // 4.7. A stage with a stored prompt (Tamma #813, engine 13), on a seat of
+    //      its own. CELL_CONTRACT_STAGE_PROMPTS=1: run.sh read it from the
+    //      cells' source, and put the made-up `spike` flow and its prompts in
+    //      the store.
+    if var("CELL_CONTRACT_STAGE_PROMPTS").is_ok_and(|v| v == "1") {
+        assert!(store, "the prompt cases need the run's flow store");
+        let prompt_seat = h
+            .client_on("contract", "prompt-seat", CellPool::Desktop)
+            .await;
+        stage_prompt_cases(&prompt_seat).await;
+    }
+
     // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
     let timed = task(&["plan-approval", "wait-timeout:2"]);
     let start_timed = c
@@ -2476,7 +2488,7 @@ async fn store_flow_cases(c: &Client<'_>) {
 }
 
 /// The flow ids of the run's made-up store (tests/cell-contract/flows).
-const STORE_FLOW_IDS: [&str; 8] = [
+const STORE_FLOW_IDS: [&str; 9] = [
     "contract-part",
     "desktop-coding",
     "desktop-issue-cycle",
@@ -2484,6 +2496,7 @@ const STORE_FLOW_IDS: [&str; 8] = [
     "plan",
     "research",
     "spec",
+    "spike",
     "split-work",
 ];
 
@@ -2731,6 +2744,176 @@ async fn catalog_cases(c: &Client<'_>) {
         Some(etag.as_str())
     );
     eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
+}
+
+/// The made-up prompt files of the store (tests/cell-contract/prompts): the
+/// role's text and the action's, each with `---` front matter, the action's
+/// with a part for use without a flow.
+const PROMPT_ROLE_FILE: &str =
+    include_str!("../../../tests/cell-contract/prompts/contract-role/_system.md");
+const PROMPT_ACTION_FILE: &str =
+    include_str!("../../../tests/cell-contract/prompts/contract-role/probe.md");
+/// What the cell sends of them: no front matter, nothing from the line
+/// `## Standalone input and reply` on, no space around it, and the
+/// placeholders (`{{role}}`, `{{conventions}}`) unfilled.
+const PROMPT_ROLE_TEXT: &str = "You are the made-up role of the cell contract test, written as {{role}}.\nNothing here is a real prompt.";
+const PROMPT_ACTION_TEXT: &str =
+    "Probe the made-up issue and keep {{conventions}} as written.\nReply with one short note.";
+/// The `probe` stage's own brief in tests/cell-contract/flows/spike/1.0.0.json.
+const SPIKE_BRIEF: &str =
+    "Input: the made-up issue. Output: one short note. Done when the note names the issue.";
+
+/// The made-up `spike` flow: one `work` stage, `probe`, that names the stored
+/// prompt `contract-role/probe`. A client with `stage_prompts` gets its step
+/// with the prompt in three parts, in order (role, action, step), and may
+/// fail it with `prompt.template_invalid`; one without it cannot start it,
+/// and the catalog leaves it out.
+async fn stage_prompt_cases(c: &Client<'_>) {
+    const ALL: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows";
+    const WITH: &str =
+        "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts";
+
+    // The files hold the texts, after their front matter.
+    for (file, text) in [
+        (PROMPT_ROLE_FILE, PROMPT_ROLE_TEXT),
+        (PROMPT_ACTION_FILE, PROMPT_ACTION_TEXT),
+    ] {
+        assert!(file.starts_with("---\nversion: "), "front matter");
+        assert!(file.contains(text), "the file holds the text");
+    }
+    assert!(PROMPT_ACTION_FILE.contains("\n## Standalone input and reply\n"));
+
+    // Without `stage_prompts`: the catalog leaves the flow out (as it does a
+    // flow gated on calls_and_fill, seats or for_each_flows), and its start
+    // is the cell's 422 client_update_required, which the gateway gives the
+    // client as 422 PROTOCOL.UPDATE_REQUIRED. No run is made.
+    let without = catalog_declaring(c, ALL, &[]).await;
+    let listed = catalog_entries("without stage_prompts", &without);
+    assert!(
+        catalog_entry(&listed, "spike").is_none(),
+        "spike is listed without stage_prompts: {}",
+        shown(&without.body)
+    );
+    let old = start_declaring(c, "spike", ALL).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    assert!(old.body.get("run_token").is_none(), "{}", shown(&old.body));
+    assert!(!active_workflows(c).await.contains(&"spike".to_string()));
+    eprintln!(
+        ">>> Prompt check: without stage_prompts: spike not in the catalog, start HTTP {} {}",
+        old.status.as_u16(),
+        old.body["code"]
+    );
+
+    // With it: listed, available, and the start's step carries the prompt.
+    let with = catalog_declaring(c, WITH, &[]).await;
+    let listed = catalog_entries("with stage_prompts", &with);
+    let entry = catalog_entry(&listed, "spike")
+        .unwrap_or_else(|| panic!("spike is not listed: {}", shown(&with.body)))
+        .clone();
+    assert_eq!(entry["available"], true, "{}", shown(&entry));
+    let start = start_declaring(c, "spike", WITH).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    assert_eq!(
+        start.body["delivers_changes"],
+        entry["delivers_changes"],
+        "{}",
+        shown(&start.body)
+    );
+    let step = &start.body["directive"];
+    assert_eq!(step["stage_id"], "probe", "{}", shown(step));
+    let parts = step["prompt"]["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no prompt parts: {}", shown(step)));
+    let sources: Vec<&str> = parts
+        .iter()
+        .map(|p| p["source"].as_str().expect("source"))
+        .collect();
+    eprintln!(">>> Prompt check: the step's prompt parts, in order: {sources:?}");
+    assert_eq!(sources, ["role", "action", "step"], "{}", shown(step));
+    assert_eq!(
+        parts[0],
+        json!({"source": "role", "role": "contract-role", "text": PROMPT_ROLE_TEXT}),
+        "the role part"
+    );
+    assert_eq!(
+        parts[1],
+        json!({"source": "action", "role": "contract-role", "action": "probe", "text": PROMPT_ACTION_TEXT}),
+        "the action part"
+    );
+    assert_eq!(
+        parts[2],
+        json!({"source": "step", "text": SPIKE_BRIEF}),
+        "the step part"
+    );
+    for part in &parts[..2] {
+        let text = part["text"].as_str().expect("text");
+        assert!(
+            !text.contains("version:") && !text.contains("---"),
+            "front matter sent"
+        );
+        assert!(
+            !text.contains("Standalone"),
+            "the part for use without a flow sent"
+        );
+    }
+    assert!(
+        PROMPT_ROLE_TEXT.contains("{{role}}") && PROMPT_ACTION_TEXT.contains("{{conventions}}")
+    );
+    let brief = step["compiled_brief"].as_str().expect("compiled_brief");
+    assert!(
+        brief.starts_with(SPIKE_BRIEF),
+        "the brief the client gets is the stage's: {}",
+        shown(step)
+    );
+    eprintln!(
+        ">>> Prompt check: role and action texts as the files (front matter and the standalone part gone, \
+         {{{{role}}}} and {{{{conventions}}}} unfilled); step part == the brief ({} bytes): {}",
+        SPIKE_BRIEF.len(),
+        parts[2]["text"] == SPIKE_BRIEF
+    );
+
+    // The client could not complete the prompt: a failed receipt with
+    // `prompt.template_invalid`. The cell takes it (the stage fails at once,
+    // no retry spent) and, with no failed route, escalates with that reason.
+    let mut cur = Cursor::from_start(&start);
+    let unusable = as_role(
+        json!({"status": "failed", "documents": [], "reason_code": "prompt.template_invalid"}),
+        step,
+    );
+    let (kind, end) = cur.step(c, unusable).await;
+    eprintln!(
+        ">>> Prompt check: failed receipt with prompt.template_invalid: decision {kind}, reason_code {}",
+        end.body["decision"]["body"]["reason_code"]
+    );
+    assert_eq!(kind, "escalate", "{}", shown(&end.body));
+    assert_eq!(
+        end.body["decision"]["body"]["reason_code"],
+        "prompt.template_invalid",
+        "{}",
+        shown(&end.body)
+    );
+    assert_eq!(
+        end.body["decision"]["body"]["stage_id"],
+        "probe",
+        "{}",
+        shown(&end.body)
+    );
+    let active = active_workflows(c).await;
+    eprintln!(
+        ">>> Prompt check: after the escalation the seat's active runs list spike: {}",
+        active.contains(&"spike".to_string())
+    );
 }
 
 /// The same gateway on cells without the cell's catalog route (before Tamma

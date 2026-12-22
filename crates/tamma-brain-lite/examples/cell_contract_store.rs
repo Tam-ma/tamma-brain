@@ -5,13 +5,18 @@
 //! program makes both for one test run:
 //!
 //! ```text
-//! cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--disable <flow-id>]...
+//! cell_contract_store build --flows <dir> --out <dir> --channel <channel>
+//!     [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]...
 //! cell_contract_store serve --store <dir> --listen <addr>
 //! ```
 //!
 //! - `build` signs a store of the flows in `<dir>/<id>/<x.y.z>.json` with a key
 //!   made for this run. The private key never leaves the process: only the
 //!   public key is printed (base64url), for the image's build argument.
+//!   `--prompts` adds the prompt files `<dir>/<role>/<action>.md` (and
+//!   `<role>/_system.md`), listed under the index's `prompts` (Tamma engine
+//!   13). `--max-engine` leaves out the flows that need a newer cell engine,
+//!   so a cell under test skips none of the store's flows.
 //! - `serve` answers `GET /v1/lite/flow-store/<channel>/<key>` from that folder
 //!   with the Lite Worker's own relay code: the same HMAC check
 //!   (`FLOW_RELAY_KEYS`, `kid:base64url`) and channels (`BRAIN_FLOW_CHANNELS`).
@@ -42,7 +47,7 @@ const TARGET: &str = "brain";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--disable <flow-id>]...\n       cell_contract_store serve --store <dir> --listen <addr>"
+        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]...\n       cell_contract_store serve --store <dir> --listen <addr>"
     );
     std::process::exit(2)
 }
@@ -67,12 +72,27 @@ fn main() {
     match command.as_str() {
         "build" => {
             let disabled = opts.get("--disable").cloned().unwrap_or_default();
+            let optional = |name: &str| -> Option<&str> {
+                match opts.get(name).map(Vec::as_slice) {
+                    None => None,
+                    Some([v]) => Some(v),
+                    _ => usage(),
+                }
+            };
+            let max_engine =
+                optional("--max-engine").map(|n| n.parse::<u32>().unwrap_or_else(|_| usage()));
             let key = SigningKey::generate(&mut rand::rngs::OsRng);
-            let files = build_store(Path::new(one("--flows")), one("--channel"), &disabled, &key)
-                .unwrap_or_else(|e| {
-                    eprintln!("cell_contract_store build: {e}");
-                    std::process::exit(1)
-                });
+            let store = Store {
+                flows: Path::new(one("--flows")),
+                prompts: optional("--prompts").map(Path::new),
+                channel: one("--channel"),
+                disabled: &disabled,
+                max_engine,
+            };
+            let files = build_store(&store, &key).unwrap_or_else(|e| {
+                eprintln!("cell_contract_store build: {e}");
+                std::process::exit(1)
+            });
             let out = PathBuf::from(one("--out"));
             for (name, bytes) in &files {
                 let path = out.join(name);
@@ -90,15 +110,28 @@ fn main() {
     }
 }
 
+/// What `build` puts in the store.
+struct Store<'a> {
+    flows: &'a Path,
+    /// `<role>/<action>.md` and `<role>/_system.md`.
+    prompts: Option<&'a Path>,
+    channel: &'a str,
+    /// Listed with `"enabled": false`.
+    disabled: &'a [&'a str],
+    /// Flows that need a newer engine (`requires.engine` `>=N`) are left out.
+    max_engine: Option<u32>,
+}
+
+/// The `N` of a flow's `requires.engine` (`>=N`).
+fn engine_of(requires: &str) -> Option<u32> {
+    requires.strip_prefix(">=")?.parse().ok()
+}
+
 /// Every file of the store, by its object key (`<channel>/index.json`,
-/// `<channel>/flows/<id>/<x.y.z>.json`), with the index signed by `key`.
-/// A flow named in `disabled` is listed with `"enabled": false`.
-fn build_store(
-    flows: &Path,
-    channel: &str,
-    disabled: &[&str],
-    key: &SigningKey,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
+/// `<channel>/flows/<id>/<x.y.z>.json`, `<channel>/prompts/<role>/<action>/<sha256>.md`),
+/// with the index signed by `key`.
+fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let (flows, channel, disabled) = (store.flows, store.channel, store.disabled);
     let mut files = BTreeMap::new();
     let mut index_flows = Map::new();
     // Each folder is a flow; other files (the script that wrote them) are not.
@@ -122,6 +155,10 @@ fn build_store(
             let engine = def["requires"]["engine"]
                 .as_str()
                 .ok_or(format!("{id}/{name}: no requires.engine"))?;
+            let needs = engine_of(engine).ok_or(format!("{id}/{name}: engine is not >=N"))?;
+            if store.max_engine.is_some_and(|max| needs > max) {
+                continue;
+            }
             // The index lists only the engine under `requires`; the flows a
             // version starts are its `calls`, each at one exact version.
             let mut entry = json!({
@@ -137,6 +174,10 @@ fn build_store(
             versions.insert(version.to_string(), entry);
             active = Some(version.to_string());
         }
+        // Every version needs a newer engine than the cell's.
+        if versions.is_empty() && store.max_engine.is_some() {
+            continue;
+        }
         let mut flow =
             json!({"active": active.ok_or(format!("{id}: no version"))?, "versions": versions});
         if disabled.contains(&id.as_str()) {
@@ -149,15 +190,18 @@ fn build_store(
             return Err(format!("--disable {id}: no such flow"));
         }
     }
-    let payload = serde_json::to_vec(&json!({
+    let mut index = json!({
         "schema": INDEX_SCHEMA,
         "target": TARGET,
         "channel": channel,
         "seq": 1,
         "commit": "0".repeat(40),
         "flows": index_flows,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    if let Some(dir) = store.prompts {
+        index["prompts"] = Value::Object(add_prompts(dir, channel, &mut files)?);
+    }
+    let payload = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
     let sig = key.sign(&[SIGNING_DOMAIN, &payload].concat());
     let envelope = json!({
         "schema": ENVELOPE_SCHEMA,
@@ -169,6 +213,68 @@ fn build_store(
         envelope.to_string().into_bytes(),
     );
     Ok(files)
+}
+
+/// The index's `prompts`: each file `<dir>/<role>/<action>.md` as
+/// `"<role>/<action>": {path, sha256, size, version, variables?}`, its path
+/// relative to the channel, and the file itself, byte for byte, under that
+/// path. `version` (and `variables`, a `[a, b]` list) come from the file's
+/// front matter.
+fn add_prompts(
+    dir: &Path,
+    channel: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<Map<String, Value>, String> {
+    let mut prompts = Map::new();
+    let mut roles = read_dir(dir)?;
+    roles.sort();
+    for role in roles {
+        let mut names = read_dir(&dir.join(&role))?;
+        names.sort();
+        for name in names {
+            let action = name
+                .strip_suffix(".md")
+                .ok_or(format!("prompts/{role}/{name}: not a .md file"))?;
+            let bytes = std::fs::read(dir.join(&role).join(&name)).map_err(|e| e.to_string())?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("prompts/{role}/{name}: not UTF-8"))?;
+            let (version, variables) = front_matter(text).ok_or(format!(
+                "prompts/{role}/{name}: no front matter with version: N"
+            ))?;
+            let sha = hex::encode(sha256(&[&bytes]));
+            let path = format!("prompts/{role}/{action}/{sha}.md");
+            let mut entry =
+                json!({"path": path, "sha256": sha, "size": bytes.len(), "version": version});
+            if let Some(variables) = variables {
+                entry["variables"] = json!(variables);
+            }
+            files.insert(format!("{channel}/{path}"), bytes);
+            prompts.insert(format!("{role}/{action}"), entry);
+        }
+    }
+    Ok(prompts)
+}
+
+/// `version: N` and `variables: [a, b]` of a file's `---` front matter.
+fn front_matter(text: &str) -> Option<(u64, Option<Vec<String>>)> {
+    let rest = text.strip_prefix("---\n")?;
+    let (head, _) = rest.split_once("\n---\n")?;
+    let mut version = None;
+    let mut variables = None;
+    for line in head.lines() {
+        if let Some(v) = line.strip_prefix("version:") {
+            version = Some(v.trim().parse().ok()?);
+        } else if let Some(v) = line.strip_prefix("variables:") {
+            let list = v.trim().strip_prefix('[')?.strip_suffix(']')?;
+            variables = Some(
+                list.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            );
+        }
+    }
+    Some((version?, variables))
 }
 
 fn read_dir(dir: &Path) -> Result<Vec<String>, String> {
@@ -328,6 +434,17 @@ mod tests {
         dir
     }
 
+    /// The flows of `dir` on `staging`, without prompts or an engine cap.
+    fn plain<'a>(dir: &'a Path, disabled: &'a [&'a str]) -> Store<'a> {
+        Store {
+            flows: dir,
+            prompts: None,
+            channel: "staging",
+            disabled,
+            max_engine: None,
+        }
+    }
+
     fn payload(files: &BTreeMap<String, Vec<u8>>) -> Value {
         let envelope: Value = serde_json::from_slice(&files["staging/index.json"]).expect("env");
         serde_json::from_slice(&b64d(envelope["payload"].as_str().expect("payload")).expect("b64"))
@@ -339,7 +456,8 @@ mod tests {
     #[test]
     fn the_index_is_signed_with_the_test_key_for_brain_cells() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let files = build_store(flows().path(), "staging", &["off"], &key).expect("store");
+        let dir = flows();
+        let files = build_store(&plain(dir.path(), &["off"]), &key).expect("store");
         let trusted = [(TEST_KEY_ID.to_string(), key.verifying_key())];
         let t = verify_index(&files["staging/index.json"], &trusted, TARGET, "staging")
             .expect("verifies");
@@ -360,7 +478,8 @@ mod tests {
     #[test]
     fn the_index_lists_each_file_as_the_cell_reads_it() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let files = build_store(flows().path(), "staging", &["off"], &key).expect("store");
+        let dir = flows();
+        let files = build_store(&plain(dir.path(), &["off"]), &key).expect("store");
         let p = payload(&files);
         assert_eq!(p["target"], "brain");
         let parent = &p["flows"]["parent"];
@@ -377,7 +496,47 @@ mod tests {
             .is_none());
         assert_eq!(p["flows"]["off"]["enabled"], false);
         assert!(parent.get("enabled").is_none());
-        assert!(build_store(flows().path(), "staging", &["nope"], &key).is_err());
+        assert!(build_store(&plain(dir.path(), &["nope"]), &key).is_err());
+    }
+
+    /// `--max-engine` leaves out the flows that need a newer engine, and
+    /// `--prompts` lists each prompt file under `prompts`, by
+    /// `<role>/<action>`, at `prompts/<role>/<action>/<sha256>.md`, with its
+    /// front matter's version (and variables), the file kept byte for byte.
+    #[test]
+    fn prompts_are_listed_and_newer_flows_left_out() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let dir = flows();
+        let prompts = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(prompts.path().join("made-up")).expect("dir");
+        let system = "---\nversion: 2\n---\nRole text {{role}}.\n";
+        let action = "---\nversion: 3\nvariables: [conventions, plan]\n---\nDo it.\n";
+        std::fs::write(prompts.path().join("made-up/_system.md"), system).expect("write");
+        std::fs::write(prompts.path().join("made-up/probe.md"), action).expect("write");
+        let store = Store {
+            prompts: Some(prompts.path()),
+            max_engine: Some(10),
+            ..plain(dir.path(), &["off"])
+        };
+        let files = build_store(&store, &key).expect("store");
+        let p = payload(&files);
+        assert!(p["flows"].get("parent").is_none(), "needs engine 11");
+        assert!(p["flows"].get("child").is_some());
+        let sha = hex::encode(sha256(&[system.as_bytes()]));
+        assert_eq!(
+            p["prompts"]["made-up/_system"],
+            json!({"path": format!("prompts/made-up/_system/{sha}.md"), "sha256": sha,
+                   "size": system.len(), "version": 2})
+        );
+        assert_eq!(
+            files[&format!("staging/prompts/made-up/_system/{sha}.md")],
+            system.as_bytes()
+        );
+        let entry = &p["prompts"]["made-up/probe"];
+        assert_eq!(entry["version"], 3);
+        assert_eq!(entry["variables"], json!(["conventions", "plan"]));
+        std::fs::write(prompts.path().join("made-up/bare.md"), "no front matter").expect("write");
+        assert!(build_store(&store, &key).is_err());
     }
 
     /// The relay answers a request signed with its key, as the cell signs
