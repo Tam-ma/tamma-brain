@@ -62,8 +62,6 @@ if grep -q BRAIN_FLOWS_TEST_STORE_KEY "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma
   compose_files+=(tests/cell-contract/flow-store.yml)
   # The store's own cases in real_cell_contract run only then.
   export CELL_CONTRACT_FLOW_STORE=1
-  # The upgrade check seeds from a baseline image that has no store of its own.
-  SKIP_UPGRADE_CHECK=1
 fi
 # The test restarts cells with the same files.
 export CELL_CONTRACT_COMPOSE_FILES="$(IFS=:; echo "${compose_files[*]}")"
@@ -100,9 +98,12 @@ docker build -t "$TAMMA_ELSA_SERVER_IMAGE" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
   -f "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "$TAMMA_CHECKOUT/apps/tamma-elsa"
 
-# S1 upgrade check: if the baseline ref (default: main / origin/main) is present in
-# TAMMA_CHECKOUT, seed elsa-desktop-db with the pre-upgrade (#587) image first so the
-# new cells upgrade an existing Postgres DB containing read-only CLR workflow rows.
+# S1 upgrade check: seed elsa-desktop-db with an older cell first, so the cells under
+# test upgrade an existing Postgres DB (read-only CLR workflow rows and all) instead of
+# a fresh one. UPGRADE_BASE_REF names that older Tamma commit (CI sets one per cell
+# version); without it, `main` or `origin/main` in TAMMA_CHECKOUT if there is one.
+# The run says why whenever the check does not run; a baseline that is named but
+# cannot be fetched fails the run.
 BASE_REF="${UPGRADE_BASE_REF:-}"
 if [[ -z "$BASE_REF" ]]; then
   if git -C "$TAMMA_CHECKOUT" rev-parse --verify main >/dev/null 2>&1; then
@@ -112,7 +113,18 @@ if [[ -z "$BASE_REF" ]]; then
   fi
 fi
 
-if [[ -n "$BASE_REF" && "${SKIP_UPGRADE_CHECK:-0}" != "1" ]]; then
+if [[ "${SKIP_UPGRADE_CHECK:-0}" == "1" ]]; then
+  echo ">>> S1 upgrade check NOT RUN: SKIP_UPGRADE_CHECK=1"
+elif [[ -z "$BASE_REF" ]]; then
+  echo ">>> S1 upgrade check NOT RUN: no UPGRADE_BASE_REF, and no main or origin/main in $TAMMA_CHECKOUT"
+else
+  if ! git -C "$TAMMA_CHECKOUT" rev-parse --verify --quiet "$BASE_REF^{commit}" >/dev/null; then
+    if ! git -C "$TAMMA_CHECKOUT" fetch --quiet --depth=1 origin "$BASE_REF"; then
+      echo "::error::S1 upgrade check: cannot fetch baseline '$BASE_REF' into $TAMMA_CHECKOUT" >&2
+      exit 1
+    fi
+    BASE_REF="$(git -C "$TAMMA_CHECKOUT" rev-parse FETCH_HEAD)"
+  fi
   echo ">>> S1 upgrade check: seeding elsa-desktop-db from baseline ref '$BASE_REF'..."
   PRE_UPGRADE_DIR="$(mktemp -d)"
   PRE_UPGRADE_IMAGE="tamma-elsa:pre-upgrade-$$"

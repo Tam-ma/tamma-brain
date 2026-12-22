@@ -185,12 +185,16 @@ jobs:
           # build arg, so run.sh signs a flow store of its own per run.
           - name: engine 12
             ref: dff2ab5ed336880477e2033610aaa42bda6e875c
+            # S1 upgrade check: the go-live upgrade, from the cells in production.
+            upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
           # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
           # It still has its flows built in; newer cells read them from the
           # signed flow store. REMOVE THIS ENTRY once the dff2ab5 image is live.
           - name: live sha-65fa001
             ref: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            # S1 upgrade check: from the cell before #588 (Tamma #587).
+            upgrade_from: e70a78934d640ea2d235313ca5e0bd35aa0a7965
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -204,6 +208,7 @@ jobs:
       - name: Exercise the gateway with both PostgreSQL-backed pools
         env:
           TAMMA_CHECKOUT: elsa-source
+          UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.

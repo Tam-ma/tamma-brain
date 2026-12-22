@@ -2221,7 +2221,14 @@ async fn store_flow_cases(c: &Client<'_>) {
     let off = start_declaring(c, "research", BASE).await;
     assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.body);
     assert_eq!(off.body["code"], "WORKFLOW.NOT_AVAILABLE", "{}", off.body);
-    for key in ["run_id", "run_token", "directive", "decision"] {
+    for key in [
+        "run_id",
+        "run_token",
+        "instance_id",
+        "elsa_instance_id",
+        "directive",
+        "decision",
+    ] {
         assert!(off.body.get(key).is_none(), "{key} in {}", off.body);
     }
     let active = active_workflows(c).await;
@@ -2234,8 +2241,9 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(old.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", old.body);
     let calls = start_declaring(c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
     assert_eq!(calls.status, StatusCode::OK, "{}", calls.body);
-    // An enabled flow of the same store starts in the same run, and the active
-    // list shows it: the check above would have seen a `research` run.
+    // The on-flow half of the off-flow proof: an enabled flow of the same signed
+    // store starts (200) in the same run, and the active list shows it, so the
+    // list check above would have seen a `research` run had one started.
     assert!(calls.body["run_token"].is_string(), "{}", calls.body);
     let active = active_workflows(c).await;
     assert!(active.contains(&"plan".to_string()), "{active:?}");
