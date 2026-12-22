@@ -392,6 +392,10 @@
         },
         "label": {
           "type": "string"
+        },
+        "orchestrator": {
+          "description": "Tamma engine 15: the Orchestrator may pick this option (`answered_by: auto`). Left out when false, and left out means only the person may pick it; the cell decides. Must be a JSON boolean.",
+          "type": "boolean"
         }
       }
     },

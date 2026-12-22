@@ -78,7 +78,7 @@
   },
   "definitions": {
     "AnsweredBy": {
-      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both.",
+      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both. Engine 15: a cell may accept `auto` for an option flagged `orchestrator: true`; the cell decides.",
       "type": "string",
       "enum": [
         "auto",

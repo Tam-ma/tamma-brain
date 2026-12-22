@@ -1633,3 +1633,64 @@ fn engine_14_data_calls_round_trip() {
         .expect("a start with data_calls");
     round_trips::<StartRunRequest>("start with data_calls", start);
 }
+
+/// Tamma engine 15: a wait option's `orchestrator` flag round-trips as the
+/// cell sent it; left out it stays out (never `false` on the wire), and a
+/// value that is not a JSON boolean does not parse. The answer the
+/// Orchestrator sends names `answered_by: auto`.
+#[test]
+fn an_orchestrator_option_round_trips_and_is_a_boolean() {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, RespondRequest, WaitOption};
+    let f = fixture();
+    let wait = items(&f["waits"], "kinds")
+        .iter()
+        .find(|w| {
+            w["options"]
+                .as_array()
+                .is_some_and(|o| o.iter().any(|o| o.get("orchestrator").is_some()))
+        })
+        .expect("a wait with an orchestrator option")
+        .clone();
+    round_trips::<InternalAwaitHuman>("wait with orchestrator", &wait);
+    let parsed: InternalAwaitHuman = serde_json::from_value(wait.clone()).expect("wait");
+    assert!(parsed.options[0].orchestrator);
+    assert!(!parsed.options[1].orchestrator);
+    assert!(wait["options"][1].get("orchestrator").is_none());
+
+    // `false` is never written; an explicit `false` reads as left out.
+    let person_only = WaitOption {
+        id: "stop".into(),
+        label: "Stop here".into(),
+        orchestrator: false,
+    };
+    assert_eq!(
+        serde_json::to_string(&person_only).expect("ser"),
+        r#"{"id":"stop","label":"Stop here"}"#
+    );
+    let explicit: WaitOption =
+        serde_json::from_str(r#"{"id":"stop","label":"Stop here","orchestrator":false}"#)
+            .expect("explicit false");
+    assert_eq!(explicit, person_only);
+
+    for bad in [
+        Value::from("true"),
+        Value::from(1),
+        Value::from(0),
+        Value::Null,
+        serde_json::json!([true]),
+        serde_json::json!({}),
+    ] {
+        let mut w = wait.clone();
+        w["options"][0]["orchestrator"] = bad.clone();
+        assert!(
+            serde_json::from_value::<InternalAwaitHuman>(w).is_err(),
+            "orchestrator {bad} must not parse"
+        );
+    }
+
+    let mut answer = f["waits"]["answer_by_orchestrator"].clone();
+    assert_eq!(answer["answered_by"], "auto");
+    assert_eq!(answer["wait_id"], wait["wait_id"]);
+    answer["run_token"] = Value::from("v1.sample-token");
+    round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
+}

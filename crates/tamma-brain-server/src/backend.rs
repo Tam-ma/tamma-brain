@@ -879,7 +879,9 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
 }
 
 /// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
-/// line, bounded) and passed on unchanged, never rewritten.
+/// line, bounded) and passed on unchanged, never rewritten. An option's
+/// `orchestrator` flag (engine 15) goes on with it: whether an
+/// `answered_by: auto` answer may pick it is the cell's to decide.
 fn wait_options(options: Vec<WaitOption>) -> Vec<WaitOption> {
     options
 }

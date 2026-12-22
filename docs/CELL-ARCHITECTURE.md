@@ -581,7 +581,7 @@ checked after its signature and before its delivery id is used up.
   approval or decision (question, plan decision, per-action approval, escalation), it
   suspends on a durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable
   expiry timer and returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional
-  `reason_code`, optional `action_key`, `question`, `options: [{id, label}]`,
+  `reason_code`, optional `action_key`, `question`, `options: [{id, label, orchestrator?}]`,
   `expires_at_ms`). The gateway seals `FLAG_AWAITING_HUMAN` into the `run_token`, rejects
   `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
   (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
@@ -592,7 +592,14 @@ checked after its signature and before its delivery id is used up.
   `"user"`. In a child run (engine 6, `sub_flow`) every approval needs
   `answered_by: "user"`: without it, or with `"auto"`, the cell answers
   `400 approval_requires_user`. So clients always send `answered_by`. Option ids are the cell's own (not only approve/deny/retry/abort) and pass
-  through both ways unchanged. A client-suspended or
+  through both ways unchanged. From engine 15 an option may carry `orchestrator: true`
+  (`{id, label, orchestrator?}`): the Orchestrator may pick it with `answered_by: "auto"`.
+  The flag is left out when false, and left out means only the person may pick the
+  option. It must be a JSON boolean (anything else is `502 CELL.UPSTREAM_ERROR`). The
+  gateway passes it on unchanged on the wait, its idempotent replay and
+  `/v1/workflows/active`, and forwards every `"auto"` answer to the cell, which decides:
+  on an option without the flag the cell's `400 approval_requires_user` reaches the client
+  unchanged. Lite's own waits never carry the flag. A client-suspended or
   interrupted run (with no active `wait_id`) can also resume within its bounded suspension
   window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
   to `halt(wait_expired)` on v2 (`halt(run_expired)` on v1).
@@ -632,7 +639,7 @@ one to the cell unchanged.
 
 The shared fixture `schemas/contract/brain-protocol-contract.v1.json` has a
 made-up example of every call type and step field, receipts (with `result`), a wait
-with named choices and its answers, a decision of every kind (a `sub_flow` spawn too),
+with named choices and its answers (one option the Orchestrator may pick, engine 15), a decision of every kind (a `sub_flow` spawn too),
 run contexts, active runs, and every enum value a cell can send (checked against the
 types). Under `lite` it also has Tamma AI Lite's workflow catalog and a start answer with
 `delivers_changes`. The gateway (and Elsa and
