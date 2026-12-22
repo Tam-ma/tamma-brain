@@ -73,6 +73,10 @@ fi
 # one, so these cells skip none of its flows (an older baseline or rollback cell may).
 CELL_ENGINE="$(cell_engine "$TAMMA_CHECKOUT" "$(git -C "$TAMMA_CHECKOUT" rev-parse HEAD 2>/dev/null || echo unknown)")"
 echo ">>> Cells under test: engine $CELL_ENGINE"
+# real_cell_contract reads the store's flows from tests/cell-contract/flows with the
+# same engine cap and the same switched-off flows as the store built below.
+export CELL_CONTRACT_CELL_ENGINE="$CELL_ENGINE"
+export CELL_CONTRACT_DISABLED_FLOWS="research"
 # Cells that send a step's stored prompt in parts (Tamma #813, engine 13):
 # real_cell_contract runs the prompt cases on them.
 if grep -q 'StagePrompts = "stage_prompts"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
@@ -96,7 +100,17 @@ fi
 if grep -q 'DataCalls = "data_calls"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
   export CELL_CONTRACT_DATA_CALLS=1
 fi
-echo ">>> Pools from the flow files: ${CELL_CONTRACT_FILE_POOLS:-0}; data call case: ${CELL_CONTRACT_DATA_CALLS:-0}"
+# A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
+# REQUIRE_DATA_CALLS=1) fails here when the source check above misses one, instead
+# of skipping its cases or checking the older catalog.
+for feature in FILE_POOLS DATA_CALLS; do
+  required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
+  if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
+    echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
+    exit 1
+  fi
+done
+echo ">>> Pools from the flow files: ${CELL_CONTRACT_FILE_POOLS:-0} (required: ${REQUIRE_FILE_POOLS:-0}); data call case: ${CELL_CONTRACT_DATA_CALLS:-0} (required: ${REQUIRE_DATA_CALLS:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -108,7 +122,7 @@ if reads_store "$TAMMA_CHECKOUT"; then
   # The made-up prompts are listed under the index's `prompts` (a cell before engine 13
   # reads past them); a flow that needs a newer engine than CELL_ENGINE is left out.
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
-    --channel "$FLOWS_CHANNEL" --disable research --prompts tests/cell-contract/prompts \
+    --channel "$FLOWS_CHANNEL" $(printf -- '--disable %s ' $CELL_CONTRACT_DISABLED_FLOWS) --prompts tests/cell-contract/prompts \
     --max-engine "$CELL_ENGINE")"
   BUILD_ARGS=(--build-arg "BRAIN_FLOWS_TEST_STORE_KEY=$store_key")
   # The store holds the signed index, the flow files and the prompt files, nothing else: the signing key

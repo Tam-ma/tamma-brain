@@ -1733,12 +1733,22 @@ async fn real_cell_contract() {
         // Tamma #817: each pool lists the roots its files give it, and a
         // client cannot start a sub-flow or an unknown id. Before #817 (the
         // live cells' job) only the refusals, which must be the same.
+        // A matrix entry that requires a feature (REQUIRE_FILE_POOLS,
+        // REQUIRE_DATA_CALLS) fails here when run.sh did not find it, instead
+        // of skipping its cases (run.sh fails first; this is the second lock).
+        for (feature, found) in [("FILE_POOLS", file_pools()), ("DATA_CALLS", data_calls())] {
+            let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
+            assert!(
+                found || !required,
+                "this cell version requires the {feature} cases"
+            );
+        }
         if file_pools() {
             catalog_pool_cases(&catalog_seat).await;
         }
         unknown_and_subflow_refusals(&catalog_seat).await;
         // Engine 14 (Tamma #815): a call on an earlier stage's list.
-        if var("CELL_CONTRACT_DATA_CALLS").is_ok_and(|v| v == "1") {
+        if data_calls() {
             data_call_cases(&catalog_seat).await;
         }
     } else {
@@ -2504,79 +2514,165 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(parent.apply(&report), "complete", "{}", shown(&report.body));
 }
 
-/// The flow ids of the run's made-up store (tests/cell-contract/flows).
-const STORE_FLOW_IDS: [&str; 12] = [
-    "contract-part",
-    "desktop-coding",
-    "desktop-issue-cycle",
-    "desktop-subtask",
-    "file-issues",
-    "hosted-notes",
-    "local-notes",
-    "plan",
-    "research",
-    "spec",
-    "spike",
-    "split-work",
+/// One flow of the run's made-up store, as `cell_contract_store build` reads
+/// it from tests/cell-contract/flows: the folder `<id>/` and its newest
+/// `<x.y.z>.json` (the index's active version).
+struct StoreFlow {
+    id: String,
+    /// `customProperties.tamma:pools`.
+    pools: Vec<String>,
+    /// The file has `customProperties.tamma:subflow`: only other flows start it.
+    subflow: bool,
+}
+
+/// The flows of the store run.sh built for the cells under test, read from
+/// the same folder with the same rules as the store builder: every folder is
+/// a flow (other files are not), its newest version is the active one, and a
+/// flow that needs a newer engine than the cells' (CELL_CONTRACT_CELL_ENGINE,
+/// which run.sh passes as `--max-engine`) is left out.
+fn store_flows() -> Vec<StoreFlow> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cell-contract/flows");
+    let max_engine: u32 = std::env::var("CELL_CONTRACT_CELL_ENGINE")
+        .expect("CELL_CONTRACT_CELL_ENGINE (run.sh sets it)")
+        .parse()
+        .expect("a cell engine");
+    let mut flows = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("the store's flow folder") {
+        let path = entry.expect("entry").path();
+        if !path.is_dir() {
+            continue;
+        }
+        let id = path
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        let mut versions: Vec<_> = std::fs::read_dir(&path)
+            .expect("flow folder")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        versions.sort();
+        let newest = versions
+            .last()
+            .unwrap_or_else(|| panic!("{id}: no version"));
+        let def: Value =
+            serde_json::from_slice(&std::fs::read(newest).expect("flow file")).expect("flow JSON");
+        let engine: u32 = def["requires"]["engine"]
+            .as_str()
+            .and_then(|e| e.strip_prefix(">="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{id}: requires.engine is not >=N"));
+        if engine > max_engine {
+            continue;
+        }
+        let props = &def["customProperties"];
+        flows.push(StoreFlow {
+            pools: props["tamma:pools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{id}: no tamma:pools"))
+                .iter()
+                .map(|p| p.as_str().expect("pool").to_string())
+                .collect(),
+            subflow: props.get("tamma:subflow").is_some(),
+            id,
+        });
+    }
+    flows.sort_by(|a, b| a.id.cmp(&b.id));
+    flows
+}
+
+/// The flows the store lists switched off (`"enabled": false`): run.sh's
+/// `--disable` list, which it passes on as CELL_CONTRACT_DISABLED_FLOWS.
+fn disabled_flows() -> Vec<String> {
+    std::env::var("CELL_CONTRACT_DISABLED_FLOWS")
+        .expect("CELL_CONTRACT_DISABLED_FLOWS (run.sh sets it)")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Coded roots that only the Desktop pool runs, whatever their file says
+/// (Tamma `DesktopOnlyRoots`).
+const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
+/// Coded flows only a fan-out starts (Tamma `ChildWorkflows` that are no root).
+const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
+/// Made-up catalog flows whose ids the cells before Tamma #817 have no entry
+/// for in their list in code: those cells start and list them nowhere.
+const ONLY_FROM_817: [&str; 3] = ["file-issues", "hosted-notes", "local-notes"];
+/// What a store flow needs a client to declare, beyond `optional_max_turns,
+/// for_each`, before a cell lists or starts it: the made-up flows' features
+/// (tests/cell-contract/flows/generate.py), from engine 9 on.
+const GATES: [(&str, &str); 5] = [
+    ("file-issues", "data_calls"),
+    ("plan", "calls_and_fill"),
+    ("spec", "seats"),
+    ("spike", "stage_prompts"),
+    ("split-work", "for_each_flows"),
 ];
 
-/// The flow files of the run's made-up store (tests/cell-contract/flows), by
-/// id: the pools and the `tamma:subflow` the pool cases read from them.
-const STORE_FLOW_FILES: [(&str, &str); 12] = [
-    (
-        "contract-part",
-        include_str!("../../../tests/cell-contract/flows/contract-part/1.0.0.json"),
-    ),
-    (
-        "desktop-coding",
-        include_str!("../../../tests/cell-contract/flows/desktop-coding/1.0.0.json"),
-    ),
-    (
-        "desktop-issue-cycle",
-        include_str!("../../../tests/cell-contract/flows/desktop-issue-cycle/1.0.0.json"),
-    ),
-    (
-        "desktop-subtask",
-        include_str!("../../../tests/cell-contract/flows/desktop-subtask/1.0.0.json"),
-    ),
-    (
-        "file-issues",
-        include_str!("../../../tests/cell-contract/flows/file-issues/1.0.0.json"),
-    ),
-    (
-        "hosted-notes",
-        include_str!("../../../tests/cell-contract/flows/hosted-notes/1.0.0.json"),
-    ),
-    (
-        "local-notes",
-        include_str!("../../../tests/cell-contract/flows/local-notes/1.0.0.json"),
-    ),
-    (
-        "plan",
-        include_str!("../../../tests/cell-contract/flows/plan/1.0.0.json"),
-    ),
-    (
-        "research",
-        include_str!("../../../tests/cell-contract/flows/research/1.0.0.json"),
-    ),
-    (
-        "spec",
-        include_str!("../../../tests/cell-contract/flows/spec/1.0.0.json"),
-    ),
-    (
-        "spike",
-        include_str!("../../../tests/cell-contract/flows/spike/1.0.0.json"),
-    ),
-    (
-        "split-work",
-        include_str!("../../../tests/cell-contract/flows/split-work/1.0.0.json"),
-    ),
-];
+/// The roots the store's files give `pool` (`"desktop"` or `"saas"`): the
+/// file lists the pool under `tamma:pools` and has no `tamma:subflow`. The
+/// coded flows keep their rules in code (Tamma #817): a coded child is never
+/// a root, and a coded Desktop-only root never runs in SaaS. On cells before
+/// #817 also only the ids their list in code has.
+fn store_roots_in(pool: &str) -> Vec<String> {
+    store_flows()
+        .into_iter()
+        .filter(|f| {
+            f.pools.iter().any(|p| p == pool)
+                && !f.subflow
+                && !CODED_CHILD_ONLY.contains(&f.id.as_str())
+                && !(pool == "saas" && CODED_DESKTOP_ONLY.contains(&f.id.as_str()))
+                && (file_pools() || !ONLY_FROM_817.contains(&f.id.as_str()))
+        })
+        .map(|f| f.id)
+        .collect()
+}
+
+/// The roots of `pool` a client declaring `capabilities` sees in the catalog:
+/// those whose gate (GATES), if any, it declares.
+fn catalog_ids_for(pool: &str, capabilities: &str) -> Vec<String> {
+    let declared: Vec<&str> = capabilities.split(',').map(str::trim).collect();
+    store_roots_in(pool)
+        .into_iter()
+        .filter(|id| {
+            GATES
+                .iter()
+                .filter(|(flow, _)| flow == id)
+                .all(|(_, cap)| declared.contains(cap))
+        })
+        .collect()
+}
 
 /// Cells whose flow files say where a catalog flow starts (Tamma #817):
 /// run.sh reads it from their source.
 fn file_pools() -> bool {
     std::env::var("CELL_CONTRACT_FILE_POOLS").is_ok_and(|v| v == "1")
+}
+
+/// Cells with calls on an earlier stage's list (Tamma #815, engine 14):
+/// run.sh reads it from their source.
+fn data_calls() -> bool {
+    std::env::var("CELL_CONTRACT_DATA_CALLS").is_ok_and(|v| v == "1")
+}
+
+/// The run ids of the seat's active runs on the client's pool, children too.
+async fn active_run_ids(c: &Client<'_>) -> std::collections::BTreeSet<String> {
+    fn collect(runs: &Value, out: &mut std::collections::BTreeSet<String>) {
+        for r in runs.as_array().into_iter().flatten() {
+            if let Some(id) = r["run_id"].as_str() {
+                out.insert(id.to_string());
+            }
+            collect(&r["children"], out);
+        }
+    }
+    let active = c.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", shown(&active.body));
+    let mut out = std::collections::BTreeSet::new();
+    collect(&active.body["runs"], &mut out);
+    out
 }
 
 /// `GET /v1/workflows/catalog` as a v2 client declaring `capabilities`, with
@@ -2602,6 +2698,7 @@ fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
         .as_array()
         .unwrap_or_else(|| panic!("{what}: no workflows list: {}", shown(&r.body)))
         .clone();
+    let store_ids: Vec<String> = store_flows().into_iter().map(|f| f.id).collect();
     let ids: Vec<&str> = workflows
         .iter()
         .map(|w| w["id"].as_str().expect("catalog id"))
@@ -2613,7 +2710,7 @@ fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
     for w in &workflows {
         let id = w["id"].as_str().expect("catalog id");
         assert!(
-            STORE_FLOW_IDS.contains(&id),
+            store_ids.iter().any(|s| s == id),
             "{what}: '{id}' is not a flow of the store: {}",
             shown(w)
         );
@@ -2704,12 +2801,12 @@ async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp
 async fn catalog_cases(c: &Client<'_>) {
     const BASE: &str = "optional_max_turns, for_each";
     const ALL: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows";
-    // The store flows that need a capability beyond BASE, and that capability.
-    const GATED: [(&str, &str); 3] = [
-        ("plan", "calls_and_fill"),
-        ("spec", "seats"),
-        ("split-work", "for_each_flows"),
-    ];
+    // The Desktop roots of the store that need a capability beyond BASE.
+    let roots = store_roots_in("desktop");
+    let gated: Vec<(&str, &str)> = GATES
+        .into_iter()
+        .filter(|(flow, _)| roots.iter().any(|r| r == flow))
+        .collect();
 
     let base = catalog_declaring(c, BASE, &[]).await;
     let listed = catalog_entries("without the gated capabilities", &base);
@@ -2746,13 +2843,14 @@ async fn catalog_cases(c: &Client<'_>) {
             .map(|w| w["id"].as_str().expect("id").to_string())
             .collect()
     };
-    // On cells whose files say where a flow starts (Tamma #817) the made-up
-    // Desktop-only `local-notes` too.
-    let mut want_base = vec!["desktop-coding", "desktop-issue-cycle", "research"];
-    if file_pools() {
-        want_base.insert(2, "local-notes");
-    }
-    assert_eq!(ids(&listed), want_base, "{}", shown(&base.body));
+    // From the store's files (and on cells from Tamma #817 on, the made-up
+    // Desktop-only `local-notes` too).
+    assert_eq!(
+        ids(&listed),
+        catalog_ids_for("desktop", BASE),
+        "{}",
+        shown(&base.body)
+    );
 
     // Every root listed available starts, with the catalog's `delivers_changes`.
     for entry in listed.iter().filter(|w| w["available"] == true) {
@@ -2762,7 +2860,7 @@ async fn catalog_cases(c: &Client<'_>) {
 
     // Without its capability a gated flow is left out (the cell lists only
     // what this client could start) and its start says the client must update.
-    for (flow, capability) in GATED {
+    for (flow, capability) in gated {
         let old = start_declaring(c, flow, BASE).await;
         assert_eq!(
             old.status,
@@ -2783,18 +2881,12 @@ async fn catalog_cases(c: &Client<'_>) {
     // every available root starts with the catalog's `delivers_changes`.
     let all = catalog_declaring(c, ALL, &[]).await;
     let full = catalog_entries("with every capability", &all);
-    let mut want_all = vec![
-        "desktop-coding",
-        "desktop-issue-cycle",
-        "plan",
-        "research",
-        "spec",
-        "split-work",
-    ];
-    if file_pools() {
-        want_all.insert(2, "local-notes");
-    }
-    assert_eq!(ids(&full), want_all, "{}", shown(&all.body));
+    assert_eq!(
+        ids(&full),
+        catalog_ids_for("desktop", ALL),
+        "{}",
+        shown(&all.body)
+    );
     for entry in full.iter().filter(|w| w["id"] != "research") {
         assert_eq!(entry["available"], true, "{}", shown(entry));
         let started = start_listed(c, entry, ALL).await;
@@ -2830,60 +2922,80 @@ async fn catalog_cases(c: &Client<'_>) {
 /// catalog then leaves out no flow for want of one.
 const EVERY_CAPABILITY: &str =
     "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls";
-/// Coded roots that only the Desktop pool runs, whatever their file says
-/// (Tamma `DesktopOnlyRoots`).
-const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
-/// Coded flows only a fan-out starts (Tamma `ChildWorkflows` that are no root).
-const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
 
-/// The roots the store's files give `pool` (`"desktop"` or `"saas"`): the
-/// file lists the pool under `tamma:pools` and has no `tamma:subflow`. The
-/// coded flows keep their rules in code (Tamma #817): a coded child is never
-/// a root, and a coded Desktop-only root never runs in SaaS.
-fn store_roots_in(pool: &str) -> Vec<&'static str> {
-    let mut roots: Vec<&str> = STORE_FLOW_FILES
-        .iter()
-        .filter(|(id, text)| {
-            let def: Value = serde_json::from_str(text).expect("flow file");
-            let props = &def["customProperties"];
-            let in_pool = props["tamma:pools"]
-                .as_array()
-                .expect("tamma:pools")
-                .iter()
-                .any(|p| p == pool);
-            in_pool
-                && props.get("tamma:subflow").is_none()
-                && !CODED_CHILD_ONLY.contains(id)
-                && !(pool == "saas" && CODED_DESKTOP_ONLY.contains(id))
-        })
-        .map(|(id, _)| *id)
-        .collect();
-    roots.sort_unstable();
-    roots
+/// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
+fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
+    c.on_surface(if pool == "saas" {
+        CellPool::Saas
+    } else {
+        CellPool::Desktop
+    })
+}
+
+/// The refusal of a start of an id `pool` does not run, as the gateway gives
+/// it (Tamma #817 kept the cell's codes): Desktop `422
+/// CELL.UNSUPPORTED_IN_POOL`; SaaS the cell's `404 unknown_workflow`, which the
+/// gateway gives as `404 not_found`.
+fn not_run_here(pool: &str) -> (StatusCode, &'static str) {
+    if pool == "saas" {
+        (StatusCode::NOT_FOUND, "not_found")
+    } else {
+        (StatusCode::UNPROCESSABLE_ENTITY, "CELL.UNSUPPORTED_IN_POOL")
+    }
+}
+
+/// A start the cell refused: the code `want`, no run in the answer, and the
+/// seat's active runs on that pool the same before and after.
+async fn refused_without_a_run(
+    c: &Client<'_>,
+    what: &str,
+    workflow: &str,
+    capabilities: &str,
+    want: (StatusCode, &str),
+) {
+    let before = active_run_ids(c).await;
+    let r = start_declaring(c, workflow, capabilities).await;
+    let after = active_run_ids(c).await;
+    eprintln!(
+        ">>> {what}: start of {workflow}: HTTP {} {}; active runs {} before, {} after, same: {}",
+        r.status.as_u16(),
+        r.body["code"],
+        before.len(),
+        after.len(),
+        before == after
+    );
+    assert_eq!(
+        (r.status, r.body["code"].as_str()),
+        (want.0, Some(want.1)),
+        "{what} {workflow}: {}",
+        shown(&r.body)
+    );
+    for key in [
+        "run_id",
+        "run_token",
+        "instance_id",
+        "elsa_instance_id",
+        "directive",
+        "decision",
+    ] {
+        assert!(r.body.get(key).is_none(), "{key} in {}", shown(&r.body));
+    }
+    assert_eq!(
+        before, after,
+        "{what} {workflow}: a refused start made a run"
+    );
 }
 
 /// Tamma #817 on both pools: the Full catalog of a client with every
-/// capability lists exactly the roots the store's files give that pool (the
-/// switched-off `research` too, unavailable), never a sub-flow or a
-/// child-only flow; each root listed available starts there, and a flow of
-/// the other pool alone does not.
+/// capability lists exactly the roots the store's files give that pool, each
+/// available but the switched-off ones, and never a sub-flow or a child-only
+/// flow; each root listed available starts there, and a flow of the other
+/// pool alone does not.
 async fn catalog_pool_cases(c: &Client<'_>) {
-    let saas = c.on_surface(CellPool::Saas);
-    for (pool, client, other_only, refusal) in [
-        (
-            "desktop",
-            c,
-            "hosted-notes",
-            (StatusCode::UNPROCESSABLE_ENTITY, "CELL.UNSUPPORTED_IN_POOL"),
-        ),
-        (
-            "saas",
-            &saas,
-            "local-notes",
-            (StatusCode::NOT_FOUND, "not_found"),
-        ),
-    ] {
-        let r = catalog_declaring(client, EVERY_CAPABILITY, &[]).await;
+    let disabled = disabled_flows();
+    for (pool, other) in [("desktop", "saas"), ("saas", "desktop")] {
+        let client = on_pool(c, pool);
+        let r = catalog_declaring(&client, EVERY_CAPABILITY, &[]).await;
         let entries = catalog_entries(&format!("{pool} pool, every capability"), &r);
         let ids: Vec<&str> = entries
             .iter()
@@ -2892,76 +3004,82 @@ async fn catalog_pool_cases(c: &Client<'_>) {
         let want = store_roots_in(pool);
         eprintln!(">>> Pool check: {pool} catalog {ids:?}, the files' roots for {pool} {want:?}");
         assert_eq!(ids, want, "{pool}: {}", shown(&r.body));
-        for child in ["contract-part", "desktop-subtask"] {
-            assert!(!ids.contains(&child), "{pool}: {child} listed");
+        for f in store_flows() {
+            if f.subflow || CODED_CHILD_ONLY.contains(&f.id.as_str()) {
+                assert!(!ids.contains(&f.id.as_str()), "{pool}: {} listed", f.id);
+            }
         }
-        for entry in entries.iter().filter(|w| w["available"] == true) {
-            let started = start_listed(client, entry, EVERY_CAPABILITY).await;
-            start_matches_catalog(client, entry, &started).await;
-        }
-        // The flow whose file names only the other pool: not listed, and its
-        // start is this pool's refusal of an id it does not run.
-        let r = start_declaring(client, other_only, EVERY_CAPABILITY).await;
+        // Every root is available, but the ones the index switches off.
+        let unavailable: Vec<&str> = entries
+            .iter()
+            .filter(|w| w["available"] != true)
+            .map(|w| w["id"].as_str().expect("id"))
+            .collect();
+        let want_off: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| disabled.iter().any(|d| d == id))
+            .collect();
         eprintln!(
-            ">>> Pool check: {pool}: start of {other_only} (other pool only): HTTP {} {}",
-            r.status.as_u16(),
-            r.body["code"]
+            ">>> Pool check: {pool}: unavailable {unavailable:?} (switched off: {want_off:?})"
         );
-        assert_eq!(
-            (r.status, r.body["code"].as_str()),
-            (refusal.0, Some(refusal.1)),
-            "{}",
-            shown(&r.body)
-        );
-        assert!(r.body.get("run_token").is_none(), "{}", shown(&r.body));
+        assert_eq!(unavailable, want_off, "{pool}: {}", shown(&r.body));
+        for entry in entries.iter().filter(|w| w["available"] == true) {
+            let started = start_listed(&client, entry, EVERY_CAPABILITY).await;
+            start_matches_catalog(&client, entry, &started).await;
+        }
+        // A flow whose file names only the other pool: not listed, and its
+        // start is this pool's refusal of an id it does not run.
+        for f in store_flows()
+            .into_iter()
+            .filter(|f| f.pools == [other.to_string()])
+        {
+            refused_without_a_run(
+                &client,
+                &format!("Pool check: {pool}"),
+                &f.id,
+                EVERY_CAPABILITY,
+                not_run_here(pool),
+            )
+            .await;
+        }
     }
 }
 
-/// An id no store file has, and the store's sub-flow `contract-part` (its
-/// file has `tamma:subflow`: only other flows start it), started by a client
-/// on each pool: the refusal the gateway has always given for an id the pool
-/// does not run (Tamma #817: Desktop `422 CELL.UNSUPPORTED_IN_POOL`, SaaS the
-/// cell's `404 unknown_workflow`, which the gateway gives as `404 not_found`),
-/// and no run. On the live cells (before #817) the same, as their list in
-/// code has neither id.
+/// An id no store file has, and each sub-flow of the store (its file has
+/// `tamma:subflow`: only other flows start it), started by a client on each
+/// pool: the refusal the gateway has always given for an id the pool does
+/// not run (not_run_here), and no run. On the live cells (before #817) the
+/// same, as their list in code has neither id.
 async fn unknown_and_subflow_refusals(c: &Client<'_>) {
-    let saas = c.on_surface(CellPool::Saas);
-    for (pool, client, want) in [
-        (
-            "desktop",
-            c,
-            (StatusCode::UNPROCESSABLE_ENTITY, "CELL.UNSUPPORTED_IN_POOL"),
-        ),
-        ("saas", &saas, (StatusCode::NOT_FOUND, "not_found")),
-    ] {
-        for id in ["no-such-flow", "contract-part"] {
-            let r = start_declaring(client, id, EVERY_CAPABILITY).await;
-            eprintln!(
-                ">>> Refusal check: {pool}: start of {id}: HTTP {} {}",
-                r.status.as_u16(),
-                r.body["code"]
-            );
-            assert_eq!(
-                (r.status, r.body["code"].as_str()),
-                (want.0, Some(want.1)),
-                "{pool} {id}: {}",
-                shown(&r.body)
-            );
-            for key in ["run_id", "run_token", "directive", "decision"] {
-                assert!(r.body.get(key).is_none(), "{key} in {}", shown(&r.body));
-            }
+    let mut ids = vec!["no-such-flow".to_string()];
+    ids.extend(
+        store_flows()
+            .into_iter()
+            .filter(|f| f.subflow)
+            .map(|f| f.id),
+    );
+    assert!(ids.len() > 1, "the store has no sub-flow");
+    for pool in ["desktop", "saas"] {
+        let client = on_pool(c, pool);
+        for id in &ids {
+            refused_without_a_run(
+                &client,
+                &format!("Refusal check: {pool}"),
+                id,
+                EVERY_CAPABILITY,
+                not_run_here(pool),
+            )
+            .await;
         }
     }
-    assert!(!active_workflows(c)
-        .await
-        .contains(&"contract-part".to_string()));
 }
 
 /// Engine 14 (Tamma #815): the made-up `file-issues` has a bookkeeping stage
 /// whose `tracker_action` takes its `items` from the `draft` stage's reply
 /// (`{"from": "draft.issues"}`). Without `data_calls` the catalog leaves the
-/// flow out and its start is `422 PROTOCOL.UPDATE_REQUIRED`; with it the call
-/// reaches the client as the file has it.
+/// flow out and its start is `422 PROTOCOL.UPDATE_REQUIRED`, with no run; with
+/// it the call reaches the client as the file has it.
 async fn data_call_cases(c: &Client<'_>) {
     const WITHOUT: &str =
         "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts";
@@ -2972,25 +3090,14 @@ async fn data_call_cases(c: &Client<'_>) {
         "{}",
         shown(&r.body)
     );
-    let old = start_declaring(c, "file-issues", WITHOUT).await;
-    eprintln!(
-        ">>> Data call check: without data_calls: file-issues not in the catalog, start HTTP {} {}",
-        old.status.as_u16(),
-        old.body["code"]
-    );
-    assert_eq!(
-        old.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        shown(&old.body)
-    );
-    assert_eq!(
-        old.body["code"],
-        "PROTOCOL.UPDATE_REQUIRED",
-        "{}",
-        shown(&old.body)
-    );
-    assert!(old.body.get("run_token").is_none(), "{}", shown(&old.body));
+    refused_without_a_run(
+        c,
+        "Data call check: without data_calls (not in the catalog)",
+        "file-issues",
+        WITHOUT,
+        (StatusCode::UNPROCESSABLE_ENTITY, "PROTOCOL.UPDATE_REQUIRED"),
+    )
+    .await;
 
     let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
     let listed = catalog_entries("with data_calls", &r);

@@ -210,6 +210,11 @@ jobs:
             # The stage prompt case must run (real_cell_contract 4.7): run.sh
             # fails, rather than skips it, if it does not find the capability.
             stage_prompts: "1"
+            # The engine 14 cases must run too: each pool's catalog from the flow
+            # files' pools (#817) and the data call case (#815). run.sh fails if it
+            # does not find either in the source.
+            file_pools: "1"
+            data_calls: "1"
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bff40d0 on both
           # pools (Tamma #811, engine 12, the cell's workflow catalog). Built here from
           # the same commit, with the test store build arg as above: production's image
@@ -236,6 +241,8 @@ jobs:
           ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
           UPGRADE_RUNS: ${{ matrix.cell.upgrade_runs }}
           REQUIRE_STAGE_PROMPTS: ${{ matrix.cell.stage_prompts }}
+          REQUIRE_FILE_POOLS: ${{ matrix.cell.file_pools }}
+          REQUIRE_DATA_CALLS: ${{ matrix.cell.data_calls }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.
