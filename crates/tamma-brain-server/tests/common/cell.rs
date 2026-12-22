@@ -11,7 +11,10 @@
 //! * `plan` → `execute(implement)`, or for workflow `fanout-review` a
 //!   `spawn_sub_workflows` of two child instances (`implement`)
 //! * `implement` → `complete`
-//! * fan-in on `fan` with every child completed → `complete`
+//! * fan-in on `fan` with every child completed → `complete`; a claim
+//!   that differs from how a child ended → `409 child_outcome_mismatch`;
+//!   a child that ended `not_delivered` ends the parent so. Every fan-in
+//!   end finishes the parent and records how (`nested-fanout` nests one).
 //! * `desktop-requirements`: `plan` with verdict `clarify` → `await_human`
 //!   with `questions`; any other verdict → `complete` with a body. Every
 //!   answer echoes the start's `run_context`.
@@ -324,6 +327,15 @@ impl MockCell {
     /// Hits on `path`.
     pub fn hits_on(&self, path: &str) -> Vec<Hit> {
         self.hits().into_iter().filter(|h| h.path == path).collect()
+    }
+
+    /// Records `ended` as how every finished child instance ended, as if
+    /// the cell's own record differed from the proof a client holds.
+    pub fn record_child_outcomes(&self, ended: InternalCellDecision) {
+        let mut m = self.inner.instances.lock().expect("lock");
+        for i in m.values_mut().filter(|i| i.finished && i.parent.is_some()) {
+            i.outcome = Some(ended.clone());
+        }
     }
 
     /// Drop every stored workflow instance, simulating cell retention pruning.
@@ -702,6 +714,17 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     )
 }
 
+/// Ends an instance with `ended`, as the direct paths do: it is finished
+/// (no longer active) and a parent's fan-in reads how it ended.
+fn finish(inner: &Inner, id: String, ended: InternalCellDecision) -> Response {
+    let bm = advance_bookmark(inner, &id, "done");
+    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+        i.finished = true;
+        i.outcome = Some(ended.clone());
+    }
+    respond(id, bm, ended)
+}
+
 fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     let mut m = inner.instances.lock().expect("lock");
     let i = m.get_mut(id).expect("instance");
@@ -1054,6 +1077,30 @@ async fn next(
             adopt(inner, &id, vec![cid]);
             subflow_answer(inner, id, bm)
         }
+        // A flow whose child fans out in its turn (a refusal two down).
+        "plan" if inst.workflow_id == "nested-fanout" => {
+            let (cid, cbm) = new_instance(inner, "coding-fanout", "plan");
+            let bm = advance_bookmark(inner, &id, "fan");
+            adopt(inner, &id, vec![cid.clone()]);
+            respond(
+                id,
+                bm,
+                InternalCellDecision::SpawnSubWorkflows {
+                    stage_id: "fan".into(),
+                    await_all: true,
+                    children: vec![InternalChildSpawn {
+                        elsa_instance_id: cid,
+                        bookmark_token: cbm,
+                        workflow_id: "coding-fanout".into(),
+                        role: Role::Planner,
+                        step: step("plan", "plan the child flow"),
+                        inputs: None,
+                        reads_stages: None,
+                    }],
+                    child_states: None,
+                },
+            )
+        }
         "plan" if inst.workflow_id == "coding-fanout" => {
             let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
             let bm = advance_bookmark(inner, &id, "fan");
@@ -1212,18 +1259,16 @@ async fn next(
                 Some(InternalCellDecision::NotDelivered(body)) => Some(body.clone()),
                 _ => None,
             }) {
-                let bm = advance_bookmark(inner, &id, "done");
-                return respond(id, bm, InternalCellDecision::NotDelivered(body));
+                return finish(inner, id, InternalCellDecision::NotDelivered(body));
             }
             if req
                 .children
                 .iter()
                 .any(|c| c.outcome != ChildOutcome::Completed)
             {
-                let bm = advance_bookmark(inner, &id, "done");
-                return respond(
+                return finish(
+                    inner,
                     id,
-                    bm,
                     InternalCellDecision::Escalate(EscalationDirective {
                         stage_id: "fan".into(),
                         reason_code: "child_not_completed".into(),
@@ -1231,8 +1276,7 @@ async fn next(
                     }),
                 );
             }
-            let bm = advance_bookmark(inner, &id, "done");
-            respond(id, bm, InternalCellDecision::Complete(None))
+            finish(inner, id, InternalCellDecision::Complete(None))
         }
         _ => StatusCode::CONFLICT.into_response(),
     }

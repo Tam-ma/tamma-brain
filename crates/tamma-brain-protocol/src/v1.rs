@@ -1216,9 +1216,14 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         const FIELDS: [&str; 2] = ["id", "status"];
         let readable = calls.iter().all(|call| match call {
             Value::Null => true,
-            Value::Object(m) => m
-                .iter()
-                .all(|(k, v)| FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())),
+            // Both fields are required when the cell reads a call, so one
+            // without either is `invalid_body` there, before any rule.
+            Value::Object(m) => {
+                FIELDS.iter().all(|f| m.contains_key(*f))
+                    && m.iter().all(|(k, v)| {
+                        FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())
+                    })
+            }
             _ => false,
         });
         let bad_call = |call: &Value| {

@@ -7290,7 +7290,109 @@ async fn a_refusal_in_a_child_ends_the_parent_not_delivered() {
         } else {
             assert!(summary.get("reason_code").is_none(), "{}", end.body);
         }
+        // The parent has ended: it is no longer an active run.
+        let active = owner.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+        let runs = active.body["runs"].as_array().expect("runs");
+        assert!(
+            runs.iter().all(|r| r["run_id"] != parent.body["run_id"]),
+            "{}",
+            active.body
+        );
     }
+}
+
+/// A fan-in that claims `outcome` for one child.
+async fn fan_in_claiming(
+    owner: &Client<'_>,
+    parent: &Cursor,
+    child_id: &Value,
+    proof: &Value,
+    outcome: &str,
+) -> Resp {
+    let mut r = receipt(&[]);
+    r["child_summaries"] = json!([{
+        "child_run_id": child_id,
+        "outcome": outcome,
+        "completion_proof": proof,
+    }]);
+    owner
+        .next(&parent.run_token, parent.step_seq, &parent.stage, r)
+        .await
+}
+
+/// Tamma #803: a refusal two flows down keeps going up. The grandchild's
+/// refusal ends its parent `not_delivered`; that child's proof says
+/// `escalated` too, so the root's fan-in claims it so and the root ends
+/// `not_delivered`, with `undo_failed` carried all the way, and is no
+/// longer active.
+#[tokio::test]
+async fn a_refusal_two_flows_down_reaches_the_root() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-nf", "seat-nf", CellPool::Desktop)
+            .await;
+    let root = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "nested-fanout", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.body);
+    let mut rcur = Cursor::from_start(&root);
+    let (kind, spawn) = rcur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (child_id, mut ccur) = child_of(&spawn);
+    let (kind, spawn) = ccur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (grandchild_id, mut gcur) = child_of(&spawn);
+    let mut refused = receipt(&["test_report"]);
+    refused["action_key"] = json!("push");
+    refused["action_outcome"] = json!("denied");
+    refused["notes"] = json!("undo_failed");
+    let (kind, done) = gcur.step(&owner, refused).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+
+    let mid = fan_in_claiming(
+        &owner,
+        &ccur,
+        &grandchild_id,
+        &done.body["run_token"],
+        "escalated",
+    )
+    .await;
+    assert_eq!(mid.status, StatusCode::OK, "{}", mid.body);
+    assert_eq!(mid.body["decision"]["kind"], "complete", "{}", mid.body);
+    assert_eq!(mid.body["decision"]["body"]["outcome"], "not_delivered");
+    assert_eq!(mid.body["decision"]["body"]["reason_code"], "undo_failed");
+
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let wrong = fan_in_claiming(
+        &owner,
+        &rcur,
+        &child_id,
+        &mid.body["run_token"],
+        "completed",
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+    let end = fan_in_claiming(
+        &owner,
+        &rcur,
+        &child_id,
+        &mid.body["run_token"],
+        "escalated",
+    )
+    .await;
+    assert_eq!(end.status, StatusCode::OK, "{}", end.body);
+    assert_eq!(end.body["decision"]["kind"], "complete", "{}", end.body);
+    assert_eq!(end.body["decision"]["body"]["outcome"], "not_delivered");
+    assert_eq!(end.body["decision"]["body"]["reason_code"], "undo_failed");
+
+    let active = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    assert_eq!(active.body["runs"], json!([]), "{}", active.body);
 }
 
 /// A child that completes still fans in as `completed`, and one that the
@@ -7313,6 +7415,40 @@ async fn the_mock_cell_keeps_the_cells_fan_in_outcome_rule() {
     let (child_id, mut ccur) = child_of(&spawn);
     let (kind, done) = ccur.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
+    let end = fan_in(&owner, &pcur, &child_id, &done.body["run_token"]).await;
+    assert_eq!(end.status, StatusCode::OK, "{}", end.body);
+    assert_eq!(end.body["decision"]["body"]["outcome"], "succeeded");
+}
+
+/// The mock's `409 child_outcome_mismatch`: a claim the gateway lets
+/// through (the proof says completed) but that the cell has recorded
+/// otherwise is refused by the cell, and the gateway answers `409` and
+/// keeps the parent where it was, so the right claim still fans in.
+#[tokio::test]
+async fn a_fan_in_the_cell_finds_mismatched_is_a_conflict() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fm", "seat-fm", CellPool::Desktop)
+            .await;
+    let parent = owner
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    let mut pcur = Cursor::from_start(&parent);
+    let (_, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
+    let (child_id, mut ccur) = child_of(&spawn);
+    let (kind, done) = ccur.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    // The cell records the child as refused, though its proof says done.
+    t.desktop[0].record_child_outcomes(InternalCellDecision::NotDelivered(None));
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let end = fan_in(&owner, &pcur, &child_id, &done.body["run_token"]).await;
+    assert_eq!(end.status, StatusCode::CONFLICT, "{}", end.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before + 1);
+    // The cell's own record again: the same claim fans in.
+    t.desktop[0].record_child_outcomes(InternalCellDecision::Complete(None));
     let end = fan_in(&owner, &pcur, &child_id, &done.body["run_token"]).await;
     assert_eq!(end.status, StatusCode::OK, "{}", end.body);
     assert_eq!(end.body["decision"]["body"]["outcome"], "succeeded");

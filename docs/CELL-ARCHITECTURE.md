@@ -276,7 +276,9 @@ them, `400` with the cell's code for a client value outside them):
   Templates go out unfilled; only the client fills them, on its own computer.
 * On a receipt: `calls [{id, status}]`, at most 4 with ids `call-0`, `call-1`, … each once
   and `status` one of `done`, `needs_approval`, `denied`, `failed`, `skipped`, `unknown`
-  (`400 invalid_calls`, in the shared receipt check, a `null` call included); and `reason_code`, one of
+  (`400 invalid_calls`, in the shared receipt check, a `null` call or a `null` id or status
+  included; a call without an `id` or `status` key the cell cannot read, so it is the generic
+  invalid-body answer); and `reason_code`, one of
   `fill_too_long` and `missing_stage_output` (`400 invalid_reason_code`).
 * On respond: `reason_code`, one of the same two, instead of `choice`, when the client could
   not show the wait. Never with `choice`, `answer` or `resume_state` (`400`).
