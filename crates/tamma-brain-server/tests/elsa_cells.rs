@@ -2549,6 +2549,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                 review_vote: None,
                 labels: None,
                 reads_stages: None,
+                extras: Default::default(),
             },
         ));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3431,12 +3432,15 @@ fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::In
                 tier: tamma_brain_protocol::ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns,
+                timeout_ms: None,
+                skill: None,
             }],
             max_retries: 1,
             output_schema: None,
             review_vote: None,
             labels: None,
             reads_stages: None,
+            extras: Default::default(),
         },
     )
 }
@@ -4026,12 +4030,15 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
             tier: ModelTier::Frontier,
             allowed_tools: vec!["read".into()],
             max_turns: None,
+            timeout_ms: None,
+            skill: None,
         }],
         max_retries: 2,
         output_schema: Some(REVIEW_VOTE_OUTPUT_SCHEMA.into()),
         review_vote: Some(true),
         labels: None,
         reads_stages: None,
+        extras: Default::default(),
     }));
     let to_review = owner
         .post(
@@ -4070,6 +4077,7 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
             "tamma:auto".into(),
         ]),
         reads_stages: None,
+        extras: Default::default(),
     }));
 
     // Submit vote receipt with executed_role: "pentester".
@@ -4136,6 +4144,7 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
         review_vote: None,
         labels: Some(vec!["arbitrary-free-text-label".into()]),
         reads_stages: None,
+        extras: Default::default(),
     }));
     let bad_upstream = owner
         .post(
@@ -4154,4 +4163,241 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
         "{}",
         bad_upstream.body
     );
+}
+
+fn contract_fixture() -> serde_json::Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/contract/brain-protocol-contract.v1.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture")).expect("parse")
+}
+
+/// Every exact call type and optional step field in the shared contract
+/// fixture reaches the client exactly as the cell sent it.
+#[tokio::test]
+async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
+    use tamma_brain_protocol::internal::{InternalCellDecision, InternalStep};
+    let f = contract_fixture();
+    let mut step_json = f["steps"][0].clone();
+    step_json["exact_calls"] = f["exact_calls"].clone();
+    let step: InternalStep = serde_json::from_value(step_json.clone()).expect("step");
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ec", "seat-ec", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    let body = &next.body["decision"]["body"];
+    assert_eq!(body["exact_calls"], f["exact_calls"]);
+    for key in [
+        "reads_stages",
+        "labels",
+        "output_schema",
+        "review_vote",
+        "step_kind",
+        "narration",
+        "timeout_ms",
+        "poll_interval_ms",
+        "retry_policy",
+        "approval_policy",
+    ] {
+        assert_eq!(body[key], step_json[key], "{key}");
+    }
+}
+
+/// A plain step carries none of the optional fields.
+#[tokio::test]
+async fn elsa_cell_step_without_extras_carries_none() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ne", "seat-ne", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(step_with_turns(Some(8)));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    let body = next.body["decision"]["body"].as_object().expect("body");
+    for key in [
+        "step_kind",
+        "narration",
+        "timeout_ms",
+        "poll_interval_ms",
+        "retry_policy",
+        "approval_policy",
+    ] {
+        assert!(!body.contains_key(key), "{key}");
+    }
+    assert!(body["exact_calls"][0].get("skill").is_none());
+}
+
+/// An exact call type the gateway does not read fails with a closed code
+/// that names the type, never a generic contract error; an unprintable
+/// name is not echoed.
+#[tokio::test]
+async fn elsa_cell_unknown_call_type_fails_with_a_closed_code_naming_it() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-uc", "seat-uc", CellPool::Desktop)
+            .await;
+    for (ty, shown) in [
+        ("sample_future_call", "sample_future_call"),
+        ("Bad Type\n<b>", "(unreadable)"),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let cur = Cursor::from_start(&start);
+        let mut step = f["steps"][1].clone();
+        step["exact_calls"] = json!([f["exact_calls"][13], {"type": ty, "anything": 1}]);
+        t.desktop[0].fail_next_with_body(
+            200,
+            json!({
+                "elsa_instance_id": "inst-x",
+                "bookmark_token": "bm-x",
+                "workflow_version": "1.0.0",
+                "pack_version": "cells@1.0.0",
+                "decision": {"kind": "execute", "body": step},
+            }),
+        );
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(next.status, StatusCode::BAD_GATEWAY, "{}", next.body);
+        assert_eq!(
+            next.body["code"], f["unknown_exact_call"]["error_code"],
+            "{}",
+            next.body
+        );
+        let msg = next.body["message"].as_str().expect("message");
+        assert!(msg.contains(&format!("'{shown}'")), "{msg}");
+    }
+}
+
+/// A malformed response that is not a step is a generic contract error, even
+/// if some unrelated part of it holds an `exact_calls` list.
+#[tokio::test]
+async fn elsa_cell_unknown_type_outside_a_step_is_a_generic_error() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ug", "seat-ug", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": "inst-x",
+            "bookmark_token": "bm-x",
+            "workflow_version": "1.0.0",
+            "pack_version": "cells@1.0.0",
+            "decision": {"kind": "complete", "body": {"assumed": "not a bool",
+                "coding": {"exact_calls": [{"type": "sample_future_call"}]}}},
+        }),
+    );
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_GATEWAY, "{}", next.body);
+    assert_eq!(next.body["code"], "CELL.UPSTREAM_ERROR", "{}", next.body);
+}
+
+/// Text fields may carry Windows line ends.
+#[tokio::test]
+async fn elsa_cell_file_issue_body_with_crlf_passes() {
+    use tamma_brain_protocol::internal::{InternalCellDecision, InternalStep};
+    let f = contract_fixture();
+    let mut call = f["exact_calls"][7].clone();
+    call["body"] = json!("Found during review.\r\n\r\n- reads the file twice\r\n");
+    let mut step = f["steps"][1].clone();
+    step["exact_calls"] = json!([call]);
+    let step: InternalStep = serde_json::from_value(step).expect("step");
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-cr", "seat-cr", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["exact_calls"][0], call);
+}
+
+/// Out-of-bounds values in the new call types and step fields are the
+/// cell's error, not passed on.
+#[tokio::test]
+async fn elsa_cell_new_fields_out_of_bounds_are_refused() {
+    use tamma_brain_protocol::internal::{InternalCellDecision, InternalStep};
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ob", "seat-ob", CellPool::Desktop)
+            .await;
+    let bad: Vec<(&str, serde_json::Value)> = vec![
+        ("timeout_ms", json!(0)),
+        ("timeout_ms", json!(90_000_000u64)),
+        (
+            "narration",
+            json!({"label": "x\ny", "message": "m", "importance": "normal"}),
+        ),
+        (
+            "retry_policy",
+            json!({"max_retries": 200, "backoff_base_ms": 90_000_000u64, "backoff_max_ms": 0, "max_turn_resumes": 0}),
+        ),
+        (
+            "exact_calls",
+            json!([{"type": "tracker_action", "action": ""}]),
+        ),
+        (
+            "exact_calls",
+            json!([{"type": "file_issue", "kind": "tech-debt", "title": "a\nb", "body": "", "labels": [], "doc_location_hint": "", "code_comment": {"prefix": "", "sites": []}, "when": "backlog", "finding_ids": []}]),
+        ),
+    ];
+    for (key, value) in bad {
+        let mut step = f["steps"][1].clone();
+        step[key] = value.clone();
+        let step: InternalStep = serde_json::from_value(step).expect("step");
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_GATEWAY,
+            "{key}={value}: {}",
+            next.body
+        );
+    }
+}
+
+/// Elsa's undo endings reach the client with their reason codes unchanged.
+#[tokio::test]
+async fn elsa_cell_undo_escalation_reason_codes_pass_unchanged() {
+    use tamma_brain_protocol::internal::InternalCellDecision;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-un", "seat-un", CellPool::Desktop)
+            .await;
+    for e in f["escalations"].as_array().expect("escalations") {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let mut cur = Cursor::from_start(&start);
+        let d: tamma_brain_protocol::EscalationDirective =
+            serde_json::from_value(e.clone()).expect("escalation");
+        t.desktop[0].next_step_with(InternalCellDecision::Escalate(d));
+        let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "escalate", "{}", next.body);
+        assert_eq!(
+            next.body["decision"]["body"]["reason_code"],
+            e["reason_code"]
+        );
+    }
 }

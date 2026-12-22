@@ -391,7 +391,7 @@ fn directives_carry_exact_calls() {
         Decision::Execute(x) => {
             assert_eq!(x.stage_id, "probe");
             assert!(x.exact_calls.iter().any(|c| matches!(c,
-                ExactCall::VerifyGate { gate_id, required_checks } if gate_id == "sample-gate" && required_checks == &["tests", "lint"])));
+                ExactCall::VerifyGate { gate_id, required_checks, .. } if gate_id == "sample-gate" && required_checks == &["tests", "lint"])));
         }
         other => panic!("{}", kind(&other)),
     }
@@ -937,7 +937,9 @@ fn main_at_send(e: &Engine) -> Run {
     assert_eq!(
         push.exact_calls,
         vec![ExactCall::GitAction {
-            action_key: "push".into()
+            action_key: "push".into(),
+            base_ref: None,
+            allow_detached: None,
         }]
     );
     run
@@ -2242,6 +2244,8 @@ fn finalize_keeps_flow_limits_and_refuses_unlimited_turns_for_old_runs() {
         tier: ModelTier::Balanced,
         allowed_tools: vec!["read".into()],
         max_turns,
+        timeout_ms: None,
+        skill: None,
     };
     let parts = |calls| crate::engine::DirectiveParts {
         step_id: "s-1".into(),
@@ -2258,6 +2262,7 @@ fn finalize_keeps_flow_limits_and_refuses_unlimited_turns_for_old_runs() {
         review_vote: None,
         labels: None,
         reads_stages: &[],
+        extras: &crate::engine::NO_EXTRAS,
     };
     let limited = [turn(Some(7))];
     let unlimited = [turn(Some(7)), turn(None)];
@@ -2779,6 +2784,7 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         review_vote: None,
         labels: None,
         reads_stages: reads,
+        extras: &crate::engine::NO_EXTRAS,
     };
     static ONE: std::sync::LazyLock<Vec<String>> =
         std::sync::LazyLock::new(|| vec!["outline".to_string()]);
@@ -2787,4 +2793,16 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
     assert_eq!(none.directive_hash, again.directive_hash);
     let one = crate::engine::finalize_directive(&wm, &claims, parts(&ONE), NOW).expect("one");
     assert_ne!(none.directive_hash, one.directive_hash);
+    // Step extras are hashed and passed on when set, and only then.
+    static TIMED: std::sync::LazyLock<tamma_brain_protocol::StepExtras> =
+        std::sync::LazyLock::new(|| tamma_brain_protocol::StepExtras {
+            timeout_ms: Some(1000),
+            ..Default::default()
+        });
+    let mut p = parts(&[]);
+    p.extras = &TIMED;
+    let timed = crate::engine::finalize_directive(&wm, &claims, p, NOW).expect("timed");
+    assert_ne!(none.directive_hash, timed.directive_hash);
+    assert_eq!(timed.extras.timeout_ms, Some(1000));
+    assert!(none.extras.is_empty());
 }

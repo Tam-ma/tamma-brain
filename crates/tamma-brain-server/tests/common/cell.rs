@@ -321,12 +321,15 @@ fn step(stage: &str, title: &str) -> InternalStep {
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: None,
+            timeout_ms: None,
+            skill: None,
         }],
         max_retries: 2,
         output_schema: None,
         review_vote: None,
         labels: None,
         reads_stages: None,
+        extras: Default::default(),
     }
 }
 
@@ -596,6 +599,7 @@ async fn start(
             review_vote: None,
             labels: None,
             reads_stages: None,
+            extras: Default::default(),
         }
     } else {
         step("plan", &req.issue.title)

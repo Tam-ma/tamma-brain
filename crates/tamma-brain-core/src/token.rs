@@ -847,7 +847,11 @@ mod tests {
         let a = codec.seal(&c).expect("seal");
         let b = codec.seal(&c).expect("seal");
         assert!(a != b, "nonce must randomise output");
-        assert!(!a.contains("sample-main") && !a.contains("Fix"));
+        // Whole plaintext values: a 3-letter needle turns up in random
+        // base64 about once in 500 tokens.
+        for needle in ["sample-main", "Fix login", "Users cannot log in"] {
+            assert!(!a.contains(needle), "{needle}");
+        }
     }
 
     #[test]

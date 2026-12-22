@@ -532,7 +532,25 @@ fn call_types() -> Vec<String> {
     call_schemas().into_iter().map(|(t, _)| t).collect()
 }
 
-/// Each [`ExactCall`] variant's input schema, split out of the tagged enum.
+/// Call types and fields only Elsa cells send. Lite packs refuse them (see
+/// `validate_exact_calls`), so the flow catalog leaves them out.
+pub(crate) const CELL_ONLY_CALLS: &[&str] = &[
+    "file_issue",
+    "project_probe",
+    "hygiene_action",
+    "done_facts",
+    "tracker_action",
+];
+pub(crate) const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
+    ("provider_turn", "timeout_ms"),
+    ("provider_turn", "skill"),
+    ("verify_gate", "checks"),
+    ("git_action", "base_ref"),
+    ("git_action", "allow_detached"),
+];
+
+/// Each [`ExactCall`] variant a Lite pack may use, with its input schema,
+/// split out of the tagged enum.
 fn call_schemas() -> Vec<(String, Value)> {
     let root = serde_json::to_value(schema_for!(ExactCall)).unwrap_or(Value::Null);
     let defs = root.get("definitions").cloned().unwrap_or(Value::Null);
@@ -548,9 +566,15 @@ fn call_schemas() -> Vec<(String, Value)> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        if CELL_ONLY_CALLS.contains(&ty.as_str()) {
+            continue;
+        }
         let mut s = v.clone();
         if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
             props.remove("type");
+            for (_, field) in CELL_ONLY_FIELDS.iter().filter(|(t, _)| *t == ty) {
+                props.remove(*field);
+            }
         }
         if let Some(req) = s.get_mut("required").and_then(Value::as_array_mut) {
             req.retain(|r| r != "type");
@@ -608,7 +632,52 @@ pub fn pack_schema() -> RootSchema {
         "A pack of Lite playbooks (workflows), run by the Tamma brain gateway. Generated from the Rust types; do not edit."
             .into(),
     );
-    s
+    let mut v = serde_json::to_value(&s).unwrap_or(Value::Null);
+    strip_cell_only(&mut v);
+    serde_json::from_value(v).unwrap_or(s)
+}
+
+/// Remove the call types and fields only Elsa cells send from a schema that
+/// holds `ExactCall` alternatives, and the definitions only they used.
+fn strip_cell_only(v: &mut Value) {
+    let ty_of = |alt: &Value| {
+        alt.pointer("/properties/type/enum/0")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    if let Some(alts) = v
+        .pointer_mut("/definitions/ExactCall/oneOf")
+        .and_then(Value::as_array_mut)
+    {
+        alts.retain(|alt| !CELL_ONLY_CALLS.contains(&ty_of(alt).as_str()));
+        for alt in alts.iter_mut() {
+            let ty = ty_of(alt);
+            for (_, field) in CELL_ONLY_FIELDS.iter().filter(|(t, _)| *t == ty) {
+                if let Some(p) = alt.get_mut("properties").and_then(Value::as_object_mut) {
+                    p.remove(*field);
+                }
+            }
+        }
+    }
+    // Drop definitions nothing refers to any more (repeat: they nest).
+    loop {
+        let text = v.to_string();
+        let Some(defs) = v.get_mut("definitions").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let unused: Vec<String> = defs
+            .keys()
+            .filter(|k| !text.contains(&format!("\"#/definitions/{k}\"")))
+            .cloned()
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        for k in unused {
+            defs.remove(&k);
+        }
+    }
 }
 
 pub const PACK_SCHEMA_ID: &str = "https://schemas.tamma.dev/flows/v1/lite-pack.schema.json";
