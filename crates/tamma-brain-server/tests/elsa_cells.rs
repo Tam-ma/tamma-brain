@@ -2579,6 +2579,32 @@ async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
     );
 }
 
+/// A v2 start of a listed root as a client declaring `capabilities`: the
+/// Desktop cycle for a made-up `docs` task, `desktop-coding` with the
+/// `run_context` a Desktop-only root needs, any other with a plain issue.
+async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp {
+    let id = entry["id"].as_str().expect("id");
+    let body = match id {
+        "desktop-issue-cycle" => made_up_cycle("Catalog check: a listed flow starts", &[]),
+        "desktop-coding" => json!({
+            "workflow_id": id,
+            "issue": issue(),
+            "protocol_version": "v2",
+            "run_context": {"device_id": "dev-1", "thread_id": "catalog-thread", "origin": "chat"}
+        }),
+        _ => json!({"workflow_id": id, "issue": issue(), "protocol_version": "v2"}),
+    };
+    c.post_with_headers(
+        "/v1/workflows/start",
+        body,
+        &[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            capabilities,
+        )],
+    )
+    .await
+}
+
 /// The gateway's Full catalog (`GET /v1/workflows/catalog`) on cells with the
 /// cell's catalog route (Tamma #811), over the run's made-up store: what it
 /// lists agrees with what a start does, flow by flow.
@@ -2618,27 +2644,31 @@ async fn catalog_cases(c: &Client<'_>) {
         );
     }
 
-    // A flow listed available starts.
-    let cycle = catalog_entry(&listed, "desktop-issue-cycle")
-        .unwrap_or_else(|| panic!("desktop-issue-cycle is not listed: {}", shown(&base.body)));
-    assert_eq!(cycle["available"], true, "{}", shown(cycle));
-    let started = c
-        .post_with_headers(
-            "/v1/workflows/start",
-            made_up_cycle("Catalog check: a listed flow starts", &[]),
-            &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, BASE)],
-        )
-        .await;
-    start_matches_catalog(c, cycle, &started).await;
+    // Exactly the store's roots this client could start: the Desktop roots
+    // (desktop-coding too: Tamma lists it as a Desktop root) and the
+    // switched-off `research`; never a child flow, nor a gated flow.
+    let ids = |entries: &[Value]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|w| w["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    assert_eq!(
+        ids(&listed),
+        ["desktop-coding", "desktop-issue-cycle", "research"],
+        "{}",
+        shown(&base.body)
+    );
+
+    // Every root listed available starts, with the catalog's `delivers_changes`.
+    for entry in listed.iter().filter(|w| w["available"] == true) {
+        let started = start_listed(c, entry, BASE).await;
+        start_matches_catalog(c, entry, &started).await;
+    }
 
     // Without its capability a gated flow is left out (the cell lists only
     // what this client could start) and its start says the client must update.
     for (flow, capability) in GATED {
-        assert!(
-            catalog_entry(&listed, flow).is_none(),
-            "{flow} needs {capability} and is listed without it: {}",
-            shown(&base.body)
-        );
         let old = start_declaring(c, flow, BASE).await;
         assert_eq!(
             old.status,
@@ -2655,15 +2685,26 @@ async fn catalog_cases(c: &Client<'_>) {
         eprintln!(">>> Catalog check: {flow} without {capability}: not listed, start 422");
     }
 
-    // With every capability each is listed available, and starts with the
-    // catalog's `delivers_changes`.
+    // With every capability the gated flows are listed too, available, and
+    // every available root starts with the catalog's `delivers_changes`.
     let all = catalog_declaring(c, ALL, &[]).await;
     let full = catalog_entries("with every capability", &all);
-    for (flow, _) in GATED {
-        let entry = catalog_entry(&full, flow)
-            .unwrap_or_else(|| panic!("{flow} is not listed: {}", shown(&all.body)));
+    assert_eq!(
+        ids(&full),
+        [
+            "desktop-coding",
+            "desktop-issue-cycle",
+            "plan",
+            "research",
+            "spec",
+            "split-work"
+        ],
+        "{}",
+        shown(&all.body)
+    );
+    for entry in full.iter().filter(|w| w["id"] != "research") {
         assert_eq!(entry["available"], true, "{}", shown(entry));
-        let started = start_declaring(c, flow, ALL).await;
+        let started = start_listed(c, entry, ALL).await;
         start_matches_catalog(c, entry, &started).await;
     }
     for entry in &listed {
@@ -2795,19 +2836,52 @@ fn swap_cells(check: &str, label: &str, image: &str, files: &str, store: bool) {
         "the cells did not come up on {label}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Each of the four cells must now run exactly `image`: a cell left on the
+    // image before would pass every later check (both are engine 12 on the
+    // same store) without testing the swap at all.
+    let want = std::process::Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+        .expect("docker image inspect");
+    assert!(
+        want.status.success(),
+        "{check}: cannot inspect {image}: {}",
+        String::from_utf8_lossy(&want.stderr)
+    );
+    let want = String::from_utf8_lossy(&want.stdout).trim().to_string();
+    assert!(!want.is_empty(), "{check}: {image} has no image ID");
     for (svc, _) in CONTRACT_CELLS {
         let id = compose(files)
             .args(["ps", "-q", svc])
             .output()
             .expect("docker compose ps");
+        assert!(
+            id.status.success(),
+            "{check}: docker compose ps {svc}: {}",
+            String::from_utf8_lossy(&id.stderr)
+        );
         let id = String::from_utf8_lossy(&id.stdout).trim().to_string();
-        let image = std::process::Command::new("docker")
-            .args(["inspect", "--format", "{{.Config.Image}} {{.Image}}", &id])
+        assert!(
+            !id.is_empty() && !id.contains('\n'),
+            "{check}: {svc} is not one running container: '{id}'"
+        );
+        let inspected = std::process::Command::new("docker")
+            .args(["inspect", "--format", "{{.Image}} {{.State.Running}}", &id])
             .output()
             .expect("docker inspect");
-        eprintln!(
-            ">>> {check}: {svc} on {label} runs {}",
-            String::from_utf8_lossy(&image.stdout).trim()
+        assert!(
+            inspected.status.success(),
+            "{check}: docker inspect {svc}: {}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let inspected = String::from_utf8_lossy(&inspected.stdout)
+            .trim()
+            .to_string();
+        eprintln!(">>> {check}: {svc} on {label} runs {inspected}");
+        assert_eq!(
+            inspected,
+            format!("{want} true"),
+            "{check}: {svc} does not run {label} ({image})"
         );
     }
 }
@@ -3159,6 +3233,7 @@ async fn real_cell_rollback() {
         shown(&start_wait.body)
     );
     let mut waiting = Cursor::from_start(&start_wait);
+    assert_eq!(waiting.stage, "plan", "{}", shown(&start_wait.body));
     let (kind, wait) = waiting
         .step(&c, cycle_receipt(&waiting.stage.clone()))
         .await;
@@ -3191,6 +3266,7 @@ async fn real_cell_rollback() {
     .await;
     assert_eq!(fresh.status, StatusCode::OK, "{}", shown(&fresh.body));
     let mut fresh_cur = Cursor::from_start(&fresh);
+    assert_eq!(fresh_cur.stage, "plan", "{}", shown(&fresh.body));
     let stepped = after_swap(RB, "its first step", || {
         c.next(
             &fresh_cur.run_token,
@@ -3202,6 +3278,7 @@ async fn real_cell_rollback() {
     .await;
     let kind = fresh_cur.apply(&stepped);
     assert_eq!(kind, "execute", "{}", shown(&stepped.body));
+    assert_eq!(fresh_cur.stage, "implement", "{}", shown(&stepped.body));
     eprintln!(
         ">>> Rollback check: a new run on the rollback cells started and moved to stage '{}'",
         fresh_cur.stage
@@ -3242,7 +3319,9 @@ async fn real_cell_rollback() {
             left.stage
         );
         assert_eq!(kind, "execute", "{}", shown(&old.body));
+        assert_eq!(left.stage, "implement", "{}", shown(&old.body));
     }
+    let left_on_rollback = old.status == StatusCode::OK;
 
     // The run at plan approval: the person's answer on the rollback cells.
     let answered = after_swap(
@@ -3284,6 +3363,7 @@ async fn real_cell_rollback() {
     if wait_answered {
         let kind = waiting.apply(&answered);
         assert_eq!(kind, "execute", "{}", shown(&answered.body));
+        assert_eq!(waiting.stage, "implement", "{}", shown(&answered.body));
         eprintln!(
             ">>> Rollback check: the rollback cells took the left wait on to stage '{}'",
             waiting.stage
@@ -3361,6 +3441,13 @@ async fn real_cell_rollback() {
     );
     let kind = left.apply(&resumed);
     assert_eq!(kind, "execute", "{}", shown(&resumed.body));
+    // plan -> implement (rollback cells) -> verify, or plan -> implement here.
+    let want = if left_on_rollback {
+        "verify"
+    } else {
+        "implement"
+    };
+    assert_eq!(left.stage, want, "{}", shown(&resumed.body));
     eprintln!(
         ">>> Rollback check: the new cells took the left run on: {kind} at stage '{}'",
         left.stage
@@ -3400,6 +3487,9 @@ async fn real_cell_rollback() {
     );
     let kind = waiting.apply(&next_wait);
     assert_eq!(kind, "execute", "{}", shown(&next_wait.body));
+    // Approved -> implement (rollback cells) -> verify, or approved -> implement here.
+    let want = if wait_answered { "verify" } else { "implement" };
+    assert_eq!(waiting.stage, want, "{}", shown(&next_wait.body));
     eprintln!(
         ">>> Rollback check: the new cells took the run that waited on: {kind} at stage '{}'",
         waiting.stage

@@ -39,11 +39,30 @@ STORE_DIR=""
 # A Tamma source tree (the folder that holds apps/tamma-elsa) whose cell reads its
 # flows from a signed store, and so can be built to trust this run's store.
 reads_store() { grep -q BRAIN_FLOWS_TEST_STORE_KEY "$1/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile"; }
-# The cell engine of a Tamma source tree (BrainEngine.ApiVersion); 1 before there was one.
+# The cell engine of the Tamma source tree $1 (commit $2): its one declaration
+# `const int ApiVersion = N;` in BrainEngine.cs, read in one pass. Anything else (no
+# file, no declaration, two, or N < 1) fails the run, except for the cells from
+# before the engine was declared, named here: they are engine 1.
+LEGACY_ENGINE_REFS=(
+  65fa001f8d9cfbd868404bae371100c8ccb54d69 # sha-65fa001, the cells before dff2ab5
+  e70a78934d640ea2d235313ca5e0bd35aa0a7965 # Tamma #587, the cell before #588
+)
 cell_engine() {
-  local f="$1/apps/tamma-elsa/src/Tamma.ElsaServer/BrainFlows/BrainEngine.cs" n=""
-  [[ -f "$f" ]] && n="$(grep -oE 'ApiVersion = [0-9]+' "$f" | grep -oE '[0-9]+$' | head -n1)"
-  echo "${n:-1}"
+  local f="$1/apps/tamma-elsa/src/Tamma.ElsaServer/BrainFlows/BrainEngine.cs" n="" legacy
+  if [[ -f "$f" ]] && n="$(awk '
+      match($0, /const int ApiVersion = [0-9]+;/) { v = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", v); c++ }
+      END { if (c == 1 && v + 0 >= 1) print v + 0; else exit 1 }' "$f")"; then
+    echo "$n"
+    return
+  fi
+  for legacy in "${LEGACY_ENGINE_REFS[@]}"; do
+    if [[ "$2" == "$legacy" ]]; then
+      echo 1
+      return
+    fi
+  done
+  echo "::error::no single engine declaration (const int ApiVersion = N;) in $f of '$2'" >&2
+  return 1
 }
 # Cells with the cell's own catalog route (Tamma #811 and later): real_cell_contract
 # runs the gateway's catalog cases on them; on older cells it checks the empty list.
@@ -328,7 +347,7 @@ if [[ -n "${ROLLBACK_REF:-}" ]]; then
     CELL_CONTRACT_ROLLBACK_STORE=1
     ROLLBACK_BUILD_ARGS=(${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"})
   fi
-  CELL_CONTRACT_ROLLBACK_ENGINE="$(cell_engine "$ROLLBACK_DIR")"
+  CELL_CONTRACT_ROLLBACK_ENGINE="$(cell_engine "$ROLLBACK_DIR" "$rollback_sha")"
   export CELL_CONTRACT_ROLLBACK_ENGINE
   echo ">>> Rollback check: the rollback cells are engine $CELL_CONTRACT_ROLLBACK_ENGINE, flow store: $CELL_CONTRACT_ROLLBACK_STORE"
   docker build -t "$ROLLBACK_IMAGE" ${ROLLBACK_BUILD_ARGS[@]+"${ROLLBACK_BUILD_ARGS[@]}"} \
