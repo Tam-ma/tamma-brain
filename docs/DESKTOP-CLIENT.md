@@ -119,9 +119,10 @@ All are `POST` with a JSON body.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    `events` returns none, so keep the current token. Repeating one of those three calls,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
-   replays the original answer and sets `x-tamma-idempotent-replay: true`. A step sent
-   again within the replay window (15 min) is answered even if its token has expired
-   since; any other call needs a live token.
+   replays the original answer and sets `x-tamma-idempotent-replay: true`. The same
+   receipt for the same step, sent again within the replay window (15 min), is answered
+   even if its token has expired since (`next-step` has no request id: the step and the
+   receipt are the key); any other call needs a live token.
 
 A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.
 
@@ -153,7 +154,9 @@ Full Brain only (Desktop pool).
   call ended it, or how it had already ended (`complete`, `escalate` or `halt`), so a
   repeat cancel with a token you kept is safe. When the run had already ended, the
   summary's `steps_executed` and `receipt_chain_hash` describe the token you sent, so
-  keep the original terminal response if you have it. A token that is itself terminal answers
+  keep the original terminal response if you have it. If a step was answered after the
+  token you sent (the run ended through that answer), the cancel is `409` with
+  `code: "instance_finished"` and no token: the answer that ended it holds the only proof. A token that is itself terminal answers
   `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`
