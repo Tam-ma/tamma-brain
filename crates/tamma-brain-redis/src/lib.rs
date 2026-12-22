@@ -45,8 +45,8 @@ use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, TenantCellStore},
     store::{
-        IdemKey, IdemOutcome, IdempotencyStore, Op, RunMark, RunPosition, StoreUnavailable,
-        DEFAULT_HIGH_WATER_TTL_MS,
+        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, RunPosition,
+        StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
     },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
@@ -265,7 +265,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             Ok(Some(stored)) => Self::classify(&stored, fingerprint),
             Err(e) => {
                 log_err("idempotency.lookup", &e);
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
         }
     }
@@ -275,14 +275,18 @@ impl IdempotencyStore for RedisIdempotencyStore {
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
-        position: Option<&RunPosition>,
+        position: PositionWrite<'_>,
         _now_ms: u64,
     ) -> IdemOutcome {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
         let pos = sh.keys.pos(&key.scope);
-        let position = position.map(RunPosition::encode).unwrap_or_default();
+        let position = match position {
+            PositionWrite::Keep => Vec::new(),
+            PositionWrite::Clear => b"-".to_vec(),
+            PositionWrite::Set(p) => p.encode(),
+        };
         let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
         {
             "1"
@@ -314,18 +318,20 @@ impl IdempotencyStore for RedisIdempotencyStore {
             Ok((0, _)) => IdemOutcome::Miss,
             Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
             Ok((2, _)) => IdemOutcome::Conflict,
+            // Not known to be recorded: the answer is not sent, and the
+            // client may retry (no other receipt claimed the step).
             Ok(_) => {
                 log_err("idempotency.store", &protocol_error());
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
             Err(e) => {
                 log_err("idempotency.store", &e);
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
         }
     }
 
-    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
+    fn high_water(&self, scope: &[u8; 16], _now_ms: u64) -> Option<u32> {
         let rk = self.shared.keys.hwm(scope);
         match self
             .shared
@@ -345,10 +351,13 @@ impl IdempotencyStore for RedisIdempotencyStore {
     fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {
         let sh = &self.shared;
         let (hwm, pos) = (sh.keys.hwm(scope), sh.keys.pos(scope));
+        // One command (both keys share a hash slot): the two as one
+        // write left them, never half of a later write.
         let read = sh.pool.with_conn(|c| {
-            let hwm = redis::cmd("GET").arg(&hwm).query::<Option<String>>(c)?;
-            let pos = redis::cmd("GET").arg(&pos).query::<Option<Vec<u8>>>(c)?;
-            Ok((hwm, pos))
+            redis::cmd("MGET")
+                .arg(&hwm)
+                .arg(&pos)
+                .query::<(Option<String>, Option<Vec<u8>>)>(c)
         });
         let (hwm, pos) = read.map_err(|e| {
             log_err("idempotency.run_mark", &e);
@@ -367,6 +376,21 @@ impl IdempotencyStore for RedisIdempotencyStore {
             high_water,
             position,
         })
+    }
+
+    fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        // One key per command: the keys are in different hash slots.
+        for scope in scopes {
+            let key = sh.keys.pos(scope);
+            sh.pool
+                .with_conn(|c| redis::cmd("DEL").arg(&key).query::<i64>(c))
+                .map_err(|e| {
+                    log_err("idempotency.clear_positions", &e);
+                    StoreUnavailable
+                })?;
+        }
+        Ok(())
     }
 
     /// Entries expire server-side via `PX`; nothing to purge.

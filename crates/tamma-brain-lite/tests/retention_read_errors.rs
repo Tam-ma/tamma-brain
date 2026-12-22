@@ -169,5 +169,5 @@ fn failed_atomic_step_claim_leaves_no_replayable_cache_or_hwm() {
     // Neither cached response nor HWM was written when the atomic claim failed.
     st.fail.store(false, Ordering::SeqCst);
     assert_eq!(idem.lookup(&key, &fp, 1_001), IdemOutcome::Miss);
-    assert_eq!(idem.high_water(&key.scope), None);
+    assert_eq!(idem.high_water(&key.scope, 0), None);
 }

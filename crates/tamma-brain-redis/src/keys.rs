@@ -9,7 +9,7 @@
 //! | `<p>:dpop:<hex proof id>` | string | single-use DPoP proof id (`PX` TTL) |
 //! | `<p>:idem:{<hex scope>}:<op>:<step_seq>` | string | `fingerprint(32) ‖ response body` (`PX` TTL) |
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
-//! | `<p>:pos:{<hex scope>}` | string | the run's position with that mark (`RunPosition`, same TTL) |
+//! | `<p>:pos:{<hex scope>}` | string | a child run's position (`RunPosition`), no TTL: deleted when the run ends |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |

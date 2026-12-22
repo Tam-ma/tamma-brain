@@ -178,20 +178,44 @@ never leave the gateway.
 * **Asking again after a child advanced.** The cell names the child at its newest step, but a
   token minted from that alone would start the child's count again (step 1, a new receipt
   chain), which its own token has already gone past. So whenever a child run's step is
-  answered, the gateway keeps where the child stands with its high-water mark: the step it
-  answered, its next `step_seq`, the head of its receipt chain and its counters. They are
-  written in the same store call as the answer and the mark (the same Lua script in Redis,
-  `<p>:pos:{scope}` in the mark's hash slot), and kept as long as the mark (48 h by default),
-  so the two never disagree. A re-ask that names a child the parent's token already waits for
-  mints that child's token where the child is: the next step after its mark, on its receipt
-  chain, at the cell's current step. This also recovers a client whose answer was lost after
-  its replay entry expired (15 min) but within the mark's lifetime. A child with no mark gets
-  its first token, as before.
-* If the store cannot be read, or holds a mark with no position after it (a child that
-  advanced before this was deployed), the re-ask is refused with a retryable `503
-  unavailable` and `retry_after_ms`: an answer is never sent without the token of a child it
-  names, and a token the child could not use is never sent. A child the parent's token does
-  not yet wait for (a new spawn) is never looked up, so it always gets its token.
+  answered, the gateway keeps where the child stands: the step it answered, its next
+  `step_seq`, the head of its receipt chain, its counters, and a tag (a domain-separated
+  SHA-256, cut to 16 bytes) of the cell bookmark that answer left it at. That position is
+  written in the same store call as the answer and the high-water mark (one Lua script in
+  Redis, `<p>:pos:{scope}` in the mark's hash slot), and read with the mark in one command
+  (`MGET`). The cell gives every suspension its own bookmark and re-emits a step with the
+  bookmark it has, so the bookmark says where the child is.
+* The parent's v7 token keeps, next to each child's instance, the tag of the bookmark the
+  child was spawned at. A re-ask that names a child the parent already waits for mints its
+  token only when one of these holds:
+  * a kept position is at the bookmark the cell reports now (and the mark, while it lives, is
+    the step that position followed): the token goes on from that position;
+  * nothing at all is kept for the child and the cell still reports the bookmark it was
+    spawned at: it never advanced, and it gets its first token again.
+
+  Anything else is answered with a retryable `503 unavailable` and `retry_after_ms`, and no
+  token: a step still in flight on another replica, a write that is late or was lost, a read
+  of the store that fails, or records that are gone while the child had advanced. A missing
+  record never counts as a fresh child, and an answer is never sent without the token of a
+  child it names. A child the parent does not yet wait for (a new spawn) is never looked up,
+  so it always gets its token.
+* Lifetimes. The cell keeps a run that waits on a person with no deadline until the person
+  answers or cancels (Tamma #800 and the cell's retention rules), so no TTL would be safe for a
+  position: it has none. It is deleted when the child ends through the gateway (its last
+  answer, in the same write) and when the gateway cancels the child or its parent. The
+  high-water mark keeps its 48 h TTL; a position outlives it, and still binds to the bookmark.
+  A child the cell ends on its own (the parked-run sweep, retention, a seat erase) leaves its
+  position behind: about 120 bytes, no personal data. A child that advanced before this was
+  deployed has no position, so a re-ask for it answers 503 until its next step is answered.
+* A store failure while recording an answer the cell gave is a retryable `503`, not `409`:
+  nothing says another receipt won the step. The cell has moved on by then, so a retry with
+  the old token gets the cell's stale-bookmark refusal, and a re-ask answers 503 while the
+  store holds no position at the cell's bookmark; the client recovers by cancelling.
+* The one known exception: a parent token from before v7, with more than one child it cannot
+  name, answers the re-ask `200` without tokens for those children (they are never guessed
+  at; the client keeps the child tokens it holds). Such tokens predate this gateway's child
+  runs in production, so none exist. A pre-v7 child that is paired also has no spawn
+  bookmark, so its re-ask is 503 unless a position at the cell's bookmark is kept.
 * Lite runs no cell spawns, so it keeps no positions.
 
 Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer
