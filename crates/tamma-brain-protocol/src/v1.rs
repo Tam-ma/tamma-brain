@@ -177,7 +177,8 @@ pub mod limits {
     pub const MAX_CAPABILITY_CHARS: usize = 32;
     /// A step's `prompt` (Tamma engine 13): 1 to this many parts.
     pub const MAX_PROMPT_PARTS: usize = 8;
-    /// Longest `text` of one prompt part, in bytes of UTF-8 (64 KiB).
+    /// Longest `text` of one prompt part, in bytes of UTF-8 (64 KiB). A
+    /// text is never empty.
     pub const MAX_PROMPT_PART_TEXT_BYTES: usize = 64 * 1024;
     /// Longest the texts of one step's prompt parts are together, in bytes
     /// of UTF-8 (128 KiB).
@@ -1001,8 +1002,15 @@ pub struct StepExtras {
     /// Tamma engine 13: the prompt this step runs with, in parts, in their
     /// final order. Passed on unchanged within [`StepPrompt::is_valid`];
     /// left out when the stage names no prompt. `brief` stays as it is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<StepPrompt>,
+    /// Boxed to keep the step small; an explicit `null` is refused, never
+    /// read as left out.
+    #[serde(
+        default,
+        deserialize_with = "prompt_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "StepPrompt")]
+    pub prompt: Option<Box<StepPrompt>>,
 }
 
 impl StepExtras {
@@ -1034,28 +1042,131 @@ impl StepExtras {
 /// final order, from the client's prompt store. Placeholders (`{{name}}`)
 /// go out unfilled; only the client fills them. The cell and the gateway
 /// pass the parts on unchanged: never reordered, filled or trimmed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+///
+/// Read only from a JSON object, as is each part: a derived reader would
+/// also take positional arrays and write them back as objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepPrompt {
+    #[schemars(length(min = 1, max = 8))]
     pub parts: Vec<PromptPart>,
 }
 
 /// One part of a [`StepPrompt`], by where its text comes from. Each kind
 /// takes exactly its own names: a `role` part a `role`, an `action` part a
-/// `role` and an `action`, a `step` part neither.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// `role` and an `action`, a `step` part neither. `source` is a string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PromptPart {
     /// The role's own prompt.
-    Role { role: String, text: String },
+    Role {
+        #[schemars(regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
+        role: String,
+        #[schemars(length(min = 1))]
+        text: String,
+    },
     /// The prompt of one action of a role.
     Action {
+        #[schemars(regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
         role: String,
+        #[schemars(regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
         action: String,
+        #[schemars(length(min = 1))]
         text: String,
     },
     /// The stage's own text.
-    Step { text: String },
+    Step {
+        #[schemars(length(min = 1))]
+        text: String,
+    },
+}
+
+/// A step's `prompt` when the key is there: an object, never `null`.
+fn prompt_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Box<StepPrompt>>, D::Error> {
+    StepPrompt::deserialize(d).map(|p| Some(Box::new(p)))
+}
+
+impl<'de> Deserialize<'de> for StepPrompt {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Prompt;
+        impl<'de> serde::de::Visitor<'de> for Prompt {
+            type Value = StepPrompt;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a prompt object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut parts = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "parts" if parts.is_none() => {
+                            parts = Some(map.next_value::<Vec<PromptPart>>()?);
+                        }
+                        "parts" => return Err(A::Error::duplicate_field("parts")),
+                        other => return Err(A::Error::unknown_field(other, &["parts"])),
+                    }
+                }
+                let parts = parts.ok_or_else(|| A::Error::missing_field("parts"))?;
+                Ok(StepPrompt { parts })
+            }
+        }
+        d.deserialize_map(Prompt)
+    }
+}
+
+impl<'de> Deserialize<'de> for PromptPart {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &["source", "role", "action", "text"];
+        const SOURCES: &[&str] = &["role", "action", "step"];
+        struct Part;
+        impl<'de> serde::de::Visitor<'de> for Part {
+            type Value = PromptPart;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a prompt part object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut fields: [Option<String>; 4] = Default::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let Some(i) = FIELDS.iter().position(|f| *f == key) else {
+                        return Err(A::Error::unknown_field(&key, FIELDS));
+                    };
+                    if fields[i].is_some() {
+                        return Err(A::Error::duplicate_field(FIELDS[i]));
+                    }
+                    fields[i] = Some(map.next_value::<String>()?);
+                }
+                let [source, role, action, text] = fields;
+                let source = source.ok_or_else(|| A::Error::missing_field("source"))?;
+                let text = text.ok_or_else(|| A::Error::missing_field("text"))?;
+                // Each source takes exactly its own names.
+                match (source.as_str(), role, action) {
+                    ("role", Some(role), None) => Ok(PromptPart::Role { role, text }),
+                    ("action", Some(role), Some(action)) => {
+                        Ok(PromptPart::Action { role, action, text })
+                    }
+                    ("step", None, None) => Ok(PromptPart::Step { text }),
+                    ("role" | "action" | "step", _, _) => Err(A::Error::custom(
+                        "a prompt part's names do not match its source",
+                    )),
+                    (other, _, _) => Err(A::Error::unknown_variant(other, SOURCES)),
+                }
+            }
+        }
+        d.deserialize_map(Part)
+    }
 }
 
 impl PromptPart {
@@ -1066,15 +1177,15 @@ impl PromptPart {
         }
     }
 
-    /// Its names within [`prompt_name_ok`] and its text within
-    /// [`limits::MAX_PROMPT_PART_TEXT_BYTES`].
+    /// Its names within [`prompt_name_ok`] and its text 1 to
+    /// [`limits::MAX_PROMPT_PART_TEXT_BYTES`] bytes: never empty.
     pub fn is_valid(&self) -> bool {
         let names_ok = match self {
             Self::Role { role, .. } => prompt_name_ok(role),
             Self::Action { role, action, .. } => prompt_name_ok(role) && prompt_name_ok(action),
             Self::Step { .. } => true,
         };
-        names_ok && self.text().len() <= limits::MAX_PROMPT_PART_TEXT_BYTES
+        names_ok && (1..=limits::MAX_PROMPT_PART_TEXT_BYTES).contains(&self.text().len())
     }
 }
 
@@ -1539,7 +1650,10 @@ pub enum CallStatus {
 /// (Tamma engine 13): a receipt's `reason_code` with `failed`, or a
 /// respond's `reason_code` instead of a `choice`. Which codes a step or a
 /// wait takes is the cell's to judge; the Full gateway passes every one on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+///
+/// Read only from a JSON string: a derived reader would also take an
+/// object such as `{"fill_too_long": null}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FillReasonCode {
     /// The filled text is over its cap. It is never cut short.
@@ -1550,6 +1664,34 @@ pub enum FillReasonCode {
     /// used.
     #[serde(rename = "prompt.template_invalid")]
     PromptTemplateInvalid,
+}
+
+impl<'de> Deserialize<'de> for FillReasonCode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const CODES: &[&str] = &[
+            "fill_too_long",
+            "missing_stage_output",
+            "prompt.template_invalid",
+        ];
+        struct Code;
+        impl serde::de::Visitor<'_> for Code {
+            type Value = FillReasonCode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a reason code string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "fill_too_long" => Ok(FillReasonCode::FillTooLong),
+                    "missing_stage_output" => Ok(FillReasonCode::MissingStageOutput),
+                    "prompt.template_invalid" => Ok(FillReasonCode::PromptTemplateInvalid),
+                    other => Err(E::unknown_variant(other, CODES)),
+                }
+            }
+        }
+        d.deserialize_str(Code)
+    }
 }
 
 /// Why a run ended `not_delivered`, when there is more to say than that.

@@ -114,13 +114,23 @@ const MAX_STEP_RETRIES: u8 = 10;
 const MAX_FINDINGS: usize = 32;
 const MAX_MESSAGE_CHARS: usize = 1_000;
 
-/// Upper bound on a cell answer: 1 MiB for all but prompts, and room for a
-/// spawn's every child (at most [`MAX_PENDING_CHILDREN`]) with a prompt at
-/// [`L::MAX_PROMPT_TEXT_BYTES`], each byte escaped as `\u00XX` (six bytes)
-/// at worst, as a cell's JSON writer may escape `<` or a control character.
-/// 7 MiB in all. The catalog keeps its own bound.
-pub const MAX_CELL_ANSWER_BYTES: usize =
-    1024 * 1024 + MAX_PENDING_CHILDREN * L::MAX_PROMPT_TEXT_BYTES * 6;
+/// Most bytes one byte of text takes once a cell's JSON writer escapes it:
+/// a one-byte character such as `<` or a control character as `\u00XX`.
+const MAX_ESCAPE_PER_BYTE: usize = 6;
+/// Most bytes one character takes escaped: a character outside the BMP as
+/// two `\uXXXX`.
+const MAX_ESCAPE_PER_CHAR: usize = 12;
+
+/// Upper bound on a cell answer (Tamma engine 13): for each child of the
+/// largest spawn ([`MAX_PENDING_CHILDREN`]), a prompt at
+/// [`L::MAX_PROMPT_TEXT_BYTES`] and a brief and acceptance checks at
+/// [`MAX_BRIEF_CHARS`], [`MAX_ACCEPTANCE_CHECKS`] × [`MAX_CHECK_CHARS`],
+/// all escaped at worst, and 1 MiB for everything else. 11,984,896 bytes
+/// (about 11.4 MiB). The catalog keeps its own bound.
+pub const MAX_CELL_ANSWER_BYTES: usize = 1024 * 1024
+    + MAX_PENDING_CHILDREN
+        * (L::MAX_PROMPT_TEXT_BYTES * MAX_ESCAPE_PER_BYTE
+            + (MAX_BRIEF_CHARS + MAX_ACCEPTANCE_CHECKS * MAX_CHECK_CHARS) * MAX_ESCAPE_PER_CHAR);
 
 /// Stages introduced in protocol v2 that v1 clients must NEVER receive.
 const V2_ONLY_STAGES: &[&str] = &["push", "open_pull_request", "open_pr", "merge"];
@@ -1295,7 +1305,7 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         // Engine 13: 1 to 8 parts, names and texts within bounds; outside
         // them the step is refused (502), as labels and reads_stages are.
         // Neither the names nor the texts are ever logged.
-        && x.prompt.as_ref().map_or(true, StepPrompt::is_valid)
+        && x.prompt.as_deref().map_or(true, StepPrompt::is_valid)
         && x.output.as_deref().map_or(true, output_in_bounds)
         && x.hash.as_deref().map_or(true, hash_in_bounds)
         && x.brief_fill

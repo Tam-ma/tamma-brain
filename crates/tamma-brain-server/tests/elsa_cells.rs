@@ -11768,6 +11768,7 @@ async fn step_prompt_parts_reach_the_client_unchanged() {
             (0..L::MAX_PROMPT_PARTS).map(|_| text(half)).collect(),
         ),
         ("one part at 64 KiB", vec![text(full)]),
+        ("a 1-character text", vec![text(1)]),
         ("128 KiB in all", vec![text(full), text(full)]),
     ] {
         let sent = with_parts(parts);
@@ -11789,6 +11790,11 @@ async fn step_prompt_parts_reach_the_client_unchanged() {
             (0..=L::MAX_PROMPT_PARTS).map(|_| text(1)).collect(),
         ),
         ("a text past 64 KiB", vec![text(full + 1)]),
+        ("an empty text", vec![text(0)]),
+        (
+            "an empty role text",
+            vec![json!({"source": "role", "role": "security", "text": ""})],
+        ),
         ("past 128 KiB in all", vec![text(full), text(full), text(1)]),
         ("an empty name", vec![name("")]),
         ("a 65-char name", vec![name(&long)]),
@@ -11837,20 +11843,42 @@ async fn step_prompt_parts_reach_the_client_unchanged() {
     extra["prompt"]["note"] = json!("marker-note");
     let r = send(extra).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    // `null` is refused, never read as left out; positional arrays too.
+    for prompt in [
+        Value::Null,
+        json!({"parts": [["step", "marker-text"]]}),
+        json!({"parts": [{"source": 2, "text": "marker-text"}]}),
+    ] {
+        let mut s = step.clone();
+        s["prompt"] = prompt.clone();
+        let r = send(s).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{prompt}: {}", r.body);
+        assert!(!String::from_utf8_lossy(&r.raw).contains("marker-text"));
+    }
 }
 
-/// Tamma engine 13: a spawn of the most children, each with a brief and a
-/// prompt at their caps in text a cell's JSON writer escapes six bytes a
-/// byte, is read whole (well past the old 1 MiB) and each child's directive
-/// carries its prompt unchanged.
-#[tokio::test]
-async fn a_spawn_of_eight_children_with_full_prompts_passes() {
+/// `v` as JSON with every non-ASCII character escaped as `\uXXXX` (a
+/// character outside the BMP as two), as .NET's default writer sends it.
+fn escaped_json(v: &Value) -> String {
+    let plain = serde_json::to_string(v).expect("json");
+    let mut out = String::with_capacity(plain.len() * 3);
+    for c in plain.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// The largest spawn a cell may send (Tamma engine 13): 8 children, each
+/// with a prompt at 128 KiB, a brief at 32,000 characters and 32
+/// acceptance checks at 512, in `prompt_char` and `text_char`.
+fn largest_spawn(f: &Value, prompt_char: char, text_char: char) -> Value {
     use tamma_brain_protocol::limits as L;
-    let f = contract_fixture();
-    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
-    let owner =
-        t.h.client_on("tenant-sz", "seat-sz", CellPool::Desktop)
-            .await;
     let template = f["decisions"]
         .as_array()
         .expect("decisions")
@@ -11859,10 +11887,13 @@ async fn a_spawn_of_eight_children_with_full_prompts_passes() {
         .expect("a spawn")
         .clone();
     let child = template["body"]["children"][0].clone();
-    // U+0001 is sent as `\u0001`: six bytes for each byte of text.
+    let text = |bytes: usize| {
+        prompt_char
+            .to_string()
+            .repeat(bytes / prompt_char.len_utf8())
+    };
     let part = |source: &str| {
-        let mut p =
-            json!({"source": source, "text": "\u{1}".repeat(L::MAX_PROMPT_PART_TEXT_BYTES)});
+        let mut p = json!({"source": source, "text": text(L::MAX_PROMPT_PART_TEXT_BYTES)});
         if source == "role" {
             p["role"] = json!("security");
         }
@@ -11873,36 +11904,75 @@ async fn a_spawn_of_eight_children_with_full_prompts_passes() {
             let mut c = child.clone();
             c["elsa_instance_id"] = json!(format!("inst-child-{i}"));
             c["bookmark_token"] = json!(format!("bm-child-{i}"));
-            c["step"]["brief"] = json!("b".repeat(32_000));
+            c["step"]["brief"] = json!(text_char.to_string().repeat(32_000));
+            c["step"]["acceptance_checks"] = json!(vec![text_char.to_string().repeat(512); 32]);
             c["step"]["prompt"] = json!({"parts": [part("role"), part("step")]});
             c
         })
         .collect();
-    let mut spawn = template.clone();
+    let mut spawn = template;
     spawn["body"]["children"] = json!(children);
-    let start = owner.start_v2("single-issue-cycle").await;
-    let cur = Cursor::from_start(&start);
-    let answer = cell_answer(&start.body, spawn);
-    let size = serde_json::to_vec(&answer).expect("answer").len();
-    assert!(size > 6 * 1024 * 1024, "{size}");
-    assert!(
-        size <= tamma_brain_server::backend::MAX_CELL_ANSWER_BYTES,
-        "{size}"
-    );
-    t.desktop[0].fail_next_with_body(200, answer.clone());
-    let r = owner
-        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body["message"]);
-    let got = r.body["decision"]["body"]["children"]
-        .as_array()
-        .expect("children");
-    assert_eq!(got.len(), 8);
-    for (i, ch) in got.iter().enumerate() {
-        assert_eq!(
-            ch["directive"]["prompt"], answer["decision"]["body"]["children"][i]["step"]["prompt"],
-            "child {i}"
+    spawn
+}
+
+/// Tamma engine 13: the largest spawn a cell may send, every character
+/// escaped at worst (prompt bytes as `\u0001`, six bytes each; briefs and
+/// checks outside the BMP, twelve bytes a character), is read whole and
+/// each child's directive carries its prompt unchanged. What the gateway
+/// keeps for a replay is its own answer, as the client got it, within the
+/// stated bounds; a replay gives the same bytes.
+#[tokio::test]
+async fn the_largest_spawn_with_full_prompts_passes_and_is_kept_in_bounds() {
+    use tamma_brain_server::backend::MAX_CELL_ANSWER_BYTES;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-sz", "seat-sz", CellPool::Desktop)
+            .await;
+    // (prompt character, brief and check character, bound kept for a replay)
+    for (prompt_char, text_char, kept_max) in [
+        // Worst case for the cell's writer.
+        ('\u{1}', '\u{1F600}', 8 * 1024 * 1024),
+        // Ordinary text.
+        ('x', 'x', 2 * 1024 * 1024),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let spawn = largest_spawn(&f, prompt_char, text_char);
+        let answer = cell_answer(&start.body, spawn);
+        let text = escaped_json(&answer);
+        assert!(text.len() <= MAX_CELL_ANSWER_BYTES, "{}", text.len());
+        if text_char != 'x' {
+            assert!(text.len() > 10 * 1024 * 1024, "{}", text.len());
+        }
+        t.desktop[0].fail_next_with_text(200, text.clone());
+        let receipt = receipt(&["plan"]);
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt.clone())
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body["message"]);
+        let got = r.body["decision"]["body"]["children"]
+            .as_array()
+            .expect("children");
+        assert_eq!(got.len(), 8);
+        for (i, ch) in got.iter().enumerate() {
+            assert_eq!(
+                ch["directive"]["prompt"],
+                answer["decision"]["body"]["children"][i]["step"]["prompt"],
+                "child {i}"
+            );
+        }
+        eprintln!(
+            "largest spawn ({prompt_char:?}, {text_char:?}): cell answer {} bytes, kept {} bytes",
+            text.len(),
+            r.raw.len()
         );
+        assert!(r.raw.len() <= kept_max, "kept {} bytes", r.raw.len());
+        let again = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+            .await;
+        assert_eq!(again.status, StatusCode::OK);
+        assert_eq!(again.raw, r.raw, "a replay gives the kept answer");
     }
 }
 

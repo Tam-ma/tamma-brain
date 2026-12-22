@@ -132,6 +132,8 @@ struct Inner {
     fail_with: AtomicU16,
     /// When set, the next request returns `(status, json_body)`.
     fail_error: Mutex<Option<(u16, Value)>>,
+    /// The next answer as raw JSON text, escaped as the test wrote it.
+    fail_text: Mutex<Option<(u16, String)>>,
     /// When set, the next owner cancel answers with this decision.
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
@@ -242,6 +244,7 @@ impl MockCell {
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
             fail_error: Mutex::new(None),
+            fail_text: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             active_child_states: Mutex::new(None),
@@ -330,6 +333,12 @@ impl MockCell {
 
     pub fn fail_next_with_body(&self, status: u16, body: Value) {
         *self.inner.fail_error.lock().expect("lock") = Some((status, body));
+    }
+
+    /// The next answer is `text` as sent, byte for byte (such as JSON with
+    /// every non-ASCII character escaped, as .NET writes it).
+    pub fn fail_next_with_text(&self, status: u16, text: String) {
+        *self.inner.fail_text.lock().expect("lock") = Some((status, text));
     }
 
     /// The next owner cancel answers with `decision` (a run that already
@@ -613,6 +622,16 @@ fn record<T: serde::Serialize>(
         tenant_id: tenant.into(),
         body: serde_json::to_value(req).unwrap_or(Value::Null),
     });
+    if let Some((code, text)) = inner.fail_text.lock().expect("lock").take() {
+        return Some(
+            (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                text,
+            )
+                .into_response(),
+        );
+    }
     if let Some((code, body)) = inner.fail_error.lock().expect("lock").take() {
         return Some(
             (

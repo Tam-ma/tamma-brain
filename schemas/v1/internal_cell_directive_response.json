@@ -1268,13 +1268,10 @@
           "minimum": 0.0
         },
         "prompt": {
-          "description": "Tamma engine 13: the prompt this step runs with, in parts, in their final order. Passed on unchanged within [`StepPrompt::is_valid`]; left out when the stage names no prompt. `brief` stays as it is.",
-          "anyOf": [
+          "description": "Tamma engine 13: the prompt this step runs with, in parts, in their final order. Passed on unchanged within [`StepPrompt::is_valid`]; left out when the stage names no prompt. `brief` stays as it is. Boxed to keep the step small; an explicit `null` is refused, never read as left out.",
+          "allOf": [
             {
               "$ref": "#/definitions/StepPrompt"
-            },
-            {
-              "type": "null"
             }
           ]
         },
@@ -1456,7 +1453,7 @@
       ]
     },
     "PromptPart": {
-      "description": "One part of a [`StepPrompt`], by where its text comes from. Each kind takes exactly its own names: a `role` part a `role`, an `action` part a `role` and an `action`, a `step` part neither.",
+      "description": "One part of a [`StepPrompt`], by where its text comes from. Each kind takes exactly its own names: a `role` part a `role`, an `action` part a `role` and an `action`, a `step` part neither. `source` is a string.",
       "oneOf": [
         {
           "description": "The role's own prompt.",
@@ -1468,7 +1465,8 @@
           ],
           "properties": {
             "role": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
             },
             "source": {
               "type": "string",
@@ -1477,7 +1475,8 @@
               ]
             },
             "text": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           },
           "additionalProperties": false
@@ -1493,10 +1492,12 @@
           ],
           "properties": {
             "action": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
             },
             "role": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9_-]{1,64}$"
             },
             "source": {
               "type": "string",
@@ -1505,7 +1506,8 @@
               ]
             },
             "text": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           },
           "additionalProperties": false
@@ -1525,7 +1527,8 @@
               ]
             },
             "text": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           },
           "additionalProperties": false
@@ -1787,7 +1790,7 @@
       "additionalProperties": false
     },
     "StepPrompt": {
-      "description": "The prompt a step runs with (Tamma engine 13): its parts, in their final order, from the client's prompt store. Placeholders (`{{name}}`) go out unfilled; only the client fills them. The cell and the gateway pass the parts on unchanged: never reordered, filled or trimmed.",
+      "description": "The prompt a step runs with (Tamma engine 13): its parts, in their final order, from the client's prompt store. Placeholders (`{{name}}`) go out unfilled; only the client fills them. The cell and the gateway pass the parts on unchanged: never reordered, filled or trimmed.\n\nRead only from a JSON object, as is each part: a derived reader would also take positional arrays and write them back as objects.",
       "type": "object",
       "required": [
         "parts"
@@ -1797,7 +1800,9 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/PromptPart"
-          }
+          },
+          "maxItems": 8,
+          "minItems": 1
         }
       },
       "additionalProperties": false

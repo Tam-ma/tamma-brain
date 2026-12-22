@@ -1326,6 +1326,7 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
             json!({"source": "action", "role": "security", "action": "threat-model", "text": "t"}),
         ),
         (true, json!({"source": "step", "text": "t"})),
+        // An empty text decodes, and is then out of bounds (below).
         (true, json!({"source": "step", "text": ""})),
         (false, json!({"source": "role", "text": "t"})),
         (
@@ -1373,6 +1374,51 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
     let mut bad = step.clone();
     bad["prompt"] = Value::from("text");
     refused("a string", bad);
+    // Objects only, never positional arrays; `null` is not "left out".
+    let mut bad = step.clone();
+    bad["prompt"] = Value::Null;
+    refused("prompt null", bad);
+    for (what, prompt) in [
+        (
+            "prompt as an array",
+            json!([[{"source": "step", "text": "hello"}]]),
+        ),
+        ("a part as an array", json!({"parts": [["step", "hello"]]})),
+        (
+            "a role part as an array",
+            json!({"parts": [["role", "security", "hello"]]}),
+        ),
+        ("parts null", json!({"parts": null})),
+        ("a part null", json!({"parts": [null]})),
+        (
+            "a numeric source",
+            json!({"parts": [{"source": 2, "text": "hello"}]}),
+        ),
+        (
+            "a source index 0",
+            json!({"parts": [{"source": 0, "role": "security", "text": "hello"}]}),
+        ),
+        (
+            "a bool source",
+            json!({"parts": [{"source": true, "text": "hello"}]}),
+        ),
+        (
+            "a null source",
+            json!({"parts": [{"source": null, "text": "hello"}]}),
+        ),
+        (
+            "a null text",
+            json!({"parts": [{"source": "step", "text": null}]}),
+        ),
+    ] {
+        let mut bad = step.clone();
+        bad["prompt"] = prompt;
+        refused(what, bad);
+    }
+    let doubled = r#"{"parts": [{"source": "step", "source": "step", "text": "t"}]}"#;
+    assert!(serde_json::from_str::<StepPrompt>(doubled).is_err());
+    let doubled = r#"{"parts": [], "parts": []}"#;
+    assert!(serde_json::from_str::<StepPrompt>(doubled).is_err());
 
     // Names: 1 to 64 of a-z, 0-9, - and _.
     let long = "a".repeat(L::MAX_PROMPT_NAME_CHARS);
@@ -1408,7 +1454,27 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
     let half = L::MAX_PROMPT_TEXT_BYTES / L::MAX_PROMPT_PARTS;
     let prompt_of = |parts: Vec<PromptPart>| StepPrompt { parts };
     assert!(!prompt_of(vec![]).is_valid(), "no parts");
-    assert!(prompt_of(vec![step_part(0)]).is_valid(), "one empty part");
+    // A text is 1 character at least.
+    assert!(!prompt_of(vec![step_part(0)]).is_valid(), "an empty text");
+    assert!(
+        prompt_of(vec![step_part(1)]).is_valid(),
+        "a 1-character text"
+    );
+    for empty in [
+        json!({"source": "role", "role": "security", "text": ""}),
+        json!({"source": "action", "role": "security", "action": "threat-model", "text": ""}),
+        json!({"source": "step", "text": ""}),
+    ] {
+        let p: PromptPart = parse(&empty);
+        assert!(!p.is_valid(), "{empty}");
+        assert!(!prompt_of(vec![step_part(1), p]).is_valid(), "{empty}");
+    }
+    // No example in the fixture has an empty text.
+    for s in items(&f, "steps") {
+        for p in s["prompt"]["parts"].as_array().into_iter().flatten() {
+            assert!(!p["text"].as_str().expect("text").is_empty(), "{p}");
+        }
+    }
     assert!(prompt_of((0..L::MAX_PROMPT_PARTS).map(|_| step_part(half)).collect()).is_valid());
     assert!(
         !prompt_of((0..=L::MAX_PROMPT_PARTS).map(|_| step_part(1)).collect()).is_valid(),
@@ -1430,7 +1496,7 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
     assert_eq!(2 * L::MAX_PROMPT_PART_TEXT_BYTES, L::MAX_PROMPT_TEXT_BYTES);
     assert!(prompt_of(vec![full(), full()]).is_valid());
     assert!(!prompt_of(vec![full(), full(), step_part(1)]).is_valid());
-    assert!(prompt_of(vec![full(), full(), step_part(0)]).is_valid());
+    assert!(!prompt_of(vec![full(), full(), step_part(0)]).is_valid());
 
     // The reason code, with its dot, on a failed receipt; the dropped
     // `prompt.not_found` and other spellings are refused.
@@ -1448,6 +1514,22 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
     let body =
         |r: &Value| serde_json::to_vec(&json!({"run_token": "t", "receipt": r})).expect("body");
     assert_eq!(malformed_receipt_code(&body(r)), None);
+    // A reason code is a string only, never an object naming one.
+    for code in [
+        "fill_too_long",
+        "missing_stage_output",
+        "prompt.template_invalid",
+    ] {
+        let c: FillReasonCode = parse(&Value::from(code));
+        assert_eq!(serde_json::to_value(c).expect("ser"), Value::from(code));
+        let mut b = r.clone();
+        b["reason_code"] = json!({ code: null });
+        assert!(
+            serde_json::from_value::<StepReceipt>(b.clone()).is_err(),
+            "{code}"
+        );
+        assert!(serde_json::from_value::<FillReasonCode>(json!([code])).is_err());
+    }
     for bad in [
         "prompt.not_found",
         "prompt_template_invalid",

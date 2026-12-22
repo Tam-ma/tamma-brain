@@ -122,7 +122,7 @@ the cell a start would go to, with the start's `caller`, negotiated `protocol_ve
 `capabilities`. The cell decides `available` by the same code as a start. In its answer
 `pack_version` and each entry's `workflow_version` are required strings. The gateway refuses
 the answer whole (`502 CELL.UPSTREAM_ERROR`) when it is over 4 MiB (the largest catalog in
-bounds is about 1.9 MiB; every other cell answer keeps its 1 MiB bound), does not decode,
+bounds is about 1.9 MiB; every other cell answer keeps its `MAX_CELL_ANSWER_BYTES` bound, about 11.4 MiB), does not decode,
 lists more than 512 workflows, names an id twice, or has a `pack_version` missing, null or
 not 1–64 printable ASCII characters. An entry out of bounds is left out, logged by index and
 reason kind (its id only when it is a valid id), and the rest listed: a shape that does not
@@ -506,12 +506,20 @@ next to `stage_id` and `brief`, left out when the stage names none:
   stays as it is.
 * `source` is `role` (with `role`), `action` (with `role` and `action`) or `step` (with
   neither); any other combination or key does not decode. Names are 1 to 64 characters of
-  `a`-`z`, `0`-`9`, `-` and `_`. There are 1 to 8 parts, each `text` at most 64 KiB of UTF-8
+  `a`-`z`, `0`-`9`, `-` and `_`. There are 1 to 8 parts, each `text` 1 byte to 64 KiB of UTF-8 (never empty)
   and all together at most 128 KiB (`limits::MAX_PROMPT_*`). A cell answer outside these is
   `502`, as `labels` and `reads_stages` are; the gateway never logs names or texts.
-* A cell answer may be up to `MAX_CELL_ANSWER_BYTES` (7 MiB): 1 MiB for all but prompts and room
-  for a spawn of 8 children, each with a full prompt escaped six bytes a byte at worst. The
-  catalog keeps its own 4 MiB bound.
+* A cell answer may be up to `MAX_CELL_ANSWER_BYTES`, 11,984,896 bytes (about 11.4 MiB): for each
+  of a spawn's 8 children, a prompt at 128 KiB escaped six bytes a byte, and a brief (32,000
+  characters) and 32 acceptance checks (512 characters each) escaped twelve bytes a character
+  (outside the BMP, as two `\uXXXX`), plus 1 MiB for everything else. The catalog keeps its
+  own 4 MiB bound. The gateway keeps its own answer for a replay (serde_json, which escapes
+  only control characters): the largest spawn keeps 1,451,149 bytes (about 1.4 MiB) of
+  ordinary text, and 7,855,223 bytes (about 7.5 MiB) when every prompt byte is a control
+  character and the briefs and checks lie outside the BMP.
+* `prompt`, its parts and the reason code are read from JSON objects and strings only: never
+  from positional arrays, a numeric `source` or an object naming a code. An explicit
+  `"prompt": null` is refused (`502`), never read as left out.
 * A client that cannot use the prompt sends a `failed` receipt with `reason_code`
   `prompt.template_invalid` (with the dot). The gateway passes it to the cell unchanged on
   next-step and evaluate and does not ask whether the step had a prompt: the cell judges. A
@@ -707,7 +715,7 @@ A `Tamma.ElsaServer` cell **must**:
 `reqwest` with **rustls** (no OpenSSL), HTTP/2 (ALPN on TLS, or prior knowledge with
 `TAMMA_BRAIN_CELL_H2C=1`), a pooled keep-alive connection set, **no redirects**,
 **no ambient proxy** (`HTTP(S)_PROXY` is ignored), bounded connect and request timeouts,
-and a 1 MiB response cap.
+and a response cap of `MAX_CELL_ANSWER_BYTES` (about 11.4 MiB; 4 MiB for the catalog).
 
 ## Operations
 
