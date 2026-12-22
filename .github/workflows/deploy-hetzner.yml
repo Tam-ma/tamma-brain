@@ -405,7 +405,9 @@ jobs:
           # Enforced without one, it would refuse every Full start: fail.
           if grep -q '^TAMMA_BRAIN_FLOW_HOLDS_URL=.' .env; then
             holds=""
-            for _ in $(seq 1 15); do
+            # Longer than the gateway's 60 s poll, so one failed first fetch
+            # (cold start without a cached copy) still gets a second try.
+            for _ in $(seq 1 45); do
               holds="$(curl -fsS --max-time 2 http://127.0.0.1:8080/readyz 2>/dev/null \
                 | tr -d ' \n' | grep -oE '"flow_holds":\{[^}]*\}' || true)"
               if grep -qE '"seq":[0-9]' <<<"$holds"; then break; fi
@@ -418,6 +420,13 @@ jobs:
                 exit 1
               fi
               echo "::warning::The gateway has verified no flow holds document yet (not enforced)."
+            fi
+            # The gateway must run with the switch this deploy wrote.
+            want=false
+            if grep -q '^TAMMA_BRAIN_FLOW_HOLDS_ENFORCE=1' .env; then want=true; fi
+            if [ -n "$holds" ] && ! grep -q "\"enforce\":$want" <<<"$holds"; then
+              echo "::error::The gateway's flow holds enforcement is not $want, as deployed."
+              exit 1
             fi
           fi
 
