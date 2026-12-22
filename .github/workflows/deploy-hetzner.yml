@@ -353,10 +353,20 @@ jobs:
             USE_TUNNEL="true"
           fi
 
+          # The Elsa cells: each compose service with a CELL_ID, as service=pool.
+          CELLS="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
+            deploy/docker-compose.cells.yml | tr '\n' ' ')"
+          if [[ ! "$CELLS" =~ ^([a-z0-9-]+=[a-z0-9]+\ )+$ ]]; then
+            echo "::error::Unexpected Elsa cell services in deploy/docker-compose.cells.yml."
+            exit 1
+          fi
+
           # Pull, roll out, and verify /readyz locally over loopback.
-          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' bash -s" <<'REMOTE_DEPLOY'
+          DEPLOY_STATUS=0
+          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
+          rm -f cell-health.tsv
           PROFILES=(--profile shared-stores)
           if [ "$USE_TUNNEL" = "true" ]; then
             PROFILES+=(--profile tunnel)
@@ -407,6 +417,47 @@ jobs:
             mv "build-info/${name}.tmp" "build-info/${name}"
           done
 
+          # collect_cell <service>=<pool> <tries>: appends the cell's row to
+          # cell-health.tsv for deploy/hetzner/cell-health-check.sh, which runs
+          # on the runner (this host has no jq) and prints only known fields.
+          # The row: service, pool, image, whether the pool reads the store,
+          # then the health and (when health has no flows and the pool reads
+          # the store, as on some images after sha-65fa001) the manifest, in
+          # base64. "-" is an empty field. It asks again, up to <tries> times
+          # 2s apart, until the cell is ready and, in a pool that reads the
+          # store, names an index; whitespace in the answers does not matter.
+          b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 -w0; else printf -- '-'; fi; }
+          collect_cell() {
+            local cell="${1%%=*}" pool="${1#*=}" tries="$2" reads_store=0 p try image health manifest flat store
+            for p in "${FLOWS_ON[@]}"; do
+              if [ "$p" = "$pool" ]; then reads_store=1; fi
+            done
+            image="$(docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps --format '{{.Image}}' "$cell" </dev/null 2>/dev/null | head -n1 || true)"
+            for ((try = 1; try <= tries; try++)); do
+              # exec would read the rest of this script from stdin. A cell that
+              # is not ready answers 503 with a body, so no -f.
+              health="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
+                curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
+                </dev/null 2>/dev/null || true)"
+              manifest=""
+              flat="$(tr -d ' \t\r\n' <<<"$health")"
+              store="$(grep -oE '"flows":\{[^}]*\}' <<<"$flat" || true)"
+              if [ "$reads_store" = 1 ] && [ -z "$store" ]; then
+                manifest="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
+                  curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest \
+                  </dev/null 2>/dev/null || true)"
+                store="$(tr -d ' \t\r\n' <<<"$manifest" | grep -oE '"flow_store":\{[^}]*\}' || true)"
+              fi
+              if grep -q '"ready":true' <<<"$flat" && \
+                 { [ "$reads_store" = 0 ] || grep -qE '"seq":[0-9]' <<<"$store"; }; then
+                break
+              fi
+              if [ "$try" -lt "$tries" ]; then sleep 2; fi
+            done
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$pool" "${image:--}" "$reads_store" \
+              "$(b64 "$health")" "$(b64 "$manifest")" >> cell-health.tsv
+          }
+
           # A cell that reads the store is unhealthy until it has flows. If its
           # first read fails it asks again every minute, so keep waiting.
           SECONDS=0
@@ -416,11 +467,11 @@ jobs:
               continue
             fi
             docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
-            # A cell without flows answers 503 and says why.
-            for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
-              echo "$cell: $(docker compose -f docker-compose.cells.yml exec -T "$cell" \
-                curl --http2-prior-knowledge -sS --max-time 5 http://localhost:8080/internal/brain/v1/health \
-                </dev/null 2>&1 | head -c 500 || true)"
+            # A cell without flows answers 503 and says why: the runner prints
+            # each cell's known fields (collect_cell, above).
+            rm -f cell-health.tsv
+            for entry in $CELLS; do
+              collect_cell "$entry" 1
             done
             echo "::error::Not every service became healthy. To go back, set the pool's previous image tag and deploy."
             exit 1
@@ -451,30 +502,27 @@ jobs:
 
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
 
-          # A cell starts even when it could not read the store. Each one that
-          # should have must say which index it runs on.
-          for pool in "${FLOWS_ON[@]}"; do
-            for cell in "$pool-cell-1" "$pool-cell-2"; do
-              store=""
-              for _ in $(seq 1 15); do
-                # exec would read the rest of this script from stdin.
-                store="$(docker compose -f docker-compose.cells.yml exec -T "$cell" \
-                  curl --http2-prior-knowledge -fsS --max-time 5 http://localhost:8080/internal/brain/v1/manifest \
-                  </dev/null 2>/dev/null | tr -d ' \n' | grep -oE '"flow_store":\{[^}]*\}' || true)"
-                if grep -qE '"seq":[0-9]' <<<"$store"; then break; fi
-                sleep 2
-              done
-              echo "$cell ${store:-reports no flow store}"
-              if ! grep -qE '"seq":[0-9]' <<<"$store"; then
-                echo "::error::$cell has no flows from the flow store. To go back, set the pool's previous image tag and deploy."
-                exit 1
-              fi
-              if ! grep -q '"last_failure":null' <<<"$store"; then
-                echo "::warning::$cell runs on its last good flows: its last read of the store failed."
-              fi
-            done
+          # Every cell's health, with its image (collect_cell, above). A cell
+          # starts even when it could not read the store, so it gets time to.
+          rm -f cell-health.tsv
+          for entry in $CELLS; do
+            collect_cell "$entry" 15
           done
           REMOTE_DEPLOY
+
+          # One line per cell: cell_id, pool, ready, its flows and its image,
+          # from the rows the host collected. Fails for a cell that is missing,
+          # not ready or, where it reports a flow store, has no seq or a failed
+          # last read. After a failed rollout, the rows (if any) say why.
+          read -r -a CELL_LIST <<<"$CELLS"
+          ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/cell-health.tsv 2>/dev/null" || true)"
+          if [ "$DEPLOY_STATUS" -ne 0 ]; then
+            if [ -n "$ROWS" ]; then
+              printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}" || true
+            fi
+            exit "$DEPLOY_STATUS"
+          fi
+          printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}"
 
           # Every cell is healthy with the key: make it current and drop the old.
           if [ -n "$RELAY_DIR" ] && [ -z "${RELAY_SKIPPED:-}" ]; then
