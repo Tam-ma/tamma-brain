@@ -67,6 +67,10 @@ fi
 export CELL_CONTRACT_COMPOSE_FILES="$(IFS=:; echo "${compose_files[*]}")"
 dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT")
 for f in "${compose_files[@]}"; do dc+=(-f "$f"); done
+# A service's log, read whole before anything greps it. Under pipefail,
+# `logs | grep -q` fails on a long log: grep stops at the first match and
+# `docker compose logs` dies of SIGPIPE.
+service_log() { "${dc[@]}" logs --no-color "$1" 2>/dev/null || true; }
 
 cleanup() {
   local status=$?
@@ -144,7 +148,7 @@ if [[ -n "$STORE_DIR" ]]; then
   "${dc[@]}" up -d flow-relay-desktop flow-relay-saas
   for relay in flow-relay-desktop flow-relay-saas; do
     for _ in $(seq 1 30); do
-      if "${dc[@]}" logs --no-color "$relay" 2>/dev/null | grep -q 'flow relay: listening'; then
+      if grep -q 'flow relay: listening' <<<"$(service_log "$relay")"; then
         continue 2
       fi
       state="$("${dc[@]}" ps -a --format '{{.State}}' "$relay")"
@@ -170,14 +174,15 @@ if [[ -n "$STORE_DIR" ]]; then
   for cell in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2; do
     # The cell reads the store once it is up: wait for the index it took.
     for _ in $(seq 1 60); do
-      "${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index .* in use' && break
+      grep -q 'Brain flows: index .* in use' <<<"$(service_log "$cell")" && break
       sleep 1
     done
-    if ! "${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -q 'Brain flows: index .* in use'; then
+    log="$(service_log "$cell")"
+    if ! grep -q 'Brain flows: index .* in use' <<<"$log"; then
       echo "::error::$cell did not take the contract store's index within 60s" >&2
       skipped=1
     fi
-    if lines="$("${dc[@]}" logs --no-color "$cell" 2>/dev/null | grep -E 'Brain flow [^ ]+ .*skipped')"; then
+    if lines="$(grep -E 'Brain flow [^ ]+ .*skipped' <<<"$log")"; then
       echo "::error::$cell skipped a flow of the contract store:" >&2
       echo "$lines" >&2
       skipped=1
