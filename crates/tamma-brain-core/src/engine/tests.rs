@@ -71,6 +71,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         result: None,
         items: None,
         hashes: None,
+        calls: None,
+        reason_code: None,
         report: None,
     }
 }
@@ -113,6 +115,8 @@ fn failed() -> StepReceipt {
         result: None,
         items: None,
         hashes: None,
+        calls: None,
+        reason_code: None,
         report: None,
     }
 }
@@ -903,6 +907,7 @@ fn respond_req(run: &Run, wait_id: Option<&str>, choice: Option<&str>) -> Respon
         run_token: run.sealed.clone(),
         wait_id: wait_id.map(str::to_string),
         choice: choice.map(str::to_string),
+        reason_code: None,
         answer: None,
         answered_by: Some(AnsweredBy::User),
         resume_state: None,
@@ -2517,6 +2522,8 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         result: None,
         items: None,
         hashes: None,
+        calls: None,
+        reason_code: None,
         report: None,
     };
 
@@ -2977,4 +2984,98 @@ fn receipt_bounds_are_checked_on_every_path_with_the_cells_codes() {
         matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
         "{err:?}"
     );
+}
+
+/// Tamma #803: the shared receipt check keeps `calls` within the cell's
+/// bounds (at most four, `call-0` … each once), with the cell's code.
+#[test]
+fn receipt_calls_are_checked_with_the_cells_code() {
+    use tamma_brain_protocol::{CallStatus, StepReceiptCall};
+    let call = |id: &str| StepReceiptCall {
+        id: id.into(),
+        status: CallStatus::Done,
+    };
+    let code = |calls: Vec<StepReceiptCall>| {
+        let mut r = ok(&[]);
+        r.calls = Some(calls);
+        match validate_receipt(&r) {
+            Err(CoreError::BadRequest(m)) => Some(m),
+            Err(e) => panic!("{e:?}"),
+            Ok(()) => None,
+        }
+    };
+    assert_eq!(code(vec![]), None);
+    assert_eq!(
+        code((0..4).map(|i| call(&format!("call-{i}"))).collect()),
+        None
+    );
+    for bad in [
+        (0..5).map(|i| call(&format!("call-{i}"))).collect(),
+        vec![call("call-1")],
+        vec![call("call-0"), call("call-0")],
+        vec![call("call-0"), call("first")],
+    ] {
+        assert_eq!(code(bad).as_deref(), Some("invalid_calls"));
+    }
+}
+
+/// Tamma #803: a pack has no step with `after_calls` and no text to fill
+/// or questions to show, so the pack engine (Lite) refuses what a client
+/// sends for them with the cell's codes, never takes it silently: `calls`
+/// are `unexpected_calls`; a receipt's `reason_code` is
+/// `invalid_reason_code` (the cell's code for a workflow that is not a
+/// catalog flow); a respond's `reason_code` is `unexpected_reason_code`.
+#[test]
+fn pack_runs_refuse_calls_and_fill_with_the_cells_codes() {
+    use tamma_brain_protocol::{CallStatus, FillReasonCode, StepReceiptCall};
+    let e = engine();
+    let refused = |edit: fn(&mut StepReceipt)| {
+        let (run, _) = start_with(&e, "sample-main", Some("v2"));
+        let mut r = ok(&[DocumentKind::Plan]);
+        edit(&mut r);
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: r,
+        };
+        match e.advance(claims, &req, NOW + 1) {
+            Err(CoreError::BadRequest(m)) => m,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("taken"),
+        }
+    };
+    assert_eq!(
+        refused(|r| r.calls = Some(vec![StepReceiptCall {
+            id: "call-0".into(),
+            status: CallStatus::Done,
+        }])),
+        "unexpected_calls"
+    );
+    assert_eq!(
+        refused(|r| r.reason_code = Some(FillReasonCode::FillTooLong)),
+        "invalid_reason_code"
+    );
+
+    let mut run = main_at_send(&e);
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    let mut req = respond_req(&run, Some(&wait.wait_id), None);
+    req.reason_code = Some(FillReasonCode::MissingStageOutput);
+    match e.respond(claims.clone(), &req, NOW + 5) {
+        Err(CoreError::BadRequest(m)) => assert_eq!(m, "unexpected_reason_code"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("taken"),
+    }
+    // Never with a choice either.
+    req.choice = Some("approve".into());
+    assert!(matches!(
+        e.respond(claims, &req, NOW + 5),
+        Err(CoreError::BadRequest(_))
+    ));
 }

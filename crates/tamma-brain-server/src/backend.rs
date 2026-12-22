@@ -512,6 +512,20 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
         && w.binds.as_ref().map_or(true, |b| {
             receipt_result_ok(&b.name) && is_sha256_hex(&b.sha256)
         })
+        // Tamma #803, within the cell's own bounds.
+        && w.question_fill
+            .as_ref()
+            .map_or(true, |q| fill_ok(q, tamma_brain_protocol::MAX_QUESTION_FILL_CHARS))
+        && w.questions_from
+            .as_ref()
+            .map_or(true, |q| is_valid_id(&q.stage) && receipt_result_ok(&q.field))
+        && w.reads_stages.as_ref().map_or(true, |rs| {
+            (1..=tamma_brain_core::catalog::floors::MAX_READS_STAGES).contains(&rs.len())
+                && rs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| is_valid_id(r) && !rs[..i].contains(r))
+        })
 }
 
 /// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
@@ -655,6 +669,9 @@ fn public_run(
                 assumption_reason,
                 expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
                 binds: w.binds,
+                question_fill: w.question_fill,
+                questions_from: w.questions_from,
+                reads_stages: w.reads_stages,
             })
         }
         _ => None,
@@ -734,6 +751,50 @@ fn text_ok(s: &str, max: usize) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// A template the client fills (Tamma #803): not blank, at most `max`
+/// chars before filling (the cell's own caps), newlines and tabs allowed.
+/// Its placeholders the cell checked when the flow loaded.
+fn fill_ok(t: &tamma_brain_protocol::FillTemplate, max: usize) -> bool {
+    !t.fill.trim().is_empty() && text_ok(&t.fill, max)
+}
+
+/// Most params one call names. The activity catalog's keys take two at
+/// most; this is only a floor against a cell that sends a heap of them.
+const MAX_CALL_PARAMS: usize = 8;
+
+/// A call's `params` as the cell's checker makes them (`ValidateParam`):
+/// each name an id; each value a bool, one line of text, a fill, or a list
+/// of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`] lines or fills.
+/// Which names and values a key takes is the activity catalog's: data the
+/// cell checks, never coded here.
+fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
+    use serde_json::Value;
+    let fill = |v: &Value| {
+        v.as_object().is_some_and(|o| {
+            o.len() == 1
+                && o.get("fill").and_then(Value::as_str).is_some_and(|f| {
+                    fill_ok(
+                        &tamma_brain_protocol::FillTemplate { fill: f.into() },
+                        tamma_brain_protocol::MAX_FILL_CHARS,
+                    )
+                })
+        })
+    };
+    let one = |v: &Value| v.as_str().is_some_and(|t| line_ok(t, MAX_LINE_CHARS)) || fill(v);
+    params.len() <= MAX_CALL_PARAMS
+        && params.iter().all(|(name, v)| {
+            receipt_result_ok(name)
+                && match v {
+                    Value::Bool(_) => true,
+                    Value::Array(list) => {
+                        (1..=tamma_brain_protocol::MAX_CALL_LIST_VALUES).contains(&list.len())
+                            && list.iter().all(one)
+                    }
+                    other => one(other),
+                }
+        })
+}
+
 fn wait_ok(ms: Option<u64>) -> bool {
     ms.map_or(true, |n| (1..=MAX_STEP_WAIT_MS).contains(&n))
 }
@@ -794,7 +855,9 @@ fn call_in_bounds(c: &ExactCall) -> bool {
         ExactCall::ProjectProbe { probes } => probes.len() <= MAX_CALL_LIST,
         ExactCall::HygieneAction { .. } => true,
         ExactCall::DoneFacts { checks } => list_ok(checks, MAX_CALL_LIST, L::MAX_ID_CHARS),
-        ExactCall::TrackerAction { action } => line_ok(action, L::MAX_ID_CHARS),
+        ExactCall::TrackerAction { action, params } => {
+            line_ok(action, L::MAX_ID_CHARS) && params.as_ref().map_or(true, params_ok)
+        }
     }
 }
 
@@ -826,6 +889,9 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         })
         && x.output.as_deref().map_or(true, output_in_bounds)
         && x.hash.as_deref().map_or(true, hash_in_bounds)
+        && x.brief_fill
+            .as_ref()
+            .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
 }
 
 /// A step's `hash` as the cell makes it (`ValidateHashes`, `StepHashOf`):
@@ -983,6 +1049,11 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
         && step.exact_calls.len() <= L::MAX_EXACT_CALLS
         && step.exact_calls.iter().all(call_in_bounds)
         && extras_in_bounds(&step.extras)
+        // Tamma #803: 1 to 4 of the step's own calls come after its turn.
+        && step.extras.after_calls.map_or(true, |n| {
+            (1..=tamma_brain_protocol::MAX_AFTER_CALLS).contains(&usize::from(n))
+                && usize::from(n) <= step.exact_calls.len()
+        })
         && step.max_retries <= MAX_STEP_RETRIES
         && step.output_schema.as_deref().map_or(true, is_valid_id)
         && step.labels.as_ref().map_or(true, |ls| {
@@ -1522,6 +1593,9 @@ impl ElsaCellBackend {
                     assumption_reason,
                     expires_at_ms: wire_expires_at_ms,
                     binds: wait.binds,
+                    question_fill: wait.question_fill,
+                    questions_from: wait.questions_from,
+                    reads_stages: wait.reads_stages,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -1556,10 +1630,11 @@ impl ElsaCellBackend {
                     } else {
                         None
                     },
+                    reason_code: None,
                 };
                 self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
             }
-            InternalCellDecision::NotDelivered => {
+            InternalCellDecision::NotDelivered(body) => {
                 // Full v1 gating: v1 clients must NEVER receive v2-only `not_delivered`.
                 if !is_v2 {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
@@ -1577,6 +1652,8 @@ impl ElsaCellBackend {
                     steps_executed: next.total_steps,
                     receipt_chain_hash: hex::encode(next.prev_receipt_hash),
                     outcome: Some(RunOutcome::NotDelivered),
+                    // Tamma #803: only when the undo after a refusal failed.
+                    reason_code: body.map(|b| b.reason_code),
                 };
                 self.terminal(next, FLAG_COMPLETED, Decision::Complete(summary), now_ms)
             }
@@ -2027,6 +2104,16 @@ impl ElsaCellBackend {
         {
             return Err(CoreError::BadRequest("answer too long".into()));
         }
+        // Tamma #803: a reason the client could not show the wait stands in
+        // for the choice, never with one, an answer or a resume.
+        if req.reason_code.is_some()
+            && (req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some())
+        {
+            return Err(CoreError::BadRequest(
+                "reason_code is sent instead of choice, never with choice, answer or resume_state"
+                    .into(),
+            ));
+        }
         let (wait_id, choice, expired) = if req.resume_state.is_some() {
             if req.wait_id.is_some() || req.choice.is_some() {
                 return Err(CoreError::BadRequest(
@@ -2046,15 +2133,24 @@ impl ElsaCellBackend {
             if !claims.is_awaiting_human() {
                 return Err(CoreError::Conflict("run is not awaiting human response"));
             }
-            let (Some(w), Some(c)) = (req.wait_id.as_deref(), req.choice.as_deref()) else {
+            let Some(w) = req.wait_id.as_deref() else {
                 return Err(CoreError::BadRequest(
                     "wait_id and choice are required when answering an active wait".into(),
                 ));
             };
-            if !is_valid_id(w) || !is_valid_id(c) {
+            let choice = match (req.choice.as_deref(), req.reason_code) {
+                (Some(c), None) => Some(c),
+                (None, Some(_)) => None,
+                _ => {
+                    return Err(CoreError::BadRequest(
+                        "wait_id and choice are required when answering an active wait".into(),
+                    ))
+                }
+            };
+            if !is_valid_id(w) || choice.is_some_and(|c| !is_valid_id(c)) {
                 return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
             }
-            (Some(w.to_string()), Some(c.to_string()), false)
+            (Some(w.to_string()), choice.map(str::to_string), false)
         };
         let (cell, cursor) = self.pinned_cell(&claims)?;
         let next_step_seq = claims
@@ -2068,6 +2164,7 @@ impl ElsaCellBackend {
             bookmark_token: cursor.bookmark_token,
             wait_id,
             choice,
+            reason_code: req.reason_code,
             // Answers to requirements, triage and debug waits stay on the
             // computer; only the choice crosses.
             answer: req
@@ -2307,7 +2404,7 @@ impl ElsaCellBackend {
             &resp.decision,
             InternalCellDecision::Halt(_)
                 | InternalCellDecision::Complete(_)
-                | InternalCellDecision::NotDelivered
+                | InternalCellDecision::NotDelivered(_)
                 | InternalCellDecision::Escalate(_)
         ) {
             return Err(upstream("cell cancel must return a terminal directive"));

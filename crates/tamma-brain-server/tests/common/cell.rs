@@ -794,12 +794,15 @@ async fn next(
                 assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
                 binds: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: None,
             }),
         );
     }
     if req.receipt.action_outcome == Some(ActionOutcome::Denied) {
         let bm = advance_bookmark(inner, &id, "done");
-        return respond(id, bm, InternalCellDecision::NotDelivered);
+        return respond(id, bm, InternalCellDecision::NotDelivered(None));
     }
     match inst.stage.as_str() {
         "plan" if inst.workflow_id == "desktop-requirements" => {
@@ -825,6 +828,9 @@ async fn next(
                         options: vec!["macOS".into(), "Windows".into()],
                     }]),
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -888,6 +894,9 @@ async fn next(
                     expires_at_ms: None,
                     questions: None,
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -965,6 +974,9 @@ async fn next(
                     expires_at_ms: None,
                     questions: None,
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1261,7 +1273,16 @@ async fn respond_wait(
             InternalCellDecision::Execute(step(&inst.stage, "resumed")),
         );
     }
-    let (Some(wait_id), Some(choice)) = (req.wait_id.as_deref(), req.choice.as_deref()) else {
+    // Tamma #803: a reason the client could not show the wait stands in
+    // for the choice, as the cell takes it.
+    let reason = req
+        .reason_code
+        .and_then(|r| serde_json::to_value(r).ok())
+        .and_then(|r| r.as_str().map(str::to_owned));
+    let (Some(wait_id), Some(choice)) = (
+        req.wait_id.as_deref(),
+        req.choice.as_deref().or(reason.as_deref()),
+    ) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if inst.pending_wait.as_deref() != Some(wait_id) {
@@ -1298,7 +1319,11 @@ async fn respond_wait(
         });
     }
     if choice == "deny" {
-        return respond(req.elsa_instance_id, bm, InternalCellDecision::NotDelivered);
+        return respond(
+            req.elsa_instance_id,
+            bm,
+            InternalCellDecision::NotDelivered(None),
+        );
     }
     respond(
         req.elsa_instance_id,

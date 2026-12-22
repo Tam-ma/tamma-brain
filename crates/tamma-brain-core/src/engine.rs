@@ -216,6 +216,14 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_HASHES));
     }
+    // Tamma #803: at most four calls, `call-0` … each once. Their statuses
+    // and a `reason_code` are closed types, refused at parse.
+    if r.calls
+        .as_ref()
+        .is_some_and(|c| !tamma_brain_protocol::calls_ok(c))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_CALLS));
+    }
     Ok(())
 }
 
@@ -670,6 +678,19 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
+        // Tamma #803: no pack step has a text to fill or calls after its
+        // turn, so these are refused with the cell's codes for such a run
+        // (a pack flow is not a catalog flow), never taken silently.
+        if req.receipt.reason_code.is_some() {
+            return Err(CoreError::BadRequest(
+                tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE.into(),
+            ));
+        }
+        if req.receipt.calls.is_some() {
+            return Err(CoreError::BadRequest(
+                tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS.into(),
+            ));
+        }
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
 
@@ -763,6 +784,17 @@ impl Engine {
             return Err(bad(
                 "resume_state cannot be combined with wait_id or choice",
             ));
+        }
+        // Tamma #803: a reason the client could not show a wait stands in
+        // for the choice. No pack wait has a text to fill or questions to
+        // show, so it is refused with the cell's code for such a wait.
+        if req.reason_code.is_some() {
+            if req.choice.is_some() || req.answer.is_some() || req.resume_state.is_some() {
+                return Err(bad(
+                    "reason_code is sent instead of choice, never with choice, answer or resume_state",
+                ));
+            }
+            return Err(bad(tamma_brain_protocol::CELL_ERROR_UNEXPECTED_REASON_CODE));
         }
         let (pack, wf) = self.registry.resolve_pinned(
             &claims.pack_version,
@@ -1103,6 +1135,9 @@ impl Engine {
             assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
             binds: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: None,
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1168,6 +1203,8 @@ impl Engine {
                 } else {
                     RunOutcome::Succeeded
                 }),
+                // A pack has no undo after a refusal.
+                reason_code: None,
             }),
             FLAG_ESCALATED => Decision::Escalate(EscalationDirective {
                 stage_id,

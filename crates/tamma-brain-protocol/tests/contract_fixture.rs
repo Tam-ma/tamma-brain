@@ -665,7 +665,8 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
         .find(|r| r["reason_code"].is_string())
         .expect("a receipt with reason_code");
     let body = |receipt: &Value| {
-        serde_json::to_vec(&serde_json::json!({"run_token": "t", "receipt": receipt})).unwrap()
+        serde_json::to_vec(&serde_json::json!({"run_token": "t", "receipt": receipt}))
+            .expect("body")
     };
     for (what, edit, code) in [
         ("status", ("status", Value::from("ok")), "invalid_calls"),
@@ -673,13 +674,23 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
     ] {
         let mut bad = with_calls.clone();
         bad["calls"][1][edit.0] = edit.1;
-        assert!(serde_json::from_value::<StepReceipt>(bad.clone()).is_err(), "{what}");
-        assert_eq!(malformed_receipt_code(&body(&bad)).unwrap_or(""), code, "{what}");
+        assert!(
+            serde_json::from_value::<StepReceipt>(bad.clone()).is_err(),
+            "{what}"
+        );
+        assert_eq!(
+            malformed_receipt_code(&body(&bad)).unwrap_or(""),
+            code,
+            "{what}"
+        );
     }
     let mut bad = with_reason.clone();
     bad["reason_code"] = Value::from("the text was too long");
     assert!(serde_json::from_value::<StepReceipt>(bad.clone()).is_err());
-    assert_eq!(malformed_receipt_code(&body(&bad)), Some("invalid_reason_code"));
+    assert_eq!(
+        malformed_receipt_code(&body(&bad)),
+        Some("invalid_reason_code")
+    );
 
     let wait = items(&f["waits"], "kinds")
         .iter()
@@ -690,7 +701,10 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
     for key in ["question_fill", "questions_from"] {
         let mut bad = wait.clone();
         bad[key]["sample_future_field"] = Value::Bool(true);
-        assert!(serde_json::from_value::<InternalAwaitHuman>(bad).is_err(), "{key}");
+        assert!(
+            serde_json::from_value::<InternalAwaitHuman>(bad).is_err(),
+            "{key}"
+        );
     }
 
     let mut answer = f["waits"]["answer_not_shown"].clone();
@@ -700,7 +714,7 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
     answer["reason_code"] = Value::from("could not show it");
     assert!(serde_json::from_value::<RespondRequest>(answer.clone()).is_err());
     assert_eq!(
-        malformed_receipt_code(&serde_json::to_vec(&answer).unwrap()),
+        malformed_receipt_code(&serde_json::to_vec(&answer).expect("body")),
         Some("invalid_reason_code")
     );
 
@@ -717,6 +731,9 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
         serde_json::json!({"kind": "not_delivered", "body": {"reason_code": "declined"}}),
         serde_json::json!({"kind": "not_delivered", "body": {"reason_code": "undo_failed", "note": "x"}}),
     ] {
-        assert!(serde_json::from_value::<InternalCellDecision>(bad.clone()).is_err(), "{bad}");
+        assert!(
+            serde_json::from_value::<InternalCellDecision>(bad.clone()).is_err(),
+            "{bad}"
+        );
     }
 }
