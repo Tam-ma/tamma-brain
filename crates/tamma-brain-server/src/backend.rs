@@ -204,34 +204,79 @@ fn decode_error(buf: &[u8]) -> CoreError {
         .and_then(unknown_call_type)
     {
         Some(name) => {
-            tracing::warn!(call_type = %name, "elsa cell sent an unknown exact call type");
-            CoreError::unknown_call_type(&name)
+            let err = CoreError::unknown_call_type(&name);
+            // Only the sanitized name is logged.
+            tracing::warn!(error = %err, "elsa cell sent an unknown exact call type");
+            err
         }
         None => upstream("cell response did not match contract"),
     }
 }
 
-/// The first `exact_calls[].type` anywhere in `v` that is not one of
-/// [`ExactCall::TYPES`].
+/// The first exact call `type` that is not one of [`ExactCall::TYPES`], in
+/// the steps of a cell decision: an `execute` body, or the children of a
+/// `spawn_sub_workflows` body. Nothing else is searched.
 pub(crate) fn unknown_call_type(v: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
-    match v {
-        Value::Object(map) => map.iter().find_map(|(k, child)| {
-            if k == "exact_calls" {
-                if let Value::Array(calls) = child {
-                    for call in calls {
-                        match call.get("type") {
-                            Some(Value::String(t)) if ExactCall::TYPES.contains(&t.as_str()) => {}
-                            Some(Value::String(t)) => return Some(t.clone()),
-                            Some(_) | None => {}
-                        }
-                    }
-                }
-            }
-            unknown_call_type(child)
-        }),
-        Value::Array(items) => items.iter().find_map(unknown_call_type),
-        _ => None,
+    let decision = v.get("decision")?;
+    let body = decision.get("body")?;
+    let steps: Vec<&Value> = match decision.get("kind").and_then(Value::as_str)? {
+        "execute" => vec![body],
+        "spawn_sub_workflows" => body
+            .get("children")
+            .and_then(Value::as_array)
+            .map(|cs| cs.iter().filter_map(|c| c.get("step")).collect())
+            .unwrap_or_default(),
+        _ => return None,
+    };
+    steps
+        .into_iter()
+        .filter_map(|s| s.get("exact_calls").and_then(Value::as_array))
+        .flatten()
+        .find_map(|call| match call.get("type") {
+            Some(Value::String(t)) if !ExactCall::TYPES.contains(&t.as_str()) => Some(t.clone()),
+            _ => None,
+        })
+}
+
+/// Log step keys of a decoded cell response that the gateway does not read.
+fn warn_unknown_step_keys(buf: &[u8]) {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_slice::<Value>(buf) else {
+        return;
+    };
+    let Some(decision) = v.get("decision") else {
+        return;
+    };
+    let body = decision.get("body");
+    let steps: Vec<&Value> = match decision.get("kind").and_then(Value::as_str) {
+        Some("execute") => body.into_iter().collect(),
+        Some("spawn_sub_workflows") => body
+            .and_then(|b| b.get("children"))
+            .and_then(Value::as_array)
+            .map(|cs| cs.iter().filter_map(|c| c.get("step")).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for step in steps.into_iter().filter_map(Value::as_object) {
+        for key in step
+            .keys()
+            .filter(|k| !InternalStep::KEYS.contains(&k.as_str()))
+        {
+            let shown = if key.len() <= 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                key.as_str()
+            } else {
+                "(unreadable)"
+            };
+            tracing::warn!(
+                field = shown,
+                "elsa cell sent a step field the gateway does not read"
+            );
+        }
     }
 }
 
@@ -468,7 +513,10 @@ fn line_ok(s: &str, max: usize) -> bool {
 
 /// Text of at most `max` chars; newlines and tabs allowed.
 fn text_ok(s: &str, max: usize) -> bool {
-    s.chars().count() <= max && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    s.chars().count() <= max
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn wait_ok(ms: Option<u64>) -> bool {
@@ -521,9 +569,9 @@ fn call_in_bounds(c: &ExactCall) -> bool {
                 && text_ok(body, MAX_BRIEF_CHARS)
                 && list_ok(labels, L::MAX_LABELS, L::MAX_LABEL_CHARS)
                 && text_ok(doc_location_hint, MAX_HINT_CHARS)
-                && !doc_location_hint.contains('\n')
+                && !doc_location_hint.contains(['\n', '\r'])
                 && text_ok(&code_comment.prefix, L::MAX_ID_CHARS)
-                && !code_comment.prefix.contains('\n')
+                && !code_comment.prefix.contains(['\n', '\r'])
                 && list_ok(&code_comment.sites, MAX_CALL_LIST, MAX_HINT_CHARS)
                 && line_ok(when, L::MAX_ID_CHARS)
                 && list_ok(finding_ids, MAX_FINDINGS, L::MAX_ID_CHARS)
@@ -546,9 +594,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
                     .map_or(true, |w| text_ok(w, MAX_MESSAGE_CHARS))
         })
         && x.retry_policy.as_ref().map_or(true, |r| {
-            r.max_retries <= MAX_STEP_RETRIES
-                && r.backoff_base_ms <= MAX_STEP_WAIT_MS
-                && r.backoff_max_ms <= MAX_STEP_WAIT_MS
+            // max_retries and max_turn_resumes: any byte Elsa sends.
+            r.backoff_base_ms <= MAX_STEP_WAIT_MS && r.backoff_max_ms <= MAX_STEP_WAIT_MS
         })
         && x.approval_policy.as_ref().map_or(true, |a| {
             a.action_id
@@ -677,7 +724,9 @@ impl ElsaCellBackend {
             }
         }
         let buf = self.read_body(resp).await?;
-        serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))
+        let out = serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))?;
+        warn_unknown_step_keys(&buf);
+        Ok(out)
     }
 
     /// Sign `bytes` for `cell` and POST them. Transport failures map to

@@ -427,6 +427,7 @@ impl CompiledPack {
                 gateway: u.gateway,
             });
         }
+        refuse_cell_only_calls(json)?;
         let doc: PackDocument =
             serde_json::from_str(json).map_err(|e| pack_err(format!("invalid pack json: {e}")))?;
         Self::compile_doc(doc, files)
@@ -1021,6 +1022,32 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse call types and fields only Elsa cells send, by key, before the
+/// parse turns an explicit `null` into an absent field.
+fn refuse_cell_only_calls(json: &str) -> CoreResult<()> {
+    use crate::catalog::{CELL_ONLY_CALLS, CELL_ONLY_FIELDS};
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Ok(()); // the strict parse reports it
+    };
+    let calls = v["workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|wf| wf["stages"].as_array().into_iter().flatten())
+        .flat_map(|st| st["exact_calls"].as_array().into_iter().flatten());
+    for call in calls {
+        let ty = call["type"].as_str().unwrap_or_default();
+        let cell_only = CELL_ONLY_CALLS.contains(&ty)
+            || CELL_ONLY_FIELDS
+                .iter()
+                .any(|(t, f)| *t == ty && call.get(*f).is_some());
+        if cell_only {
+            return Err(pack_err("exact call not available in Lite flows"));
+        }
+    }
+    Ok(())
+}
+
 /// Conservative defaults when a stage does not author its exact calls.
 fn default_exact_calls(s: &StageDef) -> Vec<ExactCall> {
     let tools = crate::catalog::default_tools(s.role);
@@ -1594,6 +1621,10 @@ mod tests {
             serde_json::json!({"type": "provider_turn", "role": "implementer", "tier": "balanced",
                 "allowed_tools": [], "skill": "sample-skill"}),
             serde_json::json!({"type": "git_action", "action_key": "commit", "base_ref": "main"}),
+            serde_json::json!({"type": "provider_turn", "role": "implementer", "tier": "balanced",
+                "allowed_tools": [], "skill": null}),
+            serde_json::json!({"type": "verify_gate", "gate_id": "g", "required_checks": [],
+                "checks": null}),
         ] {
             let err = mutate_lite(move |wf| {
                 lite_stage(wf, "build")["exact_calls"] = serde_json::json!([call]);

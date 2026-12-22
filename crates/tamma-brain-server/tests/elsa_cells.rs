@@ -4279,6 +4279,56 @@ async fn elsa_cell_unknown_call_type_fails_with_a_closed_code_naming_it() {
     }
 }
 
+/// A malformed response that is not a step is a generic contract error, even
+/// if some unrelated part of it holds an `exact_calls` list.
+#[tokio::test]
+async fn elsa_cell_unknown_type_outside_a_step_is_a_generic_error() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ug", "seat-ug", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": "inst-x",
+            "bookmark_token": "bm-x",
+            "workflow_version": "1.0.0",
+            "pack_version": "cells@1.0.0",
+            "decision": {"kind": "complete", "body": {"assumed": "not a bool",
+                "coding": {"exact_calls": [{"type": "sample_future_call"}]}}},
+        }),
+    );
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_GATEWAY, "{}", next.body);
+    assert_eq!(next.body["code"], "CELL.UPSTREAM_ERROR", "{}", next.body);
+}
+
+/// Text fields may carry Windows line ends.
+#[tokio::test]
+async fn elsa_cell_file_issue_body_with_crlf_passes() {
+    use tamma_brain_protocol::internal::{InternalCellDecision, InternalStep};
+    let f = contract_fixture();
+    let mut call = f["exact_calls"][7].clone();
+    call["body"] = json!("Found during review.\r\n\r\n- reads the file twice\r\n");
+    let mut step = f["steps"][1].clone();
+    step["exact_calls"] = json!([call]);
+    let step: InternalStep = serde_json::from_value(step).expect("step");
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-cr", "seat-cr", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["exact_calls"][0], call);
+}
+
 /// Out-of-bounds values in the new call types and step fields are the
 /// cell's error, not passed on.
 #[tokio::test]
@@ -4298,7 +4348,7 @@ async fn elsa_cell_new_fields_out_of_bounds_are_refused() {
         ),
         (
             "retry_policy",
-            json!({"max_retries": 200, "backoff_base_ms": 0, "backoff_max_ms": 0, "max_turn_resumes": 0}),
+            json!({"max_retries": 200, "backoff_base_ms": 90_000_000u64, "backoff_max_ms": 0, "max_turn_resumes": 0}),
         ),
         (
             "exact_calls",

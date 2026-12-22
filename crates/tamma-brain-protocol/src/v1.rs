@@ -2072,6 +2072,31 @@ pub mod internal {
         pub extras: super::StepExtras,
     }
 
+    impl InternalStep {
+        /// Every key the gateway reads on a step. The gateway logs any other
+        /// key a cell sends; the contract fixture test keeps this list equal
+        /// to the fields above.
+        pub const KEYS: [&'static str; 17] = [
+            "stage_id",
+            "role",
+            "recommended_tier",
+            "brief",
+            "acceptance_checks",
+            "exact_calls",
+            "max_retries",
+            "output_schema",
+            "review_vote",
+            "labels",
+            "reads_stages",
+            "step_kind",
+            "narration",
+            "timeout_ms",
+            "poll_interval_ms",
+            "retry_policy",
+            "approval_policy",
+        ];
+    }
+
     /// A child instance started by the cell for a fan-out.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalChildSpawn {

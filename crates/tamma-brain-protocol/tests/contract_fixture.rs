@@ -92,3 +92,34 @@ fn an_unknown_call_type_or_field_does_not_parse() {
     extra["sample_future_field"] = Value::Bool(true);
     assert!(serde_json::from_value::<ExactCall>(extra).is_err());
 }
+
+#[test]
+fn step_keys_match_the_type_and_the_fixture() {
+    let schema = serde_json::to_value(schemars::schema_for!(InternalStep)).expect("schema");
+    let in_type: BTreeSet<String> = schema["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .cloned()
+        .collect();
+    let listed: BTreeSet<String> = InternalStep::KEYS.iter().map(|k| k.to_string()).collect();
+    assert_eq!(in_type, listed, "InternalStep::KEYS");
+    // The fullest fixture step uses every key, so a field Elsa adds to the
+    // fixture fails here until the gateway reads it.
+    let f = fixture();
+    let in_fixture: BTreeSet<String> = items(&f, "steps")[0]
+        .as_object()
+        .expect("step")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(in_fixture, listed, "fixture steps[0]");
+}
+
+#[test]
+fn a_duplicate_step_key_does_not_parse() {
+    let f = fixture();
+    let step = items(&f, "steps")[2].to_string();
+    let doubled = step.replacen('{', r#"{"timeout_ms": 5, "timeout_ms": 6, "#, 1);
+    assert!(serde_json::from_str::<InternalStep>(&doubled).is_err());
+}

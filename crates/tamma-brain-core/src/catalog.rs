@@ -534,14 +534,14 @@ fn call_types() -> Vec<String> {
 
 /// Call types and fields only Elsa cells send. Lite packs refuse them (see
 /// `validate_exact_calls`), so the flow catalog leaves them out.
-const CELL_ONLY_CALLS: &[&str] = &[
+pub(crate) const CELL_ONLY_CALLS: &[&str] = &[
     "file_issue",
     "project_probe",
     "hygiene_action",
     "done_facts",
     "tracker_action",
 ];
-const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
+pub(crate) const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
     ("provider_turn", "timeout_ms"),
     ("provider_turn", "skill"),
     ("verify_gate", "checks"),
