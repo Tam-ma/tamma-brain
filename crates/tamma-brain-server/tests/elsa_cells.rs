@@ -4401,3 +4401,92 @@ async fn elsa_cell_undo_escalation_reason_codes_pass_unchanged() {
         );
     }
 }
+
+/// R1: a receipt's `result` reaches the cell as the client sent it; a
+/// malformed one is refused before the cell is called.
+#[tokio::test]
+async fn receipt_result_reaches_the_cell_unchanged_and_malformed_is_refused() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rr", "seat-rr", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let cur = Cursor::from_start(&start);
+    for bad in f["malformed_receipt_results"].as_array().expect("bad") {
+        let hits = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+        let mut r = receipt(&["plan"]);
+        r["result"] = bad.clone();
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(next.status, StatusCode::BAD_REQUEST, "{bad}: {}", next.body);
+        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), hits, "{bad}");
+    }
+    let mut cur = cur;
+    let mut r = receipt(&["plan"]);
+    r["result"] = json!("needs_changes");
+    let (kind, next) = cur.step(&owner, r).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    let fwd = t.desktop[0]
+        .hits_on(PATH_NEXT_STEP)
+        .pop()
+        .expect("next-step forwarded");
+    assert_eq!(
+        fwd.body["receipt"]["result"], "needs_changes",
+        "{}",
+        fwd.body
+    );
+    // No result: none is sent.
+    let (_, _) = cur.step(&owner, receipt(&["patch"])).await;
+    let fwd = t.desktop[0]
+        .hits_on(PATH_NEXT_STEP)
+        .pop()
+        .expect("forwarded");
+    assert!(fwd.body["receipt"].get("result").is_none(), "{}", fwd.body);
+}
+
+/// R1 waits: named choices reach the client as the cell sent them, the
+/// chosen id goes back unchanged, and `answered_by` is passed on exactly as
+/// the client sent it, never filled in.
+#[tokio::test]
+async fn named_wait_choices_and_answered_by_pass_through_both_ways() {
+    use tamma_brain_protocol::internal::{InternalAwaitHuman, InternalCellDecision};
+    let f = contract_fixture();
+    let wait: InternalAwaitHuman =
+        serde_json::from_value(f["waits"]["await_human"].clone()).expect("wait");
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-wc", "seat-wc", CellPool::Desktop)
+            .await;
+    for answer in [
+        f["waits"]["answer"].clone(),
+        f["waits"]["answer_without_answered_by"].clone(),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let mut cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait.clone()));
+        let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "await_human", "{}", next.body);
+        let body = &next.body["decision"]["body"];
+        assert_eq!(body["options"], f["waits"]["await_human"]["options"]);
+        assert_eq!(body["reason_code"], "sample_choice");
+        let mut req = answer.clone();
+        req["run_token"] = json!(cur.run_token);
+        let r = owner.respond(req).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let fwd = t.desktop[0]
+            .hits_on(PATH_RESPOND)
+            .pop()
+            .expect("respond forwarded");
+        assert_eq!(fwd.body["choice"], answer["choice"], "{}", fwd.body);
+        assert_eq!(
+            fwd.body.get("answered_by"),
+            answer.get("answered_by"),
+            "{}",
+            fwd.body
+        );
+    }
+}

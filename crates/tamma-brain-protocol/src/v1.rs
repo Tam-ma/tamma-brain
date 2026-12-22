@@ -1055,6 +1055,23 @@ pub struct StepReceipt {
     /// omitted (`None`) on deterministic/bookkeeping steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_role: Option<Role>,
+    /// The step's result, a closed id the flow routes on (Elsa engine 5,
+    /// R1): `^[a-z][a-z0-9_-]{0,31}$`. Passed to the cell unchanged; a
+    /// malformed value is refused (see [`receipt_result_ok`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// Whether `s` is a well-formed [`StepReceipt::result`]:
+/// `^[a-z][a-z0-9_-]{0,31}$`.
+pub fn receipt_result_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
 
 /// One issue a review left open. Each field is optional on the wire, as on
@@ -2171,9 +2188,9 @@ pub mod internal {
         pub assumption_reason: Option<String>,
         /// `None` (or `0`): the wait has no deadline of its own and lasts
         /// until the run deadline.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at_ms: Option<u64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub questions: Option<Vec<WaitQuestion>>,
     }
 

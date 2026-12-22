@@ -189,6 +189,12 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
             return Err(bad("invalid action_key"));
         }
     }
+    if r.result
+        .as_deref()
+        .is_some_and(|s| !tamma_brain_protocol::receipt_result_ok(s))
+    {
+        return Err(bad("result must match ^[a-z][a-z0-9_-]{0,31}$"));
+    }
     Ok(())
 }
 

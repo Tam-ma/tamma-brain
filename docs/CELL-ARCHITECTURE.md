@@ -147,8 +147,11 @@ already terminal, and also when an older cell answers `409`.
   `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
   (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
   to `/internal/brain/v1/workflows/respond`. Desktop answers either automatically
-  (`answered_by: "auto"`) or after asking the user (`answered_by: "user"`). Workflows treat
-  both identically and record `answered_by` for audit only. A client-suspended or
+  (`answered_by: "auto"`) or after asking the user (`answered_by: "user"`). The gateway
+  passes `answered_by` on exactly as the client sent it and never fills one in. Elsa
+  engine 5 refuses an answer to an ask or a named choice unless it is explicitly
+  `"user"`. Option ids are the cell's own (not only approve/deny/retry/abort) and pass
+  through both ways unchanged. A client-suspended or
   interrupted run (with no active `wait_id`) can also resume within its bounded suspension
   window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
   to `halt(wait_expired)` on v2 (`halt(run_expired)` on v1).
@@ -181,8 +184,13 @@ A call type the gateway does not read fails the step with
 `(unreadable)` if the name is not a plain identifier. Any other response
 that does not match the contract is `502 CELL.UPSTREAM_ERROR`.
 
+A receipt may carry `result`, a closed id (`^[a-z][a-z0-9_-]{0,31}$`) that Elsa
+engine 5 routes on. The gateway refuses a malformed one with `400` and passes a good
+one to the cell unchanged.
+
 The shared fixture `schemas/contract/brain-protocol-contract.v1.json` has a
-made-up example of every call type and step field. The gateway (and Elsa and
+made-up example of every call type and step field, receipts (with `result`), a wait
+with named choices and its answers, and every enum value a cell can send. The gateway (and Elsa and
 Desktop, each in its own CI) checks that every example round-trips exactly. A
 field one side does not read fails that side's CI, not a run. Lite packs
 cannot use the cell-only call types and fields yet; the Lite pack schema and

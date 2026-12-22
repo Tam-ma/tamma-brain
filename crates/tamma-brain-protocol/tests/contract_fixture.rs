@@ -123,3 +123,119 @@ fn a_duplicate_step_key_does_not_parse() {
     let doubled = step.replacen('{', r#"{"timeout_ms": 5, "timeout_ms": 6, "#, 1);
     assert!(serde_json::from_str::<InternalStep>(&doubled).is_err());
 }
+
+#[test]
+fn every_receipt_round_trips_unchanged_and_results_are_checked() {
+    let f = fixture();
+    for (i, r) in items(&f, "receipts").iter().enumerate() {
+        round_trips::<tamma_brain_protocol::StepReceipt>(&format!("receipts[{i}]"), r);
+        if let Some(res) = r.get("result").and_then(Value::as_str) {
+            assert!(tamma_brain_protocol::receipt_result_ok(res), "{res}");
+        }
+    }
+    for bad in items(&f, "malformed_receipt_results") {
+        let bad = bad.as_str().expect("string");
+        assert!(!tamma_brain_protocol::receipt_result_ok(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_wait_with_named_choices_round_trips_unchanged() {
+    use tamma_brain_protocol::internal::InternalAwaitHuman;
+    let f = fixture();
+    let wait = &f["waits"]["await_human"];
+    round_trips::<InternalAwaitHuman>("waits.await_human", wait);
+    for (i, w) in items(&f["waits"], "kinds").iter().enumerate() {
+        round_trips::<InternalAwaitHuman>(&format!("waits.kinds[{i}]"), w);
+    }
+    let options = wait["options"].as_array().expect("options");
+    assert!(options.len() <= 6);
+    for o in options {
+        assert!(o["label"].as_str().expect("label").chars().count() <= 40);
+        assert!(!["approve", "deny", "retry", "abort"].contains(&o["id"].as_str().expect("id")));
+    }
+}
+
+/// Every value of an enum the cell sends, read from the type's schema.
+fn enum_values<T: schemars::JsonSchema>() -> BTreeSet<String> {
+    let s = serde_json::to_value(schemars::schema_for!(T)).expect("schema");
+    let mut out = BTreeSet::new();
+    let mut take = |v: &Value| {
+        for e in v["enum"].as_array().into_iter().flatten() {
+            out.insert(e.as_str().expect("string").to_string());
+        }
+    };
+    take(&s);
+    for alt in s["oneOf"].as_array().into_iter().flatten() {
+        take(alt);
+    }
+    out
+}
+
+/// Every string at `key` anywhere in `v`.
+fn values_at(v: &Value, key: &str, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                match x {
+                    Value::String(s) if k == key => {
+                        out.insert(s.clone());
+                    }
+                    Value::Array(a) if k == key => {
+                        out.extend(a.iter().filter_map(Value::as_str).map(String::from));
+                    }
+                    _ => values_at(x, key, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| values_at(x, key, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn every_enum_value_a_cell_sends_has_an_example() {
+    use tamma_brain_protocol::{
+        CheckSource, HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role,
+        StepApprovalMode, StepKind,
+    };
+    let f = fixture();
+    let sections = Value::Array(vec![
+        f["exact_calls"].clone(),
+        f["steps"].clone(),
+        f["waits"].clone(),
+    ]);
+    let seen = |keys: &[&str]| {
+        let mut out = BTreeSet::new();
+        for k in keys {
+            values_at(&sections, k, &mut out);
+        }
+        out
+    };
+    let check = |name: &str, want: BTreeSet<String>, keys: &[&str]| {
+        let got = seen(keys);
+        let missing: Vec<_> = want.difference(&got).collect();
+        assert!(missing.is_empty(), "{name} without an example: {missing:?}");
+    };
+    check("role", enum_values::<Role>(), &["role"]);
+    check(
+        "tier",
+        enum_values::<ModelTier>(),
+        &["tier", "recommended_tier"],
+    );
+    check("step_kind", enum_values::<StepKind>(), &["step_kind"]);
+    check(
+        "importance",
+        enum_values::<ImportanceLevel>(),
+        &["importance"],
+    );
+    check(
+        "approval mode",
+        enum_values::<StepApprovalMode>(),
+        &["mode"],
+    );
+    check("check source", enum_values::<CheckSource>(), &["source"]);
+    check("probe", enum_values::<ProjectProbeKind>(), &["probes"]);
+    check("hygiene action", enum_values::<HygieneOp>(), &["action"]);
+    check("wait kind", enum_values::<HumanWaitKind>(), &["kind"]);
+}
