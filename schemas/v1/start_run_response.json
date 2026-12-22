@@ -378,7 +378,7 @@
               "type": "string"
             },
             "params": {
-              "description": "Tamma #803: each value a literal (a bool, a text, a list of texts) or `{\"fill\": \"…\"}`, which only the client fills. The cell checked them against the key's params in the activity catalog.",
+              "description": "Tamma #803: each value a literal (a bool, a text, a list of texts) or `{\"fill\": \"…\"}`, which only the client fills. Tamma engine 14: or `{\"from\": \"stage.field\"}`, the list at that field of an earlier stage's reply, which only the client has. The cell checked them against the key's params in the activity catalog.",
               "type": [
                 "object",
                 "null"

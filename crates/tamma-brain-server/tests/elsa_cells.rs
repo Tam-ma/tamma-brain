@@ -9494,6 +9494,212 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     }
 }
 
+// ── Tamma engine 14: calls on an earlier stage's list ─────────────────
+
+/// A tracker_action's `{"from": "stage.field"}` param reaches the client as
+/// the cell sent it: the client has the list, the cell and the gateway
+/// never do. The stage is a stage id (dots allowed, split at the last one),
+/// the field a result name. Any other shape is the cell's fault (`502`):
+/// an empty side, no dot, a bad character, too long, a `from` that is not a
+/// text, another key next to it, or a `from` inside a list.
+#[tokio::test]
+async fn data_calls_reach_the_client_unchanged_within_bounds() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-dc", "seat-dc", CellPool::Desktop)
+            .await;
+    let good = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["exact_calls"][1]["params"]["items"]["from"].is_string())
+        .expect("a step with a from call")
+        .clone();
+    let (owner, t) = (&owner, &t);
+    let send = |step: Value| async move {
+        let step: tamma_brain_protocol::internal::InternalStep =
+            serde_json::from_value(step).expect("step");
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let r = send(good.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body = &r.body["decision"]["body"];
+    assert_eq!(body["exact_calls"], good["exact_calls"]);
+    assert_eq!(
+        body["exact_calls"][1]["params"],
+        json!({"items": {"from": "draft_issues.issues"}})
+    );
+    assert_eq!(body["reads_stages"], good["reads_stages"]);
+    assert_eq!(body["after_calls"], good["after_calls"]);
+
+    let max_stage = "s".repeat(tamma_brain_protocol::limits::MAX_ID_CHARS);
+    let max_field = format!("f{}", "_".repeat(31));
+    let passing: Vec<(&str, Value)> = vec![
+        ("dotted stage", json!({"items": {"from": "plan.v2.issues"}})),
+        (
+            "stage id characters",
+            json!({"items": {"from": "Draft-2_x:y.issues-2_b"}}),
+        ),
+        (
+            "stage and field at their caps",
+            json!({"items": {"from": format!("{max_stage}.{max_field}")}}),
+        ),
+        (
+            "next to a literal and a fill",
+            json!({"title": "Fixed", "labels": [{"fill": "{input.label}"}],
+                   "items": {"from": "draft_issues.issues"}}),
+        ),
+    ];
+    for (what, params) in passing {
+        let mut s = good.clone();
+        s["exact_calls"][1]["params"] = params;
+        let r = send(s.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["exact_calls"], s["exact_calls"],
+            "{what}"
+        );
+    }
+
+    let from = |v: Value| json!({"items": {"from": v}});
+    let refused: Vec<(&str, Value)> = vec![
+        ("no dot", from(json!("draft_issues"))),
+        ("empty", from(json!(""))),
+        ("only a dot", from(json!("."))),
+        ("empty stage", from(json!(".issues"))),
+        ("empty field", from(json!("draft_issues."))),
+        ("dotted field side empty", from(json!("plan.v2."))),
+        ("upper-case field", from(json!("draft_issues.Issues"))),
+        ("field starts with a digit", from(json!("draft_issues.2nd"))),
+        ("space in the field", from(json!("draft_issues.the issues"))),
+        ("space in the stage", from(json!("draft issues.issues"))),
+        ("slash in the stage", from(json!("draft/issues.issues"))),
+        ("line break", from(json!("draft_issues.\nissues"))),
+        ("brace", from(json!("{draft_issues.issues}"))),
+        (
+            "stage too long",
+            from(json!(format!("{max_stage}s.issues"))),
+        ),
+        (
+            "field too long",
+            from(json!(format!("draft_issues.{max_field}x"))),
+        ),
+        ("number", from(json!(1))),
+        ("null", from(Value::Null)),
+        ("bool", from(json!(true))),
+        ("list", from(json!(["draft_issues.issues"]))),
+        ("nested", from(json!({"from": "draft_issues.issues"}))),
+        (
+            "another key",
+            json!({"items": {"from": "draft_issues.issues", "max": 3}}),
+        ),
+        (
+            "a fill next to it",
+            json!({"items": {"from": "draft_issues.issues", "fill": "{input.x}"}}),
+        ),
+        (
+            "key case",
+            json!({"items": {"From": "draft_issues.issues"}}),
+        ),
+        ("empty object", json!({"items": {}})),
+        (
+            "inside a list",
+            json!({"items": [{"from": "draft_issues.issues"}]}),
+        ),
+        (
+            "inside a list with a literal",
+            json!({"items": ["x", {"from": "draft_issues.issues"}]}),
+        ),
+        (
+            "bad param name",
+            json!({"Items": {"from": "draft_issues.issues"}}),
+        ),
+    ];
+    for (what, params) in refused {
+        let mut s = good.clone();
+        s["exact_calls"][1]["params"] = params;
+        let r = send(s).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+    }
+}
+
+/// Tamma engine 14: `data_calls` in the header reaches the cell on a start
+/// and on the catalog request; in the body it reaches the cell as sent.
+#[tokio::test]
+async fn a_start_declaring_data_calls_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-dk", "seat-dk", CellPool::Desktop)
+            .await;
+    let caps_of = |hit: &Hit| -> Vec<String> {
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities")
+    };
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert!(
+        caps_of(&hit).iter().any(|c| c == "data_calls"),
+        "{:?}",
+        caps_of(&hit)
+    );
+
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+                   "capabilities": ["calls_and_fill", "data_calls"]}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert!(
+        caps_of(&hit).iter().any(|c| c == "data_calls"),
+        "{:?}",
+        caps_of(&hit)
+    );
+
+    t.desktop[0].catalog_reply(Some((
+        200,
+        json!({"pack_version": "tamma-elsa@1.0.0", "workflows": []}),
+    )));
+    let r = owner
+        .catalog_with(&[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            "optional_max_turns, data_calls",
+        )])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0]
+        .hits_on(tamma_brain_protocol::internal::PATH_WORKFLOW_CATALOG)
+        .pop()
+        .expect("catalog");
+    assert_eq!(
+        hit.body["capabilities"],
+        json!(["optional_max_turns", "data_calls"]),
+        "{}",
+        hit.body
+    );
+}
+
 /// A wait's `question_fill`, `questions_from` and `reads_stages` reach the
 /// client on the decision and on `/v1/workflows/active`; out of the cell's
 /// bounds they are the cell's fault.

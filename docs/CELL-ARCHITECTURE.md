@@ -529,6 +529,24 @@ next to `stage_id` and `brief`, left out when the stage names none:
 * Lite's pack engine has no prompts: it refuses the code as every `reason_code`
   (`invalid_reason_code` on a receipt, `unexpected_reason_code` on a respond).
 
+**Calls on an earlier stage's list (Tamma engine 14).** A `tracker_action` param may be
+`{"from": "<stage_id>.<field>"}` instead of a literal or a `fill`:
+`{"type": "tracker_action", "action": "tracker.issue.create", "params": {"items": {"from":
+"draft_issues.issues"}}}`. It means the list at that field of the stage's reply, which only the
+client has; the cell and the gateway never see what is in it.
+
+* The gateway splits the path at the last dot, as the cell does and as it reads `{stage.field}`
+  placeholders: the stage is a stage id (`is_valid_id`, which may hold dots, as a
+  `reads_stages` entry may), the field a result name (`receipt_result_ok`). Neither side may be
+  empty. The cell checks that the stage is one the step reads.
+* Anything else is `502`, as any param out of bounds: another key next to `from`, a `from` that
+  is not such a text, or a `from` inside a list. The gateway passes the call on unchanged and
+  never logs the path.
+* Clients declare the start capability `data_calls`, in the body or the header; it reaches the
+  cell on a start and on the catalog request.
+* Lite's pack engine has no data calls: it refuses every `tracker_action` when a pack loads
+  ("exact call not available in Lite flows"), so a `from` never reaches a Lite run.
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,

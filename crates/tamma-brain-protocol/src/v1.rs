@@ -542,6 +542,13 @@ pub const CAPABILITY_FOR_EACH_FLOWS: &str = "for_each_flows";
 /// client without it (`422 client_update_required`).
 pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
 
+/// Client capability declaring that the client makes a `tracker_action`
+/// whose param is `{"from": "<stage_id>.<field>"}`: the list at that field
+/// of an earlier stage's reply, which only the client has (Tamma engine
+/// 14). A cell refuses a flow with such a call for a client without it
+/// (`422 client_update_required`), and its catalog leaves the flow out.
+pub const CAPABILITY_DATA_CALLS: &str = "data_calls";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -565,6 +572,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_SEATS,
     CAPABILITY_FOR_EACH_FLOWS,
     CAPABILITY_STAGE_PROMPTS,
+    CAPABILITY_DATA_CALLS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -876,7 +884,9 @@ pub enum ExactCall {
     TrackerAction {
         action: String,
         /// Tamma #803: each value a literal (a bool, a text, a list of
-        /// texts) or `{"fill": "…"}`, which only the client fills. The cell
+        /// texts) or `{"fill": "…"}`, which only the client fills. Tamma
+        /// engine 14: or `{"from": "stage.field"}`, the list at that field of
+        /// an earlier stage's reply, which only the client has. The cell
         /// checked them against the key's params in the activity catalog.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<BTreeMap<String, serde_json::Value>>,

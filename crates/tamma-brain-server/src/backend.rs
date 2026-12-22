@@ -1174,8 +1174,9 @@ const MAX_CALL_PARAMS: usize = 8;
 
 /// A call's `params` as the cell's checker makes them (`ValidateParam`):
 /// each name an id; each value a bool, a literal text ([`param_text_ok`]),
-/// a fill, or a list of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`]
-/// texts or fills.
+/// a fill, a list of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`]
+/// texts or fills, or (Tamma engine 14) a `from` ([`data_from_ok`]), never
+/// inside a list.
 /// Which names and values a key takes is the activity catalog's: data the
 /// cell checks, never coded here.
 fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
@@ -1192,6 +1193,14 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
         })
     };
     let one = |v: &Value| v.as_str().is_some_and(param_text_ok) || fill(v);
+    let from = |v: &Value| {
+        v.as_object().is_some_and(|o| {
+            o.len() == 1
+                && o.get("from")
+                    .and_then(Value::as_str)
+                    .is_some_and(data_from_ok)
+        })
+    };
     params.len() <= MAX_CALL_PARAMS
         && params.iter().all(|(name, v)| {
             receipt_result_ok(name)
@@ -1201,9 +1210,22 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
                         (1..=tamma_brain_protocol::MAX_CALL_LIST_VALUES).contains(&list.len())
                             && list.iter().all(one)
                     }
-                    other => one(other),
+                    other => one(other) || from(other),
                 }
         })
+}
+
+/// A `{"from": "<stage_id>.<field>"}` path (Tamma engine 14): the list at
+/// `field` of an earlier stage's reply, which only the client has. Split at
+/// the last dot, as the cell's `CatalogPlaceholders.Split` and
+/// [`placeholders_ok`] do: the stage is a stage id ([`is_valid_id`], which
+/// may hold dots, as a `reads_stages` entry may), the field a result name
+/// ([`receipt_result_ok`], which never does). Neither side may be empty.
+/// The cell checks that the stage is one the step reads; the gateway only
+/// bounds the path and never logs it.
+fn data_from_ok(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(stage, field)| is_valid_id(stage) && receipt_result_ok(field))
 }
 
 fn wait_ok(ms: Option<u64>) -> bool {

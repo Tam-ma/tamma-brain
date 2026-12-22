@@ -1590,3 +1590,46 @@ fn every_step_part_is_its_brief() {
     }
     assert!(seen >= 2, "a step and an execute decision with a prompt");
 }
+
+/// Tamma engine 14: a tracker_action's `{"from": "stage.field"}` param
+/// round-trips unchanged, as a call and inside the step example that makes
+/// it (only there: `exact_calls` is at the step's cap of 16); the
+/// stage it names is one the step reads. A start's `data_calls` round-trips
+/// as sent.
+#[test]
+fn engine_14_data_calls_round_trip() {
+    use tamma_brain_protocol::{StartRunRequest, CAPABILITY_DATA_CALLS};
+    let f = fixture();
+    let want = serde_json::json!({
+        "type": "tracker_action",
+        "action": "tracker.issue.create",
+        "params": {"items": {"from": "draft_issues.issues"}}
+    });
+    round_trips::<ExactCall>("call with from", &want);
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| {
+            s["exact_calls"]
+                .as_array()
+                .is_some_and(|cs| cs.contains(&want))
+        })
+        .expect("a step with a from call");
+    round_trips::<InternalStep>("step with a from call", step);
+    let (stage, _) = want["params"]["items"]["from"]
+        .as_str()
+        .and_then(|p| p.rsplit_once('.'))
+        .expect("stage.field");
+    assert!(
+        items(step, "reads_stages").iter().any(|r| r == stage),
+        "{step}"
+    );
+    let start = items(&f, "start_requests")
+        .iter()
+        .find(|s| {
+            s["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == CAPABILITY_DATA_CALLS))
+        })
+        .expect("a start with data_calls");
+    round_trips::<StartRunRequest>("start with data_calls", start);
+}
