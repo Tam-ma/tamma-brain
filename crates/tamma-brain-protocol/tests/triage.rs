@@ -365,6 +365,7 @@ fn directive_optional_review_vote_output_schema_and_labels_round_trip() {
         output_schema: Some(REVIEW_VOTE_OUTPUT_SCHEMA.into()),
         review_vote: Some(true),
         labels: None,
+        reads_stages: None,
     };
     let wire = serde_json::to_value(&internal).expect("ser");
     assert_eq!(wire["role"], "pentester");
@@ -398,6 +399,7 @@ fn directive_optional_review_vote_output_schema_and_labels_round_trip() {
             "tamma:p2".into(),
             "tamma:auto".into(),
         ]),
+        reads_stages: None,
     };
     let wire = serde_json::to_value(&labels_step).expect("ser");
     assert!(wire.get("output_schema").is_none());

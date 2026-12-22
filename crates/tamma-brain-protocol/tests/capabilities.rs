@@ -1,0 +1,56 @@
+//! Capabilities a client may declare in the `x-tamma-client-capabilities` header.
+
+use tamma_brain_protocol::{
+    client_declares, merge_header_capabilities_all, IssueContext, StartRunRequest,
+    CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES,
+};
+
+fn request(capabilities: Option<Vec<String>>) -> StartRunRequest {
+    StartRunRequest {
+        workflow_id: "w".into(),
+        issue: IssueContext {
+            title: "t".into(),
+            summary: String::new(),
+            labels: vec![],
+            language: None,
+        },
+        client_request_id: None,
+        protocol_version: None,
+        run_context: None,
+        capabilities,
+    }
+}
+
+#[test]
+fn header_capabilities_merge_in_a_fixed_order_without_duplicates() {
+    let mut req = request(None);
+    merge_header_capabilities_all(
+        &mut req,
+        ["reads_stages, unknown", "optional_max_turns,reads_stages"],
+    )
+    .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_OPTIONAL_MAX_TURNS.to_string(),
+            CAPABILITY_READS_STAGES.to_string()
+        ])
+    );
+
+    // Already in the body: kept once, body order first.
+    let mut req = request(Some(vec!["reads_stages".into(), "acceptance".into()]));
+    merge_header_capabilities_all(&mut req, ["optional_max_turns, reads_stages"]).expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            "reads_stages".to_string(),
+            "acceptance".to_string(),
+            "optional_max_turns".to_string()
+        ])
+    );
+    assert!(client_declares(
+        req.capabilities.as_deref(),
+        CAPABILITY_READS_STAGES
+    ));
+    assert!(!client_declares(None, CAPABILITY_READS_STAGES));
+}

@@ -30,7 +30,7 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 4;
+pub const ENGINE_VERSION: u32 = 5;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -56,6 +56,8 @@ pub mod floors {
     pub const MAX_SPAWN: usize = crate::token::MAX_PENDING_CHILDREN;
     /// UTF-8 bytes, not characters.
     pub const MAX_SPAWN_LABEL_BYTES: usize = 64;
+    /// `reads_stages` entries per stage.
+    pub const MAX_READS_STAGES: usize = 8;
     pub const MAX_ALLOWED_TOOLS: usize = 64;
     pub const MAX_REQUIRED_CHECKS: usize = 32;
     /// Length of a tool name, gate id, check id, action key or MCP name.
@@ -494,6 +496,7 @@ pub const FIELD_VERSIONS: &[(&str, &str, u32)] = &[
     ("StageDef", "on_depth_limit", 1),
     ("StageDef", "exact_calls", 1),
     ("StageDef", "on_denied", 1),
+    ("StageDef", "reads_stages", 5),
     ("Requirements", "tests_pass", 1),
     ("Requirements", "lint_pass", 1),
     ("Requirements", "documents", 1),
@@ -723,6 +726,8 @@ fn floors_json() -> Value {
         {"path": "workflows[].stages[].spawn[].label", "min_bytes": 1, "max_bytes": MAX_SPAWN_LABEL_BYTES},
         {"path": "spawn depth", "max": MAX_WORKFLOW_DEPTH,
          "note": "Longest acyclic spawn chain; recursive spawns must set on_depth_limit."},
+        {"path": "workflows[].stages[].reads_stages", "max_items": MAX_READS_STAGES,
+         "note": "Stages of the same workflow; not the stage itself; no duplicates."},
         {"path": "workflows[].stages[].exact_calls", "max_items": MAX_EXACT_CALLS},
         {"path": "exact_calls[provider_turn].max_turns", "min": 1, "max": MAX_PROVIDER_TURNS,
          "note": "Omitted means no turn limit."},

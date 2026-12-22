@@ -311,6 +311,16 @@
           "description": "Pinned pack version (`pack_id@version`).",
           "type": "string"
         },
+        "reads_stages": {
+          "description": "Earlier stages of this run whose output the client adds to this step's provider turns, from its own run history: for each, the latest completed attempt, or a note that it has not run. Brain never sees that output. Omitted when the stage reads none.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
         },

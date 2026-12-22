@@ -439,6 +439,13 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
                         && is_valid_id(l)
                         && (step.stage_id != "labels.write" || is_allowed_tamma_label(l))
                 })
+        })
+        && step.reads_stages.as_ref().map_or(true, |rs| {
+            rs.len() <= tamma_brain_core::catalog::floors::MAX_READS_STAGES
+                && rs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| is_valid_id(r) && *r != step.stage_id && !rs[..i].contains(r))
         });
     if ok {
         Ok(())
@@ -789,6 +796,7 @@ impl ElsaCellBackend {
                 output_schema: step.output_schema.as_deref(),
                 review_vote: step.review_vote,
                 labels: step.labels.as_deref(),
+                reads_stages: step.reads_stages.as_deref().unwrap_or_default(),
             },
             now_ms,
         )
