@@ -83,11 +83,11 @@ def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True):
                      "connections": conns}}
 
 # --- A catalog flow, as CatalogFlowPolicy.BuildFlowDefinitionJson writes one ------------------
-def catalog(flow_id, engine, spec, flows=None, subflow=None):
+def catalog(flow_id, engine, spec, flows=None, subflow=None, pools=("desktop", "saas")):
     B = "Tamma.BrainCell."
     requires = {"engine": f">={engine}"}
     if flows: requires["flows"] = flows
-    props = {"tamma:flowVersion": "1.0.0", "tamma:pools": ["desktop", "saas"], "tamma:catalogSpec": spec}
+    props = {"tamma:flowVersion": "1.0.0", "tamma:pools": list(pools), "tamma:catalogSpec": spec}
     if subflow is not None: props["tamma:subflow"] = subflow
     acts = [
         {"id": "Init", "type": B + "InitCatalogFlow", "version": 1, "stateJson": out("String", "state")},
@@ -152,3 +152,13 @@ write(catalog("split-work", 11, {"stages": [
 write(catalog("spike", 13, {"stages": [
     stage("probe", prompt={"role": "contract_role", "action": "probe"},
           brief="Input: the made-up issue. Output: one short note. Done when the note names the issue.")]}))
+# Tamma #817: a catalog flow starts in the pools its own file names, and nowhere else. One
+# flow for each pool alone; the cell of the other pool neither lists nor starts it.
+write(catalog("local-notes", 2, {"stages": [stage("note")]}, pools=["desktop"]))
+write(catalog("hosted-notes", 2, {"stages": [stage("note")]}, pools=["saas"]))
+# Engine 14: a call on the list an earlier stage's reply holds ({"from": "<stage>.<field>"}),
+# which only the client has. Only a client that declares data_calls starts it.
+write(catalog("file-issues", 14, {"stages": [
+    stage("draft"),
+    stage("create", kind="bookkeeping", reads_stages=["draft"],
+          call={"type": "tracker_action", "key": "tracker.issue.create", "params": {"items": {"from": "draft.issues"}}})]}))

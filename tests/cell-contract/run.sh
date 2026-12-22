@@ -85,6 +85,18 @@ if [[ "${REQUIRE_STAGE_PROMPTS:-0}" == "1" && "${CELL_CONTRACT_STAGE_PROMPTS:-0}
   exit 1
 fi
 echo ">>> Stage prompt case: ${CELL_CONTRACT_STAGE_PROMPTS:-0} (required: ${REQUIRE_STAGE_PROMPTS:-0})"
+# Cells whose flow files say where a catalog flow starts, and that refuse a client's
+# start of a sub-flow (Tamma #817): real_cell_contract checks each pool's catalog
+# against the files' pools. Older cells keep that list in code.
+if grep -q 'public static bool MayStart' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellFlowRegistry.cs"; then
+  export CELL_CONTRACT_FILE_POOLS=1
+fi
+# Cells with calls on an earlier stage's list (Tamma #815, engine 14): real_cell_contract
+# runs the data call case (the store's made-up `file-issues`) on them.
+if grep -q 'DataCalls = "data_calls"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
+  export CELL_CONTRACT_DATA_CALLS=1
+fi
+echo ">>> Pools from the flow files: ${CELL_CONTRACT_FILE_POOLS:-0}; data call case: ${CELL_CONTRACT_DATA_CALLS:-0}"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

@@ -1730,6 +1730,17 @@ async fn real_cell_contract() {
     if var("CELL_CONTRACT_CATALOG").is_ok_and(|v| v == "1") {
         assert!(store, "the catalog cases need the run's flow store");
         catalog_cases(&catalog_seat).await;
+        // Tamma #817: each pool lists the roots its files give it, and a
+        // client cannot start a sub-flow or an unknown id. Before #817 (the
+        // live cells' job) only the refusals, which must be the same.
+        if file_pools() {
+            catalog_pool_cases(&catalog_seat).await;
+        }
+        unknown_and_subflow_refusals(&catalog_seat).await;
+        // Engine 14 (Tamma #815): a call on an earlier stage's list.
+        if var("CELL_CONTRACT_DATA_CALLS").is_ok_and(|v| v == "1") {
+            data_call_cases(&catalog_seat).await;
+        }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
     }
@@ -2494,17 +2505,79 @@ async fn store_flow_cases(c: &Client<'_>) {
 }
 
 /// The flow ids of the run's made-up store (tests/cell-contract/flows).
-const STORE_FLOW_IDS: [&str; 9] = [
+const STORE_FLOW_IDS: [&str; 12] = [
     "contract-part",
     "desktop-coding",
     "desktop-issue-cycle",
     "desktop-subtask",
+    "file-issues",
+    "hosted-notes",
+    "local-notes",
     "plan",
     "research",
     "spec",
     "spike",
     "split-work",
 ];
+
+/// The flow files of the run's made-up store (tests/cell-contract/flows), by
+/// id: the pools and the `tamma:subflow` the pool cases read from them.
+const STORE_FLOW_FILES: [(&str, &str); 12] = [
+    (
+        "contract-part",
+        include_str!("../../../tests/cell-contract/flows/contract-part/1.0.0.json"),
+    ),
+    (
+        "desktop-coding",
+        include_str!("../../../tests/cell-contract/flows/desktop-coding/1.0.0.json"),
+    ),
+    (
+        "desktop-issue-cycle",
+        include_str!("../../../tests/cell-contract/flows/desktop-issue-cycle/1.0.0.json"),
+    ),
+    (
+        "desktop-subtask",
+        include_str!("../../../tests/cell-contract/flows/desktop-subtask/1.0.0.json"),
+    ),
+    (
+        "file-issues",
+        include_str!("../../../tests/cell-contract/flows/file-issues/1.0.0.json"),
+    ),
+    (
+        "hosted-notes",
+        include_str!("../../../tests/cell-contract/flows/hosted-notes/1.0.0.json"),
+    ),
+    (
+        "local-notes",
+        include_str!("../../../tests/cell-contract/flows/local-notes/1.0.0.json"),
+    ),
+    (
+        "plan",
+        include_str!("../../../tests/cell-contract/flows/plan/1.0.0.json"),
+    ),
+    (
+        "research",
+        include_str!("../../../tests/cell-contract/flows/research/1.0.0.json"),
+    ),
+    (
+        "spec",
+        include_str!("../../../tests/cell-contract/flows/spec/1.0.0.json"),
+    ),
+    (
+        "spike",
+        include_str!("../../../tests/cell-contract/flows/spike/1.0.0.json"),
+    ),
+    (
+        "split-work",
+        include_str!("../../../tests/cell-contract/flows/split-work/1.0.0.json"),
+    ),
+];
+
+/// Cells whose flow files say where a catalog flow starts (Tamma #817):
+/// run.sh reads it from their source.
+fn file_pools() -> bool {
+    std::env::var("CELL_CONTRACT_FILE_POOLS").is_ok_and(|v| v == "1")
+}
 
 /// `GET /v1/workflows/catalog` as a v2 client declaring `capabilities`, with
 /// `extra` headers.
@@ -2599,13 +2672,14 @@ async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
 }
 
 /// A v2 start of a listed root as a client declaring `capabilities`: the
-/// Desktop cycle for a made-up `docs` task, `desktop-coding` with the
-/// `run_context` a Desktop-only root needs, any other with a plain issue.
+/// Desktop cycle for a made-up `docs` task, `desktop-coding` and `local-notes`
+/// (Desktop-only by its file) with the `run_context` a Desktop-only root
+/// needs, any other with a plain issue.
 async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp {
     let id = entry["id"].as_str().expect("id");
     let body = match id {
         "desktop-issue-cycle" => made_up_cycle("Catalog check: a listed flow starts", &[]),
-        "desktop-coding" => json!({
+        "desktop-coding" | "local-notes" => json!({
             "workflow_id": id,
             "issue": issue(),
             "protocol_version": "v2",
@@ -2672,12 +2746,13 @@ async fn catalog_cases(c: &Client<'_>) {
             .map(|w| w["id"].as_str().expect("id").to_string())
             .collect()
     };
-    assert_eq!(
-        ids(&listed),
-        ["desktop-coding", "desktop-issue-cycle", "research"],
-        "{}",
-        shown(&base.body)
-    );
+    // On cells whose files say where a flow starts (Tamma #817) the made-up
+    // Desktop-only `local-notes` too.
+    let mut want_base = vec!["desktop-coding", "desktop-issue-cycle", "research"];
+    if file_pools() {
+        want_base.insert(2, "local-notes");
+    }
+    assert_eq!(ids(&listed), want_base, "{}", shown(&base.body));
 
     // Every root listed available starts, with the catalog's `delivers_changes`.
     for entry in listed.iter().filter(|w| w["available"] == true) {
@@ -2708,19 +2783,18 @@ async fn catalog_cases(c: &Client<'_>) {
     // every available root starts with the catalog's `delivers_changes`.
     let all = catalog_declaring(c, ALL, &[]).await;
     let full = catalog_entries("with every capability", &all);
-    assert_eq!(
-        ids(&full),
-        [
-            "desktop-coding",
-            "desktop-issue-cycle",
-            "plan",
-            "research",
-            "spec",
-            "split-work"
-        ],
-        "{}",
-        shown(&all.body)
-    );
+    let mut want_all = vec![
+        "desktop-coding",
+        "desktop-issue-cycle",
+        "plan",
+        "research",
+        "spec",
+        "split-work",
+    ];
+    if file_pools() {
+        want_all.insert(2, "local-notes");
+    }
+    assert_eq!(ids(&full), want_all, "{}", shown(&all.body));
     for entry in full.iter().filter(|w| w["id"] != "research") {
         assert_eq!(entry["available"], true, "{}", shown(entry));
         let started = start_listed(c, entry, ALL).await;
@@ -2750,6 +2824,213 @@ async fn catalog_cases(c: &Client<'_>) {
         Some(etag.as_str())
     );
     eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
+}
+
+/// Every capability a current client declares, `data_calls` included: the
+/// catalog then leaves out no flow for want of one.
+const EVERY_CAPABILITY: &str =
+    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls";
+/// Coded roots that only the Desktop pool runs, whatever their file says
+/// (Tamma `DesktopOnlyRoots`).
+const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
+/// Coded flows only a fan-out starts (Tamma `ChildWorkflows` that are no root).
+const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
+
+/// The roots the store's files give `pool` (`"desktop"` or `"saas"`): the
+/// file lists the pool under `tamma:pools` and has no `tamma:subflow`. The
+/// coded flows keep their rules in code (Tamma #817): a coded child is never
+/// a root, and a coded Desktop-only root never runs in SaaS.
+fn store_roots_in(pool: &str) -> Vec<&'static str> {
+    let mut roots: Vec<&str> = STORE_FLOW_FILES
+        .iter()
+        .filter(|(id, text)| {
+            let def: Value = serde_json::from_str(text).expect("flow file");
+            let props = &def["customProperties"];
+            let in_pool = props["tamma:pools"]
+                .as_array()
+                .expect("tamma:pools")
+                .iter()
+                .any(|p| p == pool);
+            in_pool
+                && props.get("tamma:subflow").is_none()
+                && !CODED_CHILD_ONLY.contains(id)
+                && !(pool == "saas" && CODED_DESKTOP_ONLY.contains(id))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    roots.sort_unstable();
+    roots
+}
+
+/// Tamma #817 on both pools: the Full catalog of a client with every
+/// capability lists exactly the roots the store's files give that pool (the
+/// switched-off `research` too, unavailable), never a sub-flow or a
+/// child-only flow; each root listed available starts there, and a flow of
+/// the other pool alone does not.
+async fn catalog_pool_cases(c: &Client<'_>) {
+    let saas = c.on_surface(CellPool::Saas);
+    for (pool, client, other_only, refusal) in [
+        (
+            "desktop",
+            c,
+            "hosted-notes",
+            (StatusCode::UNPROCESSABLE_ENTITY, "CELL.UNSUPPORTED_IN_POOL"),
+        ),
+        (
+            "saas",
+            &saas,
+            "local-notes",
+            (StatusCode::NOT_FOUND, "not_found"),
+        ),
+    ] {
+        let r = catalog_declaring(client, EVERY_CAPABILITY, &[]).await;
+        let entries = catalog_entries(&format!("{pool} pool, every capability"), &r);
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|w| w["id"].as_str().expect("id"))
+            .collect();
+        let want = store_roots_in(pool);
+        eprintln!(">>> Pool check: {pool} catalog {ids:?}, the files' roots for {pool} {want:?}");
+        assert_eq!(ids, want, "{pool}: {}", shown(&r.body));
+        for child in ["contract-part", "desktop-subtask"] {
+            assert!(!ids.contains(&child), "{pool}: {child} listed");
+        }
+        for entry in entries.iter().filter(|w| w["available"] == true) {
+            let started = start_listed(client, entry, EVERY_CAPABILITY).await;
+            start_matches_catalog(client, entry, &started).await;
+        }
+        // The flow whose file names only the other pool: not listed, and its
+        // start is this pool's refusal of an id it does not run.
+        let r = start_declaring(client, other_only, EVERY_CAPABILITY).await;
+        eprintln!(
+            ">>> Pool check: {pool}: start of {other_only} (other pool only): HTTP {} {}",
+            r.status.as_u16(),
+            r.body["code"]
+        );
+        assert_eq!(
+            (r.status, r.body["code"].as_str()),
+            (refusal.0, Some(refusal.1)),
+            "{}",
+            shown(&r.body)
+        );
+        assert!(r.body.get("run_token").is_none(), "{}", shown(&r.body));
+    }
+}
+
+/// An id no store file has, and the store's sub-flow `contract-part` (its
+/// file has `tamma:subflow`: only other flows start it), started by a client
+/// on each pool: the refusal the gateway has always given for an id the pool
+/// does not run (Tamma #817: Desktop `422 CELL.UNSUPPORTED_IN_POOL`, SaaS the
+/// cell's `404 unknown_workflow`, which the gateway gives as `404 not_found`),
+/// and no run. On the live cells (before #817) the same, as their list in
+/// code has neither id.
+async fn unknown_and_subflow_refusals(c: &Client<'_>) {
+    let saas = c.on_surface(CellPool::Saas);
+    for (pool, client, want) in [
+        (
+            "desktop",
+            c,
+            (StatusCode::UNPROCESSABLE_ENTITY, "CELL.UNSUPPORTED_IN_POOL"),
+        ),
+        ("saas", &saas, (StatusCode::NOT_FOUND, "not_found")),
+    ] {
+        for id in ["no-such-flow", "contract-part"] {
+            let r = start_declaring(client, id, EVERY_CAPABILITY).await;
+            eprintln!(
+                ">>> Refusal check: {pool}: start of {id}: HTTP {} {}",
+                r.status.as_u16(),
+                r.body["code"]
+            );
+            assert_eq!(
+                (r.status, r.body["code"].as_str()),
+                (want.0, Some(want.1)),
+                "{pool} {id}: {}",
+                shown(&r.body)
+            );
+            for key in ["run_id", "run_token", "directive", "decision"] {
+                assert!(r.body.get(key).is_none(), "{key} in {}", shown(&r.body));
+            }
+        }
+    }
+    assert!(!active_workflows(c)
+        .await
+        .contains(&"contract-part".to_string()));
+}
+
+/// Engine 14 (Tamma #815): the made-up `file-issues` has a bookkeeping stage
+/// whose `tracker_action` takes its `items` from the `draft` stage's reply
+/// (`{"from": "draft.issues"}`). Without `data_calls` the catalog leaves the
+/// flow out and its start is `422 PROTOCOL.UPDATE_REQUIRED`; with it the call
+/// reaches the client as the file has it.
+async fn data_call_cases(c: &Client<'_>) {
+    const WITHOUT: &str =
+        "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts";
+    let r = catalog_declaring(c, WITHOUT, &[]).await;
+    let listed = catalog_entries("without data_calls", &r);
+    assert!(
+        catalog_entry(&listed, "file-issues").is_none(),
+        "{}",
+        shown(&r.body)
+    );
+    let old = start_declaring(c, "file-issues", WITHOUT).await;
+    eprintln!(
+        ">>> Data call check: without data_calls: file-issues not in the catalog, start HTTP {} {}",
+        old.status.as_u16(),
+        old.body["code"]
+    );
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    assert!(old.body.get("run_token").is_none(), "{}", shown(&old.body));
+
+    let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
+    let listed = catalog_entries("with data_calls", &r);
+    let entry = catalog_entry(&listed, "file-issues")
+        .unwrap_or_else(|| panic!("file-issues is not listed: {}", shown(&r.body)));
+    assert_eq!(entry["available"], true, "{}", shown(entry));
+    let start = start_declaring(c, "file-issues", EVERY_CAPABILITY).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut cur = Cursor::from_start(&start);
+    assert_eq!(cur.stage, "draft");
+    let (kind, next) = cur
+        .step(c, as_role(receipt(&[]), &start.body["directive"]))
+        .await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    let step = &next.body["decision"]["body"];
+    assert_eq!(step["stage_id"], "create", "{}", shown(step));
+    let call = step["exact_calls"]
+        .as_array()
+        .and_then(|calls| calls.iter().find(|x| x["type"] == "tracker_action"))
+        .unwrap_or_else(|| panic!("no tracker_action call: {}", shown(step)))
+        .clone();
+    eprintln!(
+        ">>> Data call check: with data_calls: the create step's call {}, reads_stages {}",
+        call, step["reads_stages"]
+    );
+    assert_eq!(call["action"], "tracker.issue.create", "{}", shown(step));
+    assert_eq!(
+        call["params"],
+        json!({"items": {"from": "draft.issues"}}),
+        "{}",
+        shown(step)
+    );
+    assert_eq!(step["reads_stages"], json!(["draft"]), "{}", shown(step));
+    let cancelled = cancel(c, &start.body["run_token"]).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
 }
 
 /// The made-up prompt files of the store (tests/cell-contract/prompts): the
