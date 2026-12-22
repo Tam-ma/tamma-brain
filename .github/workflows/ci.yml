@@ -156,6 +156,8 @@ jobs:
         run: scripts/test-cell-health-wait.sh
       - name: Elsa cell log summary after a deploy
         run: scripts/test-cell-log-summary.sh
+      - name: Lite deploy failure path (contract retry, rollback; fake curl and wrangler)
+        run: scripts/test-lite-rollback.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
 

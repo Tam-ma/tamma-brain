@@ -21,6 +21,7 @@ pub mod run_events;
 #[cfg(any(test, feature = "sample-packs"))]
 pub mod sample;
 pub mod semver;
+pub mod stage_prompt;
 pub mod store;
 pub mod token;
 pub mod util;

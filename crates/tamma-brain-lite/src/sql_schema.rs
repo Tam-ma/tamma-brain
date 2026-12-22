@@ -38,4 +38,7 @@ pub const SCHEMA: &[&str] = &[
        ON CONFLICT(scope) DO UPDATE SET seq = MAX(seq, excluded.seq), at = excluded.at; \
        INSERT OR REPLACE INTO idem (k, fp, body, at) VALUES (NEW.k, NEW.fp, NEW.body, NEW.at); \
      END",
+    // The stage prompts a run pinned at its start (engine 6), by hash;
+    // kept until the run's maximum age from `at`.
+    "CREATE TABLE IF NOT EXISTS run_prompts (run_id TEXT PRIMARY KEY, pins TEXT NOT NULL, at REAL NOT NULL)",
 ];

@@ -31,6 +31,7 @@ use crate::{
     pack::{
         Band, CompiledPack, CompiledStage, CompiledWorkflow, PlaybookRegistry, StageKind, Target,
     },
+    stage_prompt::PromptTexts,
     token::{
         CompactIssue, PendingWait, RunClaims, TokenCodec, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
         FLAG_ESCALATED, FLAG_HALTED, FLAG_NOT_DELIVERED, FLAG_PROTOCOL_V2, FLAG_TERMINAL,
@@ -81,8 +82,11 @@ pub fn parse_protocol_version(body: Option<&str>, header: Option<&str>) -> CoreR
 
 pub struct Engine {
     registry: Arc<PlaybookRegistry>,
-    tokens: TokenCodec,
-    watermark: Watermarker,
+    tokens: Arc<TokenCodec>,
+    watermark: Arc<Watermarker>,
+    /// The stage prompt texts this engine's steps may send (engine 6): for
+    /// new runs, the trusted index's; for a run, those it pinned.
+    prompts: Arc<PromptTexts>,
 }
 
 /// Result of `advance` or `respond`, with metadata for audit/events/telemetry.
@@ -248,9 +252,14 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
 /// #803) or seats (Tamma #805), so the pack engine refuses what a client
 /// sends for them with the cell's codes for such a step (a pack flow is
 /// not a catalog flow), never takes them silently. The same on every path
-/// that reads a receipt.
-fn refuse_catalog_only_fields(r: &StepReceipt) -> CoreResult<()> {
-    let code = if r.reason_code.is_some() {
+/// that reads a receipt. The one exception (engine 6): a `failed` receipt
+/// of a step whose stage names a prompt may say why with
+/// `prompt.template_invalid`; it then counts as any failed step.
+fn refuse_catalog_only_fields(r: &StepReceipt, has_prompt: bool) -> CoreResult<()> {
+    let prompt_failed = has_prompt
+        && r.status == ReceiptStatus::Failed
+        && r.reason_code == Some(tamma_brain_protocol::FillReasonCode::PromptTemplateInvalid);
+    let code = if r.reason_code.is_some() && !prompt_failed {
         tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE
     } else if r.calls.is_some() {
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS
@@ -303,6 +312,17 @@ pub fn new_run_allowed(
     {
         return Err(CoreError::ClientLacks(
             tamma_brain_protocol::CAPABILITY_READS_STAGES,
+        ));
+    }
+    // Nor would it run a step with the prompt its stage names (engine 6).
+    if !pack.prompts_from(&wf.workflow_id).is_empty()
+        && !tamma_brain_protocol::client_declares(
+            capabilities,
+            tamma_brain_protocol::CAPABILITY_STAGE_PROMPTS,
+        )
+    {
+        return Err(CoreError::ClientLacks(
+            tamma_brain_protocol::CAPABILITY_STAGE_PROMPTS,
         ));
     }
     Ok(())
@@ -464,8 +484,34 @@ impl Engine {
     ) -> Self {
         Self {
             registry,
-            tokens,
-            watermark,
+            tokens: Arc::new(tokens),
+            watermark: Arc::new(watermark),
+            prompts: Arc::default(),
+        }
+    }
+
+    /// The same engine, whose steps send `prompts`.
+    pub fn with_prompts(&self, prompts: Arc<PromptTexts>) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            tokens: self.tokens.clone(),
+            watermark: self.watermark.clone(),
+            prompts,
+        }
+    }
+
+    /// The stage prompt texts this engine's steps send.
+    pub fn prompts(&self) -> &Arc<PromptTexts> {
+        &self.prompts
+    }
+
+    /// Whether every prompt a new run of `wf` can need is here and within
+    /// bounds: otherwise the flow is not offered ([`CoreError::NotAvailable`]).
+    pub fn prompts_ready(&self, pack: &CompiledPack, wf: &CompiledWorkflow) -> CoreResult<()> {
+        if self.prompts.ready_for(pack, &wf.workflow_id) {
+            Ok(())
+        } else {
+            Err(crate::stage_prompt::unavailable())
         }
     }
 
@@ -538,6 +584,8 @@ impl Engine {
             protocol_version,
         )?;
         new_run_allowed(&pack, &wf, req.capabilities.as_deref())?;
+        // Every prompt it can need is here before anything starts.
+        self.prompts_ready(&pack, &wf)?;
         let run_id = Uuid::new_v4();
         let mut claims = RunClaims {
             run_id,
@@ -733,7 +781,7 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
-        refuse_catalog_only_fields(&req.receipt)?;
+        refuse_catalog_only_fields(&req.receipt, stage.prompt.is_some())?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
 
@@ -1454,6 +1502,7 @@ impl Engine {
             &stage.acceptance_checks,
             &ctx,
         );
+        let prompt_head = self.prompts.head_for(stage)?;
         let labels = if claims.workflow_id == LITE_TRIAGE_WORKFLOW_ID
             && stage.stage_id == "labels.write"
         {
@@ -1487,6 +1536,7 @@ impl Engine {
                 labels: labels.as_deref(),
                 reads_stages: &reads_to_send(wf, claims),
                 extras: &NO_EXTRAS,
+                prompt_head,
             },
             now_ms,
         )
@@ -1515,7 +1565,7 @@ impl Engine {
         // as on next-step.
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
-            refuse_catalog_only_fields(r)?;
+            refuse_catalog_only_fields(r, false)?;
         }
         let g = &wf.gates;
         let need_receipt = || {
@@ -1747,6 +1797,10 @@ pub struct DirectiveParts<'a> {
     pub reads_stages: &'a [String],
     /// Optional step fields a cell set; passed on unchanged.
     pub extras: &'a tamma_brain_protocol::StepExtras,
+    /// A pack stage's prompt parts before the step's own text (engine 6):
+    /// the step's `prompt` is these and then the final compiled brief.
+    /// Empty for none, and always for a cell's step.
+    pub prompt_head: Vec<tamma_brain_protocol::PromptPart>,
 }
 
 /// Refuse a run from a client that does not declare `optional_max_turns`:
@@ -1799,6 +1853,7 @@ pub fn finalize_directive(
         labels,
         reads_stages,
         extras,
+        prompt_head,
     } = parts;
     let unlimited = exact_calls.iter().any(|call| {
         matches!(
@@ -1868,6 +1923,18 @@ pub fn finalize_directive(
             hash_parts.push(reads_joined.as_bytes());
         }
     }
+    // A pack stage's prompt ends with the brief as the client gets it.
+    let with_prompt;
+    let extras = match crate::stage_prompt::finish(prompt_head, &brief)? {
+        None => extras,
+        Some(prompt) => {
+            with_prompt = tamma_brain_protocol::StepExtras {
+                prompt: Some(Box::new(prompt)),
+                ..extras.clone()
+            };
+            &with_prompt
+        }
+    };
     // Hashed only when set, so steps without extras keep their hash.
     let extras_json = if extras.is_empty() {
         None

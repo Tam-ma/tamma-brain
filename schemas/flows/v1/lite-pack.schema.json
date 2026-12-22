@@ -516,6 +516,14 @@
             }
           ]
         },
+        "prompt": {
+          "description": "The prompt this stage runs with, from the flow store's prompts: the role's own text (`<role>/_system`), then this action's, then the stage's compiled brief. Engine 6; clients must declare `stage_prompts`. Not on a fan-out stage. An explicit `null` is refused, never read as left out.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StagePromptDef"
+            }
+          ]
+        },
         "reads_stages": {
           "description": "Earlier stages of this workflow whose output this stage reads. The client adds, for each, the output of its latest completed attempt in this run (or a note that it has not run) from its own run history; Brain never sees that output. At most 8, no duplicates, not the stage itself. Engine 5.",
           "type": "array",
@@ -599,6 +607,25 @@
           ]
         }
       ]
+    },
+    "StagePromptDef": {
+      "description": "A stage's prompt, by name: `<role>/<action>` in the flow store's index. Each name is 1 to 64 of `a-z 0-9 - _`; `_system` is not an action.",
+      "type": "object",
+      "required": [
+        "action",
+        "role"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "role": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        }
+      },
+      "additionalProperties": false
     },
     "TargetDef": {
       "oneOf": [

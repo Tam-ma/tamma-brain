@@ -1,0 +1,6 @@
+{
+  "schema": "tamma.lite-release.v1",
+  "gateway": "0.6.0",
+  "engine": 6,
+  "packs": []
+}
