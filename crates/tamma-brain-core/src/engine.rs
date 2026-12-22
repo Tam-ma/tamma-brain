@@ -426,6 +426,17 @@ impl Engine {
         if wf.child_only {
             return Err(CoreError::NotFound("workflow".into()));
         }
+        // An older client would run such steps without what they read.
+        if pack.reads_stages_from(&wf.workflow_id)
+            && !tamma_brain_protocol::client_declares(
+                req.capabilities.as_deref(),
+                tamma_brain_protocol::CAPABILITY_READS_STAGES,
+            )
+        {
+            return Err(CoreError::ClientLacks(
+                tamma_brain_protocol::CAPABILITY_READS_STAGES,
+            ));
+        }
         let run_id = Uuid::new_v4();
         let claims = RunClaims {
             run_id,

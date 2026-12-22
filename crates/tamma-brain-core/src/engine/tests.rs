@@ -2710,7 +2710,41 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         TokenCodec::generate(1),
         Watermarker::generate(),
     );
-    let (mut run, resp) = start_with(&e, "sample-main", Some("v2"));
+    // A client that does not declare `reads_stages` is told to update.
+    let request = |caps: &[&str]| StartRunRequest {
+        capabilities: Some(caps.iter().map(|c| c.to_string()).collect()),
+        run_context: None,
+        workflow_id: "sample-main".into(),
+        issue: issue(),
+        client_request_id: None,
+        protocol_version: Some("v2".into()),
+    };
+    let err = e
+        .start_run(&auth(), &request(&["optional_max_turns"]), NOW)
+        .expect_err("old client");
+    assert!(
+        matches!(err, CoreError::ClientLacks("reads_stages")),
+        "{err:?}"
+    );
+    assert_eq!(err.http_status(), 426);
+    // A workflow that reads nothing starts for it as before.
+    let quick = StartRunRequest {
+        workflow_id: "sample-quick".into(),
+        ..request(&["optional_max_turns"])
+    };
+    e.start_run(&auth(), &quick, NOW).expect("no reads");
+    let resp = e
+        .start_run(
+            &auth(),
+            &request(&["optional_max_turns", "reads_stages"]),
+            NOW,
+        )
+        .expect("start");
+    let mut run = Run {
+        sealed: resp.run_token.clone(),
+        seq: resp.directive.step_seq,
+        stage: resp.directive.stage_id.clone(),
+    };
     assert_eq!(resp.directive.stage_id, "outline");
     assert_eq!(resp.directive.reads_stages, None);
     let wire = serde_json::to_value(&resp.directive).expect("ser");

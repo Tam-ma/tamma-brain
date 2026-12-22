@@ -394,6 +394,28 @@ fn valid_band(b: &Band) -> bool {
 }
 
 impl CompiledPack {
+    /// Whether a run of `workflow_id` can reach a stage that reads earlier
+    /// stages: in the workflow itself or in any child it can spawn.
+    pub fn reads_stages_from(&self, workflow_id: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![workflow_id];
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(wf) = self.workflows.get(id) else {
+                continue;
+            };
+            for st in &wf.stages {
+                if !st.reads_stages.is_empty() {
+                    return true;
+                }
+                todo.extend(st.spawn.iter().map(|sp| sp.workflow_id.as_str()));
+            }
+        }
+        false
+    }
+
     /// Parse and compile a pack. `files` resolves `template_file` references
     /// (only manifest-verified files are ever passed in).
     pub fn compile(json: &str, files: &dyn Fn(&str) -> Option<String>) -> CoreResult<Self> {
@@ -582,6 +604,14 @@ fn compile_workflow(
                 ));
             }
         }
+        if s.kind == StageKind::Fanout && !s.reads_stages.is_empty() {
+            // A fan-out step runs no provider turn: its children have their
+            // own runs and histories.
+            return Err(format!(
+                "stage '{}': a fan-out stage cannot read stages",
+                s.stage_id
+            ));
+        }
         if s.kind == StageKind::Fanout {
             if s.spawn.len() < F::MIN_SPAWN || s.spawn.len() > F::MAX_SPAWN {
                 return Err(format!(
@@ -724,6 +754,52 @@ fn compile_workflow(
             on_denied,
             reads_stages: s.reads_stages.clone(),
         });
+    }
+
+    // Every route a stage can take to another stage.
+    let next = |st: &CompiledStage| -> Vec<u16> {
+        let depth_limit = (st.kind == StageKind::Fanout).then_some(st.on_depth_limit);
+        let on_denied = (st.kind == StageKind::Deliver).then_some(st.on_denied);
+        [
+            Some(st.on_pass),
+            Some(st.on_fail),
+            st.on_revise,
+            Some(st.on_exhausted),
+            depth_limit,
+            on_denied,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|t| match t {
+            Target::Goto(j) => Some(j),
+            _ => None,
+        })
+        .collect()
+    };
+    // A stage can only read one that can run before it on some path (a loop
+    // back counts); otherwise its output could never be there.
+    for (reader, st) in stages.iter().enumerate() {
+        for read in &st.reads_stages {
+            let from = index[read];
+            let mut seen = HashSet::new();
+            let mut queue = VecDeque::from(next(&stages[from as usize]));
+            let mut precedes = false;
+            while let Some(i) = queue.pop_front() {
+                if usize::from(i) == reader {
+                    precedes = true;
+                    break;
+                }
+                if seen.insert(i) {
+                    queue.extend(next(&stages[i as usize]));
+                }
+            }
+            if !precedes {
+                return Err(format!(
+                    "stage '{}': reads_stages names '{read}', which never runs before it",
+                    st.stage_id
+                ));
+            }
+        }
     }
 
     // Reachability from entry and a reachable Complete.
@@ -1518,6 +1594,23 @@ mod tests {
             let err = reads(bad.clone()).expect_err("refused").to_string();
             assert!(err.contains(why), "{bad}: {err}");
         }
+        // Only a stage that can run before the reader: `send` comes after
+        // `build` on every path, `look` loops back to `build`.
+        let err = reads(serde_json::json!(["send"]))
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("never runs before it"), "{err}");
+        // A fan-out stage runs no turn of its own to read into.
+        let err = mutate(|v| {
+            for w in v["workflows"].as_array_mut().expect("workflows") {
+                if w["workflow_id"] == "sample-fanout" {
+                    lite_stage(w, "hand_out")["reads_stages"] = serde_json::json!(["brief"]);
+                }
+            }
+        })
+        .expect_err("refused")
+        .to_string();
+        assert!(err.contains("fan-out"), "{err}");
         let nine: Vec<_> = (0..9).map(|_| "outline").collect();
         let err = reads(serde_json::json!(nine))
             .expect_err("refused")
