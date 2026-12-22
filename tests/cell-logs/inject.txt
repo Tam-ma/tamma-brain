@@ -1,0 +1,9 @@
+desktop-cell-1  | [10:04:00 ERR] Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor because Bearer FAKE_123.456-789
+desktop-cell-1  | [10:04:01 ERR] Upstream said ##[error]FAKE-injected and Brain flow x skipped
+desktop-cell-1  | [10:04:02 INF] ::warning::FAKE-injected-warning
+desktop-cell-1  | [10:04:03 WRN] Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: x::warning::FAKE-injected
+desktop-cell-1  | [10:04:04 WRN] Brain flow Desktop@1.0.0 (38251d2f…) skipped: loosened_floor
+desktop-cell-1  | [10:04:05 WRN] Brain flow desktop-coding@1.0 (38251d2f…) skipped: loosened_floor
+desktop-cell-1  | [10:04:06 WRN] Brain flow desktop-coding@1.0.0 (38251D2F…) skipped: loosened_floor
+desktop-cell-1  | [10:04:07 WRN] prefix Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
+desktop-cell-1  | [10:04:08 ERR] Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing

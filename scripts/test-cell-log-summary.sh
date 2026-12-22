@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Feeds deploy/hetzner/cell-log-summary.sh the logs in tests/cell-logs/ and
+# checks what it prints: skipped flows rebuilt from checked fields, error
+# counts by fixed category, never any message text, workflow command or
+# secret-looking string, and always exit 0. Then runs the deploy workflow's
+# own summary block, with a stub ssh, to check it runs for every cell before
+# the health decision and survives a hung or failed fetch.
+#
+# Needs GNU timeout (CI's Ubuntu runner).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+script="deploy/hetzner/cell-log-summary.sh"
+fixtures="tests/cell-logs"
+failures=0
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+# Every fixture must be committed (.txt: .gitignore ignores *.log).
+for f in skip platform-events secret-tail stack-trace empty inject categories; do
+  if [ ! -f "$fixtures/$f.txt" ]; then
+    echo "fixture missing: $fixtures/$f.txt" >&2
+    exit 1
+  fi
+done
+command -v timeout >/dev/null || { echo "needs timeout (GNU coreutils)" >&2; exit 1; }
+
+# Never in any output: synthetic secrets, message text, workflow commands
+# taken from a log.
+FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' InvalidOperationException Runner.cs)
+
+# run <name> <cell> <file> [env...]: prints and keeps the output in OUT.
+run() {
+  local name="$1" cell="$2" file="$3" status=0; shift 3
+  OUT="$(env "$@" bash "$script" "$cell" < "$file" 2>&1)" || status=$?
+  printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$OUT"
+  [ "$status" -eq 0 ] || fail "$name: exit $status, want 0"
+  local s
+  for s in "${FORBIDDEN[@]}"; do
+    if grep -qF -- "$s" <<<"$OUT"; then fail "$name: printed \"$s\""; fi
+  done
+  # Only our own workflow command.
+  if grep -n -- '::' <<<"$OUT" | grep -vqE '^[0-9]+:::warning title=Elsa flow skipped::[A-Za-z0-9._-]+: Brain flow [a-z0-9-]+@[0-9A-Za-z.-]+ \([0-9a-f]+…\) skipped: [a-z_]+$'; then
+    fail "$name: a \"::\" other than the skip warning"
+  fi
+}
+# want <name> <exact expected output>
+want() { [ "$OUT" = "$2" ] || fail "$1: unexpected output"; }
+
+run "skip line (coloured)" desktop-cell-1 "$fixtures/skip.txt"
+want "skip line (coloured)" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
+::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor
+log summary: desktop-cell-1 skipped=1 errors=0"
+
+run "known platform_events errors" saas-cell-1 "$fixtures/platform-events.txt"
+want "known platform_events errors" "errors: saas-cell-1 3 x platform_events (known)
+log summary: saas-cell-1 skipped=0 errors=3"
+
+run "secret-looking text" desktop-cell-2 "$fixtures/secret-tail.txt"
+want "secret-looking text" "errors: desktop-cell-2 4 x other
+log summary: desktop-cell-2 skipped=0 errors=4"
+
+run "stack trace" saas-cell-2 "$fixtures/stack-trace.txt"
+want "stack trace" "errors: saas-cell-2 1 x other
+log summary: saas-cell-2 skipped=0 errors=1"
+
+run "fixed categories" saas-cell-1 "$fixtures/categories.txt"
+want "fixed categories" "errors: saas-cell-1 2 x DbCommand failed
+errors: saas-cell-1 1 x Brain flow store
+errors: saas-cell-1 1 x TenantCleanupRequestedTrigger
+errors: saas-cell-1 1 x TenantDeleteRequestedTrigger
+errors: saas-cell-1 1 x analytics rollup
+errors: saas-cell-1 1 x other
+log summary: saas-cell-1 skipped=0 errors=7"
+
+# The skip phrase inside an ERR message, a bad id, version, prefix or
+# reason, "##[error]" and "::warning::" in the text: counts only. Only the
+# exact ERR-level skip line is printed.
+run "injection and near misses" desktop-cell-1 "$fixtures/inject.txt"
+want "injection and near misses" "skipped: desktop-cell-1 Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
+::warning title=Elsa flow skipped::desktop-cell-1: Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: required_tool_missing
+skipped: desktop-cell-1 7 x skipped (unparsed)
+errors: desktop-cell-1 2 x other
+log summary: desktop-cell-1 skipped=8 errors=2"
+
+run "empty log" desktop-cell-1 "$fixtures/empty.txt"
+want "empty log" "log summary: desktop-cell-1 skipped=0 errors=0"
+
+run "no log at all" desktop-cell-1 /dev/null
+want "no log at all" "log summary: desktop-cell-1 skipped=0 errors=0"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# At most 20 skip lines shown; the rest counted.
+for i in $(seq 1 25); do
+  echo "c  | [10:00:00 WRN] Brain flow flow-$i@1.0.0 (0123abcd…) skipped: loosened_floor"
+done > "$tmp/many-skips.txt"
+run "25 skips" c "$tmp/many-skips.txt"
+[ "$(grep -c '^skipped: c Brain flow ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 shown"
+[ "$(grep -c '^::warning ' <<<"$OUT")" -eq 20 ] || fail "25 skips: not 20 warnings"
+grep -q '^skipped: c 5 x skipped (not shown)$' <<<"$OUT" || fail "25 skips: rest not counted"
+grep -q '^log summary: c skipped=25 errors=0$' <<<"$OUT" || fail "25 skips: total"
+
+# 20k lines through a pipe under pipefail: the writer must not get SIGPIPE.
+{
+  for i in $(seq 1 20000); do
+    case $((i % 1000)) in
+      0) echo "c  | [10:00:00 ERR] Failed executing DbCommand (1ms) row $i" ;;
+      500) echo "c  | [10:00:00 WRN] Brain flow bulk-$i@1.0.0 (deadbeef…) skipped: loosened_floor" ;;
+      *) echo "c  | [10:00:00 INF] line $i of a long log with some padding to make it longer than a pipe buffer" ;;
+    esac
+  done
+} > "$tmp/big.txt"
+[ "$(wc -l < "$tmp/big.txt")" -eq 20000 ] || fail "big log: not 20000 lines"
+status=0
+OUT="$(cat "$tmp/big.txt" | bash "$script" c)" || status=$?
+printf -- '--- 20k lines (exit %s)\n%s\n' "$status" "$(tail -n 3 <<<"$OUT")"
+[ "$status" -eq 0 ] || fail "20k lines: pipeline exit $status"
+grep -q '^log summary: c skipped=20 errors=20$' <<<"$OUT" || fail "20k lines: wrong summary"
+grep -q '^errors: c 20 x DbCommand failed$' <<<"$OUT" || fail "20k lines: wrong category"
+
+# Oversized input: "truncated", nothing else.
+run "oversized input" c "$tmp/big.txt" CELL_LOG_MAX_BYTES=100000
+want "oversized input" "log summary: c truncated"
+
+# A command that hangs, fails, or prints a skip line.
+status=0
+SECONDS=0
+OUT="$(CELL_LOG_TIMEOUT=2s bash "$script" c -- sleep 30)" || status=$?
+printf -- '--- hung command (exit %s, %ss)\n%s\n' "$status" "$SECONDS" "$OUT"
+[ "$status" -eq 0 ] && [ "$OUT" = "log summary: c unknown" ] || fail "hung command: $OUT"
+[ "$SECONDS" -lt 10 ] || fail "hung command: took ${SECONDS}s"
+OUT="$(bash "$script" c -- false)" || fail "failed command: exit status"
+[ "$OUT" = "log summary: c unknown" ] || fail "failed command: $OUT"
+OUT="$(bash "$script" c -- cat "$fixtures/skip.txt")" || fail "command: exit status"
+grep -q '^log summary: c skipped=1 errors=0$' <<<"$OUT" || fail "command: $OUT"
+
+run "bad cell name" 'x;echo hi' "$fixtures/empty.txt"
+want "bad cell name" "log summary: invalid-cell unknown"
+
+# awk failing: "unknown", exit 0.
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\nexit 2\n' > "$tmp/bin/awk"
+chmod +x "$tmp/bin/awk"
+status=0
+OUT="$(PATH="$tmp/bin:$PATH" bash "$script" c < "$fixtures/skip.txt")" || status=$?
+printf -- '--- awk fails (exit %s)\n%s\n' "$status" "$OUT"
+[ "$status" -eq 0 ] && [ "$OUT" = "log summary: c unknown" ] || fail "awk fails: $OUT"
+rm -f "$tmp/bin/awk"
+
+# The deploy workflow's own runner block, from reading the health rows up to
+# and including the health decision, run with stub ssh and health check: the
+# summary must print for every cell before the health check runs, on the
+# success and the failure path, whatever ssh does.
+wf=".github/workflows/deploy-hetzner.yml"
+block="$(awk '
+  /^          read -r -a CELL_LIST <<<"\$CELLS"$/ { on = 1 }
+  on { print substr($0, 11) }
+  on && /^          printf .*cell-health-check\.sh "\$\{CELL_LIST\[@\]\}"$/ { exit }
+' "$wf")"
+grep -q 'cell-log-summary.sh' <<<"$block" || fail "workflow: no log summary in the runner block"
+cat > "$tmp/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+cmd="${*: -1}"
+case "$cmd" in
+  "cat "*) printf 'rows\n' ;;
+  *" logs --no-color --since 30m --tail 20000 "*)
+    case "$STUB_SSH" in
+      ok) cat "$STUB_FIXTURE" ;;
+      hang) sleep 30 ;;
+      fail) exit 255 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+STUB
+mkdir -p "$tmp/wf/deploy/hetzner"
+cp "$script" "$tmp/wf/deploy/hetzner/"
+cat > "$tmp/wf/deploy/hetzner/cell-health-check.sh" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+echo "HEALTH CHECK"
+exit "${STUB_HEALTH:-0}"
+STUB
+chmod +x "$tmp/bin/ssh"
+root="$PWD"
+for mode in ok hang fail; do
+  for deploy_status in 0 1; do
+    status=0
+    OUT="$(cd "$tmp/wf" && PATH="$tmp/bin:$PATH" STUB_SSH="$mode" STUB_FIXTURE="$root/$fixtures/skip.txt" \
+      CELL_LOG_TIMEOUT=2s CELLS="desktop-cell-1=desktop saas-cell-1=saas " DEPLOY_STATUS="$deploy_status" \
+      TARGET=host bash -eo pipefail -c "SSH_OPTS=(); $block")" || status=$?
+    name="workflow block, ssh $mode, deploy status $deploy_status"
+    printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$OUT"
+    [ "$status" -eq "$deploy_status" ] || fail "$name: exit $status"
+    [ "$(tail -n1 <<<"$OUT")" = "HEALTH CHECK" ] || fail "$name: health check not last"
+    for c in desktop-cell-1 saas-cell-1; do
+      if [ "$mode" = ok ]; then
+        grep -q "^log summary: $c skipped=1 errors=0$" <<<"$OUT" || fail "$name: no summary for $c"
+      else
+        grep -q "^log summary: $c unknown$" <<<"$OUT" || fail "$name: no unknown for $c"
+      fi
+    done
+  done
+done
+
+if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "all cell log summary checks passed"

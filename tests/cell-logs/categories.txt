@@ -1,0 +1,7 @@
+saas-cell-1  | [10:05:00 ERR] Failed executing DbCommand (3ms) [Parameters=[@p0='FAKE-param'], CommandType='Text']
+saas-cell-1  | [10:05:01 ERR] Failed executing DbCommand (4ms) [Parameters=[], CommandType='Text']
+saas-cell-1  | [10:05:02 ERR] Brain flow store read failed: FAKE-url-tail
+saas-cell-1  | [10:05:03 ERR] Trigger TenantCleanupRequestedTrigger failed for FAKE-tenant
+saas-cell-1  | [10:05:04 ERR] Trigger TenantDeleteRequestedTrigger failed for FAKE-tenant
+saas-cell-1  | [10:05:05 ERR] Analytics rollup failed for FAKE-tenant
+saas-cell-1  | [10:05:06 ERR] Something new happened: FAKE-other-tail
