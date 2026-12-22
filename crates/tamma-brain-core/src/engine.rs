@@ -1872,8 +1872,6 @@ pub fn finalize_directive(
         watermark.embed(&claims.tenant_id, &claims.seat_id, &step_id, now_ms);
     brief.push('\n');
     brief.push_str(&agreements);
-    // Engine 13: the prompt's `step` part is the brief the client gets.
-    let extras = with_step_part(extras, &brief)?;
     let exact = serde_json::to_vec(&exact_calls).map_err(|e| CoreError::Internal(e.to_string()))?;
     let checks = acceptance_checks.join("\u{1f}");
     let role_tier = format!("{role:?}{tier:?}");
@@ -1923,17 +1921,15 @@ pub fn finalize_directive(
             hash_parts.push(reads_joined.as_bytes());
         }
     }
-    // A pack stage's prompt ends with the brief as the client gets it.
-    let with_prompt;
+    // A prompt's `step` part is the brief as the client gets it, watermark
+    // included, whoever made the prompt: a pack stage's (Lite) ends with it,
+    // and a cell's step part is set to it (engine 13). Both within bounds.
     let extras = match crate::stage_prompt::finish(prompt_head, &brief)? {
-        None => extras,
-        Some(prompt) => {
-            with_prompt = tamma_brain_protocol::StepExtras {
-                prompt: Some(Box::new(prompt)),
-                ..extras.clone()
-            };
-            &with_prompt
-        }
+        None => with_step_part(extras, &brief)?,
+        Some(prompt) => tamma_brain_protocol::StepExtras {
+            prompt: Some(Box::new(prompt)),
+            ..extras.clone()
+        },
     };
     // Hashed only when set, so steps without extras keep their hash.
     let extras_json = if extras.is_empty() {

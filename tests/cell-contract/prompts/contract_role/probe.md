@@ -1,10 +1,10 @@
 ---
 version: 3
-variables: [conventions]
+variables: conventions
 ---
 
 Probe the made-up issue and keep {{conventions}} as written.
-Reply with one short note.
+Keep the note short.
 
 ## Standalone input and reply
 

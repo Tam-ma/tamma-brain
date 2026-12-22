@@ -1738,7 +1738,13 @@ async fn real_cell_contract() {
     //      its own. CELL_CONTRACT_STAGE_PROMPTS=1: run.sh read it from the
     //      cells' source, and put the made-up `spike` flow and its prompts in
     //      the store.
-    if var("CELL_CONTRACT_STAGE_PROMPTS").is_ok_and(|v| v == "1") {
+    let prompts_required = var("REQUIRE_STAGE_PROMPTS").is_ok_and(|v| v == "1");
+    let prompts_found = var("CELL_CONTRACT_STAGE_PROMPTS").is_ok_and(|v| v == "1");
+    assert!(
+        prompts_found || !prompts_required,
+        "this cell version requires the stage prompt case"
+    );
+    if prompts_found {
         assert!(store, "the prompt cases need the run's flow store");
         let prompt_seat = h
             .client_on("contract", "prompt-seat", CellPool::Desktop)
@@ -2750,21 +2756,21 @@ async fn catalog_cases(c: &Client<'_>) {
 /// role's text and the action's, each with `---` front matter, the action's
 /// with a part for use without a flow.
 const PROMPT_ROLE_FILE: &str =
-    include_str!("../../../tests/cell-contract/prompts/contract-role/_system.md");
+    include_str!("../../../tests/cell-contract/prompts/contract_role/_system.md");
 const PROMPT_ACTION_FILE: &str =
-    include_str!("../../../tests/cell-contract/prompts/contract-role/probe.md");
+    include_str!("../../../tests/cell-contract/prompts/contract_role/probe.md");
 /// What the cell sends of them: no front matter, nothing from the line
 /// `## Standalone input and reply` on, no space around it, and the
 /// placeholders (`{{role}}`, `{{conventions}}`) unfilled.
 const PROMPT_ROLE_TEXT: &str = "You are the made-up role of the cell contract test, written as {{role}}.\nNothing here is a real prompt.";
 const PROMPT_ACTION_TEXT: &str =
-    "Probe the made-up issue and keep {{conventions}} as written.\nReply with one short note.";
+    "Probe the made-up issue and keep {{conventions}} as written.\nKeep the note short.";
 /// The `probe` stage's own brief in tests/cell-contract/flows/spike/1.0.0.json.
 const SPIKE_BRIEF: &str =
     "Input: the made-up issue. Output: one short note. Done when the note names the issue.";
 
 /// The made-up `spike` flow: one `work` stage, `probe`, that names the stored
-/// prompt `contract-role/probe`. A client with `stage_prompts` gets its step
+/// prompt `contract_role/probe`. A client with `stage_prompts` gets its step
 /// with the prompt in three parts, in order (role, action, step), and may
 /// fail it with `prompt.template_invalid`; one without it cannot start it,
 /// and the catalog leaves it out.
@@ -2843,18 +2849,27 @@ async fn stage_prompt_cases(c: &Client<'_>) {
     assert_eq!(sources, ["role", "action", "step"], "{}", shown(step));
     assert_eq!(
         parts[0],
-        json!({"source": "role", "role": "contract-role", "text": PROMPT_ROLE_TEXT}),
+        json!({"source": "role", "role": "contract_role", "text": PROMPT_ROLE_TEXT}),
         "the role part"
     );
     assert_eq!(
         parts[1],
-        json!({"source": "action", "role": "contract-role", "action": "probe", "text": PROMPT_ACTION_TEXT}),
+        json!({"source": "action", "role": "contract_role", "action": "probe", "text": PROMPT_ACTION_TEXT}),
         "the action part"
     );
-    assert_eq!(
-        parts[2],
-        json!({"source": "step", "text": SPIKE_BRIEF}),
-        "the step part"
+    // The stage's brief, then the gateway's watermark (checked below).
+    assert_eq!(parts[2]["source"], "step", "the step part");
+    assert!(
+        parts[2]
+            .as_object()
+            .is_some_and(|p| p.len() == 2 && p.contains_key("text")),
+        "the step part has only source and text"
+    );
+    assert!(
+        parts[2]["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(SPIKE_BRIEF)),
+        "the step part starts with the stage's brief"
     );
     for part in &parts[..2] {
         let text = part["text"].as_str().expect("text");

@@ -19,7 +19,7 @@
           "role": "developer",
           "kind": "work",
           "prompt": {
-            "role": "contract-role",
+            "role": "contract_role",
             "action": "probe"
           },
           "brief": "Input: the made-up issue. Output: one short note. Done when the note names the issue."

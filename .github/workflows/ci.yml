@@ -206,6 +206,9 @@ jobs:
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
+            # The stage prompt case must run (real_cell_contract 4.7): run.sh
+            # fails, rather than skips it, if it does not find the capability.
+            stage_prompts: "1"
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bff40d0 on both
           # pools (Tamma #811, engine 12, the cell's workflow catalog). Built here from
           # the same commit, with the test store build arg as above: production's image
@@ -231,6 +234,7 @@ jobs:
           UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
           ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
           UPGRADE_RUNS: ${{ matrix.cell.upgrade_runs }}
+          REQUIRE_STAGE_PROMPTS: ${{ matrix.cell.stage_prompts }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.

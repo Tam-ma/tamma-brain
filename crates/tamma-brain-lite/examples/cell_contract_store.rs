@@ -218,8 +218,8 @@ fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, V
 /// The index's `prompts`: each file `<dir>/<role>/<action>.md` as
 /// `"<role>/<action>": {path, sha256, size, version, variables?}`, its path
 /// relative to the channel, and the file itself, byte for byte, under that
-/// path. `version` (and `variables`, a `[a, b]` list) come from the file's
-/// front matter.
+/// path. `version` (and `variables`, a comma-separated list) come from the
+/// file's front matter.
 fn add_prompts(
     dir: &Path,
     channel: &str,
@@ -255,7 +255,7 @@ fn add_prompts(
     Ok(prompts)
 }
 
-/// `version: N` and `variables: [a, b]` of a file's `---` front matter.
+/// `version: N` and `variables: a, b` of a file's `---` front matter.
 fn front_matter(text: &str) -> Option<(u64, Option<Vec<String>>)> {
     let rest = text.strip_prefix("---\n")?;
     let (head, _) = rest.split_once("\n---\n")?;
@@ -265,9 +265,9 @@ fn front_matter(text: &str) -> Option<(u64, Option<Vec<String>>)> {
         if let Some(v) = line.strip_prefix("version:") {
             version = Some(v.trim().parse().ok()?);
         } else if let Some(v) = line.strip_prefix("variables:") {
-            let list = v.trim().strip_prefix('[')?.strip_suffix(']')?;
+            // A comma-separated list, as the flows publisher writes it.
             variables = Some(
-                list.split(',')
+                v.split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
@@ -508,11 +508,11 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let dir = flows();
         let prompts = tempfile::tempdir().expect("tmp");
-        std::fs::create_dir_all(prompts.path().join("made-up")).expect("dir");
+        std::fs::create_dir_all(prompts.path().join("made_up")).expect("dir");
         let system = "---\nversion: 2\n---\nRole text {{role}}.\n";
-        let action = "---\nversion: 3\nvariables: [conventions, plan]\n---\nDo it.\n";
-        std::fs::write(prompts.path().join("made-up/_system.md"), system).expect("write");
-        std::fs::write(prompts.path().join("made-up/probe.md"), action).expect("write");
+        let action = "---\nversion: 3\nvariables: conventions, plan\n---\nDo it.\n";
+        std::fs::write(prompts.path().join("made_up/_system.md"), system).expect("write");
+        std::fs::write(prompts.path().join("made_up/probe.md"), action).expect("write");
         let store = Store {
             prompts: Some(prompts.path()),
             max_engine: Some(10),
@@ -524,18 +524,18 @@ mod tests {
         assert!(p["flows"].get("child").is_some());
         let sha = hex::encode(sha256(&[system.as_bytes()]));
         assert_eq!(
-            p["prompts"]["made-up/_system"],
-            json!({"path": format!("prompts/made-up/_system/{sha}.md"), "sha256": sha,
+            p["prompts"]["made_up/_system"],
+            json!({"path": format!("prompts/made_up/_system/{sha}.md"), "sha256": sha,
                    "size": system.len(), "version": 2})
         );
         assert_eq!(
-            files[&format!("staging/prompts/made-up/_system/{sha}.md")],
+            files[&format!("staging/prompts/made_up/_system/{sha}.md")],
             system.as_bytes()
         );
-        let entry = &p["prompts"]["made-up/probe"];
+        let entry = &p["prompts"]["made_up/probe"];
         assert_eq!(entry["version"], 3);
         assert_eq!(entry["variables"], json!(["conventions", "plan"]));
-        std::fs::write(prompts.path().join("made-up/bare.md"), "no front matter").expect("write");
+        std::fs::write(prompts.path().join("made_up/bare.md"), "no front matter").expect("write");
         assert!(build_store(&store, &key).is_err());
     }
 

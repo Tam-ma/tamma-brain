@@ -78,6 +78,13 @@ echo ">>> Cells under test: engine $CELL_ENGINE"
 if grep -q 'StagePrompts = "stage_prompts"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
   export CELL_CONTRACT_STAGE_PROMPTS=1
 fi
+# A cell version whose matrix entry requires the prompt case (REQUIRE_STAGE_PROMPTS=1)
+# fails here when the source check above misses it, instead of skipping the case.
+if [[ "${REQUIRE_STAGE_PROMPTS:-0}" == "1" && "${CELL_CONTRACT_STAGE_PROMPTS:-0}" != "1" ]]; then
+  echo "::error::this cell version requires the stage prompt case, but its source does not declare stage_prompts where run.sh looks" >&2
+  exit 1
+fi
+echo ">>> Stage prompt case: ${CELL_CONTRACT_STAGE_PROMPTS:-0} (required: ${REQUIRE_STAGE_PROMPTS:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
