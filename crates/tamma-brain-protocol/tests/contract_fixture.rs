@@ -115,7 +115,7 @@ fn step_keys_match_the_type_and_the_fixture() {
     let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
     assert_eq!(in_fixture, listed, "fixture steps");
     let mut fullest = keys_of(&items(&f, "steps")[0]);
-    for later in ["after_calls", "seats", "pass", "count_targets"] {
+    for later in ["after_calls", "seats", "pass", "count_targets", "prompt"] {
         fullest.insert(later.into());
     }
     assert_eq!(fullest, listed, "fixture steps[0]");
@@ -1246,4 +1246,317 @@ fn target_ids_follow_the_cell() {
         assert_eq!(target_number(bad, 8), None, "{bad}");
     }
     assert_eq!(target_number("target-4", 4), None);
+}
+
+/// Tamma engine 13: a step's `prompt` parts reach the client in the step
+/// body unchanged and in order, and are left out when absent. Each source
+/// takes exactly its own names; names, part count and text sizes are
+/// bounded at their maxima. A failed receipt's `prompt.template_invalid`
+/// round-trips with its dot, and a start's `stage_prompts` as sent.
+#[test]
+fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
+    use serde_json::json;
+    use tamma_brain_protocol::{
+        internal::InternalCellDecision, limits as L, malformed_receipt_code, prompt_name_ok,
+        FillReasonCode, PromptPart, StartRunRequest, StepDirective, StepPrompt, StepReceipt,
+    };
+    let f = fixture();
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s.get("prompt").is_some())
+        .expect("a step with prompt")
+        .clone();
+    round_trips::<InternalStep>("step with prompt", &step);
+    let parsed: InternalStep = parse(&step);
+    let prompt = parsed.extras.prompt.clone().expect("prompt");
+    assert!(prompt.is_valid());
+    // Every source, in the order sent; a placeholder left unfilled.
+    let sources: Vec<&str> = step["prompt"]["parts"]
+        .as_array()
+        .expect("parts")
+        .iter()
+        .map(|p| p["source"].as_str().expect("source"))
+        .collect();
+    assert_eq!(sources, ["role", "action", "step"]);
+    assert!(prompt.parts.iter().any(|p| p.text().contains("{{")));
+
+    // In an execute decision, `prompt` sits on the body next to `stage_id`
+    // and `brief`.
+    let decision = items(&f, "decisions")
+        .iter()
+        .find(|d| d["kind"] == "execute" && d["body"].get("prompt").is_some())
+        .expect("an execute with prompt");
+    round_trips::<InternalCellDecision>("execute with prompt", decision);
+    assert!(decision["body"]["stage_id"].is_string());
+    assert!(decision["body"]["brief"].is_string());
+
+    // Absent: left out, never null.
+    let mut without = step.clone();
+    without.as_object_mut().expect("step").remove("prompt");
+    round_trips::<InternalStep>("step without prompt", &without);
+    let parsed: InternalStep = parse(&without);
+    assert!(parsed.extras.prompt.is_none());
+    assert!(serde_json::to_value(&parsed)
+        .expect("ser")
+        .get("prompt")
+        .is_none());
+
+    // The client's step directive carries it flattened, as the cell sent it.
+    let mut directive = json!({
+        "step_id": "s", "step_seq": 1, "stage_id": "threat-model",
+        "pack_version": "p@1", "workflow_version": "w@1", "role": "architect",
+        "recommended_tier": "balanced", "compiled_brief": "b",
+        "acceptance_checks": [], "exact_calls": [], "max_retries": 0,
+        "directive_hash": "h", "expires_at_ms": 1, "watermark_id": "m",
+    });
+    round_trips::<StepDirective>("directive without prompt", &directive);
+    directive["prompt"] = step["prompt"].clone();
+    round_trips::<StepDirective>("directive with prompt", &directive);
+
+    // Source and name combinations: only a role part's role, an action
+    // part's role and action, and a step part's neither.
+    let decodes = |part: Value| serde_json::from_value::<PromptPart>(part).is_ok();
+    for (ok, part) in [
+        (
+            true,
+            json!({"source": "role", "role": "security", "text": "t"}),
+        ),
+        (
+            true,
+            json!({"source": "action", "role": "security", "action": "threat-model", "text": "t"}),
+        ),
+        (true, json!({"source": "step", "text": "t"})),
+        // An empty text decodes, and is then out of bounds (below).
+        (true, json!({"source": "step", "text": ""})),
+        (false, json!({"source": "role", "text": "t"})),
+        (
+            false,
+            json!({"source": "role", "role": "security", "action": "threat-model", "text": "t"}),
+        ),
+        (
+            false,
+            json!({"source": "action", "role": "security", "text": "t"}),
+        ),
+        (
+            false,
+            json!({"source": "action", "action": "threat-model", "text": "t"}),
+        ),
+        (
+            false,
+            json!({"source": "step", "role": "security", "text": "t"}),
+        ),
+        (
+            false,
+            json!({"source": "step", "action": "threat-model", "text": "t"}),
+        ),
+        (false, json!({"source": "pack", "text": "t"})),
+        (
+            false,
+            json!({"source": "Role", "role": "security", "text": "t"}),
+        ),
+        (false, json!({"role": "security", "text": "t"})),
+        (false, json!({"source": "step"})),
+        (false, json!({"source": "step", "text": "t", "note": "x"})),
+        (false, json!({"source": "role", "role": null, "text": "t"})),
+        (false, json!({"source": "step", "text": 7})),
+    ] {
+        assert_eq!(decodes(part.clone()), ok, "{part}");
+    }
+    let refused = |what: &str, v: Value| {
+        assert!(serde_json::from_value::<InternalStep>(v).is_err(), "{what}");
+    };
+    let mut bad = step.clone();
+    bad["prompt"]["note"] = Value::from("x");
+    refused("an extra key on prompt", bad);
+    let mut bad = step.clone();
+    bad["prompt"] = json!({});
+    refused("no parts", bad);
+    let mut bad = step.clone();
+    bad["prompt"] = Value::from("text");
+    refused("a string", bad);
+    // Objects only, never positional arrays; `null` is not "left out".
+    let mut bad = step.clone();
+    bad["prompt"] = Value::Null;
+    refused("prompt null", bad);
+    for (what, prompt) in [
+        (
+            "prompt as an array",
+            json!([[{"source": "step", "text": "hello"}]]),
+        ),
+        ("a part as an array", json!({"parts": [["step", "hello"]]})),
+        (
+            "a role part as an array",
+            json!({"parts": [["role", "security", "hello"]]}),
+        ),
+        ("parts null", json!({"parts": null})),
+        ("a part null", json!({"parts": [null]})),
+        (
+            "a numeric source",
+            json!({"parts": [{"source": 2, "text": "hello"}]}),
+        ),
+        (
+            "a source index 0",
+            json!({"parts": [{"source": 0, "role": "security", "text": "hello"}]}),
+        ),
+        (
+            "a bool source",
+            json!({"parts": [{"source": true, "text": "hello"}]}),
+        ),
+        (
+            "a null source",
+            json!({"parts": [{"source": null, "text": "hello"}]}),
+        ),
+        (
+            "a null text",
+            json!({"parts": [{"source": "step", "text": null}]}),
+        ),
+    ] {
+        let mut bad = step.clone();
+        bad["prompt"] = prompt;
+        refused(what, bad);
+    }
+    let doubled = r#"{"parts": [{"source": "step", "source": "step", "text": "t"}]}"#;
+    assert!(serde_json::from_str::<StepPrompt>(doubled).is_err());
+    let doubled = r#"{"parts": [], "parts": []}"#;
+    assert!(serde_json::from_str::<StepPrompt>(doubled).is_err());
+
+    // Names: 1 to 64 of a-z, 0-9, - and _.
+    let long = "a".repeat(L::MAX_PROMPT_NAME_CHARS);
+    for ok in ["security", "threat-model", "a", "x_9-y", long.as_str()] {
+        assert!(prompt_name_ok(ok), "{ok:?}");
+    }
+    let too_long = "a".repeat(L::MAX_PROMPT_NAME_CHARS + 1);
+    for bad in [
+        "",
+        too_long.as_str(),
+        "Security",
+        "threat model",
+        "security/threat",
+        "sécurité",
+        "threat.model",
+    ] {
+        assert!(!prompt_name_ok(bad), "{bad:?}");
+        for part in [
+            json!({"source": "role", "role": bad, "text": "t"}),
+            json!({"source": "action", "role": bad, "action": "a", "text": "t"}),
+            json!({"source": "action", "role": "r", "action": bad, "text": "t"}),
+        ] {
+            let p: PromptPart = parse(&part);
+            assert!(!p.is_valid(), "{part}");
+            assert!(!StepPrompt { parts: vec![p] }.is_valid(), "{part}");
+        }
+    }
+
+    // Bounds at their maxima pass; one more fails.
+    let step_part = |bytes: usize| PromptPart::Step {
+        text: "x".repeat(bytes),
+    };
+    let half = L::MAX_PROMPT_TEXT_BYTES / L::MAX_PROMPT_PARTS;
+    let prompt_of = |parts: Vec<PromptPart>| StepPrompt { parts };
+    assert!(!prompt_of(vec![]).is_valid(), "no parts");
+    // A text is 1 character at least.
+    assert!(!prompt_of(vec![step_part(0)]).is_valid(), "an empty text");
+    assert!(
+        prompt_of(vec![step_part(1)]).is_valid(),
+        "a 1-character text"
+    );
+    for empty in [
+        json!({"source": "role", "role": "security", "text": ""}),
+        json!({"source": "action", "role": "security", "action": "threat-model", "text": ""}),
+        json!({"source": "step", "text": ""}),
+    ] {
+        let p: PromptPart = parse(&empty);
+        assert!(!p.is_valid(), "{empty}");
+        assert!(!prompt_of(vec![step_part(1), p]).is_valid(), "{empty}");
+    }
+    // No example in the fixture has an empty text.
+    for s in items(&f, "steps") {
+        for p in s["prompt"]["parts"].as_array().into_iter().flatten() {
+            assert!(!p["text"].as_str().expect("text").is_empty(), "{p}");
+        }
+    }
+    assert!(prompt_of((0..L::MAX_PROMPT_PARTS).map(|_| step_part(half)).collect()).is_valid());
+    assert!(
+        !prompt_of((0..=L::MAX_PROMPT_PARTS).map(|_| step_part(1)).collect()).is_valid(),
+        "nine parts"
+    );
+    assert!(prompt_of(vec![step_part(L::MAX_PROMPT_PART_TEXT_BYTES)]).is_valid());
+    assert!(!prompt_of(vec![step_part(L::MAX_PROMPT_PART_TEXT_BYTES + 1)]).is_valid());
+    // A multi-byte character counts by its bytes.
+    let e_acute = "é".repeat(L::MAX_PROMPT_PART_TEXT_BYTES / 2);
+    assert!(prompt_of(vec![PromptPart::Step {
+        text: e_acute.clone()
+    }])
+    .is_valid());
+    assert!(!prompt_of(vec![PromptPart::Step {
+        text: format!("{e_acute}x")
+    }])
+    .is_valid());
+    let full = || step_part(L::MAX_PROMPT_PART_TEXT_BYTES);
+    assert_eq!(2 * L::MAX_PROMPT_PART_TEXT_BYTES, L::MAX_PROMPT_TEXT_BYTES);
+    assert!(prompt_of(vec![full(), full()]).is_valid());
+    assert!(!prompt_of(vec![full(), full(), step_part(1)]).is_valid());
+    assert!(!prompt_of(vec![full(), full(), step_part(0)]).is_valid());
+
+    // The reason code, with its dot, on a failed receipt; the dropped
+    // `prompt.not_found` and other spellings are refused.
+    let receipts = items(&f, "receipts");
+    let r = receipts
+        .iter()
+        .find(|r| r["reason_code"] == "prompt.template_invalid")
+        .expect("a receipt with prompt.template_invalid");
+    assert_eq!(r["status"], "failed");
+    round_trips::<StepReceipt>("prompt.template_invalid", r);
+    assert_eq!(
+        parse::<StepReceipt>(r).reason_code,
+        Some(FillReasonCode::PromptTemplateInvalid)
+    );
+    let body =
+        |r: &Value| serde_json::to_vec(&json!({"run_token": "t", "receipt": r})).expect("body");
+    assert_eq!(malformed_receipt_code(&body(r)), None);
+    // A reason code is a string only, never an object naming one.
+    for code in [
+        "fill_too_long",
+        "missing_stage_output",
+        "prompt.template_invalid",
+    ] {
+        let c: FillReasonCode = parse(&Value::from(code));
+        assert_eq!(serde_json::to_value(c).expect("ser"), Value::from(code));
+        let mut b = r.clone();
+        b["reason_code"] = json!({ code: null });
+        assert!(
+            serde_json::from_value::<StepReceipt>(b.clone()).is_err(),
+            "{code}"
+        );
+        assert!(serde_json::from_value::<FillReasonCode>(json!([code])).is_err());
+    }
+    for bad in [
+        "prompt.not_found",
+        "prompt_template_invalid",
+        "prompt.Template_Invalid",
+        "template_invalid",
+    ] {
+        let mut b = r.clone();
+        b["reason_code"] = Value::from(bad);
+        assert!(
+            serde_json::from_value::<StepReceipt>(b.clone()).is_err(),
+            "{bad}"
+        );
+        assert_eq!(
+            malformed_receipt_code(&body(&b)),
+            Some("invalid_reason_code"),
+            "{bad}"
+        );
+    }
+
+    // A start that declares stage_prompts.
+    let start = items(&f, "start_requests")
+        .iter()
+        .find(|s| {
+            s["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == "stage_prompts"))
+        })
+        .expect("a start with stage_prompts");
+    round_trips::<StartRunRequest>("start with stage_prompts", start);
 }

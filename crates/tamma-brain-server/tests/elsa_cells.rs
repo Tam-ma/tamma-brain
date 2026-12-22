@@ -11693,3 +11693,428 @@ async fn a_not_delivered_body_never_hides_a_duplicate_key() {
     let r = cancel(&owner, &child.run_token).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
 }
+
+/// The cell's answer for `start` with `decision`, as the cell would send it.
+fn cell_answer(start: &Value, decision: Value) -> Value {
+    json!({
+        "elsa_instance_id": "inst-parent",
+        "bookmark_token": "bm-parent",
+        "workflow_version": start["workflow_version"],
+        "pack_version": start["pack_version"],
+        "decision": decision,
+    })
+}
+
+/// Tamma engine 13: a step's `prompt` parts reach the client in the step
+/// body, next to `stage_id` and `brief`, exactly as the cell sent them and
+/// in their order, placeholders unfilled; a step without one has none. At
+/// their bounds they pass; past them, or with names or keys a source does
+/// not take, they are the cell's fault (`502`), and no name or text is
+/// echoed in the answer.
+#[tokio::test]
+async fn step_prompt_parts_reach_the_client_unchanged() {
+    use tamma_brain_protocol::limits as L;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-sp", "seat-sp", CellPool::Desktop)
+            .await;
+    let (owner, t) = (&owner, &t);
+    let send = |step: Value| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].fail_next_with_body(
+            200,
+            cell_answer(&start.body, json!({"kind": "execute", "body": step})),
+        );
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let step = fixture_where(&f, "steps", "prompt");
+    let r = send(step.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["decision"]["kind"], "execute");
+    let body = &r.body["decision"]["body"];
+    assert_eq!(body["prompt"], step["prompt"], "{body}");
+    assert_eq!(body["stage_id"], step["stage_id"]);
+    assert!(body["compiled_brief"]
+        .as_str()
+        .expect("brief")
+        .starts_with(step["brief"].as_str().expect("brief")));
+
+    let mut without = step.clone();
+    without.as_object_mut().expect("step").remove("prompt");
+    let r = send(without).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["decision"]["body"].get("prompt").is_none(),
+        "{}",
+        r.body
+    );
+
+    let with_parts = |parts: Vec<Value>| {
+        let mut s = step.clone();
+        s["prompt"] = json!({"parts": parts});
+        s
+    };
+    let text = |bytes: usize| json!({"source": "step", "text": "x".repeat(bytes)});
+    let half = L::MAX_PROMPT_TEXT_BYTES / L::MAX_PROMPT_PARTS;
+    let full = L::MAX_PROMPT_PART_TEXT_BYTES;
+    // At the bounds.
+    for (what, parts) in [
+        (
+            "eight parts",
+            (0..L::MAX_PROMPT_PARTS).map(|_| text(half)).collect(),
+        ),
+        ("one part at 64 KiB", vec![text(full)]),
+        ("a 1-character text", vec![text(1)]),
+        ("128 KiB in all", vec![text(full), text(full)]),
+    ] {
+        let sent = with_parts(parts);
+        let r = send(sent.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["prompt"], sent["prompt"],
+            "{what}"
+        );
+    }
+    // Past them, or names out of bounds: 502, nothing echoed.
+    let long = "a".repeat(L::MAX_PROMPT_NAME_CHARS + 1);
+    let name = |n: &str| json!({"source": "role", "role": n, "text": "marker-text"});
+    let action = |n: &str| json!({"source": "action", "role": "security", "action": n, "text": "marker-text"});
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("no parts", vec![]),
+        (
+            "nine parts",
+            (0..=L::MAX_PROMPT_PARTS).map(|_| text(1)).collect(),
+        ),
+        ("a text past 64 KiB", vec![text(full + 1)]),
+        ("an empty text", vec![text(0)]),
+        (
+            "an empty role text",
+            vec![json!({"source": "role", "role": "security", "text": ""})],
+        ),
+        ("past 128 KiB in all", vec![text(full), text(full), text(1)]),
+        ("an empty name", vec![name("")]),
+        ("a 65-char name", vec![name(&long)]),
+        ("upper case", vec![name("Security")]),
+        ("a space", vec![action("threat model")]),
+        ("a slash", vec![action("threat/model")]),
+        ("unicode", vec![name("sécurité")]),
+        (
+            "a role part with an action",
+            vec![
+                json!({"source": "role", "role": "security", "action": "x", "text": "marker-text"}),
+            ],
+        ),
+        (
+            "an action part without one",
+            vec![json!({"source": "action", "role": "security", "text": "marker-text"})],
+        ),
+        (
+            "a step part with a role",
+            vec![json!({"source": "step", "role": "security", "text": "marker-text"})],
+        ),
+        (
+            "another source",
+            vec![json!({"source": "pack", "text": "marker-text"})],
+        ),
+        (
+            "an extra key",
+            vec![json!({"source": "step", "text": "marker-text", "note": "marker-note"})],
+        ),
+    ];
+    for (what, parts) in cases {
+        let r = send(with_parts(parts)).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+        let raw = String::from_utf8_lossy(&r.raw);
+        for secret in [
+            "marker-text",
+            "marker-note",
+            "sécurité",
+            "threat model",
+            "Security",
+        ] {
+            assert!(!raw.contains(secret), "{what}: {raw}");
+        }
+    }
+    let mut extra = step.clone();
+    extra["prompt"]["note"] = json!("marker-note");
+    let r = send(extra).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    // `null` is refused, never read as left out; positional arrays too.
+    for prompt in [
+        Value::Null,
+        json!({"parts": [["step", "marker-text"]]}),
+        json!({"parts": [{"source": 2, "text": "marker-text"}]}),
+    ] {
+        let mut s = step.clone();
+        s["prompt"] = prompt.clone();
+        let r = send(s).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{prompt}: {}", r.body);
+        assert!(!String::from_utf8_lossy(&r.raw).contains("marker-text"));
+    }
+}
+
+/// `v` as JSON with every non-ASCII character escaped as `\uXXXX` (a
+/// character outside the BMP as two), as .NET's default writer sends it.
+fn escaped_json(v: &Value) -> String {
+    let plain = serde_json::to_string(v).expect("json");
+    let mut out = String::with_capacity(plain.len() * 3);
+    for c in plain.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// The largest spawn a cell may send (Tamma engine 13): 8 children, each
+/// with a prompt at 128 KiB, a brief at 32,000 characters and 32
+/// acceptance checks at 512, in `prompt_char` and `text_char`.
+fn largest_spawn(f: &Value, prompt_char: char, text_char: char) -> Value {
+    use tamma_brain_protocol::limits as L;
+    let template = f["decisions"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .find(|d| d["kind"] == "spawn_sub_workflows" && d["body"].get("for_each").is_none())
+        .expect("a spawn")
+        .clone();
+    let child = template["body"]["children"][0].clone();
+    let text = |bytes: usize| {
+        prompt_char
+            .to_string()
+            .repeat(bytes / prompt_char.len_utf8())
+    };
+    let part = |source: &str| {
+        let mut p = json!({"source": source, "text": text(L::MAX_PROMPT_PART_TEXT_BYTES)});
+        if source == "role" {
+            p["role"] = json!("security");
+        }
+        p
+    };
+    let children: Vec<Value> = (0..8)
+        .map(|i| {
+            let mut c = child.clone();
+            c["elsa_instance_id"] = json!(format!("inst-child-{i}"));
+            c["bookmark_token"] = json!(format!("bm-child-{i}"));
+            c["step"]["brief"] = json!(text_char.to_string().repeat(32_000));
+            c["step"]["acceptance_checks"] = json!(vec![text_char.to_string().repeat(512); 32]);
+            c["step"]["prompt"] = json!({"parts": [part("role"), part("step")]});
+            c
+        })
+        .collect();
+    let mut spawn = template;
+    spawn["body"]["children"] = json!(children);
+    spawn
+}
+
+/// Tamma engine 13: the largest spawn a cell may send, every character
+/// escaped at worst (prompt bytes as `\u0001`, six bytes each; briefs and
+/// checks outside the BMP, twelve bytes a character), is read whole and
+/// each child's directive carries its prompt unchanged. What the gateway
+/// keeps for a replay is its own answer, as the client got it, within the
+/// stated bounds; a replay gives the same bytes.
+#[tokio::test]
+async fn the_largest_spawn_with_full_prompts_passes_and_is_kept_in_bounds() {
+    use tamma_brain_server::backend::MAX_CELL_ANSWER_BYTES;
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-sz", "seat-sz", CellPool::Desktop)
+            .await;
+    // (prompt character, brief and check character, bound kept for a replay)
+    for (prompt_char, text_char, kept_max) in [
+        // Worst case for the cell's writer.
+        ('\u{1}', '\u{1F600}', 8 * 1024 * 1024),
+        // Ordinary text.
+        ('x', 'x', 2 * 1024 * 1024),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let spawn = largest_spawn(&f, prompt_char, text_char);
+        let answer = cell_answer(&start.body, spawn);
+        let text = escaped_json(&answer);
+        assert!(text.len() <= MAX_CELL_ANSWER_BYTES, "{}", text.len());
+        if text_char != 'x' {
+            assert!(text.len() > 10 * 1024 * 1024, "{}", text.len());
+        }
+        t.desktop[0].fail_next_with_text(200, text.clone());
+        let receipt = receipt(&["plan"]);
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt.clone())
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body["message"]);
+        let got = r.body["decision"]["body"]["children"]
+            .as_array()
+            .expect("children");
+        assert_eq!(got.len(), 8);
+        for (i, ch) in got.iter().enumerate() {
+            assert_eq!(
+                ch["directive"]["prompt"],
+                answer["decision"]["body"]["children"][i]["step"]["prompt"],
+                "child {i}"
+            );
+        }
+        eprintln!(
+            "largest spawn ({prompt_char:?}, {text_char:?}): cell answer {} bytes, kept {} bytes",
+            text.len(),
+            r.raw.len()
+        );
+        assert!(r.raw.len() <= kept_max, "kept {} bytes", r.raw.len());
+        let again = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+            .await;
+        assert_eq!(again.status, StatusCode::OK);
+        assert_eq!(again.raw, r.raw, "a replay gives the kept answer");
+    }
+}
+
+/// Tamma engine 13: a failed receipt's `prompt.template_invalid` reaches
+/// the cell unchanged, dot and all: the gateway does not ask whether the
+/// step had a prompt, the cell does. `prompt.not_found` is not a code and
+/// is refused before the cell. A respond's passes on too, for the cell to
+/// judge; the cell's refusals reach the client with its codes.
+#[tokio::test]
+async fn the_prompt_reason_code_reaches_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-pr", "seat-pr", CellPool::Desktop)
+            .await;
+    let code = "prompt.template_invalid";
+    let example = f["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .find(|r| r["reason_code"] == code)
+        .expect("example")
+        .clone();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, example.clone())
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+    assert_eq!(hit.body["receipt"]["reason_code"], code);
+    assert_eq!(hit.body["receipt"]["status"], "failed");
+
+    // The cell's own refusal reaches the client with its code.
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].fail_next_with_error(400, "invalid_reason_code");
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, example.clone())
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_REQUEST, "{}", next.body);
+    assert_eq!(next.body["message"], "bad request: invalid_reason_code");
+
+    // The dropped code never reaches the cell.
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let mut dropped = example.clone();
+    dropped["reason_code"] = json!("prompt.not_found");
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, dropped)
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_REQUEST, "{}", next.body);
+    assert_eq!(next.body["message"], "bad request: invalid_reason_code");
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+
+    // A respond's prompt code is the cell's to judge, as any other.
+    let example = fixture_where(&f["waits"], "kinds", "questions_from");
+    let wait: tamma_brain_protocol::internal::InternalAwaitHuman =
+        serde_json::from_value(example).expect("wait");
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    let mut req = f["waits"]["answer_not_shown"].clone();
+    req["run_token"] = cur.run_token.clone();
+    req["reason_code"] = json!(code);
+    let r = owner.respond(req).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fwd = t.desktop[0].hits_on(PATH_RESPOND).pop().expect("forwarded");
+    assert_eq!(fwd.body["reason_code"], code, "{}", fwd.body);
+}
+
+/// Tamma engine 13: `stage_prompts` in the header reaches the cell on a
+/// start and on the catalog request; in the body it reaches the cell as
+/// sent.
+#[tokio::test]
+async fn a_start_declaring_stage_prompts_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ps", "seat-ps", CellPool::Desktop)
+            .await;
+    let caps_of = |hit: &Hit| -> Vec<String> {
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities")
+    };
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert!(
+        caps_of(&hit).iter().any(|c| c == "stage_prompts"),
+        "{:?}",
+        caps_of(&hit)
+    );
+
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+                   "capabilities": ["stage_prompts"]}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert!(
+        caps_of(&hit).iter().any(|c| c == "stage_prompts"),
+        "{:?}",
+        caps_of(&hit)
+    );
+
+    t.desktop[0].catalog_reply(Some((
+        200,
+        json!({"pack_version": "tamma-elsa@1.0.0", "workflows": []}),
+    )));
+    let r = owner
+        .catalog_with(&[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            "optional_max_turns, stage_prompts",
+        )])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0]
+        .hits_on(tamma_brain_protocol::internal::PATH_WORKFLOW_CATALOG)
+        .pop()
+        .expect("catalog");
+    assert_eq!(
+        hit.body["capabilities"],
+        json!(["optional_max_turns", "stage_prompts"]),
+        "{}",
+        hit.body
+    );
+}

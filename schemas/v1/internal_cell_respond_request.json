@@ -105,7 +105,7 @@
       ]
     },
     "FillReasonCode": {
-      "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`.",
+      "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`), or could not use a step's prompt (Tamma engine 13): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`. Which codes a step or a wait takes is the cell's to judge; the Full gateway passes every one on.\n\nRead only from a JSON string: a derived reader would also take an object such as `{\"fill_too_long\": null}`.",
       "oneOf": [
         {
           "description": "The filled text is over its cap. It is never cut short.",
@@ -119,6 +119,13 @@
           "type": "string",
           "enum": [
             "missing_stage_output"
+          ]
+        },
+        {
+          "description": "Engine 13: the step's [`StepExtras::prompt`] could not be filled or used.",
+          "type": "string",
+          "enum": [
+            "prompt.template_invalid"
           ]
         }
       ]
