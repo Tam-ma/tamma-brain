@@ -1,5 +1,6 @@
 //! The flow runner against the Lite seat service in this process. The same
-//! runs on the real Worker in workerd are in `scripts/test-flow-runner.sh`.
+//! runs on the real Worker in workerd are in `scripts/test-flow-runner.sh`,
+//! which also runs [`a_workflow_turned_off_in_the_index_starts_nowhere_on_workerd`].
 
 use std::{
     collections::BTreeMap,
@@ -10,7 +11,7 @@ use tamma_brain_core::sample;
 use serde_json::{json, Value};
 use tamma_brain_core::{catalog::ENGINE_VERSION, now_ms, pack::CompiledPack};
 use tamma_brain_flows::run::{
-    gateway::{Gateway, Keys, Seat},
+    gateway::{wrangler_command, Gateway, Keys, Seat, Workerd},
     replay::{compare, Recording},
     run,
     script::{Script, RECEIPTS_SCHEMA},
@@ -19,6 +20,10 @@ use tamma_brain_flows::run::{
 use tamma_brain_lite::{
     packs::{now_or_never, Need},
     Front, LiteRequest, LiteSettings, MemSeatStorage, PackCache, SeatService,
+};
+use tamma_brain_protocol::{
+    CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, LITE_WORKFLOW_CATALOG_PATH,
+    PROTOCOL_VERSION_HEADER,
 };
 
 struct InProcess {
@@ -31,12 +36,15 @@ struct InProcess {
 
 impl InProcess {
     fn new(keys: &Keys, pack: &CompiledPack, text: &str) -> Self {
-        let vars = keys.vars(None);
+        Self::with(&keys.vars(None), keys.objects(&pack.version_tag, text))
+    }
+
+    fn with(vars: &Value, objects: Vec<(String, Vec<u8>)>) -> Self {
         let get = |k: &str| vars[k].as_str().map(String::from);
         let settings = LiteSettings::from_env(&get).expect("settings");
         Self {
             front: Front::new(&settings),
-            store: keys.objects(&pack.version_tag, text).into_iter().collect(),
+            store: objects.into_iter().collect(),
             packs: PackCache::default(),
             service: SeatService::new(Arc::new(MemSeatStorage::default()), &settings),
             settings,
@@ -51,12 +59,26 @@ impl Gateway for InProcess {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(u16, Value), String> {
-        let req = LiteRequest {
+        self.send(LiteRequest {
             method: "POST".into(),
             path: path.into(),
             headers: headers.to_vec(),
             body: body.to_vec(),
-        };
+        })
+    }
+
+    fn get(&self, path: &str, headers: &[(String, String)]) -> Result<(u16, Value), String> {
+        self.send(LiteRequest {
+            method: "GET".into(),
+            path: path.into(),
+            headers: headers.to_vec(),
+            body: Vec::new(),
+        })
+    }
+}
+
+impl InProcess {
+    fn send(&self, req: LiteRequest) -> Result<(u16, Value), String> {
         let r = match self.front.seat_for(&req, now_ms()) {
             Ok(_) => {
                 let need = Need::of(&req, &self.settings);
@@ -662,4 +684,197 @@ fn orders_sent_ahead_are_kept_for_the_pauses_they_end() {
     // `abort` does not wait its turn.
     let c = control("outline", false, &["resume", "abort"]);
     assert_eq!(paused(c), (vec![], false));
+}
+
+/// A made-up pack of two workflows, `on` and `off`, from the sample's quick
+/// flow; `off` is turned off in the signed index.
+fn switch_pack() -> (CompiledPack, String) {
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
+    v["pack_id"] = json!("switch");
+    let quick = v["workflows"]
+        .as_array()
+        .expect("workflows")
+        .iter()
+        .find(|w| w["workflow_id"] == "sample-quick")
+        .expect("sample-quick")
+        .clone();
+    let flow = |id: &str| {
+        let mut w = quick.clone();
+        w["workflow_id"] = json!(id);
+        w["title"] = json!(format!("Switch {id}"));
+        w
+    };
+    v["workflows"] = json!([flow("on"), flow("off")]);
+    let text = v.to_string();
+    (compile(&text), text)
+}
+
+/// The vars and the store of the switch pack; one start a day, so a refused
+/// start that started a run would leave none for `on`.
+fn switch_store(keys: &Keys) -> (Value, Vec<(String, Vec<u8>)>, CompiledPack) {
+    let (pack, text) = switch_pack();
+    let mut vars = keys.vars(None);
+    vars["DAILY_RUN_STARTS"] = json!("1");
+    let objects = keys.objects_turning_off(&pack.version_tag, &text, &["off"]);
+    (vars, objects, pack)
+}
+
+/// What a failed check shows of an answer: never a run token.
+fn said(status: u16, body: &Value) -> String {
+    format!("{status} {} run_id {}", body["code"], body["run_id"])
+}
+
+/// On any gateway: `off` is listed as unavailable and refused with 409
+/// WORKFLOW.NOT_AVAILABLE, leaving the stored run state as it was; `on` is
+/// listed and starts. `runs` is everything the gateway stores about runs.
+fn a_workflow_turned_off_starts_nowhere(
+    gateway: &dyn Gateway,
+    keys: &Keys,
+    pack: &CompiledPack,
+    runs: &dyn Fn() -> Vec<String>,
+) {
+    let mut seat = Seat::register(gateway, &keys.seat).expect("seat");
+    let (status, catalog) = seat
+        .get(
+            LITE_WORKFLOW_CATALOG_PATH,
+            &[
+                (PROTOCOL_VERSION_HEADER, "v2"),
+                (CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS),
+            ],
+        )
+        .expect("catalog");
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(
+        catalog["pack_version"],
+        json!(pack.version_tag),
+        "{catalog}"
+    );
+    let available = |id: &str| {
+        let all = catalog["workflows"].as_array().expect("workflows");
+        let w = all.iter().find(|w| w["id"] == id);
+        w.unwrap_or_else(|| panic!("{id} not listed: {catalog}"))["available"].clone()
+    };
+    assert_eq!(available("off"), json!(false), "{catalog}");
+    assert_eq!(available("on"), json!(true), "{catalog}");
+
+    let start = |seat: &mut Seat, id: &str| {
+        let body = json!({
+            "workflow_id": id,
+            "issue": {"title": "t", "summary": "s"},
+            "protocol_version": "v2",
+            "capabilities": [CAPABILITY_OPTIONAL_MAX_TURNS],
+        });
+        seat.post("/v1/workflows/start", &body).expect("start")
+    };
+    let before = runs();
+    for _ in 0..2 {
+        let (status, body) = start(&mut seat, "off");
+        let shown = said(status, &body);
+        assert_eq!(status, 409, "{shown}");
+        assert_eq!(body["code"], "WORKFLOW.NOT_AVAILABLE", "{shown}");
+        assert!(body.get("run_id").is_none(), "{shown}");
+        assert!(body.get("run_token").is_none(), "{shown}");
+    }
+    // Nothing stored about any run, and the day's only start is still there.
+    assert_eq!(runs(), before, "a refused start changed the run state");
+    let (status, body) = start(&mut seat, "on");
+    let shown = said(status, &body);
+    assert_eq!(status, 200, "{shown}");
+    assert!(
+        body["run_id"].as_str().is_some_and(|r| !r.is_empty()),
+        "{shown}"
+    );
+    // The state does show a start: the comparison above is not blind.
+    assert_ne!(runs(), before, "a start left no run state");
+    // And it is used up now, so a start does count.
+    let (status, body) = start(&mut seat, "on");
+    assert_eq!(status, 429, "{}", said(status, &body));
+}
+
+#[test]
+fn a_workflow_turned_off_in_the_index_starts_nowhere() {
+    let keys = Keys::generate();
+    let (vars, objects, pack) = switch_store(&keys);
+    let gateway = InProcess::with(&vars, objects);
+    let runs = || gateway.service.storage().run_state();
+    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack, &runs);
+}
+
+/// The same on the real Worker in workerd. `scripts/test-flow-runner.sh` runs
+/// it, with the built Worker in `TAMMA_LITE_WORKER`.
+#[test]
+#[ignore = "needs the built Worker and wrangler: scripts/test-flow-runner.sh"]
+fn a_workflow_turned_off_in_the_index_starts_nowhere_on_workerd() {
+    let worker = std::env::var_os("TAMMA_LITE_WORKER").expect("TAMMA_LITE_WORKER");
+    // As the script has it, from the repository's root.
+    let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(worker);
+    let keys = Keys::generate();
+    let (vars, objects, pack) = switch_store(&keys);
+    let wrangler = wrangler_command(None, None).expect("wrangler");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // In a test this process is the harness: the supervisor is the CLI.
+    let runner = std::path::Path::new(env!("CARGO_BIN_EXE_tamma-brain-flows"));
+    let gateway = Workerd::start_with(runner, &worker, &wrangler, &vars, &objects, stop)
+        .unwrap_or_else(|e| panic!("local gateway: {e:?}"));
+    gateway.started();
+    let state = gateway.state_dir();
+    let runs = || durable_object_runs(&state);
+    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack, &runs);
+}
+
+/// The run tables of every Durable Object workerd keeps under `state`, one
+/// line a row. Devices and single-use proofs are left out, as in
+/// `MemSeatStorage::run_state`.
+fn durable_object_runs(state: &std::path::Path) -> Vec<String> {
+    const TABLES: &[&str] = &[
+        "meta",
+        "idem",
+        "hwm",
+        "runs",
+        "run_events",
+        "run_starts",
+        "run_event_seq",
+    ];
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "sqlite") {
+                out.push(p);
+            }
+        }
+    }
+    let mut dbs = Vec::new();
+    files(state, &mut dbs);
+    let mut out = Vec::new();
+    let mut seen = false;
+    for db in dbs {
+        let c = rusqlite::Connection::open(&db).expect("open");
+        for t in TABLES {
+            let Ok(mut q) = c.prepare(&format!("SELECT * FROM {t}")) else {
+                continue;
+            };
+            seen |= *t == "runs";
+            let n = q.column_count();
+            let rows = q
+                .query_map([], |r| {
+                    let cells: Vec<String> = (0..n)
+                        .map(|i| format!("{:?}", r.get_ref(i).map(|v| v.to_owned()).ok()))
+                        .collect();
+                    Ok(format!("{t} {}", cells.join(" ")))
+                })
+                .expect("query");
+            out.extend(rows.map(|r| r.expect("row")));
+        }
+    }
+    assert!(
+        seen,
+        "no Durable Object with a runs table under {}",
+        state.display()
+    );
+    out.sort();
+    out
 }
