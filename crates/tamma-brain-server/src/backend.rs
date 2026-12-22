@@ -1012,13 +1012,32 @@ fn placeholders_ok(s: &str) -> bool {
     }
 }
 
-/// Most params one call names. The activity catalog's keys take two at
-/// most; this is only a floor against a cell that sends a heap of them.
+/// Longest literal param text, in UTF-16 units as the cell counts it
+/// (`string.Length` against the catalog's `max_chars`; `file_issue`'s
+/// `body` takes 4000).
+const MAX_PARAM_TEXT_CHARS: usize = 4_000;
+
+/// A literal param text: 1 to [`MAX_PARAM_TEXT_CHARS`] UTF-16 units; line
+/// breaks and tabs allowed, no other control character.
+/// Stricter than the cell, which lets BEL, DEL or U+0085 through: on
+/// purpose, as this text goes to a tracker.
+fn param_text_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.encode_utf16().count() <= MAX_PARAM_TEXT_CHARS
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// Most params one call names. The activity catalog's keys take three at
+/// most (`file_issue`: title, body, labels); this is only a floor against a
+/// cell that sends a heap of them.
 const MAX_CALL_PARAMS: usize = 8;
 
 /// A call's `params` as the cell's checker makes them (`ValidateParam`):
-/// each name an id; each value a bool, one line of text, a fill, or a list
-/// of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`] lines or fills.
+/// each name an id; each value a bool, a literal text ([`param_text_ok`]),
+/// a fill, or a list of 1 to [`tamma_brain_protocol::MAX_CALL_LIST_VALUES`]
+/// texts or fills.
 /// Which names and values a key takes is the activity catalog's: data the
 /// cell checks, never coded here.
 fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
@@ -1034,7 +1053,7 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
                 })
         })
     };
-    let one = |v: &Value| v.as_str().is_some_and(|t| line_ok(t, MAX_LINE_CHARS)) || fill(v);
+    let one = |v: &Value| v.as_str().is_some_and(param_text_ok) || fill(v);
     params.len() <= MAX_CALL_PARAMS
         && params.iter().all(|(name, v)| {
             receipt_result_ok(name)
