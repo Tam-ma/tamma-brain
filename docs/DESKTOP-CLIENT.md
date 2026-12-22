@@ -49,10 +49,11 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   `issue-to-pr`, `bugfix-fast`). The full Brain serves the Elsa cell workflows
   (`desktop-issue-cycle`, `desktop-subtask`, `git-commit-push`, `repo-hygiene`,
   `desktop-triage`, and so on).
-- **Held flows.** A flow the flows repository holds back answers `start` with
-  `409 WORKFLOW.NOT_AVAILABLE`, and the message gives a neutral reason (`being rewritten`).
-  Don't retry it and don't start another flow in its place. Runs already going are not
-  affected. `GET /v1/lite/flows/holds` returns the signed list (`docs/FLOWS.md`).
+- **Workflows turned off.** A Lite workflow the flow index turns off (`enabled: false`)
+  answers `start` with `409 WORKFLOW.NOT_AVAILABLE` and the neutral message "This workflow
+  is not available right now.", and the catalog lists it with `available: false`. Don't
+  retry it and don't start another flow in its place. Runs already going are not affected
+  (`docs/FLOWS.md`).
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.

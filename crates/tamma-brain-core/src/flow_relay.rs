@@ -357,7 +357,7 @@ mod tests {
             Err(KeyRefusal::Malformed)
         );
         assert_eq!(
-            object_key("/v1/lite/flows/holds", &ch),
+            object_key("/v1/lite/flows", &ch),
             Err(KeyRefusal::Malformed)
         );
     }

@@ -1,7 +1,0 @@
-{
-  "production": {
-    "url": "https://brain.tamma.dev/v1/lite/flows/holds",
-    "channel": "production",
-    "enforce": false
-  }
-}

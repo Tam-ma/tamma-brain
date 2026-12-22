@@ -10,14 +10,14 @@ use tamma_brain_core::flow_relay::{self, RelayKeys};
 use tamma_brain_core::CoreError;
 use tamma_brain_lite::flow_relay::{relay_flow_store, RelayRequest};
 use tamma_brain_lite::{
-    packs::{relay_holds, Need, PackCache},
+    packs::{Need, PackCache},
     retention::{self, AlarmAction},
     seat::ERASE_PATH,
     Front, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
 use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, FLOW_RELAY_KID_HEADER, FLOW_RELAY_PREFIX, FLOW_RELAY_SIG_HEADER,
-    FLOW_RELAY_TS_HEADER, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH,
+    FLOW_RELAY_TS_HEADER, LITE_FLOWS_PATH,
 };
 use worker::{
     console_error, durable_object, event, js_sys, Context, Date, DurableObject, Env, Headers,
@@ -227,12 +227,6 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
     if req.path().starts_with(FLOW_RELAY_PREFIX) {
         return flow_store(&req, &env).await;
-    }
-    if req.method() == Method::Get && req.path() == LITE_FLOWS_HOLDS_PATH {
-        return match settings(&env) {
-            Ok(s) => to_response(relay_holds(&R2Store(&env, LITE_FLOWS), &s, &log).await),
-            Err(e) => unavailable(&e),
-        };
     }
     let front = match front(&env) {
         Ok(f) => f,

@@ -422,32 +422,6 @@ If you later choose to run the multi-node K3s blueprint in `deploy/hetzner/tofu/
 
 ---
 
-## Flow holds
-
-The gateway refuses new Full runs of flows the flows repository holds back
-(`docs/FLOWS.md`, "Holding a flow back"). Once a minute it reads the signed holds
-document from the Lite relay, checks it with the flow store's public keys, and
-never takes a lower `seq`. It writes the last verified copy to the
-`gateway-state` volume and loads it again at start. If the relay cannot be
-reached, the gateway logs it and keeps the copy it has.
-
-`deploy/hetzner/flow-holds.json` gives each environment its relay URL, channel
-and switch. `deploy/hetzner/flow-holds-env.sh` turns that into the `.env` lines,
-taking the keys from the Lite Worker's `wrangler.toml`. Everything in it is
-public, so no secret is involved.
-
-`/readyz` shows `"flow_holds": {"enforce": …, "seq": …}`. A missing copy never
-makes the gateway unready. With `"enforce": false`, held ids still start and the
-gateway logs `would refuse`. The order for switching on:
-
-1. Publish the document in the store.
-2. Deploy the Lite relay.
-3. Deploy the gateway and check that `/readyz` shows a `seq`.
-4. Set `"enforce": true` in a pull request and deploy again.
-
-From step 4, a gateway that has never verified a copy refuses every Full start
-with `503`, and the deploy fails in that case.
-
 ## 7. Troubleshooting
 
 | Symptom | Check |

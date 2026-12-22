@@ -272,11 +272,6 @@ answers `{"channel", "seq", "commit", "packs": {"reference": "1.1.0"}}`: what ne
 start on, and the index it was chosen from. It can lag a publish by about a minute, and
 each seat reads the store by itself.
 
-**Held flows:** with a `holds.json` in the channel, the answer also has `"held"`, and a
-seat refuses those ids at start (`docs/FLOWS.md`, "Holding a flow back").
-`GET https://brain.tamma.dev/v1/lite/flows/holds` relays the signed file unchanged, for the
-Full gateway.
-
 **Turning a workflow off:** a pack's entry in the signed index may carry
 `"workflows": {"<workflow_id>": {"enabled": false}}`. New runs of that workflow, where
 they would pin that pack, are refused with `409 WORKFLOW.NOT_AVAILABLE` and the neutral
@@ -304,11 +299,10 @@ flows only a parent run starts, flows above the client's protocol (a v1 client g
 list), and flows needing a capability the client does not declare (`reads_stages`, here or
 in a child the flow can start). `delivers_changes` says a stage delivers the change (a
 start's answer says it too); `roles` are the stages' roles, each once, in stage order;
-`available: false` marks a workflow turned off as above or held for Lite, with the same
-neutral `unavailable_reason` for both ("This workflow is not available right now.", never
-the hold's reason). `pack_version` is the pack every listed workflow pins, left out when
+`available: false` marks a workflow turned off as above, with the neutral
+`unavailable_reason` "This workflow is not available right now.". `pack_version` is the pack every listed workflow pins, left out when
 they pin more than one. Never steps, briefs, limits, gates or thresholds. A strong `ETag`
-(the body's SHA-256, so a new flag or hold changes it) comes with
+(the body's SHA-256, so a new flag changes it) comes with
 `cache-control: private, no-cache`; an `If-None-Match` of `*`, or a list of entity tags
 naming it (weakly compared), gets `304`. Without a readable index, or while new runs wait
 for a newer gateway, it is `503` with a retry, naming no pack.
