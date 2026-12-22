@@ -142,6 +142,11 @@ impl FlowHolds {
         if let Some(c) = cur.as_ref() {
             t.check_seen(&c.seen())?;
             if c.sha256 == t.sha256 {
+                // The same payload signed again (a new key): keep the new
+                // envelope, so the copy outlives the retired key.
+                if std::fs::read(&s.file).ok().as_deref() != Some(bytes) {
+                    keep(&s.file, bytes)?;
+                }
                 return Ok(false);
             }
         }
@@ -225,7 +230,13 @@ fn keep(file: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, file)
+        std::fs::rename(&tmp, file)?;
+        // The rename itself must survive a crash, or an older copy could
+        // come back after a newer seq was enforced.
+        if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     };
     write().map_err(|e| format!("the copy could not be kept: {e}"))
 }

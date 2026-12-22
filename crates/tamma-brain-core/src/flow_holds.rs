@@ -26,7 +26,8 @@ pub const HOLDS_SIGNING_DOMAIN: &[u8] = b"tamma-flow-holds.v1\n";
 pub const MAX_HOLDS_FILE_BYTES: usize = 96 * 1024;
 pub const MAX_HOLDS_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_HELD_PER_TIER: usize = 256;
-pub const MAX_REASON_CHARS: usize = 64;
+/// The reasons a holds document may give. A start route answers with it.
+pub const NEUTRAL_REASONS: &[&str] = &["being rewritten", "temporarily unavailable"];
 
 /// Tier of the Brain gateway's (Full) flows.
 pub const TIER_BRAIN: &str = "brain";
@@ -137,11 +138,10 @@ pub fn verify_holds(
             holds.channel
         ));
     }
-    let reason_ok = !holds.reason.is_empty()
-        && holds.reason.chars().count() <= MAX_REASON_CHARS
-        && !holds.reason.chars().any(char::is_control);
-    if !reason_ok {
-        return Err("holds: the reason is not 1 to 64 printable characters".into());
+    // The routes are public: the reason may never say what is wrong with a
+    // flow, so it is one of a closed set of neutral phrases.
+    if !NEUTRAL_REASONS.contains(&holds.reason.as_str()) {
+        return Err("holds: the reason is not one of the neutral phrases".into());
     }
     for (tier, ids) in &holds.held {
         if ids.len() > MAX_HELD_PER_TIER {

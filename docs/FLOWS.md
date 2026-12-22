@@ -181,8 +181,9 @@ same keys as the index. The payload:
 
 - **Who refuses.** Lite refuses ids in `held.lite`, and the Full gateway refuses
   ids in `held.brain`, on their start routes with `409 WORKFLOW.NOT_AVAILABLE`.
-  The message is the document's `reason`: one neutral phrase, 1 to 64 printable
-  characters, never what is wrong with the flow. No other flow is chosen. Runs
+  The message is the document's `reason`, one of a closed set of neutral phrases
+  (`being rewritten`, `temporarily unavailable`; `NEUTRAL_REASONS` in
+  `flow_holds.rs`), never what is wrong with the flow. No other flow is chosen. Runs
   already going carry on, and a replayed start answers as before.
 - **Before the flow is looked up.** An id that does not exist is refused as held,
   not as unknown.

@@ -181,3 +181,47 @@ fn the_last_verified_copy_survives_a_restart() {
     std::fs::write(&file, &bad).expect("write");
     assert_eq!(reader(&file, true).status().and_then(|s| s.seq), None);
 }
+
+#[test]
+fn the_same_holds_signed_again_are_kept_for_the_new_key() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("holds.json");
+    let next = SigningKey::from_bytes(&[43; 32]);
+    let both = |enforce| {
+        FlowHolds::new(HoldsSettings {
+            url: "https://relay.invalid/v1/lite/flows/holds".into(),
+            keys: vec![
+                (KEY_ID.into(), signer().verifying_key()),
+                ("flows-next".into(), next.verifying_key()),
+            ],
+            channel: CHANNEL.into(),
+            file: file.clone(),
+            enforce,
+            every: Duration::from_secs(60),
+        })
+    };
+    let holds = both(true);
+    assert!(holds.accept(&signed(3, &["a-flow"])).expect("new"));
+    let again = sign_holds(&doc(3, &["a-flow"]), "flows-next", &next);
+    assert!(!holds.accept(&again).expect("same payload"));
+    assert_eq!(std::fs::read(&file).expect("kept"), again);
+    // With the first key retired, the kept copy still verifies.
+    let only_next = FlowHolds::new(HoldsSettings {
+        url: "https://relay.invalid/v1/lite/flows/holds".into(),
+        keys: vec![("flows-next".into(), next.verifying_key())],
+        channel: CHANNEL.into(),
+        file: file.clone(),
+        enforce: true,
+        every: Duration::from_secs(60),
+    });
+    assert!(only_next.check_start("a-flow").is_err());
+}
+
+#[test]
+fn a_reason_outside_the_neutral_phrases_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let holds = reader(&dir.path().join("holds.json"), true);
+    let mut d = doc(1, &["a-flow"]);
+    d.reason = "crashes on large repos".into();
+    assert!(holds.accept(&sign_holds(&d, KEY_ID, &signer())).is_err());
+}

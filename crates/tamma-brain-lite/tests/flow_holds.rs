@@ -184,3 +184,67 @@ fn the_relay_passes_the_signed_bytes_on_unchanged() {
         .iter()
         .any(|(k, v)| k == "cache-control" && v == "no-store"));
 }
+
+/// What one seat's cache holds after reading `f`'s store at `now`.
+fn held_by(
+    cache: &tamma_brain_lite::PackCache,
+    f: &Fixture,
+    seen: &tamma_brain_lite::MemSeatStorage,
+    now: u64,
+) -> Vec<String> {
+    let settings = f.settings();
+    let r2 = f.r2.lock().expect("lock");
+    let log = |_: &str| {};
+    let got = cache.get(
+        &*r2,
+        &settings,
+        seen,
+        &tamma_brain_lite::packs::Need::NewRun,
+        now,
+        &log,
+    );
+    now_or_never(got).expect("in memory").expect("packs");
+    let s = cache.status().expect("status");
+    s.held
+        .get("lite")
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_seq_record_that_failed_after_the_copy_lets_no_older_document_in() {
+    use tamma_brain_lite::SeatStorage;
+    let f = Fixture::new();
+    f.publish(1, &[("sample@1.1.0", sample::V1_1_0.into())]);
+    let seen = tamma_brain_lite::MemSeatStorage::default();
+    let old = put_holds(&f, &holds(5, &[], &[]));
+    assert!(held_by(&Default::default(), &f, &seen, 1).is_empty());
+    let record = seen
+        .meta_get(&format!("flow_holds:{CHANNEL}"))
+        .expect("read")
+        .expect("seq 5 recorded");
+    put_holds(&f, &holds(6, &[("sample-main", None)], &[]));
+    assert_eq!(held_by(&Default::default(), &f, &seen, 2), ["sample-main"]);
+    // As if recording seq 6 had failed after its copy was kept.
+    assert!(seen.meta_put(&format!("flow_holds:{CHANNEL}"), &record));
+    f.r2.lock()
+        .expect("lock")
+        .insert(format!("{CHANNEL}/holds.json"), old);
+    assert_eq!(held_by(&Default::default(), &f, &seen, 3), ["sample-main"]);
+}
+
+#[test]
+fn a_fresh_instance_holds_the_kept_copy_before_it_reads() {
+    let f = Fixture::new();
+    f.publish(1, &[("sample@1.1.0", sample::V1_1_0.into())]);
+    let seen = tamma_brain_lite::MemSeatStorage::default();
+    put_holds(&f, &holds(1, &[("sample-main", None)], &[]));
+    assert_eq!(held_by(&Default::default(), &f, &seen, 1), ["sample-main"]);
+    // The store now has a forged document: a fresh instance still holds.
+    let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    f.r2.lock().expect("lock").insert(
+        format!("{CHANNEL}/holds.json"),
+        sign_holds(&holds(2, &[], &[]), KEY_ID, &other),
+    );
+    assert_eq!(held_by(&Default::default(), &f, &seen, 2), ["sample-main"]);
+}

@@ -239,6 +239,9 @@ impl PackCache {
     /// nothing is held (the Brain gateway refuses its own starts then).
     async fn refresh_holds<R: StoreReader>(&self, from: &Source<'_, R>) {
         let now = from.now;
+        // Before any await: a fresh instance holds what the seat kept, so a
+        // request that overtakes the first read cannot start a held flow.
+        self.keep_holds(from);
         if self
             .holds_checked_at
             .get()
@@ -246,9 +249,11 @@ impl PackCache {
         {
             return;
         }
-        self.holds_checked_at.set(Some(now));
         let path = from.path(HOLDS_FILE);
-        match read_holds(from, &path).await {
+        let read = read_holds(from, &path).await;
+        // Only once a read ended: until then each request reads for itself.
+        self.holds_checked_at.set(Some(now));
+        match read {
             Ok(Some(t)) => {
                 let same = self
                     .holds
@@ -591,24 +596,38 @@ async fn read_holds<R: StoreReader>(
         return Ok(None);
     };
     let t = verify_holds(&bytes, &from.settings.flow_keys, channel)?;
+    let text = String::from_utf8(bytes).map_err(|_| "the holds document is not text")?;
     // No await from here on, as for the index.
     let key = holds_seen_key(channel);
     let seen = from.store.meta_get(&key);
     let seen = seen.map_err(|_| "the last holds seq is unreadable")?;
     let now = t.seen();
+    // The kept copy counts too: it is written before the seq record, so a
+    // record that failed after it must not let an older document in.
+    let copy_key = holds_copy_key(channel);
+    let kept = from.store.meta_get(&copy_key).ok().flatten();
+    if let Some(k) = kept
+        .as_deref()
+        .and_then(|k| verify_holds(k.as_bytes(), &from.settings.flow_keys, channel).ok())
+    {
+        t.check_seen(&k.seen())?;
+    }
+    let mut recorded = false;
     if let Some(seen) = seen {
         let seen: Seen =
             serde_json::from_str(&seen).map_err(|_| "the last holds seq is unreadable")?;
         t.check_seen(&seen)?;
-        if seen == now {
-            return Ok(Some(t));
-        }
+        recorded = seen == now;
     }
     // The copy first: a seq recorded without it could leave a fresh
-    // instance with neither a newer document nor the last one.
-    let text = String::from_utf8(bytes).map_err(|_| "the holds document is not text")?;
-    if !from.store.meta_put(&holds_copy_key(channel), &text) {
+    // instance with neither a newer document nor the last one. The same
+    // payload signed again (a new key) is kept too, so the copy outlives a
+    // retired key.
+    if kept.as_deref() != Some(text.as_str()) && !from.store.meta_put(&copy_key, &text) {
         return Err("the holds document could not be kept".into());
+    }
+    if recorded {
+        return Ok(Some(t));
     }
     let record = serde_json::to_string(&now).map_err(|e| e.to_string())?;
     if !from.store.meta_put(&key, &record) {

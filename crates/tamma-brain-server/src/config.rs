@@ -228,7 +228,11 @@ fn cells_from_env(dev: bool, cells: &CellDirectory) -> Result<ElsaCellSettings, 
 /// The flow holds reader, or [`FlowHolds::off`] without
 /// `TAMMA_BRAIN_FLOW_HOLDS_URL`.
 fn holds_from_env() -> Result<FlowHolds, String> {
+    let enforce = var("TAMMA_BRAIN_FLOW_HOLDS_ENFORCE").is_some_and(|v| v == "1");
     let Some(url) = var("TAMMA_BRAIN_FLOW_HOLDS_URL") else {
+        if enforce {
+            return Err("TAMMA_BRAIN_FLOW_HOLDS_ENFORCE needs TAMMA_BRAIN_FLOW_HOLDS_URL".into());
+        }
         tracing::info!("flow holds: not configured");
         return Ok(FlowHolds::off());
     };
@@ -251,7 +255,6 @@ fn holds_from_env() -> Result<FlowHolds, String> {
         .ok_or("TAMMA_BRAIN_FLOW_CHANNEL is required with TAMMA_BRAIN_FLOW_HOLDS_URL")?;
     let file = var("TAMMA_BRAIN_FLOW_HOLDS_FILE")
         .ok_or("TAMMA_BRAIN_FLOW_HOLDS_FILE is required with TAMMA_BRAIN_FLOW_HOLDS_URL")?;
-    let enforce = var("TAMMA_BRAIN_FLOW_HOLDS_ENFORCE").is_some_and(|v| v == "1");
     let every = Duration::from_millis(parse_ms("TAMMA_BRAIN_FLOW_HOLDS_EVERY_MS", 60_000)?);
     tracing::info!(enforce, channel = %channel, "flow holds configured");
     Ok(FlowHolds::new(HoldsSettings {
