@@ -692,6 +692,9 @@ async fn start(
 /// the child waits for a person, no child at a step and only its state.
 fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     let m = inner.instances.lock().expect("lock");
+    // Tamma #806: a `list-parent`'s child makes the list a later stage runs
+    // a flow per target over, so it counts them (`SubFlowJson`).
+    let counts = (m[&parent].workflow_id == "list-parent").then_some(true);
     let cid = m[&parent].children[0].clone();
     let child = m[&cid].clone();
     drop(m);
@@ -738,7 +741,7 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             child_states: states,
             for_each: None,
             output: None,
-            count_targets: None,
+            count_targets: counts,
         },
     )
 }
@@ -1227,7 +1230,7 @@ async fn next(
             each_answer(inner, id, bm)
         }
         // Tamma #798: a `sub_flow` stage runs one child flow.
-        "plan" if inst.workflow_id == "subflow-parent" => {
+        "plan" if inst.workflow_id == "subflow-parent" || inst.workflow_id == "list-parent" => {
             let (cid, _) = new_instance(inner, "desktop-coding", "red");
             let bm = advance_bookmark(inner, &id, "fan");
             adopt(inner, &id, vec![cid]);
@@ -1386,6 +1389,15 @@ async fn next(
             respond(id, bm, InternalCellDecision::Complete(None))
         }
         "fan" => {
+            // Tamma #806: `targets` only where the spawn asked for them
+            // (`BrainCellBridgeService`: `unexpected_targets`).
+            if req.receipt.targets.is_some() && inst.workflow_id != "list-parent" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "unexpected_targets"})),
+                )
+                    .into_response();
+            }
             let mut got: Vec<String> = req
                 .children
                 .iter()
@@ -1580,7 +1592,9 @@ async fn respond_wait(
         }
         // Tamma #798: asking again where a `sub_flow` parent is answers
         // its spawn again, with the same child.
-        if inst.workflow_id == "subflow-parent" && inst.stage == "fan" {
+        if (inst.workflow_id == "subflow-parent" || inst.workflow_id == "list-parent")
+            && inst.stage == "fan"
+        {
             return subflow_answer(&inner, req.elsa_instance_id, inst.bookmark);
         }
         if inst.each.is_some() && inst.stage == "fan" {

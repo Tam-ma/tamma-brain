@@ -8843,6 +8843,7 @@ async fn eight_children_at_once_keep_their_ids_through_reasks_and_fan_in() {
     let run_id = uuid_of(&start.body["run_id"]);
     let engine = &t.h.state.engine;
     let mut mapped = Vec::new();
+    let mut target_of = std::collections::HashMap::new();
     for (n, (id, target, cur)) in first.iter().enumerate() {
         assert_eq!(target, &json!(format!("target-{n}")));
         let instance = engine
@@ -8855,6 +8856,7 @@ async fn eight_children_at_once_keep_their_ids_through_reasks_and_fan_in() {
         assert_eq!(uuid_of(id), engine.child_run_id(&run_id, &instance));
         assert_eq!(body["children"][n]["inputs"]["index"], json!(n.to_string()));
         assert_eq!(body["children"][n]["inputs"]["count"], json!("8"));
+        target_of.insert(instance.clone(), target.clone());
         mapped.push((instance, id.as_str().expect("id").to_string(), true));
     }
     mapped.sort();
@@ -8917,6 +8919,26 @@ async fn eight_children_at_once_keep_their_ids_through_reasks_and_fan_in() {
     let children = hit.body["children"].as_array().expect("children");
     assert_eq!(children.len(), 8);
     assert!(children.iter().all(|c| c["outcome"] == "completed"));
+    // Each proof reaches the cell as the child of its item: one child per
+    // item, each by the instance the item's target was spawned as.
+    let mut forwarded: Vec<String> = children
+        .iter()
+        .map(|c| {
+            target_of[c["elsa_instance_id"].as_str().expect("instance")]
+                .as_str()
+                .expect("target")
+                .to_string()
+        })
+        .collect();
+    forwarded.sort();
+    let mut reported: Vec<String> = items
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["id"].as_str().expect("id").to_string())
+        .collect();
+    reported.sort();
+    assert_eq!(forwarded, reported);
 }
 
 /// Tamma #806: a fan-in that says a completed child failed for another
@@ -9054,23 +9076,40 @@ async fn a_child_that_makes_the_list_counts_its_targets() {
     assert_eq!(r.body["decision"]["body"]["count_targets"], true);
     assert!(r.body["decision"]["body"].get("for_each").is_none());
 
-    let start = owner.start_v2("subflow-parent").await;
-    let mut parent = Cursor::from_start(&start);
-    let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
-    let (child_id, mut child) = child_of(&spawn);
-    let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
-    assert_eq!(kind, "complete", "{}", done.body);
-    let mut r = receipt(&[]);
-    r["child_summaries"] = json!([{"child_run_id": child_id, "outcome": "completed",
-                                   "completion_proof": done.body["run_token"]}]);
-    r["targets"] = json!(2);
-    let joined = owner
-        .next(&parent.run_token, parent.step_seq, &parent.stage, r)
-        .await;
-    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
-    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
-    assert_eq!(hit.body["receipt"]["targets"], 2);
+    // A real round of the mock cell: the spawn of a child that makes the
+    // list counts its targets, and its fan-in says how many. A child that
+    // makes no list may not (`400 unexpected_targets`, as the bridge).
+    for (flow, counts) in [("list-parent", true), ("subflow-parent", false)] {
+        let start = owner.start_v2(flow).await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let mut parent = Cursor::from_start(&start);
+        let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+        let body = &spawn.body["decision"]["body"];
+        if counts {
+            assert_eq!(body["count_targets"], true, "{flow}");
+        } else {
+            assert!(body.get("count_targets").is_none(), "{flow}");
+        }
+        let (child_id, mut child) = child_of(&spawn);
+        let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
+        assert_eq!(kind, "complete", "{}", done.body);
+        let mut r = receipt(&[]);
+        r["child_summaries"] = json!([{"child_run_id": child_id, "outcome": "completed",
+                                       "completion_proof": done.body["run_token"]}]);
+        r["targets"] = json!(2);
+        let joined = owner
+            .next(&parent.run_token, parent.step_seq, &parent.stage, r)
+            .await;
+        if counts {
+            assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+            let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+            assert_eq!(hit.body["receipt"]["targets"], 2);
+        } else {
+            assert_eq!(joined.status, StatusCode::BAD_REQUEST, "{}", joined.body);
+            assert_eq!(joined.body["message"], "bad request: unexpected_targets");
+        }
+    }
 }
 
 /// Tamma #805: the cell offers a next flow only when a root run ends, so a
@@ -9214,5 +9253,36 @@ async fn the_cells_conflict_codes_reach_the_client() {
             r.body["message"], "conflict: workflow cell rejected the step",
             "{body}"
         );
+    }
+}
+
+/// A cancel reads every cell conflict as the run having finished meanwhile
+/// (`instance_finished`): `WORKFLOW.NOT_AVAILABLE` too, and the cell's
+/// other codes.
+#[tokio::test]
+async fn a_cancel_reads_every_cell_conflict_as_finished() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    for (n, code) in [
+        "WORKFLOW.NOT_AVAILABLE",
+        "stale_bookmark",
+        "sample_future_conflict",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner =
+            t.h.client_on("tenant-cx", &format!("seat-cx-{n}"), CellPool::Desktop)
+                .await;
+        let start = owner.start_v2("single-issue-cycle").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        t.desktop[0].fail_next_with_error(409, code);
+        let r = owner
+            .post(
+                "/v1/workflows/cancel",
+                json!({"run_token": start.body["run_token"]}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{code}: {}", r.body);
+        assert_eq!(r.body["code"], "instance_finished", "{code}: {}", r.body);
     }
 }

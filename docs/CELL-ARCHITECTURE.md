@@ -370,8 +370,8 @@ client value outside them.
   `max`, is not a `400`: the stage fails as `no_targets` or `too_many_items`, which reach the
   client as an escalation's or a wait's `reason_code`.
 * The spawn answer carries `for_each` (`max` 1 to 8, `mode` `sequential` or `parallel`,
-  `on_error` `stop` or `continue`), an `output` with `local` caps only, and `count_targets`
-  when a later stage runs a flow per target over what this one lists. Each child, and each
+  `on_error` `stop` or `continue`) and an `output` with `local` caps only, never
+  `count_targets` (only the ordinary child that makes the list counts). Each child, and each
   `child_states` entry, names its `target` (`target-0` up, below `max`, one child per target).
   `child_states` lists every child of the round, ended ones too, as `ended`; the bridge builds
   both lists from the same records, so each child at a step is listed once and is `running`
@@ -412,7 +412,8 @@ cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_child
 `instance_finished` as the public codes of the same name, every other as `conflict` with the
 message `conflict: <code>`, as the cell's `400` codes do. Any other `409`, or one without a
 code, stays the generic `conflict: workflow cell rejected the step`. A cancel still reads any
-cell conflict as the run having finished (`instance_finished`).
+cell conflict, `WORKFLOW.NOT_AVAILABLE` included, as the run having finished
+(`instance_finished`).
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
 object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and

@@ -1099,6 +1099,28 @@ fn engine_11_fields_round_trip_and_refuse_unknown_values() {
     assert!(receipts.iter().any(|r| r["items"]
         .as_array()
         .is_some_and(|i| i.iter().any(|i| i["reason_code"] == "merge_conflict"))));
+    // `merge_conflict` exists only at the fan-in of a flow per target, where
+    // the cell takes exactly one child per item (`409 awaiting_children`
+    // without them): every such example carries them, a completed child for
+    // each item that succeeded or could not be merged.
+    for r in receipts.iter().filter(|r| {
+        r["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["reason_code"] == "merge_conflict"))
+    }) {
+        let items = r["items"].as_array().expect("items");
+        let children = r["child_summaries"].as_array().expect("child_summaries");
+        assert_eq!(children.len(), items.len(), "{r}");
+        let completed_items = items
+            .iter()
+            .filter(|i| i["status"] == "succeeded" || i["reason_code"] == "merge_conflict")
+            .count();
+        let completed = children
+            .iter()
+            .filter(|c| c["outcome"] == "completed")
+            .count();
+        assert_eq!(completed, completed_items, "{r}");
+    }
 
     let ended = items(&f, "active_runs")
         .iter()

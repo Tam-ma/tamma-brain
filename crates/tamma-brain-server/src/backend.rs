@@ -2823,7 +2823,7 @@ impl ElsaCellBackend {
             // the run finished meanwhile (`instance_finished`). Newer cells
             // answer with the final directive instead.
             .map_err(|e| match e {
-                CoreError::Conflict(_) => CoreError::InstanceFinished,
+                CoreError::Conflict(_) | CoreError::NotAvailable(_) => CoreError::InstanceFinished,
                 e => e,
             })?;
         // The cell answers with how the run ended: `halt (cancelled)` when this

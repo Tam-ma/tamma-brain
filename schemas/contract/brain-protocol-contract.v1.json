@@ -969,6 +969,23 @@
     {
       "status": "failed",
       "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-0",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-0"
+        },
+        {
+          "child_run_id": "child-run-part-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-1"
+        },
+        {
+          "child_run_id": "child-run-part-2",
+          "outcome": "halted",
+          "completion_proof": "v1.sample-proof-part-2"
+        }
+      ],
       "items": [
         {
           "id": "target-0",
@@ -1028,6 +1045,13 @@
     {
       "status": "failed",
       "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-3",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-3"
+        }
+      ],
       "items": [
         {
           "id": "target-3",
