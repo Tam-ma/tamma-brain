@@ -7,8 +7,8 @@
 //! to (a fan-out also starts child runs). `seq` is assigned by the store.
 
 use tamma_brain_protocol::{
-    ActionOutcome, AnsweredBy, Decision, HaltCode, NextStepRequest, RespondRequest, ResumeState,
-    RunEvent, RunOutcome, StartRunResponse,
+    ActionOutcome, Decision, HaltCode, NextStepRequest, RespondRequest, ResumeState, RunEvent,
+    RunOutcome, StartRunResponse,
 };
 
 use crate::engine::Advanced;
@@ -186,7 +186,8 @@ pub fn on_respond(
                 e.stage_id = Some(from_stage.to_string());
                 e.wait_id = wait_id;
                 e.choice = req.choice.clone();
-                e.answered_by = Some(req.answered_by.unwrap_or(AnsweredBy::User));
+                // As the client sent it: never filled in.
+                e.answered_by = req.answered_by;
                 e.reason_code = req.resume_state.map(|r| {
                     match r {
                         ResumeState::Suspended => "resume_suspended",

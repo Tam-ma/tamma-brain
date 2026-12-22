@@ -67,7 +67,7 @@
   },
   "definitions": {
     "AnsweredBy": {
-      "description": "Who answered a paused decision/approval request (recorded for audit only; workflows accept both identically).",
+      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both.",
       "type": "string",
       "enum": [
         "auto",
