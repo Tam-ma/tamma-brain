@@ -1,0 +1,48 @@
+# Only for a cell image built with BRAIN_FLOWS_TEST_STORE_KEY (run.sh adds this file
+# then): each pool's cells read the run's own signed flow store through a relay of
+# their own, on that pool's internal store network, with a relay key made for this run.
+# The relay is examples/cell_contract_store.rs of tamma-brain-lite: the Lite Worker's
+# relay code over a folder. The binary is built on the runner, so the image matches
+# its system (ubuntu-latest).
+x-relay: &relay
+  image: ubuntu:24.04
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  command: ["/relay/cell_contract_store", "serve", "--store", "/store", "--listen", "0.0.0.0:8080"]
+
+services:
+  flow-relay-desktop:
+    <<: *relay
+    networks: [store-desktop]
+    environment:
+      FLOW_RELAY_KEYS: ${FLOWS_DESKTOP_RELAY_KEY_ID:?}:${FLOWS_DESKTOP_RELAY_KEY:?}
+      BRAIN_FLOW_CHANNELS: ${FLOWS_CHANNEL:-production}
+    volumes:
+      - ${CELL_CONTRACT_RELAY_BIN:?}:/relay/cell_contract_store:ro
+      - ${CELL_CONTRACT_STORE_DIR:?}:/store:ro
+  flow-relay-saas:
+    <<: *relay
+    networks: [store-saas]
+    environment:
+      FLOW_RELAY_KEYS: ${FLOWS_SAAS_RELAY_KEY_ID:?}:${FLOWS_SAAS_RELAY_KEY:?}
+      BRAIN_FLOW_CHANNELS: ${FLOWS_CHANNEL:-production}
+    volumes:
+      - ${CELL_CONTRACT_RELAY_BIN:?}:/relay/cell_contract_store:ro
+      - ${CELL_CONTRACT_STORE_DIR:?}:/store:ro
+  desktop-cell-1:
+    depends_on:
+      flow-relay-desktop:
+        condition: service_started
+  desktop-cell-2:
+    depends_on:
+      flow-relay-desktop:
+        condition: service_started
+  saas-cell-1:
+    depends_on:
+      flow-relay-saas:
+        condition: service_started
+  saas-cell-2:
+    depends_on:
+      flow-relay-saas:
+        condition: service_started

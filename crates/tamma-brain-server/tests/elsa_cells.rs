@@ -1178,6 +1178,14 @@ async fn real_cell_contract() {
     use std::env::var;
     use tamma_brain_core::util::b64d;
 
+    // The gateway runs in this process: its warnings (why a cell answer was a
+    // 502: the status, body size, decode error kind and path, never a body)
+    // go to the test output, at the level RUST_LOG sets (run.sh).
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let directory = Arc::new(CellDirectory::default());
     let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
         .expect("cell HTTP/2 client");
@@ -1211,6 +1219,21 @@ async fn real_cell_contract() {
             CellPool::Saas => settings.saas_key = Some(key),
         }
     }
+
+    // A cell that reads its flows from a signed store (Tamma #809 and later) runs the
+    // made-up flows of tests/cell-contract/flows from the run's own store (run.sh).
+    // Two things changed for the Desktop cycle (already in the live 65fa001 image):
+    // a code task hands `implement` to `desktop-coding` children, so these runs say
+    // they are a `docs` task, which keeps the single `implement` step (and fan-out
+    // to `desktop-subtask`) they test; and a `sync` step comes after `verify`.
+    let store = var("CELL_CONTRACT_FLOW_STORE").is_ok_and(|v| v == "1");
+    let task = |labels: &[&str]| {
+        let mut i = issue();
+        let mut l: Vec<&str> = labels.to_vec();
+        l.push("docs");
+        i["labels"] = json!(l);
+        i
+    };
 
     // 1. B1: Admin auth hardening & S1/S2: Seeded editable JSON workflows across both cells.
     //    Unauthenticated calls, default admin/password, and Elsa's default all-zeros API key
@@ -1250,7 +1273,8 @@ async fn real_cell_contract() {
             .unwrap_or_else(|_| json!({}));
     assert!(
         default_login_status == 401 || default_login_body["isAuthenticated"] == json!(false),
-        "default admin/password must be rejected: status={default_login_status} body={default_login_body}"
+        "default admin/password must be rejected: status={default_login_status} body={}",
+        shown(&default_login_body)
     );
 
     let login = http
@@ -1263,7 +1287,12 @@ async fn real_cell_contract() {
     assert_eq!(login.status().as_u16(), 200);
     let login_body: Value =
         serde_json::from_slice(&login.bytes().await.expect("login bytes")).expect("login json");
-    assert_eq!(login_body["isAuthenticated"], json!(true), "{login_body}");
+    assert_eq!(
+        login_body["isAuthenticated"],
+        json!(true),
+        "{}",
+        shown(&login_body)
+    );
     let desktop_admin_jwt = login_body["accessToken"]
         .as_str()
         .expect("accessToken")
@@ -1287,22 +1316,28 @@ async fn real_cell_contract() {
             .iter()
             .find(|d| d["definitionId"] == required_id && d["isLatest"] == json!(true))
             .unwrap_or_else(|| {
-                panic!("latest seeded workflow '{required_id}' missing from {defs_body}")
+                panic!(
+                    "latest seeded workflow '{required_id}' missing from {}",
+                    shown(&defs_body)
+                )
             });
         assert_eq!(
             def["isPublished"],
             json!(true),
-            "latest seeded workflow '{required_id}' must be published: {def}"
+            "latest seeded workflow '{required_id}' must be published: {}",
+            shown(def)
         );
         assert_eq!(
             def["isReadonly"],
             json!(false),
-            "seeded workflow '{required_id}' must be editable in Studio: {def}"
+            "seeded workflow '{required_id}' must be editable in Studio: {}",
+            shown(def)
         );
         assert_eq!(
             def["materializerName"],
             json!("Json"),
-            "S1: seeded workflow '{required_id}' must be Json-materialized (not CLR): {def}"
+            "S1: seeded workflow '{required_id}' must be Json-materialized (not CLR): {}",
+            shown(def)
         );
         cell1_versions.insert(required_id, def["version"].as_i64().expect("version"));
     }
@@ -1378,19 +1413,30 @@ async fn real_cell_contract() {
     // 2. Pool capability gating: SaaS can start desktop-issue-cycle; Desktop rejects
     //    classic SaaS-only single-issue-cycle with CELL.UNSUPPORTED_IN_POOL.
     let saas_start = saas.start("desktop-issue-cycle").await;
-    assert_eq!(saas_start.status, StatusCode::OK, "{}", saas_start.body);
+    assert_eq!(
+        saas_start.status,
+        StatusCode::OK,
+        "{}",
+        shown(&saas_start.body)
+    );
     let unsupported = c.start("single-issue-cycle").await;
     assert_eq!(
-        unsupported.body["code"], "CELL.UNSUPPORTED_IN_POOL",
+        unsupported.body["code"],
+        "CELL.UNSUPPORTED_IN_POOL",
         "{}",
-        unsupported.body
+        shown(&unsupported.body)
     );
 
     // 2.5. Strict v1 backward compatibility: a v1 client (omitting protocol_version)
     //      runs the Desktop cycle unchanged (plan -> implement -> verify -> review -> complete)
     //      and NEVER receives push / open_pull_request / merge or await_human.
-    let v1_start = c.start("desktop-issue-cycle").await;
-    assert_eq!(v1_start.status, StatusCode::OK, "{}", v1_start.body);
+    let v1_start = c
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-issue-cycle", "issue": task(&["bug"])}),
+        )
+        .await;
+    assert_eq!(v1_start.status, StatusCode::OK, "{}", shown(&v1_start.body));
     assert_eq!(v1_start.body["protocol_version"], "v1");
     let mut v1_cur = Cursor::from_start(&v1_start);
     assert_eq!(v1_cur.stage, "plan");
@@ -1402,16 +1448,21 @@ async fn real_cell_contract() {
         v1_cur.step(&c, receipt(&["test_report"])).await.0,
         "execute"
     );
+    past_sync(&mut v1_cur, &c).await;
     assert_eq!(v1_cur.stage, "review");
     let (v1_end_kind, v1_end) = v1_cur.step(&c, receipt(&["review"])).await;
-    assert_eq!(v1_end_kind, "complete", "{}", v1_end.body);
+    assert_eq!(v1_end_kind, "complete", "{}", shown(&v1_end.body));
     assert_eq!(v1_end.body["protocol_version"], "v1");
+
+    // 2.6. A code task (no kind label), the common Desktop case: implement runs one
+    //      `desktop-coding` child through design -> red -> green -> refactor -> verify ->
+    //      self_review; the root takes it at fan-in and goes on to its end.
+    coding_child_case(&c).await;
 
     // 3. Full v2 Desktop cycle with fan-out, per-action outcomes (needs_approval -> respond
     //    with auto & user, {id, label} options, reason_code, client_request_id, 4000-char
     //    answer -> done / skip -> complete), and owning-seat run/stage events.
-    let mut epic = issue();
-    epic["labels"] = json!(["fanout:2"]);
+    let epic = task(&["fanout:2"]);
     let start = c
         .post(
             "/v1/workflows/start",
@@ -1422,7 +1473,7 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
     assert_eq!(start.body["protocol_version"], "v2");
     let mut root = Cursor::from_start(&start);
     assert_eq!(root.stage, "plan");
@@ -1431,7 +1482,12 @@ async fn real_cell_contract() {
     assert_eq!(wrong_pool.status, StatusCode::FORBIDDEN);
     assert_eq!(wrong_pool.body["code"], "CELL.POOL_MISMATCH");
     let evaluated = c.post("/v1/workflows/evaluate", evaluate).await;
-    assert_eq!(evaluated.status, StatusCode::OK, "{}", evaluated.body);
+    assert_eq!(
+        evaluated.status,
+        StatusCode::OK,
+        "{}",
+        shown(&evaluated.body)
+    );
 
     // Client-interrupted resume (no wait_id) re-issues the active step cleanly.
     let interrupted_resume = c
@@ -1448,7 +1504,7 @@ async fn real_cell_contract() {
         interrupted_resume.status,
         StatusCode::OK,
         "{}",
-        interrupted_resume.body
+        shown(&interrupted_resume.body)
     );
     assert_eq!(root.apply(&interrupted_resume), "execute");
     assert_eq!(root.stage, "plan");
@@ -1480,6 +1536,7 @@ async fn real_cell_contract() {
     assert_eq!(root.step(&c, join).await.0, "execute");
     assert_eq!(root.stage, "verify");
     assert_eq!(root.step(&c, receipt(&["test_report"])).await.0, "execute");
+    past_sync(&mut root, &c).await;
     assert_eq!(root.stage, "review");
     assert_eq!(root.step(&c, receipt(&["review"])).await.0, "execute");
     assert_eq!(root.stage, "push");
@@ -1489,7 +1546,7 @@ async fn real_cell_contract() {
     push_needs_approval["action_key"] = json!("push");
     push_needs_approval["action_outcome"] = json!("needs_approval");
     let (push_wait_kind, push_wait) = root.step(&c, push_needs_approval).await;
-    assert_eq!(push_wait_kind, "await_human", "{}", push_wait.body);
+    assert_eq!(push_wait_kind, "await_human", "{}", shown(&push_wait.body));
     let push_wait_body = &push_wait.body["decision"]["body"];
     let push_wait_id = push_wait_body["wait_id"]
         .as_str()
@@ -1534,7 +1591,12 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(push_resumed.status, StatusCode::OK, "{}", push_resumed.body);
+    assert_eq!(
+        push_resumed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&push_resumed.body)
+    );
     assert_eq!(root.apply(&push_resumed), "execute");
     assert_eq!(root.stage, "push");
 
@@ -1549,7 +1611,7 @@ async fn real_cell_contract() {
     pr_needs_approval["action_key"] = json!("open_pull_request");
     pr_needs_approval["action_outcome"] = json!("needs_approval");
     let (pr_wait_kind, pr_wait) = root.step(&c, pr_needs_approval).await;
-    assert_eq!(pr_wait_kind, "await_human", "{}", pr_wait.body);
+    assert_eq!(pr_wait_kind, "await_human", "{}", shown(&pr_wait.body));
     let pr_wait_id = pr_wait.body["decision"]["body"]["wait_id"]
         .as_str()
         .expect("pr wait_id")
@@ -1566,7 +1628,12 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(pr_resumed.status, StatusCode::OK, "{}", pr_resumed.body);
+    assert_eq!(
+        pr_resumed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&pr_resumed.body)
+    );
     assert_eq!(root.apply(&pr_resumed), "execute");
     assert_eq!(root.stage, "merge");
 
@@ -1581,7 +1648,12 @@ async fn real_cell_contract() {
     let events_resp = c
         .post("/v1/workflows/events", json!({"run_token": root.run_token}))
         .await;
-    assert_eq!(events_resp.status, StatusCode::OK, "{}", events_resp.body);
+    assert_eq!(
+        events_resp.status,
+        StatusCode::OK,
+        "{}",
+        shown(&events_resp.body)
+    );
     let events = events_resp.body["events"].as_array().expect("events");
     let event_kinds: Vec<&str> = events.iter().filter_map(|e| e["kind"].as_str()).collect();
     assert!(event_kinds.contains(&"run.started"), "{event_kinds:?}");
@@ -1607,12 +1679,17 @@ async fn real_cell_contract() {
             "/v1/workflows/start",
             json!({
                 "workflow_id": "desktop-issue-cycle",
-                "issue": issue(),
+                "issue": task(&["bug"]),
                 "protocol_version": "v2"
             }),
         )
         .await;
-    assert_eq!(start_denied.status, StatusCode::OK, "{}", start_denied.body);
+    assert_eq!(
+        start_denied.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_denied.body)
+    );
     let mut denied_cur = Cursor::from_start(&start_denied);
     assert_eq!(denied_cur.step(&c, receipt(&["plan"])).await.0, "execute");
     assert_eq!(denied_cur.step(&c, receipt(&["patch"])).await.0, "execute");
@@ -1620,6 +1697,8 @@ async fn real_cell_contract() {
         denied_cur.step(&c, receipt(&["test_report"])).await.0,
         "execute"
     );
+    past_sync(&mut denied_cur, &c).await;
+    assert_eq!(denied_cur.stage, "review");
     assert_eq!(denied_cur.step(&c, receipt(&["review"])).await.0, "execute");
     assert_eq!(denied_cur.stage, "push");
     let mut denied_push = receipt(&[]);
@@ -1631,15 +1710,19 @@ async fn real_cell_contract() {
     denied_merge["action_key"] = json!("merge");
     denied_merge["action_outcome"] = json!("denied");
     let (denied_kind, denied_resp) = denied_cur.step(&c, denied_merge).await;
-    assert_eq!(denied_kind, "complete", "{}", denied_resp.body);
+    assert_eq!(denied_kind, "complete", "{}", shown(&denied_resp.body));
     assert_eq!(
         denied_resp.body["decision"]["body"]["outcome"],
         "not_delivered"
     );
 
+    // 4.5. The store's own flows: engines 9, 10 and 11, and a flow switched off.
+    if store {
+        store_flow_cases(&c).await;
+    }
+
     // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
-    let mut timed = issue();
-    timed["labels"] = json!(["plan-approval", "wait-timeout:2"]);
+    let timed = task(&["plan-approval", "wait-timeout:2"]);
     let start_timed = c
         .post(
             "/v1/workflows/start",
@@ -1650,10 +1733,15 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(start_timed.status, StatusCode::OK, "{}", start_timed.body);
+    assert_eq!(
+        start_timed.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_timed.body)
+    );
     let mut timed_cur = Cursor::from_start(&start_timed);
     let (plan_wait_kind, plan_wait) = timed_cur.step(&c, receipt(&["plan"])).await;
-    assert_eq!(plan_wait_kind, "await_human", "{}", plan_wait.body);
+    assert_eq!(plan_wait_kind, "await_human", "{}", shown(&plan_wait.body));
     let plan_wait_id = plan_wait.body["decision"]["body"]["wait_id"]
         .as_str()
         .expect("plan wait_id")
@@ -1669,7 +1757,7 @@ async fn real_cell_contract() {
                 json!({"run_token": timed_cur.run_token}),
             )
             .await;
-        assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+        assert_eq!(poll.status, StatusCode::OK, "{}", shown(&poll.body));
         let kinds: Vec<&str> = poll.body["events"]
             .as_array()
             .expect("poll events")
@@ -1698,12 +1786,18 @@ async fn real_cell_contract() {
             }),
         )
         .await;
-    assert_eq!(late_respond.status, StatusCode::OK, "{}", late_respond.body);
+    assert_eq!(
+        late_respond.status,
+        StatusCode::OK,
+        "{}",
+        shown(&late_respond.body)
+    );
     assert_eq!(late_respond.body["decision"]["kind"], "halt");
     assert_eq!(
-        late_respond.body["decision"]["body"]["code"], "wait_expired",
+        late_respond.body["decision"]["body"]["code"],
+        "wait_expired",
         "{}",
-        late_respond.body
+        shown(&late_respond.body)
     );
     let expired_events = c
         .post(
@@ -1715,7 +1809,7 @@ async fn real_cell_contract() {
         expired_events.status,
         StatusCode::OK,
         "{}",
-        expired_events.body
+        shown(&expired_events.body)
     );
     let expired_kinds: Vec<&str> = expired_events.body["events"]
         .as_array()
@@ -1743,8 +1837,7 @@ async fn real_cell_contract() {
     // 6. S7 (restart durability): Start a wait-timeout:8 run, restart desktop-cell-1 while the
     //    timer is pending, and verify the timer STILL fires autonomously after the restart!
     if let Ok(compose_project) = var("CELL_CONTRACT_COMPOSE_PROJECT") {
-        let mut restart_issue = issue();
-        restart_issue["labels"] = json!(["plan-approval", "wait-timeout:8"]);
+        let restart_issue = task(&["plan-approval", "wait-timeout:8"]);
         let start_restart = c
             .post(
                 "/v1/workflows/start",
@@ -1759,11 +1852,11 @@ async fn real_cell_contract() {
             start_restart.status,
             StatusCode::OK,
             "{}",
-            start_restart.body
+            shown(&start_restart.body)
         );
         let mut restart_cur = Cursor::from_start(&start_restart);
         let (rw_kind, rw_resp) = restart_cur.step(&c, receipt(&["plan"])).await;
-        assert_eq!(rw_kind, "await_human", "{}", rw_resp.body);
+        assert_eq!(rw_kind, "await_human", "{}", shown(&rw_resp.body));
         let rw_id = rw_resp.body["decision"]["body"]["wait_id"]
             .as_str()
             .expect("restart wait_id")
@@ -1775,17 +1868,7 @@ async fn real_cell_contract() {
             .expect("workspace root");
         let status = std::process::Command::new("docker")
             .current_dir(repo_root)
-            .args([
-                "compose",
-                "-p",
-                &compose_project,
-                "-f",
-                "deploy/docker-compose.cells.yml",
-                "-f",
-                "tests/cell-contract/compose.yml",
-                "restart",
-                "desktop-cell-1",
-            ])
+            .args(compose_args(&compose_project, "desktop-cell-1"))
             .status()
             .expect("docker compose restart desktop-cell-1");
         assert!(
@@ -1836,10 +1919,15 @@ async fn real_cell_contract() {
             ) && transient < MAX_TRANSIENT
             {
                 transient += 1;
+                // The gateway's warning just above says why.
+                eprintln!(
+                    "S7: events poll {transient}/{MAX_TRANSIENT} after the restart: {} {}",
+                    poll.status, poll.body["code"]
+                );
                 continue;
             }
             polls += 1;
-            assert_eq!(poll.status, StatusCode::OK, "{}", poll.body);
+            assert_eq!(poll.status, StatusCode::OK, "{}", shown(&poll.body));
             let kinds: Vec<&str> = poll.body["events"]
                 .as_array()
                 .expect("post-restart poll events")
@@ -1871,7 +1959,7 @@ async fn real_cell_contract() {
             late_after_restart.status,
             StatusCode::OK,
             "{}",
-            late_after_restart.body
+            shown(&late_after_restart.body)
         );
         assert_eq!(late_after_restart.body["decision"]["kind"], "halt");
         assert_eq!(
@@ -1885,8 +1973,7 @@ async fn real_cell_contract() {
         //    The shared PostgreSQL advisory lock `workflow-instance:{id}` must produce a single
         //    consistent winner with zero duplicate ledger events.
         if let Some(ref peer_desktop) = desktop_2_url {
-            let mut race_issue = issue();
-            race_issue["labels"] = json!(["plan-approval", "wait-timeout:6"]);
+            let race_issue = task(&["plan-approval", "wait-timeout:6"]);
             let start_race = c
                 .post(
                     "/v1/workflows/start",
@@ -1897,10 +1984,15 @@ async fn real_cell_contract() {
                     }),
                 )
                 .await;
-            assert_eq!(start_race.status, StatusCode::OK, "{}", start_race.body);
+            assert_eq!(
+                start_race.status,
+                StatusCode::OK,
+                "{}",
+                shown(&start_race.body)
+            );
             let mut race_cur = Cursor::from_start(&start_race);
             let (race_kind, race_wait) = race_cur.step(&c, receipt(&["plan"])).await;
-            assert_eq!(race_kind, "await_human", "{}", race_wait.body);
+            assert_eq!(race_kind, "await_human", "{}", shown(&race_wait.body));
             let race_wait_id = race_wait.body["decision"]["body"]["wait_id"]
                 .as_str()
                 .expect("race wait_id")
@@ -1911,17 +2003,7 @@ async fn real_cell_contract() {
             // and races desktop-cell-1's already-scheduled timer + /respond!
             let status2 = std::process::Command::new("docker")
                 .current_dir(repo_root)
-                .args([
-                    "compose",
-                    "-p",
-                    &compose_project,
-                    "-f",
-                    "deploy/docker-compose.cells.yml",
-                    "-f",
-                    "tests/cell-contract/compose.yml",
-                    "restart",
-                    "desktop-cell-2",
-                ])
+                .args(compose_args(&compose_project, "desktop-cell-2"))
                 .status()
                 .expect("docker compose restart desktop-cell-2");
             assert!(
@@ -1945,14 +2027,19 @@ async fn real_cell_contract() {
                     }),
                 )
                 .await;
-            assert_eq!(race_resp.status, StatusCode::OK, "{}", race_resp.body);
+            assert_eq!(
+                race_resp.status,
+                StatusCode::OK,
+                "{}",
+                shown(&race_resp.body)
+            );
             let race_decision = race_resp.body["decision"]["kind"]
                 .as_str()
                 .expect("race decision kind");
             assert!(
                 race_decision == "execute" || race_decision == "halt",
                 "unexpected two-cell race outcome: {}",
-                race_resp.body
+                shown(&race_resp.body)
             );
 
             // Allow any losing timer on either cell to finish attempting its post-lock check.
@@ -1965,7 +2052,12 @@ async fn real_cell_contract() {
                     json!({"run_token": race_resp.body["run_token"]}),
                 )
                 .await;
-            assert_eq!(race_events.status, StatusCode::OK, "{}", race_events.body);
+            assert_eq!(
+                race_events.status,
+                StatusCode::OK,
+                "{}",
+                shown(&race_events.body)
+            );
             let race_kinds: Vec<&str> = race_events.body["events"]
                 .as_array()
                 .expect("race events")
@@ -1993,6 +2085,922 @@ async fn real_cell_contract() {
             }
         }
     }
+}
+
+/// `docker compose … restart <service>` with the compose files run.sh used.
+fn compose_args(project: &str, service: &str) -> Vec<String> {
+    let files = std::env::var("CELL_CONTRACT_COMPOSE_FILES").unwrap_or_else(|_| {
+        "deploy/docker-compose.cells.yml:tests/cell-contract/compose.yml".into()
+    });
+    let mut args = vec!["compose".to_string(), "-p".into(), project.into()];
+    for f in files.split(':').filter(|f| !f.is_empty()) {
+        args.extend(["-f".to_string(), f.to_string()]);
+    }
+    args.extend(["restart".to_string(), service.to_string()]);
+    args
+}
+
+/// The Desktop cycle's `sync` step after the root's `verify` (Tamma #610; both
+/// pinned cells have it): the branch is up to date, nothing changed.
+async fn past_sync(cur: &mut Cursor, c: &Client<'_>) {
+    assert_eq!(
+        cur.stage, "sync",
+        "the root's verify must be followed by sync"
+    );
+    let synced =
+        json!({"status": "succeeded", "documents": [], "action_outcome": "done", "changed": false});
+    let (kind, r) = cur.step(c, synced).await;
+    assert_eq!(kind, "execute", "{}", shown(&r.body));
+}
+
+/// `receipt` for a catalog flow's AI stage: its `executed_role` is the role
+/// the step asked for (the cell escalates `role_mismatch` otherwise).
+fn as_role(mut receipt: Value, directive: &Value) -> Value {
+    let role = &directive["role"];
+    assert!(role.is_string(), "no role in {}", shown(directive));
+    receipt["executed_role"] = role.clone();
+    receipt
+}
+
+/// A `desktop-coding` receipt for `stage`: every checklist item of the stage done,
+/// with evidence, and the stage's own outputs (Tamma `DesktopCodingPolicy`:
+/// `RequiredChecks`, `JudgeRed`, the red-test hash kept from red on).
+fn coding_receipt(stage: &str) -> Value {
+    const RED_TESTS: &str = "7e57000000000000000000000000000000000000000000000000000000000001";
+    let checks: &[&str] = match stage {
+        "design" => &[
+            "conventions",
+            "error_handling",
+            "logging",
+            "observability",
+            "data",
+        ],
+        "red" => &[
+            "acceptance",
+            "edge_cases",
+            "invalid_input",
+            "failure_paths",
+            "logs_traces",
+        ],
+        "green" => &["red_tests_pass", "design_followed"],
+        "refactor" => &["behaviour_kept"],
+        "verify" => &["build", "tests", "lint", "run", "logs", "traces", "data"],
+        "self_review" => &[
+            "error_handling",
+            "logging",
+            "traces",
+            "data",
+            "tests",
+            "docs",
+            "config",
+        ],
+        other => panic!("no desktop-coding stage {other}"),
+    };
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": format!("ran the project's command for {id}: ok")}))
+        .collect();
+    let mut r = receipt(match stage {
+        "design" => &["plan"],
+        "red" => &["test_report"],
+        "self_review" => &["summary", "test_report"],
+        _ => &[],
+    });
+    let obj = r.as_object_mut().expect("receipt object");
+    for key in ["tests_passed", "lint_passed", "review_approved"] {
+        obj.remove(key);
+    }
+    let mut coding = json!({"checks": checks});
+    match stage {
+        "red" => {
+            obj.insert("tests_passed".into(), json!(false));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["tests_written"] = json!(3);
+            coding["tests_failed"] = json!(3);
+            coding["fail_reason"] = json!("assertion");
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "green" | "refactor" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "verify" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("lint_passed".into(), json!(true));
+        }
+        "self_review" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("review_approved".into(), json!(true));
+        }
+        _ => {}
+    }
+    obj.insert("coding".into(), coding);
+    r
+}
+
+/// A v1 code task on the Desktop cycle: after plan, one `desktop-coding` child,
+/// walked to its end with its own receipts, then reported at fan-in; the root
+/// goes on through verify, sync and review to `complete`.
+async fn coding_child_case(c: &Client<'_>) {
+    let mut code_task = issue();
+    code_task["labels"] = json!([]);
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-issue-cycle", "issue": code_task}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut root = Cursor::from_start(&start);
+    assert_eq!(root.stage, "plan");
+    let (kind, spawn) = root.step(c, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
+    let body = &spawn.body["decision"]["body"];
+    assert_eq!(body["stage_id"], "implement", "{}", shown(body));
+    let children = body["children"].as_array().expect("spawned children");
+    assert_eq!(children.len(), 1, "{}", shown(body));
+    let child = &children[0];
+    assert_eq!(child["workflow_id"], "desktop-coding", "{}", shown(child));
+    let mut cur = Cursor {
+        run_token: child["child_run_token"].clone(),
+        step_seq: child["directive"]["step_seq"]
+            .as_u64()
+            .expect("child sequence"),
+        stage: child["directive"]["stage_id"]
+            .as_str()
+            .expect("child stage")
+            .into(),
+    };
+    let stages = [
+        "design",
+        "red",
+        "green",
+        "refactor",
+        "verify",
+        "self_review",
+    ];
+    for (i, stage) in stages.iter().enumerate() {
+        assert_eq!(cur.stage, *stage, "desktop-coding child");
+        let (kind, r) = cur.step(c, coding_receipt(stage)).await;
+        let want = if i + 1 == stages.len() {
+            "complete"
+        } else {
+            "execute"
+        };
+        assert_eq!(kind, want, "after {stage}: {}", shown(&r.body));
+    }
+    let mut join = receipt(&[]);
+    join["child_summaries"] = json!([{
+        "child_run_id": child["child_run_id"],
+        "outcome": "completed",
+        "completion_proof": cur.run_token,
+    }]);
+    let (kind, r) = root.step(c, join).await;
+    assert_eq!(kind, "execute", "{}", shown(&r.body));
+    assert_eq!(root.stage, "verify");
+    assert_eq!(root.step(c, receipt(&["test_report"])).await.0, "execute");
+    past_sync(&mut root, c).await;
+    assert_eq!(root.stage, "review");
+    let (kind, end) = root.step(c, receipt(&["review"])).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// Start `workflow` as a v2 client that declares `capabilities`.
+async fn start_declaring(c: &Client<'_>, workflow: &str, capabilities: &str) -> Resp {
+    c.post_with_headers(
+        "/v1/workflows/start",
+        json!({"workflow_id": workflow, "issue": issue(), "protocol_version": "v2"}),
+        &[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            capabilities,
+        )],
+    )
+    .await
+}
+
+/// The workflow (and flow) ids of the seat's active runs on the Desktop pool.
+async fn active_workflows(c: &Client<'_>) -> Vec<String> {
+    let active = c.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", shown(&active.body));
+    let runs = active.body["runs"].as_array().expect("runs");
+    runs.iter()
+        .flat_map(|r| [&r["workflow_id"], &r["flow_id"]])
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The real-cell cases of the made-up flows in tests/cell-contract/flows, which
+/// the cell reads from the run's own signed store. The catalog ids are the cell's
+/// own (only those start as roots); the flows behind them are made up.
+async fn store_flow_cases(c: &Client<'_>) {
+    const BASE: &str = "optional_max_turns, for_each";
+
+    // A flow switched off in the index ("enabled": false) cannot be started, and
+    // the refusal starts nothing: no run id, no token, no step, and the seat's
+    // active runs list no `research` run.
+    let off = start_declaring(c, "research", BASE).await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", shown(&off.body));
+    assert_eq!(
+        off.body["code"],
+        "WORKFLOW.NOT_AVAILABLE",
+        "{}",
+        shown(&off.body)
+    );
+    for key in [
+        "run_id",
+        "run_token",
+        "instance_id",
+        "elsa_instance_id",
+        "directive",
+        "decision",
+    ] {
+        assert!(off.body.get(key).is_none(), "{key} in {}", shown(&off.body));
+    }
+    let active = active_workflows(c).await;
+    assert!(!active.contains(&"research".to_string()), "{active:?}");
+
+    // Engine 9: a step with two calls after the model's turn, and a receipt
+    // that says how each went. Without `calls_and_fill` no run is made.
+    let old = start_declaring(c, "plan", BASE).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    let calls = start_declaring(c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
+    assert_eq!(calls.status, StatusCode::OK, "{}", shown(&calls.body));
+    // The on-flow half of the off-flow proof: an enabled flow of the same signed
+    // store starts (200) in the same run, and the active list shows it, so the
+    // list check above would have seen a `research` run had one started.
+    assert!(
+        calls.body["run_token"].is_string(),
+        "{}",
+        shown(&calls.body)
+    );
+    let active = active_workflows(c).await;
+    assert!(active.contains(&"plan".to_string()), "{active:?}");
+    assert!(!active.contains(&"research".to_string()), "{active:?}");
+    let step = &calls.body["directive"];
+    assert_eq!(step["stage_id"], "tidy", "{}", shown(step));
+    assert_eq!(step["after_calls"], 2, "{}", shown(step));
+    let exact = step["exact_calls"].as_array().expect("exact_calls");
+    assert_eq!(exact.len(), 3, "{}", shown(step));
+    assert_eq!(exact[1]["type"], "verify_gate", "{}", shown(step));
+    assert_eq!(
+        exact[1]["required_checks"],
+        json!(["tests", "lint"]),
+        "{}",
+        shown(step)
+    );
+    assert_eq!(exact[2]["type"], "git_action", "{}", shown(step));
+    assert_eq!(exact[2]["action_key"], "commit", "{}", shown(step));
+    let mut cur = Cursor::from_start(&calls);
+    let (kind, end) = cur.step(c, plan_tidy_done(step)).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+
+    // Engine 10: a panel of three seats that passes by majority.
+    let old = start_declaring(c, "spec", BASE).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    let seats = start_declaring(c, "spec", "optional_max_turns, for_each, seats").await;
+    assert_eq!(seats.status, StatusCode::OK, "{}", shown(&seats.body));
+    let mut cur = Cursor::from_start(&seats);
+    assert_eq!(cur.stage, "draft");
+    let (kind, vote) = cur
+        .step(c, as_role(receipt(&[]), &seats.body["directive"]))
+        .await;
+    assert_eq!(kind, "execute", "{}", shown(&vote.body));
+    let body = &vote.body["decision"]["body"];
+    assert_eq!(body["stage_id"], "vote", "{}", shown(body));
+    assert_eq!(
+        body["seats"],
+        json!(["tester", "devops", "sre"]),
+        "{}",
+        shown(body)
+    );
+    assert_eq!(body["pass"], "majority", "{}", shown(body));
+    let mut voted = as_role(receipt(&[]), body);
+    voted["result"] = json!("approved");
+    voted["votes"] = json!({"approved": 2, "rejected": 1, "undecided": 0});
+    let (kind, end) = cur.step(c, voted).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+
+    // Engine 11: the first step lists two targets; the next stage runs one child
+    // flow per target, in parallel, and the report on them ends the run.
+    let old = start_declaring(c, "split-work", BASE).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    let each = start_declaring(
+        c,
+        "split-work",
+        "optional_max_turns, for_each, for_each_flows",
+    )
+    .await;
+    assert_eq!(each.status, StatusCode::OK, "{}", shown(&each.body));
+    let mut parent = Cursor::from_start(&each);
+    assert_eq!(parent.stage, "list");
+    assert_eq!(
+        each.body["directive"]["count_targets"],
+        true,
+        "{}",
+        shown(&each.body)
+    );
+    let mut listed = as_role(receipt(&[]), &each.body["directive"]);
+    listed["targets"] = json!(2);
+    let (kind, spawn) = parent.step(c, listed).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
+    let body = &spawn.body["decision"]["body"];
+    assert_eq!(body["for_each"]["mode"], "parallel", "{}", shown(body));
+    let children = children_of(&spawn);
+    assert_eq!(children.len(), 2, "{}", shown(body));
+    let mut proofs = Vec::new();
+    let mut targets = Vec::new();
+    for (n, (id, target, mut child)) in children.into_iter().enumerate() {
+        assert_eq!(target, json!(format!("target-{n}")), "{}", shown(body));
+        assert_eq!(child.stage, "part");
+        let directive = &body["children"][n]["directive"];
+        let (kind, end) = child.step(c, as_role(receipt(&[]), directive)).await;
+        assert_eq!(kind, "complete", "{}", shown(&end.body));
+        proofs.push((id, end.body["run_token"].clone()));
+        targets.push(target);
+    }
+    let report = fan_in_items(
+        c,
+        &parent,
+        &proofs,
+        succeeded(&targets.iter().collect::<Vec<_>>()),
+    )
+    .await;
+    assert_eq!(parent.apply(&report), "complete", "{}", shown(&report.body));
+}
+
+/// The four compose cells, by service name and the environment variable of
+/// their URL (run.sh pins each to its own port, so a swap keeps them).
+const CONTRACT_CELLS: [(&str, &str); 4] = [
+    ("desktop-cell-1", "DESKTOP_CELL_URL"),
+    ("desktop-cell-2", "DESKTOP_CELL_2_URL"),
+    ("saas-cell-1", "SAAS_CELL_URL"),
+    ("saas-cell-2", "SAAS_CELL_2_URL"),
+];
+
+/// The flow store settings a cell gets from run.sh; production gives a cell
+/// that has its flows built in none of them.
+const RELAY_ENV: [&str; 6] = [
+    "FLOWS_DESKTOP_RELAY_URL",
+    "FLOWS_DESKTOP_RELAY_KEY_ID",
+    "FLOWS_DESKTOP_RELAY_KEY",
+    "FLOWS_SAAS_RELAY_URL",
+    "FLOWS_SAAS_RELAY_KEY_ID",
+    "FLOWS_SAAS_RELAY_KEY",
+];
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+/// `docker compose` on the contract project with `files` (`:`-separated).
+fn compose(files: &str) -> std::process::Command {
+    let project = std::env::var("CELL_CONTRACT_COMPOSE_PROJECT").expect("compose project");
+    let mut cmd = std::process::Command::new("docker");
+    cmd.current_dir(repo_root())
+        .args(["compose", "-p", &project]);
+    for f in files.split(':').filter(|f| !f.is_empty()) {
+        cmd.args(["-f", f]);
+    }
+    cmd
+}
+
+/// Recreate the four cells on `image`, on the same database volumes, with the
+/// flow store settings or without them, and wait until compose sees them healthy.
+fn swap_cells(check: &str, label: &str, image: &str, files: &str, store: bool) {
+    eprintln!(">>> {check}: swapping the four cells to {label} ({image})");
+    let mut up = compose(files);
+    up.args([
+        "up",
+        "-d",
+        "--no-deps",
+        "--force-recreate",
+        "--wait",
+        "--wait-timeout",
+        "180",
+    ])
+    .args(CONTRACT_CELLS.map(|(svc, _)| svc))
+    .env("TAMMA_ELSA_SERVER_IMAGE", image);
+    if !store {
+        for k in RELAY_ENV {
+            up.env_remove(k);
+        }
+    }
+    let out = up.output().expect("docker compose up");
+    assert!(
+        out.status.success(),
+        "the cells did not come up on {label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (svc, _) in CONTRACT_CELLS {
+        let id = compose(files)
+            .args(["ps", "-q", svc])
+            .output()
+            .expect("docker compose ps");
+        let id = String::from_utf8_lossy(&id.stdout).trim().to_string();
+        let image = std::process::Command::new("docker")
+            .args(["inspect", "--format", "{{.Config.Image}} {{.Image}}", &id])
+            .output()
+            .expect("docker inspect");
+        eprintln!(
+            ">>> {check}: {svc} on {label} runs {}",
+            String::from_utf8_lossy(&image.stdout).trim()
+        );
+    }
+}
+
+/// Every cell answers its health route 200: ready, its definitions seeded.
+async fn all_cells_ready(check: &str, http: &reqwest::Client, label: &str) {
+    for (svc, url_env) in CONTRACT_CELLS {
+        let url = std::env::var(url_env).expect("cell URL");
+        let mut last = String::from("no answer");
+        let mut ready = false;
+        for _ in 0..120 {
+            match http
+                .get(format!("{url}/internal/brain/v1/health"))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().as_u16() == 200 => {
+                    ready = true;
+                    break;
+                }
+                Ok(r) => last = format!("HTTP {}", r.status().as_u16()),
+                Err(e) => last = format!("{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(ready, "{svc} is not ready on {label}: {last}");
+        eprintln!(">>> {check}: {svc} ready on {label}");
+    }
+}
+
+/// A gateway call right after a swap may meet a connection to the old
+/// container: a 502 or 503 is tried again, at most 20 times in 10 s, each one
+/// printed. Anything else, or a 5xx that persists, is the answer.
+async fn after_swap<F, Fut>(check: &str, what: &str, call: F) -> Resp
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Resp>,
+{
+    let mut tries = 0;
+    loop {
+        let r = call().await;
+        let transient = matches!(r.status.as_u16(), 502 | 503);
+        if !transient || tries == 20 {
+            return r;
+        }
+        tries += 1;
+        eprintln!(
+            ">>> {check}: {what}: transient HTTP {} {}, trying again",
+            r.status.as_u16(),
+            r.body["code"]
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The receipt for a stage of the Desktop cycle with a `docs` task.
+fn cycle_receipt(stage: &str) -> Value {
+    match stage {
+        "plan" => receipt(&["plan"]),
+        "implement" => receipt(&["patch"]),
+        "verify" => receipt(&["test_report"]),
+        "review" => receipt(&["review"]),
+        _ => receipt(&[]),
+    }
+}
+
+/// Every cell has logged the store index it took (after a swap: the new
+/// containers' logs only).
+async fn store_in_use(check: &str, files: &str) {
+    for (svc, _) in CONTRACT_CELLS {
+        let mut in_use = false;
+        for _ in 0..60 {
+            let log = compose(files)
+                .args(["logs", "--no-color", svc])
+                .output()
+                .expect("docker compose logs");
+            let log = String::from_utf8_lossy(&log.stdout).into_owned();
+            if log
+                .lines()
+                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
+            {
+                in_use = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(in_use, "{svc} took no store index");
+        eprintln!(">>> {check}: {svc} has the store index in use");
+    }
+}
+
+/// The test's own gateway (as real_cell_contract builds it) on the compose
+/// cells, and the HTTP client for their health routes.
+fn contract_gateway() -> (Harness, reqwest::Client) {
+    use std::env::var;
+    use tamma_brain_core::util::b64d;
+    let directory = Arc::new(CellDirectory::default());
+    let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
+        .expect("cell HTTP/2 client");
+    let mut settings = ElsaCellSettings::new(http.clone());
+    for (pool, url_env, key_env) in [
+        (CellPool::Desktop, "DESKTOP_CELL_URL", "CELL_KEY_DESKTOP"),
+        (CellPool::Saas, "SAAS_CELL_URL", "CELL_KEY_SAAS"),
+    ] {
+        directory
+            .register_cell(&AdminRegisterCellRequest {
+                pool,
+                cell_id: format!("{}-cell-1", pool.as_str()),
+                base_url: var(url_env).expect("cell URL"),
+                region: "local".into(),
+                weight: 100,
+                max_tenants: 0,
+            })
+            .expect("register cell");
+        let key = CellServiceKey::new(
+            &b64d(&var(key_env).expect("pool key environment")).expect("base64url pool key"),
+        )
+        .expect("valid pool key");
+        match pool {
+            CellPool::Desktop => settings.desktop_key = Some(key),
+            CellPool::Saas => settings.saas_key = Some(key),
+        }
+    }
+    let h = Harness::with(Options {
+        live_clock: true,
+        cell_settings: Some(settings),
+        cells: directory,
+        ..Options::default()
+    });
+    (h, http)
+}
+
+/// A start of the Desktop cycle for a made-up `docs` task with `labels`.
+fn made_up_cycle(title: &str, labels: &[&str]) -> Value {
+    let mut i = issue();
+    i["title"] = json!(title);
+    let mut l = vec!["docs"];
+    l.extend_from_slice(labels);
+    i["labels"] = json!(l);
+    json!({"workflow_id": "desktop-issue-cycle", "issue": i, "protocol_version": "v2"})
+}
+
+const RB: &str = "Rollback check";
+const UP: &str = "Upgrade check";
+
+/// Paused runs across the upgrade (run.sh, engine 12 entry, before
+/// real_cell_contract): on the cells in production before the switch (the S1
+/// baseline image, as production runs them), (a) a run paused at a person's
+/// plan approval and (b) a run paused at a client step; the new cells then
+/// take their place on the same databases, and the answer to (a) and the
+/// receipt of (b) must carry both on.
+#[tokio::test]
+#[ignore = "requires the compose cells on the S1 baseline image (run.sh)"]
+async fn real_cell_upgrade() {
+    use std::env::var;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
+    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let (h, http) = contract_gateway();
+    let c = h.client_on("upgrade", "seat", CellPool::Desktop).await;
+    all_cells_ready(UP, &http, "the baseline cells").await;
+
+    // (a) Paused at a person's plan approval (no wait timeout: it waits).
+    let start_a = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle("Upgrade check: paused at plan approval", &["plan-approval"]),
+        )
+        .await;
+    assert_eq!(start_a.status, StatusCode::OK, "{}", shown(&start_a.body));
+    let mut a = Cursor::from_start(&start_a);
+    let (kind, wait) = a.step(&c, cycle_receipt(&a.stage.clone())).await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_string();
+    eprintln!(">>> {UP}: run (a) paused at a human wait ({wait_id}) on the baseline cells");
+
+    // (b) Paused at a client step.
+    let start_b = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle("Upgrade check: paused at a client step", &[]),
+        )
+        .await;
+    assert_eq!(start_b.status, StatusCode::OK, "{}", shown(&start_b.body));
+    let mut b = Cursor::from_start(&start_b);
+    eprintln!(
+        ">>> {UP}: run (b) paused at a client step (stage '{}') on the baseline cells",
+        b.stage
+    );
+
+    // The new cells, with their store, on the same databases.
+    swap_cells(UP, "the new cells", &forward_image, &forward_files, true);
+    all_cells_ready(UP, &http, "the new cells").await;
+    store_in_use(UP, &forward_files).await;
+
+    let answered = after_swap(UP, "the answer to (a)", || {
+        c.post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": a.run_token,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "answered_by": "user"
+            }),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> {UP}: the answer to (a) on the new cells: HTTP {}, code {}, decision {}",
+        answered.status.as_u16(),
+        answered.body["code"],
+        answered.body["decision"]["kind"]
+    );
+    assert_eq!(
+        answered.status,
+        StatusCode::OK,
+        "the new cells did not take (a) on: {}",
+        shown(&answered.body)
+    );
+    let kind = a.apply(&answered);
+    assert_eq!(kind, "execute", "{}", shown(&answered.body));
+    eprintln!(">>> {UP}: (a) went on to stage '{}'", a.stage);
+
+    let receipted = after_swap(UP, "the receipt of (b)", || {
+        c.next(&b.run_token, b.step_seq, &b.stage, cycle_receipt(&b.stage))
+    })
+    .await;
+    eprintln!(
+        ">>> {UP}: the receipt of (b) on the new cells: HTTP {}, code {}, decision {}",
+        receipted.status.as_u16(),
+        receipted.body["code"],
+        receipted.body["decision"]["kind"]
+    );
+    assert_eq!(
+        receipted.status,
+        StatusCode::OK,
+        "the new cells did not take (b) on: {}",
+        shown(&receipted.body)
+    );
+    let kind = b.apply(&receipted);
+    assert_eq!(kind, "execute", "{}", shown(&receipted.body));
+    eprintln!(">>> {UP}: (b) went on to stage '{}'", b.stage);
+}
+
+/// The receipt that ends the store's `plan` at `tidy`: the role the step asked
+/// for, and both calls after the model's turn done.
+fn plan_tidy_done(directive: &Value) -> Value {
+    let mut done = as_role(receipt(&[]), directive);
+    done["calls"] = json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]);
+    done
+}
+
+/// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
+/// cells in production before the switch (ROLLBACK image) start on the databases
+/// the new cells have used, start and step a new run, and answer a run the new
+/// cells left at a client step without a 5xx; the new cells then take that run
+/// on again as if nothing had happened. A second left run needs a newer engine
+/// than the rollback cells have (the store's engine-9 `plan`): they refuse it
+/// with the cell's `409 needs_newer_cell` and leave it, and the new cells then
+/// carry it to its end.
+
+#[tokio::test]
+#[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
+async fn real_cell_rollback() {
+    use std::env::var;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let rollback_image = var("CELL_CONTRACT_ROLLBACK_IMAGE").expect("rollback image");
+    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
+    let rollback_files =
+        var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("rollback compose files");
+    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let (h, http) = contract_gateway();
+    let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
+    let made_up = |title: &str| made_up_cycle(title, &[]);
+
+    // 1. On the new cells: a run left at its first client step.
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            made_up("Rollback check: a run left at its first step"),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut left = Cursor::from_start(&start);
+    assert_eq!(left.stage, "plan", "{}", shown(&start.body));
+    eprintln!(
+        ">>> Rollback check: a run left on the new cells at stage '{}', step {}",
+        left.stage, left.step_seq
+    );
+
+    // 1b. On the new cells: a run of the store's engine-9 `plan` left at `tidy`.
+    let newer = start_declaring(&c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
+    assert_eq!(newer.status, StatusCode::OK, "{}", shown(&newer.body));
+    let newer_step = newer.body["directive"].clone();
+    assert_eq!(newer_step["stage_id"], "tidy", "{}", shown(&newer_step));
+    let mut engine9 = Cursor::from_start(&newer);
+    eprintln!(
+        ">>> Rollback check: an engine-9 run (store flow 'plan') left on the new cells at stage '{}', step {}",
+        engine9.stage, engine9.step_seq
+    );
+
+    // 2. Back: the old cells on the same databases, as production runs them.
+    swap_cells(
+        RB,
+        "the rollback cells",
+        &rollback_image,
+        &rollback_files,
+        false,
+    );
+    all_cells_ready(RB, &http, "the rollback cells").await;
+
+    let fresh = after_swap(RB, "a new run on the rollback cells", || {
+        c.post(
+            "/v1/workflows/start",
+            made_up("Rollback check: a new run on the rollback cells"),
+        )
+    })
+    .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", shown(&fresh.body));
+    let mut fresh_cur = Cursor::from_start(&fresh);
+    let stepped = after_swap(RB, "its first step", || {
+        c.next(
+            &fresh_cur.run_token,
+            fresh_cur.step_seq,
+            &fresh_cur.stage,
+            cycle_receipt(&fresh_cur.stage),
+        )
+    })
+    .await;
+    let kind = fresh_cur.apply(&stepped);
+    assert_eq!(kind, "execute", "{}", shown(&stepped.body));
+    eprintln!(
+        ">>> Rollback check: a new run on the rollback cells started and moved to stage '{}'",
+        fresh_cur.stage
+    );
+
+    let old = after_swap(RB, "the left run on the rollback cells", || {
+        c.next(
+            &left.run_token,
+            left.step_seq,
+            &left.stage,
+            cycle_receipt(&left.stage),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the left run, stepped on the rollback cells: HTTP {}, code {}, decision {}",
+        old.status.as_u16(),
+        old.body["code"],
+        old.body["decision"]["kind"]
+    );
+    assert!(
+        old.status.as_u16() < 500,
+        "the rollback cells answered the left run with a server error: {}",
+        shown(&old.body)
+    );
+    if old.status == StatusCode::OK {
+        let kind = left.apply(&old);
+        eprintln!(
+            ">>> Rollback check: the rollback cells took the left run on: {kind} at stage '{}'",
+            left.stage
+        );
+    }
+
+    // The engine-9 run is beyond the rollback cells: they refuse it with the
+    // cell's own conflict code, passed on by the gateway, and leave it as it is.
+    let refused = after_swap(RB, "the engine-9 run on the rollback cells", || {
+        c.next(
+            &engine9.run_token,
+            engine9.step_seq,
+            &engine9.stage,
+            plan_tidy_done(&newer_step),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the engine-9 run, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
+        refused.status.as_u16(),
+        refused.body["code"],
+        refused.body["message"],
+        refused.body["decision"]["kind"]
+    );
+    assert_eq!(
+        refused.status,
+        StatusCode::CONFLICT,
+        "the rollback cells did not refuse the engine-9 run: {}",
+        shown(&refused.body)
+    );
+    assert_eq!(refused.body["code"], "conflict", "{}", shown(&refused.body));
+    assert_eq!(
+        refused.body["message"],
+        "conflict: needs_newer_cell",
+        "{}",
+        shown(&refused.body)
+    );
+
+    // 3. Forward again: the new cells, with their store, take the left run on.
+    swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
+    all_cells_ready(RB, &http, "the new cells").await;
+    store_in_use(RB, &forward_files).await;
+    let resumed = after_swap(RB, "the left run on the new cells", || {
+        c.next(
+            &left.run_token,
+            left.step_seq,
+            &left.stage,
+            cycle_receipt(&left.stage),
+        )
+    })
+    .await;
+    assert_eq!(
+        resumed.status,
+        StatusCode::OK,
+        "the new cells did not take the left run on: {}",
+        shown(&resumed.body)
+    );
+    let kind = left.apply(&resumed);
+    assert_eq!(kind, "execute", "{}", shown(&resumed.body));
+    eprintln!(
+        ">>> Rollback check: the new cells took the left run on: {kind} at stage '{}'",
+        left.stage
+    );
+
+    // ...and carry the engine-9 run the rollback cells left to its end.
+    let finished = after_swap(RB, "the engine-9 run on the new cells", || {
+        c.next(
+            &engine9.run_token,
+            engine9.step_seq,
+            &engine9.stage,
+            plan_tidy_done(&newer_step),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the engine-9 run on the new cells: HTTP {}, code {}, decision {}",
+        finished.status.as_u16(),
+        finished.body["code"],
+        finished.body["decision"]["kind"]
+    );
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the new cells did not take the engine-9 run on: {}",
+        shown(&finished.body)
+    );
+    let kind = engine9.apply(&finished);
+    assert_eq!(kind, "complete", "{}", shown(&finished.body));
 }
 
 /// Tamma #626: `run_context`, wait `questions`, the `complete` body,

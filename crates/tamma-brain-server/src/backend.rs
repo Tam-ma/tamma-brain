@@ -549,6 +549,123 @@ fn upstream(msg: &'static str) -> CoreError {
     CoreError::CellUpstream(msg.to_string())
 }
 
+/// The kind of a cell body's decode error, for the log: `syntax` (not
+/// JSON), `eof` (cut short), `data` (JSON, not the contract) or `io`.
+fn decode_kind(e: &serde_json::Error) -> &'static str {
+    use serde_json::error::Category;
+    match e.classify() {
+        Category::Io => "io",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "eof",
+    }
+}
+
+/// Where in a cell body the typed decode of `T` failed (`decision.body.steps[0]`),
+/// for the log. The body's own text never appears: a segment is written only
+/// when it is a field name of `T`'s protocol types (from its JSON schema); a
+/// key of a dynamic map is `{key}`, any other variant `{variant}`, an array
+/// index `[n]`, and the path stops at 16 segments.
+fn decode_path<T: DeserializeOwned + schemars::JsonSchema>(buf: &[u8]) -> String {
+    use serde_path_to_error::Segment;
+    let mut de = serde_json::Deserializer::from_slice(buf);
+    let Err(e) = serde_path_to_error::deserialize::<_, T>(&mut de) else {
+        return "?".into();
+    };
+    let names = field_names::<T>();
+    let known = |k: &str, placeholder: &str| {
+        if names.contains(k) {
+            k.to_string()
+        } else {
+            placeholder.to_string()
+        }
+    };
+    let field = |k: &str| known(k, "{key}");
+    let mut out = String::new();
+    for (i, seg) in e.path().iter().enumerate() {
+        if i == 16 {
+            out.push_str(".…");
+            break;
+        }
+        match seg {
+            Segment::Seq { index } => out.push_str(&format!("[{index}]")),
+            Segment::Map { key } => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(&field(key));
+            }
+            Segment::Enum { variant } => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(&known(variant, "{variant}"));
+            }
+            Segment::Unknown => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push('?');
+            }
+        }
+    }
+    if out.is_empty() {
+        ".".into()
+    } else {
+        out
+    }
+}
+
+/// Every object property name in `T`'s JSON schema: the protocol's own field
+/// names. A dynamic map's keys are data (`additionalProperties`), never these.
+fn field_names<T: schemars::JsonSchema>() -> std::collections::BTreeSet<String> {
+    fn collect(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(serde_json::Value::Object(props)) = m.get("properties") {
+                    out.extend(props.keys().cloned());
+                }
+                m.values().for_each(|x| collect(x, out));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|x| collect(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    if let Ok(schema) = serde_json::to_value(schemars::schema_for!(T)) {
+        collect(&schema, &mut out);
+    }
+    out
+}
+
+/// The innermost cause of a transport error (`connection reset`, `stream
+/// closed because of a broken pipe`): the error kind, without the URL.
+fn transport_cause(e: &reqwest::Error) -> String {
+    let Some(mut cause) = std::error::Error::source(e) else {
+        return "request".into();
+    };
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string().chars().take(120).collect()
+}
+
+/// A success status whose body could not be read whole, for the log.
+fn log_unread_body(cell: &CellInfo, path: &'static str, status: u16, e: &CoreError) {
+    let reason = match e {
+        CoreError::CellUpstream(r) => r.as_str(),
+        CoreError::CellUnavailable { .. } => "body read timed out",
+        _ => "body unreadable",
+    };
+    tracing::warn!(
+        cell_id = %cell.cell_id,
+        endpoint = path,
+        status,
+        reason,
+        "elsa cell body could not be read"
+    );
+}
+
 /// Why a cell body did not decode: an exact call of a type this gateway does
 /// not read gets its own closed code naming the type; anything else stays a
 /// generic contract error.
@@ -1465,7 +1582,7 @@ impl ElsaCellBackend {
     }
 
     /// Signed POST to a cell, with bounded body read and clean error mapping.
-    async fn call<Req: Serialize, Resp: DeserializeOwned>(
+    async fn call<Req: Serialize, Resp: DeserializeOwned + schemars::JsonSchema>(
         &self,
         cell: &CellInfo,
         expected_pool: CellPool,
@@ -1523,15 +1640,41 @@ impl ElsaCellBackend {
                 return Err(unavailable());
             }
             _ => {
-                tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell error status");
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = path,
+                    status,
+                    body_bytes = resp.content_length(),
+                    "elsa cell error status"
+                );
                 return Err(upstream("cell returned an error status"));
             }
         }
-        let buf = self.read_body(resp).await?;
+        let buf = self
+            .read_body(resp)
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
         // A `not_delivered` body is typed (Tamma #803), so it decodes as
         // it is and one out of bounds is malformed: no retry without it.
         // A field named twice fails the typed decode too.
-        let out = serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))?;
+        let out = match serde_json::from_slice(&buf) {
+            Ok(out) => out,
+            Err(e) => {
+                let at = decode_path::<Resp>(&buf);
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = path,
+                    status,
+                    body_bytes = buf.len(),
+                    decode_kind = decode_kind(&e),
+                    decode_path = %at,
+                    line = e.line(),
+                    column = e.column(),
+                    "elsa cell response did not decode"
+                );
+                return Err(decode_error(&buf));
+            }
+        };
         warn_unknown_step_keys(&buf);
         Ok(out)
     }
@@ -1576,7 +1719,17 @@ impl ElsaCellBackend {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), timeout = e.is_timeout(), connect = e.is_connect(), "elsa cell request failed");
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    pool = cell.pool.as_str(),
+                    endpoint = path,
+                    timeout = e.is_timeout(),
+                    connect = e.is_connect(),
+                    request = e.is_request(),
+                    body = e.is_body(),
+                    cause = %transport_cause(&e),
+                    "elsa cell request failed"
+                );
                 if e.is_connect() || e.is_timeout() {
                     unavailable()
                 } else {
@@ -3062,5 +3215,48 @@ mod wait_expiry_tests {
         assert_eq!(wait_expiry(Some(0)), 0);
         assert_eq!(wait_expiry(Some(500)), 500);
         assert_eq!(wait_expiry(Some(5_000)), 5_000);
+    }
+}
+
+#[cfg(test)]
+mod decode_path_tests {
+    use std::collections::BTreeMap;
+
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    use super::decode_path;
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Reply {
+        known: Inner,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Inner {
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        steps: Vec<Step>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Step {
+        name: String,
+    }
+
+    #[test]
+    fn a_key_of_a_dynamic_map_is_never_logged() {
+        let body = br#"{"known": {"inputs": {"private_customer_id_5e1d": 42}}}"#;
+        assert_eq!(decode_path::<Reply>(body), "known.inputs.{key}");
+    }
+
+    #[test]
+    fn field_names_and_indexes_are_logged() {
+        let body = br#"{"known": {"steps": [{"name": "a"}, {"name": 7}]}}"#;
+        assert_eq!(decode_path::<Reply>(body), "known.steps[1].name");
     }
 }

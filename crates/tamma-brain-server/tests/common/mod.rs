@@ -365,7 +365,12 @@ impl Harness {
     pub async fn client(&self, tenant: &str, seat: &str) -> Client<'_> {
         let c = self.unregistered(tenant, seat, SeatTier::Pro, true);
         let r = c.register().await;
-        assert_eq!(r.status, StatusCode::CREATED, "register: {}", r.body);
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "register: {}",
+            shown(&r.body)
+        );
         c
     }
 
@@ -627,6 +632,21 @@ pub fn failing() -> Value {
 }
 
 /// Cursor of an in-progress run as seen by a client.
+/// `body` without its tokens (any key ending in `token`, at any depth), for an
+/// assertion message: a failing run prints the body, never a token in it.
+pub fn shown(body: &Value) -> Value {
+    match body {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !k.to_ascii_lowercase().ends_with("token"))
+                .map(|(k, v)| (k.clone(), shown(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(shown).collect()),
+        other => other.clone(),
+    }
+}
+
 #[derive(Clone)]
 pub struct Cursor {
     pub run_token: Value,
@@ -648,7 +668,12 @@ impl Cursor {
 
     /// Apply a next-step response; returns the decision kind.
     pub fn apply(&mut self, r: &Resp) -> String {
-        assert_eq!(r.status, StatusCode::OK, "next-step failed: {}", r.body);
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "next-step failed: {}",
+            shown(&r.body)
+        );
         self.run_token = r.body["run_token"].clone();
         let kind = r.body["decision"]["kind"]
             .as_str()
