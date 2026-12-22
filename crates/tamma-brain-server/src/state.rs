@@ -18,7 +18,6 @@ use tamma_brain_core::{
 use crate::{
     backend::{ElsaCellBackend, ElsaCellSettings},
     github::{GitHubApp, GitHubSettings},
-    holds::FlowHolds,
     metrics::Metrics,
 };
 
@@ -75,8 +74,6 @@ pub struct BrainSettings {
     pub readiness: Vec<ReadinessCheck>,
     /// The Tamma Desktop GitHub App (secrets + shared store).
     pub github: GitHubSettings,
-    /// Flows held back from new Full runs.
-    pub holds: Arc<FlowHolds>,
 }
 
 pub struct Inner {
@@ -94,7 +91,6 @@ pub struct Inner {
     pub admin_token_sha256: Option<[u8; 32]>,
     pub readiness: Vec<ReadinessCheck>,
     pub github: GitHubApp,
-    pub holds: Arc<FlowHolds>,
     clock: Clock,
 }
 
@@ -151,7 +147,6 @@ impl AppState {
             admin_token_sha256: s.admin_token_sha256,
             readiness: s.readiness,
             github: GitHubApp::new(s.github),
-            holds: s.holds,
             clock: s.clock,
         };
         (Self(Arc::new(inner)), handle)

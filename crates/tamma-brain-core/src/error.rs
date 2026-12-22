@@ -33,8 +33,8 @@ pub enum CoreError {
     /// a provider turn without a turn limit (Tamma Desktop before 0.1.67).
     #[error("this gateway needs a client that declares optional_max_turns (Tamma Desktop 0.1.67 or later); update the client")]
     ClientUpdateRequired,
-    /// The flow is held back in the signed holds document; the text is its
-    /// reason.
+    /// The workflow is turned off for new runs (the flow index's
+    /// `enabled: false`); the text is the neutral reason the client sees.
     #[error("{0}")]
     NotAvailable(String),
     /// The workflow uses a feature the client does not declare it can

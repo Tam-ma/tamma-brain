@@ -25,7 +25,6 @@ use tamma_brain_core::{
         bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
         SeatClaims, SeatVerifier,
     },
-    flow_holds::TIER_LITE,
     limits::{AnomalyDetector, RateConfig, RateLimiter, Signal},
     run_events::{self, RunScopedEvent},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
@@ -216,11 +215,11 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
 
 /// Whether a new run of `workflow_id` from this client would get past every
 /// check a start makes of the workflow itself, once resolved as a start
-/// resolves it: the engine's own ([`new_run_allowed`]), Lite's holds, and
-/// the index's flag. Seat-wide checks (limits, counts, a pack that could not
+/// resolves it: the engine's own ([`new_run_allowed`]) and the index's
+/// flag. Seat-wide checks (limits, counts, a pack that could not
 /// be read) are not part of it.
 ///
-/// [`CoreError::NotAvailable`] means held or turned off for now; any other
+/// [`CoreError::NotAvailable`] means turned off for now; any other
 /// error, that this client can never start it here.
 ///
 /// [`new_run_allowed`]: tamma_brain_core::engine::new_run_allowed
@@ -238,14 +237,6 @@ fn workflow_gate(
         .ok();
     if let Some((pack, wf)) = &resolved {
         tamma_brain_core::engine::new_run_allowed(pack, wf, capabilities)?;
-    }
-    // Only Lite's own holds: a Full flow held under the same id is another
-    // flow. An id Lite does not have is refused as held too.
-    if let Some(holds) = &packs.holds {
-        let version = resolved.as_ref().map(|(pack, _)| pack.version.as_str());
-        if let Some(reason) = holds.refusal(TIER_LITE, workflow_id, version) {
-            return Err(CoreError::NotAvailable(reason.to_string()));
-        }
     }
     // Turned off in the pack a new run would pin; the same id in another
     // pack is another flow.
@@ -686,9 +677,9 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
-        // A held, turned-off or (for this client) unrunnable workflow starts
+        // A turned-off or (for this client) unrunnable workflow starts
         // nowhere: no other flow is chosen. Before any count; a replay above
-        // answers a start made before a hold or the flag.
+        // answers a start made before the flag.
         let pv = tamma_brain_core::engine::parse_protocol_version(
             body.protocol_version.as_deref(),
             None,
@@ -779,7 +770,7 @@ impl<S: SeatStorage> SeatService<S> {
             let Ok((pack, wf)) = registry.resolve_new_for_protocol(&ctx.tenant_id, &id, pv) else {
                 continue;
             };
-            // As a start would answer: turned off or held for now is listed
+            // As a start would answer: turned off for now is listed
             // as unavailable, in neutral words; never runnable by this
             // client is left out.
             let available = match workflow_gate(

@@ -164,6 +164,36 @@ impl Fixture {
         self.r2.lock().expect("lock").extend(files);
     }
 
+    /// A `holds.json` beside the index, as the flows repository still writes
+    /// it: signed with the flow store's key, holding `ids` for both tiers.
+    /// Lite no longer reads it; only the index's `enabled` turns a flow off.
+    pub fn put_stray_holds(&self, ids: &[&str]) {
+        use ed25519_dalek::Signer;
+        let held: serde_json::Map<String, Value> =
+            ids.iter().map(|id| (id.to_string(), json!({}))).collect();
+        let payload = json!({
+            "schema": "tamma.flow-holds.v1",
+            "channel": CHANNEL,
+            "seq": 9,
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "reason": "being rewritten",
+            "held": {"brain": held, "lite": held},
+        })
+        .to_string();
+        let sig = self
+            .flow_signer
+            .sign(&[b"tamma-flow-holds.v1\n", payload.as_bytes()].concat());
+        let file = json!({
+            "schema": "tamma.signed-flow-holds.v1",
+            "payload": b64e(payload.as_bytes()),
+            "signatures": [{"key_id": KEY_ID, "sig": b64e(&sig.to_bytes())}],
+        });
+        self.r2.lock().expect("lock").insert(
+            format!("{CHANNEL}/holds.json"),
+            file.to_string().into_bytes(),
+        );
+    }
+
     /// The settings of an instance made now.
     pub fn settings(&self) -> LiteSettings {
         let mut s = self.settings.clone();

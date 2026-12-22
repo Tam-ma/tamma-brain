@@ -191,7 +191,6 @@ jobs:
           # comes from the host below); written to .env below.
           FLOW_RELAY_KEY_ID=r-check FLOW_RELAY_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
             bash deploy/hetzner/flow-store-env.sh > /dev/null
-          HOLDS_ENV="$(bash deploy/hetzner/flow-holds-env.sh "$DEPLOY_ENV")"
 
           # Ephemeral SSH key + pinned known_hosts (StrictHostKeyChecking=yes).
           SSH_DIR="$(mktemp -d)"
@@ -355,7 +354,6 @@ jobs:
             printf 'GH_APP_PRIVATE_KEY=%s\n' "$(b64_or_empty "$GH_APP_PRIVATE_KEY")"
             printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
             printf '%s\n' "$CELL_ENV"
-            if [ -n "$HOLDS_ENV" ]; then printf '%s\n' "$HOLDS_ENV"; fi
           } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
 
           # Optional GHCR auth for private images (e.g. tamma-elsa) over stdin.
@@ -535,26 +533,6 @@ jobs:
           fi
 
           docker compose -f docker-compose.cells.yml "${PROFILES[@]}" ps
-
-          # With flow holds configured, the gateway says which copy it verified.
-          # Enforced without one, it would refuse every Full start: fail.
-          if grep -q '^TAMMA_BRAIN_FLOW_HOLDS_URL=.' .env; then
-            holds=""
-            for _ in $(seq 1 15); do
-              holds="$(curl -fsS --max-time 2 http://127.0.0.1:8080/readyz 2>/dev/null \
-                | tr -d ' \n' | grep -oE '"flow_holds":\{[^}]*\}' || true)"
-              if grep -qE '"seq":[0-9]' <<<"$holds"; then break; fi
-              sleep 2
-            done
-            echo "Gateway flow holds: ${holds:-none reported}"
-            if ! grep -qE '"seq":[0-9]' <<<"$holds"; then
-              if grep -q '^TAMMA_BRAIN_FLOW_HOLDS_ENFORCE=1' .env; then
-                echo "::error::The gateway enforces flow holds but has verified none, so it refuses every Full start."
-                exit 1
-              fi
-              echo "::warning::The gateway has verified no flow holds document yet (not enforced)."
-            fi
-          fi
 
           # Every cell's health, with its image (collect_cell, above). A cell
           # starts even when it could not read the store, so it gets time to.

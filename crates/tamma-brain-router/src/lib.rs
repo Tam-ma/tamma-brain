@@ -39,8 +39,8 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use tamma_brain_protocol::{
-    erasure_log, FLOW_RELAY_PREFIX, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH,
-    LITE_REGISTER_DEVICE_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH,
+    erasure_log, FLOW_RELAY_PREFIX, LITE_FLOWS_PATH, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+    LITE_WORKFLOW_CATALOG_PATH,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -100,12 +100,7 @@ pub fn need(method: &str, path: &str) -> Need {
     if is_flow_relay(path) {
         return Need::Lite;
     }
-    if method == "GET"
-        && matches!(
-            path,
-            LITE_FLOWS_PATH | LITE_FLOWS_HOLDS_PATH | LITE_WORKFLOW_CATALOG_PATH
-        )
-    {
+    if method == "GET" && matches!(path, LITE_FLOWS_PATH | LITE_WORKFLOW_CATALOG_PATH) {
         return Need::Lite;
     }
     if method != "POST" || is_github_app(path) {
@@ -447,7 +442,6 @@ pub fn on_router_error(path: &str) -> OnRouterError {
         LITE_START_PATH
         | LITE_REGISTER_DEVICE_PATH
         | LITE_FLOWS_PATH
-        | LITE_FLOWS_HOLDS_PATH
         | LITE_WORKFLOW_CATALOG_PATH => OnRouterError::RetryLite,
         _ => OnRouterError::Hetzner,
     }
@@ -561,8 +555,12 @@ mod tests {
         assert_eq!(need("GET", LITE_START_PATH), Need::Nothing);
         assert_eq!(need("GET", LITE_FLOWS_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_FLOWS_PATH), Need::Nothing);
-        assert_eq!(need("GET", LITE_FLOWS_HOLDS_PATH), Need::Lite);
-        assert_eq!(need("POST", LITE_FLOWS_HOLDS_PATH), Need::Nothing);
+        // The holds relay is gone: Lite serves nothing there.
+        assert_eq!(need("GET", "/v1/lite/flows/holds"), Need::Nothing);
+        assert_eq!(
+            on_router_error("/v1/lite/flows/holds"),
+            OnRouterError::Hetzner
+        );
         assert_eq!(need("GET", LITE_WORKFLOW_CATALOG_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_WORKFLOW_CATALOG_PATH), Need::Nothing);
         let relay = format!("{FLOW_RELAY_PREFIX}production/index.json");

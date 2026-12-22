@@ -328,6 +328,41 @@ fn poll<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> Option<F::Output> {
     }
 }
 
+/// A `holds.json` beside the index, as the flows repository still writes
+/// it, is never read, kept or reported: new runs start on what the index
+/// says, and `GET /v1/lite/flows` has no `held`.
+#[test]
+fn a_stray_holds_document_is_never_read() {
+    let f = Fixture::new();
+    let v = |version: &str| pack("sample", version, |_| {});
+    publish(&f, 10, &[v("1.1.0")]);
+    f.put_stray_holds(&["sample-main", "sample-quick"]);
+    let slow = Slow {
+        f: &f,
+        hold: RefCell::default(),
+        reads: RefCell::default(),
+    };
+    let (settings, seen) = (f.settings(), MemSeatStorage::default());
+    let cache = PackCache::default();
+    let log = |l: &str| assert!(!l.contains("holds"), "{l}");
+    for now in [1, 1 + 2 * MINUTE] {
+        let got = cache.get(&slow, &settings, &seen, &Need::NewRun, now, &log);
+        assert!(now_or_never(got).expect("in memory").is_ok());
+    }
+    let reads = slow.reads.borrow();
+    assert!(!reads.is_empty());
+    assert!(!reads.iter().any(|k| k.contains("holds")), "{reads:?}");
+    let status = serde_json::to_value(cache.status().expect("status")).expect("json");
+    assert_eq!(status["packs"]["sample"], "1.1.0");
+    assert!(status.get("held").is_none(), "{status}");
+    for key in [
+        format!("flow_holds:{CHANNEL}"),
+        format!("flow_holds_copy:{CHANNEL}"),
+    ] {
+        assert_eq!(seen.meta_get(&key).expect("readable"), None, "{key}");
+    }
+}
+
 /// Two requests at once: the one that began with the older index ends last,
 /// and must not bring its versions back.
 #[test]
@@ -362,12 +397,8 @@ fn a_slow_request_does_not_undo_a_newer_choice() {
     slow.hold.borrow_mut().push("index.json");
     let mut a = std::pin::pin!(ask(1 + 2 * MINUTE));
     assert!(poll(a.as_mut()).is_none(), "waits for the index");
-    // Meanwhile others go on with what is there, and read no flows (the
-    // holds document has its own minute).
-    let flows_read = || {
-        let r = slow.reads.borrow();
-        r.iter().filter(|k| !k.ends_with("holds.json")).count()
-    };
+    // Meanwhile others go on with what is there, and read no flows.
+    let flows_read = || slow.reads.borrow().len();
     let before = flows_read();
     let mut b = std::pin::pin!(ask(2 + 2 * MINUTE));
     assert!(poll(b.as_mut()).expect("done").is_ok());
