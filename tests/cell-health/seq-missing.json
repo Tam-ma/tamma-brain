@@ -1,1 +1,1 @@
-{"ready":true,"pool":"saas","cell_id":"saas-cell-2","pack_version":"0.9.0","protocol_version":1,"flows":{"channel":"production","seq":null,"commit":null,"checked_at":null,"last_failure":null}}
+{"ready":true,"pool":"saas","cell_id":"saas-cell-2","pack_version":"0.9.0","protocol_version":"v1","flows":{"channel":"production","seq":null,"commit":null,"checked_at":null,"last_failure":null}}

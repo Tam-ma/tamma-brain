@@ -1,85 +1,124 @@
 #!/usr/bin/env bash
 # Checks the Elsa cells after a deploy and prints one line per cell.
 #
-# Reads lines on stdin, one per cell, tab-separated:
+#   cell-health-check.sh <service>=<pool>... < rows
 #
-#   <service> <TAB> <pool> <TAB> <image> <TAB> <reads store: 1 or 0>
-#     <TAB> <base64 of GET /internal/brain/v1/health>
-#     <TAB> <base64 of GET /internal/brain/v1/manifest, or empty>
+# The arguments are the cells the compose file lists; each must have
+# exactly one row. Rows come on stdin, one per cell, six tab-separated
+# fields, none empty ("-" stands for an empty one):
 #
-# The deploy workflow collects them on the host. The bodies are base64 so
-# any byte survives the trip. A field that is "-" is empty (read would
-# merge two tabs); an empty body means the request failed.
+#   <service> <pool> <image> <reads store: 1 or 0>
+#   <base64 of GET /internal/brain/v1/health, or ->
+#   <base64 of GET /internal/brain/v1/manifest, or ->
+#
+# The deploy workflow collects them on the host (it has no jq). The bodies
+# are base64 so any byte survives the trip.
 #
 # Health, from BrainCellEndpoints.Health in Tam-ma/tamma:
 #   {"ready":bool,"pool":..,"cell_id":..,"pack_version":..,"protocol_version":..,
 #    "flows":{"channel":..,"seq":..,"commit":..,"checked_at":..,"last_failure":..},
 #    "reason":..   (only when not ready)}
-# Images up to sha-65fa001 have no "flows" in their health. For those, the
-# manifest's "flow_store" (same fields) is used if the workflow fetched it.
+# Images up to sha-65fa001 have no "flows" in their health and no
+# "flow_store" in their manifest. Some later ones have only the manifest's
+# "flow_store" (same fields), which is used when health has no "flows".
 #
-# A cell fails when its health is not JSON or it is not ready. When it
-# reports a flow store (flows or flow_store), it also fails on a missing seq
-# or a last failure. A cell in a pool that reads the store must report one.
-# Exits 1 if any cell failed or none was given. Needs jq.
+# Only these fields are printed: cell_id, pool, ready, reason, the image,
+# and the store's channel, seq, commit, checked_at and last_failure. A value
+# that is not a string, number, boolean or null prints as <its type>.
+#
+# A cell fails when it has no row or more than one, its health is not JSON
+# or names another cell or pool, or it is not ready. When it reports a flow store it also fails on a
+# missing seq or a last failure; in a pool that reads the store it must
+# report one. Any malformed or unexpected row fails too. Needs jq.
 set -euo pipefail
 
 hint="To go back, set the pool's previous image tag and deploy."
+err() { echo "::error title=Elsa cell health::$1"; failed=1; }
 decode() { jq -cn --arg b "$1" '$b | @base64d | fromjson | select(type == "object")' 2>/dev/null || true; }
 
 failed=0
-count=0
-while IFS=$'\t' read -r service pool image reads_store health_b64 manifest_b64 || [ -n "${service:-}" ]; do
-  [ -n "$service" ] || continue
-  for f in pool image reads_store health_b64 manifest_b64; do
-    if [ "${!f:-}" = "-" ]; then printf -v "$f" '%s' ""; fi
-  done
-  count=$((count + 1))
-  image="${image:-unknown}"
+if [ "$#" -eq 0 ]; then
+  err "no Elsa cells to check"
+  exit 1
+fi
+expected=" "
+for entry in "$@"; do expected+="${entry%%=*}=${entry#*=} "; done
+seen=" "
 
-  health=""
-  if [ -n "${health_b64:-}" ]; then health="$(decode "$health_b64")"; fi
-  if [ -z "$health" ]; then
-    echo "$service pool=${pool:-?} image=$image health: no JSON answer"
-    echo "::error title=Elsa cell health::$service did not answer GET /internal/brain/v1/health with JSON. $hint"
-    failed=1
+n=0
+while IFS= read -r row || [ -n "$row" ]; do
+  n=$((n + 1))
+  [ -n "$row" ] || continue
+  IFS=$'\t' read -r -a f <<<"$row"
+  if [ "${#f[@]}" -ne 6 ] || [[ ! "${f[3]}" =~ ^[01]$ ]] || [[ ! "${f[0]}" =~ ^[a-z0-9-]+$ ]]; then
+    err "a collected row is malformed (row $n, ${#f[@]} of 6 fields). $hint"
     continue
   fi
-  manifest="{}"
-  if [ -n "${manifest_b64:-}" ]; then manifest="$(decode "$manifest_b64")"; fi
-  if [ -z "$manifest" ]; then manifest="{}"; fi
+  service="${f[0]}" pool="${f[1]}" image="${f[2]}" reads_store="${f[3]}" health_b64="${f[4]}" manifest_b64="${f[5]}"
+  want_pool="$(sed -n "s/.* $service=\([^ ]*\) .*/\1/p" <<<"$expected")"
+  if [ -z "$want_pool" ]; then
+    err "a collected row is for $service, not an expected cell. $hint"
+    continue
+  fi
+  if [[ "$seen" == *" $service "* ]]; then
+    err "$service: reported more than once. $hint"
+    continue
+  fi
+  seen+="$service "
+  if [ "$pool" != "$want_pool" ]; then
+    err "$service: collected as pool $pool, expected $want_pool. $hint"
+    continue
+  fi
+  [ "$image" != "-" ] || image="unknown"
 
-  result="$(jq -r --arg service "$service" --arg image "$image" --arg reads "${reads_store:-0}" \
+  health=""
+  if [ "$health_b64" != "-" ]; then health="$(decode "$health_b64")"; fi
+  if [ -z "$health" ]; then
+    echo "$service pool=$pool image=$image health: no JSON answer"
+    err "$service did not answer GET /internal/brain/v1/health with JSON. $hint"
+    continue
+  fi
+  manifest=""
+  if [ "$manifest_b64" != "-" ]; then manifest="$(decode "$manifest_b64")"; fi
+  [ -n "$manifest" ] || manifest="{}"
+
+  result="$(jq -r --arg service "$service" --arg pool "$pool" --arg image "$image" --arg reads "$reads_store" \
     --argjson manifest "$manifest" '
-    (if (.flows | type) == "object" then .flows
-     elif ($manifest.flow_store | type) == "object" then $manifest.flow_store
+    # A printable scalar, or <its type>.
+    def v: if type == "string" then .[0:200] | gsub("[^ -~]"; "?")
+           elif type == "number" or type == "boolean" or type == "null" then .
+           else "<\(type)>" end;
+    def s: v | if type == "string" then . else tojson end;
+    def store: {channel, seq, commit, checked_at, last_failure} | map_values(v);
+    (if (.flows | type) == "object" then .flows | store
+     elif ($manifest.flow_store | type) == "object" then $manifest.flow_store | store
      else null end) as $store
-    | "\($service) cell_id=\(.cell_id // "?") pool=\(.pool // "?") ready=\(.ready) image=\($image) "
-      + (if (.flows | type) == "object" then "flows=\(.flows | tojson)"
+    | "\($service) cell_id=\(.cell_id | s) pool=\(.pool | s) ready=\(.ready | s)"
+      + (if has("reason") then " reason=\(.reason | s)" else "" end)
+      + " image=\($image | s) "
+      + (if (.flows | type) == "object" then "flows=\($store | tojson)"
          else "flows: not reported (old image)"
               + (if $store != null then "; manifest flow_store=\($store | tojson)" else "" end)
          end),
-      ([ (if .ready != true then "not ready (reason: \(.reason // "none given"))" else empty end),
+      ([ (if .cell_id != $service or .pool != $pool
+          then "reports cell_id \(.cell_id | s), pool \(.pool | s)" else empty end),
+         (if .ready != true then "not ready (reason: \(if .reason == null then "none given" else .reason | s end))" else empty end),
          (if $store != null then
             (if $store.seq == null then "no flows from the flow store (no seq)" else empty end),
-            (if $store.last_failure != null then "last read of the flow store failed: \($store.last_failure)" else empty end)
+            (if $store.last_failure != null then "last read of the flow store failed: \($store.last_failure | s)" else empty end)
           elif $reads == "1" then "reports no flow store"
           else empty end)
        ] | join("; "))
   ' <<<"$health")"
   # Two lines: what to print, then the problems (empty, so dropped by $(...)).
-  line="${result%%$'\n'*}"
-  problems=""
-  if [[ "$result" == *$'\n'* ]]; then problems="${result#*$'\n'}"; fi
-  echo "$line"
-  if [ -n "$problems" ]; then
-    echo "::error title=Elsa cell health::$service: $problems. $hint"
-    failed=1
-  fi
+  echo "${result%%$'\n'*}"
+  if [[ "$result" == *$'\n'* ]]; then err "$service: ${result#*$'\n'}. $hint"; fi
 done
 
-if [ "$count" -eq 0 ]; then
-  echo "::error title=Elsa cell health::no Elsa cells to check"
-  exit 1
-fi
+for entry in $expected; do
+  service="${entry%%=*}"
+  if [[ "$seen" != *" $service "* ]]; then
+    err "$service: no answer was collected. $hint"
+  fi
+done
 exit "$failed"
