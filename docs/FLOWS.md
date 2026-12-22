@@ -225,6 +225,14 @@ run whose workflow, or any child it can spawn, reads stages only for a client
 that declares the `reads_stages` capability; others get `426
 PROTOCOL.UPDATE_REQUIRED`. Desktop, Lite and Full flows use the same field.
 
+What the step names, in declared order: every listed stage, except one that
+comes later in the workflow and has not run yet in this run (it has no output
+until the run loops back from it). A listed stage without an output is still
+named, so the client's fail-closed check catches it: a step that changes things
+stops, and a read-only step goes on with a note. Gateways before 0.5.1 named
+later stages on the first round too, so a playbook that reads a later stage
+needs `"gateway": ">=0.5.1"`.
+
 ## Running a playbook locally
 
 `tamma-brain-flows run` does a dry run, a scripted run or a replay on a local

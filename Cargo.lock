@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-flows"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-lite"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-lite-worker"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "hex",
  "serde",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "schemars",
  "serde",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-redis"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-router"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

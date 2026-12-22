@@ -142,7 +142,26 @@ fn gateway_for(engine: u32, releases: &[Release]) -> Version {
 /// oldest engine with its features and the oldest released gateway with it.
 pub fn minimum(wf: &Value, releases: &[Release]) -> (u32, Version) {
     let engine = min_engine(wf);
-    (engine, gateway_for(engine, releases))
+    let mut gateway = gateway_for(engine, releases);
+    // Engine 5 gateways before 0.5.1 named a later stage before it ran.
+    if reads_later_stage(wf) {
+        gateway = gateway.max(Version::new(0, 5, 1));
+    }
+    (engine, gateway)
+}
+
+/// Whether a stage of `wf` reads a stage that comes later in its list.
+fn reads_later_stage(wf: &Value) -> bool {
+    let stages = wf["stages"].as_array().cloned().unwrap_or_default();
+    let at = |id: &str| stages.iter().position(|s| s["stage_id"] == id);
+    stages.iter().enumerate().any(|(i, s)| {
+        s["reads_stages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|r| at(r).is_some_and(|j| j > i))
+    })
 }
 
 /// [`minimum`] for a playbook that will carry the `requires` field itself.
@@ -251,6 +270,22 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(kinds, all);
+    }
+
+    #[test]
+    fn reading_a_later_stage_needs_gateway_0_5_1() {
+        let rel: Vec<Release> = [("0.4.0", 4), ("0.5.0", 5), ("0.5.1", 5)]
+            .map(|(g, e)| Release::empty(g, e))
+            .into();
+        let wf = |reads: &str| {
+            json!({"stages": [
+                {"stage_id": "a", "reads_stages": [reads]},
+                {"stage_id": "b", "reads_stages": ["a"]},
+            ]})
+        };
+        assert_eq!(minimum(&wf("b"), &rel).1, Version::new(0, 5, 1));
+        assert!(!reads_later_stage(&wf("a")));
+        assert!(reads_later_stage(&wf("b")));
     }
 
     #[test]

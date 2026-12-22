@@ -438,7 +438,7 @@ impl Engine {
             ));
         }
         let run_id = Uuid::new_v4();
-        let claims = RunClaims {
+        let mut claims = RunClaims {
             run_id,
             tenant_id: auth.tenant_id.clone(),
             seat_id: auth.seat_id.clone(),
@@ -473,8 +473,11 @@ impl Engine {
                 req.capabilities.as_deref(),
             ),
             protocol_v3: protocol_version >= 3,
+            ran_stages: 0,
+            tracks_ran: wf.has_forward_reads(),
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
+        mark_ran(&wf, &mut claims);
         Ok(StartRunResponse {
             run_context: None,
             protocol_version: claims.protocol_version().into(),
@@ -967,6 +970,7 @@ impl Engine {
         next.expires_at_ms = step_expiry(wf, now_ms);
         let directive =
             self.compile_directive(pack, wf, &next, prior, transition_reason, now_ms)?;
+        mark_ran(wf, &mut next);
         let wm = directive.watermark_id.clone();
         let stage_id = directive.stage_id.clone();
         Ok(Advanced {
@@ -1174,7 +1178,7 @@ impl Engine {
                 &format!("{} — {}", parent.issue.title, sp.label),
                 L::MAX_TITLE_CHARS,
             );
-            let child = RunClaims {
+            let mut child = RunClaims {
                 run_id: child_id,
                 tenant_id: parent.tenant_id.clone(),
                 seat_id: parent.seat_id.clone(),
@@ -1203,8 +1207,11 @@ impl Engine {
                 user_decisions: Vec::new(),
                 optional_max_turns: parent.optional_max_turns,
                 protocol_v3: parent.protocol_v3,
+                ran_stages: 0,
+                tracks_ran: child_wf.has_forward_reads(),
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
+            mark_ran(child_wf, &mut child);
             watermark_ids.push(directive.watermark_id.clone());
             children.push(SubWorkflowSpawn {
                 child_run_id: child_id.to_string(),
@@ -1217,6 +1224,7 @@ impl Engine {
             ids.push(child_id);
         }
         parent.pending_children = ids;
+        mark_ran(wf, &mut parent);
         // Parents waiting on long-running children have no expiry deadline.
         parent.expires_at_ms = 0;
         Ok(Advanced {
@@ -1331,7 +1339,7 @@ impl Engine {
                 output_schema: None,
                 review_vote: None,
                 labels: labels.as_deref(),
-                reads_stages: &stage.reads_stages,
+                reads_stages: &reads_to_send(wf, claims),
                 extras: &NO_EXTRAS,
             },
             now_ms,
@@ -1809,6 +1817,42 @@ pub fn has_non_terminal_retry_fallback(stage: &CompiledStage, is_v2: bool) -> bo
         }
         Target::Complete | Target::Retry | Target::Halt => false,
     }
+}
+
+/// Remember that the run's current stage was issued, when an earlier stage
+/// reads it (`reads_stages`): only then is it named before it runs again.
+fn mark_ran(wf: &CompiledWorkflow, claims: &mut RunClaims) {
+    let i = claims.stage_idx as usize;
+    if claims.tracks_ran && i < 64 && wf.read_before_it_runs(i) {
+        claims.ran_stages |= 1u64 << i;
+    }
+}
+
+/// The stages the current step names to the client. A stage that comes later
+/// in the workflow is left out until the run has looped back from it, since
+/// it has no output yet; every other declared stage is named, even without an
+/// output, so the client's fail-closed check catches a real gap.
+pub(crate) fn reads_to_send(wf: &CompiledWorkflow, claims: &RunClaims) -> Vec<String> {
+    let cur = claims.stage_idx as usize;
+    let Some(stage) = wf.stages.get(cur) else {
+        return Vec::new();
+    };
+    // A run from before the history was kept: name everything, as then.
+    if !claims.tracks_ran {
+        return stage.reads_stages.clone();
+    }
+    stage
+        .reads_stages
+        .iter()
+        .filter(
+            |id| match wf.stages.iter().position(|s| &s.stage_id == *id) {
+                Some(j) if j < cur => true,
+                Some(j) => j < 64 && claims.ran_stages & (1u64 << j) != 0,
+                None => false,
+            },
+        )
+        .cloned()
+        .collect()
 }
 
 fn step_expiry(wf: &CompiledWorkflow, now_ms: u64) -> u64 {
