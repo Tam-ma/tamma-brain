@@ -159,6 +159,22 @@ tables or (non-unique) indexes under new names, or `INSERT OR IGNORE` into a tab
 that is itself new. `scripts/check-storage-upgrade.py` then runs the upgrade and a
 rollback on a real SQLite and checks that existing rows are unchanged.
 
+## Reading earlier steps
+
+A stage can list earlier stages of the same workflow whose output it needs:
+
+```json
+{"stage_id": "do", "reads_stages": ["understand", "plan", "approve"], ...}
+```
+
+The client adds, for each, the output of that stage's latest completed attempt in
+this run, from its own run history. Brain only passes the ids on the step's
+directive and never sees the output. Rules: at most 8, no duplicates, not the
+stage itself, and every id must be a stage of the same workflow. A child run
+reads its own run only. The field is engine 5 (`field:StageDef.reads_stages`),
+so a playbook that uses it needs `"requires": {"engine": ">=5"}`, which gateway
+0.5.0 and later run. Desktop, Lite and Full flows use the same field.
+
 ## Running a playbook locally
 
 `tamma-brain-flows run` does a dry run, a scripted run or a replay on a local

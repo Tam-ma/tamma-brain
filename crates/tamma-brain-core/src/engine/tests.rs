@@ -2257,6 +2257,7 @@ fn finalize_keeps_flow_limits_and_refuses_unlimited_turns_for_old_runs() {
         output_schema: None,
         review_vote: None,
         labels: None,
+        reads_stages: &[],
     };
     let limited = [turn(Some(7))];
     let unlimited = [turn(Some(7)), turn(None)];
@@ -2685,4 +2686,71 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
     };
     assert_eq!(labels_dir.stage_id, "labels.write");
     assert_eq!(labels_dir.labels, Some(vec!["tamma:needs-human".into()]));
+}
+
+/// `reads_stages` reaches the client on the step's directive, in the pack's
+/// order, and is part of the directive hash; a stage that reads nothing
+/// carries no field.
+#[test]
+fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
+    let mut v: serde_json::Value = serde_json::from_str(sample::LATEST).expect("json");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        if w["workflow_id"] != "sample-main" {
+            continue;
+        }
+        for st in w["stages"].as_array_mut().expect("stages") {
+            if st["stage_id"] == "build" {
+                st["reads_stages"] = serde_json::json!(["look", "outline"]);
+            }
+        }
+    }
+    let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("compile");
+    let e = Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    );
+    let (mut run, resp) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(resp.directive.stage_id, "outline");
+    assert_eq!(resp.directive.reads_stages, None);
+    let wire = serde_json::to_value(&resp.directive).expect("ser");
+    assert!(wire.get("reads_stages").is_none(), "{wire}");
+    let d = step(&e, &mut run, ok(&[DocumentKind::Plan]));
+    let Decision::Execute(dir) = d else {
+        panic!("expected execute: {}", kind(&d));
+    };
+    assert_eq!(dir.stage_id, "build");
+    assert_eq!(
+        dir.reads_stages.as_deref(),
+        Some(&["look".to_string(), "outline".to_string()][..])
+    );
+    let wire = serde_json::to_value(&dir).expect("ser");
+    assert_eq!(wire["reads_stages"], serde_json::json!(["look", "outline"]));
+
+    // The list is covered by the directive hash.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    let wm = Watermarker::generate();
+    let parts = |reads: &'static [String]| crate::engine::DirectiveParts {
+        step_id: "s-1".into(),
+        stage_id: "build",
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        brief: "build".into(),
+        acceptance_checks: &[],
+        exact_calls: &[],
+        max_retries: 1,
+        pack_version: "sample@1.1.1",
+        workflow_version: "1.0.0",
+        output_schema: None,
+        review_vote: None,
+        labels: None,
+        reads_stages: reads,
+    };
+    static ONE: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["outline".to_string()]);
+    let none = crate::engine::finalize_directive(&wm, &claims, parts(&[]), NOW).expect("none");
+    let again = crate::engine::finalize_directive(&wm, &claims, parts(&[]), NOW).expect("again");
+    assert_eq!(none.directive_hash, again.directive_hash);
+    let one = crate::engine::finalize_directive(&wm, &claims, parts(&ONE), NOW).expect("one");
+    assert_ne!(none.directive_hash, one.directive_hash);
 }

@@ -516,6 +516,13 @@
             }
           ]
         },
+        "reads_stages": {
+          "description": "Earlier stages of this workflow whose output this stage reads. The client adds, for each, the output of its latest completed attempt in this run (or a note that it has not run) from its own run history; Brain never sees that output. At most 8, no duplicates, not the stage itself. Engine 5.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "requires": {
           "default": {
             "document_aliases": {},

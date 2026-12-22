@@ -592,6 +592,12 @@ pub struct StepDirective {
     /// Closed `tamma:` vocabulary; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// Earlier stages of this run whose output the client adds to this
+    /// step's provider turns, from its own run history: for each, the latest
+    /// completed attempt, or a note that it has not run. Brain never sees
+    /// that output. Omitted when the stage reads none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_stages: Option<Vec<String>>,
 }
 
 /// A typed, governed operation the client executes exactly as specified.
@@ -1834,6 +1840,10 @@ pub mod internal {
         /// Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub labels: Option<Vec<String>>,
+        /// Earlier stages whose output the client adds to this step, as on
+        /// [`crate::StepDirective::reads_stages`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reads_stages: Option<Vec<String>>,
     }
 
     /// A child instance started by the cell for a fan-out.

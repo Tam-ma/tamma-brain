@@ -2548,6 +2548,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                 output_schema: None,
                 review_vote: None,
                 labels: None,
+                reads_stages: None,
             },
         ));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3435,8 +3436,57 @@ fn step_with_turns(max_turns: Option<u16>) -> tamma_brain_protocol::internal::In
             output_schema: None,
             review_vote: None,
             labels: None,
+            reads_stages: None,
         },
     )
+}
+
+/// A cell's `reads_stages` reaches the client as sent; a list out of bounds
+/// (too long, the stage itself, a duplicate, not an id) is the cell's error.
+#[tokio::test]
+async fn elsa_cell_reads_stages_reaches_the_client_within_bounds() {
+    use tamma_brain_protocol::internal::InternalCellDecision;
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rs", "seat-rs", CellPool::Desktop)
+            .await;
+    let with_reads = |reads: Vec<&str>| {
+        let InternalCellDecision::Execute(mut step) = step_with_turns(Some(8)) else {
+            unreachable!()
+        };
+        step.reads_stages = Some(reads.into_iter().map(String::from).collect());
+        InternalCellDecision::Execute(step)
+    };
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(with_reads(vec!["plan", "understand"]));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(
+        next.body["decision"]["body"]["reads_stages"],
+        json!(["plan", "understand"])
+    );
+    let nine: Vec<&str> = vec!["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    for bad in [
+        nine,
+        vec!["implement"],
+        vec!["plan", "plan"],
+        vec!["not an id"],
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(with_reads(bad.clone()));
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_GATEWAY,
+            "{bad:?}: {}",
+            next.body
+        );
+    }
 }
 
 #[tokio::test]
@@ -3981,6 +4031,7 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
         output_schema: Some(REVIEW_VOTE_OUTPUT_SCHEMA.into()),
         review_vote: Some(true),
         labels: None,
+        reads_stages: None,
     }));
     let to_review = owner
         .post(
@@ -4018,6 +4069,7 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
             "tamma:p2".into(),
             "tamma:auto".into(),
         ]),
+        reads_stages: None,
     }));
 
     // Submit vote receipt with executed_role: "pentester".
@@ -4083,6 +4135,7 @@ async fn elsa_cell_d15_wave0_v3_triage_roles_review_vote_labels_and_executed_rol
         output_schema: None,
         review_vote: None,
         labels: Some(vec!["arbitrary-free-text-label".into()]),
+        reads_stages: None,
     }));
     let bad_upstream = owner
         .post(

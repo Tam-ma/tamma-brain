@@ -642,6 +642,16 @@
             "null"
           ]
         },
+        "reads_stages": {
+          "description": "Earlier stages whose output the client adds to this step, as on [`crate::StepDirective::reads_stages`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
         },

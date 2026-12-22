@@ -258,7 +258,7 @@
   ],
   "engine": {
     "baseline": 1,
-    "current": 4,
+    "current": 5,
     "features": {
       "call:git_action": 1,
       "call:mcp_tool": 1,
@@ -321,6 +321,7 @@
       "field:StageDef.on_fail": 1,
       "field:StageDef.on_pass": 1,
       "field:StageDef.on_revise": 1,
+      "field:StageDef.reads_stages": 5,
       "field:StageDef.requires": 1,
       "field:StageDef.role": 1,
       "field:StageDef.spawn": 1,
@@ -491,6 +492,11 @@
       "max": 3,
       "note": "Longest acyclic spawn chain; recursive spawns must set on_depth_limit.",
       "path": "spawn depth"
+    },
+    {
+      "max_items": 8,
+      "note": "Stages of the same workflow; not the stage itself; no duplicates.",
+      "path": "workflows[].stages[].reads_stages"
     },
     {
       "max_items": 16,

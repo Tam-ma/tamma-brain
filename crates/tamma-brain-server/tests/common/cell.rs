@@ -326,6 +326,7 @@ fn step(stage: &str, title: &str) -> InternalStep {
         output_schema: None,
         review_vote: None,
         labels: None,
+        reads_stages: None,
     }
 }
 
@@ -594,6 +595,7 @@ async fn start(
             output_schema: None,
             review_vote: None,
             labels: None,
+            reads_stages: None,
         }
     } else {
         step("plan", &req.issue.title)

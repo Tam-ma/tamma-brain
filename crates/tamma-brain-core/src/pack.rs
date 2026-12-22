@@ -261,6 +261,13 @@ pub struct StageDef {
     /// `not_delivered`, leaving the verified change on its local branch.
     #[serde(default)]
     pub on_denied: Option<TargetDef>,
+    /// Earlier stages of this workflow whose output this stage reads. The
+    /// client adds, for each, the output of its latest completed attempt in
+    /// this run (or a note that it has not run) from its own run history;
+    /// Brain never sees that output. At most 8, no duplicates, not the stage
+    /// itself. Engine 5.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_stages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -340,6 +347,8 @@ pub struct CompiledStage {
     pub depth_limit_explicit: bool,
     /// Deliver only: target when every requested action was denied.
     pub on_denied: Target,
+    /// Earlier stages whose output the client adds to this stage's turns.
+    pub reads_stages: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +558,30 @@ fn compile_workflow(
         let template = src
             .map(|src| Template::parse(&src).map_err(|e| format!("stage '{}': {e}", s.stage_id)))
             .transpose()?;
+        if s.reads_stages.len() > F::MAX_READS_STAGES {
+            return Err(format!(
+                "stage '{}': reads_stages lists more than {} stages",
+                s.stage_id,
+                F::MAX_READS_STAGES
+            ));
+        }
+        for (i, read) in s.reads_stages.iter().enumerate() {
+            if !index.contains_key(read) {
+                return Err(format!(
+                    "stage '{}': reads_stages names unknown stage '{read}'",
+                    s.stage_id
+                ));
+            }
+            if *read == s.stage_id {
+                return Err(format!("stage '{}': reads_stages names itself", s.stage_id));
+            }
+            if s.reads_stages[..i].contains(read) {
+                return Err(format!(
+                    "stage '{}': reads_stages names '{read}' twice",
+                    s.stage_id
+                ));
+            }
+        }
         if s.kind == StageKind::Fanout {
             if s.spawn.len() < F::MIN_SPAWN || s.spawn.len() > F::MAX_SPAWN {
                 return Err(format!(
@@ -689,6 +722,7 @@ fn compile_workflow(
             on_depth_limit,
             depth_limit_explicit: s.on_depth_limit.is_some(),
             on_denied,
+            reads_stages: s.reads_stages.clone(),
         });
     }
 
@@ -1459,6 +1493,36 @@ mod tests {
             Err(CoreError::UpdateRequired)
         ));
         assert!(reg.resolve_new_for_protocol("t", "sample-main", 2).is_ok());
+    }
+
+    #[test]
+    fn reads_stages_names_earlier_stages_of_the_same_workflow() {
+        let reads = |ids: serde_json::Value| {
+            mutate_lite(move |wf| lite_stage(wf, "build")["reads_stages"] = ids)
+        };
+        let pack = reads(serde_json::json!(["outline", "look"])).expect("valid");
+        let wf = pack.workflows.get("sample-main").expect("wf");
+        let build = wf
+            .stages
+            .iter()
+            .find(|s| s.stage_id == "build")
+            .expect("build");
+        assert_eq!(build.reads_stages, vec!["outline", "look"]);
+        assert!(reads(serde_json::json!([])).is_ok());
+        for (bad, why) in [
+            (serde_json::json!(["nowhere"]), "unknown stage"),
+            (serde_json::json!(["build"]), "names itself"),
+            (serde_json::json!(["outline", "outline"]), "twice"),
+            (serde_json::json!(["mend"]), "unknown stage"),
+        ] {
+            let err = reads(bad.clone()).expect_err("refused").to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let nine: Vec<_> = (0..9).map(|_| "outline").collect();
+        let err = reads(serde_json::json!(nine))
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("more than 8"), "{err}");
     }
 
     #[test]

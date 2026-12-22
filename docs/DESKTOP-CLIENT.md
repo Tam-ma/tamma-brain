@@ -77,7 +77,13 @@ All are `POST` with a JSON body.
 
 `decision` is `{kind, body}`, where `kind` is one of:
 
-- `execute`: a `StepDirective`.
+- `execute`: a `StepDirective`. Its `reads_stages` (engine 5, optional) lists earlier
+  stages of the run, in order, whose output the client adds to this step's provider
+  turns from its own run history. For each stage, it adds the latest completed attempt.
+  Brain sends only the ids, never step output. A stage with no output, or truncated
+  output, must be said so in the step's input. A step that changes anything stops
+  instead. Desktop sends the closed note `inputs.stage_missing` or
+  `inputs.stage_truncated` on a `blocked` receipt, which escalates.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
   `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds

@@ -1320,6 +1320,7 @@ impl Engine {
                 output_schema: None,
                 review_vote: None,
                 labels: labels.as_deref(),
+                reads_stages: &stage.reads_stages,
             },
             now_ms,
         )
@@ -1569,6 +1570,8 @@ pub struct DirectiveParts<'a> {
     pub output_schema: Option<&'a str>,
     pub review_vote: Option<bool>,
     pub labels: Option<&'a [String]>,
+    /// Earlier stages whose output the client adds; empty for none.
+    pub reads_stages: &'a [String],
 }
 
 /// Refuse a run from a client that does not declare `optional_max_turns`:
@@ -1619,6 +1622,7 @@ pub fn finalize_directive(
         output_schema,
         review_vote,
         labels,
+        reads_stages,
     } = parts;
     let unlimited = exact_calls.iter().any(|call| {
         matches!(
@@ -1665,7 +1669,12 @@ pub fn finalize_directive(
     ];
     let review_vote_byte = [u8::from(review_vote.unwrap_or(false))];
     let labels_joined = labels.map(|ls| ls.join("\u{1f}"));
-    if output_schema.is_some() || review_vote.is_some() || labels.is_some() {
+    let reads_joined = reads_stages.join("\u{1f}");
+    if output_schema.is_some()
+        || review_vote.is_some()
+        || labels.is_some()
+        || !reads_stages.is_empty()
+    {
         hash_parts.push(b"\0");
         hash_parts.push(output_schema.unwrap_or_default().as_bytes());
         hash_parts.push(b"\0");
@@ -1675,6 +1684,10 @@ pub fn finalize_directive(
         hash_parts.push(b"\0");
         if let Some(joined) = labels_joined.as_deref() {
             hash_parts.push(joined.as_bytes());
+        }
+        if !reads_stages.is_empty() {
+            hash_parts.push(b"\0");
+            hash_parts.push(reads_joined.as_bytes());
         }
     }
     let directive_hash = hex::encode(sha256(&hash_parts));
@@ -1696,6 +1709,7 @@ pub fn finalize_directive(
         output_schema: output_schema.map(str::to_string),
         review_vote,
         labels: labels.map(<[String]>::to_vec),
+        reads_stages: (!reads_stages.is_empty()).then(|| reads_stages.to_vec()),
     })
 }
 
