@@ -587,6 +587,14 @@
         "status": {
           "$ref": "#/definitions/ReceiptStatus"
         },
+        "targets": {
+          "description": "Of a step or child with `count_targets`, and only there (Tamma #806): how many targets its output lists. Passed to the cell unchanged within [`targets_ok`] (`400 invalid_targets`, `400 unexpected_targets`); zero, or more than the stage that runs a flow for each takes, fails that stage.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
         "tests_passed": {
           "type": [
             "boolean",
@@ -691,21 +699,32 @@
     },
     "TargetReasonCode": {
       "description": "Why a target did not succeed: Tamma #799's closed list.",
-      "type": "string",
-      "enum": [
-        "failed",
-        "skipped_after_failure",
-        "approval_denied",
-        "plan_changed",
-        "missing_stage_output",
-        "truncated_stage_output",
-        "cancelled",
-        "interrupted",
-        "timed_out",
-        "unreachable",
-        "governance_denied",
-        "unknown_state",
-        "too_many_items"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "failed",
+            "skipped_after_failure",
+            "approval_denied",
+            "plan_changed",
+            "missing_stage_output",
+            "truncated_stage_output",
+            "cancelled",
+            "interrupted",
+            "timed_out",
+            "unreachable",
+            "governance_denied",
+            "unknown_state",
+            "too_many_items"
+          ]
+        },
+        {
+          "description": "Tamma #806: of a child flow that completed, whose part the client could not bring together with the others. Only with `failed`, and only for a child of a `sub_flow` stage with `for_each`.",
+          "type": "string",
+          "enum": [
+            "merge_conflict"
+          ]
+        }
       ]
     },
     "TargetStatus": {

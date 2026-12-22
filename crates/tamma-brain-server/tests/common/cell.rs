@@ -682,12 +682,14 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             step: step(&child.stage, "the child flow's step"),
             inputs: None,
             reads_stages: None,
+            target: None,
         }]
     };
     let states = (!child.finished).then(|| {
         vec![tamma_brain_protocol::ChildState {
             child_run_id: cid,
             state,
+            target: None,
         }]
     });
     respond(
@@ -698,6 +700,9 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             await_all: true,
             children,
             child_states: states,
+            for_each: None,
+            output: None,
+            count_targets: None,
         },
     )
 }
@@ -1076,8 +1081,12 @@ async fn next(
                         step: step("red", "write the failing tests"),
                         inputs: None,
                         reads_stages: None,
+                        target: None,
                     }],
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 },
             )
         }
@@ -1103,6 +1112,7 @@ async fn next(
                     step: step("implement", "child review"),
                     inputs: None,
                     reads_stages: None,
+                    target: None,
                 });
             }
             let bm = advance_bookmark(inner, &id, "fan");
@@ -1115,6 +1125,9 @@ async fn next(
                     await_all: true,
                     children,
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 },
             )
         }

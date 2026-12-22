@@ -459,17 +459,19 @@
       "additionalProperties": false
     },
     "ForEachMode": {
-      "description": "The only mode engine 7 runs.",
+      "description": "How the targets take turns. A step's `for_each` is always `sequential`; `parallel` is only for a `sub_flow` stage's child flows (Tamma #806), which then all run at once.",
       "type": "string",
       "enum": [
-        "sequential"
+        "sequential",
+        "parallel"
       ]
     },
     "ForEachOnError": {
-      "description": "The only error handling engine 7 runs: stop at the first target that fails.",
+      "description": "What a target that fails does to the others. A step's `for_each` always stops at the first; `continue` is only for a `sub_flow` stage's child flows (Tamma #806).",
       "type": "string",
       "enum": [
-        "stop"
+        "stop",
+        "continue"
       ]
     },
     "HygieneOp": {
@@ -767,6 +769,13 @@
         "compiled_brief": {
           "description": "Compiled markdown brief for this step only.",
           "type": "string"
+        },
+        "count_targets": {
+          "description": "Tamma #806 (engine 11): a later stage starts a flow for each target this step lists, so the receipt says how many in [`StepReceipt::targets`]. Only ever `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "directive_hash": {
           "description": "Hex SHA-256 over the directive's content fields.",

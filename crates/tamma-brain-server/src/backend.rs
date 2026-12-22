@@ -47,13 +47,16 @@ use tamma_brain_protocol::{
         is_closed_vocabulary_workflow, needs_run_context,
     },
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
-    ChildState, Decision, DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse,
-    ExactCall, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse,
-    OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
-    RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
-    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
-    PROTOCOL_VERSION_V3,
+    ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective, EvaluateRequest,
+    EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
+    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext,
+    RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows,
+    StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion,
+    WaitingFor, CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+};
+use tamma_brain_protocol::{
+    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -201,9 +204,21 @@ const MAX_SUB_FLOW_INPUTS: usize = 16;
 const MAX_SUB_FLOW_INPUT_UTF16: usize = 500;
 const MAX_SUB_FLOW_READ_ID: usize = 64;
 
+/// Inputs the cell gives a child of a stage that runs a flow per target
+/// itself, when the child declares them (Tamma #806): its target's number
+/// and how many there are, in digits. The parent's flow may not give them,
+/// so they come on top of its [`MAX_SUB_FLOW_INPUTS`].
+const TARGET_INPUT_INDEX: &str = "index";
+const TARGET_INPUT_COUNT: &str = "count";
+
 /// A `sub_flow` child's `inputs` and `reads_stages` within the cell's own
 /// bounds: they reach the client unchanged, or the answer is refused.
-fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn) -> bool {
+/// `target` is the child's target number and the stage's `max`, for a
+/// child of a stage with `for_each`.
+fn valid_sub_flow_fields(
+    ch: &tamma_brain_protocol::internal::InternalChildSpawn,
+    target: Option<(usize, usize)>,
+) -> bool {
     // `[a-z][a-z0-9_]{0,63}`.
     let name_ok = |n: &str| {
         n.len() <= 64
@@ -216,8 +231,31 @@ fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn
         v.encode_utf16().count() <= MAX_SUB_FLOW_INPUT_UTF16
             && !v.chars().any(|c| c.is_control() || c == '{' || c == '}')
     };
+    // A number as the cell writes it: digits, no leading zero.
+    let number = |v: &str| {
+        {
+            (v.len() == 1 || !v.starts_with('0'))
+                && v.len() <= 2
+                && v.bytes().all(|b| b.is_ascii_digit())
+        }
+        .then(|| v.parse::<usize>().ok())
+        .flatten()
+    };
     let inputs_ok = ch.inputs.as_ref().map_or(true, |m| {
-        m.len() <= MAX_SUB_FLOW_INPUTS && m.iter().all(|(n, v)| name_ok(n) && value_ok(v))
+        let given = |n: &&String| {
+            target.is_none()
+                || (n.as_str() != TARGET_INPUT_INDEX && n.as_str() != TARGET_INPUT_COUNT)
+        };
+        let target_ok = target.map_or(true, |(at, max)| {
+            m.get(TARGET_INPUT_INDEX)
+                .map_or(true, |v| number(v) == Some(at))
+                && m.get(TARGET_INPUT_COUNT).map_or(true, |v| {
+                    number(v).is_some_and(|count| at < count && count <= max)
+                })
+        });
+        m.keys().filter(given).count() <= MAX_SUB_FLOW_INPUTS
+            && m.iter().all(|(n, v)| name_ok(n) && value_ok(v))
+            && target_ok
     });
     // A stage id (letters, digits, `.`, `_`, `-`, `:`), at most 64; ASCII
     // only, as every stage id the gateway passes on.
@@ -233,12 +271,20 @@ fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn
 }
 
 /// `child_states` from a cell within bounds: at most
-/// [`MAX_PENDING_CHILDREN`], each naming an instance id the gateway accepts.
+/// [`MAX_PENDING_CHILDREN`], each naming an instance id the gateway accepts
+/// once, and a target (Tamma #806) as the cell names one; `ended` only for
+/// a child with a target, which only a stage with `for_each` has.
 fn child_states_ok(states: &[ChildState]) -> bool {
     states.len() <= MAX_PENDING_CHILDREN
-        && states
-            .iter()
-            .all(|s| opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
+        && states.iter().enumerate().all(|(i, s)| {
+            opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS)
+                && !states[..i].iter().any(|o| o.child_run_id == s.child_run_id)
+                && s.target
+                    .as_deref()
+                    .map_or(s.state != ChildRunState::Ended, |t| {
+                        target_number(t, MAX_FOR_EACH_FLOWS).is_some()
+                    })
+        })
 }
 
 /// `child_states` as the client sees them: each child named by its client
@@ -254,10 +300,95 @@ fn public_child_states(
             Some(ChildState {
                 child_run_id: id_of(&s.child_run_id)?.to_string(),
                 state: s.state,
+                target: s.target,
             })
         })
         .collect();
     (!named.is_empty()).then_some(named)
+}
+
+/// The fields of a spawn answer for a stage that runs one child flow per
+/// target (Tamma #806, engine 11). They reach the client unchanged, or the
+/// answer is refused.
+struct PerTarget {
+    for_each: Option<ForEach>,
+    output: Option<Box<StepOutput>>,
+    count_targets: Option<bool>,
+}
+
+impl PerTarget {
+    /// The answer as the cell makes it (`CatalogFlowPolicy.EachChild.cs`,
+    /// `ValidateForEach`, `ValidateSubFlows`):
+    ///
+    /// * With `for_each`: 1 to [`MAX_FOR_EACH_FLOWS`] targets, an `output`
+    ///   of `local` caps only, and every child and child state for one
+    ///   target below `max`, each target for one child. `ended` never for
+    ///   a child at a step, and a sequential stage runs one child at a time.
+    /// * Without it: no `output`, and no child with a target (so none
+    ///   `ended`, [`child_states_ok`]).
+    /// * `count_targets` only ever `true`.
+    fn fits(
+        &self,
+        children: &[tamma_brain_protocol::internal::InternalChildSpawn],
+        states: &[ChildState],
+    ) -> bool {
+        if self.count_targets == Some(false) {
+            return false;
+        }
+        let Some(e) = &self.for_each else {
+            return self.output.is_none()
+                && children.iter().all(|c| c.target.is_none())
+                && states.iter().all(|s| s.target.is_none());
+        };
+        let max = e.max as usize;
+        let output_ok = self.output.as_deref().map_or(true, |o| {
+            o.report.is_none()
+                && o.result_from.is_none()
+                && o.rules.is_none()
+                && output_in_bounds(o)
+        });
+        // Each child named once per target and each target for one child,
+        // whether it is at a step, in `child_states`, or both.
+        let mut targets: Vec<(&str, usize)> = Vec::new();
+        let named = children
+            .iter()
+            .map(|c| (c.elsa_instance_id.as_str(), c.target.as_deref()))
+            .chain(
+                states
+                    .iter()
+                    .map(|s| (s.child_run_id.as_str(), s.target.as_deref())),
+            );
+        for (inst, target) in named {
+            let Some(n) = target.and_then(|t| target_number(t, max)) else {
+                return false;
+            };
+            match targets.iter().find(|(i, _)| *i == inst) {
+                Some((_, m)) if *m != n => return false,
+                Some(_) => {}
+                None if targets.iter().any(|(_, m)| *m == n) => return false,
+                None => targets.push((inst, n)),
+            }
+        }
+        let ended_at_step = states.iter().any(|s| {
+            s.state == ChildRunState::Ended
+                && children
+                    .iter()
+                    .any(|c| c.elsa_instance_id == s.child_run_id)
+        });
+        for_each_in_bounds(e, MAX_FOR_EACH_FLOWS)
+            && output_ok
+            && !ended_at_step
+            && (e.mode == ForEachMode::Parallel || targets.len() <= 1)
+    }
+
+    /// A child's target number and the stage's `max`, once [`Self::fits`].
+    fn target_of(
+        &self,
+        ch: &tamma_brain_protocol::internal::InternalChildSpawn,
+    ) -> Option<(usize, usize)> {
+        let max = self.for_each.as_ref()?.max as usize;
+        Some((target_number(ch.target.as_deref()?, max)?, max))
+    }
 }
 
 /// The client run ids of the children a spawn answer names, and the children
@@ -932,16 +1063,29 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         })
         // The cell's own bounds (`CatalogFlowPolicy.ValidateForEach`): a
         // stage id of at most 64, and 1 to 32 targets.
+        // A step's `for_each` stays sequential and stops at the first
+        // failure: the other ways are only for a flow per target (#806).
         && x.for_each.as_ref().map_or(true, |e| {
-            e.from_stage.len() <= MAX_SUB_FLOW_READ_ID
-                && is_valid_id(&e.from_stage)
-                && (1..=MAX_FOR_EACH_TARGETS as u32).contains(&e.max)
+            for_each_in_bounds(e, MAX_FOR_EACH_TARGETS)
+                && e.mode == ForEachMode::Sequential
+                && e.on_error == ForEachOnError::Stop
         })
+        // Tamma #806: only ever `true`.
+        && x.count_targets != Some(false)
         && x.output.as_deref().map_or(true, output_in_bounds)
         && x.hash.as_deref().map_or(true, hash_in_bounds)
         && x.brief_fill
             .as_ref()
             .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
+}
+
+/// A `for_each` as the cell's checker takes it
+/// (`CatalogFlowPolicy.ValidateForEach`): a stage id of at most 64, and 1 to
+/// `max` targets (32 on a step, 8 with `sub_flow`).
+fn for_each_in_bounds(e: &tamma_brain_protocol::ForEach, max: usize) -> bool {
+    e.from_stage.len() <= MAX_SUB_FLOW_READ_ID
+        && is_valid_id(&e.from_stage)
+        && (1..=max as u32).contains(&e.max)
 }
 
 /// A step's `hash` as the cell makes it (`ValidateHashes`, `StepHashOf`):
@@ -1831,6 +1975,9 @@ impl ElsaCellBackend {
                 await_all,
                 children,
                 child_states,
+                for_each,
+                output,
+                count_targets,
             } => self.spawn(
                 next,
                 instance,
@@ -1839,6 +1986,11 @@ impl ElsaCellBackend {
                 await_all,
                 children,
                 child_states,
+                PerTarget {
+                    for_each,
+                    output,
+                    count_targets,
+                },
                 now_ms,
             ),
         }
@@ -1854,11 +2006,13 @@ impl ElsaCellBackend {
         await_all: bool,
         children: Vec<tamma_brain_protocol::internal::InternalChildSpawn>,
         child_states: Option<Vec<ChildState>>,
+        each: PerTarget,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         if !is_valid_id(&stage_id)
             || children.len() > MAX_PENDING_CHILDREN
             || child_states.as_deref().is_some_and(|s| !child_states_ok(s))
+            || !each.fits(&children, child_states.as_deref().unwrap_or_default())
         {
             return Err(upstream("cell returned an invalid fan-out"));
         }
@@ -1879,7 +2033,7 @@ impl ElsaCellBackend {
             if !opaque_ok(&ch.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
                 || !opaque_ok(&ch.bookmark_token, MAX_BOOKMARK_CHARS)
                 || !is_valid_id(&ch.workflow_id)
-                || !valid_sub_flow_fields(ch)
+                || !valid_sub_flow_fields(ch, each.target_of(ch))
             {
                 return Err(upstream("cell returned an invalid child"));
             }
@@ -1976,6 +2130,7 @@ impl ElsaCellBackend {
                 directive,
                 inputs: ch.inputs,
                 reads_stages: ch.reads_stages,
+                target: ch.target,
             });
         }
         let public_states = child_states.and_then(|s| public_child_states(s, id_of));
@@ -2018,6 +2173,9 @@ impl ElsaCellBackend {
                     await_all,
                     children: out,
                     child_states: public_states,
+                    for_each: each.for_each,
+                    output: each.output,
+                    count_targets: each.count_targets,
                 }),
             },
             next_stage_id: Some(stage_id),

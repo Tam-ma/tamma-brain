@@ -114,3 +114,21 @@ fn seats_is_negotiable_in_the_header() {
         ])
     );
 }
+
+/// Tamma #806: Desktop declares `for_each_flows` in the header too, after
+/// the older ones.
+#[test]
+fn for_each_flows_is_negotiable_in_the_header() {
+    use tamma_brain_protocol::{CAPABILITY_FOR_EACH, CAPABILITY_FOR_EACH_FLOWS, CAPABILITY_SEATS};
+    assert_eq!(CAPABILITY_FOR_EACH_FLOWS, "for_each_flows");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["for_each_flows, seats, for_each"]).expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_FOR_EACH.to_string(),
+            CAPABILITY_SEATS.to_string(),
+            CAPABILITY_FOR_EACH_FLOWS.to_string(),
+        ])
+    );
+}

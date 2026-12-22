@@ -54,7 +54,7 @@
       "additionalProperties": false
     },
     "ChildRunState": {
-      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "description": "Where a child of a `sub_flow` stage stands.",
       "oneOf": [
         {
           "type": "string",
@@ -68,11 +68,18 @@
           "enum": [
             "waiting_for_person"
           ]
+        },
+        {
+          "description": "Tamma #806: only in a stage with `for_each`, which lists every child of the round, ended ones too. Such a child is never at a step.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
         }
       ]
     },
     "ChildState": {
-      "description": "One unfinished child of a `sub_flow` stage.",
+      "description": "One child of a `sub_flow` stage: unfinished, or with `for_each` any child of the round.",
       "type": "object",
       "required": [
         "child_run_id",
@@ -84,6 +91,13 @@
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"
+        },
+        "target": {
+          "description": "Of a `sub_flow` with `for_each` (Tamma #806): the target this child is for, `target-0` up.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -516,17 +530,19 @@
       "additionalProperties": false
     },
     "ForEachMode": {
-      "description": "The only mode engine 7 runs.",
+      "description": "How the targets take turns. A step's `for_each` is always `sequential`; `parallel` is only for a `sub_flow` stage's child flows (Tamma #806), which then all run at once.",
       "type": "string",
       "enum": [
-        "sequential"
+        "sequential",
+        "parallel"
       ]
     },
     "ForEachOnError": {
-      "description": "The only error handling engine 7 runs: stop at the first target that fails.",
+      "description": "What a target that fails does to the others. A step's `for_each` always stops at the first; `continue` is only for a `sub_flow` stage's child flows (Tamma #806).",
       "type": "string",
       "enum": [
-        "stop"
+        "stop",
+        "continue"
       ]
     },
     "HaltCode": {
@@ -968,7 +984,7 @@
                   "type": "boolean"
                 },
                 "child_states": {
-                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`. `children` then holds only those at a step.",
+                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`, and with `for_each` the ended ones of the round too. `children` then holds only those at a step.",
                   "type": [
                     "array",
                     "null"
@@ -982,6 +998,35 @@
                   "items": {
                     "$ref": "#/definitions/InternalChildSpawn"
                   }
+                },
+                "count_targets": {
+                  "description": "A later stage starts a flow for each target a child lists.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "for_each": {
+                  "description": "Tamma #806: one child per target.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ForEach"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "output": {
+                  "description": "With `for_each`: caps on the output that stays on the computer (`local` only).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/StepOutput"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "stage_id": {
                   "description": "Parent stage awaiting fan-in.",
@@ -1059,6 +1104,13 @@
         },
         "step": {
           "$ref": "#/definitions/InternalStep"
+        },
+        "target": {
+          "description": "Of a `sub_flow` with `for_each`: the target this child is for.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "workflow_id": {
           "type": "string"
@@ -1188,6 +1240,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "count_targets": {
+          "description": "Tamma #806 (engine 11): a later stage starts a flow for each target this step lists, so the receipt says how many in [`StepReceipt::targets`]. Only ever `true`.",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "exact_calls": {

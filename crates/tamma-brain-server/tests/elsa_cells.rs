@@ -4858,6 +4858,7 @@ async fn active_runs_name_children_by_their_client_run_ids() {
     t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState {
         child_run_id: instance.clone(),
         state: tamma_brain_protocol::ChildRunState::WaitingForPerson,
+        target: None,
     }]));
     let entry = |run_id: &str, instance: &str, children: Option<Vec<InternalActiveRun>>| {
         InternalActiveRun {
@@ -7378,7 +7379,14 @@ async fn seats_and_pass_reach_the_client_within_bounds() {
             .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
             .await
     };
-    for good in [panel.clone(), f["steps"][0].clone()] {
+    let trio = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["pass"] == "majority")
+        .expect("a review by three")
+        .clone();
+    for good in [panel.clone(), trio] {
         let r = send(good.clone()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let body = &r.body["decision"]["body"];
@@ -7679,6 +7687,554 @@ async fn a_start_declaring_seats_passes_it_to_the_cell() {
     let caps: Vec<String> =
         serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities");
     assert!(caps.iter().any(|c| c == "seats"), "{caps:?}");
+    t.desktop[0].fail_next_with_error(422, "client_update_required");
+    let r = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", r.body);
+}
+
+/// Tamma #806 (engine 11): the fixture's spawn answer of a stage that runs
+/// one flow per target, in `mode`, as the cell would send it for `start`.
+fn per_target_spawn(f: &Value, start: &Value, mode: &str) -> Value {
+    let d = f["decisions"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .find(|d| d["body"]["for_each"]["mode"] == mode)
+        .unwrap_or_else(|| panic!("a {mode} spawn"))
+        .clone();
+    json!({
+        "elsa_instance_id": "inst-parent",
+        "bookmark_token": "bm-parent",
+        "workflow_version": start["workflow_version"],
+        "pack_version": start["pack_version"],
+        "decision": d,
+    })
+}
+
+/// Tamma #806: a stage that runs one flow per target reaches the client
+/// as the cell sent it: `for_each`, `output` and `count_targets`, each
+/// child's `target` and inputs (the cell's `index` and `count` too), and
+/// `child_states` with `ended` children and their targets, each child named
+/// by the run id the client holds for it.
+#[tokio::test]
+async fn a_flow_per_target_reaches_the_client() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-pt", "seat-pt", CellPool::Desktop)
+            .await;
+    let engine = &t.h.state.engine;
+    for mode in ["parallel", "sequential"] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let cur = Cursor::from_start(&start);
+        let sent = per_target_spawn(&f, &start.body, mode);
+        t.desktop[0].fail_next_with_body(200, sent.clone());
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{mode}: {}", next.body);
+        assert_eq!(next.body["decision"]["kind"], "spawn_sub_workflows");
+        let body = &next.body["decision"]["body"];
+        let cell = &sent["decision"]["body"];
+        for key in ["for_each", "output", "count_targets"] {
+            assert_eq!(body[key], cell[key], "{mode} {key}");
+        }
+        let run_id = uuid_of(&start.body["run_id"]);
+        let id_of = |inst: &Value| {
+            json!(engine
+                .child_run_id(&run_id, inst.as_str().expect("instance"))
+                .to_string())
+        };
+        let sent_children = cell["children"].as_array().expect("children");
+        let got = body["children"].as_array().expect("children");
+        assert_eq!(got.len(), sent_children.len(), "{mode}");
+        for (got, sent) in got.iter().zip(sent_children) {
+            assert_eq!(got["child_run_id"], id_of(&sent["elsa_instance_id"]));
+            assert_eq!(got["target"], sent["target"]);
+            assert_eq!(got["inputs"], sent["inputs"]);
+            assert_eq!(got["reads_stages"], sent["reads_stages"]);
+        }
+        let want: Vec<Value> = cell["child_states"]
+            .as_array()
+            .expect("child_states")
+            .iter()
+            .map(|s| {
+                json!({"child_run_id": id_of(&s["child_run_id"]), "state": s["state"],
+                       "target": s["target"]})
+            })
+            .collect();
+        assert_eq!(body["child_states"], json!(want), "{mode}");
+        let raw = String::from_utf8_lossy(&next.raw);
+        assert!(
+            !raw.contains("inst-part") && !raw.contains("inst-step"),
+            "{raw}"
+        );
+    }
+}
+
+/// Tamma #806: a spawn answer the cell would never make is the cell's fault
+/// (`502`), never passed to the client.
+#[tokio::test]
+async fn a_flow_per_target_out_of_the_cells_bounds_is_refused() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-pb", "seat-pb", CellPool::Desktop)
+            .await;
+    let (owner, t) = (&owner, &t);
+    let send = |answer: Value| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut answer = answer;
+        answer["workflow_version"] = start.body["workflow_version"].clone();
+        answer["pack_version"] = start.body["pack_version"].clone();
+        t.desktop[0].fail_next_with_body(200, answer);
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let parallel = per_target_spawn(&f, &json!({}), "parallel");
+    let sequential = per_target_spawn(&f, &json!({}), "sequential");
+    let single = sub_flow_spawn(&f, &json!({}), f_states(&f));
+    let other_inputs = |n: usize| -> Value {
+        (0..n)
+            .map(|i| (format!("in_{i}"), json!("x")))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    // Within bounds: sixteen inputs of the parent's and the cell's two.
+    let mut full = parallel.clone();
+    let mut inputs = other_inputs(16);
+    inputs["index"] = json!("0");
+    inputs["count"] = json!("4");
+    full["decision"]["body"]["children"][0]["inputs"] = inputs;
+    for (what, good) in [
+        ("parallel", parallel.clone()),
+        ("sequential", sequential.clone()),
+        ("all inputs", full),
+    ] {
+        let r = send(good).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+    }
+    let edits: Vec<(&str, &Value, Edit)> = vec![
+        (
+            "max above 8",
+            &parallel,
+            Box::new(|b| b["for_each"]["max"] = json!(9)),
+        ),
+        (
+            "max 0",
+            &parallel,
+            Box::new(|b| b["for_each"]["max"] = json!(0)),
+        ),
+        (
+            "from_stage not an id",
+            &parallel,
+            Box::new(|b| b["for_each"]["from_stage"] = json!("find parts")),
+        ),
+        (
+            "output with a report",
+            &parallel,
+            Box::new(|b| b["output"]["report"] = json!({"met": {"count": true}})),
+        ),
+        (
+            "output empty",
+            &parallel,
+            Box::new(|b| b["output"] = json!({})),
+        ),
+        (
+            "a child without a target",
+            &parallel,
+            Box::new(|b| {
+                b["children"][0]
+                    .as_object_mut()
+                    .expect("child")
+                    .remove("target");
+            }),
+        ),
+        (
+            "a target at max",
+            &parallel,
+            Box::new(|b| {
+                b["children"][1]["target"] = json!("target-4");
+                b["child_states"][2]["target"] = json!("target-4");
+            }),
+        ),
+        (
+            "a target with a leading zero",
+            &parallel,
+            Box::new(|b| {
+                b["children"][0]["target"] = json!("target-00");
+                b["child_states"][0]["target"] = json!("target-00");
+            }),
+        ),
+        (
+            "two children for one target",
+            &parallel,
+            Box::new(|b| b["child_states"][3]["target"] = json!("target-1")),
+        ),
+        (
+            "a child with two targets",
+            &parallel,
+            Box::new(|b| {
+                b["child_states"].as_array_mut().expect("states").pop();
+                b["child_states"][0]["target"] = json!("target-3");
+            }),
+        ),
+        (
+            "a state without a target",
+            &parallel,
+            Box::new(|b| {
+                b["child_states"][3]
+                    .as_object_mut()
+                    .expect("state")
+                    .remove("target");
+            }),
+        ),
+        (
+            "an ended child at a step",
+            &parallel,
+            Box::new(|b| b["child_states"][0]["state"] = json!("ended")),
+        ),
+        (
+            "two children in a sequential round",
+            &sequential,
+            Box::new(|b| {
+                b["child_states"]
+                    .as_array_mut()
+                    .expect("states")
+                    .push(json!({"child_run_id": "inst-step-2", "state": "running",
+                                 "target": "target-2"}));
+            }),
+        ),
+        (
+            "count_targets false",
+            &sequential,
+            Box::new(|b| b["count_targets"] = json!(false)),
+        ),
+        (
+            "an index not the target's",
+            &parallel,
+            Box::new(|b| b["children"][0]["inputs"]["index"] = json!("1")),
+        ),
+        (
+            "an index with a leading zero",
+            &parallel,
+            Box::new(|b| b["children"][0]["inputs"]["index"] = json!("00")),
+        ),
+        (
+            "a count above max",
+            &parallel,
+            Box::new(|b| b["children"][0]["inputs"]["count"] = json!("5")),
+        ),
+        (
+            "a count not above the target",
+            &parallel,
+            Box::new(|b| b["children"][1]["inputs"]["count"] = json!("2")),
+        ),
+        (
+            "seventeen inputs of the parent's",
+            &parallel,
+            Box::new(move |b| b["children"][0]["inputs"] = other_inputs(17)),
+        ),
+        (
+            "a target without for_each",
+            &single,
+            Box::new(|b| b["children"][0]["target"] = json!("target-0")),
+        ),
+        (
+            "a state's target without for_each",
+            &single,
+            Box::new(|b| b["child_states"][1]["target"] = json!("target-0")),
+        ),
+        (
+            "ended without for_each",
+            &single,
+            Box::new(|b| b["child_states"][1]["state"] = json!("ended")),
+        ),
+        (
+            "output without for_each",
+            &single,
+            Box::new(|b| b["output"] = json!({"local": {"summary": {"max_items": 5}}})),
+        ),
+        (
+            "a for_each without targets",
+            &single,
+            Box::new(|b| {
+                b["for_each"] =
+                    json!({"from_stage": "find", "max": 4, "mode": "parallel", "on_error": "stop"})
+            }),
+        ),
+    ];
+    for (what, base, edit) in edits {
+        let mut answer = base.clone();
+        edit(&mut answer["decision"]["body"]);
+        let r = send(answer).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+    }
+}
+
+/// Tamma #806: a step's `for_each` stays sequential and stops at the
+/// first failure, and its `count_targets` is only ever `true`, which
+/// reaches the client unchanged.
+#[tokio::test]
+async fn a_step_counts_targets_and_its_for_each_stays_sequential() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ct", "seat-ct", CellPool::Desktop)
+            .await;
+    let (owner, t) = (&owner, &t);
+    let send = |step: Value| async move {
+        let step: tamma_brain_protocol::internal::InternalStep =
+            serde_json::from_value(step).expect("step");
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let find = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["count_targets"] == true)
+        .expect("a step that counts")
+        .clone();
+    let r = send(find.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["decision"]["body"]["count_targets"], true);
+    let mut not = find.clone();
+    not["count_targets"] = json!(false);
+    let r = send(not).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+    for (key, value) in [("mode", "parallel"), ("on_error", "continue")] {
+        let mut step = f["steps"][0].clone();
+        step["for_each"][key] = json!(value);
+        let r = send(step).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{key}: {}", r.body);
+    }
+}
+
+/// Tamma #806: a receipt's `targets` and a fan-in's `merge_conflict` reach
+/// the cell unchanged; `targets` out of the cell's bounds is refused with
+/// its code on next-step and evaluate alike, and the cell's own codes reach
+/// the client unchanged.
+#[tokio::test]
+async fn receipt_targets_and_merge_conflicts_reach_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-tg", "seat-tg", CellPool::Desktop)
+            .await;
+    let examples: Vec<Value> = f["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .filter(|r| {
+            r.get("targets").is_some()
+                || r["items"]
+                    .as_array()
+                    .is_some_and(|i| i.iter().any(|i| i["reason_code"] == "merge_conflict"))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(examples.len(), 2);
+    for e in &examples {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        for key in ["status", "targets", "items"] {
+            if let Some(v) = e.get(key) {
+                r[key] = v.clone();
+            }
+        }
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+        let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+        for key in ["targets", "items"] {
+            assert_eq!(hit.body["receipt"].get(key), e.get(key), "{key}");
+        }
+    }
+    let before = (
+        t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+        t.desktop[0].hits_on(PATH_EVALUATE).len(),
+    );
+    for bad in [-1, 1_000_001, i64::from(i32::MAX)] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        r["targets"] = json!(bad);
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r.clone())
+            .await;
+        assert_eq!(next.status, StatusCode::BAD_REQUEST, "{bad}: {}", next.body);
+        assert_eq!(
+            next.body["message"], "bad request: invalid_targets",
+            "{bad}"
+        );
+        let eval = owner
+            .post(
+                "/v1/workflows/evaluate",
+                json!({"run_token": cur.run_token, "kind": "gate", "autonomy": "guided",
+                       "receipt": r}),
+            )
+            .await;
+        assert_eq!(eval.status, StatusCode::BAD_REQUEST, "{bad}: {}", eval.body);
+        assert_eq!(
+            eval.body["message"], "bad request: invalid_targets",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        (
+            t.desktop[0].hits_on(PATH_NEXT_STEP).len(),
+            t.desktop[0].hits_on(PATH_EVALUATE).len(),
+        ),
+        before
+    );
+    for code in ["unexpected_targets", "invalid_targets", "invalid_items"] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        r["targets"] = json!(3);
+        t.desktop[0].fail_next_with_error(400, code);
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(
+            next.status,
+            StatusCode::BAD_REQUEST,
+            "{code}: {}",
+            next.body
+        );
+        assert_eq!(next.body["message"], format!("bad request: {code}"));
+    }
+}
+
+/// A stage with more targets than its `max` fails as `too_many_items`,
+/// which reaches the client unchanged.
+#[tokio::test]
+async fn too_many_items_reaches_the_client_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-tm", "seat-tm", CellPool::Desktop)
+            .await;
+    let example = f["escalations"]
+        .as_array()
+        .expect("escalations")
+        .iter()
+        .find(|e| e["reason_code"] == "too_many_items")
+        .expect("too_many_items")
+        .clone();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Escalate(
+        serde_json::from_value(example.clone()).expect("escalation"),
+    ));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "escalate", "{}", r.body);
+    assert_eq!(r.body["decision"]["body"], example);
+}
+
+/// Tamma #806: an active run's `child_states` keep each child's target and
+/// list the ended ones, named by the run ids the client holds. A run whose
+/// states the cell could not have made (`ended` without a target) is not
+/// shown.
+#[tokio::test]
+async fn active_runs_show_ended_children_and_their_targets() {
+    use tamma_brain_protocol::{ChildRunState, ChildState};
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ae", "seat-ae", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("subflow-parent").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut cur = Cursor::from_start(&start);
+    let (kind, spawn) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let run_id = uuid_of(&start.body["run_id"]);
+    let state = |inst: &str, state, target: Option<&str>| ChildState {
+        child_run_id: inst.into(),
+        state,
+        target: target.map(Into::into),
+    };
+    let (owner, start) = (&owner, &start);
+    let active = move || async move {
+        let r = owner.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.body["runs"]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .find(|run| run["run_id"] == start.body["run_id"])
+            .cloned()
+    };
+    t.desktop[0].active_child_states(Some(vec![
+        state("inst-part-0", ChildRunState::Ended, Some("target-0")),
+        state(
+            "inst-part-1",
+            ChildRunState::WaitingForPerson,
+            Some("target-1"),
+        ),
+    ]));
+    let run = active().await.expect("the parent run");
+    let id = |inst: &str| t.h.state.engine.child_run_id(&run_id, inst).to_string();
+    assert_eq!(
+        run["child_states"],
+        json!([
+            {"child_run_id": id("inst-part-0"), "state": "ended", "target": "target-0"},
+            {"child_run_id": id("inst-part-1"), "state": "waiting_for_person",
+             "target": "target-1"},
+        ])
+    );
+    for bad in [
+        vec![state("inst-part-0", ChildRunState::Ended, None)],
+        vec![state(
+            "inst-part-0",
+            ChildRunState::Running,
+            Some("target-8"),
+        )],
+        vec![
+            state("inst-part-0", ChildRunState::Running, Some("target-0")),
+            state("inst-part-0", ChildRunState::Ended, Some("target-0")),
+        ],
+    ] {
+        t.desktop[0].active_child_states(Some(bad.clone()));
+        assert!(active().await.is_none(), "{bad:?}");
+    }
+}
+
+/// A start that declares `for_each_flows` in the header passes it to the
+/// cell; one that does not gets the cell's `422 client_update_required` as
+/// `PROTOCOL.UPDATE_REQUIRED`, as for `seats`.
+#[tokio::test]
+async fn a_start_declaring_for_each_flows_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fe", "seat-fe", CellPool::Desktop)
+            .await;
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    let caps: Vec<String> =
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities");
+    assert!(caps.iter().any(|c| c == "for_each_flows"), "{caps:?}");
     t.desktop[0].fail_next_with_error(422, "client_update_required");
     let r = owner.start_v2("single-issue-cycle").await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);

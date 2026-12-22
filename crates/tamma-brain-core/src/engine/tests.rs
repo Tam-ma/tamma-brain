@@ -74,6 +74,7 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         calls: None,
         reason_code: None,
         votes: None,
+        targets: None,
         report: None,
     }
 }
@@ -119,6 +120,7 @@ fn failed() -> StepReceipt {
         calls: None,
         reason_code: None,
         votes: None,
+        targets: None,
         report: None,
     }
 }
@@ -2527,6 +2529,7 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         calls: None,
         reason_code: None,
         votes: None,
+        targets: None,
         report: None,
     };
 
@@ -3164,14 +3167,32 @@ fn receipt_votes_are_checked_with_the_cells_code() {
 /// (`unexpected_votes`), on `next-step` and on `evaluate` alike, as it
 /// refuses the other fields only a catalog step asks for. Votes out of the
 /// cell's bounds get `invalid_votes` first, as in the cell's gateway.
+/// Tamma #806 the same: a pack step never counts targets for a flow per
+/// target (`unexpected_targets`, or `invalid_targets` out of bounds), and
+/// no pack child is such a flow, so `merge_conflict` is `invalid_items`.
 #[test]
 fn pack_runs_refuse_votes_on_advance_and_evaluate_with_the_cells_codes() {
     use tamma_brain_protocol::{
-        AutonomyLevel, CallStatus, EvaluateKind, FillReasonCode, StepReceiptCall, StepVotes,
+        AutonomyLevel, CallStatus, EvaluateKind, FillReasonCode, StepReceiptCall, StepReceiptItem,
+        StepVotes, TargetReasonCode, TargetStatus,
     };
     let e = engine();
     type Edit = fn(&mut StepReceipt);
-    let cases: [(Edit, &str); 4] = [
+    let cases: [(Edit, &str); 8] = [
+        (|r| r.targets = Some(3), "unexpected_targets"),
+        (|r| r.targets = Some(-1), "invalid_targets"),
+        (|r| r.targets = Some(1_000_001), "invalid_targets"),
+        (
+            |r| {
+                r.status = ReceiptStatus::Failed;
+                r.items = Some(vec![StepReceiptItem {
+                    id: "target-0".into(),
+                    status: TargetStatus::Failed,
+                    reason_code: Some(TargetReasonCode::MergeConflict),
+                }]);
+            },
+            "invalid_items",
+        ),
         (
             |r| {
                 r.result = Some("approved".into());
@@ -3292,5 +3313,26 @@ fn evaluate_refuses_calls_and_fill_with_the_cells_codes() {
                 "{kind:?}: {err:?}"
             );
         }
+    }
+}
+
+/// Tamma #806: a receipt's `targets` within the cell's bounds, 0 to
+/// 1,000,000; anything else gets the cell's code.
+#[test]
+fn receipt_targets_are_checked_with_the_cells_code() {
+    let code = |n: i32| {
+        let mut r = ok(&[]);
+        r.targets = Some(n);
+        match validate_receipt(&r) {
+            Err(CoreError::BadRequest(m)) => Some(m),
+            Err(e) => panic!("{e:?}"),
+            Ok(()) => None,
+        }
+    };
+    for n in [0, 1, 8, 1_000_000] {
+        assert_eq!(code(n), None, "{n}");
+    }
+    for n in [-1, 1_000_001, i32::MAX, i32::MIN] {
+        assert_eq!(code(n).as_deref(), Some("invalid_targets"), "{n}");
     }
 }

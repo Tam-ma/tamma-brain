@@ -107,14 +107,17 @@ fn step_keys_match_the_type_and_the_fixture() {
     // The fixture steps together use every key, so a field Elsa adds to the
     // fixture fails here until the gateway reads it. `steps[0]` uses every
     // key but `after_calls`, which a step with `for_each` never has (Tamma
-    // #803).
+    // #803), and those of later engines, which later steps add: the entries
+    // a cell has pinned never change.
     let f = fixture();
     let keys_of =
         |s: &Value| -> BTreeSet<String> { s.as_object().expect("step").keys().cloned().collect() };
     let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
     assert_eq!(in_fixture, listed, "fixture steps");
     let mut fullest = keys_of(&items(&f, "steps")[0]);
-    fullest.insert("after_calls".into());
+    for later in ["after_calls", "seats", "pass", "count_targets"] {
+        fullest.insert(later.into());
+    }
     assert_eq!(fullest, listed, "fixture steps[0]");
 }
 
@@ -279,8 +282,13 @@ impl Seen {
             D::SpawnSubWorkflows {
                 children,
                 child_states,
+                for_each,
                 ..
             } => {
+                if let Some(e) = for_each {
+                    self.add("for_each_mode", &e.mode);
+                    self.add("for_each_on_error", &e.on_error);
+                }
                 for c in child_states.iter().flatten() {
                     self.add("child_state", &c.state);
                 }
@@ -493,14 +501,16 @@ fn for_each_items_keep_an_empty_list_and_refuse_unknown_values() {
 }
 
 /// `for_each` on a step: closed `mode` and `on_error`, no unknown fields.
+/// (`parallel` and `continue` parse since Tamma #806; the gateway refuses
+/// them on a step, where the cell never sends them.)
 #[test]
 fn for_each_refuses_unknown_values_and_fields() {
     let f = fixture();
     let step = &items(&f, "steps")[0];
     assert!(step["for_each"].is_object());
     for (key, value) in [
-        ("mode", Value::from("parallel")),
-        ("on_error", Value::from("continue")),
+        ("mode", Value::from("batched")),
+        ("on_error", Value::from("retry")),
         ("sample_future_field", Value::Bool(true)),
     ] {
         let mut bad = step.clone();
@@ -542,6 +552,8 @@ fn cell_error_codes_are_listed() {
         (400, "unexpected_reason_code"),
         (400, "unexpected_votes"),
         (400, "invalid_votes"),
+        (400, "unexpected_targets"),
+        (400, "invalid_targets"),
     ] {
         assert!(codes.contains(&want), "{want:?}");
     }
@@ -559,6 +571,7 @@ fn for_each_failure_reasons_have_examples() {
         .into_iter()
         .chain(tamma_brain_protocol::CALLS_FAILURE_REASONS)
         .chain(tamma_brain_protocol::SEATS_FAILURE_REASONS)
+        .chain(tamma_brain_protocol::FOR_EACH_FLOWS_FAILURE_REASONS)
     {
         assert!(codes.contains(want), "{want}");
     }
@@ -877,12 +890,11 @@ fn engine_10_fields_round_trip_and_refuse_unknown_values() {
         assert!(!votes_ok(&bad), "{bad:?}");
     }
 
-    let start: StartRunRequest = parse(&items(&f, "start_requests")[0]);
-    assert!(start
-        .capabilities
-        .expect("caps")
-        .iter()
-        .any(|c| c == "seats"));
+    assert!(items(&f, "start_requests").iter().any(|s| {
+        parse::<StartRunRequest>(s)
+            .capabilities
+            .is_some_and(|c| c.iter().any(|c| c == "seats"))
+    }));
 
     let decisions = items(&f, "decisions");
     let offer = decisions
@@ -940,4 +952,135 @@ fn next_flow_ids_and_versions_follow_the_cell() {
     ] {
         assert!(!ok(id, version), "{id} {version}");
     }
+}
+
+/// Tamma #806 (engine 11): a flow per target. The spawn's `for_each`,
+/// `output` and `count_targets`, each child's and child state's `target`,
+/// `ended`, a step's `count_targets`, a receipt's `targets` and
+/// `merge_conflict` round-trip unchanged, and their closed parts refuse
+/// anything else.
+#[test]
+fn engine_11_fields_round_trip_and_refuse_unknown_values() {
+    use tamma_brain_protocol::{
+        internal::{InternalActiveRun, InternalCellDecision},
+        targets_ok, StartRunRequest, StepReceipt, MAX_FOR_EACH_FLOWS,
+    };
+    let f = fixture();
+    let spawns: Vec<&Value> = items(&f, "decisions")
+        .iter()
+        .filter(|d| d["body"].get("for_each").is_some())
+        .collect();
+    let parallel = spawns
+        .iter()
+        .find(|d| d["body"]["for_each"]["mode"] == "parallel")
+        .expect("a parallel spawn");
+    assert!(spawns.iter().any(
+        |d| d["body"]["count_targets"] == true && d["body"]["for_each"]["mode"] == "sequential"
+    ));
+    let body = &parallel["body"];
+    assert_eq!(body["for_each"]["on_error"], "continue");
+    assert!(body["output"]["local"].is_object());
+    assert!(body["output"].get("report").is_none());
+    let states = body["child_states"].as_array().expect("child_states");
+    assert!(states.iter().any(|s| s["state"] == "ended"));
+    assert!(states.iter().all(|s| s["target"].is_string()));
+    for c in body["children"].as_array().expect("children") {
+        let target = c["target"].as_str().expect("target");
+        assert_eq!(c["inputs"]["index"], target.trim_start_matches("target-"));
+        assert!(c["inputs"]["count"].is_string());
+        assert!(!states
+            .iter()
+            .any(|s| s["child_run_id"] == c["elsa_instance_id"] && s["state"] == "ended"));
+    }
+    for (what, path, bad) in [
+        ("mode", "/body/for_each/mode", Value::from("batched")),
+        ("on_error", "/body/for_each/on_error", Value::from("retry")),
+        ("state", "/body/child_states/1/state", Value::from("done")),
+        ("target", "/body/child_states/1/target", Value::from(1)),
+        ("count_targets", "/body/count_targets", Value::from("yes")),
+        ("child target", "/body/children/0/target", Value::from(0)),
+    ] {
+        let mut d = (*parallel).clone();
+        let (parent, key) = path.rsplit_once('/').expect("path");
+        d.pointer_mut(parent).expect(parent)[key] = bad;
+        assert!(
+            serde_json::from_value::<InternalCellDecision>(d).is_err(),
+            "{what}"
+        );
+    }
+
+    let steps = items(&f, "steps");
+    let find = steps
+        .iter()
+        .find(|s| s["count_targets"] == true)
+        .expect("a step with count_targets");
+    let mut bad = find.clone();
+    bad["count_targets"] = Value::from(1);
+    assert!(serde_json::from_value::<InternalStep>(bad).is_err());
+
+    let receipts = items(&f, "receipts");
+    let counted = receipts
+        .iter()
+        .find(|r| r.get("targets").is_some())
+        .expect("a receipt with targets");
+    let r: StepReceipt = parse(counted);
+    assert!(r.targets.is_some_and(targets_ok));
+    for bad in [
+        Value::from("3"),
+        Value::from(1.5),
+        Value::from(5_000_000_000_i64),
+    ] {
+        let mut b = counted.clone();
+        b["targets"] = bad;
+        assert!(serde_json::from_value::<StepReceipt>(b).is_err());
+    }
+    assert!(targets_ok(0) && targets_ok(1_000_000));
+    assert!(!targets_ok(-1) && !targets_ok(1_000_001));
+    assert!(receipts.iter().any(|r| r["items"]
+        .as_array()
+        .is_some_and(|i| i.iter().any(|i| i["reason_code"] == "merge_conflict"))));
+
+    let ended = items(&f, "active_runs")
+        .iter()
+        .find(|r| {
+            r["child_states"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|s| s["state"] == "ended"))
+        })
+        .expect("an active run with an ended child");
+    let r: InternalActiveRun = parse(ended);
+    assert!(r.child_states.iter().flatten().all(|s| s.target.is_some()));
+
+    assert!(items(&f, "start_requests").iter().any(|s| {
+        parse::<StartRunRequest>(s).capabilities.is_some_and(|c| {
+            c.iter()
+                .any(|c| c == tamma_brain_protocol::CAPABILITY_FOR_EACH_FLOWS)
+        })
+    }));
+    assert_eq!(MAX_FOR_EACH_FLOWS, 8);
+}
+
+/// Targets are named as the cell names them: `target-0` up, no leading
+/// zero, below the stage's `max`.
+#[test]
+fn target_ids_follow_the_cell() {
+    use tamma_brain_protocol::target_number;
+    assert_eq!(target_number("target-0", 8), Some(0));
+    assert_eq!(target_number("target-7", 8), Some(7));
+    assert_eq!(target_number("target-3", 4), Some(3));
+    for bad in [
+        "target-8",
+        "target-4x",
+        "target-01",
+        "target-",
+        "target--1",
+        "target-+1",
+        "Target-1",
+        "target-1 ",
+        "t-1",
+        "",
+    ] {
+        assert_eq!(target_number(bad, 8), None, "{bad}");
+    }
+    assert_eq!(target_number("target-4", 4), None);
 }

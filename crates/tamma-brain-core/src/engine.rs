@@ -231,6 +231,13 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_VOTES));
     }
+    // Tamma #806: a count of 0 to 1,000,000. Zero or more than a stage
+    // takes fails that stage, not the receipt.
+    if r.targets
+        .is_some_and(|n| !tamma_brain_protocol::targets_ok(n))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_TARGETS));
+    }
     Ok(())
 }
 
@@ -246,6 +253,17 @@ fn refuse_catalog_only_fields(r: &StepReceipt) -> CoreResult<()> {
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS
     } else if r.votes.is_some() {
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_VOTES
+    } else if r.targets.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_TARGETS
+    } else if r
+        .items
+        .iter()
+        .flatten()
+        .any(|i| i.reason_code == Some(tamma_brain_protocol::TargetReasonCode::MergeConflict))
+    {
+        // Only a child flow of a stage that runs one per target completes
+        // with a part that could not be merged; a pack has none.
+        tamma_brain_protocol::CELL_ERROR_INVALID_ITEMS
     } else {
         return Ok(());
     };
@@ -1328,6 +1346,7 @@ impl Engine {
                 directive,
                 inputs: None,
                 reads_stages: None,
+                target: None,
             });
             ids.push(child_id);
         }
@@ -1346,6 +1365,9 @@ impl Engine {
                     await_all: stage.await_all,
                     children,
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 }),
             },
             next_stage_id: Some(stage.stage_id.clone()),
