@@ -42,6 +42,17 @@ if grep -q BRAIN_FLOWS_TEST_STORE_KEY "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
     --channel "$FLOWS_CHANNEL" --disable research)"
   BUILD_ARGS=(--build-arg "BRAIN_FLOWS_TEST_STORE_KEY=$store_key")
+  # The store holds the signed index and the flow files, nothing else: the signing key
+  # never leaves the build step's memory, and the relay keys reach the relays only
+  # through their environment. So the relay container's user may read all of it
+  # (mktemp -d makes the folder 0700, owned by the runner's user).
+  unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
+    ! -path "./$FLOWS_CHANNEL/flows/*/*.json" -print)"
+  if [[ -n "$unexpected" ]]; then
+    echo "::error::the flow store holds files it should not: $unexpected" >&2
+    exit 1
+  fi
+  chmod -R a+rX "$STORE_DIR"
   for pool in desktop saas; do
     upper="$(tr '[:lower:]' '[:upper:]' <<<"$pool")"
     export "FLOWS_${upper}_RELAY_URL=http://flow-relay-$pool:8080/v1/lite/flow-store"
@@ -113,6 +124,27 @@ if [[ -n "$BASE_REF" && "${SKIP_UPGRADE_CHECK:-0}" != "1" ]]; then
   sleep 2
   "${dc[@]}" rm -sf desktop-cell-1
   echo ">>> Baseline '$BASE_REF' seeded; upgrading DB with two #588 Desktop cells + two SaaS cells..."
+fi
+
+# The relays first: a relay that cannot serve its store fails the run here, with its
+# log (from the cleanup trap), instead of leaving the cells waiting for flows.
+if [[ -n "$STORE_DIR" ]]; then
+  "${dc[@]}" up -d flow-relay-desktop flow-relay-saas
+  for relay in flow-relay-desktop flow-relay-saas; do
+    for _ in $(seq 1 30); do
+      if "${dc[@]}" logs --no-color "$relay" 2>/dev/null | grep -q 'flow relay: listening'; then
+        continue 2
+      fi
+      state="$("${dc[@]}" ps -a --format '{{.State}}' "$relay")"
+      if [[ "$state" != running && "$state" != created && "$state" != restarting ]]; then
+        echo "::error::$relay stopped ($state) before it served its store; its log follows" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    echo "::error::$relay did not start serving its store within 30s" >&2
+    exit 1
+  done
 fi
 
 # S2 multi-cell check: start BOTH cells per pool concurrently against the shared pool DBs.

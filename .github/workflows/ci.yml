@@ -181,15 +181,14 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The cell engine the gateway now speaks (engines up to 11, Tamma #807), with
-          # Tamma main with #809 (squash ed5daa5), which lets a test image trust a
-          # flow store of its own: run.sh signs one per run.
-          - name: engine 11
-            ref: ed5daa5579e3274581bdf5d1d5728e6245ccaed9
+          # The go-live cell: Tamma dff2ab5 (#808, engine 12), with #809's test store
+          # build arg, so run.sh signs a flow store of its own per run.
+          - name: engine 12
+            ref: dff2ab5ed336880477e2033610aaa42bda6e875c
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
           # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
-          # It still has its flows built in; engine 11 cells read them from the
-          # signed flow store. REMOVE THIS ENTRY once the engine 11 image is live.
+          # It still has its flows built in; newer cells read them from the
+          # signed flow store. REMOVE THIS ENTRY once the dff2ab5 image is live.
           - name: live sha-65fa001
             ref: 65fa001f8d9cfbd868404bae371100c8ccb54d69
     steps:
