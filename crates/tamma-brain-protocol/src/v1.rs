@@ -420,6 +420,16 @@ pub struct StartRunRequest {
 /// 0.1.67).
 pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
+/// Client capability declaring that the client honours
+/// `StepDirective.reads_stages`: it adds the named stages' output from its own
+/// run history. A workflow that reads stages starts only for such a client.
+pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
+
+/// Whether `capabilities` advertises `capability`.
+pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
+    capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
+}
+
 /// Whether `capabilities` advertises [`CAPABILITY_OPTIONAL_MAX_TURNS`].
 pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS))
@@ -430,7 +440,8 @@ pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> boo
 /// Only transport-level compatibility capabilities that plain v1 start bodies cannot carry
 /// safely are accepted from the HTTP header; workflow feature capabilities such as `file_issue`
 /// or `acceptance` must come from the JSON start body.
-const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[CAPABILITY_OPTIONAL_MAX_TURNS];
+const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] =
+    &[CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
 const MAX_CAPABILITIES_HEADER_BYTES: usize =
@@ -456,7 +467,7 @@ pub fn merge_header_capabilities_all<'a>(
     check_capabilities(req)?;
     let mut total_bytes = 0usize;
     let mut header_tokens = 0usize;
-    let mut add_optional_max_turns = false;
+    let mut add: Vec<&'static str> = Vec::new();
     for raw in headers {
         total_bytes = total_bytes.saturating_add(raw.len());
         if total_bytes > MAX_CAPABILITIES_HEADER_BYTES {
@@ -467,25 +478,32 @@ pub fn merge_header_capabilities_all<'a>(
             if cap.is_empty() {
                 continue;
             }
-            if !HEADER_NEGOTIABLE_CAPABILITIES.contains(&cap) {
+            let Some(known) = HEADER_NEGOTIABLE_CAPABILITIES
+                .iter()
+                .find(|known| **known == cap)
+            else {
                 continue;
-            }
+            };
             header_tokens += 1;
             if header_tokens > limits::MAX_CAPABILITIES {
                 return Err("too many capabilities");
             }
-            if cap == CAPABILITY_OPTIONAL_MAX_TURNS {
-                add_optional_max_turns = true;
+            if !add.contains(known) {
+                add.push(known);
             }
         }
     }
-    if add_optional_max_turns {
+    // In a fixed order, whatever order the headers named them in.
+    for known in HEADER_NEGOTIABLE_CAPABILITIES {
+        if !add.contains(known) {
+            continue;
+        }
         let caps = req.capabilities.get_or_insert_with(Vec::new);
-        if !caps.iter().any(|c| c == CAPABILITY_OPTIONAL_MAX_TURNS) {
+        if !caps.iter().any(|c| c == known) {
             if caps.len() >= limits::MAX_CAPABILITIES {
                 return Err("too many capabilities");
             }
-            caps.push(CAPABILITY_OPTIONAL_MAX_TURNS.to_string());
+            caps.push((*known).to_string());
         }
     }
     check_capabilities(req)
@@ -595,6 +613,12 @@ pub struct StepDirective {
     /// Closed `tamma:` vocabulary; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// Earlier stages of this run whose output the client adds to this
+    /// step's provider turns, from its own run history: for each, the latest
+    /// completed attempt, or a note that it has not run. Brain never sees
+    /// that output. Omitted when the stage reads none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_stages: Option<Vec<String>>,
 }
 
 /// A typed, governed operation the client executes exactly as specified.
@@ -1841,6 +1865,10 @@ pub mod internal {
         /// Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub labels: Option<Vec<String>>,
+        /// Earlier stages whose output the client adds to this step, as on
+        /// [`crate::StepDirective::reads_stages`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reads_stages: Option<Vec<String>>,
     }
 
     /// A child instance started by the cell for a fan-out.

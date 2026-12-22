@@ -202,6 +202,29 @@ same keys as the index. The payload:
   and the gateway verifies it itself. See `docs/HETZNER-DEPLOYMENT.md`, "Flow
   holds".
 
+## Reading earlier steps
+
+A stage can list earlier stages of the same workflow whose output it needs:
+
+```json
+{"stage_id": "do", "reads_stages": ["understand", "plan", "approve"], ...}
+```
+
+The client adds, for each, the output of that stage's latest completed attempt in
+this run, from its own run history. Brain only passes the ids on the step's
+directive and never sees the output. Rules:
+- at most 8, no duplicates, not the stage itself;
+- every id is a stage of the same workflow that can run before this one on some
+  path (a loop back counts);
+- not on a fan-out stage, which runs no turn of its own. A child run reads its
+  own run only.
+
+The field is engine 5 (`field:StageDef.reads_stages`), so a playbook that uses
+it needs `"requires": {"engine": ">=5", "gateway": ">=0.5.0"}`. Lite starts a
+run whose workflow, or any child it can spawn, reads stages only for a client
+that declares the `reads_stages` capability; others get `426
+PROTOCOL.UPDATE_REQUIRED`. Desktop, Lite and Full flows use the same field.
+
 ## Running a playbook locally
 
 `tamma-brain-flows run` does a dry run, a scripted run or a replay on a local
