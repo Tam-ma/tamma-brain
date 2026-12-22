@@ -191,39 +191,39 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 69db5bf (engine 14: calls on an earlier stage's list,
-          # `from` params and the `data_calls` capability, #815; a flow's own file says
-          # in which pools it starts and `tamma:subflow` keeps it from clients, #817;
-          # with engine 13's stored prompts and #816, no crash on a wait that is overdue
-          # at start). Built here with the test store build arg, so run.sh signs a flow
-          # store (flows and prompts) of its own per run. SaaS runs e9c4838 (engine 13).
-          - name: engine 14, 69db5bf
-            ref: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
-            # S1 upgrade check: from the Desktop cells in production (bff40d0, below).
-            upgrade_from: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
+          # The next cell: Tamma 55b7cb1 (engine 14, wire unchanged: no prompts
+          # folder or built-in system prompts on the server, #814/#818/#820; #820
+          # also drops the AgentSeeder service and llm-call's ResolveAgentConfig
+          # step; an editing step may name a later stage in reads_stages, #821).
+          # Built here with the test store build arg, so run.sh signs a flow store
+          # (flows and prompts) of its own per run.
+          - name: engine 14, 55b7cb1
+            ref: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
+            # S1 upgrade check: from the cells in production (69db5bf, below).
+            upgrade_from: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
+            rollback_to: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
-            # The stage prompt case must run (real_cell_contract 4.7): run.sh
-            # fails, rather than skips it, if it does not find the capability.
+            # The stage prompt, pool and data call cases must run: run.sh fails,
+            # rather than skips them, if it does not find them in the source.
             stage_prompts: "1"
-            # The engine 14 cases must run too: each pool's catalog from the flow
-            # files' pools (#817) and the data call case (#815). run.sh fails if it
-            # does not find either in the source.
             file_pools: "1"
             data_calls: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bff40d0 on both
-          # pools (Tamma #811, engine 12, the cell's workflow catalog). Built here from
-          # the same commit, with the test store build arg as above: production's image
-          # trusts production's flow store, this one the run's own.
-          - name: live sha-bff40d0
-            ref: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
-            # S1 upgrade check: from the cells before (sha-dff2ab5), on whose
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-69db5bf on both
+          # pools (Tamma #817, engine 14). Built here from the same commit, with the
+          # test store build arg as above: production's image trusts production's
+          # flow store, this one the run's own.
+          - name: live sha-69db5bf
+            ref: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
+            # S1 upgrade check: from the cells before (sha-e9c4838), on whose
             # databases the production cells now run.
-            upgrade_from: dff2ab5ed336880477e2033610aaa42bda6e875c
+            upgrade_from: e9c4838bf30cb839cadb8485bfd30ac8817df80b
+            stage_prompts: "1"
+            file_pools: "1"
+            data_calls: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
