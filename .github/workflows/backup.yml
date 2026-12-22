@@ -17,7 +17,9 @@ on:
   schedule:
     - cron: "30 2 * * *"
   # A change to this workflow runs it once right after it merges, so a
-  # broken step shows up at once (and Backup watch opens an issue).
+  # broken step shows up at once (and Backup watch opens an issue). Skipped
+  # when today's backup already succeeded: a second run would write over a
+  # good set under the same date.
   push:
     branches: [main]
     paths: [".github/workflows/backup.yml"]
@@ -37,9 +39,38 @@ env:
   WRANGLER: npx --yes wrangler@4.169.1
 
 jobs:
+  gate:
+    name: Run now?
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = "push" ]; then
+            today="$(date -u +%F)"
+            done_today="$(gh run list --workflow backup.yml --branch main --status success --limit 10 \
+              --json createdAt -q "[.[] | select(.createdAt | startswith(\"$today\"))] | length")"
+            if [ "$done_today" -gt 0 ]; then
+              echo "::notice::Today's backup already succeeded; the change runs tonight."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   backup:
     name: Dump, encrypt, upload
-    if: github.ref == 'refs/heads/main'
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 40

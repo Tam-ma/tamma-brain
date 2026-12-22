@@ -9,6 +9,7 @@ on:
   workflow_run:
     workflows: ["Backup Hetzner stores", "Backup restore test"]
     types: [completed]
+    branches: [main]
   schedule:
     - cron: "15 7 * * *"
   workflow_dispatch:
@@ -46,8 +47,8 @@ jobs:
             last_conclusion="$(jq -r '.conclusion // empty' <<<"$last")"
             last_url="$(jq -r '.url // empty' <<<"$last")"
             if [ -z "$last_ok" ]; then
-              problem="No successful run among the last 20."
-              key="$last_url"
+              key="${last_url:-as of $(date -u +%F)}"
+              problem="No successful run among the last 20 ($key)."
             else
               age_h=$(( (now - $(date -u -d "$last_ok" +%s)) / 3600 ))
               if [ "$last_conclusion" != "success" ]; then
@@ -59,9 +60,13 @@ jobs:
               fi
             fi
 
-            local open
-            open="$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
-              | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')"
+            # Only issues this workflow opened.
+            local open opened_at
+            open="$(gh issue list --state open --author app/github-actions \
+              --search "in:title \"$title\"" --json number,title,createdAt \
+              | jq -c --arg t "$title" '[.[] | select(.title == $t)][0] // {}')"
+            opened_at="$(jq -r '.createdAt // empty' <<<"$open")"
+            open="$(jq -r '.number // empty' <<<"$open")"
             if [ -n "$problem" ]; then
               echo "::warning::$title: $problem"
               if [ -z "$open" ]; then
@@ -74,7 +79,9 @@ jobs:
                   gh issue comment "$open" --body "$problem"
                 fi
               fi
-            elif [ -n "$open" ]; then
+            elif [ -n "$open" ] && [[ "$last_ok" > "$opened_at" ]]; then
+              # Only a success that started after the issue was opened, so a
+              # retry still running does not close it on an older success.
               gh issue close "$open" --comment "Succeeded again: $last_url"
             fi
           }
