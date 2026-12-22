@@ -3581,9 +3581,32 @@ fn a_prompt_over_its_bounds_makes_the_flow_unavailable() {
         .err()
         .expect("128 KiB");
     assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
-    // Room for one byte of step text: offered, but the step, whose brief
-    // is longer, is not sent.
-    let e = at(full, full - 1);
+    // Readiness keeps room for the least a step of the stage is sent: its
+    // brief for the shortest issue and the shortest working agreements.
+    // The old one-byte room offered a flow that could never run.
+    let (_, wf) = bare
+        .registry()
+        .resolve_new(&auth().tenant_id, "sample-main")
+        .expect("resolve");
+    let build = wf
+        .stages
+        .iter()
+        .find(|s| s.stage_id == "build")
+        .expect("build");
+    let least = crate::stage_prompt::least_step_bytes(build);
+    assert!(least > crate::watermark::shortest_block_len(), "{least}");
+    let room = PL::MAX_PROMPT_TEXT_BYTES - full;
+    let err = prompt_start(&at(full, full - 1), PROMPT_CAPS)
+        .err()
+        .expect("one byte of room");
+    assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
+    let err = prompt_start(&at(full, room - least + 1), PROMPT_CAPS)
+        .err()
+        .expect("one byte short");
+    assert!(matches!(err, CoreError::NotAvailable(_)), "{err:?}");
+    // Exactly the least: offered. This issue's brief is longer than the
+    // shortest, so its step is not sent rather than cut.
+    let e = at(full, room - least);
     let (run, _) = prompt_start(&e, PROMPT_CAPS).expect("offered");
     let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
     let req = NextStepRequest {

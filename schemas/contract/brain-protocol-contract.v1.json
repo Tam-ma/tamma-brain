@@ -676,7 +676,7 @@
           },
           {
             "source": "step",
-            "text": "Keep to the sample change."
+            "text": "Model the threats to the sample change."
           }
         ]
       }
@@ -1750,7 +1750,7 @@
             },
             {
               "source": "step",
-              "text": "Keep to the sample change."
+              "text": "Model the threats to the sample change."
             }
           ]
         }

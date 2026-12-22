@@ -46,7 +46,7 @@ use tamma_brain_protocol::{
 use crate::{
     adapters::{SeatDevices, SeatIdempotency, SeatReplay},
     http::{LiteRequest, LiteResponse},
-    packs::{LitePacks, WORKFLOW_DISABLED},
+    packs::{LitePacks, PromptScope, WORKFLOW_DISABLED},
     retention::RETENTION,
     settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
     storage::SeatStorage,
@@ -99,6 +99,41 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
             None => format!("invalid JSON body: {e}"),
         })
     })
+}
+
+/// The parse every request body gets here, for [`crate::packs::Need::of`]
+/// to read a run token exactly as this service will.
+pub(crate) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
+    parse(body)
+}
+
+/// Before a run moves on: if its flow, or a child it can spawn, names a
+/// stage prompt, the engine must hold the texts that run pinned. Texts
+/// read for another run or for new runs are never used (`503`, as when they
+/// cannot be read), and a run whose pins are gone stops (not available).
+fn require_pinned_prompts(packs: &LitePacks, claims: &RunClaims) -> CoreResult<()> {
+    let resolved = packs.engine.registry().resolve_pinned(
+        &claims.pack_version,
+        &claims.workflow_id,
+        &claims.workflow_version,
+    );
+    // Not there: the engine refuses the request as before.
+    let Ok((pack, _)) = resolved else {
+        return Ok(());
+    };
+    if pack.prompts_from(&claims.workflow_id).is_empty() {
+        return Ok(());
+    }
+    match &packs.prompt_scope {
+        PromptScope::Run { run_id, pinned } if *run_id == claims.run_id.to_string() => {
+            if *pinned {
+                Ok(())
+            } else {
+                Err(tamma_brain_core::stage_prompt::unavailable())
+            }
+        }
+        _ => Err(crate::packs::UNAVAILABLE),
+    }
 }
 
 fn encode<T: serde::Serialize>(v: &T) -> CoreResult<Vec<u8>> {
@@ -860,6 +895,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        require_pinned_prompts(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
@@ -976,6 +1012,7 @@ impl<S: SeatStorage> SeatService<S> {
             self.signal(&seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::StaleStep);
         }
+        require_pinned_prompts(packs, &claims)?;
         let run_id = claims.run_id.to_string();
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);

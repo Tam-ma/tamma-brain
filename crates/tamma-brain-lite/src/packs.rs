@@ -83,10 +83,32 @@ impl Need {
     /// What `req` needs. Its run token is only opened to find the version;
     /// the seat service checks it as ever.
     pub fn of(req: &LiteRequest, settings: &LiteSettings) -> Self {
-        #[derive(serde::Deserialize)]
-        struct Body {
-            run_token: String,
-        }
+        use tamma_brain_protocol::{
+            CancelRunRequest, EvaluateRequest, NextStepRequest, OrcDecideRequest, RespondRequest,
+        };
+        // Exactly the parse the seat service makes of the same body, so
+        // that both read the same run from it.
+        let body = &req.body;
+        let token = |path: &str| -> Option<String> {
+            match path {
+                "/v1/workflows/next-step" => crate::seat::parse_body::<NextStepRequest>(body)
+                    .ok()
+                    .map(|b| b.run_token),
+                "/v1/workflows/respond" => crate::seat::parse_body::<RespondRequest>(body)
+                    .ok()
+                    .map(|b| b.run_token),
+                "/v1/workflows/cancel" => crate::seat::parse_body::<CancelRunRequest>(body)
+                    .ok()
+                    .map(|b| b.run_token),
+                "/v1/workflows/evaluate" => crate::seat::parse_body::<EvaluateRequest>(body)
+                    .ok()
+                    .map(|b| b.run_token),
+                "/v1/orc/decide" => crate::seat::parse_body::<OrcDecideRequest>(body)
+                    .ok()
+                    .map(|b| b.run_token),
+                _ => None,
+            }
+        };
         match req.path.as_str() {
             "/v1/workflows/start"
             | LITE_START_PATH
@@ -95,14 +117,11 @@ impl Need {
             // Read from the seat's storage alone.
             "/v1/workflows/events" => Self::Nothing,
             p if p.starts_with("/v1/workflows/") || p == "/v1/orc/decide" => {
-                // Only a body the seat service will take: one that names a
-                // key twice is refused there, and picks no version here.
-                let body: Option<Body> = tamma_brain_protocol::refuse_duplicate_keys(&req.body)
-                    .ok()
-                    .and_then(|()| serde_json::from_slice(&req.body).ok());
-                let claims = body.and_then(|b| {
+                // Only a body the seat service will take: anything else is
+                // refused there, and picks no version here.
+                let claims = token(p).and_then(|t| {
                     let codec = settings.token_codec().ok()?;
-                    codec.open_unchecked_expiry(&b.run_token).ok()
+                    codec.open_unchecked_expiry(&t).ok()
                 });
                 claims.map_or(Self::Nothing, |c| {
                     Self::Run(c.pack_version, c.run_id.to_string())
@@ -122,8 +141,22 @@ pub struct LitePacks {
     /// runs (`workflows.<id>.enabled: false`).
     pub disabled: BTreeSet<(String, String)>,
     /// The hash of each stage prompt the engine's texts are, by index key:
-    /// what a new run pins.
+    /// what a new run pins. Empty but for [`Need::NewRun`].
     pub prompt_pins: Arc<BTreeMap<String, String>>,
+    /// Whose stage prompt texts the engine sends.
+    pub prompt_scope: PromptScope,
+}
+
+/// Whose stage prompt texts a [`LitePacks`]' engine has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PromptScope {
+    /// None: its steps send no prompt, and one that needs some is refused.
+    #[default]
+    None,
+    /// The trusted index's, for new runs.
+    NewRuns,
+    /// Those the run `run_id` pinned; `pinned` is whether it pinned any.
+    Run { run_id: String, pinned: bool },
 }
 
 impl LitePacks {
@@ -174,6 +207,10 @@ pub fn decode_pins(stored: &str) -> Option<BTreeMap<String, String>> {
 struct CurrentPrompts {
     /// The index they were read from.
     index: String,
+    /// The packs whose prompts they are, as chosen from it.
+    active: Vec<String>,
+    /// Every key the active packs name, read or not.
+    named: BTreeSet<String>,
     texts: Arc<PromptTexts>,
     pins: Arc<BTreeMap<String, String>>,
     /// One could not be read: read the set again at the next request.
@@ -219,6 +256,9 @@ pub struct FlowsStatus {
     pub packs: BTreeMap<String, String>,
 }
 
+/// A prompt file read once: its length, and its text when any is left.
+type PromptObject = (u64, Option<Arc<str>>);
+
 /// One seat object's (or isolate's) view of the store.
 #[derive(Default)]
 pub struct PackCache {
@@ -230,9 +270,11 @@ pub struct PackCache {
     failed: RefCell<HashMap<String, u64>>,
     chosen: RefCell<Option<Chosen>>,
     built: RefCell<Option<Rc<LitePacks>>>,
-    /// Prompt texts by the hash of their file, cut ([`method_text`]);
-    /// `None` when nothing was left. An entry is always good.
-    prompt_objects: RefCell<HashMap<String, Option<Arc<str>>>>,
+    /// Prompt texts by the hash of their file, with the file's length, cut
+    /// ([`method_text`]); `None` when nothing was left. An entry is always
+    /// good for its hash; its length is checked against the index's at
+    /// every use.
+    prompt_objects: RefCell<HashMap<String, PromptObject>>,
     current_prompts: RefCell<Option<CurrentPrompts>>,
 }
 
@@ -267,19 +309,51 @@ impl PackCache {
                     let base = self.engine(settings, now)?;
                     // Exactly what the run pinned, never the index's.
                     return Ok(Rc::new(LitePacks {
-                        engine: base.engine.with_prompts(pinned),
+                        engine: base.engine.with_prompts(pinned.clone().unwrap_or_default()),
                         incomplete: base.incomplete,
                         disabled: base.disabled.clone(),
                         prompt_pins: Arc::default(),
+                        prompt_scope: PromptScope::Run {
+                            run_id: run_id.clone(),
+                            pinned: pinned.is_some(),
+                        },
                     }));
                 }
                 _ => {
                     self.choose(&from, trusted.clone()).await?;
                     self.current(&from, &trusted).await;
+                    let base = self.engine(settings, now)?;
+                    let current = self.current_for(&trusted).unwrap_or_default();
+                    return Ok(Rc::new(LitePacks {
+                        engine: base.engine.with_prompts(current.texts),
+                        incomplete: base.incomplete,
+                        disabled: base.disabled.clone(),
+                        prompt_pins: current.pins,
+                        prompt_scope: PromptScope::NewRuns,
+                    }));
                 }
             }
         }
         self.engine(settings, now)
+    }
+
+    /// The current prompts, when they are those of `trusted` and of the
+    /// packs chosen from it now.
+    fn current_for(&self, trusted: &Trusted) -> Option<CurrentPrompts> {
+        let active = self.chosen.borrow().as_ref().map(|c| c.active.clone());
+        let current = self.current_prompts.borrow().clone()?;
+        let same = current.index == trusted.sha256 && Some(&current.active) == active.as_ref();
+        same.then_some(current)
+    }
+
+    /// Every stage prompt key the packs new runs start on name, after a
+    /// [`Need::NewRun`].
+    pub fn named_prompts(&self) -> BTreeSet<String> {
+        let current = self.current_prompts.borrow();
+        current
+            .as_ref()
+            .map(|c| c.named.clone())
+            .unwrap_or_default()
     }
 
     /// The text of the prompt file at `path` with hash `sha256` (and `size`,
@@ -292,8 +366,14 @@ impl PackCache {
         sha256: &str,
         size: Option<u64>,
     ) -> Result<Option<Arc<str>>, ()> {
-        if let Some(t) = self.prompt_objects.borrow().get(sha256) {
-            return Ok(t.clone());
+        let cached = self.prompt_objects.borrow().get(sha256).cloned();
+        if let Some((len, t)) = cached {
+            // The same file under another listed size is not the file.
+            if size.is_some_and(|n| n != len) {
+                (from.log)("a stage prompt is not the file the index lists");
+                return Err(());
+            }
+            return Ok(t);
         }
         let path = from.path(path);
         if self.waits(&path, from.now) {
@@ -314,8 +394,10 @@ impl PackCache {
         if text.is_none() {
             (from.log)("a stage prompt has no text to send");
         }
+        let len = bytes.len() as u64;
         let mut objects = self.prompt_objects.borrow_mut();
-        Ok(objects.entry(sha256.to_string()).or_insert(text).clone())
+        let entry = objects.entry(sha256.to_string()).or_insert((len, text));
+        Ok(entry.1.clone())
     }
 
     /// The texts a run pinned, read from the objects by their hashes.
@@ -323,10 +405,10 @@ impl PackCache {
         &self,
         from: &Source<'_, R>,
         run_id: &str,
-    ) -> CoreResult<Arc<PromptTexts>> {
+    ) -> CoreResult<Option<Arc<PromptTexts>>> {
         let stored = from.store.run_prompts_get(run_id);
         let Some(stored) = stored.map_err(|_| UNAVAILABLE)? else {
-            return Ok(Arc::default());
+            return Ok(None);
         };
         let Some(pins) = decode_pins(&stored) else {
             (from.log)("a run's stage prompt pins are unreadable");
@@ -344,7 +426,7 @@ impl PackCache {
                 texts.insert(key, t);
             }
         }
-        Ok(Arc::new(texts))
+        Ok(Some(Arc::new(texts)))
     }
 
     /// Read the prompts the active packs name from `trusted`, once for
@@ -352,11 +434,14 @@ impl PackCache {
     /// not listed, cannot be read or has nothing left is left out: the
     /// flows that need it are not offered.
     async fn current<R: StoreReader>(&self, from: &Source<'_, R>, trusted: &Trusted) {
-        let done = |c: &CurrentPrompts| c.index == trusted.sha256 && !c.incomplete;
+        // Of this index and of the packs chosen from it now: a pack read
+        // again after a failure brings its own prompts.
+        let active = self.chosen.borrow().clone().unwrap_or_default().active;
+        let done =
+            |c: &CurrentPrompts| c.index == trusted.sha256 && c.active == active && !c.incomplete;
         if self.current_prompts.borrow().as_ref().is_some_and(done) {
             return;
         }
-        let active = self.chosen.borrow().clone().unwrap_or_default().active;
         let mut keys = BTreeSet::new();
         for ((tag, _), l) in &*self.loaded.borrow() {
             if let (Loaded::Runs(p), true) = (l, active.contains(tag)) {
@@ -367,6 +452,8 @@ impl PackCache {
         }
         let mut out = CurrentPrompts {
             index: trusted.sha256.clone(),
+            active,
+            named: keys.clone(),
             ..CurrentPrompts::default()
         };
         let (mut texts, mut pins) = (PromptTexts::default(), BTreeMap::new());
@@ -392,10 +479,6 @@ impl PackCache {
         let newest = self.trusted.borrow().as_ref().map(|t| t.sha256.clone());
         if newest.as_deref() != Some(trusted.sha256.as_str()) {
             return;
-        }
-        let same = |c: &CurrentPrompts| (&c.index, &c.pins) == (&out.index, &out.pins);
-        if !self.current_prompts.borrow().as_ref().is_some_and(same) {
-            *self.built.borrow_mut() = None;
         }
         *self.current_prompts.borrow_mut() = Some(out);
     }
@@ -590,21 +673,15 @@ impl PackCache {
         active.sort_by(|a, b| a.pack_id.cmp(&b.pack_id));
         let registry =
             PlaybookRegistry::with_unrunnable(active, pinned, waits, chosen.waiting, now);
-        // Only the trusted index's: an older set offers nothing.
-        let prompts = self
-            .current_prompts
-            .borrow()
-            .clone()
-            .filter(|c| trusted.as_ref().is_some_and(|t| t.sha256 == c.index))
-            .unwrap_or_default();
+        // No prompt texts: a request gets those it may send, by its need.
         let built = Rc::new(LitePacks {
             engine: Engine::new(
                 Arc::new(registry),
                 settings.token_codec().map_err(CoreError::Internal)?,
                 settings.watermarker().map_err(CoreError::Internal)?,
-            )
-            .with_prompts(prompts.texts),
-            prompt_pins: prompts.pins,
+            ),
+            prompt_pins: Arc::default(),
+            prompt_scope: PromptScope::None,
             incomplete: chosen.incomplete,
             disabled: trusted
                 .as_ref()

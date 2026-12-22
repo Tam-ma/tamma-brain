@@ -111,9 +111,16 @@ fn early_readers_refuse_a_repeated_key_too() {
     let s = Seat::new(&t, &t.fixture.keys, "tenant-pv", "seat-pv");
     assert_eq!(s.register().status, 201);
     let start = s.start_v2("sample-main");
-    let token = start.body["run_token"].as_str().expect("token");
-    let good = format!(r#"{{"run_token":"{token}","step_seq":1}}"#);
-    let twice = format!(r#"{{"run_token":"{token}","step_seq":1,"step_seq":2}}"#);
+    let cur = Cursor::from_start(&start);
+    let token = cur.run_token.as_str().expect("token");
+    // A whole body: one the seat service would not take picks no version.
+    let rest = format!(
+        r#""stage_id":{},"receipt":{}"#,
+        json!(cur.stage),
+        receipt(&["plan"])
+    );
+    let good = format!(r#"{{"run_token":"{token}","step_seq":1,{rest}}}"#);
+    let twice = format!(r#"{{"run_token":"{token}","step_seq":1,"step_seq":2,{rest}}}"#);
     let need = |body: &str| {
         Need::of(
             &request("/v1/workflows/next-step", "x", body),

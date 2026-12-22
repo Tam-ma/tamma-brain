@@ -54,8 +54,24 @@ pub struct FlowIndex {
     /// Prompt texts stages may name (engine 6), by `<role>/<action>`;
     /// `<role>/_system` is the role's own. An index without any is as it
     /// was before.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "prompt_entries"
+    )]
     pub prompts: BTreeMap<String, IndexedPrompt>,
+}
+
+/// Why an index whose `prompts` cannot be read is refused: fixed words, as
+/// a parse error would quote a prompt's name or path.
+pub const PROMPT_ENTRY_MALFORMED: &str = "index: a prompt entry is malformed";
+
+/// `prompts`, or an error that quotes nothing of it.
+fn prompt_entries<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, IndexedPrompt>, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    serde_json::from_value(raw).map_err(|_| serde::de::Error::custom(PROMPT_ENTRY_MALFORMED))
 }
 
 /// One prompt file in the index. Its object never changes nor goes once
@@ -304,7 +320,14 @@ pub fn verify_index(
     if head.schema != INDEX_SCHEMA {
         return Err(format!("index: unknown schema {:?}", head.schema));
     }
-    let index: FlowIndex = serde_json::from_slice(&payload).map_err(bad)?;
+    let index: FlowIndex = serde_json::from_slice(&payload).map_err(|e| {
+        // Its own words alone: the position could still point into it.
+        if e.to_string().starts_with(PROMPT_ENTRY_MALFORMED) {
+            PROMPT_ENTRY_MALFORMED.to_string()
+        } else {
+            bad(e)
+        }
+    })?;
     if index.target != target || index.channel != channel {
         return Err(format!(
             "index: signed for {}/{}, not {target}/{channel}",
@@ -324,7 +347,7 @@ pub fn verify_index(
     }
     // Names no prompt: an index is refused as a whole.
     if !index.prompts.iter().all(|(k, p)| prompt_entry_ok(k, p)) {
-        return Err("index: a prompt is not one it may list".into());
+        return Err(PROMPT_ENTRY_MALFORMED.into());
     }
     Ok(Trusted {
         sha256: hex::encode(sha256(&[&payload])),
@@ -791,8 +814,14 @@ mod tests {
             ("entry not an object", serde_json::json!({"a/b": "x"})),
         ];
         for (what, prompts) in cases {
-            check(&with_prompts(prompts)).expect_err(what);
+            let err = check(&with_prompts(prompts.clone())).expect_err(what);
+            // Fixed words: nothing of the entry, its key or its path.
+            assert_eq!(err, PROMPT_ENTRY_MALFORMED, "{what}");
         }
+        // A secret-looking name in a malformed entry is not echoed either.
+        let secret = serde_json::json!({"secret-role/secret-action": {"path": 7}});
+        let err = check(&with_prompts(secret)).expect_err("malformed");
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[test]

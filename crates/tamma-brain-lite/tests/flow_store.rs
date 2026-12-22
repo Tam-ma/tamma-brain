@@ -555,17 +555,42 @@ fn only_a_run_request_names_a_version_to_load() {
     let t = InProcess::new(Fixture::new(), 1);
     let s = Seat::new(&t, &t.fixture.keys, "tenant-n", "seat-1");
     assert_eq!(s.register().status, 201);
-    let started = s.start_v2("sample-main").body;
+    let start = s.start_v2("sample-main");
+    let cur = Cursor::from_start(&start);
+    let started = start.body;
     let token = started["run_token"].clone();
     let run_id = started["run_id"].as_str().expect("run_id").to_string();
     let need = |path: &str, body: Value| Need::of(&s.request(path, &body), &t.fixture.settings);
     // The run's id too, for the stage prompts it pinned.
     let run = Need::Run("sample@1.1.0".into(), run_id);
-    for path in ["next-step", "respond", "cancel", "evaluate"] {
+    // Whole bodies, as the seat service takes them: one it would refuse
+    // picks no version.
+    let bodies = [
+        (
+            "next-step",
+            json!({"step_seq": cur.step_seq, "stage_id": cur.stage,
+                             "receipt": receipt(&["plan"])}),
+        ),
+        ("respond", json!({})),
+        ("cancel", json!({})),
+        (
+            "evaluate",
+            json!({"kind": "ambiguity", "autonomy": "guided"}),
+        ),
+    ];
+    for (path, rest) in bodies {
         let path = format!("/v1/workflows/{path}");
-        assert_eq!(need(&path, json!({"run_token": token})), run, "{path}");
-        let junk = json!({"run_token": "v1.AAAA"});
-        assert_eq!(need(&path, junk), Need::Nothing, "{path}");
+        let with = |t: Value| {
+            let mut b = rest.clone();
+            b["run_token"] = t;
+            b
+        };
+        assert_eq!(need(&path, with(token.clone())), run, "{path}");
+        assert_eq!(need(&path, with(json!("v1.AAAA"))), Need::Nothing, "{path}");
+        if path.ends_with("next-step") || path.ends_with("evaluate") {
+            let partial = json!({"run_token": token});
+            assert_eq!(need(&path, partial), Need::Nothing, "{path}");
+        }
     }
     assert_eq!(need("/v1/orc/decide", json!({"run_token": token})), run);
     for path in ["/v1/workflows/start", "/v1/lite/workflows/start"] {

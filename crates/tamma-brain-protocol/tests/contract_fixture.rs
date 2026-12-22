@@ -1560,3 +1560,33 @@ fn engine_13_prompts_round_trip_and_refuse_out_of_bounds() {
         .expect("a start with stage_prompts");
     round_trips::<StartRunRequest>("start with stage_prompts", start);
 }
+
+/// A step's `step` prompt part is its brief, byte for byte: the text the
+/// client would send without the prompt. In every step and every execute
+/// decision of the fixture, and it comes last.
+#[test]
+fn every_step_part_is_its_brief() {
+    let f = fixture();
+    let decisions = items(&f, "decisions")
+        .iter()
+        .filter(|d| d["kind"] == "execute")
+        .map(|d| &d["body"]);
+    let mut seen = 0;
+    for step in items(&f, "steps").iter().chain(decisions) {
+        let Some(prompt) = step.get("prompt") else {
+            continue;
+        };
+        let parts = prompt["parts"].as_array().expect("parts");
+        let steps: Vec<&Value> = parts.iter().filter(|p| p["source"] == "step").collect();
+        assert_eq!(steps.len(), 1, "{step}");
+        assert_eq!(
+            parts.last(),
+            Some(steps[0]),
+            "the step part comes last: {step}"
+        );
+        let brief = step["brief"].as_str().expect("brief");
+        assert_eq!(steps[0]["text"].as_str(), Some(brief), "{step}");
+        seen += 1;
+    }
+    assert!(seen >= 2, "a step and an execute decision with a prompt");
+}

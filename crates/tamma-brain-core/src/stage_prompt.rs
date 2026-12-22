@@ -130,16 +130,51 @@ impl PromptTexts {
     /// prompt needs, within the bounds with a step text of one byte: what a
     /// start and the catalog check before a run is offered.
     pub fn ready_for(&self, pack: &CompiledPack, workflow_id: &str) -> bool {
-        pack.stages_from(workflow_id)
-            .into_iter()
-            .filter_map(|st| st.prompt.as_ref())
-            .all(|p| {
-                self.head(p).is_some_and(|[role, action]| {
-                    let parts = vec![role, action, PromptPart::Step { text: "x".into() }];
-                    in_bounds(&StepPrompt { parts })
+        pack.stages_from(workflow_id).into_iter().all(|st| {
+            let Some(p) = &st.prompt else {
+                return true;
+            };
+            self.head(p).is_some_and(|[role, action]| {
+                let step = PromptPart::Step {
+                    text: "x".repeat(least_step_bytes(st)),
+                };
+                in_bounds(&StepPrompt {
+                    parts: vec![role, action, step],
                 })
             })
+        })
     }
+}
+
+/// The fewest bytes a step of `stage` is sent as its own text: its brief
+/// for the shortest issue on a first attempt, with the shortest working
+/// agreements block. A prompt that cannot fit with this never fits.
+pub fn least_step_bytes(stage: &CompiledStage) -> usize {
+    let Some(template) = &stage.template else {
+        return 1;
+    };
+    let issue = crate::token::CompactIssue {
+        title: "x".into(),
+        summary: String::new(),
+        labels: Vec::new(),
+        language: None,
+    };
+    let ctx = crate::compiler::BriefContext {
+        issue: &issue,
+        prior: None,
+        attempt: 1,
+        max_attempts: 0,
+        user_decisions: &[],
+    };
+    let brief = crate::compiler::compile_brief(
+        &stage.title,
+        stage.role,
+        template,
+        &stage.acceptance_checks,
+        &ctx,
+    );
+    // The brief, the line before the block, and the block.
+    brief.len() + 1 + crate::watermark::shortest_block_len()
 }
 
 /// `head` and then the step's own text, `brief`: `None` when `head` is

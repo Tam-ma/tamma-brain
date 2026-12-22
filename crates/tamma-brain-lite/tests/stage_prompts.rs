@@ -70,7 +70,30 @@ fn publish(
     objects: &[(&str, Vec<u8>)],
     edit: impl FnOnce(&mut FlowIndex),
 ) {
-    let (tag, json) = prompt_pack();
+    publish_pack(f, seq, prompt_pack(), prompts, objects, edit);
+}
+
+/// `sample@1.0.0`, whose fan-out child `sample-part` names `builder/patch`
+/// in its one stage, `piece`; v2 only, as Lite takes packs.
+fn fanout_pack() -> (String, String) {
+    let mut v: Value = serde_json::from_str(sample::V1_0_0).expect("json");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        w["min_protocol"] = json!(2);
+        if w["workflow_id"] == "sample-part" {
+            w["stages"][0]["prompt"] = json!({"role": "builder", "action": "patch"});
+        }
+    }
+    ("sample@1.0.0".into(), v.to_string())
+}
+
+fn publish_pack(
+    f: &Fixture,
+    seq: u64,
+    (tag, json): (String, String),
+    prompts: &[(&str, Vec<u8>)],
+    objects: &[(&str, Vec<u8>)],
+    edit: impl FnOnce(&mut FlowIndex),
+) {
     f.publish_with(seq, &[(&tag, json)], |index| {
         for (key, bytes) in prompts {
             index
@@ -420,4 +443,154 @@ fn prompt_trouble_is_logged_without_names_or_text() {
             assert!(!l.contains(word), "{l:?} names {word}");
         }
     }
+}
+
+/// Review: a body the seat takes must name the same run to the store
+/// reader. A next step sent as a JSON array (the typed parse takes one; a
+/// reader that only looked for `run_token` did not) after the index moved
+/// on still gets the run's own texts, never the new ones.
+#[test]
+fn a_step_in_any_body_form_gets_the_runs_own_prompts() {
+    let f = Fixture::new();
+    publish_both(&f, 2, "Role A.", "Action A.");
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-a", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
+    publish_both(&t.fixture, 3, "Role B.", "Action B.");
+    t.advance(2 * MINUTE);
+    // Warm with the new index's texts.
+    let mut fresh = Cursor::from_start(&s.start_v2("sample-main"));
+    let (_, r) = fresh.step(&s, receipt(&["plan"]));
+    assert_eq!(texts_of(&r), texts("Role B.", "Action B."));
+    let array = json!([run.run_token, run.step_seq, run.stage, receipt(&["plan"])]);
+    let r = to_resp(t.send(s.request("/v1/workflows/next-step", &array)));
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(run.stage, "build");
+    assert_eq!(texts_of(&r), texts("Role A.", "Action A."));
+}
+
+/// Review: a cached text is still checked against the size the index lists
+/// for it now. The same file listed with another size is not offered.
+#[test]
+fn a_cached_prompt_listed_with_another_size_is_refused() {
+    let f = Fixture::new();
+    publish_both(&f, 2, "Role.", "Action.");
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-z", "seat-1");
+    assert_eq!(s.register().status, 201);
+    assert_eq!(s.start_v2("sample-main").status, 200, "warm");
+    let p = both(3, "Role.", "Action.");
+    publish(&t.fixture, 3, &p, &p, |i| {
+        i.prompts.get_mut(ACTION).expect("action").size += 1;
+    });
+    t.advance(2 * MINUTE);
+    let r = s.start_v2("sample-main");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["code"], "WORKFLOW.NOT_AVAILABLE");
+}
+
+/// Review: when a pack that could not be read comes back under the same
+/// index, its flows' prompts are read for it: no restart needed.
+#[test]
+fn a_pack_read_again_brings_its_prompts() {
+    let f = Fixture::new();
+    let mut other: Value = serde_json::from_str(sample::V1_1_0).expect("json");
+    other["pack_id"] = json!("other");
+    for w in other["workflows"].as_array_mut().expect("workflows") {
+        let id = format!("other-{}", w["workflow_id"].as_str().expect("id"));
+        w["workflow_id"] = json!(id);
+    }
+    let p = both(2, "Role.", "Action.");
+    let (tag, json) = prompt_pack();
+    f.publish_with(
+        2,
+        &[(&tag, json), ("other@1.1.0", other.to_string())],
+        |index| {
+            for (key, bytes) in &p {
+                index.prompts.insert(key.to_string(), entry(key, bytes, 2));
+            }
+        },
+    );
+    {
+        let mut r2 = f.r2.lock().expect("lock");
+        for (key, bytes) in &p {
+            r2.insert(
+                format!("{CHANNEL}/{}", entry(key, bytes, 2).path),
+                bytes.clone(),
+            );
+        }
+    }
+    let pack_path = format!("{CHANNEL}/flows/sample/1.1.0.json");
+    let kept = f.r2.lock().expect("lock").remove(&pack_path).expect("pack");
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-b", "seat-1");
+    assert_eq!(s.register().status, 201);
+    assert_eq!(s.start_v2("other-sample-main").status, 200);
+    assert_ne!(s.start_v2("sample-main").status, 200, "its pack is away");
+    t.fixture.r2.lock().expect("lock").insert(pack_path, kept);
+    t.advance(30_000);
+    let r = s.start_v2("sample-main");
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// A child that a run spawns pins what its parent pinned: its first step
+/// goes out with the parent's texts, and so does a step it takes after the
+/// index lists new ones.
+#[test]
+fn a_spawned_child_keeps_its_parents_prompts() {
+    let f = Fixture::new();
+    let p = both(2, "You are {{role}}, v1.", "Patch it, v1.");
+    publish_pack(&f, 2, fanout_pack(), &p, &p, |_| {});
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-c", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let start = s.start_v2("sample-fanout");
+    let mut run = Cursor::from_start(&start);
+    let (kind, r) = run.step(&s, receipt(&["plan"]));
+    assert_eq!(kind, "spawn_sub_workflows", "{}", r.body);
+    let children = r.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children")
+        .clone();
+    assert_eq!(children.len(), 2);
+    let v1 = texts("You are {{role}}, v1.", "Patch it, v1.");
+    let parent_pins = pins_of(&t, &run_id(&start)).expect("parent pinned");
+    for c in &children {
+        let id = c["child_run_id"].as_str().expect("child id");
+        assert_eq!(pins_of(&t, id).as_ref(), Some(&parent_pins), "{id}");
+        let first = Resp {
+            status: 200,
+            body: json!({"run_token": c["child_run_token"],
+                         "decision": {"kind": "execute", "body": c["directive"]}}),
+            replay: false,
+        };
+        assert_eq!(texts_of(&first), v1);
+    }
+
+    publish_pack(
+        &t.fixture,
+        3,
+        fanout_pack(),
+        &both(3, "You are {{role}}, v2.", "Patch it, v2."),
+        &both(3, "You are {{role}}, v2.", "Patch it, v2."),
+        |_| {},
+    );
+    t.advance(2 * MINUTE);
+    t.restart();
+    let c = &children[0];
+    let mut child = Cursor {
+        run_token: c["child_run_token"].clone(),
+        step_seq: c["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: c["directive"]["stage_id"].as_str().expect("stage").into(),
+        action: None,
+    };
+    let (kind, r) = child.step(&s, json!({"status": "failed", "documents": []}));
+    assert_eq!(
+        (kind.as_str(), child.stage.as_str()),
+        ("execute", "piece"),
+        "{}",
+        r.body
+    );
+    assert_eq!(texts_of(&r), v1);
 }

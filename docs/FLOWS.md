@@ -246,6 +246,11 @@ step with a prompt, a `failed` receipt may carry `reason_code:
 "prompt.template_invalid"`, and counts as a failed step. Neither the texts
 nor the names are logged.
 
+`tamma-brain-flows store --list` lists the prompt files with the packs, and the
+store check reads each one as the Worker does: a prompt that a flow new runs
+start on names must be listed, be its file and have text to send, or the check
+fails; any other prompt that is not right is a note.
+
 The field is engine 6 (`field:StageDef.prompt`), so a playbook that uses it
 needs `"requires": {"engine": ">=6", "gateway": ">=0.6.0"}`.
 
