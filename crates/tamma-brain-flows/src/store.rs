@@ -57,7 +57,7 @@ impl StoreReader for Folder<'_> {
             Ok::<_, std::io::Error>(bytes)
         };
         match read() {
-            Ok(b) if b.len() > max => Err(format!("{key} is larger than {max} bytes")),
+            Ok(b) if b.len() > max => Err(tamma_brain_lite::packs::too_large(key, max)),
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{key}: {e}")),

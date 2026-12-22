@@ -6,20 +6,28 @@ use std::{
     sync::Arc,
 };
 
+use tamma_brain_core::flow_relay::{self, RelayKeys};
 use tamma_brain_core::CoreError;
+use tamma_brain_lite::flow_relay::{relay_flow_store, RelayRequest};
 use tamma_brain_lite::{
     packs::{relay_holds, Need, PackCache},
     retention::{self, AlarmAction},
     seat::ERASE_PATH,
     Front, LiteRequest, LiteResponse, LiteSettings, MemSeatStorage, SeatService,
 };
-use tamma_brain_protocol::{limits::MAX_BODY_BYTES, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH};
+use tamma_brain_protocol::{
+    limits::MAX_BODY_BYTES, FLOW_RELAY_KID_HEADER, FLOW_RELAY_PREFIX, FLOW_RELAY_SIG_HEADER,
+    FLOW_RELAY_TS_HEADER, LITE_FLOWS_HOLDS_PATH, LITE_FLOWS_PATH,
+};
 use worker::{
     console_error, durable_object, event, js_sys, Context, Date, DurableObject, Env, Headers,
     Method, Request, RequestInit, Response, Result, ScheduledTime, State,
 };
 
-use crate::{packs::R2Store, sql::SqlSeatStorage};
+use crate::{
+    packs::{R2Store, BRAIN_FLOWS, LITE_FLOWS},
+    sql::SqlSeatStorage,
+};
 
 const SEATS: &str = "SEATS";
 
@@ -129,7 +137,7 @@ async fn flows(env: &Env) -> Result<Response> {
     let got = view
         .packs
         .get(
-            &R2Store(env),
+            &R2Store(env, LITE_FLOWS),
             &view.settings,
             &view.seen,
             &Need::NewRun,
@@ -151,6 +159,59 @@ fn log(line: &str) {
     console_error!("{line}");
 }
 
+/// The brain flow-store relay (any method: the relay answers 405 itself).
+/// `FLOW_RELAY_KEYS` is a secret set by the Hetzner deploy alone; without it,
+/// or if it does not parse, nothing is served.
+async fn flow_store(req: &Request, env: &Env) -> Result<Response> {
+    let keys = match env.secret("FLOW_RELAY_KEYS") {
+        Ok(s) => match RelayKeys::parse(&s.to_string()) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                // The parse error never carries key material.
+                log(&format!("flow store relay: {e}"));
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    let channels = flow_relay::channels(
+        env.var("BRAIN_FLOW_CHANNELS")
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref(),
+    );
+    let url = req.url()?;
+    let mut headers = Vec::new();
+    for name in [
+        FLOW_RELAY_KID_HEADER,
+        FLOW_RELAY_TS_HEADER,
+        FLOW_RELAY_SIG_HEADER,
+    ] {
+        if let Some(v) = req.headers().get(name)? {
+            headers.push((name.to_string(), v));
+        }
+    }
+    let method = req.method().to_string();
+    let path = url.path();
+    let rreq = RelayRequest {
+        method: &method,
+        path,
+        has_query: url.query().is_some(),
+        headers: &headers,
+    };
+    to_response(
+        relay_flow_store(
+            &R2Store(env, BRAIN_FLOWS),
+            keys.as_ref(),
+            &channels,
+            &rreq,
+            now(),
+            &log,
+        )
+        .await,
+    )
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.method() == Method::Get && req.path() == "/healthz" {
@@ -159,9 +220,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.method() == Method::Get && req.path() == LITE_FLOWS_PATH {
         return flows(&env).await;
     }
+    if req.path().starts_with(FLOW_RELAY_PREFIX) {
+        return flow_store(&req, &env).await;
+    }
     if req.method() == Method::Get && req.path() == LITE_FLOWS_HOLDS_PATH {
         return match settings(&env) {
-            Ok(s) => to_response(relay_holds(&R2Store(&env), &s, &log).await),
+            Ok(s) => to_response(relay_holds(&R2Store(&env, LITE_FLOWS), &s, &log).await),
             Err(e) => unavailable(&e),
         };
     }
@@ -314,7 +378,7 @@ impl DurableObject for SeatObject {
         let packs = match self
             .packs
             .get(
-                &R2Store(&self.env),
+                &R2Store(&self.env, LITE_FLOWS),
                 &cfg,
                 svc.storage().as_ref(),
                 &Need::of(&lreq, &cfg),
