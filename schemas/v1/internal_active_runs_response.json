@@ -16,6 +16,43 @@
     }
   },
   "definitions": {
+    "CheckSource": {
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "manifest_discovered",
+        "declared"
+      ]
+    },
+    "CheckSpec": {
+      "description": "A check of a verify gate.",
+      "type": "object",
+      "required": [
+        "check_id",
+        "required",
+        "source"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/definitions/CheckSource"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
     "DocumentKind": {
       "description": "Typed artifact kind reported in [`DocumentSummary`].\n\nCanonical role → kind: planner → `plan`, implementer / repairer → `patch`, tester → `test_report`, reviewer → `review`, orchestrator → `summary`.",
       "type": "string",
@@ -105,8 +142,24 @@
             "role": {
               "$ref": "#/definitions/Role"
             },
+            "skill": {
+              "description": "A client skill the turn runs with, by name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "tier": {
               "$ref": "#/definitions/ModelTier"
+            },
+            "timeout_ms": {
+              "description": "Wall-clock budget for the turn.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0.0
             },
             "type": {
               "type": "string",
@@ -126,6 +179,16 @@
             "type"
           ],
           "properties": {
+            "checks": {
+              "description": "How each check is found and whether it must pass.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/CheckSpec"
+              }
+            },
             "gate_id": {
               "type": "string"
             },
@@ -154,6 +217,18 @@
           "properties": {
             "action_key": {
               "type": "string"
+            },
+            "allow_detached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "base_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "type": "string",
@@ -191,8 +266,170 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "File (or reuse, by exact title) a tracker issue for review findings deferred as a known issue or tech debt, and note it where the project keeps such notes. Clients that declared `file_issue` only.",
+          "type": "object",
+          "required": [
+            "body",
+            "code_comment",
+            "doc_location_hint",
+            "finding_ids",
+            "kind",
+            "labels",
+            "title",
+            "type",
+            "when"
+          ],
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "code_comment": {
+              "$ref": "#/definitions/FileIssueCodeComment"
+            },
+            "doc_location_hint": {
+              "type": "string"
+            },
+            "finding_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "description": "`known-issue` | `tech-debt`.",
+              "type": "string"
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "file_issue"
+              ]
+            },
+            "when": {
+              "description": "`backlog` | `fix_next`.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Report facts about the project (protocol v3).",
+          "type": "object",
+          "required": [
+            "probes",
+            "type"
+          ],
+          "properties": {
+            "probes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ProjectProbeKind"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "project_probe"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "One repository hygiene operation (protocol v3).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/HygieneOp"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "hygiene_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Report the done checks' facts (protocol v3).",
+          "type": "object",
+          "required": [
+            "checks",
+            "type"
+          ],
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "done_facts"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "One governed tracker operation, by key (e.g. `close_issue`).",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "tracker_action"
+              ]
+            }
+          },
+          "additionalProperties": false
         }
       ]
+    },
+    "FileIssueCodeComment": {
+      "description": "Where `file_issue` leaves a comment in the code.",
+      "type": "object",
+      "required": [
+        "prefix",
+        "sites"
+      ],
+      "properties": {
+        "prefix": {
+          "type": "string"
+        },
+        "sites": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "HaltCode": {
       "oneOf": [
@@ -243,6 +480,22 @@
         "plan_decision",
         "action_approval",
         "escalation"
+      ]
+    },
+    "HygieneOp": {
+      "type": "string",
+      "enum": [
+        "scan",
+        "propose",
+        "apply"
+      ]
+    },
+    "ImportanceLevel": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "important",
+        "critical"
       ]
     },
     "InternalActiveRun": {
@@ -679,6 +932,16 @@
             "type": "string"
           }
         },
+        "approval_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "brief": {
           "description": "Compiled markdown brief (without working agreements).",
           "type": "string"
@@ -706,12 +969,30 @@
           "format": "uint8",
           "minimum": 0.0
         },
+        "narration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "output_schema": {
           "description": "Structured output schema identifier (e.g. `\"review_vote\"`, `\"review_findings\"`).",
           "type": [
             "string",
             "null"
           ]
+        },
+        "poll_interval_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         },
         "reads_stages": {
           "description": "Earlier stages whose output the client adds to this step, as on [`crate::StepDirective::reads_stages`].",
@@ -726,6 +1007,16 @@
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
         },
+        "retry_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "review_vote": {
           "description": "Explicit review-vote operation flag (Story D15-2).",
           "type": [
@@ -738,6 +1029,24 @@
         },
         "stage_id": {
           "type": "string"
+        },
+        "step_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         }
       }
     },
@@ -748,6 +1057,48 @@
         "fast",
         "balanced",
         "frontier"
+      ]
+    },
+    "NarrationCue": {
+      "description": "A short line the client shows while the step runs.",
+      "type": "object",
+      "required": [
+        "label",
+        "message"
+      ],
+      "properties": {
+        "importance": {
+          "default": "normal",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImportanceLevel"
+            }
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "why": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProjectProbeKind": {
+      "type": "string",
+      "enum": [
+        "git_status",
+        "git_remote",
+        "project_type",
+        "agent_instructions",
+        "check_discovery",
+        "hygiene_scan"
       ]
     },
     "Role": {
@@ -815,6 +1166,83 @@
         "issue",
         "connector"
       ]
+    },
+    "StepApprovalMode": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "always_ask"
+      ]
+    },
+    "StepApprovalPolicy": {
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "action_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mode": {
+          "$ref": "#/definitions/StepApprovalMode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StepKind": {
+      "type": "string",
+      "enum": [
+        "provider_turn",
+        "verify_gate",
+        "git_action",
+        "mcp_tool",
+        "project_probe",
+        "hygiene_action",
+        "done_facts",
+        "tracker_action",
+        "compose_instructions"
+      ]
+    },
+    "StepRetryPolicy": {
+      "type": "object",
+      "properties": {
+        "backoff_base_ms": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "backoff_max_ms": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_retries": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "max_turn_resumes": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
     },
     "WaitOption": {
       "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",

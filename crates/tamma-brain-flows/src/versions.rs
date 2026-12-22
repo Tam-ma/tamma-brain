@@ -114,11 +114,20 @@ fn calls(st: &CompiledStage) -> BTreeSet<String> {
                 out.insert("verify_gate".to_string());
                 out.extend(required_checks.iter().map(|c| format!("check:{c}")));
             }
-            C::GitAction { action_key } => {
+            C::GitAction { action_key, .. } => {
                 out.insert(format!("git_action:{action_key}"));
             }
             C::McpTool { server, tool, .. } => {
                 out.insert(format!("mcp_tool:{server}/{tool}"));
+            }
+            // Cell-only call types; Lite packs refuse them.
+            other => {
+                if let Some(t) = serde_json::to_value(other)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                {
+                    out.insert(t);
+                }
             }
         }
     }

@@ -164,6 +164,30 @@ already terminal, and also when an older cell answers `409`.
   `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
   enforces owning-seat and pool checks (`open_for_read`) before forwarding to the pinned cell.
 
+### Exact calls and step fields: passed on unchanged
+
+The gateway reads every exact call type a cell sends (`provider_turn`,
+`verify_gate`, `git_action`, `mcp_tool`, `file_issue`, `project_probe`,
+`hygiene_action`, `done_facts`, `tracker_action`) with all their optional
+fields (`max_turns`, `timeout_ms`, `skill`, `checks`, `base_ref`,
+`allow_detached`). It also reads the optional step fields `reads_stages`,
+`labels`, `output_schema`, `review_vote`, `step_kind`, `narration`,
+`timeout_ms`, `poll_interval_ms`, `retry_policy` and `approval_policy`.
+It checks their bounds and passes them to the client unchanged. Optional
+fields are in the directive hash only when they are set.
+
+A call type the gateway does not read fails the step with
+**`502 CELL.UNKNOWN_CALL_TYPE`**. The message names the type, or says
+`(unreadable)` if the name is not a plain identifier. Any other response
+that does not match the contract is `502 CELL.UPSTREAM_ERROR`.
+
+The shared fixture `schemas/contract/brain-protocol-contract.v1.json` has a
+made-up example of every call type and step field. The gateway (and Elsa and
+Desktop, each in its own CI) checks that every example round-trips exactly. A
+field one side does not read fails that side's CI, not a run. Lite packs
+cannot use the cell-only call types and fields yet; the Lite pack schema and
+flow catalog leave them out.
+
 ## Desktop vs. SaaS capability gating & seeding
 
 Both pools run the full `Tamma.ElsaServer` stack (management API, runtime, Postgres

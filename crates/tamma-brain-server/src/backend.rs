@@ -194,6 +194,47 @@ fn upstream(msg: &'static str) -> CoreError {
     CoreError::CellUpstream(msg.to_string())
 }
 
+/// Why a cell body did not decode: an exact call of a type this gateway does
+/// not read gets its own closed code naming the type; anything else stays a
+/// generic contract error.
+fn decode_error(buf: &[u8]) -> CoreError {
+    match serde_json::from_slice::<serde_json::Value>(buf)
+        .ok()
+        .as_ref()
+        .and_then(unknown_call_type)
+    {
+        Some(name) => {
+            tracing::warn!(call_type = %name, "elsa cell sent an unknown exact call type");
+            CoreError::unknown_call_type(&name)
+        }
+        None => upstream("cell response did not match contract"),
+    }
+}
+
+/// The first `exact_calls[].type` anywhere in `v` that is not one of
+/// [`ExactCall::TYPES`].
+pub(crate) fn unknown_call_type(v: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match v {
+        Value::Object(map) => map.iter().find_map(|(k, child)| {
+            if k == "exact_calls" {
+                if let Value::Array(calls) = child {
+                    for call in calls {
+                        match call.get("type") {
+                            Some(Value::String(t)) if ExactCall::TYPES.contains(&t.as_str()) => {}
+                            Some(Value::String(t)) => return Some(t.clone()),
+                            Some(_) | None => {}
+                        }
+                    }
+                }
+            }
+            unknown_call_type(child)
+        }),
+        Value::Array(items) => items.iter().find_map(unknown_call_type),
+        _ => None,
+    }
+}
+
 /// Expiry of a wait the cell asked for. `None` or `0` means no deadline (`0`),
 /// passed through so clients never treat an unbounded wait as expired.
 fn wait_expiry(cell_expires_at_ms: Option<u64>) -> u64 {
@@ -414,6 +455,108 @@ fn caller(ctx: &AuthContext) -> InternalCaller {
     }
 }
 
+/// Longest wait a cell may set on a step or call (24 h).
+const MAX_STEP_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_CALL_LIST: usize = 32;
+const MAX_LINE_CHARS: usize = 256;
+const MAX_HINT_CHARS: usize = 512;
+
+/// One line of at most `max` chars, no control characters.
+fn line_ok(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
+}
+
+/// Text of at most `max` chars; newlines and tabs allowed.
+fn text_ok(s: &str, max: usize) -> bool {
+    s.chars().count() <= max && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+fn wait_ok(ms: Option<u64>) -> bool {
+    ms.map_or(true, |n| (1..=MAX_STEP_WAIT_MS).contains(&n))
+}
+
+fn list_ok(items: &[String], max_items: usize, max_chars: usize) -> bool {
+    items.len() <= max_items && items.iter().all(|i| line_ok(i, max_chars))
+}
+
+/// Bounds on every exact call a cell sends. Calls pass to the client
+/// unchanged, so anything out of bounds refuses the step.
+fn call_in_bounds(c: &ExactCall) -> bool {
+    match c {
+        ExactCall::ProviderTurn {
+            max_turns,
+            timeout_ms,
+            skill,
+            ..
+        } => {
+            // Same range as Lite packs: omitted means no limit, explicit is 1..=500.
+            max_turns.map_or(true, |n| (1..=L::MAX_PROVIDER_TURNS).contains(&n))
+                && wait_ok(*timeout_ms)
+                && skill
+                    .as_deref()
+                    .map_or(true, |s| line_ok(s, L::MAX_ID_CHARS))
+        }
+        ExactCall::VerifyGate { checks, .. } => checks.as_ref().map_or(true, |cs| {
+            cs.len() <= MAX_CALL_LIST
+                && cs
+                    .iter()
+                    .all(|c| line_ok(&c.check_id, L::MAX_ID_CHARS) && wait_ok(c.timeout_ms))
+        }),
+        ExactCall::GitAction { base_ref, .. } => base_ref
+            .as_deref()
+            .map_or(true, |r| line_ok(r, MAX_LINE_CHARS)),
+        ExactCall::McpTool { .. } => true,
+        ExactCall::FileIssue {
+            kind,
+            title,
+            body,
+            labels,
+            doc_location_hint,
+            code_comment,
+            when,
+            finding_ids,
+        } => {
+            line_ok(kind, L::MAX_ID_CHARS)
+                && line_ok(title, MAX_LINE_CHARS)
+                && text_ok(body, MAX_BRIEF_CHARS)
+                && list_ok(labels, L::MAX_LABELS, L::MAX_LABEL_CHARS)
+                && text_ok(doc_location_hint, MAX_HINT_CHARS)
+                && !doc_location_hint.contains('\n')
+                && text_ok(&code_comment.prefix, L::MAX_ID_CHARS)
+                && !code_comment.prefix.contains('\n')
+                && list_ok(&code_comment.sites, MAX_CALL_LIST, MAX_HINT_CHARS)
+                && line_ok(when, L::MAX_ID_CHARS)
+                && list_ok(finding_ids, MAX_FINDINGS, L::MAX_ID_CHARS)
+        }
+        ExactCall::ProjectProbe { probes } => probes.len() <= MAX_CALL_LIST,
+        ExactCall::HygieneAction { .. } => true,
+        ExactCall::DoneFacts { checks } => list_ok(checks, MAX_CALL_LIST, L::MAX_ID_CHARS),
+        ExactCall::TrackerAction { action } => line_ok(action, L::MAX_ID_CHARS),
+    }
+}
+
+fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
+    wait_ok(x.timeout_ms)
+        && wait_ok(x.poll_interval_ms)
+        && x.narration.as_ref().map_or(true, |n| {
+            line_ok(&n.label, MAX_LINE_CHARS)
+                && text_ok(&n.message, MAX_MESSAGE_CHARS)
+                && n.why
+                    .as_deref()
+                    .map_or(true, |w| text_ok(w, MAX_MESSAGE_CHARS))
+        })
+        && x.retry_policy.as_ref().map_or(true, |r| {
+            r.max_retries <= MAX_STEP_RETRIES
+                && r.backoff_base_ms <= MAX_STEP_WAIT_MS
+                && r.backoff_max_ms <= MAX_STEP_WAIT_MS
+        })
+        && x.approval_policy.as_ref().map_or(true, |a| {
+            a.action_id
+                .as_deref()
+                .map_or(true, |id| line_ok(id, L::MAX_ID_CHARS))
+        })
+}
+
 fn validate_step(step: &InternalStep) -> CoreResult<()> {
     let ok = is_valid_id(&step.stage_id)
         && step.brief.chars().count() <= MAX_BRIEF_CHARS
@@ -423,13 +566,8 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
             .iter()
             .all(|c| c.chars().count() <= MAX_CHECK_CHARS)
         && step.exact_calls.len() <= L::MAX_EXACT_CALLS
-        && step.exact_calls.iter().all(|c| match c {
-            // Same range as Lite packs: omitted means no limit, explicit is 1..=500.
-            ExactCall::ProviderTurn { max_turns, .. } => {
-                max_turns.map_or(true, |n| (1..=L::MAX_PROVIDER_TURNS).contains(&n))
-            }
-            _ => true,
-        })
+        && step.exact_calls.iter().all(call_in_bounds)
+        && extras_in_bounds(&step.extras)
         && step.max_retries <= MAX_STEP_RETRIES
         && step.output_schema.as_deref().map_or(true, is_valid_id)
         && step.labels.as_ref().map_or(true, |ls| {
@@ -539,7 +677,7 @@ impl ElsaCellBackend {
             }
         }
         let buf = self.read_body(resp).await?;
-        serde_json::from_slice(&buf).map_err(|_| upstream("cell response did not match contract"))
+        serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))
     }
 
     /// Sign `bytes` for `cell` and POST them. Transport failures map to
@@ -797,6 +935,7 @@ impl ElsaCellBackend {
                 review_vote: step.review_vote,
                 labels: step.labels.as_deref(),
                 reads_stages: step.reads_stages.as_deref().unwrap_or_default(),
+                extras: &step.extras,
             },
             now_ms,
         )

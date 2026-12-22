@@ -65,6 +65,10 @@ pub enum CoreError {
     CellUnavailable { retry_after_ms: u64 },
     #[error("workflow cell returned an invalid response")]
     CellUpstream(String),
+    /// The cell sent an exact call type this gateway does not read. Holds a
+    /// printable type name (see [`CoreError::unknown_call_type`]).
+    #[error("workflow cell sent exact call type '{0}', which this gateway does not read")]
+    UnknownCallType(String),
     #[error("pack error: {0}")]
     Pack(String),
     #[error("internal error")]
@@ -75,6 +79,22 @@ pub enum CoreError {
 const NEEDS_GATEWAY_RETRY_MS: u64 = 5 * 60_000;
 
 impl CoreError {
+    /// `UnknownCallType` naming `name` when it is a short, plain identifier;
+    /// anything else is named `(unreadable)` so cell text never reaches the
+    /// client.
+    pub fn unknown_call_type(name: &str) -> Self {
+        let plain = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        CoreError::UnknownCallType(if plain {
+            name.to_string()
+        } else {
+            "(unreadable)".to_string()
+        })
+    }
+
     pub fn code(&self) -> ErrorCode {
         match self {
             CoreError::BadRequest(_) => ErrorCode::BadRequest,
@@ -100,6 +120,7 @@ impl CoreError {
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
             CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
             CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
+            CoreError::UnknownCallType(_) => ErrorCode::CellUnknownCallType,
             CoreError::Pack(_) | CoreError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -126,7 +147,7 @@ impl CoreError {
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool => 422,
             CoreError::RateLimited { .. } => 429,
-            CoreError::CellUpstream(_) => 502,
+            CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => 502,
             CoreError::CellUnavailable { .. } | CoreError::NeedsGateway { .. } => 503,
             CoreError::Pack(_) | CoreError::Internal(_) => 500,
         }

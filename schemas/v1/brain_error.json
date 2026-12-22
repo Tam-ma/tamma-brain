@@ -108,6 +108,13 @@
           ]
         },
         {
+          "description": "The Elsa cell sent an exact call `type` this gateway does not read; the message names the type. HTTP 502.",
+          "type": "string",
+          "enum": [
+            "CELL.UNKNOWN_CALL_TYPE"
+          ]
+        },
+        {
           "description": "`cancel`: the run has already finished. HTTP 409.",
           "type": "string",
           "enum": [
