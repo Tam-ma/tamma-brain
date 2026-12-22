@@ -1,6 +1,6 @@
 {
   "format": "tamma.brain-protocol-contract.v1",
-  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them.",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them. Tamma #805 (engine 10): a review_vote step's seats (1 to 6 different canonical roles) and pass (majority or all), a receipt's votes {approved, rejected, undecided} sent with result, the start capability seats, and complete's body.next_flow {workflow_id, version}: a flow the client may offer next, which the cell never starts. Tamma #806 (engine 11): a sub_flow stage with for_each starts one child flow per target (at most 8): the spawn body's for_each (mode sequential or parallel, on_error stop or continue; a step's for_each stays sequential and stop) and output (local only), each child's and child_states entry's target (target-0 up; a sequential round names one, a round that starts again only those left, such as target-1 and target-4), child_states state ended (only there; a child at a step is running), the cell's index and count inputs when the child declares them, count_targets on a step or on the ordinary child flow that makes the list (never on a flow per target) with targets in that step's or that child's fan-in receipt (0 to 1000000), the fan-in receipt's items with one per child of the answer and reason merge_conflict only for a child that completed, the start capability for_each_flows, the failure reason too_many_items, and the cell's 409 codes, which reach the client with status 409.",
   "exact_calls": [
     {
       "type": "provider_turn",
@@ -586,6 +586,61 @@
         "plan"
       ],
       "after_calls": 2
+    },
+    {
+      "stage_id": "review_trio",
+      "role": "reviewer",
+      "recommended_tier": "balanced",
+      "brief": "Review the sample widget.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "review_vote": true,
+      "seats": [
+        "reviewer",
+        "tester",
+        "architect"
+      ],
+      "pass": "majority"
+    },
+    {
+      "stage_id": "panel",
+      "role": "reviewer",
+      "recommended_tier": "balanced",
+      "brief": "Review the sample widget as a panel.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "reviewer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read"
+          ]
+        }
+      ],
+      "max_retries": 1,
+      "output_schema": "review_vote",
+      "review_vote": true,
+      "seats": [
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "dba",
+        "support"
+      ],
+      "pass": "all"
+    },
+    {
+      "stage_id": "find",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "List the sample parts.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "count_targets": true
     }
   ],
   "escalations": [
@@ -633,6 +688,16 @@
       "stage_id": "build",
       "reason_code": "calls_incomplete",
       "message": "Stage 'build' did not finish all its calls."
+    },
+    {
+      "stage_id": "panel",
+      "reason_code": "votes_invalid",
+      "message": "Stage 'panel' failed proof validation (votes_invalid)."
+    },
+    {
+      "stage_id": "each_part",
+      "reason_code": "too_many_items",
+      "message": "Stage 'each_part' started no flow: the number of targets is missing, zero or above its max."
     }
   ],
   "unknown_exact_call": {
@@ -875,6 +940,125 @@
       "status": "failed",
       "documents": [],
       "reason_code": "missing_stage_output"
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "approved",
+      "votes": {
+        "approved": 2,
+        "rejected": 1,
+        "undecided": 0
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "rejected",
+      "votes": {
+        "approved": 0,
+        "rejected": 0,
+        "undecided": 0
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "targets": 3
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-0",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-0"
+        },
+        {
+          "child_run_id": "child-run-part-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-1"
+        },
+        {
+          "child_run_id": "child-run-part-2",
+          "outcome": "halted",
+          "completion_proof": "v1.sample-proof-part-2"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-0",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-1",
+          "status": "failed",
+          "reason_code": "merge_conflict"
+        },
+        {
+          "id": "target-2",
+          "status": "unknown",
+          "reason_code": "interrupted"
+        }
+      ]
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-list-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-list"
+        }
+      ],
+      "targets": 2
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-again-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-1"
+        },
+        {
+          "child_run_id": "child-run-again-4",
+          "outcome": "escalated",
+          "completion_proof": "v1.sample-proof-4"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-1",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-4",
+          "status": "failed",
+          "reason_code": "failed"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-part-3",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof-part-3"
+        }
+      ],
+      "items": [
+        {
+          "id": "target-3",
+          "status": "failed",
+          "reason_code": "merge_conflict"
+        }
+      ]
     }
   ],
   "malformed_receipt_results": [
@@ -1256,6 +1440,246 @@
         ],
         "expires_at_ms": 1800000000000
       }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "a",
+        "assumed": false,
+        "next_flow": {
+          "workflow_id": "sample-release",
+          "version": "1.0.0"
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_part",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-part-0",
+            "bookmark_token": "bm-part-0",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "area": "docs",
+              "count": "4",
+              "index": "0"
+            },
+            "reads_stages": [
+              "find"
+            ],
+            "target": "target-0"
+          },
+          {
+            "elsa_instance_id": "inst-part-2",
+            "bookmark_token": "bm-part-2",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "area": "docs",
+              "count": "4",
+              "index": "2"
+            },
+            "reads_stages": [
+              "find"
+            ],
+            "target": "target-2"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-part-0",
+            "state": "running",
+            "target": "target-0"
+          },
+          {
+            "child_run_id": "inst-part-1",
+            "state": "ended",
+            "target": "target-1"
+          },
+          {
+            "child_run_id": "inst-part-2",
+            "state": "running",
+            "target": "target-2"
+          },
+          {
+            "child_run_id": "inst-part-3",
+            "state": "waiting_for_person",
+            "target": "target-3"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 4,
+          "mode": "parallel",
+          "on_error": "continue"
+        },
+        "output": {
+          "local": {
+            "summary": {
+              "max_items": 5,
+              "max_chars": 2000
+            }
+          }
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_step",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-step-1",
+            "bookmark_token": "bm-step-1",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "target": "target-1"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-step-1",
+            "state": "running",
+            "target": "target-1"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 8,
+          "mode": "sequential",
+          "on_error": "stop"
+        }
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "list",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-list-1",
+            "bookmark_token": "bm-list-1",
+            "workflow_id": "sample-lister",
+            "role": "researcher",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            }
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-list-1",
+            "state": "running"
+          }
+        ],
+        "count_targets": true
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "each_part",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-again-1",
+            "bookmark_token": "bm-again-1",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "count": "5",
+              "index": "1"
+            },
+            "target": "target-1"
+          },
+          {
+            "elsa_instance_id": "inst-again-4",
+            "bookmark_token": "bm-again-4",
+            "workflow_id": "sample-part",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "count": "5",
+              "index": "4"
+            },
+            "target": "target-4"
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-again-1",
+            "state": "running",
+            "target": "target-1"
+          },
+          {
+            "child_run_id": "inst-again-4",
+            "state": "running",
+            "target": "target-4"
+          }
+        ],
+        "for_each": {
+          "from_stage": "find",
+          "max": 5,
+          "mode": "parallel",
+          "on_error": "continue"
+        }
+      }
     }
   ],
   "run_contexts": [
@@ -1301,6 +1725,41 @@
       ],
       "round": 0,
       "bookmark_token": "bm-parent-1",
+      "started_at_ms": 1800000000000,
+      "updated_at_ms": 1800000060000
+    },
+    {
+      "run_id": "run-2",
+      "elsa_instance_id": "inst-parent-2",
+      "workflow_id": "sample-parent",
+      "workflow_version": "1.0.0",
+      "stage_id": "each_part",
+      "stage_label": "Sample step each_part",
+      "waiting_for": "children",
+      "child_instance_ids": [
+        "inst-part-0",
+        "inst-part-1",
+        "inst-part-2"
+      ],
+      "child_states": [
+        {
+          "child_run_id": "inst-part-0",
+          "state": "waiting_for_person",
+          "target": "target-0"
+        },
+        {
+          "child_run_id": "inst-part-1",
+          "state": "ended",
+          "target": "target-1"
+        },
+        {
+          "child_run_id": "inst-part-2",
+          "state": "running",
+          "target": "target-2"
+        }
+      ],
+      "round": 0,
+      "bookmark_token": "bm-parent-2",
       "started_at_ms": 1800000000000,
       "updated_at_ms": 1800000060000
     }
@@ -1361,6 +1820,90 @@
     {
       "status": 400,
       "error": "unexpected_reason_code"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_votes"
+    },
+    {
+      "status": 400,
+      "error": "invalid_votes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_targets"
+    },
+    {
+      "status": 400,
+      "error": "invalid_targets"
+    },
+    {
+      "status": 409,
+      "error": "WORKFLOW.NOT_AVAILABLE"
+    },
+    {
+      "status": 409,
+      "error": "awaiting_children"
+    },
+    {
+      "status": 409,
+      "error": "awaiting_human"
+    },
+    {
+      "status": 409,
+      "error": "bookmark_claimed"
+    },
+    {
+      "status": 409,
+      "error": "child_not_finished"
+    },
+    {
+      "status": 409,
+      "error": "child_outcome_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "fan_in_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "instance_finished"
+    },
+    {
+      "status": 409,
+      "error": "instance_state_not_ready"
+    },
+    {
+      "status": 409,
+      "error": "needs_newer_cell"
+    },
+    {
+      "status": 409,
+      "error": "no_pending_step"
+    },
+    {
+      "status": 409,
+      "error": "not_awaiting_human"
+    },
+    {
+      "status": 409,
+      "error": "not_resumable"
+    },
+    {
+      "status": 409,
+      "error": "run_id_conflict"
+    },
+    {
+      "status": 409,
+      "error": "stage_mismatch"
+    },
+    {
+      "status": 409,
+      "error": "stale_bookmark"
+    },
+    {
+      "status": 409,
+      "error": "wait_id_mismatch"
     }
   ],
   "start_requests": [
@@ -1377,6 +1920,27 @@
       "capabilities": [
         "for_each",
         "calls_and_fill"
+      ],
+      "inputs": {
+        "size": "large",
+        "mode": "fast-path"
+      }
+    },
+    {
+      "workflow_id": "sample-flow",
+      "issue": {
+        "title": "Sample issue",
+        "summary": "A made-up issue.",
+        "labels": [
+          "sample"
+        ]
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "for_each_flows"
       ],
       "inputs": {
         "size": "large",

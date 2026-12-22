@@ -159,24 +159,6 @@ pub fn compact_issue(issue: &IssueContext) -> CoreResult<CompactIssue> {
 }
 
 /// Bound-check a receipt (never trusts sizes from the client).
-/// Tamma #803: no pack step has a text to fill or calls after its turn, so
-/// a receipt naming either is refused with the cell's codes for such a run
-/// (a pack flow is not a catalog flow), never taken silently: on advance
-/// and on evaluate alike.
-fn refuse_calls_and_fill(r: &StepReceipt) -> CoreResult<()> {
-    if r.reason_code.is_some() {
-        return Err(CoreError::BadRequest(
-            tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE.into(),
-        ));
-    }
-    if r.calls.is_some() {
-        return Err(CoreError::BadRequest(
-            tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS.into(),
-        ));
-    }
-    Ok(())
-}
-
 pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     let bad = |m: &str| CoreError::BadRequest(m.to_string());
     if r.documents.len() > L::MAX_DOCUMENTS {
@@ -245,7 +227,50 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_CALLS));
     }
+    // Tamma #805: no count below zero, at most six seats in all.
+    if r.votes
+        .as_ref()
+        .is_some_and(|v| !tamma_brain_protocol::votes_ok(v))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_VOTES));
+    }
+    // Tamma #806: a count of 0 to 1,000,000. Zero or more than a stage
+    // takes fails that stage, not the receipt.
+    if r.targets
+        .is_some_and(|n| !tamma_brain_protocol::targets_ok(n))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_TARGETS));
+    }
     Ok(())
+}
+
+/// A pack has no step with a text to fill, calls after its turn (Tamma
+/// #803) or seats (Tamma #805), so the pack engine refuses what a client
+/// sends for them with the cell's codes for such a step (a pack flow is
+/// not a catalog flow), never takes them silently. The same on every path
+/// that reads a receipt.
+fn refuse_catalog_only_fields(r: &StepReceipt) -> CoreResult<()> {
+    let code = if r.reason_code.is_some() {
+        tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE
+    } else if r.calls.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS
+    } else if r.votes.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_VOTES
+    } else if r.targets.is_some() {
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_TARGETS
+    } else if r
+        .items
+        .iter()
+        .flatten()
+        .any(|i| i.reason_code == Some(tamma_brain_protocol::TargetReasonCode::MergeConflict))
+    {
+        // Only a child flow of a stage that runs one per target completes
+        // with a part that could not be merged; a pack has none.
+        tamma_brain_protocol::CELL_ERROR_INVALID_ITEMS
+    } else {
+        return Ok(());
+    };
+    Err(CoreError::BadRequest(code.into()))
 }
 
 /// Receipt `notes` code of a deliver step whose done checks (acceptance criteria evidence,
@@ -708,7 +733,7 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
-        refuse_calls_and_fill(&req.receipt)?;
+        refuse_catalog_only_fields(&req.receipt)?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
 
@@ -1212,6 +1237,8 @@ impl Engine {
                 fix: None,
                 regression_test: None,
                 stage_id: None,
+                // A pack offers no next flow (Tamma #805).
+                next_flow: None,
                 assumed: None,
                 document: None,
                 next_workflow_id: None,
@@ -1333,6 +1360,7 @@ impl Engine {
                 directive,
                 inputs: None,
                 reads_stages: None,
+                target: None,
             });
             ids.push(child_id);
         }
@@ -1351,6 +1379,9 @@ impl Engine {
                     await_all: stage.await_all,
                     children,
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 }),
             },
             next_stage_id: Some(stage.stage_id.clone()),
@@ -1480,10 +1511,11 @@ impl Engine {
             &claims.workflow_id,
             &claims.workflow_version,
         )?;
-        // Any receipt given is checked, whatever the kind reads.
+        // Any receipt given is checked, whatever the kind reads, and refused
+        // as on next-step.
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
-            refuse_calls_and_fill(r)?;
+            refuse_catalog_only_fields(r)?;
         }
         let g = &wf.gates;
         let need_receipt = || {

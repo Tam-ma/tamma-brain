@@ -227,7 +227,7 @@
       }
     },
     "ChildRunState": {
-      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "description": "Where a child of a `sub_flow` stage stands.",
       "oneOf": [
         {
           "type": "string",
@@ -241,11 +241,18 @@
           "enum": [
             "waiting_for_person"
           ]
+        },
+        {
+          "description": "Tamma #806: only in a stage with `for_each`, which lists every child of the round, ended ones too. Such a child is never at a step.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
         }
       ]
     },
     "ChildState": {
-      "description": "One unfinished child of a `sub_flow` stage.",
+      "description": "One child of a `sub_flow` stage: unfinished, or with `for_each` any child of the round.",
       "type": "object",
       "required": [
         "child_run_id",
@@ -257,6 +264,13 @@
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"
+        },
+        "target": {
+          "description": "Of a `sub_flow` with `for_each` (Tamma #806): the target this child is for, `target-0` up.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

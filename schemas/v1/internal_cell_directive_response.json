@@ -80,7 +80,7 @@
       "additionalProperties": false
     },
     "ChildRunState": {
-      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "description": "Where a child of a `sub_flow` stage stands.",
       "oneOf": [
         {
           "type": "string",
@@ -94,11 +94,18 @@
           "enum": [
             "waiting_for_person"
           ]
+        },
+        {
+          "description": "Tamma #806: only in a stage with `for_each`, which lists every child of the round, ended ones too. Such a child is never at a step.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
         }
       ]
     },
     "ChildState": {
-      "description": "One unfinished child of a `sub_flow` stage.",
+      "description": "One child of a `sub_flow` stage: unfinished, or with `for_each` any child of the round.",
       "type": "object",
       "required": [
         "child_run_id",
@@ -110,6 +117,13 @@
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"
+        },
+        "target": {
+          "description": "Of a `sub_flow` with `for_each` (Tamma #806): the target this child is for, `target-0` up.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -542,17 +556,19 @@
       "additionalProperties": false
     },
     "ForEachMode": {
-      "description": "The only mode engine 7 runs.",
+      "description": "How the targets take turns. A step's `for_each` is always `sequential`; `parallel` is only for a `sub_flow` stage's child flows (Tamma #806), which then all run at once.",
       "type": "string",
       "enum": [
-        "sequential"
+        "sequential",
+        "parallel"
       ]
     },
     "ForEachOnError": {
-      "description": "The only error handling engine 7 runs: stop at the first target that fails.",
+      "description": "What a target that fails does to the others. A step's `for_each` always stops at the first; `continue` is only for a `sub_flow` stage's child flows (Tamma #806).",
       "type": "string",
       "enum": [
-        "stop"
+        "stop",
+        "continue"
       ]
     },
     "HaltCode": {
@@ -887,7 +903,7 @@
                   "type": "boolean"
                 },
                 "child_states": {
-                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`. `children` then holds only those at a step.",
+                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`, and with `for_each` the ended ones of the round too. `children` then holds only those at a step.",
                   "type": [
                     "array",
                     "null"
@@ -901,6 +917,35 @@
                   "items": {
                     "$ref": "#/definitions/InternalChildSpawn"
                   }
+                },
+                "count_targets": {
+                  "description": "A later stage starts a flow for each target a child lists.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "for_each": {
+                  "description": "Tamma #806: one child per target.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ForEach"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "output": {
+                  "description": "With `for_each`: caps on the output that stays on the computer (`local` only).",
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/StepOutput"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "stage_id": {
                   "description": "Parent stage awaiting fan-in.",
@@ -979,6 +1024,13 @@
         "step": {
           "$ref": "#/definitions/InternalStep"
         },
+        "target": {
+          "description": "Of a `sub_flow` with `for_each`: the target this child is for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "workflow_id": {
           "type": "string"
         }
@@ -1015,6 +1067,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/DocumentSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_flow": {
+          "description": "Tamma #805: the flow the client may offer next (only the root run of a catalog flow that completed has one).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NextFlow"
             },
             {
               "type": "null"
@@ -1098,6 +1161,13 @@
             }
           ]
         },
+        "count_targets": {
+          "description": "Tamma #806 (engine 11): a later stage starts a flow for each target this step lists, so the receipt says how many in [`StepReceipt::targets`]. Only ever `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "exact_calls": {
           "default": [],
           "type": "array",
@@ -1171,6 +1241,17 @@
             "null"
           ]
         },
+        "pass": {
+          "description": "Tamma #805: with [`Self::seats`], how many must approve.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SeatsPass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "poll_interval_ms": {
           "type": [
             "integer",
@@ -1211,6 +1292,16 @@
         },
         "role": {
           "$ref": "#/definitions/Role"
+        },
+        "seats": {
+          "description": "Tamma #805 (engine 10): on a review, the 1 to [`MAX_SEATS`] different canonical roles that each review once, on their own. The client sends one receipt with `result` (`approved` or `rejected`) and [`StepReceipt::votes`]; the cell decides whether they pass. Always with [`Self::pass`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Role"
+          }
         },
         "stage_id": {
           "type": "string"
@@ -1271,6 +1362,23 @@
             "string",
             "null"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NextFlow": {
+      "description": "The flow a finished run offers the person next (Tamma #805): a flow id and the version the run pinned at its start. The cell never starts it, and a start always takes the newest version, so the version is information, not a promise. Not `next_workflow_id`, which a client may act on by itself. Only an object parses, as the cell writes it, never a list of its two values.",
+      "type": "object",
+      "required": [
+        "version",
+        "workflow_id"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -1450,6 +1558,25 @@
         "chat",
         "issue",
         "connector"
+      ]
+    },
+    "SeatsPass": {
+      "description": "How many seats of a review must approve (Tamma #805). Every seat counts, also one that did not answer or did not decide.",
+      "oneOf": [
+        {
+          "description": "More than half of all the seats.",
+          "type": "string",
+          "enum": [
+            "majority"
+          ]
+        },
+        {
+          "description": "Every seat.",
+          "type": "string",
+          "enum": [
+            "all"
+          ]
+        }
       ]
     },
     "StepApprovalMode": {

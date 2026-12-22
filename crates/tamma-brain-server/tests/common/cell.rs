@@ -104,6 +104,19 @@ struct Instance {
     prev_bookmark: Option<String>,
     /// How a cancelled instance ended (returned by a repeat cancel).
     outcome: Option<InternalCellDecision>,
+    /// Tamma #806: a child's target, in a stage that runs a flow per target.
+    target: Option<usize>,
+    /// Tamma #806: an `each-parallel` or `each-sequential` parent's targets.
+    each: Option<Each>,
+}
+
+/// A stage that runs one child flow per target: how many targets, whether
+/// all at once, and the next target a sequential stage starts.
+#[derive(Debug, Clone, Copy)]
+struct Each {
+    parallel: bool,
+    count: usize,
+    next: usize,
 }
 
 struct Inner {
@@ -141,6 +154,8 @@ struct Inner {
     /// before its last step: a re-ask the cell answered just before another
     /// replica's step of the child went through.
     stale_reask: std::sync::atomic::AtomicBool,
+    /// A per-target parent's re-ask lists its children last first.
+    reask_reversed: std::sync::atomic::AtomicBool,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
     /// How long every request takes, in milliseconds.
@@ -225,6 +240,7 @@ impl MockCell {
             reask_child_nested: std::sync::atomic::AtomicBool::new(false),
             wait_answer_spawns: std::sync::atomic::AtomicBool::new(false),
             stale_reask: std::sync::atomic::AtomicBool::new(false),
+            reask_reversed: std::sync::atomic::AtomicBool::new(false),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
             replay_endings: std::sync::atomic::AtomicBool::new(false),
@@ -323,6 +339,11 @@ impl MockCell {
         self.inner
             .stale_reask
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A per-target parent's re-asks list its children last first.
+    pub fn reask_reversed(&self, reversed: bool) {
+        self.inner.reask_reversed.store(reversed, Ordering::Relaxed);
     }
 
     /// A `subflow-parent` re-ask reports its child as running children of
@@ -652,6 +673,8 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             parent: None,
             prev_bookmark: None,
             outcome: None,
+            target: None,
+            each: None,
             events: vec![RunEvent {
                 acceptance: None,
                 origin: None,
@@ -773,6 +796,9 @@ async fn start(
 /// the child waits for a person, no child at a step and only its state.
 fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     let m = inner.instances.lock().expect("lock");
+    // Tamma #806: a `list-parent`'s child makes the list a later stage runs
+    // a flow per target over, so it counts them (`SubFlowJson`).
+    let counts = (m[&parent].workflow_id == "list-parent").then_some(true);
     let cid = m[&parent].children[0].clone();
     let child = m[&cid].clone();
     drop(m);
@@ -800,12 +826,14 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             step: step(&child.stage, "the child flow's step"),
             inputs: None,
             reads_stages: None,
+            target: None,
         }]
     };
     let states = (!child.finished).then(|| {
         vec![tamma_brain_protocol::ChildState {
             child_run_id: cid,
             state,
+            target: None,
         }]
     });
     respond(
@@ -816,6 +844,117 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             await_all: true,
             children,
             child_states: states,
+            for_each: None,
+            output: None,
+            count_targets: counts,
+        },
+    )
+}
+
+/// Tamma #806: starts the children of a per-target parent's round (all
+/// targets left, or the next one), each at its first step.
+fn start_round(inner: &Inner, parent: &str) {
+    let each = inner.instances.lock().expect("lock")[parent]
+        .each
+        .expect("a per-target parent");
+    let round: Vec<usize> = if each.parallel {
+        (each.next..each.count).collect()
+    } else {
+        vec![each.next]
+    };
+    let mut ids = Vec::new();
+    for n in &round {
+        let (cid, _) = new_instance(inner, "desktop-coding", "red");
+        inner
+            .instances
+            .lock()
+            .expect("lock")
+            .get_mut(&cid)
+            .expect("child")
+            .target = Some(*n);
+        ids.push(cid);
+    }
+    if let Some(e) = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .get_mut(parent)
+        .and_then(|p| p.each.as_mut())
+    {
+        e.next += round.len();
+    }
+    adopt(inner, parent, ids);
+}
+
+/// Tamma #806: a per-target parent's spawn answer, as the bridge builds it
+/// (`SubFlowEnvelopeAsync`): every child of the round in `child_states`,
+/// ended ones too, and those at a step in `children` with their target and
+/// the cell's `index` and `count` inputs.
+fn each_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
+    let m = inner.instances.lock().expect("lock");
+    let each = m[&parent].each.expect("a per-target parent");
+    let mut round: Vec<(String, Instance)> = m[&parent]
+        .children
+        .iter()
+        .map(|c| (c.clone(), m[c].clone()))
+        .collect();
+    drop(m);
+    if inner.reask_reversed.load(Ordering::Relaxed) {
+        round.reverse();
+    }
+    let target = |c: &Instance| format!("target-{}", c.target.expect("target"));
+    let mut children = Vec::new();
+    let mut states = Vec::new();
+    for (cid, c) in round {
+        let state = if c.finished {
+            tamma_brain_protocol::ChildRunState::Ended
+        } else if c.pending_wait.is_some() {
+            tamma_brain_protocol::ChildRunState::WaitingForPerson
+        } else {
+            children.push(InternalChildSpawn {
+                elsa_instance_id: cid.clone(),
+                bookmark_token: c.bookmark.clone(),
+                workflow_id: "desktop-coding".into(),
+                role: Role::Developer,
+                step: step(&c.stage, "the part's step"),
+                inputs: Some(
+                    [
+                        ("index".to_string(), c.target.expect("target").to_string()),
+                        ("count".to_string(), each.count.to_string()),
+                    ]
+                    .into(),
+                ),
+                reads_stages: None,
+                target: Some(target(&c)),
+            });
+            tamma_brain_protocol::ChildRunState::Running
+        };
+        states.push(tamma_brain_protocol::ChildState {
+            child_run_id: cid,
+            state,
+            target: Some(target(&c)),
+        });
+    }
+    respond(
+        parent,
+        bookmark,
+        InternalCellDecision::SpawnSubWorkflows {
+            stage_id: "fan".into(),
+            await_all: true,
+            children,
+            child_states: Some(states),
+            for_each: Some(tamma_brain_protocol::ForEach {
+                from_stage: "plan".into(),
+                max: 8,
+                mode: if each.parallel {
+                    tamma_brain_protocol::ForEachMode::Parallel
+                } else {
+                    tamma_brain_protocol::ForEachMode::Sequential
+                },
+                on_error: tamma_brain_protocol::ForEachOnError::Continue,
+            }),
+            output: None,
+            count_targets: None,
         },
     )
 }
@@ -1016,6 +1155,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     fix: None,
                     regression_test: None,
@@ -1086,6 +1226,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     stage_id: Some("complete".into()),
                     document: Some(doc(DocumentKind::Summary, 2210)),
@@ -1103,6 +1244,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     coding: None,
                     stage_id: None,
                     document: None,
@@ -1165,6 +1307,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    next_flow: None,
                     stage_id: Some("complete".into()),
                     document: None,
                     assumed: false,
@@ -1176,8 +1319,23 @@ async fn next(
                 ctx,
             )
         }
+        // Tamma #806: a stage that runs one child flow per target, as many
+        // as the plan's receipt counted.
+        "plan" if inst.workflow_id == "each-parallel" || inst.workflow_id == "each-sequential" => {
+            let count = req.receipt.targets.map_or(3, |n| n as usize);
+            if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+                i.each = Some(Each {
+                    parallel: inst.workflow_id == "each-parallel",
+                    count,
+                    next: 0,
+                });
+            }
+            start_round(inner, &id);
+            let bm = advance_bookmark(inner, &id, "fan");
+            each_answer(inner, id, bm)
+        }
         // Tamma #798: a `sub_flow` stage runs one child flow.
-        "plan" if inst.workflow_id == "subflow-parent" => {
+        "plan" if inst.workflow_id == "subflow-parent" || inst.workflow_id == "list-parent" => {
             let (cid, _) = new_instance(inner, "desktop-coding", "red");
             let bm = advance_bookmark(inner, &id, "fan");
             adopt(inner, &id, vec![cid]);
@@ -1202,8 +1360,12 @@ async fn next(
                         step: step("plan", "plan the child flow"),
                         inputs: None,
                         reads_stages: None,
+                        target: None,
                     }],
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 },
             )
         }
@@ -1225,8 +1387,12 @@ async fn next(
                         step: step("red", "write the failing tests"),
                         inputs: None,
                         reads_stages: None,
+                        target: None,
                     }],
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 },
             )
         }
@@ -1252,6 +1418,7 @@ async fn next(
                     step: step("implement", "child review"),
                     inputs: None,
                     reads_stages: None,
+                    target: None,
                 });
             }
             let bm = advance_bookmark(inner, &id, "fan");
@@ -1264,6 +1431,9 @@ async fn next(
                     await_all: true,
                     children,
                     child_states: None,
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
                 },
             )
         }
@@ -1324,6 +1494,15 @@ async fn next(
             respond(id, bm, InternalCellDecision::Complete(None))
         }
         "fan" => {
+            // Tamma #806: `targets` only where the spawn asked for them
+            // (`BrainCellBridgeService`: `unexpected_targets`).
+            if req.receipt.targets.is_some() && inst.workflow_id != "list-parent" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "unexpected_targets"})),
+                )
+                    .into_response();
+            }
             let mut got: Vec<String> = req
                 .children
                 .iter()
@@ -1357,6 +1536,63 @@ async fn next(
                     )
                         .into_response();
                 }
+            }
+            // Tamma #806: one item per child of the round. Only a child that
+            // completed succeeds, or fails with `merge_conflict`
+            // (`409 child_outcome_mismatch` otherwise).
+            if let Some(each) = inst.each {
+                let m = inner.instances.lock().expect("lock");
+                let items = req.receipt.items.clone().unwrap_or_default();
+                let mut failed = false;
+                for (c, ended) in req.children.iter().zip(&ended) {
+                    let id = format!("target-{}", m[&c.elsa_instance_id].target.expect("target"));
+                    let Some(item) = items.iter().find(|i| i.id == id) else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": "invalid_items"})),
+                        )
+                            .into_response();
+                    };
+                    let completed = matches!(ended, Some(InternalCellDecision::Complete(_)));
+                    let merge = item.reason_code
+                        == Some(tamma_brain_protocol::TargetReasonCode::MergeConflict);
+                    if completed
+                        != (item.status == tamma_brain_protocol::TargetStatus::Succeeded || merge)
+                    {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({"error": "child_outcome_mismatch"})),
+                        )
+                            .into_response();
+                    }
+                    failed |= item.status != tamma_brain_protocol::TargetStatus::Succeeded;
+                }
+                drop(m);
+                if items.len() != req.children.len() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": "invalid_items"})),
+                    )
+                        .into_response();
+                }
+                if !failed && each.next < each.count {
+                    start_round(inner, &id);
+                    let bm = advance_bookmark(inner, &id, "fan");
+                    return each_answer(inner, id, bm);
+                }
+                return finish(
+                    inner,
+                    id,
+                    if failed {
+                        InternalCellDecision::Escalate(EscalationDirective {
+                            stage_id: "fan".into(),
+                            reason_code: "targets_failed".into(),
+                            message: "a part did not succeed".into(),
+                        })
+                    } else {
+                        InternalCellDecision::Complete(None)
+                    },
+                );
             }
             // A refused delivery in a child ends the parent `not_delivered`,
             // before any route (with `undo_failed` when the child's undo
@@ -1482,8 +1718,13 @@ async fn respond_now(
         }
         // Tamma #798: asking again where a `sub_flow` parent is answers
         // its spawn again, with the same child.
-        if inst.workflow_id == "subflow-parent" && inst.stage == "fan" {
+        if (inst.workflow_id == "subflow-parent" || inst.workflow_id == "list-parent")
+            && inst.stage == "fan"
+        {
             return subflow_answer(&inner, req.elsa_instance_id, inst.bookmark);
+        }
+        if inst.each.is_some() && inst.stage == "fan" {
+            return each_answer(&inner, req.elsa_instance_id, inst.bookmark);
         }
         // The cell answers the step again with its existing bookmark.
         let bm = inst.bookmark.clone();

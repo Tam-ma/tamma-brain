@@ -590,7 +590,7 @@
           }
         },
         "items": {
-          "description": "A `for_each` step's targets, and only there (Tamma #799). An empty list is sent and kept as `[]`; left out means \"not reported\", which is never a success. Passed to the cell unchanged; the cell checks the list (`400 invalid_items`, `400 unexpected_items`).",
+          "description": "A `for_each` step's targets (Tamma #799), or the fan-in of a stage that runs a flow per target (Tamma #806), and only there. A step lists every target from `target-0` without a gap; an empty list is sent and kept as `[]`, and left out means \"not reported\", which is never a success. A fan-in has one item for each child of the answer it ends, by its `target` (a sequential round only `target-3`, a round that starts again only `target-1` and `target-4`), and only it may fail a child that completed with `merge_conflict`. Passed to the cell unchanged; the cell checks the list (`400 invalid_items`, `400 unexpected_items`).",
           "type": [
             "array",
             "null"
@@ -690,6 +690,14 @@
         "status": {
           "$ref": "#/definitions/ReceiptStatus"
         },
+        "targets": {
+          "description": "Of a step or child with `count_targets`, and only there (Tamma #806): how many targets its output lists. Passed to the cell unchanged within [`targets_ok`] (`400 invalid_targets`, `400 unexpected_targets`); zero, or more than the stage that runs a flow for each takes, fails that stage.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
         "tests_passed": {
           "type": [
             "boolean",
@@ -701,6 +709,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/TriageReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "votes": {
+          "description": "Of a step with `seats`, and only there (Tamma #805): how many seats approved, rejected or did not decide, sent with `result`. Passed to the cell unchanged within [`votes_ok`] (`400 invalid_votes`, `400 unexpected_votes`).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepVotes"
             },
             {
               "type": "null"
@@ -728,7 +747,7 @@
       "additionalProperties": false
     },
     "StepReceiptItem": {
-      "description": "How one target of a `for_each` step ended.",
+      "description": "How one target of a `for_each` step ended, or one child flow of a stage that runs a flow per target (Tamma #806).",
       "type": "object",
       "required": [
         "id",
@@ -736,7 +755,7 @@
       ],
       "properties": {
         "id": {
-          "description": "`target-0`, `target-1`, … without a gap.",
+          "description": "The target: `target-0` up. A `for_each` step lists `target-0`, `target-1`, … without a gap. The fan-in of a flow per target lists exactly the children of the answer it ends, whatever their numbers: a sequential round only `target-3`, say, and a round that starts again the targets that did not finish `target-1` and `target-4`.",
           "type": "string"
         },
         "reason_code": {
@@ -756,23 +775,59 @@
       },
       "additionalProperties": false
     },
+    "StepVotes": {
+      "description": "How the seats of a review voted (Tamma #805): counts only, who voted what stays on the client's computer. The cell reads each as a 32-bit integer, so a value it could not read does not parse here either; nor does a list, which the cell does not read as votes.",
+      "type": "object",
+      "required": [
+        "approved",
+        "rejected",
+        "undecided"
+      ],
+      "properties": {
+        "approved": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rejected": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "undecided": {
+          "description": "Seats that ran and gave no clear vote. A seat that never answered may be left out of every count.",
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
+    },
     "TargetReasonCode": {
       "description": "Why a target did not succeed: Tamma #799's closed list.",
-      "type": "string",
-      "enum": [
-        "failed",
-        "skipped_after_failure",
-        "approval_denied",
-        "plan_changed",
-        "missing_stage_output",
-        "truncated_stage_output",
-        "cancelled",
-        "interrupted",
-        "timed_out",
-        "unreachable",
-        "governance_denied",
-        "unknown_state",
-        "too_many_items"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "failed",
+            "skipped_after_failure",
+            "approval_denied",
+            "plan_changed",
+            "missing_stage_output",
+            "truncated_stage_output",
+            "cancelled",
+            "interrupted",
+            "timed_out",
+            "unreachable",
+            "governance_denied",
+            "unknown_state",
+            "too_many_items"
+          ]
+        },
+        {
+          "description": "Tamma #806: of a child flow that completed, whose part the client could not bring together with the others. Only with `failed`, and only for a child of a `sub_flow` stage with `for_each`.",
+          "type": "string",
+          "enum": [
+            "merge_conflict"
+          ]
+        }
       ]
     },
     "TargetStatus": {

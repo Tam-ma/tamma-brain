@@ -73,6 +73,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
+        targets: None,
         report: None,
     }
 }
@@ -117,6 +119,8 @@ fn failed() -> StepReceipt {
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
+        targets: None,
         report: None,
     }
 }
@@ -2524,6 +2528,8 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         hashes: None,
         calls: None,
         reason_code: None,
+        votes: None,
+        targets: None,
         report: None,
     };
 
@@ -3119,6 +3125,154 @@ fn every_evaluation_checks_a_receipt_it_is_given() {
     }
 }
 
+/// Tamma #805: the shared receipt check keeps `votes` within the cell's
+/// bounds (`StepVotes.Fits` for the most seats a step has: no count below
+/// zero, at most six in all), with the cell's code. Whether the step has
+/// that many seats is the cell's to judge.
+#[test]
+fn receipt_votes_are_checked_with_the_cells_code() {
+    use tamma_brain_protocol::StepVotes;
+    let code = |approved: i32, rejected: i32, undecided: i32| {
+        let mut r = ok(&[]);
+        r.votes = Some(StepVotes {
+            approved,
+            rejected,
+            undecided,
+        });
+        match validate_receipt(&r) {
+            Err(CoreError::BadRequest(m)) => Some(m),
+            Err(e) => panic!("{e:?}"),
+            Ok(()) => None,
+        }
+    };
+    assert_eq!(code(0, 0, 0), None);
+    assert_eq!(code(2, 3, 1), None);
+    for (a, r, u) in [
+        (-1, 0, 0),
+        (0, 0, -1),
+        (7, 0, 0),
+        (3, 3, 1),
+        (i32::MAX, i32::MAX, 2),
+    ] {
+        assert_eq!(
+            code(a, r, u).as_deref(),
+            Some("invalid_votes"),
+            "{a} {r} {u}"
+        );
+    }
+}
+
+/// Tamma #805: a pack has no step with `seats`, so the pack engine (Lite)
+/// refuses `votes` with the cell's code for such a step
+/// (`unexpected_votes`), on `next-step` and on `evaluate` alike, as it
+/// refuses the other fields only a catalog step asks for. Votes out of the
+/// cell's bounds get `invalid_votes` first, as in the cell's gateway.
+/// Tamma #806 the same: a pack step never counts targets for a flow per
+/// target (`unexpected_targets`, or `invalid_targets` out of bounds), and
+/// no pack child is such a flow, so `merge_conflict` is `invalid_items`.
+#[test]
+fn pack_runs_refuse_votes_on_advance_and_evaluate_with_the_cells_codes() {
+    use tamma_brain_protocol::{
+        AutonomyLevel, CallStatus, EvaluateKind, FillReasonCode, StepReceiptCall, StepReceiptItem,
+        StepVotes, TargetReasonCode, TargetStatus,
+    };
+    let e = engine();
+    type Edit = fn(&mut StepReceipt);
+    let cases: [(Edit, &str); 8] = [
+        (|r| r.targets = Some(3), "unexpected_targets"),
+        (|r| r.targets = Some(-1), "invalid_targets"),
+        (|r| r.targets = Some(1_000_001), "invalid_targets"),
+        (
+            |r| {
+                r.status = ReceiptStatus::Failed;
+                r.items = Some(vec![StepReceiptItem {
+                    id: "target-0".into(),
+                    status: TargetStatus::Failed,
+                    reason_code: Some(TargetReasonCode::MergeConflict),
+                }]);
+            },
+            "invalid_items",
+        ),
+        (
+            |r| {
+                r.result = Some("approved".into());
+                r.votes = Some(StepVotes {
+                    approved: 2,
+                    rejected: 1,
+                    undecided: 0,
+                });
+            },
+            "unexpected_votes",
+        ),
+        (
+            |r| {
+                r.votes = Some(StepVotes {
+                    approved: -1,
+                    rejected: 0,
+                    undecided: 0,
+                })
+            },
+            "invalid_votes",
+        ),
+        (
+            |r| {
+                r.calls = Some(vec![StepReceiptCall {
+                    id: "call-0".into(),
+                    status: CallStatus::Done,
+                }])
+            },
+            "unexpected_calls",
+        ),
+        (
+            |r| r.reason_code = Some(FillReasonCode::FillTooLong),
+            "invalid_reason_code",
+        ),
+    ];
+    for (edit, code) in cases {
+        let (run, _) = start_with(&e, "sample-main", Some("v2"));
+        let mut r = ok(&[DocumentKind::Plan]);
+        edit(&mut r);
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: r.clone(),
+        };
+        match e.advance(claims.clone(), &req, NOW + 1) {
+            Err(CoreError::BadRequest(m)) => assert_eq!(m, code, "advance"),
+            Err(other) => panic!("advance {code}: {other:?}"),
+            Ok(_) => panic!("advance {code}: taken"),
+        }
+        for kind in [
+            EvaluateKind::Ambiguity,
+            EvaluateKind::PlanCritique,
+            EvaluateKind::Gate,
+        ] {
+            let req = EvaluateRequest {
+                run_token: run.sealed.clone(),
+                kind,
+                autonomy: AutonomyLevel::Guided,
+                issue: None,
+                receipt: Some(r.clone()),
+            };
+            match e.evaluate(&claims, &req) {
+                Err(CoreError::BadRequest(m)) => assert_eq!(m, code, "evaluate {kind:?}"),
+                Err(other) => panic!("evaluate {kind:?} {code}: {other:?}"),
+                Ok(_) => panic!("evaluate {kind:?} {code}: taken"),
+            }
+        }
+        // The run did not move: the same step still takes a plain receipt.
+        let req = NextStepRequest {
+            run_token: run.sealed.clone(),
+            step_seq: run.seq,
+            stage_id: run.stage.clone(),
+            receipt: ok(&[DocumentKind::Plan]),
+        };
+        assert!(e.advance(claims, &req, NOW + 1).is_ok(), "{code}");
+    }
+}
+
 #[test]
 fn evaluate_refuses_calls_and_fill_with_the_cells_codes() {
     use tamma_brain_protocol::{
@@ -3159,5 +3313,26 @@ fn evaluate_refuses_calls_and_fill_with_the_cells_codes() {
                 "{kind:?}: {err:?}"
             );
         }
+    }
+}
+
+/// Tamma #806: a receipt's `targets` within the cell's bounds, 0 to
+/// 1,000,000; anything else gets the cell's code.
+#[test]
+fn receipt_targets_are_checked_with_the_cells_code() {
+    let code = |n: i32| {
+        let mut r = ok(&[]);
+        r.targets = Some(n);
+        match validate_receipt(&r) {
+            Err(CoreError::BadRequest(m)) => Some(m),
+            Err(e) => panic!("{e:?}"),
+            Ok(()) => None,
+        }
+    };
+    for n in [0, 1, 8, 1_000_000] {
+        assert_eq!(code(n), None, "{n}");
+    }
+    for n in [-1, 1_000_001, i32::MAX, i32::MIN] {
+        assert_eq!(code(n).as_deref(), Some("invalid_targets"), "{n}");
     }
 }

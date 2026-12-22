@@ -457,6 +457,22 @@ pub const CAPABILITY_FOR_EACH: &str = "for_each";
 /// any of them for a client without it (`422 client_update_required`).
 pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
 
+/// Client capability declaring that the client runs a review with
+/// [`StepExtras::seats`] once per role and reports [`StepReceipt::votes`]
+/// (Tamma #805, engine 10). A cell refuses a flow, or one it starts, that
+/// has seats for a client without it (`422 client_update_required`): such
+/// a client would ask a single reviewer.
+pub const CAPABILITY_SEATS: &str = "seats";
+
+/// Client capability declaring that the client runs several children of one
+/// `sub_flow` stage, also at the same time, each for its own
+/// [`ChildState::target`], and reports [`StepReceipt::targets`] and one item
+/// per child (Tamma #806, engine 11). A cell refuses a flow, or one it
+/// starts, that runs a flow per target for a client without it
+/// (`422 client_update_required`): such a client would run them all on the
+/// same target.
+pub const CAPABILITY_FOR_EACH_FLOWS: &str = "for_each_flows";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -477,6 +493,8 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_READS_STAGES,
     CAPABILITY_FOR_EACH,
     CAPABILITY_CALLS_AND_FILL,
+    CAPABILITY_SEATS,
+    CAPABILITY_FOR_EACH_FLOWS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -893,6 +911,21 @@ pub struct StepExtras {
     /// [`StepReceipt::calls`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_calls: Option<u8>,
+    /// Tamma #805 (engine 10): on a review, the 1 to [`MAX_SEATS`] different
+    /// canonical roles that each review once, on their own. The client
+    /// sends one receipt with `result` (`approved` or `rejected`) and
+    /// [`StepReceipt::votes`]; the cell decides whether they pass. Always
+    /// with [`Self::pass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seats: Option<Vec<Role>>,
+    /// Tamma #805: with [`Self::seats`], how many must approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<SeatsPass>,
+    /// Tamma #806 (engine 11): a later stage starts a flow for each target
+    /// this step lists, so the receipt says how many in
+    /// [`StepReceipt::targets`]. Only ever `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_targets: Option<bool>,
 }
 
 impl StepExtras {
@@ -909,6 +942,9 @@ impl StepExtras {
         hash: None,
         brief_fill: None,
         after_calls: None,
+        seats: None,
+        pass: None,
+        count_targets: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -919,6 +955,25 @@ impl StepExtras {
 /// Most targets one `for_each` step repeats over (the cell's
 /// `CatalogForEach.MaxTargets`).
 pub const MAX_FOR_EACH_TARGETS: usize = 32;
+
+/// Most child flows one `sub_flow` stage with `for_each` starts, one per
+/// target (the cell's `CatalogForEach.MaxFlows`, Tamma #806): the client
+/// may work on all of them at the same time.
+pub const MAX_FOR_EACH_FLOWS: usize = 8;
+
+/// The number of a child's target (`target-0`, `target-1`, …, as the cell
+/// writes them: no leading zero) below `max`, or `None`.
+pub fn target_number(id: &str, max: usize) -> Option<usize> {
+    let n = id.strip_prefix("target-")?;
+    if n.is_empty() || n.len() > 2 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if n.len() > 1 && n.starts_with('0') {
+        return None;
+    }
+    let n: usize = n.parse().ok()?;
+    (n < max).then_some(n)
+}
 
 /// How a step repeats once per target (Tamma #799). The client reads the
 /// targets from its own output of `from_stage`; their names never leave
@@ -934,26 +989,36 @@ pub struct ForEach {
     pub on_error: ForEachOnError,
 }
 
-/// The only mode engine 7 runs.
+/// How the targets take turns. A step's `for_each` is always
+/// `sequential`; `parallel` is only for a `sub_flow` stage's child flows
+/// (Tamma #806), which then all run at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForEachMode {
     Sequential,
+    Parallel,
 }
 
-/// The only error handling engine 7 runs: stop at the first target that
-/// fails.
+/// What a target that fails does to the others. A step's `for_each` always
+/// stops at the first; `continue` is only for a `sub_flow` stage's child
+/// flows (Tamma #806).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForEachOnError {
     Stop,
+    Continue,
 }
 
-/// How one target of a `for_each` step ended.
+/// How one target of a `for_each` step ended, or one child flow of a stage
+/// that runs a flow per target (Tamma #806).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepReceiptItem {
-    /// `target-0`, `target-1`, … without a gap.
+    /// The target: `target-0` up. A `for_each` step lists `target-0`,
+    /// `target-1`, … without a gap. The fan-in of a flow per target lists
+    /// exactly the children of the answer it ends, whatever their numbers:
+    /// a sequential round only `target-3`, say, and a round that starts
+    /// again the targets that did not finish `target-1` and `target-4`.
     pub id: String,
     pub status: TargetStatus,
     /// Left out on `succeeded`, required otherwise (the cell checks it).
@@ -987,6 +1052,10 @@ pub enum TargetReasonCode {
     GovernanceDenied,
     UnknownState,
     TooManyItems,
+    /// Tamma #806: of a child flow that completed, whose part the client
+    /// could not bring together with the others. Only with `failed`, and
+    /// only for a child of a `sub_flow` stage with `for_each`.
+    MergeConflict,
 }
 
 /// Most values a step reports ([`StepOutput::report`], [`StepReceipt::report`]).
@@ -1373,6 +1442,203 @@ pub const CELL_ERROR_UNEXPECTED_REASON_CODE: &str = "unexpected_reason_code";
 /// the client as an escalation's or a wait's `reason_code`, unchanged.
 pub const CALLS_FAILURE_REASONS: [&str; 2] = ["calls_missing", "calls_incomplete"];
 
+/// Most seats a review has (the cell's `CatalogFlowPolicy.MaxSeats`).
+pub const MAX_SEATS: usize = 6;
+
+/// How many seats of a review must approve (Tamma #805). Every seat counts,
+/// also one that did not answer or did not decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatsPass {
+    /// More than half of all the seats.
+    Majority,
+    /// Every seat.
+    All,
+}
+
+/// How the seats of a review voted (Tamma #805): counts only, who voted
+/// what stays on the client's computer. The cell reads each as a 32-bit
+/// integer, so a value it could not read does not parse here either; nor
+/// does a list, which the cell does not read as votes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepVotes {
+    pub approved: i32,
+    pub rejected: i32,
+    /// Seats that ran and gave no clear vote. A seat that never answered
+    /// may be left out of every count.
+    pub undecided: i32,
+}
+
+impl<'de> Deserialize<'de> for StepVotes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Counts {
+            approved: i32,
+            rejected: i32,
+            undecided: i32,
+        }
+        struct OnlyAnObject;
+        impl<'de> serde::de::Visitor<'de> for OnlyAnObject {
+            type Value = Counts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of approved, rejected and undecided")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Counts, A::Error> {
+                Counts::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let c = d.deserialize_map(OnlyAnObject)?;
+        Ok(Self {
+            approved: c.approved,
+            rejected: c.rejected,
+            undecided: c.undecided,
+        })
+    }
+}
+
+/// A receipt's `votes` as the cell takes them (`StepVotes.Fits` for the
+/// most seats a step has): no count below zero and at most [`MAX_SEATS`]
+/// in all. Whether the step has that many seats is the cell's to judge.
+pub fn votes_ok(v: &StepVotes) -> bool {
+    v.approved >= 0
+        && v.rejected >= 0
+        && v.undecided >= 0
+        && i64::from(v.approved) + i64::from(v.rejected) + i64::from(v.undecided)
+            <= MAX_SEATS as i64
+}
+
+/// Cell `400` codes of engine 10 (Tamma #805). The client sees them unchanged.
+pub const ENGINE_10_CELL_ERRORS: [&str; 2] =
+    [CELL_ERROR_UNEXPECTED_VOTES, CELL_ERROR_INVALID_VOTES];
+/// `votes` on a step without `seats`.
+pub const CELL_ERROR_UNEXPECTED_VOTES: &str = "unexpected_votes";
+/// `votes` below zero, or more than the step has seats.
+pub const CELL_ERROR_INVALID_VOTES: &str = "invalid_votes";
+
+/// Reasons a review with seats fails with (Tamma #805): the votes are
+/// missing, or the `result` is not what they add up to. They reach the
+/// client as an escalation's or a wait's `reason_code`, unchanged.
+pub const SEATS_FAILURE_REASONS: [&str; 1] = ["votes_invalid"];
+
+/// A receipt's `targets` as the cell takes them: 0 to
+/// [`MAX_REPORT_COUNT`] (the cell's `CatalogReport.MaxCount`).
+pub fn targets_ok(n: i32) -> bool {
+    (0..=MAX_REPORT_COUNT as i64).contains(&i64::from(n))
+}
+
+/// Cell `400` codes of engine 11 (Tamma #806). The client sees them unchanged.
+pub const ENGINE_11_CELL_ERRORS: [&str; 2] =
+    [CELL_ERROR_UNEXPECTED_TARGETS, CELL_ERROR_INVALID_TARGETS];
+/// `targets` on a step or child without `count_targets`.
+pub const CELL_ERROR_UNEXPECTED_TARGETS: &str = "unexpected_targets";
+/// `targets` below zero or above [`MAX_REPORT_COUNT`].
+pub const CELL_ERROR_INVALID_TARGETS: &str = "invalid_targets";
+
+/// The cell's documented `409` codes (Tamma #806 and before). The client
+/// sees `409` with the code: [`CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE`] as
+/// `WORKFLOW.NOT_AVAILABLE`, [`CELL_CONFLICT_INSTANCE_FINISHED`] as
+/// `instance_finished`, any other as the message's code (`conflict:
+/// child_outcome_mismatch`). A code not listed here is the generic
+/// conflict.
+pub const CELL_CONFLICT_CODES: [&str; 17] = [
+    CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
+    "awaiting_children",
+    "awaiting_human",
+    "bookmark_claimed",
+    "child_not_finished",
+    "child_outcome_mismatch",
+    "fan_in_mismatch",
+    CELL_CONFLICT_INSTANCE_FINISHED,
+    "instance_state_not_ready",
+    "needs_newer_cell",
+    "no_pending_step",
+    "not_awaiting_human",
+    "not_resumable",
+    "run_id_conflict",
+    "stage_mismatch",
+    "stale_bookmark",
+    "wait_id_mismatch",
+];
+/// The flow is held back at the cell.
+pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
+/// The run has already finished.
+pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
+
+/// Reasons a stage that runs a flow per target fails with before it starts
+/// one (Tamma #806), besides `items_missing` and `no_targets` of
+/// [`FOR_EACH_FAILURE_REASONS`]: more targets than its `max`. They reach the
+/// client as an escalation's or a wait's `reason_code`, unchanged.
+pub const FOR_EACH_FLOWS_FAILURE_REASONS: [&str; 1] = ["too_many_items"];
+
+/// The flow a finished run offers the person next (Tamma #805): a flow id
+/// and the version the run pinned at its start. The cell never starts it,
+/// and a start always takes the newest version, so the version is
+/// information, not a promise. Not `next_workflow_id`, which a client may
+/// act on by itself. Only an object parses, as the cell writes it, never a
+/// list of its two values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextFlow {
+    pub workflow_id: String,
+    pub version: String,
+}
+
+impl<'de> Deserialize<'de> for NextFlow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            workflow_id: String,
+            version: String,
+        }
+        struct OnlyAnObject;
+        impl<'de> serde::de::Visitor<'de> for OnlyAnObject {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of workflow_id and version")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let f = d.deserialize_map(OnlyAnObject)?;
+        Ok(Self {
+            workflow_id: f.workflow_id,
+            version: f.version,
+        })
+    }
+}
+
+/// Longest flow id (the cell's `IsFlowId`).
+pub const MAX_FLOW_ID_CHARS: usize = 64;
+
+/// A [`NextFlow`] as the cell makes it: a flow id (`[a-z][a-z0-9]*` in
+/// parts joined by single `-`, at most [`MAX_FLOW_ID_CHARS`]) and a
+/// `major.minor.patch` version, each part `0` or up to nine digits without
+/// a leading zero (`FlowSemVer`).
+pub fn next_flow_ok(n: &NextFlow) -> bool {
+    let id = n.workflow_id.as_bytes();
+    let id_ok = !id.is_empty()
+        && id.len() <= MAX_FLOW_ID_CHARS
+        && id[0].is_ascii_lowercase()
+        && n.workflow_id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        });
+    let parts: Vec<&str> = n.version.split('.').collect();
+    let version_ok = parts.len() == 3
+        && parts.iter().all(|p| {
+            (1..=9).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (*p == "0" || !p.starts_with('0'))
+        });
+    id_ok && version_ok
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
@@ -1646,10 +1912,16 @@ pub struct StepReceipt {
     /// malformed value is refused (see [`receipt_result_ok`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// A `for_each` step's targets, and only there (Tamma #799). An empty
-    /// list is sent and kept as `[]`; left out means "not reported", which
-    /// is never a success. Passed to the cell unchanged; the cell checks
-    /// the list (`400 invalid_items`, `400 unexpected_items`).
+    /// A `for_each` step's targets (Tamma #799), or the fan-in of a stage
+    /// that runs a flow per target (Tamma #806), and only there. A step
+    /// lists every target from `target-0` without a gap; an empty list is
+    /// sent and kept as `[]`, and left out means "not reported", which is
+    /// never a success. A fan-in has one item for each child of the answer
+    /// it ends, by its `target` (a sequential round only `target-3`, a
+    /// round that starts again only `target-1` and `target-4`), and only
+    /// it may fail a child that completed with `merge_conflict`. Passed to
+    /// the cell unchanged; the cell checks the list (`400 invalid_items`,
+    /// `400 unexpected_items`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<StepReceiptItem>>,
     /// Of a step with `output` (Tamma #800): the values it declares, each an
@@ -1672,6 +1944,19 @@ pub struct StepReceipt {
     /// invalid_reason_code` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<FillReasonCode>,
+    /// Of a step with `seats`, and only there (Tamma #805): how many seats
+    /// approved, rejected or did not decide, sent with `result`. Passed to
+    /// the cell unchanged within [`votes_ok`] (`400 invalid_votes`,
+    /// `400 unexpected_votes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<StepVotes>,
+    /// Of a step or child with `count_targets`, and only there (Tamma #806):
+    /// how many targets its output lists. Passed to the cell unchanged
+    /// within [`targets_ok`] (`400 invalid_targets`,
+    /// `400 unexpected_targets`); zero, or more than the stage that runs a
+    /// flow for each takes, fails that stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<i32>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -1767,20 +2052,28 @@ pub struct ChildRunSummary {
     pub summary_id: Option<String>,
 }
 
-/// Where an unfinished child of a `sub_flow` stage stands.
+/// Where a child of a `sub_flow` stage stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildRunState {
     Running,
     /// Also when a flow the child started waits for a person.
     WaitingForPerson,
+    /// Tamma #806: only in a stage with `for_each`, which lists every child
+    /// of the round, ended ones too. Such a child is never at a step.
+    Ended,
 }
 
-/// One unfinished child of a `sub_flow` stage.
+/// One child of a `sub_flow` stage: unfinished, or with `for_each` any
+/// child of the round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChildState {
     pub child_run_id: String,
     pub state: ChildRunState,
+    /// Of a `sub_flow` with `for_each` (Tamma #806): the target this child
+    /// is for, `target-0` up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2148,10 +2441,24 @@ pub struct SpawnSubWorkflows {
     /// Whether every child must finish before fan-in.
     pub await_all: bool,
     pub children: Vec<SubWorkflowSpawn>,
-    /// Of a `sub_flow`: every unfinished child. `children` then holds only
-    /// those at a step.
+    /// Of a `sub_flow`: every unfinished child, and with `for_each` the
+    /// ended ones of the round too. `children` then holds only those at a
+    /// step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_states: Option<Vec<ChildState>>,
+    /// Tamma #806: one child per target, `mode` and `on_error` as the
+    /// stage says. The fan-in receipt has `items`, one for each child of
+    /// this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<ForEach>,
+    /// With `for_each`: caps on the output that stays on the computer
+    /// (`local` only). Only the client checks them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Box<StepOutput>>,
+    /// A later stage starts a flow for each target this child lists: the
+    /// child's receipt says how many in [`StepReceipt::targets`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_targets: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2171,6 +2478,10 @@ pub struct SubWorkflowSpawn {
     /// client hands to the child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads_stages: Option<Vec<String>>,
+    /// Of a `sub_flow` with `for_each` (Tamma #806): the target this child
+    /// is for, `target-0` up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// Explicit terminal outcome of a completed workflow run.
@@ -2217,6 +2528,11 @@ pub struct RunSummary {
     /// `desktop-requirements`: the stage the run completed at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// Tamma #805: a flow the client may offer the person next, on the
+    /// version the run pinned. Only on a run that completed; nothing starts
+    /// it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_flow: Option<NextFlow>,
     /// `desktop-debug`: digest of the fix patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<DocumentSummary>,
@@ -2802,7 +3118,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 22] = [
+        pub const KEYS: [&'static str; 25] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -2825,6 +3141,9 @@ pub mod internal {
             "hash",
             "brief_fill",
             "after_calls",
+            "seats",
+            "pass",
+            "count_targets",
         ];
     }
 
@@ -2844,6 +3163,9 @@ pub mod internal {
         /// client hands to the child.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reads_stages: Option<Vec<String>>,
+        /// Of a `sub_flow` with `for_each`: the target this child is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub target: Option<String>,
     }
 
     fn is_false(b: &bool) -> bool {
@@ -2950,10 +3272,20 @@ pub mod internal {
             await_all: bool,
             children: Vec<InternalChildSpawn>,
             /// Of a `sub_flow`: every unfinished child, by its
-            /// `elsa_instance_id`. `children` then holds only those at a
-            /// step.
+            /// `elsa_instance_id`, and with `for_each` the ended ones of the
+            /// round too. `children` then holds only those at a step.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             child_states: Option<Vec<ChildState>>,
+            /// Tamma #806: one child per target.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            for_each: Option<super::ForEach>,
+            /// With `for_each`: caps on the output that stays on the
+            /// computer (`local` only).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            output: Option<Box<super::StepOutput>>,
+            /// A later stage starts a flow for each target a child lists.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            count_targets: Option<bool>,
         },
         AwaitHuman(InternalAwaitHuman),
     }
@@ -3030,6 +3362,10 @@ pub mod internal {
         /// `desktop-coding`: the coding result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+        /// Tamma #805: the flow the client may offer next (only the root
+        /// run of a catalog flow that completed has one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_flow: Option<super::NextFlow>,
     }
 
     /// The caller's unfinished root runs on this cell.
