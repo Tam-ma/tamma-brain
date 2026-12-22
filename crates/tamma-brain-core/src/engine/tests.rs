@@ -2884,6 +2884,78 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
     assert_ne!(none.directive_hash, timed.directive_hash);
     assert_eq!(timed.extras.timeout_ms, Some(1000));
     assert!(none.extras.is_empty());
+
+    // Engine 13: the prompt's step part is the brief as sent, watermark and
+    // all; the role part is unchanged, and the hash covers the part.
+    use tamma_brain_protocol::{limits as PL, PromptPart, StepExtras, StepPrompt};
+    let with_prompt = |parts: Vec<PromptPart>| StepExtras {
+        prompt: Some(Box::new(StepPrompt { parts })),
+        ..Default::default()
+    };
+    let role = |n: usize| PromptPart::Role {
+        role: "security".into(),
+        text: "r".repeat(n),
+    };
+    let step = |t: &str| PromptPart::Step { text: t.into() };
+    let prompted = with_prompt(vec![role(10), step("build")]);
+    let mut p = parts(&[]);
+    p.extras = &prompted;
+    let d = crate::engine::finalize_directive(&wm, &claims, p, NOW).expect("prompted");
+    assert!(d.compiled_brief.starts_with("build\n") && d.compiled_brief.len() > 6);
+    let got = &d.extras.prompt.as_ref().expect("prompt").parts;
+    assert_eq!(got[0], role(10));
+    assert_eq!(got[1], step(&d.compiled_brief));
+    assert_ne!(d.directive_hash, none.directive_hash);
+    let mark = d.compiled_brief.len() - "build".len();
+
+    // Exactly one step part, or the cell's fault.
+    for parts_of in [vec![role(10)], vec![role(10), step("build"), step("build")]] {
+        let extras = with_prompt(parts_of);
+        let mut p = parts(&[]);
+        p.extras = &extras;
+        let err = crate::engine::finalize_directive(&wm, &claims, p, NOW).expect_err("refused");
+        assert!(matches!(err, CoreError::CellUpstream(_)), "{err:?}");
+    }
+    // The bounds hold once the watermark is in: refused, never exceeded.
+    let fits = |extra: usize| {
+        let total =
+            PL::MAX_PROMPT_TEXT_BYTES - PL::MAX_PROMPT_PART_TEXT_BYTES - "build".len() - mark;
+        with_prompt(vec![
+            role(PL::MAX_PROMPT_PART_TEXT_BYTES),
+            PromptPart::Action {
+                role: "security".into(),
+                action: "probe".into(),
+                text: "a".repeat(total + extra),
+            },
+            step("build"),
+        ])
+    };
+    let at = fits(0);
+    let mut p = parts(&[]);
+    p.extras = &at;
+    let d = crate::engine::finalize_directive(&wm, &claims, p, NOW).expect("at the bound");
+    let sent = &d.extras.prompt.as_ref().expect("prompt").parts;
+    assert_eq!(
+        sent.iter().map(|p| p.text().len()).sum::<usize>(),
+        PL::MAX_PROMPT_TEXT_BYTES
+    );
+    let past = fits(1);
+    let mut p = parts(&[]);
+    p.extras = &past;
+    assert!(matches!(
+        crate::engine::finalize_directive(&wm, &claims, p, NOW),
+        Err(CoreError::CellUpstream(_))
+    ));
+    // A step part at 64 KiB before the watermark is past it after.
+    let long = "b".repeat(PL::MAX_PROMPT_PART_TEXT_BYTES);
+    let extras = with_prompt(vec![step(&long)]);
+    let mut p = parts(&[]);
+    p.brief = long.clone();
+    p.extras = &extras;
+    assert!(matches!(
+        crate::engine::finalize_directive(&wm, &claims, p, NOW),
+        Err(CoreError::CellUpstream(_))
+    ));
 }
 
 #[test]
