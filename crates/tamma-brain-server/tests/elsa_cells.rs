@@ -1178,6 +1178,14 @@ async fn real_cell_contract() {
     use std::env::var;
     use tamma_brain_core::util::b64d;
 
+    // The gateway runs in this process: its warnings (why a cell answer was a
+    // 502: the status, body size, decode error kind and path, never a body)
+    // go to the test output, at the level RUST_LOG sets (run.sh).
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let directory = Arc::new(CellDirectory::default());
     let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
         .expect("cell HTTP/2 client");
@@ -1836,6 +1844,11 @@ async fn real_cell_contract() {
             ) && transient < MAX_TRANSIENT
             {
                 transient += 1;
+                // The gateway's warning just above says why.
+                eprintln!(
+                    "S7: events poll {transient}/{MAX_TRANSIENT} after the restart: {} {}",
+                    poll.status, poll.body["code"]
+                );
                 continue;
             }
             polls += 1;

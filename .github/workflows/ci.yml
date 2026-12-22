@@ -173,16 +173,29 @@ jobs:
       - name: scan history
         run: ./gitleaks detect --source . --redact --no-banner
 
-  cell-contract:
-    name: Gateway and Elsa cell contract
+  cell-contract-run:
+    name: Cell contract (${{ matrix.cell.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cell:
+          # The cell engine the gateway now speaks (engines up to 11, Tamma #807).
+          - name: engine 11
+            ref: fd59cfdbf61b932c3ec30b809bd29bef7c336c76
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
+          # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
+          # It still has its flows built in; engine 11 cells read them from the
+          # signed flow store. REMOVE THIS ENTRY once the engine 11 image is live.
+          - name: live sha-65fa001
+            ref: 65fa001f8d9cfbd868404bae371100c8ccb54d69
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: Tam-ma/tamma
-          ref: b7fafcbe236ba932186fd0cdec502ee66ccb2ada
+          ref: ${{ matrix.cell.ref }}
           path: elsa-source
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable
@@ -191,3 +204,12 @@ jobs:
         env:
           TAMMA_CHECKOUT: elsa-source
         run: tests/cell-contract/run.sh
+
+  # The required check: passes only when every cell version above passed.
+  cell-contract:
+    name: Gateway and Elsa cell contract
+    needs: cell-contract-run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.cell-contract-run.result }}" = success

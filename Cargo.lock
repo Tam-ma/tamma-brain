@@ -2253,6 +2253,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "tamma-brain-core",
  "tamma-brain-protocol",

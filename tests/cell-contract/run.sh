@@ -25,6 +25,15 @@ export CELL_CONTRACT_COMPOSE_PROJECT="cell-contract-$$"
 dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT" -f deploy/docker-compose.cells.yml -f tests/cell-contract/compose.yml)
 
 cleanup() {
+  local status=$?
+  # On failure, every container's log before the containers go. The gateway
+  # runs inside the test process: its log is in the test output above.
+  if [[ $status -ne 0 ]]; then
+    for svc in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2 elsa-desktop-db elsa-saas-db dispatch-observer; do
+      echo "===== docker compose logs $svc ====="
+      "${dc[@]}" logs --no-color --timestamps "$svc" 2>&1 || true
+    done
+  fi
   "${dc[@]}" down -v || true
   docker image rm "$TAMMA_ELSA_SERVER_IMAGE" >/dev/null 2>&1 || true
   if [[ -n "$PRE_UPGRADE_IMAGE" ]]; then
@@ -60,27 +69,24 @@ if [[ -n "$BASE_REF" && "${SKIP_UPGRADE_CHECK:-0}" != "1" ]]; then
   docker build -t "$PRE_UPGRADE_IMAGE" \
     -f "$PRE_UPGRADE_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
     "$PRE_UPGRADE_DIR/apps/tamma-elsa"
-  TAMMA_ELSA_SERVER_IMAGE="$PRE_UPGRADE_IMAGE" "${dc[@]}" up -d --wait --wait-timeout 180 desktop-cell-1 || {
-    "${dc[@]}" logs --tail=80 desktop-cell-1
-    exit 1
-  }
+  TAMMA_ELSA_SERVER_IMAGE="$PRE_UPGRADE_IMAGE" "${dc[@]}" up -d --wait --wait-timeout 180 desktop-cell-1
   sleep 2
   "${dc[@]}" rm -sf desktop-cell-1
   echo ">>> Baseline '$BASE_REF' seeded; upgrading DB with two #588 Desktop cells + two SaaS cells..."
 fi
 
 # S2 multi-cell check: start BOTH cells per pool concurrently against the shared pool DBs.
-"${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2 || {
-  "${dc[@]}" logs --tail=80 desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
-  exit 1
-}
+"${dc[@]}" up -d --wait --wait-timeout 180 dispatch-observer desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2
 
 export DESKTOP_CELL_URL="http://$("${dc[@]}" port desktop-cell-1 8080)"
 export DESKTOP_CELL_2_URL="http://$("${dc[@]}" port desktop-cell-2 8080)"
 export SAAS_CELL_URL="http://$("${dc[@]}" port saas-cell-1 8080)"
 export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
 
-cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
+# The gateway's warnings (why a cell answer was a 502: status, body size,
+# decode error kind and path; never a body) reach the test output.
+RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+  cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
 
 # nginx writes every access to stdout. Any request to the dispatch mediator is a failure.
 access_log=$("${dc[@]}" logs dispatch-observer)

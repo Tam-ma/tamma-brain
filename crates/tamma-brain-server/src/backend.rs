@@ -549,6 +549,101 @@ fn upstream(msg: &'static str) -> CoreError {
     CoreError::CellUpstream(msg.to_string())
 }
 
+/// The kind of a cell body's decode error, for the log: `syntax` (not
+/// JSON), `eof` (cut short), `data` (JSON, not the contract) or `io`.
+fn decode_kind(e: &serde_json::Error) -> &'static str {
+    use serde_json::error::Category;
+    match e.classify() {
+        Category::Io => "io",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "eof",
+    }
+}
+
+/// Where in a cell body the typed decode of `T` failed (`decision.body.steps[0]`),
+/// for the log. The body's own text never appears: a key that is not a plain
+/// lowercase field name is written `?`, and the path stops at 16 segments.
+fn decode_path<T: DeserializeOwned>(buf: &[u8]) -> String {
+    use serde_path_to_error::Segment;
+    let mut de = serde_json::Deserializer::from_slice(buf);
+    let Err(e) = serde_path_to_error::deserialize::<_, T>(&mut de) else {
+        return "?".into();
+    };
+    let field = |k: &str| {
+        if !k.is_empty()
+            && k.len() <= 40
+            && k.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            k.to_string()
+        } else {
+            "?".into()
+        }
+    };
+    let mut out = String::new();
+    for (i, seg) in e.path().iter().enumerate() {
+        if i == 16 {
+            out.push_str(".…");
+            break;
+        }
+        match seg {
+            Segment::Seq { index } => out.push_str(&format!("[{index}]")),
+            Segment::Map { key } => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(&field(key));
+            }
+            Segment::Enum { variant } => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(&field(variant));
+            }
+            Segment::Unknown => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push('?');
+            }
+        }
+    }
+    if out.is_empty() {
+        ".".into()
+    } else {
+        out
+    }
+}
+
+/// The innermost cause of a transport error (`connection reset`, `stream
+/// closed because of a broken pipe`): the error kind, without the URL.
+fn transport_cause(e: &reqwest::Error) -> String {
+    let Some(mut cause) = std::error::Error::source(e) else {
+        return "request".into();
+    };
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string().chars().take(120).collect()
+}
+
+/// A success status whose body could not be read whole, for the log.
+fn log_unread_body(cell: &CellInfo, path: &'static str, status: u16, e: &CoreError) {
+    let reason = match e {
+        CoreError::CellUpstream(r) => r.as_str(),
+        CoreError::CellUnavailable { .. } => "body read timed out",
+        _ => "body unreadable",
+    };
+    tracing::warn!(
+        cell_id = %cell.cell_id,
+        endpoint = path,
+        status,
+        reason,
+        "elsa cell body could not be read"
+    );
+}
+
 /// Why a cell body did not decode: an exact call of a type this gateway does
 /// not read gets its own closed code naming the type; anything else stays a
 /// generic contract error.
@@ -1504,15 +1599,41 @@ impl ElsaCellBackend {
                 return Err(unavailable());
             }
             _ => {
-                tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell error status");
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = path,
+                    status,
+                    body_bytes = resp.content_length(),
+                    "elsa cell error status"
+                );
                 return Err(upstream("cell returned an error status"));
             }
         }
-        let buf = self.read_body(resp).await?;
+        let buf = self
+            .read_body(resp)
+            .await
+            .inspect_err(|e| log_unread_body(cell, path, status, e))?;
         // A `not_delivered` body is typed (Tamma #803), so it decodes as
         // it is and one out of bounds is malformed: no retry without it.
         // A field named twice fails the typed decode too.
-        let out = serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))?;
+        let out = match serde_json::from_slice(&buf) {
+            Ok(out) => out,
+            Err(e) => {
+                let at = decode_path::<Resp>(&buf);
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    endpoint = path,
+                    status,
+                    body_bytes = buf.len(),
+                    decode_kind = decode_kind(&e),
+                    decode_path = %at,
+                    line = e.line(),
+                    column = e.column(),
+                    "elsa cell response did not decode"
+                );
+                return Err(decode_error(&buf));
+            }
+        };
         warn_unknown_step_keys(&buf);
         Ok(out)
     }
@@ -1557,7 +1678,17 @@ impl ElsaCellBackend {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(cell_id = %cell.cell_id, pool = cell.pool.as_str(), timeout = e.is_timeout(), connect = e.is_connect(), "elsa cell request failed");
+                tracing::warn!(
+                    cell_id = %cell.cell_id,
+                    pool = cell.pool.as_str(),
+                    endpoint = path,
+                    timeout = e.is_timeout(),
+                    connect = e.is_connect(),
+                    request = e.is_request(),
+                    body = e.is_body(),
+                    cause = %transport_cause(&e),
+                    "elsa cell request failed"
+                );
                 if e.is_connect() || e.is_timeout() {
                     unavailable()
                 } else {
