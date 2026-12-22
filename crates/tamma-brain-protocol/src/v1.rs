@@ -450,6 +450,13 @@ pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
 /// `for_each` for a client without it (`422 client_update_required`).
 pub const CAPABILITY_FOR_EACH: &str = "for_each";
 
+/// Client capability declaring that the client makes a step's `after_calls`
+/// and reports each in [`StepReceipt::calls`], fills `brief_fill`,
+/// `question_fill` and `tracker_action` `params`, and shows a wait's
+/// `questions_from` (Tamma #803, engine 9). A cell refuses a flow that uses
+/// any of them for a client without it (`422 client_update_required`).
+pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -469,6 +476,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_OPTIONAL_MAX_TURNS,
     CAPABILITY_READS_STAGES,
     CAPABILITY_FOR_EACH,
+    CAPABILITY_CALLS_AND_FILL,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -774,7 +782,14 @@ pub enum ExactCall {
     /// Report the done checks' facts (protocol v3).
     DoneFacts { checks: Vec<String> },
     /// One governed tracker operation, by key (e.g. `close_issue`).
-    TrackerAction { action: String },
+    TrackerAction {
+        action: String,
+        /// Tamma #803: each value a literal (a bool, a text, a list of
+        /// texts) or `{"fill": "…"}`, which only the client fills. The cell
+        /// checked them against the key's params in the activity catalog.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<BTreeMap<String, serde_json::Value>>,
+    },
 }
 
 impl ExactCall {
@@ -867,6 +882,17 @@ pub struct StepExtras {
     /// ([`StepReceipt::hashes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<Box<StepHash>>,
+    /// Tamma #803 (engine 9): the brief as a template. The client fills it
+    /// on its own computer and uses it instead of `brief`, which is then only
+    /// the stage's title. Passed on unfilled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_fill: Option<FillTemplate>,
+    /// Tamma #803: how many of the last `exact_calls` come after the model's
+    /// turn, 1 to [`MAX_AFTER_CALLS`]. The client makes them in order, stops
+    /// at the first that is not done, and reports each in
+    /// [`StepReceipt::calls`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_calls: Option<u8>,
 }
 
 impl StepExtras {
@@ -881,6 +907,8 @@ impl StepExtras {
         for_each: None,
         output: None,
         hash: None,
+        brief_fill: None,
+        after_calls: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -1119,7 +1147,9 @@ pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
 /// refused because of a value the cell would take as JSON and refuse as
 /// out of its closed set: an item that is `null`, an item without its `id`
 /// or `status` (or with `null` there), or with a `status` or `reason_code`
-/// that is not one of them ([`CELL_ERROR_INVALID_ITEMS`]); or a `report`
+/// that is not one of them ([`CELL_ERROR_INVALID_ITEMS`]); a call's
+/// `status` ([`CELL_ERROR_INVALID_CALLS`]); a receipt's or a respond's
+/// `reason_code` ([`CELL_ERROR_INVALID_REASON_CODE`]); or a `report`
 /// value that is not an id, a SHA-256, a count from 0 to
 /// [`MAX_REPORT_COUNT`] or a bool ([`CELL_ERROR_INVALID_REPORT`]). `None`
 /// for anything the cell could not read at all (an item that is not an
@@ -1129,6 +1159,18 @@ pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
 pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
     use serde_json::Value;
     let body: Value = serde_json::from_slice(body).ok()?;
+    let not_one_of = |v: &Value, closed: fn(Value) -> bool| {
+        v.as_str()
+            .is_some_and(|s| !closed(Value::String(s.to_owned())))
+    };
+    // A respond's `reason_code` (Tamma #803), sent instead of a choice.
+    if body.get("wait_id").is_some()
+        && body
+            .get("reason_code")
+            .is_some_and(|c| not_one_of(c, |v| serde_json::from_value::<FillReasonCode>(v).is_ok()))
+    {
+        return Some(CELL_ERROR_INVALID_REASON_CODE);
+    }
     let receipt = body.get("receipt")?.as_object()?;
     if let Some(items) = receipt.get("items").and_then(Value::as_array) {
         const FIELDS: [&str; 3] = ["id", "status", "reason_code"];
@@ -1165,6 +1207,42 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
             return Some(CELL_ERROR_INVALID_ITEMS);
         }
     }
+    // Tamma #803, as the cell's `CatalogCalls.AreWellFormed`: a call that is
+    // `null`, has no `id` or `status` (or `null` there), or a `status` out of
+    // the closed set. What the cell cannot read at all (a call that is not
+    // an object, a field of another kind or one it does not know) keeps the
+    // parse's own message, as the cell answers `invalid_body` first.
+    if let Some(calls) = receipt.get("calls").and_then(Value::as_array) {
+        const FIELDS: [&str; 2] = ["id", "status"];
+        let readable = calls.iter().all(|call| match call {
+            Value::Null => true,
+            // Both fields are required when the cell reads a call, so one
+            // without either is `invalid_body` there, before any rule.
+            Value::Object(m) => {
+                FIELDS.iter().all(|f| m.contains_key(*f))
+                    && m.iter().all(|(k, v)| {
+                        FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())
+                    })
+            }
+            _ => false,
+        });
+        let bad_call = |call: &Value| {
+            !call.get("id").is_some_and(Value::is_string)
+                || !call.get("status").is_some_and(Value::is_string)
+                || not_one_of(&call["status"], |v| {
+                    serde_json::from_value::<CallStatus>(v).is_ok()
+                })
+        };
+        if readable && calls.iter().any(bad_call) {
+            return Some(CELL_ERROR_INVALID_CALLS);
+        }
+    }
+    if receipt
+        .get("reason_code")
+        .is_some_and(|c| not_one_of(c, |v| serde_json::from_value::<FillReasonCode>(v).is_ok()))
+    {
+        return Some(CELL_ERROR_INVALID_REASON_CODE);
+    }
     if receipt
         .get("report")
         .and_then(serde_json::Value::as_object)
@@ -1183,6 +1261,117 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
 /// and the client did not declare [`CAPABILITY_FOR_EACH`]. No run is made.
 /// The client sees the code unchanged.
 pub const CELL_ERROR_CLIENT_UPDATE_REQUIRED: &str = "client_update_required";
+
+/// Most calls a step makes after its model turn (the cell's
+/// `CatalogCalls.MaxAfter`).
+pub const MAX_AFTER_CALLS: usize = 4;
+/// Longest template of a gate question (the cell's
+/// `CatalogFlowPolicy.MaxQuestion`), before filling.
+pub const MAX_QUESTION_FILL_CHARS: usize = 1_000;
+/// Longest template of a brief or a call param (the cell's
+/// `CatalogFlowPolicy.MaxTemplate`), before filling.
+pub const MAX_FILL_CHARS: usize = 4_000;
+/// Most values a list param of a call holds (the cell's
+/// `CatalogCalls.MaxListValues`).
+pub const MAX_CALL_LIST_VALUES: usize = 16;
+
+/// Text with placeholders (`{stage.field}`, `{input.name}`), Tamma #803.
+/// Only the client fills it, on its own computer; the cell checked the
+/// placeholders when the flow loaded and sends the template unfilled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FillTemplate {
+    pub fill: String,
+}
+
+/// The questions a wait shows from the client's own output of an earlier
+/// stage (Tamma #803). The answers stay on the computer; only the choice
+/// (or a [`FillReasonCode`]) is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionsFrom {
+    /// The stage whose output holds the list.
+    pub stage: String,
+    /// A field of that stage's `output.local` with `max_items`.
+    pub field: String,
+    /// Leave out questions already asked in this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dedupe: bool,
+}
+
+/// How one call of a step's `after_calls` ended (Tamma #803). Only `done`
+/// counts as done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepReceiptCall {
+    /// `call-0` for the first call of `after_calls`, and so on.
+    pub id: String,
+    pub status: CallStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CallStatus {
+    Done,
+    NeedsApproval,
+    Denied,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+/// Why the client could not fill a text or show a wait's questions
+/// (the cell's `CatalogFillReasons`): a receipt's `reason_code` with
+/// `failed`, or a respond's `reason_code` instead of a `choice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FillReasonCode {
+    /// The filled text is over its cap. It is never cut short.
+    FillTooLong,
+    /// The client no longer has an output the text needs.
+    MissingStageOutput,
+}
+
+/// Why a run ended `not_delivered`, when there is more to say than that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotDeliveredReason {
+    /// The undo after a refused push, pull request or merge failed: some of
+    /// the work that led up to it may still be there.
+    UndoFailed,
+}
+
+/// A receipt's `calls` as the cell takes them (`CatalogCalls.AreWellFormed`):
+/// at most [`MAX_AFTER_CALLS`], with the ids `call-0`, `call-1`, … each
+/// once. Whether the step asked for that many is the cell's to judge.
+pub fn calls_ok(calls: &[StepReceiptCall]) -> bool {
+    calls.len() <= MAX_AFTER_CALLS
+        && (0..calls.len()).all(|i| {
+            let id = format!("call-{i}");
+            calls.iter().filter(|c| c.id == id).count() == 1
+        })
+}
+
+/// Cell `400` codes of engine 9 (Tamma #803). The client sees them unchanged.
+pub const ENGINE_9_CELL_ERRORS: [&str; 4] = [
+    CELL_ERROR_UNEXPECTED_CALLS,
+    CELL_ERROR_INVALID_CALLS,
+    CELL_ERROR_INVALID_REASON_CODE,
+    CELL_ERROR_UNEXPECTED_REASON_CODE,
+];
+/// `calls` on a step without `after_calls`.
+pub const CELL_ERROR_UNEXPECTED_CALLS: &str = "unexpected_calls";
+/// `calls` that are not one closed status for each call of `after_calls`.
+pub const CELL_ERROR_INVALID_CALLS: &str = "invalid_calls";
+/// A `reason_code` that is not a [`FillReasonCode`], or (on a receipt) on a
+/// run of a workflow that is not a catalog flow.
+pub const CELL_ERROR_INVALID_REASON_CODE: &str = "invalid_reason_code";
+/// A respond's `reason_code` on a wait with nothing to fill or show.
+pub const CELL_ERROR_UNEXPECTED_REASON_CODE: &str = "unexpected_reason_code";
+
+/// Reasons a stage with `after_calls` fails with (Tamma #803). They reach
+/// the client as an escalation's or a wait's `reason_code`, unchanged.
+pub const CALLS_FAILURE_REASONS: [&str; 2] = ["calls_missing", "calls_incomplete"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1472,6 +1661,17 @@ pub struct StepReceipt {
     /// lower-case hex, within [`hashes_ok`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hashes: Option<BTreeMap<String, String>>,
+    /// Of a step with `after_calls`, and only there (Tamma #803): how each of
+    /// those calls ended, within [`calls_ok`]. Left out means "not
+    /// reported": any of them may have happened. Passed to the cell
+    /// unchanged (`400 invalid_calls`, `400 unexpected_calls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<StepReceiptCall>>,
+    /// With `failed`, on a step with a text to fill (Tamma #803): why the
+    /// client did not start it. Only catalog flows take one (`400
+    /// invalid_reason_code` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<FillReasonCode>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -1662,6 +1862,22 @@ pub struct AwaitHumanDirective {
     /// The locked hash this answer is for (Tamma #800).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binds: Option<HashBinding>,
+    /// Tamma #803: the question as a template. The client fills it and shows
+    /// it instead of `question`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_fill: Option<FillTemplate>,
+    /// Tamma #803: questions the client shows from its own output. The
+    /// answers stay on the computer; only the choice is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions_from: Option<QuestionsFrom>,
+    /// Tamma #803: the stages whose output the two fields above need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_stages: Option<Vec<String>>,
+    /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+    /// only the choice. The cell sets it on a wait with `questions_from`;
+    /// left out when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_stays_local: Option<bool>,
 }
 
 /// One question of a wait, with its suggested answers.
@@ -1723,6 +1939,11 @@ pub struct RespondRequest {
     /// answering an active wait; omit when resuming via `resume_state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// Tamma #803: instead of `choice`, on a wait with `question_fill` or
+    /// `questions_from`, why the client could not show it: nobody was asked.
+    /// Never with `answer` or `resume_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<FillReasonCode>,
     /// Optional guidance or answer (up to `MAX_ANSWER_CHARS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
@@ -1857,6 +2078,22 @@ pub struct ActiveWait {
     /// The locked hash this answer is for (Tamma #800).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binds: Option<HashBinding>,
+    /// Tamma #803: the question as a template. The client fills it and shows
+    /// it instead of `question`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_fill: Option<FillTemplate>,
+    /// Tamma #803: questions the client shows from its own output. The
+    /// answers stay on the computer; only the choice is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions_from: Option<QuestionsFrom>,
+    /// Tamma #803: the stages whose output the two fields above need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_stages: Option<Vec<String>>,
+    /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+    /// only the choice. The cell sets it on a wait with `questions_from`;
+    /// left out when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_stays_local: Option<bool>,
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -1962,6 +2199,10 @@ pub struct RunSummary {
     /// Terminal outcome (`succeeded` or `not_delivered`, populated on v2 runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<RunOutcome>,
+    /// With `not_delivered` only, when there is more to say (Tamma #803):
+    /// `undo_failed`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<NotDeliveredReason>,
     /// `desktop-requirements`: digest of the requirements document (the
     /// document stays on the computer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2561,7 +2802,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 20] = [
+        pub const KEYS: [&'static str; 22] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -2582,6 +2823,8 @@ pub mod internal {
             "for_each",
             "output",
             "hash",
+            "brief_fill",
+            "after_calls",
         ];
     }
 
@@ -2618,6 +2861,9 @@ pub mod internal {
         pub wait_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub choice: Option<String>,
+        /// The respond's `reason_code` (Tamma #803), instead of `choice`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason_code: Option<super::FillReasonCode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub answer: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2667,16 +2913,35 @@ pub mod internal {
         /// The locked hash this approval is for (Tamma #800).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub binds: Option<super::HashBinding>,
+        /// Tamma #803: the question as a template. The client fills it and shows
+        /// it instead of `question`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub question_fill: Option<super::FillTemplate>,
+        /// Tamma #803: questions the client shows from its own output. The
+        /// answers stay on the computer; only the choice is sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub questions_from: Option<super::QuestionsFrom>,
+        /// Tamma #803: the stages whose output the two fields above need.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reads_stages: Option<Vec<String>>,
+        /// Tamma #803: Desktop keeps free-text answers on the computer and sends
+        /// only the choice. The cell sets it on a wait with `questions_from`;
+        /// left out when not set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answer_stays_local: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(remote = "Self")]
     #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
     pub enum InternalCellDecision {
         Execute(InternalStep),
         /// `desktop-requirements` sends a body; every other workflow sends none.
         Complete(#[serde(default)] Option<InternalCompleteBody>),
-        /// Verified change finished without delivery (all delivery actions denied).
-        NotDelivered,
+        /// Verified change finished without delivery (all delivery actions
+        /// denied, or one refused in a child flow, Tamma #803). The body
+        /// only when the undo after a refusal failed; none otherwise.
+        NotDelivered(#[serde(default)] Option<NotDeliveredBody>),
         Escalate(EscalationDirective),
         Halt(HaltReason),
         SpawnSubWorkflows {
@@ -2691,6 +2956,40 @@ pub mod internal {
             child_states: Option<Vec<ChildState>>,
         },
         AwaitHuman(InternalAwaitHuman),
+    }
+
+    /// `{"kind":"not_delivered"}` and `{"kind":"complete"}` with no body
+    /// are sent as the cell sends them: without a `body` key.
+    impl Serialize for InternalCellDecision {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let bare = match self {
+                Self::NotDelivered(None) => Some("not_delivered"),
+                Self::Complete(None) => Some("complete"),
+                _ => None,
+            };
+            match bare {
+                Some(kind) => {
+                    let mut m = s.serialize_map(Some(1))?;
+                    m.serialize_entry("kind", kind)?;
+                    m.end()
+                }
+                None => InternalCellDecision::serialize(self, s),
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for InternalCellDecision {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            InternalCellDecision::deserialize(d)
+        }
+    }
+
+    /// The body of a `not_delivered` decision (Tamma #803).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct NotDeliveredBody {
+        pub reason_code: super::NotDeliveredReason,
     }
 
     /// Response to `start` and `next-step`.

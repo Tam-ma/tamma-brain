@@ -45,6 +45,17 @@
       "description": "True when the gateway determined the client's bounded suspension window expired; instructs the cell to terminate the parked instance cleanly (`wait_expired` / `run_expired`) and record `run.finished`.",
       "type": "boolean"
     },
+    "reason_code": {
+      "description": "The respond's `reason_code` (Tamma #803), instead of `choice`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FillReasonCode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "resume_state": {
       "anyOf": [
         {
@@ -89,6 +100,25 @@
           "type": "string",
           "enum": [
             "saas"
+          ]
+        }
+      ]
+    },
+    "FillReasonCode": {
+      "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`.",
+      "oneOf": [
+        {
+          "description": "The filled text is over its cap. It is never cut short.",
+          "type": "string",
+          "enum": [
+            "fill_too_long"
+          ]
+        },
+        {
+          "description": "The client no longer has an output the text needs.",
+          "type": "string",
+          "enum": [
+            "missing_stage_output"
           ]
         }
       ]

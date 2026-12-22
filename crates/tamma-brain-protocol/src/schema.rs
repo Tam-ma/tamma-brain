@@ -156,8 +156,10 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
 }
 
 /// `complete` may come without a body (every workflow but
-/// `desktop-requirements`), but schemars marks the adjacent `body` of a
-/// newtype variant as required. Drop `body` from `required` there.
+/// `desktop-requirements`), and so may `not_delivered` (always, but when the
+/// undo after a refusal failed, Tamma #803), but schemars marks the adjacent
+/// `body` of a newtype variant as required. Drop `body` from `required`
+/// there.
 fn optional_complete_body(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(m) => {
@@ -165,7 +167,10 @@ fn optional_complete_body(v: &mut serde_json::Value) {
                 .get("properties")
                 .and_then(|p| p.get("kind"))
                 .and_then(|k| k.get("enum"))
-                .is_some_and(|e| *e == serde_json::json!(["complete"]));
+                .is_some_and(|e| {
+                    *e == serde_json::json!(["complete"])
+                        || *e == serde_json::json!(["not_delivered"])
+                });
             if is_complete {
                 if let Some(serde_json::Value::Array(req)) = m.get_mut("required") {
                     req.retain(|r| r != "body");

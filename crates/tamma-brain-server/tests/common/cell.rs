@@ -11,7 +11,10 @@
 //! * `plan` → `execute(implement)`, or for workflow `fanout-review` a
 //!   `spawn_sub_workflows` of two child instances (`implement`)
 //! * `implement` → `complete`
-//! * fan-in on `fan` with every child completed → `complete`
+//! * fan-in on `fan` with every child completed → `complete`; a claim
+//!   that differs from how a child ended → `409 child_outcome_mismatch`;
+//!   a child that ended `not_delivered` ends the parent so. Every fan-in
+//!   end finishes the parent and records how (`nested-fanout` nests one).
 //! * `desktop-requirements`: `plan` with verdict `clarify` → `await_human`
 //!   with `questions`; any other verdict → `complete` with a body. Every
 //!   answer echoes the start's `run_context`.
@@ -412,6 +415,15 @@ impl MockCell {
         self.hits().into_iter().filter(|h| h.path == path).collect()
     }
 
+    /// Records `ended` as how every finished child instance ended, as if
+    /// the cell's own record differed from the proof a client holds.
+    pub fn record_child_outcomes(&self, ended: InternalCellDecision) {
+        let mut m = self.inner.instances.lock().expect("lock");
+        for i in m.values_mut().filter(|i| i.finished && i.parent.is_some()) {
+            i.outcome = Some(ended.clone());
+        }
+    }
+
     /// Drop every stored workflow instance, simulating cell retention pruning.
     pub fn prune_instances(&self) {
         self.inner.instances.lock().expect("lock").clear();
@@ -808,6 +820,17 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     )
 }
 
+/// Ends an instance with `ended`, as the direct paths do: it is finished
+/// (no longer active) and a parent's fan-in reads how it ended.
+fn finish(inner: &Inner, id: String, ended: InternalCellDecision) -> Response {
+    let bm = advance_bookmark(inner, &id, "done");
+    if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+        i.finished = true;
+        i.outcome = Some(ended.clone());
+    }
+    respond(id, bm, ended)
+}
+
 fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     let mut m = inner.instances.lock().expect("lock");
     let i = m.get_mut(id).expect("instance");
@@ -927,12 +950,28 @@ async fn next(
                 assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
                 binds: None,
+                question_fill: None,
+                questions_from: None,
+                reads_stages: None,
+                answer_stays_local: None,
             }),
         );
     }
     if req.receipt.action_outcome == Some(ActionOutcome::Denied) {
+        // Tamma #803: notes `undo_failed` stand for a refusal whose undo
+        // failed. The run ends, and a parent reads how at fan-in.
+        let body = (req.receipt.notes.as_deref() == Some("undo_failed")).then_some(
+            tamma_brain_protocol::internal::NotDeliveredBody {
+                reason_code: tamma_brain_protocol::NotDeliveredReason::UndoFailed,
+            },
+        );
+        let ended = InternalCellDecision::NotDelivered(body);
         let bm = advance_bookmark(inner, &id, "done");
-        return respond(id, bm, InternalCellDecision::NotDelivered);
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+            i.finished = true;
+            i.outcome = Some(ended.clone());
+        }
+        return respond(id, bm, ended);
     }
     match inst.stage.as_str() {
         "plan" if inst.workflow_id == "desktop-requirements" => {
@@ -958,6 +997,10 @@ async fn next(
                         options: vec!["macOS".into(), "Windows".into()],
                     }]),
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1021,6 +1064,10 @@ async fn next(
                     expires_at_ms: None,
                     questions: None,
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1098,6 +1145,10 @@ async fn next(
                     expires_at_ms: None,
                     questions: None,
                     binds: None,
+                    question_fill: None,
+                    questions_from: None,
+                    reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1131,6 +1182,30 @@ async fn next(
             let bm = advance_bookmark(inner, &id, "fan");
             adopt(inner, &id, vec![cid]);
             subflow_answer(inner, id, bm)
+        }
+        // A flow whose child fans out in its turn (a refusal two down).
+        "plan" if inst.workflow_id == "nested-fanout" => {
+            let (cid, cbm) = new_instance(inner, "coding-fanout", "plan");
+            let bm = advance_bookmark(inner, &id, "fan");
+            adopt(inner, &id, vec![cid.clone()]);
+            respond(
+                id,
+                bm,
+                InternalCellDecision::SpawnSubWorkflows {
+                    stage_id: "fan".into(),
+                    await_all: true,
+                    children: vec![InternalChildSpawn {
+                        elsa_instance_id: cid,
+                        bookmark_token: cbm,
+                        workflow_id: "coding-fanout".into(),
+                        role: Role::Planner,
+                        step: step("plan", "plan the child flow"),
+                        inputs: None,
+                        reads_stages: None,
+                    }],
+                    child_states: None,
+                },
+            )
         }
         "plan" if inst.workflow_id == "coding-fanout" => {
             let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
@@ -1260,15 +1335,46 @@ async fn next(
             if got != want {
                 return StatusCode::CONFLICT.into_response();
             }
+            // The cell's rule (`SubFlowResultOf`, Tamma #803): only a child
+            // that ended `complete` is completed; a client that says
+            // otherwise is `409 child_outcome_mismatch`.
+            let ended: Vec<Option<InternalCellDecision>> = {
+                let m = inner.instances.lock().expect("lock");
+                req.children
+                    .iter()
+                    .map(|c| m.get(&c.elsa_instance_id).and_then(|i| i.outcome.clone()))
+                    .collect()
+            };
+            // (A child this mock finished without recording how is left
+            // to the claim, as before.)
+            for (c, ended) in req.children.iter().zip(&ended) {
+                let Some(ended) = ended else { continue };
+                let completed = matches!(ended, InternalCellDecision::Complete(_));
+                if completed != (c.outcome == ChildOutcome::Completed) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "child_outcome_mismatch"})),
+                    )
+                        .into_response();
+                }
+            }
+            // A refused delivery in a child ends the parent `not_delivered`,
+            // before any route (with `undo_failed` when the child's undo
+            // failed).
+            if let Some(body) = ended.iter().find_map(|e| match e {
+                Some(InternalCellDecision::NotDelivered(body)) => Some(body.clone()),
+                _ => None,
+            }) {
+                return finish(inner, id, InternalCellDecision::NotDelivered(body));
+            }
             if req
                 .children
                 .iter()
                 .any(|c| c.outcome != ChildOutcome::Completed)
             {
-                let bm = advance_bookmark(inner, &id, "done");
-                return respond(
+                return finish(
+                    inner,
                     id,
-                    bm,
                     InternalCellDecision::Escalate(EscalationDirective {
                         stage_id: "fan".into(),
                         reason_code: "child_not_completed".into(),
@@ -1276,8 +1382,7 @@ async fn next(
                     }),
                 );
             }
-            let bm = advance_bookmark(inner, &id, "done");
-            respond(id, bm, InternalCellDecision::Complete(None))
+            finish(inner, id, InternalCellDecision::Complete(None))
         }
         _ => StatusCode::CONFLICT.into_response(),
     }
@@ -1416,7 +1521,16 @@ async fn respond_now(
             InternalCellDecision::Execute(step(&inst.stage, "resumed")),
         );
     }
-    let (Some(wait_id), Some(choice)) = (req.wait_id.as_deref(), req.choice.as_deref()) else {
+    // Tamma #803: a reason the client could not show the wait stands in
+    // for the choice, as the cell takes it.
+    let reason = req
+        .reason_code
+        .and_then(|r| serde_json::to_value(r).ok())
+        .and_then(|r| r.as_str().map(str::to_owned));
+    let (Some(wait_id), Some(choice)) = (
+        req.wait_id.as_deref(),
+        req.choice.as_deref().or(reason.as_deref()),
+    ) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if inst.pending_wait.as_deref() != Some(wait_id) {
@@ -1453,7 +1567,11 @@ async fn respond_now(
         });
     }
     if choice == "deny" {
-        return respond(req.elsa_instance_id, bm, InternalCellDecision::NotDelivered);
+        return respond(
+            req.elsa_instance_id,
+            bm,
+            InternalCellDecision::NotDelivered(None),
+        );
     }
     if inst.workflow_id == "subflow-parent" && inner.wait_answer_spawns.load(Ordering::Relaxed) {
         let (cid, _) = new_instance(&inner, "desktop-coding", "red");
@@ -1603,7 +1721,7 @@ async fn cancel(
     let bookmark = i.bookmark.clone();
     let children = i.children.clone();
     if let Some(d) = inner.cancel_reply.lock().expect("lock").take() {
-        if matches!(d, InternalCellDecision::NotDelivered) {
+        if matches!(d, InternalCellDecision::NotDelivered(_)) {
             if let Some(body) = inner.not_delivered_body.lock().expect("lock").take() {
                 let mut v = serde_json::to_value(InternalCellDirectiveResponse {
                     run_context: ctx,

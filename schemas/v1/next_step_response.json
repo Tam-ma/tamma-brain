@@ -48,6 +48,13 @@
             "null"
           ]
         },
+        "answer_stays_local": {
+          "description": "Tamma #803: Desktop keeps free-text answers on the computer and sends only the choice. The cell sets it on a wait with `questions_from`; left out when not set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assumed": {
           "type": [
             "boolean",
@@ -89,11 +96,43 @@
         "question": {
           "type": "string"
         },
+        "question_fill": {
+          "description": "Tamma #803: the question as a template. The client fills it and shows it instead of `question`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillTemplate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "questions": {
           "description": "Questions to answer in one go (`desktop-requirements`). The answer goes back in `respond.answer`.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "questions_from": {
+          "description": "Tamma #803: questions the client shows from its own output. The answers stay on the computer; only the choice is sent.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuestionsFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reads_stages": {
+          "description": "Tamma #803: the stages whose output the two fields above need.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
           }
         },
         "reason_code": {
@@ -647,6 +686,14 @@
             "action": {
               "type": "string"
             },
+            "params": {
+              "description": "Tamma #803: each value a literal (a bool, a text, a list of texts) or `{\"fill\": \"…\"}`, which only the client fills. The cell checked them against the key's params in the activity catalog.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -674,6 +721,19 @@
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FillTemplate": {
+      "description": "Text with placeholders (`{stage.field}`, `{input.name}`), Tamma #803. Only the client fills it, on its own computer; the cell checked the placeholders when the flow loaded and sends the template unfilled.",
+      "type": "object",
+      "required": [
+        "fill"
+      ],
+      "properties": {
+        "fill": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -845,6 +905,18 @@
       },
       "additionalProperties": false
     },
+    "NotDeliveredReason": {
+      "description": "Why a run ended `not_delivered`, when there is more to say than that.",
+      "oneOf": [
+        {
+          "description": "The undo after a refused push, pull request or merge failed: some of the work that led up to it may still be there.",
+          "type": "string",
+          "enum": [
+            "undo_failed"
+          ]
+        }
+      ]
+    },
     "OutputRule": {
       "description": "`{\"if\": {\"ne\": [\"met\", \"total\"]}, \"result\": \"poor\"}`.",
       "type": "object",
@@ -873,6 +945,29 @@
         "check_discovery",
         "hygiene_scan"
       ]
+    },
+    "QuestionsFrom": {
+      "description": "The questions a wait shows from the client's own output of an earlier stage (Tamma #803). The answers stay on the computer; only the choice (or a [`FillReasonCode`]) is sent.",
+      "type": "object",
+      "required": [
+        "field",
+        "stage"
+      ],
+      "properties": {
+        "dedupe": {
+          "description": "Leave out questions already asked in this run.",
+          "type": "boolean"
+        },
+        "field": {
+          "description": "A field of that stage's `output.local` with `max_items`.",
+          "type": "string"
+        },
+        "stage": {
+          "description": "The stage whose output holds the list.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     },
     "ReportField": {
       "description": "The type of one reported value: exactly one of these is set.",
@@ -1065,6 +1160,17 @@
             "null"
           ]
         },
+        "reason_code": {
+          "description": "With `not_delivered` only, when there is more to say (Tamma #803): `undo_failed`. Left out otherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NotDeliveredReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "receipt_chain_hash": {
           "description": "Hex SHA-256 receipt chain head, for client-side audit.",
           "type": "string"
@@ -1196,10 +1302,30 @@
             "type": "string"
           }
         },
+        "after_calls": {
+          "description": "Tamma #803: how many of the last `exact_calls` come after the model's turn, 1 to [`MAX_AFTER_CALLS`]. The client makes them in order, stops at the first that is not done, and reports each in [`StepReceipt::calls`].",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
         "approval_policy": {
           "anyOf": [
             {
               "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "brief_fill": {
+          "description": "Tamma #803 (engine 9): the brief as a template. The client fills it on its own computer and uses it instead of `brief`, which is then only the stage's title. Passed on unfilled.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillTemplate"
             },
             {
               "type": "null"

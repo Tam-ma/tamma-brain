@@ -123,6 +123,13 @@
             "null"
           ]
         },
+        "answer_stays_local": {
+          "description": "Tamma #803: Desktop keeps free-text answers on the computer and sends only the choice. The cell sets it on a wait with `questions_from`; left out when not set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assumed": {
           "type": [
             "boolean",
@@ -167,10 +174,42 @@
         "question": {
           "type": "string"
         },
+        "question_fill": {
+          "description": "Tamma #803: the question as a template. The client fills it and shows it instead of `question`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillTemplate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "questions": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/WaitQuestion"
+          }
+        },
+        "questions_from": {
+          "description": "Tamma #803: questions the client shows from its own output. The answers stay on the computer; only the choice is sent.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuestionsFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reads_stages": {
+          "description": "Tamma #803: the stages whose output the two fields above need.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
           }
         },
         "reason_code": {
@@ -221,6 +260,19 @@
         }
       }
     },
+    "FillTemplate": {
+      "description": "Text with placeholders (`{stage.field}`, `{input.name}`), Tamma #803. Only the client fills it, on its own computer; the cell checked the placeholders when the flow loaded and sends the template unfilled.",
+      "type": "object",
+      "required": [
+        "fill"
+      ],
+      "properties": {
+        "fill": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "HashBinding": {
       "description": "The locked hash a person's answer is for (Tamma #800).",
       "type": "object",
@@ -247,6 +299,29 @@
         "action_approval",
         "escalation"
       ]
+    },
+    "QuestionsFrom": {
+      "description": "The questions a wait shows from the client's own output of an earlier stage (Tamma #803). The answers stay on the computer; only the choice (or a [`FillReasonCode`]) is sent.",
+      "type": "object",
+      "required": [
+        "field",
+        "stage"
+      ],
+      "properties": {
+        "dedupe": {
+          "description": "Leave out questions already asked in this run.",
+          "type": "boolean"
+        },
+        "field": {
+          "description": "A field of that stage's `output.local` with `max_items`.",
+          "type": "string"
+        },
+        "stage": {
+          "description": "The stage whose output holds the list.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     },
     "RunContext": {
       "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",

@@ -377,6 +377,14 @@
             "action": {
               "type": "string"
             },
+            "params": {
+              "description": "Tamma #803: each value a literal (a bool, a text, a list of texts) or `{\"fill\": \"…\"}`, which only the client fills. The cell checked them against the key's params in the activity catalog.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -404,6 +412,19 @@
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FillTemplate": {
+      "description": "Text with placeholders (`{stage.field}`, `{input.name}`), Tamma #803. Only the client fills it, on its own computer; the cell checked the placeholders when the flow loaded and sends the template unfilled.",
+      "type": "object",
+      "required": [
+        "fill"
+      ],
+      "properties": {
+        "fill": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -694,10 +715,30 @@
             "type": "string"
           }
         },
+        "after_calls": {
+          "description": "Tamma #803: how many of the last `exact_calls` come after the model's turn, 1 to [`MAX_AFTER_CALLS`]. The client makes them in order, stops at the first that is not done, and reports each in [`StepReceipt::calls`].",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0.0
+        },
         "approval_policy": {
           "anyOf": [
             {
               "$ref": "#/definitions/StepApprovalPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "brief_fill": {
+          "description": "Tamma #803 (engine 9): the brief as a template. The client fills it on its own computer and uses it instead of `brief`, which is then only the stage's title. Passed on unfilled.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FillTemplate"
             },
             {
               "type": "null"

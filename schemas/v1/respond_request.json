@@ -39,6 +39,17 @@
         "null"
       ]
     },
+    "reason_code": {
+      "description": "Tamma #803: instead of `choice`, on a wait with `question_fill` or `questions_from`, why the client could not show it: nobody was asked. Never with `answer` or `resume_state`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FillReasonCode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "resume_state": {
       "description": "Resume a client-suspended or interrupted run (with no `wait_id`) within the bounded suspension window.",
       "anyOf": [
@@ -69,6 +80,25 @@
       "enum": [
         "auto",
         "user"
+      ]
+    },
+    "FillReasonCode": {
+      "description": "Why the client could not fill a text or show a wait's questions (the cell's `CatalogFillReasons`): a receipt's `reason_code` with `failed`, or a respond's `reason_code` instead of a `choice`.",
+      "oneOf": [
+        {
+          "description": "The filled text is over its cap. It is never cut short.",
+          "type": "string",
+          "enum": [
+            "fill_too_long"
+          ]
+        },
+        {
+          "description": "The client no longer has an output the text needs.",
+          "type": "string",
+          "enum": [
+            "missing_stage_output"
+          ]
+        }
       ]
     },
     "ResumeState": {

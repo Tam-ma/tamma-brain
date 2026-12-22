@@ -130,3 +130,50 @@ fn provider_turn_null_max_turns_means_no_limit() {
         "null max_turns re-serializes as omitted"
     );
 }
+
+/// The committed schemas take every decision of the shared contract
+/// fixture, on a directive answer and on an active run, a `not_delivered`
+/// or `complete` without a body included (Tamma #803).
+#[test]
+fn committed_schemas_take_every_fixture_decision() {
+    let read = |path: PathBuf| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")
+    };
+    let fixture = read(schema_dir().join("../contract/brain-protocol-contract.v1.json"));
+    let directive = jsonschema::validator_for(&read(
+        schema_dir().join("internal_cell_directive_response.json"),
+    ))
+    .expect("directive schema");
+    let active = jsonschema::validator_for(&read(
+        schema_dir().join("internal_active_runs_response.json"),
+    ))
+    .expect("active schema");
+    let mut decisions: Vec<serde_json::Value> =
+        fixture["decisions"].as_array().expect("decisions").clone();
+    decisions.push(serde_json::json!({"kind": "complete"}));
+    assert!(decisions.contains(&serde_json::json!({"kind": "not_delivered"})));
+    let envelope = |d: &serde_json::Value| {
+        serde_json::json!({
+            "elsa_instance_id": "inst-1",
+            "bookmark_token": "bm-1",
+            "workflow_version": "1.0.0",
+            "pack_version": "sample@1.0.0",
+            "decision": d,
+        })
+    };
+    for d in &decisions {
+        let errors: Vec<String> = directive
+            .iter_errors(&envelope(d))
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{d}: {errors:?}");
+        let mut run = fixture["active_runs"][0].clone();
+        run["decision"] = d.clone();
+        let runs = serde_json::json!({"protocol_version": "v2", "runs": [run]});
+        let errors: Vec<String> = active.iter_errors(&runs).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "active {d}: {errors:?}");
+    }
+    // A body the cell never sends is still refused.
+    let bad = serde_json::json!({"kind": "not_delivered", "body": {"reason_code": "declined"}});
+    assert!(!directive.is_valid(&envelope(&bad)));
+}

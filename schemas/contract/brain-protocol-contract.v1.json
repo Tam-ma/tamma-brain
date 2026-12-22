@@ -1,6 +1,6 @@
 {
   "format": "tamma.brain-protocol-contract.v1",
-  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out.",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them.",
   "exact_calls": [
     {
       "type": "provider_turn",
@@ -122,6 +122,18 @@
     {
       "type": "tracker_action",
       "action": "close_issue"
+    },
+    {
+      "type": "tracker_action",
+      "action": "labels.write",
+      "params": {
+        "labels": [
+          "tamma:docs",
+          {
+            "fill": "{input.label}"
+          }
+        ]
+      }
     }
   ],
   "steps": [
@@ -130,6 +142,9 @@
       "role": "implementer",
       "recommended_tier": "balanced",
       "brief": "Build the sample widget.",
+      "brief_fill": {
+        "fill": "Build the sample widget in {plan.files} files for {input.size}."
+      },
       "acceptance_checks": [
         "widget builds"
       ],
@@ -529,6 +544,48 @@
       "hash": {
         "lock": "draft"
       }
+    },
+    {
+      "stage_id": "ship",
+      "role": "implementer",
+      "recommended_tier": "balanced",
+      "brief": "Ship the sample widget.",
+      "brief_fill": {
+        "fill": "Ship the sample widget in {plan.files} files."
+      },
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "implementer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read",
+            "edit"
+          ]
+        },
+        {
+          "type": "git_action",
+          "action_key": "commit"
+        },
+        {
+          "type": "tracker_action",
+          "action": "labels.write",
+          "params": {
+            "labels": [
+              "tamma:docs",
+              {
+                "fill": "{input.label}"
+              }
+            ]
+          }
+        }
+      ],
+      "max_retries": 0,
+      "reads_stages": [
+        "plan"
+      ],
+      "after_calls": 2
     }
   ],
   "escalations": [
@@ -566,6 +623,16 @@
       "stage_id": "tidy",
       "reason_code": "plan_changed",
       "message": "Stage 'tidy' reported another number of targets than before for the same list."
+    },
+    {
+      "stage_id": "build",
+      "reason_code": "calls_missing",
+      "message": "Stage 'build' did not report its calls."
+    },
+    {
+      "stage_id": "build",
+      "reason_code": "calls_incomplete",
+      "message": "Stage 'build' did not finish all its calls."
     }
   ],
   "unknown_exact_call": {
@@ -734,6 +801,80 @@
       "hashes": {
         "draft": "abababababababababababababababababababababababababababababababab"
       }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "done"
+        },
+        {
+          "id": "call-1",
+          "status": "done"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "done"
+        },
+        {
+          "id": "call-1",
+          "status": "needs_approval"
+        },
+        {
+          "id": "call-2",
+          "status": "skipped"
+        },
+        {
+          "id": "call-3",
+          "status": "skipped"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "denied"
+        },
+        {
+          "id": "call-1",
+          "status": "skipped"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "calls": [
+        {
+          "id": "call-0",
+          "status": "failed"
+        },
+        {
+          "id": "call-1",
+          "status": "unknown"
+        }
+      ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "reason_code": "fill_too_long"
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "reason_code": "missing_stage_output"
     }
   ],
   "malformed_receipt_results": [
@@ -857,8 +998,41 @@
           "name": "draft",
           "sha256": "abababababababababababababababababababababababababababababababab"
         }
+      },
+      {
+        "wait_id": "wait-filled",
+        "stage_id": "ask_tidy",
+        "kind": "plan_decision",
+        "question": "Tidy the files?",
+        "question_fill": {
+          "fill": "Tidy {plan.files} files?"
+        },
+        "questions_from": {
+          "stage": "plan",
+          "field": "questions",
+          "dedupe": true
+        },
+        "reads_stages": [
+          "plan"
+        ],
+        "options": [
+          {
+            "id": "yes",
+            "label": "Tidy them"
+          },
+          {
+            "id": "no",
+            "label": "Leave them"
+          }
+        ],
+        "answer_stays_local": true
       }
-    ]
+    ],
+    "answer_not_shown": {
+      "wait_id": "wait-filled",
+      "reason_code": "missing_stage_output",
+      "answered_by": "auto"
+    }
   },
   "decisions": [
     {
@@ -932,6 +1106,12 @@
     },
     {
       "kind": "not_delivered"
+    },
+    {
+      "kind": "not_delivered",
+      "body": {
+        "reason_code": "undo_failed"
+      }
     },
     {
       "kind": "escalate",
@@ -1165,6 +1345,22 @@
     {
       "status": 400,
       "error": "unexpected_hashes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_calls"
+    },
+    {
+      "status": 400,
+      "error": "invalid_calls"
+    },
+    {
+      "status": 400,
+      "error": "invalid_reason_code"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_reason_code"
     }
   ],
   "start_requests": [
@@ -1179,7 +1375,8 @@
       },
       "protocol_version": "v2",
       "capabilities": [
-        "for_each"
+        "for_each",
+        "calls_and_fill"
       ],
       "inputs": {
         "size": "large",

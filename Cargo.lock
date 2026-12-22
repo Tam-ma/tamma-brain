@@ -2198,6 +2198,7 @@ dependencies = [
 name = "tamma-brain-protocol"
 version = "0.5.1"
 dependencies = [
+ "jsonschema",
  "schemars",
  "serde",
  "serde_json",
