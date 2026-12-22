@@ -602,5 +602,205 @@
         ]
       }
     ]
-  }
+  },
+  "decisions": [
+    {
+      "kind": "execute",
+      "body": {
+        "stage_id": "plain",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "A step with no optional fields.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "done",
+        "document": {
+          "kind": "plan",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "byte_len": 100,
+          "summary": "Sample plan."
+        },
+        "assumed": false,
+        "fix": {
+          "kind": "patch",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "byte_len": 100,
+          "summary": "Sample patch."
+        },
+        "regression_test": {
+          "kind": "test_report",
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "byte_len": 100,
+          "summary": "Sample test_report."
+        }
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "done",
+        "document": {
+          "kind": "review",
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "byte_len": 100,
+          "summary": "Sample review."
+        },
+        "assumed": true
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "document": {
+          "kind": "summary",
+          "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "byte_len": 100,
+          "summary": "Sample summary."
+        },
+        "assumed": false,
+        "fix": {
+          "kind": "other",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "byte_len": 10,
+          "summary": "Sample other."
+        }
+      }
+    },
+    {
+      "kind": "not_delivered"
+    },
+    {
+      "kind": "escalate",
+      "body": {
+        "stage_id": "deliver",
+        "reason_code": "failed_and_undone",
+        "message": "Sample escalation."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "step_budget_exhausted",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "run_expired",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "policy_violation",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "wait_expired",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "halt",
+      "body": {
+        "code": "cancelled",
+        "message": "Sample halt."
+      }
+    },
+    {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "fan_out",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-child-1",
+            "bookmark_token": "bm-child-1",
+            "workflow_id": "sample-child",
+            "role": "researcher",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "await_human",
+      "body": {
+        "wait_id": "wait-sample-1",
+        "stage_id": "choose",
+        "kind": "plan_decision",
+        "reason_code": "sample_choice",
+        "question": "Which way should the sample go?",
+        "options": [
+          {
+            "id": "keep_going",
+            "label": "Keep going"
+          },
+          {
+            "id": "option-a",
+            "label": "Option A"
+          },
+          {
+            "id": "option-b",
+            "label": "Option B"
+          },
+          {
+            "id": "split_it",
+            "label": "Split it into two smaller changes first"
+          },
+          {
+            "id": "ask-later",
+            "label": "Ask me later"
+          },
+          {
+            "id": "stop",
+            "label": "Stop here"
+          }
+        ],
+        "expires_at_ms": 1800000000000
+      }
+    }
+  ],
+  "run_contexts": [
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "chat"
+    },
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "issue"
+    },
+    {
+      "device_id": "dev-sample",
+      "thread_id": "thread-sample",
+      "project_id": "proj-sample",
+      "request_id": "req-sample",
+      "origin": "connector"
+    }
+  ]
 }

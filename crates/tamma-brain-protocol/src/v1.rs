@@ -1255,8 +1255,9 @@ impl WaitQuestion {
     }
 }
 
-/// Who answered a paused decision/approval request (recorded for audit only;
-/// workflows accept both identically).
+/// Who answered a paused decision/approval request. The gateway passes it
+/// on exactly as the client sent it. Elsa engine 5 refuses an answer to an
+/// ask or a named choice unless it is `user`; other waits accept both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AnsweredBy {
@@ -1290,8 +1291,9 @@ pub struct RespondRequest {
     /// Optional guidance or answer (up to `MAX_ANSWER_CHARS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Audit-only attribution: `"auto"` (Desktop orchestrator within user's
-    /// automation level) or `"user"` (human answered). Accepted identically.
+    /// `"auto"` (Desktop answered within the user's automation level) or
+    /// `"user"` (a person answered). Passed to the cell as sent, never filled
+    /// in. An ask or a named choice needs `"user"`: the cell refuses others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within

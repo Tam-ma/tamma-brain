@@ -164,6 +164,10 @@ fn enum_values<T: schemars::JsonSchema>() -> BTreeSet<String> {
         for e in v["enum"].as_array().into_iter().flatten() {
             out.insert(e.as_str().expect("string").to_string());
         }
+        // Tagged enums: each alternative names its tag.
+        if let Some(tag) = v.pointer("/properties/kind/enum/0").and_then(Value::as_str) {
+            out.insert(tag.to_string());
+        }
     };
     take(&s);
     for alt in s["oneOf"].as_array().into_iter().flatten() {
@@ -172,70 +176,166 @@ fn enum_values<T: schemars::JsonSchema>() -> BTreeSet<String> {
     out
 }
 
-/// Every string at `key` anywhere in `v`.
-fn values_at(v: &Value, key: &str, out: &mut BTreeSet<String>) {
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m {
-                match x {
-                    Value::String(s) if k == key => {
-                        out.insert(s.clone());
-                    }
-                    Value::Array(a) if k == key => {
-                        out.extend(a.iter().filter_map(Value::as_str).map(String::from));
-                    }
-                    _ => values_at(x, key, out),
-                }
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|x| values_at(x, key, out)),
-        _ => {}
+fn name<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v).expect("ser") {
+        Value::String(s) => s,
+        Value::Object(m) => m["kind"].as_str().expect("kind").to_string(),
+        other => panic!("not an enum value: {other}"),
     }
 }
 
+/// Every enum value, by type, that the typed fixture examples use.
+#[derive(Default)]
+struct Seen(std::collections::BTreeMap<&'static str, BTreeSet<String>>);
+
+impl Seen {
+    fn add<T: Serialize>(&mut self, ty: &'static str, v: &T) {
+        self.0.entry(ty).or_default().insert(name(v));
+    }
+
+    fn call(&mut self, c: &ExactCall) {
+        match c {
+            ExactCall::ProviderTurn { role, tier, .. } => {
+                self.add("role", role);
+                self.add("tier", tier);
+            }
+            ExactCall::VerifyGate { checks, .. } => {
+                for c in checks.iter().flatten() {
+                    self.add("check_source", &c.source);
+                }
+            }
+            ExactCall::ProjectProbe { probes } => {
+                for p in probes {
+                    self.add("probe", p);
+                }
+            }
+            ExactCall::HygieneAction { action } => self.add("hygiene_action", action),
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, s: &InternalStep) {
+        self.add("role", &s.role);
+        self.add("tier", &s.recommended_tier);
+        for c in &s.exact_calls {
+            self.call(c);
+        }
+        let x = &s.extras;
+        if let Some(k) = &x.step_kind {
+            self.add("step_kind", k);
+        }
+        if let Some(n) = &x.narration {
+            self.add("importance", &n.importance);
+        }
+        if let Some(a) = &x.approval_policy {
+            self.add("approval_mode", &a.mode);
+        }
+    }
+
+    fn doc(&mut self, d: &Option<tamma_brain_protocol::DocumentSummary>) {
+        if let Some(d) = d {
+            self.add("document_kind", &d.kind);
+        }
+    }
+
+    fn decision(&mut self, d: &tamma_brain_protocol::internal::InternalCellDecision) {
+        use tamma_brain_protocol::internal::InternalCellDecision as D;
+        self.add("decision", d);
+        match d {
+            D::Execute(s) => self.step(s),
+            D::Complete(Some(b)) => {
+                self.doc(&b.document);
+                self.doc(&b.fix);
+                self.doc(&b.regression_test);
+            }
+            D::Halt(h) => self.add("halt_code", &h.code),
+            D::SpawnSubWorkflows { children, .. } => {
+                for c in children {
+                    self.add("role", &c.role);
+                    self.step(&c.step);
+                }
+            }
+            D::AwaitHuman(w) => self.add("wait_kind", &w.kind),
+            _ => {}
+        }
+    }
+}
+
+fn parse<T: DeserializeOwned>(v: &Value) -> T {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{e}: {v}"))
+}
+
+#[test]
+fn every_decision_and_run_context_round_trips_unchanged() {
+    let f = fixture();
+    for (i, d) in items(&f, "decisions").iter().enumerate() {
+        round_trips::<tamma_brain_protocol::internal::InternalCellDecision>(
+            &format!("decisions[{i}]"),
+            d,
+        );
+    }
+    for (i, c) in items(&f, "run_contexts").iter().enumerate() {
+        round_trips::<tamma_brain_protocol::RunContext>(&format!("run_contexts[{i}]"), c);
+    }
+}
+
+/// Values are read from the typed examples (a call's `action` counts as a
+/// hygiene action only on a `hygiene_action` call), and compared with every
+/// value of each type a cell can send.
 #[test]
 fn every_enum_value_a_cell_sends_has_an_example() {
     use tamma_brain_protocol::{
-        CheckSource, HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role,
-        StepApprovalMode, StepKind,
+        internal::{InternalAwaitHuman, InternalCellDecision},
+        CheckSource, DocumentKind, HaltCode, HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier,
+        ProjectProbeKind, Role, RunContext, RunOrigin, StepApprovalMode, StepKind,
     };
     let f = fixture();
-    let sections = Value::Array(vec![
-        f["exact_calls"].clone(),
-        f["steps"].clone(),
-        f["waits"].clone(),
-    ]);
-    let seen = |keys: &[&str]| {
-        let mut out = BTreeSet::new();
-        for k in keys {
-            values_at(&sections, k, &mut out);
-        }
-        out
-    };
-    let check = |name: &str, want: BTreeSet<String>, keys: &[&str]| {
-        let got = seen(keys);
-        let missing: Vec<_> = want.difference(&got).collect();
-        assert!(missing.is_empty(), "{name} without an example: {missing:?}");
-    };
-    check("role", enum_values::<Role>(), &["role"]);
-    check(
-        "tier",
-        enum_values::<ModelTier>(),
-        &["tier", "recommended_tier"],
-    );
-    check("step_kind", enum_values::<StepKind>(), &["step_kind"]);
-    check(
-        "importance",
-        enum_values::<ImportanceLevel>(),
-        &["importance"],
-    );
-    check(
-        "approval mode",
-        enum_values::<StepApprovalMode>(),
-        &["mode"],
-    );
-    check("check source", enum_values::<CheckSource>(), &["source"]);
-    check("probe", enum_values::<ProjectProbeKind>(), &["probes"]);
-    check("hygiene action", enum_values::<HygieneOp>(), &["action"]);
-    check("wait kind", enum_values::<HumanWaitKind>(), &["kind"]);
+    let mut seen = Seen::default();
+    for c in items(&f, "exact_calls") {
+        seen.call(&parse(c));
+    }
+    for s in items(&f, "steps") {
+        seen.step(&parse(s));
+    }
+    for w in std::iter::once(&f["waits"]["await_human"]).chain(items(&f["waits"], "kinds")) {
+        let w: InternalAwaitHuman = parse(w);
+        seen.add("wait_kind", &w.kind);
+    }
+    for d in items(&f, "decisions") {
+        seen.decision(&parse::<InternalCellDecision>(d));
+    }
+    for c in items(&f, "run_contexts") {
+        seen.add("run_origin", &parse::<RunContext>(c).origin);
+    }
+    let want: [(&str, BTreeSet<String>); 14] = [
+        ("role", enum_values::<Role>()),
+        ("tier", enum_values::<ModelTier>()),
+        ("step_kind", enum_values::<StepKind>()),
+        ("importance", enum_values::<ImportanceLevel>()),
+        ("approval_mode", enum_values::<StepApprovalMode>()),
+        ("check_source", enum_values::<CheckSource>()),
+        ("probe", enum_values::<ProjectProbeKind>()),
+        ("hygiene_action", enum_values::<HygieneOp>()),
+        ("wait_kind", enum_values::<HumanWaitKind>()),
+        ("halt_code", enum_values::<HaltCode>()),
+        ("document_kind", enum_values::<DocumentKind>()),
+        ("run_origin", enum_values::<RunOrigin>()),
+        ("decision", enum_values::<InternalCellDecision>()),
+        (
+            "call_type",
+            ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
+        ),
+    ];
+    for c in items(&f, "exact_calls") {
+        seen.0
+            .entry("call_type")
+            .or_default()
+            .insert(c["type"].as_str().expect("type").to_string());
+    }
+    for (ty, all) in want {
+        assert!(!all.is_empty(), "{ty}: no values read from the schema");
+        let got = seen.0.get(ty).cloned().unwrap_or_default();
+        let missing: Vec<_> = all.difference(&got).collect();
+        assert!(missing.is_empty(), "{ty} without an example: {missing:?}");
+    }
 }

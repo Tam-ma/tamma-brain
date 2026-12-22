@@ -190,7 +190,8 @@ one to the cell unchanged.
 
 The shared fixture `schemas/contract/brain-protocol-contract.v1.json` has a
 made-up example of every call type and step field, receipts (with `result`), a wait
-with named choices and its answers, and every enum value a cell can send. The gateway (and Elsa and
+with named choices and its answers, a decision of every kind, run contexts, and every
+enum value a cell can send (checked against the types). The gateway (and Elsa and
 Desktop, each in its own CI) checks that every example round-trips exactly. A
 field one side does not read fails that side's CI, not a run. Lite packs
 cannot use the cell-only call types and fields yet; the Lite pack schema and

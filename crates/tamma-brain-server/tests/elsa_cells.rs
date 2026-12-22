@@ -4490,3 +4490,33 @@ async fn named_wait_choices_and_answered_by_pass_through_both_ways() {
         );
     }
 }
+
+/// Option labels are the flow's fixed text: passed on unchanged (braces and
+/// spacing included); a label that is not one clean line is the cell's error.
+#[tokio::test]
+async fn wait_option_labels_pass_unchanged_and_control_chars_are_refused() {
+    use tamma_brain_protocol::internal::{InternalAwaitHuman, InternalCellDecision};
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-lb", "seat-lb", CellPool::Desktop)
+            .await;
+    for (label, ok) in [("Keep {{name}}  as  is", true), ("Bad\u{7}label", false)] {
+        let mut wait: InternalAwaitHuman =
+            serde_json::from_value(f["waits"]["await_human"].clone()).expect("wait");
+        wait.options[0].label = label.into();
+        let start = owner.start_v2("single-issue-cycle").await;
+        let mut cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+        if ok {
+            let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+            assert_eq!(kind, "await_human", "{}", next.body);
+            assert_eq!(next.body["decision"]["body"]["options"][0]["label"], label);
+        } else {
+            let next = owner
+                .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+                .await;
+            assert_eq!(next.status, StatusCode::BAD_GATEWAY, "{}", next.body);
+        }
+    }
+}

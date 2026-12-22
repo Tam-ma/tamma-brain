@@ -336,6 +336,7 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
             is_valid_id(&o.id)
                 && !o.label.trim().is_empty()
                 && o.label.chars().count() <= L::MAX_WAIT_OPTION_LABEL_CHARS
+                && !o.label.chars().any(char::is_control)
         })
         && w.action_key.as_deref().map_or(true, is_valid_id)
         && w.assumption_reason.as_deref().map_or(true, is_valid_id)
@@ -345,14 +346,10 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
         })
 }
 
+/// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
+/// line, bounded) and passed on unchanged, never rewritten.
 fn wait_options(options: Vec<WaitOption>) -> Vec<WaitOption> {
     options
-        .into_iter()
-        .map(|o| WaitOption {
-            id: o.id,
-            label: sanitize_line(&o.label, L::MAX_WAIT_OPTION_LABEL_CHARS),
-        })
-        .collect()
 }
 
 fn wait_questions(qs: Option<Vec<WaitQuestion>>) -> Vec<WaitQuestion> {
