@@ -184,31 +184,40 @@ fn opaque_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Most inputs a `sub_flow` child takes, and the longest value (as the cell
-/// checks a flow file).
+/// Most inputs a `sub_flow` child takes, the longest value in UTF-16 code
+/// units, and the longest stage id a child reads, as the cell checks a flow
+/// file (`CatalogFlowPolicy.SubFlows.cs`, `CatalogFlowPolicy.cs`).
 const MAX_SUB_FLOW_INPUTS: usize = 16;
-const MAX_SUB_FLOW_INPUT_CHARS: usize = 500;
+const MAX_SUB_FLOW_INPUT_UTF16: usize = 500;
+const MAX_SUB_FLOW_READ_ID: usize = 64;
 
 /// A `sub_flow` child's `inputs` and `reads_stages` within the cell's own
 /// bounds: they reach the client unchanged, or the answer is refused.
 fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn) -> bool {
+    // `[a-z][a-z0-9_]{0,63}`.
     let name_ok = |n: &str| {
         n.len() <= 64
             && n.starts_with(|c: char| c.is_ascii_lowercase())
             && n.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     };
-    let value_ok =
-        |v: &str| v.chars().count() <= MAX_SUB_FLOW_INPUT_CHARS && !v.chars().any(char::is_control);
+    // Fixed text of one line: no run-time data (`{`, `}`) goes to a child.
+    let value_ok = |v: &str| {
+        v.encode_utf16().count() <= MAX_SUB_FLOW_INPUT_UTF16
+            && !v.chars().any(|c| c.is_control() || c == '{' || c == '}')
+    };
     let inputs_ok = ch.inputs.as_ref().map_or(true, |m| {
         m.len() <= MAX_SUB_FLOW_INPUTS && m.iter().all(|(n, v)| name_ok(n) && value_ok(v))
     });
+    // A stage id (letters, digits, `.`, `_`, `-`, `:`), at most 64; ASCII
+    // only, as every stage id the gateway passes on.
+    let read_ok = |r: &str| r.len() <= MAX_SUB_FLOW_READ_ID && is_valid_id(r);
     let reads_ok = ch.reads_stages.as_ref().map_or(true, |rs| {
         rs.len() <= tamma_brain_core::catalog::floors::MAX_READS_STAGES
             && rs
                 .iter()
                 .enumerate()
-                .all(|(i, r)| is_valid_id(r) && !rs[..i].contains(r))
+                .all(|(i, r)| read_ok(r) && !rs[..i].contains(r))
     });
     inputs_ok && reads_ok
 }

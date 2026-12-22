@@ -134,9 +134,11 @@ already terminal, and also when an older cell answers `409`.
 optional fields, each left out when not set:
 
 * On a child: `inputs` (`{name: text}`, at most 16, names `[a-z][a-z0-9_]{0,63}`, values one
-  line of at most 500 characters) and `reads_stages` (the parent's earlier stages whose
-  outputs the client hands to the child). The gateway passes both to the client unchanged on
-  `SubWorkflowSpawn`, and refuses an answer outside those bounds (`502`).
+  line of fixed text without `{` or `}`, at most 500 UTF-16 code units) and `reads_stages`
+  (at most 8 of the parent's earlier stages, each a stage id of at most 64 characters, none
+  repeated, whose outputs the client hands to the child). The gateway passes both to the
+  client unchanged on `SubWorkflowSpawn`, and refuses an answer outside those bounds
+  (`502`), as the cell's own flow check does.
 * `child_states: [{child_run_id, state}]`, `state` one of `running` and
   `waiting_for_person` (a closed set; anything else refuses the answer), on the spawn answer
   and on each run of `/workflows/active`. The cell names a child by its `elsa_instance_id`,
@@ -147,6 +149,10 @@ optional fields, each left out when not set:
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.
+
+Not supported yet: a `sub_flow` spawn as a flow's first decision, at start (the gateway
+answers `502`), and asking the cell again for the same spawn, which gives its children new
+ids; both wait for child ids derived from the run.
 
 ### Pause/resume, per-action outcomes, version gating, and run events
 

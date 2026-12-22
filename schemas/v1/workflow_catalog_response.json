@@ -20,7 +20,7 @@
       "type": "string"
     },
     "workflows": {
-      "description": "Sorted by `id`. Only workflows a start from this client would pin: none a parent run alone starts, none above its protocol.",
+      "description": "Sorted by `id`. Only workflows a start from this client would pin and could ever run: none a parent run alone starts, none above its protocol, none that needs a capability the client does not declare (such as `reads_stages`). A start of a workflow left out is refused as it would be without the catalog.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/WorkflowCatalogEntry"
@@ -65,7 +65,7 @@
       ],
       "properties": {
         "available": {
-          "description": "Whether a start would be accepted now. `false`: it is turned off for now, and a start answers `WORKFLOW.NOT_AVAILABLE`.",
+          "description": "Whether a start would be accepted now. `false`: it is turned off or held for now, and a start answers `WORKFLOW.NOT_AVAILABLE`.",
           "type": "boolean"
         },
         "delivers_changes": {
@@ -90,7 +90,7 @@
           "type": "string"
         },
         "unavailable_reason": {
-          "description": "Why it is not available; left out when it is.",
+          "description": "Why it is not available, in the same neutral words whether it is turned off or held; left out when it is available.",
           "type": [
             "string",
             "null"

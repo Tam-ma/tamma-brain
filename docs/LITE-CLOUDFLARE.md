@@ -298,15 +298,20 @@ client floor). No body:
    "delivers_changes": true, "roles": ["planner", "developer"], "available": true}]}
 ```
 
-Workflows are sorted by `id`. It leaves out flows only a parent run starts and flows above
-the client's protocol (a v1 client gets an empty list). `delivers_changes` says a stage
-delivers the change (a start's answer says it too); `roles` are the stages' roles, each
-once, in stage order; `available: false` comes with `unavailable_reason` for a workflow
-turned off as above. `pack_version` is the pack every listed workflow pins, left out when
+Workflows are sorted by `id`. The catalog decides each workflow by the same check a start
+makes of it (`workflow_gate` in `seat.rs`). It leaves out what this client can never start:
+flows only a parent run starts, flows above the client's protocol (a v1 client gets an empty
+list), and flows needing a capability the client does not declare (`reads_stages`, here or
+in a child the flow can start). `delivers_changes` says a stage delivers the change (a
+start's answer says it too); `roles` are the stages' roles, each once, in stage order;
+`available: false` marks a workflow turned off as above or held for Lite, with the same
+neutral `unavailable_reason` for both ("This workflow is not available right now.", never
+the hold's reason). `pack_version` is the pack every listed workflow pins, left out when
 they pin more than one. Never steps, briefs, limits, gates or thresholds. A strong `ETag`
-(the body's SHA-256) comes with `cache-control: private, no-cache`; a matching
-`If-None-Match` gets `304`. Without a readable index it is `503` with a retry, as a start
-is.
+(the body's SHA-256, so a new flag or hold changes it) comes with
+`cache-control: private, no-cache`; an `If-None-Match` of `*`, or a list of entity tags
+naming it (weakly compared), gets `304`. Without a readable index, or while new runs wait
+for a newer gateway, it is `503` with a retry, naming no pack.
 
 **The brain flow store relay.** Elsa cells read the brain flow store (bucket
 `tamma-flows-brain`, binding `BRAIN_FLOWS`, production only) through

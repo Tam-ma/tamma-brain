@@ -59,17 +59,49 @@ pub struct IndexedFlow {
     pub workflows: BTreeMap<String, IndexedWorkflow>,
 }
 
-/// One workflow's settings in the index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One workflow's settings in the index: a JSON object, nothing else.
+/// Unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IndexedWorkflow {
     /// `false`: no new run of it starts, on any version of the pack. Runs
     /// already started go on. Must be a JSON boolean when present.
-    #[serde(default = "enabled_by_default")]
     pub enabled: bool,
 }
 
-fn enabled_by_default() -> bool {
-    true
+impl<'de> Deserialize<'de> for IndexedWorkflow {
+    /// Only from a map: a derived reader would also take a sequence
+    /// (`[]`, `[false]`), and so turn a workflow back on by default.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> serde::de::Visitor<'de> for Entry {
+            type Value = IndexedWorkflow;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of workflow settings")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut enabled = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "enabled" {
+                        if enabled.is_some() {
+                            return Err(serde::de::Error::duplicate_field("enabled"));
+                        }
+                        enabled = Some(map.next_value::<bool>()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(IndexedWorkflow {
+                    enabled: enabled.unwrap_or(true),
+                })
+            }
+        }
+        d.deserialize_map(Entry)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +564,15 @@ mod tests {
             entry(&format!(r#", "workflows": {{"w": {{"enabled": {bad}}}}}"#)).expect_err(bad);
         }
         entry(r#", "workflows": {"w": false}"#).expect_err("not an object");
+        // Each entry must be an object: a sequence must not stand in for
+        // one, and so turn a flag back on by default.
+        for bad in ["[]", "[false]", "null", r#""off""#, "0"] {
+            entry(&format!(r#", "workflows": {{"w": {bad}}}"#)).expect_err(bad);
+        }
+        // And the map itself must be an object.
+        for bad in ["[]", r#"[{"enabled": false}]"#, "null", r#""w""#, "1"] {
+            entry(&format!(r#", "workflows": {bad}"#)).expect_err(bad);
+        }
         // An entry without the map serialises as before, so index hashes
         // and fixtures do not change.
         let f = entry("").expect("no map");

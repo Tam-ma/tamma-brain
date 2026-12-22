@@ -167,14 +167,82 @@ fn negotiate(req: &LiteRequest, body: &mut StartRunRequest) -> CoreResult<()> {
     tamma_brain_core::engine::require_current_client(body)
 }
 
-/// Whether an `If-None-Match` value names `etag` (weak comparison, as
-/// RFC 9110 has it for this header).
+/// Whether an `If-None-Match` field value names `etag` (RFC 9110 §13.1.2):
+/// `*` only as the whole value, otherwise a list of entity tags, each
+/// quoted (a comma inside the quotes is part of the tag) and compared
+/// weakly. A malformed list matches nothing.
 fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    let etag = etag.trim_start_matches("W/");
-    if_none_match
-        .split(',')
-        .map(str::trim)
-        .any(|t| t == "*" || t.trim_start_matches("W/") == etag)
+    let field = if_none_match.trim_matches([' ', '\t']);
+    if field == "*" {
+        return true;
+    }
+    let want = etag.strip_prefix("W/").unwrap_or(etag);
+    let mut rest = field;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        if rest.is_empty() {
+            return false;
+        }
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let Some(body) = tag.strip_prefix('"') else {
+            return false;
+        };
+        let Some(end) = body.find('"') else {
+            return false;
+        };
+        if &tag[..end + 2] == want {
+            return true;
+        }
+        rest = &body[end + 1..];
+        // Only a separator may follow a tag.
+        let next = rest.trim_start_matches([' ', '\t']);
+        if !next.is_empty() && !next.starts_with(',') {
+            return false;
+        }
+    }
+}
+
+/// Whether a new run of `workflow_id` from this client would get past every
+/// check a start makes of the workflow itself, once resolved as a start
+/// resolves it: the engine's own ([`new_run_allowed`]), Lite's holds, and
+/// the index's flag. Seat-wide checks (limits, counts, a pack that could not
+/// be read) are not part of it.
+///
+/// [`CoreError::NotAvailable`] means held or turned off for now; any other
+/// error, that this client can never start it here.
+///
+/// [`new_run_allowed`]: tamma_brain_core::engine::new_run_allowed
+fn workflow_gate(
+    packs: &LitePacks,
+    tenant: &str,
+    workflow_id: &str,
+    protocol_version: u8,
+    capabilities: Option<&[String]>,
+) -> CoreResult<()> {
+    let resolved = packs
+        .engine
+        .registry()
+        .resolve_new_for_protocol(tenant, workflow_id, protocol_version)
+        .ok();
+    if let Some((pack, wf)) = &resolved {
+        tamma_brain_core::engine::new_run_allowed(pack, wf, capabilities)?;
+    }
+    // Only Lite's own holds: a Full flow held under the same id is another
+    // flow. An id Lite does not have is refused as held too.
+    if let Some(holds) = &packs.holds {
+        let version = resolved.as_ref().map(|(pack, _)| pack.version.as_str());
+        if let Some(reason) = holds.refusal(TIER_LITE, workflow_id, version) {
+            return Err(CoreError::NotAvailable(reason.to_string()));
+        }
+    }
+    // Turned off in the pack a new run would pin; the same id in another
+    // pack is another flow.
+    if let Some((pack, wf)) = &resolved {
+        if packs.is_disabled(&pack.pack_id, &wf.workflow_id) {
+            return Err(CoreError::NotAvailable(WORKFLOW_DISABLED.into()));
+        }
+    }
+    Ok(())
 }
 
 impl<S: SeatStorage> SeatService<S> {
@@ -243,6 +311,12 @@ impl<S: SeatStorage> SeatService<S> {
         if let Err(CoreError::NeedsGateway { .. }) = &res {
             self.refund_waiting(now);
         }
+        // The catalog names no pack: waiting for a gateway, it asks to retry
+        // as it does without an index.
+        let res = match res {
+            Err(CoreError::NeedsGateway { .. }) if catalog => Err(crate::packs::UNAVAILABLE),
+            res => res,
+        };
         res.unwrap_or_else(LiteResponse::from)
     }
 
@@ -599,47 +673,20 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
-        // A held flow starts nowhere: no other flow is chosen. Before any
-        // count; a replay above answers a start made before the hold.
-        if let Some(holds) = &packs.holds {
-            // The pack version a new run would start on, as the engine
-            // would pick it.
-            let pv = tamma_brain_core::engine::parse_protocol_version(
-                body.protocol_version.as_deref(),
-                None,
-            )?;
-            let version = packs
-                .engine
-                .registry()
-                .resolve_new_for_protocol(&ctx.tenant_id, &body.workflow_id, pv)
-                .ok()
-                .map(|(pack, _)| pack.version.clone());
-            // Only Lite's own holds: a Full flow held under the same id is
-            // another flow.
-            let reason = holds.refusal(TIER_LITE, &body.workflow_id, version.as_deref());
-            if let Some(reason) = reason {
-                return Err(CoreError::NotAvailable(reason.to_string()));
-            }
-        }
-        // A workflow the index turns off in the pack a new run would pin
-        // starts nowhere; the same id in another pack is another flow. Before
-        // any count; a replay above answers a start made before the flag.
-        if !packs.disabled.is_empty() {
-            let pv = tamma_brain_core::engine::parse_protocol_version(
-                body.protocol_version.as_deref(),
-                None,
-            )?;
-            let pinned = packs.engine.registry().resolve_new_for_protocol(
-                &ctx.tenant_id,
-                &body.workflow_id,
-                pv,
-            );
-            if let Ok((pack, wf)) = pinned {
-                if packs.is_disabled(&pack.pack_id, &wf.workflow_id) {
-                    return Err(CoreError::NotAvailable(WORKFLOW_DISABLED.into()));
-                }
-            }
-        }
+        // A held, turned-off or (for this client) unrunnable workflow starts
+        // nowhere: no other flow is chosen. Before any count; a replay above
+        // answers a start made before a hold or the flag.
+        let pv = tamma_brain_core::engine::parse_protocol_version(
+            body.protocol_version.as_deref(),
+            None,
+        )?;
+        workflow_gate(
+            packs,
+            &ctx.tenant_id,
+            &body.workflow_id,
+            pv,
+            body.capabilities.as_deref(),
+        )?;
         // Optional daily cap (UTC day); 0 (the default) means none. Replays
         // above do not count.
         let started_today = self.daily_starts(now)?;
@@ -717,11 +764,21 @@ impl<S: SeatStorage> SeatService<S> {
             let Ok((pack, wf)) = registry.resolve_new_for_protocol(&ctx.tenant_id, &id, pv) else {
                 continue;
             };
-            if wf.child_only {
-                continue;
-            }
+            // As a start would answer: turned off or held for now is listed
+            // as unavailable, in neutral words; never runnable by this
+            // client is left out.
+            let available = match workflow_gate(
+                packs,
+                &ctx.tenant_id,
+                &id,
+                pv,
+                probe.capabilities.as_deref(),
+            ) {
+                Ok(()) => true,
+                Err(CoreError::NotAvailable(_)) => false,
+                Err(_) => continue,
+            };
             pinned.insert(pack.version_tag.clone());
-            let available = !packs.is_disabled(&pack.pack_id, &wf.workflow_id);
             workflows.push(WorkflowCatalogEntry {
                 id: wf.workflow_id.clone(),
                 title: wf.title.clone(),

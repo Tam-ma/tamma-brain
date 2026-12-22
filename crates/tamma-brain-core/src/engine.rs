@@ -207,6 +207,32 @@ const DONE_CHECKS_FAILED: &str = "done_checks_failed";
 
 /// Where a deliver stage sends a change that failed its done checks: where the workflow's
 /// last verify stage before it sends a failed verification. `None` when no earlier verify stage routes a failure back by `goto`.
+/// Whether a client declaring `capabilities` may start a new run of `wf`,
+/// once a start has resolved it in `pack`: what the start checks of the
+/// workflow itself. Lite's catalog lists a workflow by the same check.
+pub fn new_run_allowed(
+    pack: &CompiledPack,
+    wf: &CompiledWorkflow,
+    capabilities: Option<&[String]>,
+) -> CoreResult<()> {
+    if wf.child_only {
+        return Err(CoreError::NotFound("workflow".into()));
+    }
+    // An older client would run such steps without what they read, in the
+    // workflow or in any child it can start.
+    if pack.reads_stages_from(&wf.workflow_id)
+        && !tamma_brain_protocol::client_declares(
+            capabilities,
+            tamma_brain_protocol::CAPABILITY_READS_STAGES,
+        )
+    {
+        return Err(CoreError::ClientLacks(
+            tamma_brain_protocol::CAPABILITY_READS_STAGES,
+        ));
+    }
+    Ok(())
+}
+
 pub fn checks_failed_target(wf: &CompiledWorkflow, stage_idx: u16) -> Option<Target> {
     wf.stages
         .get(..stage_idx as usize)?
@@ -429,20 +455,7 @@ impl Engine {
             &req.workflow_id,
             protocol_version,
         )?;
-        if wf.child_only {
-            return Err(CoreError::NotFound("workflow".into()));
-        }
-        // An older client would run such steps without what they read.
-        if pack.reads_stages_from(&wf.workflow_id)
-            && !tamma_brain_protocol::client_declares(
-                req.capabilities.as_deref(),
-                tamma_brain_protocol::CAPABILITY_READS_STAGES,
-            )
-        {
-            return Err(CoreError::ClientLacks(
-                tamma_brain_protocol::CAPABILITY_READS_STAGES,
-            ));
-        }
+        new_run_allowed(&pack, &wf, req.capabilities.as_deref())?;
         let run_id = Uuid::new_v4();
         let mut claims = RunClaims {
             run_id,

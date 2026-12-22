@@ -617,8 +617,11 @@ pub struct WorkflowCatalogResponse {
     /// pack (each workflow then pins to its own pack's active version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_version: Option<String>,
-    /// Sorted by `id`. Only workflows a start from this client would pin:
-    /// none a parent run alone starts, none above its protocol.
+    /// Sorted by `id`. Only workflows a start from this client would pin
+    /// and could ever run: none a parent run alone starts, none above its
+    /// protocol, none that needs a capability the client does not declare
+    /// (such as `reads_stages`). A start of a workflow left out is refused
+    /// as it would be without the catalog.
     pub workflows: Vec<WorkflowCatalogEntry>,
 }
 
@@ -636,10 +639,11 @@ pub struct WorkflowCatalogEntry {
     pub delivers_changes: bool,
     /// The roles its stages run as, each once, in stage order.
     pub roles: Vec<Role>,
-    /// Whether a start would be accepted now. `false`: it is turned off for
-    /// now, and a start answers `WORKFLOW.NOT_AVAILABLE`.
+    /// Whether a start would be accepted now. `false`: it is turned off or
+    /// held for now, and a start answers `WORKFLOW.NOT_AVAILABLE`.
     pub available: bool,
-    /// Why it is not available; left out when it is.
+    /// Why it is not available, in the same neutral words whether it is
+    /// turned off or held; left out when it is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
 }

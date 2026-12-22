@@ -4620,7 +4620,7 @@ async fn sub_flow_fields_out_of_bounds_are_refused() {
             .await;
     let too_many: serde_json::Map<String, Value> =
         (0..17).map(|i| (format!("in_{i}"), json!("x"))).collect();
-    let bad: [(&str, Edit); 5] = [
+    let bad: [(&str, Edit); 8] = [
         (
             "unknown state",
             Box::new(|b| b["decision"]["body"]["child_states"][0]["state"] = json!("paused")),
@@ -4649,6 +4649,25 @@ async fn sub_flow_fields_out_of_bounds_are_refused() {
                 b["decision"]["body"]["children"][0]["reads_stages"] = json!(["outline", "outline"])
             }),
         ),
+        (
+            "a brace in a value",
+            Box::new(|b| {
+                b["decision"]["body"]["children"][0]["inputs"] = json!({"target": "{target}"})
+            }),
+        ),
+        (
+            "a value over 500 UTF-16 units",
+            Box::new(|b| {
+                b["decision"]["body"]["children"][0]["inputs"] =
+                    json!({"target": "\u{1F600}".repeat(251)})
+            }),
+        ),
+        (
+            "a read id over 64",
+            Box::new(|b| {
+                b["decision"]["body"]["children"][0]["reads_stages"] = json!(["r".repeat(65)])
+            }),
+        ),
     ];
     let start = owner.start_v2("single-issue-cycle").await;
     let cur = Cursor::from_start(&start);
@@ -4657,6 +4676,41 @@ async fn sub_flow_fields_out_of_bounds_are_refused() {
         .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
         .await;
     assert_eq!(ok.status, StatusCode::OK, "unedited: {}", ok.body);
+    // The bounds themselves pass.
+    let edge: [(&str, Edit); 3] = [
+        (
+            "500 UTF-16 units",
+            Box::new(|b| {
+                b["decision"]["body"]["children"][0]["inputs"] =
+                    json!({"target": "\u{1F600}".repeat(250), "plain": "x".repeat(500)})
+            }),
+        ),
+        (
+            "a read id of 64",
+            Box::new(|b| {
+                b["decision"]["body"]["children"][0]["reads_stages"] = json!(["r".repeat(64)])
+            }),
+        ),
+        (
+            "16 inputs",
+            Box::new(|b| {
+                let most: serde_json::Map<String, Value> =
+                    (0..16).map(|i| (format!("in_{i}"), json!("x"))).collect();
+                b["decision"]["body"]["children"][0]["inputs"] = Value::Object(most)
+            }),
+        ),
+    ];
+    for (what, edit) in edge {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut sent = sub_flow_spawn(&f, &start.body, f_states(&f));
+        edit(&mut sent);
+        t.desktop[0].fail_next_with_body(200, sent);
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{what}: {}", next.body);
+    }
     for (what, edit) in bad {
         let start = owner.start_v2("single-issue-cycle").await;
         let cur = Cursor::from_start(&start);

@@ -280,6 +280,17 @@ fn a_matching_etag_gets_304() {
     }
     let r = t.send(s.catalog_request(Some("v2"), Some("\"other\"")));
     assert_eq!(r.status, 200);
+    // `*` matches only as the whole field; a comma inside a quoted tag is
+    // part of that tag.
+    let r = t.send(s.catalog_request(Some("v2"), Some("*")));
+    assert_eq!(r.status, 304);
+    for sent in ["\"a,*,b\"", "\"a,*\", \"b\"", "\"x\", *"] {
+        let r = t.send(s.catalog_request(Some("v2"), Some(sent)));
+        assert_eq!(r.status, 200, "{sent}");
+    }
+    let inner = etag.trim_matches('"');
+    let r = t.send(s.catalog_request(Some("v2"), Some(&format!("\"a,{inner}\""))));
+    assert_eq!(r.status, 200, "a tag holding the right one is another tag");
 
     // Another answer, another tag.
     let (tag, json) = pack("demo");
@@ -288,7 +299,14 @@ fn a_matching_etag_gets_304() {
     t.advance(2 * MINUTE);
     let r = t.send(s.catalog_request(Some("v2"), Some(&etag)));
     assert_eq!(r.status, 200);
-    assert_ne!(header(&r, "etag"), Some(etag.as_str()));
+    let new_etag = header(&r, "etag").expect("etag").to_string();
+    assert_ne!(new_etag, etag);
+    let body: Value = serde_json::from_slice(&r.body).expect("json");
+    assert_eq!(entry(&body, "sample-main")["available"], false);
+    let sum = hex::encode(tamma_brain_core::util::sha256(&[&r.body]));
+    assert_eq!(new_etag, format!("\"{sum}\""));
+    let r = t.send(s.catalog_request(Some("v2"), Some(&new_etag)));
+    assert_eq!(r.status, 304);
 }
 
 #[test]
@@ -309,6 +327,21 @@ fn the_catalog_is_authenticated_like_a_start() {
     req.method = "GET".into();
     req.path = LITE_WORKFLOW_CATALOG_PATH.into();
     req.body.clear();
+    assert_eq!(t.send(req).status, 401);
+    // Nor a GET proof for another path.
+    let mut req = s.catalog_request(Some("v2"), None);
+    req.headers
+        .retain(|(k, _)| k != tamma_brain_protocol::DPOP_HEADER);
+    let proof = tamma_brain_core::auth::client::dpop_proof(
+        &s.device,
+        &s.device_id,
+        "GET",
+        LITE_START_PATH,
+        &s.bearer,
+        t.now(),
+    );
+    req.headers
+        .push((tamma_brain_protocol::DPOP_HEADER.into(), proof));
     assert_eq!(t.send(req).status, 401);
     // Nor one made for POST.
     let mut req = s.catalog_request(Some("v2"), None);
@@ -368,4 +401,184 @@ fn without_an_index_the_catalog_asks_to_retry() {
     let r = s.catalog();
     assert_eq!(r.status, 503, "{}", r.body);
     assert!(r.body["retry_after_ms"].as_u64().is_some(), "{}", r.body);
+}
+
+/// A request as `s` sends it, declaring only `capabilities`.
+fn with_capabilities(
+    mut req: tamma_brain_lite::LiteRequest,
+    capabilities: &str,
+) -> tamma_brain_lite::LiteRequest {
+    req.headers
+        .retain(|(k, _)| k != tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER);
+    req.headers.push((
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER.into(),
+        capabilities.into(),
+    ));
+    req
+}
+
+/// A workflow the client lacks a capability for is left out, as one above
+/// its protocol is: a start of it could never succeed. The same check
+/// decides both.
+#[test]
+fn a_workflow_needing_a_capability_the_client_lacks_is_left_out() {
+    let f = Fixture::new();
+    let (tag, json) = pack("demo");
+    let mut v: Value = serde_json::from_str(&json).expect("json");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        if w["workflow_id"] != "sample-main" {
+            continue;
+        }
+        for st in w["stages"].as_array_mut().expect("stages") {
+            if st["stage_id"] == "build" {
+                st["reads_stages"] = json!(["outline"]);
+            }
+        }
+    }
+    f.publish(2, &[(&tag, v.to_string())]);
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-r", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let old = tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS;
+
+    let c = to_resp(t.send(with_capabilities(s.catalog_request(Some("v2"), None), old)));
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(ids(&c.body), ["sample-check", "sample-quick"]);
+    let body = json!({"workflow_id": "sample-main", "issue": issue(), "protocol_version": "v2"});
+    let r = to_resp(t.send(with_capabilities(s.request(LITE_START_PATH, &body), old)));
+    assert_eq!(r.status, 426, "{}", r.body);
+
+    // A client that declares it sees it, and starts it.
+    let c = s.catalog();
+    assert_eq!(
+        ids(&c.body),
+        ["sample-check", "sample-main", "sample-quick"]
+    );
+    assert_eq!(entry(&c.body, "sample-main")["available"], true);
+    assert_eq!(s.start_v2("sample-main").status, 200);
+}
+
+/// Store a signed holds document holding `ids` for Lite.
+fn put_lite_holds(f: &Fixture, seq: u64, ids: &[&str]) {
+    use tamma_brain_core::flow_holds::{sign_holds, FlowHolds, Hold, HOLDS_SCHEMA};
+    let lite = ids
+        .iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                Hold {
+                    until_version: None,
+                },
+            )
+        })
+        .collect();
+    let h = FlowHolds {
+        schema: HOLDS_SCHEMA.into(),
+        channel: CHANNEL.into(),
+        seq,
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        reason: "being rewritten".into(),
+        held: [("lite".to_string(), lite)].into(),
+    };
+    f.r2.lock().expect("lock").insert(
+        format!("{CHANNEL}/holds.json"),
+        sign_holds(&h, KEY_ID, &f.flow_signer),
+    );
+}
+
+/// A workflow held for Lite is listed as unavailable with the flag's
+/// neutral text, never the hold's own reason; a hold changes the tag.
+#[test]
+fn a_held_workflow_is_listed_unavailable_with_the_neutral_text() {
+    let t = demo();
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-h", "seat-1");
+    assert_eq!(s.register().status, 201);
+    let first = t.send(s.catalog_request(Some("v2"), None));
+    let etag = header(&first, "etag").expect("etag").to_string();
+
+    put_lite_holds(&t.fixture, 1, &["sample-quick"]);
+    t.advance(2 * MINUTE);
+    let r = s.start_v2("sample-quick");
+    assert_eq!(r.status, 409, "{}", r.body);
+    let raw = t.send(s.catalog_request(Some("v2"), Some(&etag)));
+    assert_eq!(raw.status, 200, "a hold changes the tag");
+    let held_etag = header(&raw, "etag").expect("etag").to_string();
+    assert_ne!(held_etag, etag);
+    let body: Value = serde_json::from_slice(&raw.body).expect("json");
+    let quick = entry(&body, "sample-quick");
+    assert_eq!(quick["available"], false);
+    assert_eq!(quick["unavailable_reason"], NOT_AVAILABLE);
+    assert!(!String::from_utf8_lossy(&raw.body).contains("being rewritten"));
+    assert_eq!(entry(&body, "sample-check")["available"], true);
+
+    // Lifted by a newer document: available again, under the first tag.
+    put_lite_holds(&t.fixture, 2, &[]);
+    t.advance(2 * MINUTE);
+    let r = t.send(s.catalog_request(Some("v2"), Some(&held_etag)));
+    assert_eq!(r.status, 200);
+    assert_eq!(header(&r, "etag"), Some(etag.as_str()));
+}
+
+/// When new runs wait for a newer gateway, the catalog asks to retry and
+/// names no pack.
+#[test]
+fn a_catalog_waiting_for_a_gateway_names_no_pack() {
+    let f = Fixture::new();
+    let (_, json) = pack("demo");
+    let mut v: Value = serde_json::from_str(&json).expect("json");
+    v["version"] = json!("2.0.0");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        w["requires"] = json!({"engine": ">=3", "gateway": ">=0.2.0"});
+    }
+    f.publish(2, &[("demo@2.0.0", v.to_string())]);
+    *f.engine_cap.lock().expect("lock") = Some(2);
+    let t = seat_on(f);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-g", "seat-1");
+    assert_eq!(s.register().status, 201);
+    // A start says what it waits for.
+    let r = s.start_v2("sample-main");
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(r.body["code"], "WORKFLOW.NEEDS_GATEWAY", "{}", r.body);
+
+    let raw = t.send(s.catalog_request(Some("v2"), None));
+    let text = String::from_utf8_lossy(&raw.body).to_string();
+    let r = to_resp(raw);
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.body["retry_after_ms"].as_u64().is_some(), "{}", r.body);
+    assert_ne!(r.body["code"], "WORKFLOW.NEEDS_GATEWAY", "{}", r.body);
+    for word in ["demo", "2.0.0", "needs_gateway", "0.2.0"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+}
+
+/// The catalog and a start draw on the seat's one rate limit.
+#[test]
+fn the_catalog_counts_against_the_starts_rate_limit() {
+    let f = Fixture::with(|v| {
+        v.insert("RATE_BURST".into(), "4".into());
+        v.insert("RATE_PER_SECOND".into(), "0.0001".into());
+    });
+    let (tag, json) = pack("demo");
+    f.publish(2, &[(&tag, json)]);
+    let t = seat_on(f);
+    let limited = |r: &Resp| {
+        assert_eq!(r.status, 429, "{}", r.body);
+        assert_eq!(r.body["code"], "rate_limited", "{}", r.body);
+    };
+
+    // Catalog calls use it up: a start is refused.
+    let a = Seat::new(&t, &t.fixture.keys, "tenant-l", "seat-a");
+    assert_eq!(a.register().status, 201);
+    for _ in 0..3 {
+        assert_eq!(a.catalog().status, 200);
+    }
+    limited(&a.start_v2("sample-quick"));
+
+    // Starts use it up: the catalog is refused.
+    let b = Seat::new(&t, &t.fixture.keys, "tenant-l", "seat-b");
+    assert_eq!(b.register().status, 201);
+    for _ in 0..3 {
+        assert_eq!(b.start_v2("sample-quick").status, 200);
+    }
+    limited(&b.catalog());
 }
