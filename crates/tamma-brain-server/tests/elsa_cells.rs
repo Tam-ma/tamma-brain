@@ -1436,6 +1436,11 @@ async fn real_cell_contract() {
     assert_eq!(v1_end_kind, "complete", "{}", v1_end.body);
     assert_eq!(v1_end.body["protocol_version"], "v1");
 
+    // 2.6. A code task (no kind label), the common Desktop case: implement runs one
+    //      `desktop-coding` child through design -> red -> green -> refactor -> verify ->
+    //      self_review; the root takes it at fan-in and goes on to its end.
+    coding_child_case(&c).await;
+
     // 3. Full v2 Desktop cycle with fan-out, per-action outcomes (needs_approval -> respond
     //    with auto & user, {id, label} options, reason_code, client_request_id, 4000-char
     //    answer -> done / skip -> complete), and owning-seat run/stage events.
@@ -2034,6 +2039,150 @@ async fn past_sync(cur: &mut Cursor, c: &Client<'_>) {
         let (kind, r) = cur.step(c, synced).await;
         assert_eq!(kind, "execute", "{}", r.body);
     }
+}
+
+/// A `desktop-coding` receipt for `stage`: every checklist item of the stage done,
+/// with evidence, and the stage's own outputs (Tamma `DesktopCodingPolicy`:
+/// `RequiredChecks`, `JudgeRed`, the red-test hash kept from red on).
+fn coding_receipt(stage: &str) -> Value {
+    const RED_TESTS: &str = "7e57000000000000000000000000000000000000000000000000000000000001";
+    let checks: &[&str] = match stage {
+        "design" => &[
+            "conventions",
+            "error_handling",
+            "logging",
+            "observability",
+            "data",
+        ],
+        "red" => &[
+            "acceptance",
+            "edge_cases",
+            "invalid_input",
+            "failure_paths",
+            "logs_traces",
+        ],
+        "green" => &["red_tests_pass", "design_followed"],
+        "refactor" => &["behaviour_kept"],
+        "verify" => &["build", "tests", "lint", "run", "logs", "traces", "data"],
+        "self_review" => &[
+            "error_handling",
+            "logging",
+            "traces",
+            "data",
+            "tests",
+            "docs",
+            "config",
+        ],
+        other => panic!("no desktop-coding stage {other}"),
+    };
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": format!("ran the project's command for {id}: ok")}))
+        .collect();
+    let mut r = receipt(match stage {
+        "design" => &["plan"],
+        "red" => &["test_report"],
+        "self_review" => &["summary", "test_report"],
+        _ => &[],
+    });
+    let obj = r.as_object_mut().expect("receipt object");
+    for key in ["tests_passed", "lint_passed", "review_approved"] {
+        obj.remove(key);
+    }
+    let mut coding = json!({"checks": checks});
+    match stage {
+        "red" => {
+            obj.insert("tests_passed".into(), json!(false));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["tests_written"] = json!(3);
+            coding["tests_failed"] = json!(3);
+            coding["fail_reason"] = json!("assertion");
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "green" | "refactor" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "verify" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("lint_passed".into(), json!(true));
+        }
+        "self_review" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("review_approved".into(), json!(true));
+        }
+        _ => {}
+    }
+    obj.insert("coding".into(), coding);
+    r
+}
+
+/// A v1 code task on the Desktop cycle: after plan, one `desktop-coding` child,
+/// walked to its end with its own receipts, then reported at fan-in; the root
+/// goes on through verify, sync and review to `complete`.
+async fn coding_child_case(c: &Client<'_>) {
+    let mut code_task = issue();
+    code_task["labels"] = json!([]);
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-issue-cycle", "issue": code_task}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut root = Cursor::from_start(&start);
+    assert_eq!(root.stage, "plan");
+    let (kind, spawn) = root.step(c, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let body = &spawn.body["decision"]["body"];
+    assert_eq!(body["stage_id"], "implement", "{body}");
+    let children = body["children"].as_array().expect("spawned children");
+    assert_eq!(children.len(), 1, "{body}");
+    let child = &children[0];
+    assert_eq!(child["workflow_id"], "desktop-coding", "{child}");
+    let mut cur = Cursor {
+        run_token: child["child_run_token"].clone(),
+        step_seq: child["directive"]["step_seq"]
+            .as_u64()
+            .expect("child sequence"),
+        stage: child["directive"]["stage_id"]
+            .as_str()
+            .expect("child stage")
+            .into(),
+    };
+    let stages = [
+        "design",
+        "red",
+        "green",
+        "refactor",
+        "verify",
+        "self_review",
+    ];
+    for (i, stage) in stages.iter().enumerate() {
+        assert_eq!(cur.stage, *stage, "desktop-coding child");
+        let (kind, r) = cur.step(c, coding_receipt(stage)).await;
+        let want = if i + 1 == stages.len() {
+            "complete"
+        } else {
+            "execute"
+        };
+        assert_eq!(kind, want, "after {stage}: {}", r.body);
+    }
+    let mut join = receipt(&[]);
+    join["child_summaries"] = json!([{
+        "child_run_id": child["child_run_id"],
+        "outcome": "completed",
+        "completion_proof": cur.run_token,
+    }]);
+    let (kind, r) = root.step(c, join).await;
+    assert_eq!(kind, "execute", "{}", r.body);
+    assert_eq!(root.stage, "verify");
+    assert_eq!(root.step(c, receipt(&["test_report"])).await.0, "execute");
+    past_sync(&mut root, c).await;
+    assert_eq!(root.stage, "review");
+    let (kind, end) = root.step(c, receipt(&["review"])).await;
+    assert_eq!(kind, "complete", "{}", end.body);
 }
 
 /// Start `workflow` as a v2 client that declares `capabilities`.
