@@ -102,6 +102,62 @@ impl Trusted {
     }
 }
 
+/// The payload of a signed envelope (`{schema, payload, signatures}`) whose
+/// signature over `domain` + payload is by a trusted key. `what` names the
+/// document in errors.
+pub(crate) fn open_envelope(
+    file: &[u8],
+    max: usize,
+    schema: &str,
+    domain: &[u8],
+    trusted: &TrustedKeys,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if file.len() > max {
+        return Err(format!("{what}: too large"));
+    }
+    let e: Envelope =
+        serde_json::from_slice(file).map_err(|_| format!("{what}: not a signed {what}"))?;
+    if e.schema != schema {
+        return Err(format!("{what}: unknown schema {:?}", e.schema));
+    }
+    let payload = b64d(&e.payload).ok_or(format!("{what}: the payload is not base64url"))?;
+    let message = [domain, &payload].concat();
+    let signed = e.signatures.iter().any(|s| {
+        let sig = b64d(&s.sig).and_then(|b| <[u8; 64]>::try_from(b).ok());
+        let Some(sig) = sig.map(|b| Signature::from_bytes(&b)) else {
+            return false;
+        };
+        trusted
+            .iter()
+            .any(|(id, k)| *id == s.key_id && k.verify_strict(&message, &sig).is_ok())
+    });
+    if !signed {
+        return Err(format!("{what}: not signed with a trusted key"));
+    }
+    Ok(payload)
+}
+
+/// Sign `payload` into an envelope, for tests and local stores.
+pub(crate) fn sign_envelope(
+    payload: &[u8],
+    schema: &str,
+    domain: &[u8],
+    key_id: &str,
+    key: &ed25519_dalek::SigningKey,
+) -> Vec<u8> {
+    use ed25519_dalek::Signer;
+    let sig = key.sign(&[domain, payload].concat());
+    let b64e = crate::util::b64e;
+    serde_json::json!({
+        "schema": schema,
+        "payload": b64e(payload),
+        "signatures": [{"key_id": key_id, "sig": b64e(&sig.to_bytes())}],
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// One path segment that cannot leave its folder.
 fn safe(s: &str) -> bool {
     !s.is_empty()
@@ -119,27 +175,14 @@ pub fn verify_index(
     target: &str,
     channel: &str,
 ) -> Result<Trusted, String> {
-    if file.len() > MAX_INDEX_BYTES {
-        return Err("index: too large".into());
-    }
-    let e: Envelope = serde_json::from_slice(file).map_err(|_| "index: not a signed index")?;
-    if e.schema != ENVELOPE_SCHEMA {
-        return Err(format!("index: unknown schema {:?}", e.schema));
-    }
-    let payload = b64d(&e.payload).ok_or("index: the payload is not base64url")?;
-    let message = [SIGNING_DOMAIN, &payload].concat();
-    let signed = e.signatures.iter().any(|s| {
-        let sig = b64d(&s.sig).and_then(|b| <[u8; 64]>::try_from(b).ok());
-        let Some(sig) = sig.map(|b| Signature::from_bytes(&b)) else {
-            return false;
-        };
-        trusted
-            .iter()
-            .any(|(id, k)| *id == s.key_id && k.verify_strict(&message, &sig).is_ok())
-    });
-    if !signed {
-        return Err("index: not signed with a trusted key".into());
-    }
+    let payload = open_envelope(
+        file,
+        MAX_INDEX_BYTES,
+        ENVELOPE_SCHEMA,
+        SIGNING_DOMAIN,
+        trusted,
+        "index",
+    )?;
     // Read `schema` first: a later one may have another shape.
     #[derive(Deserialize)]
     struct Head {

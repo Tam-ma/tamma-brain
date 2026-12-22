@@ -43,6 +43,7 @@ async fn main() -> ExitCode {
     let (state, audit_task) = AppState::new(cfg.settings);
     let maintenance = state.spawn_maintenance(Duration::from_secs(30));
     let cell_sync = cell_sync_every.and_then(|every| state.spawn_cell_sync(every));
+    let holds_poll = state.holds.spawn_poll();
     let app = build_router(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -61,6 +62,9 @@ async fn main() -> ExitCode {
     .await;
     maintenance.abort();
     if let Some(t) = cell_sync {
+        t.abort();
+    }
+    if let Some(t) = holds_poll {
         t.abort();
     }
     state.audit.shutdown();

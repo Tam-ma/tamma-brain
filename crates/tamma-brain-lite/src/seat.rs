@@ -25,6 +25,7 @@ use tamma_brain_core::{
         bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
         SeatClaims, SeatVerifier,
     },
+    flow_holds::TIER_LITE,
     limits::{AnomalyDetector, RateConfig, RateLimiter, Signal},
     run_events::{self, RunScopedEvent},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
@@ -578,6 +579,28 @@ impl<S: SeatStorage> SeatService<S> {
             }
             None => None,
         };
+        // A held flow starts nowhere: no other flow is chosen. Before any
+        // count; a replay above answers a start made before the hold.
+        if let Some(holds) = &packs.holds {
+            // The pack version a new run would start on, as the engine
+            // would pick it.
+            let pv = tamma_brain_core::engine::parse_protocol_version(
+                body.protocol_version.as_deref(),
+                None,
+            )?;
+            let version = packs
+                .engine
+                .registry()
+                .resolve_new_for_protocol(&ctx.tenant_id, &body.workflow_id, pv)
+                .ok()
+                .map(|(pack, _)| pack.version.clone());
+            // Only Lite's own holds: a Full flow held under the same id is
+            // another flow.
+            let reason = holds.refusal(TIER_LITE, &body.workflow_id, version.as_deref());
+            if let Some(reason) = reason {
+                return Err(CoreError::NotAvailable(reason.to_string()));
+            }
+        }
         // Optional daily cap (UTC day); 0 (the default) means none. Replays
         // above do not count.
         let started_today = self.daily_starts(now)?;

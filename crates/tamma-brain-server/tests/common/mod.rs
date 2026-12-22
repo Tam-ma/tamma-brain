@@ -61,6 +61,7 @@ pub struct Options {
     pub redis: Option<tamma_brain_redis::RedisStores>,
     /// GitHub App settings (unconfigured by default: its endpoints answer 503).
     pub github: tamma_brain_server::github::GitHubSettings,
+    pub holds: Arc<tamma_brain_server::holds::FlowHolds>,
     /// Read the wall clock instead of the controllable one. For tests against
     /// real cells, which refuse signatures older than their freshness window.
     pub live_clock: bool,
@@ -103,6 +104,7 @@ impl Default for Options {
             replica: None,
             redis: None,
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
+            holds: Arc::new(tamma_brain_server::holds::FlowHolds::off()),
             live_clock: false,
         }
     }
@@ -214,6 +216,7 @@ impl Harness {
             cells: opts.cells,
             readiness,
             github: opts.github,
+            holds: opts.holds,
         });
         let h = Self {
             router: build_router(state.clone()),

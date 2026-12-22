@@ -44,6 +44,9 @@ pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
 /// `GET`: the flow store index Lite has read and the pack versions new runs
 /// start on. Needs no sign-in and shows no flow content.
 pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
+/// `GET`: the channel's signed holds document, byte for byte, for the Full
+/// gateway to verify itself. No auth; 404 when the channel has none.
+pub const LITE_FLOWS_HOLDS_PATH: &str = "/v1/lite/flows/holds";
 /// Register a device on Tamma AI Lite whatever the seat's tier (a paid seat's
 /// device must be registered on Lite once before [`LITE_START_PATH`]). Same
 /// body and answer as `/v1/devices/register`.
@@ -1495,6 +1498,10 @@ pub enum ErrorCode {
     /// run. The run is unchanged and resumes after an upgrade. HTTP 503.
     #[serde(rename = "WORKFLOW.NEEDS_GATEWAY")]
     WorkflowNeedsGateway,
+    /// The flow is held back (being rewritten): new runs may not start on
+    /// it, and no other flow is chosen. Runs already going carry on. HTTP 409.
+    #[serde(rename = "WORKFLOW.NOT_AVAILABLE")]
+    WorkflowNotAvailable,
     /// The workflow needs a newer protocol than the client speaks (a v1
     /// client asking for a v2-only workflow). HTTP 426.
     #[serde(rename = "PROTOCOL.UPDATE_REQUIRED")]
