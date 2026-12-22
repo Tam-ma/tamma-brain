@@ -20,7 +20,9 @@ fn contract_in_process_single_instance() {
 /// delivery ends not_delivered on the push alone.
 #[test]
 fn contract_in_process_when_a_denied_push_ends_the_run() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    // Must start on the variant, not fall back to the sample with a merge.
+    fixture.keys.expected_pack = "sample@1.1.5".into();
     let mut pack: serde_json::Value =
         serde_json::from_str(tamma_brain_core::sample::V1_1_0).expect("sample");
     pack["version"] = "1.1.5".into();
