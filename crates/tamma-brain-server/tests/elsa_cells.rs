@@ -2938,6 +2938,7 @@ fn text_difference(want: &str, got: &str) -> String {
         .take_while(|(a, b)| a == b)
         .count();
     let shape = |t: &str| -> String {
+        let (bytes, lines) = (t.len(), t.lines().count());
         let t: String = t
             .chars()
             .take(120)
@@ -2947,11 +2948,7 @@ fn text_difference(want: &str, got: &str) -> String {
                 c => c,
             })
             .collect();
-        format!(
-            "{} bytes, {} lines, shape {t:?}",
-            t.len(),
-            t.lines().count()
-        )
+        format!("{bytes} bytes, {lines} lines, shape {t:?}")
     };
     let tail = |t: &str| {
         t.get(common..)
