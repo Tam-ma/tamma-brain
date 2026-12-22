@@ -16,6 +16,41 @@ fn contract_in_process_single_instance() {
     assert!(checks.len() >= 12, "{checks:?}");
 }
 
+/// A made-up flow with no merge after a denied push: the contract's denied
+/// delivery ends not_delivered on the push alone.
+#[test]
+fn contract_in_process_when_a_denied_push_ends_the_run() {
+    let fixture = Fixture::new();
+    let mut pack: serde_json::Value =
+        serde_json::from_str(tamma_brain_core::sample::V1_1_0).expect("sample");
+    pack["version"] = "1.1.5".into();
+    let send = pack["workflows"]
+        .as_array_mut()
+        .expect("workflows")
+        .iter_mut()
+        .find(|w| w["workflow_id"] == "sample-main")
+        .expect("sample-main")["stages"]
+        .as_array_mut()
+        .expect("stages")
+        .iter_mut()
+        .find(|s| s["stage_id"] == "send")
+        .expect("send");
+    send["on_denied"] = "complete".into();
+    fixture.publish(
+        2,
+        &[
+            ("sample@1.1.0", tamma_brain_core::sample::V1_1_0.to_string()),
+            ("sample@1.1.5", pack.to_string()),
+        ],
+    );
+    let t = InProcess::new(fixture, 1);
+    let checks = run_contract(&t, &t.fixture.keys);
+    assert!(
+        checks.contains(&"denied actions → not_delivered"),
+        "{checks:?}"
+    );
+}
+
 #[test]
 fn contract_in_process_across_many_instances() {
     // Every request lands on a different instance: nothing may depend on
