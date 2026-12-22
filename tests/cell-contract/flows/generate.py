@@ -147,3 +147,8 @@ write(catalog("split-work", 11, {"stages": [
     stage("parts", for_each={"from_stage": "list", "max": 2, "mode": "parallel", "on_error": "continue"},
           sub_flow={"workflow_id": "contract-part", "version": "1.0.0"})]},
     flows={"contract-part": "1.0.0"}))
+# Engine 13: a step with a stored prompt (tests/cell-contract/prompts/contract_role/), and the
+# brief of its own that ends the prompt. run.sh leaves it out of the store of an older cell.
+write(catalog("spike", 13, {"stages": [
+    stage("probe", prompt={"role": "contract_role", "action": "probe"},
+          brief="Input: the made-up issue. Output: one short note. Done when the note names the issue.")]}))

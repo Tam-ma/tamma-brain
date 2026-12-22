@@ -1921,23 +1921,21 @@ pub fn finalize_directive(
             hash_parts.push(reads_joined.as_bytes());
         }
     }
-    // A pack stage's prompt ends with the brief as the client gets it.
-    let with_prompt;
+    // A prompt's `step` part is the brief as the client gets it, watermark
+    // included, whoever made the prompt: a pack stage's (Lite) ends with it,
+    // and a cell's step part is set to it (engine 13). Both within bounds.
     let extras = match crate::stage_prompt::finish(prompt_head, &brief)? {
-        None => extras,
-        Some(prompt) => {
-            with_prompt = tamma_brain_protocol::StepExtras {
-                prompt: Some(Box::new(prompt)),
-                ..extras.clone()
-            };
-            &with_prompt
-        }
+        None => with_step_part(extras, &brief)?,
+        Some(prompt) => tamma_brain_protocol::StepExtras {
+            prompt: Some(Box::new(prompt)),
+            ..extras.clone()
+        },
     };
     // Hashed only when set, so steps without extras keep their hash.
     let extras_json = if extras.is_empty() {
         None
     } else {
-        Some(serde_json::to_vec(extras).map_err(|e| CoreError::Internal(e.to_string()))?)
+        Some(serde_json::to_vec(&extras).map_err(|e| CoreError::Internal(e.to_string()))?)
     };
     if let Some(json) = extras_json.as_deref() {
         hash_parts.push(b"\0extras\0");
@@ -1963,8 +1961,43 @@ pub fn finalize_directive(
         review_vote,
         labels: labels.map(<[String]>::to_vec),
         reads_stages: (!reads_stages.is_empty()).then(|| reads_stages.to_vec()),
-        extras: extras.clone(),
+        extras,
     })
+}
+
+/// `extras` with its prompt's `step` part (engine 13) set to `brief`, the
+/// brief the client gets, watermark included: the client fails a step
+/// whose step part is not its brief, byte for byte. Every directive takes
+/// this through [`finalize_directive`], so the hash covers the part as
+/// sent. A prompt without exactly one `step` part, or one past its bounds
+/// once the part holds the watermarked brief, is the cell's fault (`502`);
+/// the producer has already checked that the part it got equals the brief
+/// before the watermark. Neither names nor texts are logged.
+pub fn with_step_part(
+    extras: &tamma_brain_protocol::StepExtras,
+    brief: &str,
+) -> CoreResult<tamma_brain_protocol::StepExtras> {
+    use tamma_brain_protocol::PromptPart;
+    let mut extras = extras.clone();
+    let Some(prompt) = extras.prompt.as_deref_mut() else {
+        return Ok(extras);
+    };
+    let mut steps = prompt.parts.iter_mut().filter_map(|p| match p {
+        PromptPart::Step { text } => Some(text),
+        _ => None,
+    });
+    let (Some(text), None) = (steps.next(), steps.next()) else {
+        return Err(CoreError::CellUpstream(
+            "a step prompt without exactly one step part".into(),
+        ));
+    };
+    brief.clone_into(text);
+    if !prompt.is_valid() {
+        return Err(CoreError::CellUpstream(
+            "a step prompt past its bounds with the watermarked brief".into(),
+        ));
+    }
+    Ok(extras)
 }
 
 /// Authenticate child completion proofs submitted at fan-in. Each proof must

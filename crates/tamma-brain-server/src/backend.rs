@@ -1537,6 +1537,7 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
         && step.exact_calls.len() <= L::MAX_EXACT_CALLS
         && step.exact_calls.iter().all(call_in_bounds)
         && extras_in_bounds(&step.extras)
+        && step_part_is_brief(step)
         && step
             .extras
             .after_calls
@@ -1564,6 +1565,20 @@ fn validate_step(step: &InternalStep) -> CoreResult<()> {
     } else {
         Err(upstream("cell returned an out-of-bounds step"))
     }
+}
+
+/// Engine 13: the cell sends the stage's brief as the prompt's `step` part,
+/// exactly; the gateway then puts the watermarked brief in both
+/// ([`tamma_brain_core::engine::with_step_part`]). Anything else is the
+/// cell's fault (`502`).
+fn step_part_is_brief(step: &InternalStep) -> bool {
+    step.extras.prompt.as_deref().map_or(true, |p| {
+        let mut steps = p.parts.iter().filter_map(|part| match part {
+            tamma_brain_protocol::PromptPart::Step { text } => Some(text),
+            _ => None,
+        });
+        matches!((steps.next(), steps.next()), (Some(text), None) if *text == step.brief)
+    })
 }
 
 fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
