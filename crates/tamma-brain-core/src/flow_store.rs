@@ -53,6 +53,55 @@ pub struct FlowIndex {
 pub struct IndexedFlow {
     pub active: String,
     pub versions: BTreeMap<String, IndexedVersion>,
+    /// Settings per workflow of this pack, by workflow id. A workflow not
+    /// listed, or listed without a setting, has the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, IndexedWorkflow>,
+}
+
+/// One workflow's settings in the index: a JSON object, nothing else.
+/// Unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexedWorkflow {
+    /// `false`: no new run of it starts, on any version of the pack. Runs
+    /// already started go on. Must be a JSON boolean when present.
+    pub enabled: bool,
+}
+
+impl<'de> Deserialize<'de> for IndexedWorkflow {
+    /// Only from a map: a derived reader would also take a sequence
+    /// (`[]`, `[false]`), and so turn a workflow back on by default.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> serde::de::Visitor<'de> for Entry {
+            type Value = IndexedWorkflow;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of workflow settings")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut enabled = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "enabled" {
+                        if enabled.is_some() {
+                            return Err(serde::de::Error::duplicate_field("enabled"));
+                        }
+                        enabled = Some(map.next_value::<bool>()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(IndexedWorkflow {
+                    enabled: enabled.unwrap_or(true),
+                })
+            }
+        }
+        d.deserialize_map(Entry)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +275,14 @@ impl FlowIndex {
 }
 
 impl IndexedFlow {
+    /// The workflow ids this pack's entry turns off for new runs.
+    pub fn disabled_workflows(&self) -> impl Iterator<Item = &str> {
+        self.workflows
+            .iter()
+            .filter(|(_, w)| !w.enabled)
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Versions a new run may start on as far as the index says, best first:
     /// none newer than the active one, and each meeting `engine` and
     /// `gateway`. The caller takes the first that it can load.
@@ -345,6 +402,7 @@ pub fn build_store(
             .or_insert_with(|| IndexedFlow {
                 active: version.to_string(),
                 versions: BTreeMap::new(),
+                workflows: BTreeMap::new(),
             });
         if Version::parse(version) > Version::parse(&f.active) {
             f.active = version.to_string();
@@ -479,6 +537,65 @@ mod tests {
         let old = f.versions.get_mut("1.9.0").expect("v");
         old.requires = [("moon".to_string(), ">=1".to_string())].into();
         assert_eq!(f.candidates(3, "0.2.0"), [""; 0], "unknown requirement");
+    }
+
+    #[test]
+    fn a_workflow_is_enabled_unless_the_index_says_false() {
+        let entry = |extra: &str| -> Result<IndexedFlow, serde_json::Error> {
+            serde_json::from_str(&format!(
+                r#"{{"active": "1.0.0", "versions": {{}}{extra}}}"#
+            ))
+        };
+        let disabled =
+            |f: &IndexedFlow| -> Vec<String> { f.disabled_workflows().map(String::from).collect() };
+        let none: Vec<String> = Vec::new();
+        // No map, an empty entry, an explicit true: enabled.
+        let f = entry("").expect("no map");
+        assert_eq!(disabled(&f), none);
+        assert!(f.workflows.is_empty());
+        let f = entry(r#", "workflows": {"w": {}}"#).expect("no flag");
+        assert_eq!(disabled(&f), none);
+        let f = entry(r#", "workflows": {"w": {"enabled": true, "later": 1}}"#).expect("true");
+        assert_eq!(disabled(&f), none, "unknown fields are ignored");
+        let f = entry(r#", "workflows": {"w": {"enabled": false}, "v": {}}"#).expect("false");
+        assert_eq!(disabled(&f), ["w"]);
+        // Anything but a boolean refuses the whole index.
+        for bad in [r#""false""#, "0", "null", "[]"] {
+            entry(&format!(r#", "workflows": {{"w": {{"enabled": {bad}}}}}"#)).expect_err(bad);
+        }
+        entry(r#", "workflows": {"w": false}"#).expect_err("not an object");
+        // Each entry must be an object: a sequence must not stand in for
+        // one, and so turn a flag back on by default.
+        for bad in ["[]", "[false]", "null", r#""off""#, "0"] {
+            entry(&format!(r#", "workflows": {{"w": {bad}}}"#)).expect_err(bad);
+        }
+        // And the map itself must be an object.
+        for bad in ["[]", r#"[{"enabled": false}]"#, "null", r#""w""#, "1"] {
+            entry(&format!(r#", "workflows": {bad}"#)).expect_err(bad);
+        }
+        // An entry without the map serialises as before, so index hashes
+        // and fixtures do not change.
+        let f = entry("").expect("no map");
+        let back = serde_json::to_string(&f).expect("json");
+        assert!(!back.contains("workflows"), "{back}");
+    }
+
+    #[test]
+    fn a_disabled_workflow_in_a_signed_index_verifies_and_a_bad_flag_does_not() {
+        let mut i = index(1);
+        let a = i.flows.get_mut("a").expect("a");
+        a.workflows
+            .insert("w".into(), IndexedWorkflow { enabled: false });
+        let file = sign_index(&i, "now", &key(1));
+        let t = verify_index(&file, &keys(), "lite", "staging").expect("index");
+        let got: Vec<_> = t.index.flows["a"].disabled_workflows().collect();
+        assert_eq!(got, ["w"]);
+
+        let mut v = serde_json::to_value(&i).expect("json");
+        v["flows"]["a"]["workflows"]["w"]["enabled"] = serde_json::json!("no");
+        let payload = serde_json::to_vec(&v).expect("json");
+        let file = sign_envelope(&payload, ENVELOPE_SCHEMA, SIGNING_DOMAIN, "now", &key(1));
+        verify_index(&file, &keys(), "lite", "staging").expect_err("not a boolean");
     }
 
     #[test]

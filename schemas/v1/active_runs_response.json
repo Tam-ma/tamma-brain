@@ -33,6 +33,16 @@
         "workflow_version"
       ],
       "properties": {
+        "child_states": {
+          "description": "While a `sub_flow` stage runs its child: where that child stands, until it ends.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/ChildState"
+          }
+        },
         "children": {
           "description": "Unfinished child runs (`waiting_for: children`).",
           "type": "array",
@@ -163,6 +173,40 @@
         },
         "wait_id": {
           "type": "string"
+        }
+      }
+    },
+    "ChildRunState": {
+      "description": "Where an unfinished child of a `sub_flow` stage stands.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        },
+        {
+          "description": "Also when a flow the child started waits for a person.",
+          "type": "string",
+          "enum": [
+            "waiting_for_person"
+          ]
+        }
+      ]
+    },
+    "ChildState": {
+      "description": "One unfinished child of a `sub_flow` stage.",
+      "type": "object",
+      "required": [
+        "child_run_id",
+        "state"
+      ],
+      "properties": {
+        "child_run_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/ChildRunState"
         }
       }
     },

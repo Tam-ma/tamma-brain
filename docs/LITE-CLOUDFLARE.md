@@ -134,6 +134,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `next-step`, `respond`, `events`, `evaluate`, `orc/decide` | Lite if the body's `run_token` key id is 128–255, else Hetzner |
 | `start`, `devices/register` | Lite if the bearer's `seat_tier` is `free` (read, not verified), else Hetzner |
 | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite. The DPoP proof binds the path, so the choice is signed. No fallback: if Lite is down the caller gets `503 CELL.UNAVAILABLE` |
+| `GET lite/workflows/catalog` | Lite, whatever the tier, as `lite/workflows/start` (no body; the proof binds `GET` and the path). No fallback |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | `/v1/lite/flow-store/*` (the flow-store relay) | Not through the router: the Lite Worker has its own, more specific route for it (`wrangler.toml`), so a Lite rollback, which deletes only the router's route, never cuts the cells off. Were the router to see one: Lite alone, every status passed through, a query refused with `400`, `503` if Lite is unreachable |
@@ -275,6 +276,42 @@ each seat reads the store by itself.
 seat refuses those ids at start (`docs/FLOWS.md`, "Holding a flow back").
 `GET https://brain.tamma.dev/v1/lite/flows/holds` relays the signed file unchanged, for the
 Full gateway.
+
+**Turning a workflow off:** a pack's entry in the signed index may carry
+`"workflows": {"<workflow_id>": {"enabled": false}}`. New runs of that workflow, where
+they would pin that pack, are refused with `409 WORKFLOW.NOT_AVAILABLE` and the neutral
+message "This workflow is not available right now."; the same id in another pack is
+another flow. A missing map, workflow or flag means enabled; `enabled` must be a JSON
+boolean, or the whole index is refused and the seat keeps its last good one. Runs already
+going carry on, and a replayed start answers as before. Turning it back on is a newer
+index without the flag. Lite only; there is no pack-level flag.
+
+**The workflow catalog:** `GET /v1/lite/workflows/catalog` answers what a start from
+this client would pin, signed in and limited exactly as `POST /v1/lite/workflows/start`
+(seat bearer, Tamma AI, a DPoP proof bound to `GET` and the path), and negotiated from the
+same headers (`x-tamma-protocol-version`, `x-tamma-client-capabilities`; `426` below the
+client floor). No body:
+
+```json
+{"protocol_version": "v2", "pack_version": "reference@2.0.0",
+ "workflows": [{"id": "…", "title": "…", "workflow_version": "2.0.0", "tier": "lite",
+   "delivers_changes": true, "roles": ["planner", "developer"], "available": true}]}
+```
+
+Workflows are sorted by `id`. The catalog decides each workflow by the same check a start
+makes of it (`workflow_gate` in `seat.rs`). It leaves out what this client can never start:
+flows only a parent run starts, flows above the client's protocol (a v1 client gets an empty
+list), and flows needing a capability the client does not declare (`reads_stages`, here or
+in a child the flow can start). `delivers_changes` says a stage delivers the change (a
+start's answer says it too); `roles` are the stages' roles, each once, in stage order;
+`available: false` marks a workflow turned off as above or held for Lite, with the same
+neutral `unavailable_reason` for both ("This workflow is not available right now.", never
+the hold's reason). `pack_version` is the pack every listed workflow pins, left out when
+they pin more than one. Never steps, briefs, limits, gates or thresholds. A strong `ETag`
+(the body's SHA-256, so a new flag or hold changes it) comes with
+`cache-control: private, no-cache`; an `If-None-Match` of `*`, or a list of entity tags
+naming it (weakly compared), gets `304`. Without a readable index, or while new runs wait
+for a newer gateway, it is `503` with a retry, naming no pack.
 
 **The brain flow store relay.** Elsa cells read the brain flow store (bucket
 `tamma-flows-brain`, binding `BRAIN_FLOWS`, production only) through

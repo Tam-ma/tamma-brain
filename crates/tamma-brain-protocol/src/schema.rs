@@ -24,6 +24,10 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         ),
         ("start_run_request", schema_for!(v1::StartRunRequest)),
         ("start_run_response", schema_for!(v1::StartRunResponse)),
+        (
+            "workflow_catalog_response",
+            schema_for!(v1::WorkflowCatalogResponse),
+        ),
         ("next_step_request", schema_for!(v1::NextStepRequest)),
         ("next_step_response", schema_for!(v1::NextStepResponse)),
         ("respond_request", schema_for!(v1::RespondRequest)),

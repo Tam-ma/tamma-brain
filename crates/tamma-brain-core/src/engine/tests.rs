@@ -426,6 +426,7 @@ fn finish_child(e: &Engine, spawn: &SubWorkflowSpawn, pass: bool) -> ChildRunSum
         child_run_id: spawn.child_run_id.clone(),
         outcome,
         completion_proof: run.sealed,
+        summary_id: None,
     }
 }
 
@@ -1692,6 +1693,7 @@ fn long_running_parent_and_child_proofs_never_expire() {
             child_run_id: sp.child_run_id.clone(),
             outcome: ChildOutcome::Completed,
             completion_proof: r.sealed,
+            summary_id: None,
         }
     };
     // Child 1 finishes after 1 hour; child 2 finishes after 36 hours (past the
@@ -2854,4 +2856,43 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
     assert_ne!(none.directive_hash, timed.directive_hash);
     assert_eq!(timed.extras.timeout_ms, Some(1000));
     assert!(none.extras.is_empty());
+}
+
+#[test]
+fn a_start_says_whether_the_pinned_workflow_delivers_changes() {
+    let e = engine();
+    // v2: sample@1.1.1, whose flows end by delivering the change.
+    let (_, r) = start_with(&e, "sample-main", Some("v2"));
+    assert_eq!(r.pack_version, "sample@1.1.1");
+    assert_eq!(r.delivers_changes, Some(true));
+    // v1: sample@1.0.0, whose flows have no deliver stage.
+    let (_, r) = start_with(&e, "sample-main", None);
+    assert_eq!(r.pack_version, "sample@1.0.0");
+    assert_eq!(r.delivers_changes, Some(false));
+}
+
+#[test]
+fn a_workflow_lists_its_roles_once_in_stage_order() {
+    let p = crate::sample::latest().expect("pack");
+    let wf = &p.workflows["sample-quick"];
+    assert!(wf.delivers_changes());
+    assert_eq!(
+        wf.roles(),
+        [
+            tamma_brain_protocol::Role::Implementer,
+            tamma_brain_protocol::Role::Tester
+        ]
+    );
+    let old = crate::sample::v1_0_0().expect("pack");
+    assert!(!old.workflows["sample-main"].delivers_changes());
+}
+
+#[test]
+fn new_run_workflow_ids_are_those_of_the_active_pack() {
+    let reg = sample::registry(NOW).expect("registry");
+    let ids: Vec<_> = reg.new_run_workflow_ids("tenant-a").into_iter().collect();
+    let active = sample::latest().expect("pack");
+    let mut want: Vec<_> = active.workflows.keys().cloned().collect();
+    want.sort();
+    assert_eq!(ids, want);
 }

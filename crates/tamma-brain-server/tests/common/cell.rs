@@ -118,6 +118,8 @@ struct Inner {
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
     next_reply: Mutex<Option<InternalCellDecision>>,
+    /// `child_states` on every run `/workflows/active` reports.
+    active_child_states: Mutex<Option<Vec<tamma_brain_protocol::ChildState>>>,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
     /// How long every request takes, in milliseconds.
@@ -182,6 +184,7 @@ impl MockCell {
             fail_error: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
+            active_child_states: Mutex::new(None),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
         });
@@ -262,6 +265,11 @@ impl MockCell {
     /// The next `next-step` answers with `decision`.
     pub fn next_step_with(&self, decision: InternalCellDecision) {
         *self.inner.next_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// Every run `/workflows/active` reports carries `states`.
+    pub fn active_child_states(&self, states: Option<Vec<tamma_brain_protocol::ChildState>>) {
+        *self.inner.active_child_states.lock().expect("lock") = states;
     }
 
     /// The next `n` seat erases answer `503 {"error":"seat_busy"}`.
@@ -935,7 +943,10 @@ async fn next(
                         workflow_id: "desktop-coding".into(),
                         role: Role::Planner,
                         step: step("red", "write the failing tests"),
+                        inputs: None,
+                        reads_stages: None,
                     }],
+                    child_states: None,
                 },
             )
         }
@@ -959,6 +970,8 @@ async fn next(
                     workflow_id: "panel-reviewer".into(),
                     role: Role::Reviewer,
                     step: step("implement", "child review"),
+                    inputs: None,
+                    reads_stages: None,
                 });
             }
             let bm = advance_bookmark(inner, &id, "fan");
@@ -970,6 +983,7 @@ async fn next(
                     stage_id: "fan".into(),
                     await_all: true,
                     children,
+                    child_states: None,
                 },
             )
         }
@@ -1300,6 +1314,7 @@ async fn active(
                     .map(InternalCellDecision::AwaitHuman),
                 child_instance_ids: Some(vec![]),
                 children: None,
+                child_states: inner.active_child_states.lock().expect("lock").clone(),
                 round: u32::from(human),
                 bookmark_token: i.bookmark.clone(),
                 run_context: ctx,

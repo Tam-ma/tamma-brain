@@ -158,6 +158,13 @@
         },
         "outcome": {
           "$ref": "#/definitions/ChildOutcome"
+        },
+        "summary_id": {
+          "description": "A random id under which the client keeps what the child wrote; that text never leaves the computer.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

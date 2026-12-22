@@ -471,7 +471,13 @@
       "action_key": "push",
       "changed": true,
       "coding": {
-        "checks": "sample",
+        "checks": [
+          {
+            "id": "acceptance",
+            "status": "done",
+            "evidence": "sha256:abababababababababababababababababababababababababababababababab"
+          }
+        ],
         "tests_written": 2
       },
       "review_issues": [
@@ -498,6 +504,18 @@
     {
       "status": "succeeded",
       "documents": []
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "child_summaries": [
+        {
+          "child_run_id": "child-run-1",
+          "outcome": "completed",
+          "completion_proof": "v1.sample-proof",
+          "summary_id": "sum-1"
+        }
+      ]
     }
   ],
   "malformed_receipt_results": [
@@ -657,6 +675,7 @@
     {
       "kind": "complete",
       "body": {
+        "stage_id": "summarize",
         "document": {
           "kind": "summary",
           "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
@@ -743,6 +762,46 @@
       }
     },
     {
+      "kind": "spawn_sub_workflows",
+      "body": {
+        "stage_id": "run_child",
+        "await_all": true,
+        "children": [
+          {
+            "elsa_instance_id": "inst-child-2",
+            "bookmark_token": "bm-child-2",
+            "workflow_id": "sample-child",
+            "role": "developer",
+            "step": {
+              "stage_id": "plain",
+              "role": "planner",
+              "recommended_tier": "fast",
+              "brief": "A step with no optional fields.",
+              "acceptance_checks": [],
+              "exact_calls": [],
+              "max_retries": 0
+            },
+            "inputs": {
+              "target": "docs"
+            },
+            "reads_stages": [
+              "outline"
+            ]
+          }
+        ],
+        "child_states": [
+          {
+            "child_run_id": "inst-child-2",
+            "state": "running"
+          },
+          {
+            "child_run_id": "inst-child-3",
+            "state": "waiting_for_person"
+          }
+        ]
+      }
+    },
+    {
       "kind": "await_human",
       "body": {
         "wait_id": "wait-sample-1",
@@ -802,5 +861,91 @@
       "request_id": "req-sample",
       "origin": "connector"
     }
-  ]
+  ],
+  "active_runs": [
+    {
+      "run_id": "run-1",
+      "elsa_instance_id": "inst-parent-1",
+      "workflow_id": "sample-parent",
+      "workflow_version": "1.0.0",
+      "stage_id": "run_child",
+      "stage_label": "Sample step run_child",
+      "waiting_for": "children",
+      "child_instance_ids": [
+        "inst-child-2"
+      ],
+      "child_states": [
+        {
+          "child_run_id": "inst-child-2",
+          "state": "waiting_for_person"
+        }
+      ],
+      "round": 0,
+      "bookmark_token": "bm-parent-1",
+      "started_at_ms": 1800000000000,
+      "updated_at_ms": 1800000060000
+    }
+  ],
+  "lite": {
+    "description": "Tamma AI Lite answers: the workflow catalog (GET /v1/lite/workflows/catalog) and a start that says whether the flow delivers the change.",
+    "workflow_catalog": {
+      "protocol_version": "v2",
+      "pack_version": "sample@1.1.0",
+      "workflows": [
+        {
+          "id": "sample-check",
+          "title": "Sample flow sample-check",
+          "workflow_version": "1.1.0",
+          "tier": "lite",
+          "delivers_changes": false,
+          "roles": [
+            "implementer",
+            "tester"
+          ],
+          "available": true
+        },
+        {
+          "id": "sample-main",
+          "title": "Sample flow sample-main",
+          "workflow_version": "1.1.0",
+          "tier": "lite",
+          "delivers_changes": true,
+          "roles": [
+            "planner",
+            "implementer",
+            "tester",
+            "reviewer"
+          ],
+          "available": false,
+          "unavailable_reason": "This workflow is not available right now."
+        }
+      ]
+    },
+    "start_run_response": {
+      "protocol_version": "v2",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "pack_version": "sample@1.1.0",
+      "workflow_version": "1.1.0",
+      "run_token": "v1.sample-token",
+      "directive": {
+        "step_id": "step-1",
+        "step_seq": 1,
+        "stage_id": "outline",
+        "pack_version": "sample@1.1.0",
+        "workflow_version": "1.1.0",
+        "role": "planner",
+        "recommended_tier": "balanced",
+        "compiled_brief": "Sample brief.",
+        "acceptance_checks": [
+          "Sample check"
+        ],
+        "exact_calls": [],
+        "max_retries": 2,
+        "directive_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "expires_at_ms": 1800005400000,
+        "watermark_id": "wm-1"
+      },
+      "delivers_changes": true
+    }
+  }
 }

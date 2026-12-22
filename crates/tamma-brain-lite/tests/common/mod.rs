@@ -17,7 +17,7 @@ use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     auth::{client, key_thumbprint, Confirmation, SeatClaims},
-    flow_store::build_store,
+    flow_store::{build_store, sign_index, FlowIndex, INDEX_FILE},
     semver::Version,
     util::{b64e, sha256},
     CoreError,
@@ -31,6 +31,7 @@ use tamma_brain_lite::{
 use tamma_brain_protocol::{
     CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES,
     CLIENT_CAPABILITIES_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER, LITE_START_PATH,
+    LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION_HEADER,
 };
 
 pub const ISSUER: &str = "tamma-desktop-id";
@@ -129,6 +130,17 @@ impl Fixture {
     /// Replace the store's index with one that lists `packs`, `(tag, pack
     /// JSON)`. The newest version is the active one.
     pub fn publish(&self, seq: u64, packs: &[(&str, String)]) {
+        self.publish_with(seq, packs, |_| {});
+    }
+
+    /// [`Self::publish`], with `edit` applied to the index before it is
+    /// signed.
+    pub fn publish_with(
+        &self,
+        seq: u64,
+        packs: &[(&str, String)],
+        edit: impl FnOnce(&mut FlowIndex),
+    ) {
         let flows: Vec<_> = packs
             .iter()
             .map(|(tag, json)| {
@@ -136,7 +148,16 @@ impl Fixture {
                 (id, version, json.as_bytes(), requires(json))
             })
             .collect();
-        let files = build_store("lite", CHANNEL, seq, &flows, KEY_ID, &self.flow_signer);
+        let mut files = build_store("lite", CHANNEL, seq, &flows, KEY_ID, &self.flow_signer);
+        let envelope: Value = serde_json::from_slice(&files[INDEX_FILE]).expect("envelope");
+        let payload = envelope["payload"].as_str().expect("payload");
+        let payload = tamma_brain_core::util::b64d(payload).expect("base64");
+        let mut index: FlowIndex = serde_json::from_slice(&payload).expect("index");
+        edit(&mut index);
+        files.insert(
+            INDEX_FILE.into(),
+            sign_index(&index, KEY_ID, &self.flow_signer),
+        );
         let files = files
             .into_iter()
             .map(|(path, bytes)| (format!("{CHANNEL}/{path}"), bytes));
@@ -580,6 +601,52 @@ impl<'a> Seat<'a> {
             ],
             body: serde_json::to_vec(body).expect("json"),
         }
+    }
+
+    /// `GET` [`LITE_WORKFLOW_CATALOG_PATH`] as a current client sends it, at
+    /// `protocol` (no header for `None`), with an `If-None-Match` if given.
+    pub fn catalog_request(
+        &self,
+        protocol: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> LiteRequest {
+        let path = LITE_WORKFLOW_CATALOG_PATH;
+        let proof = client::dpop_proof(
+            &self.device,
+            &self.device_id,
+            "GET",
+            path,
+            &self.bearer,
+            self.t.now(),
+        );
+        let mut headers = vec![
+            (
+                "authorization".to_string(),
+                format!("Bearer {}", self.bearer),
+            ),
+            (DPOP_HEADER.to_string(), proof),
+            (
+                CLIENT_CAPABILITIES_HEADER.to_string(),
+                format!("{CAPABILITY_OPTIONAL_MAX_TURNS},{CAPABILITY_READS_STAGES}"),
+            ),
+        ];
+        if let Some(p) = protocol {
+            headers.push((PROTOCOL_VERSION_HEADER.to_string(), p.to_string()));
+        }
+        if let Some(e) = if_none_match {
+            headers.push(("if-none-match".to_string(), e.to_string()));
+        }
+        LiteRequest {
+            method: "GET".into(),
+            path: path.into(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
+    /// The catalog at protocol v2.
+    pub fn catalog(&self) -> Resp {
+        to_resp(self.t.send(self.catalog_request(Some("v2"), None)))
     }
 
     /// POST with a fresh proof; waits out short rate limits.

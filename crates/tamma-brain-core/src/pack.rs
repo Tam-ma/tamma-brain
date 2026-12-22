@@ -372,6 +372,22 @@ impl CompiledWorkflow {
         protocol_version >= self.min_protocol
     }
 
+    /// Whether a stage delivers the change (push, pull request, merge).
+    pub fn delivers_changes(&self) -> bool {
+        self.stages.iter().any(|s| s.kind == StageKind::Deliver)
+    }
+
+    /// The roles its stages run as, each once, in stage order.
+    pub fn roles(&self) -> Vec<Role> {
+        let mut out: Vec<Role> = Vec::new();
+        for s in &self.stages {
+            if !out.contains(&s.role) {
+                out.push(s.role);
+            }
+        }
+        out
+    }
+
     /// Whether some stage reads a stage that comes later in the list.
     pub fn has_forward_reads(&self) -> bool {
         (0..self.stages.len()).any(|i| self.read_before_it_runs(i))
@@ -1260,6 +1276,22 @@ impl PlaybookRegistry {
             .iter()
             .find(|e| e.state == PackState::Active)
             .map(|e| e.pack.clone())
+    }
+
+    /// The workflow ids a new run by `tenant` may name: those of the active
+    /// packs, and of the canary packs `tenant` is in. Each still resolves
+    /// with [`Self::resolve_new_for_protocol`].
+    pub fn new_run_workflow_ids(&self, tenant: &str) -> BTreeSet<String> {
+        let st = self.state.load();
+        st.entries
+            .iter()
+            .filter(|e| match e.state {
+                PackState::Active => true,
+                PackState::Canary => e.canary_tenants.contains(tenant),
+                _ => false,
+            })
+            .flat_map(|e| e.pack.workflows.keys().cloned())
+            .collect()
     }
 
     /// Workflow for a *new* run by `tenant` (defaults to protocol v2 resolution).

@@ -249,7 +249,14 @@ impl Seen {
                 self.doc(&b.regression_test);
             }
             D::Halt(h) => self.add("halt_code", &h.code),
-            D::SpawnSubWorkflows { children, .. } => {
+            D::SpawnSubWorkflows {
+                children,
+                child_states,
+                ..
+            } => {
+                for c in child_states.iter().flatten() {
+                    self.add("child_state", &c.state);
+                }
                 for c in children {
                     self.add("role", &c.role);
                     self.step(&c.step);
@@ -285,9 +292,10 @@ fn every_decision_and_run_context_round_trips_unchanged() {
 #[test]
 fn every_enum_value_a_cell_sends_has_an_example() {
     use tamma_brain_protocol::{
-        internal::{InternalAwaitHuman, InternalCellDecision},
-        CheckSource, DocumentKind, HaltCode, HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier,
-        ProjectProbeKind, Role, RunContext, RunOrigin, StepApprovalMode, StepKind,
+        internal::{InternalActiveRun, InternalAwaitHuman, InternalCellDecision},
+        CheckSource, ChildRunState, DocumentKind, HaltCode, HumanWaitKind, HygieneOp,
+        ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext, RunOrigin,
+        StepApprovalMode, StepKind,
     };
     let f = fixture();
     let mut seen = Seen::default();
@@ -307,7 +315,13 @@ fn every_enum_value_a_cell_sends_has_an_example() {
     for c in items(&f, "run_contexts") {
         seen.add("run_origin", &parse::<RunContext>(c).origin);
     }
-    let want: [(&str, BTreeSet<String>); 14] = [
+    for r in items(&f, "active_runs") {
+        let r: InternalActiveRun = parse(r);
+        for c in r.child_states.iter().flatten() {
+            seen.add("child_state", &c.state);
+        }
+    }
+    let want: [(&str, BTreeSet<String>); 15] = [
         ("role", enum_values::<Role>()),
         ("tier", enum_values::<ModelTier>()),
         ("step_kind", enum_values::<StepKind>()),
@@ -321,6 +335,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("document_kind", enum_values::<DocumentKind>()),
         ("run_origin", enum_values::<RunOrigin>()),
         ("decision", enum_values::<InternalCellDecision>()),
+        ("child_state", enum_values::<ChildRunState>()),
         (
             "call_type",
             ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
@@ -338,4 +353,62 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         let missing: Vec<_> = all.difference(&got).collect();
         assert!(missing.is_empty(), "{ty} without an example: {missing:?}");
     }
+}
+
+#[test]
+fn active_runs_round_trip_unchanged() {
+    let f = fixture();
+    for (i, r) in items(&f, "active_runs").iter().enumerate() {
+        round_trips::<tamma_brain_protocol::internal::InternalActiveRun>(
+            &format!("active_runs[{i}]"),
+            r,
+        );
+    }
+}
+
+/// `child_states` is a closed set: a state the gateway does not know
+/// refuses the whole answer, on a spawn and on an active run.
+#[test]
+fn an_unknown_child_state_does_not_parse() {
+    use tamma_brain_protocol::internal::{InternalActiveRun, InternalCellDecision};
+    let f = fixture();
+    let spawn = items(&f, "decisions")
+        .iter()
+        .find(|d| d["body"].get("child_states").is_some())
+        .expect("a sub_flow spawn");
+    let mut bad = spawn.clone();
+    bad["body"]["child_states"][0]["state"] = Value::from("paused");
+    assert!(serde_json::from_value::<InternalCellDecision>(bad).is_err());
+    let mut bad = items(&f, "active_runs")[0].clone();
+    bad["child_states"][0]["state"] = Value::from("Running");
+    assert!(serde_json::from_value::<InternalActiveRun>(bad).is_err());
+}
+
+#[test]
+fn every_complete_names_its_stage() {
+    let f = fixture();
+    for d in items(&f, "decisions")
+        .iter()
+        .filter(|d| d["kind"] == "complete")
+    {
+        assert!(d["body"]["stage_id"].is_string(), "{d}");
+    }
+}
+
+/// Tamma AI Lite's answers: the workflow catalog and a start that says
+/// whether its flow delivers the change.
+#[test]
+fn lite_answers_round_trip_unchanged() {
+    use tamma_brain_protocol::{StartRunResponse, WorkflowCatalogResponse};
+    let f = fixture();
+    let catalog = &f["lite"]["workflow_catalog"];
+    round_trips::<WorkflowCatalogResponse>("lite.workflow_catalog", catalog);
+    let entries = items(catalog, "workflows");
+    assert!(entries.iter().any(|w| w["available"] == true));
+    assert!(entries
+        .iter()
+        .any(|w| w["available"] == false && w["unavailable_reason"].is_string()));
+    let start = &f["lite"]["start_run_response"];
+    round_trips::<StartRunResponse>("lite.start_run_response", start);
+    assert!(start["delivers_changes"].is_boolean());
 }

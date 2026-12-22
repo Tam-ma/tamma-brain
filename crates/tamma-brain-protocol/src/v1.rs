@@ -8,6 +8,8 @@
 //! - All identifiers are opaque strings; `run_token` is an encrypted blob the
 //!   client must echo back verbatim.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,12 @@ pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
 /// seat with Tamma AI enabled (free and above); later calls of the run go to
 /// Lite by its run token. Same body and answer as `/v1/workflows/start`.
 pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
+/// `GET`: the workflows this client may start on Tamma AI Lite
+/// ([`WorkflowCatalogResponse`]). Authenticated as [`LITE_START_PATH`] (seat
+/// bearer, Tamma AI, a DPoP proof bound to `GET` and this path) and negotiated
+/// from the same headers: `x-tamma-protocol-version` and
+/// `x-tamma-client-capabilities`. Strong `ETag`; `If-None-Match` gives `304`.
+pub const LITE_WORKFLOW_CATALOG_PATH: &str = "/v1/lite/workflows/catalog";
 /// `GET`: the flow store index Lite has read and the pack versions new runs
 /// start on. Needs no sign-in and shows no flow content.
 pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
@@ -581,6 +589,63 @@ pub struct StartRunResponse {
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// Whether the pinned workflow version has a stage that delivers the
+    /// change (push, pull request, merge). Set by Tamma AI Lite; the Full
+    /// gateway leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivers_changes: Option<bool>,
+}
+
+/// Which engine serves a workflow in a [`WorkflowCatalogResponse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowTier {
+    Lite,
+    Full,
+}
+
+/// `GET` [`LITE_WORKFLOW_CATALOG_PATH`]: what this client may start. It names
+/// workflows and what they do in outline, never their steps, briefs, limits,
+/// gates or thresholds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowCatalogResponse {
+    /// The protocol negotiated for this request.
+    pub protocol_version: String,
+    /// The pack version (`pack_id@version`) a new run from this client pins,
+    /// as a start resolves it. Every listed workflow pins to it. Left out when
+    /// nothing is listed, or when the listed workflows pin to more than one
+    /// pack (each workflow then pins to its own pack's active version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_version: Option<String>,
+    /// Sorted by `id`. Only workflows a start from this client would pin
+    /// and could ever run: none a parent run alone starts, none above its
+    /// protocol, none that needs a capability the client does not declare
+    /// (such as `reads_stages`). A start of a workflow left out is refused
+    /// as it would be without the catalog.
+    pub workflows: Vec<WorkflowCatalogEntry>,
+}
+
+/// One workflow in a [`WorkflowCatalogResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowCatalogEntry {
+    /// The `workflow_id` to start.
+    pub id: String,
+    pub title: String,
+    /// The workflow version a start pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_version: Option<String>,
+    pub tier: WorkflowTier,
+    /// Whether a stage of it delivers the change (push, pull request, merge).
+    pub delivers_changes: bool,
+    /// The roles its stages run as, each once, in stage order.
+    pub roles: Vec<Role>,
+    /// Whether a start would be accepted now. `false`: it is turned off or
+    /// held for now, and a start answers `WORKFLOW.NOT_AVAILABLE`.
+    pub available: bool,
+    /// Why it is not available, in the same neutral words whether it is
+    /// turned off or held; left out when it is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 /// A single, disposable, task-specific work order.
@@ -1155,6 +1220,26 @@ pub struct ChildRunSummary {
     pub child_run_id: String,
     pub outcome: ChildOutcome,
     pub completion_proof: String,
+    /// A random id under which the client keeps what the child wrote; that
+    /// text never leaves the computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_id: Option<String>,
+}
+
+/// Where an unfinished child of a `sub_flow` stage stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildRunState {
+    Running,
+    /// Also when a flow the child started waits for a person.
+    WaitingForPerson,
+}
+
+/// One unfinished child of a `sub_flow` stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChildState {
+    pub child_run_id: String,
+    pub state: ChildRunState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1442,6 +1527,10 @@ pub struct ActiveRun {
     /// Unfinished child runs (`waiting_for: children`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ActiveRun>,
+    /// While a `sub_flow` stage runs its child: where that child stands,
+    /// until it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_states: Option<Vec<ChildState>>,
     /// Question rounds so far (`desktop-requirements`); 0 otherwise.
     #[serde(default)]
     pub round: u32,
@@ -1475,6 +1564,10 @@ pub struct SpawnSubWorkflows {
     /// Whether every child must finish before fan-in.
     pub await_all: bool,
     pub children: Vec<SubWorkflowSpawn>,
+    /// Of a `sub_flow`: every unfinished child. `children` then holds only
+    /// those at a step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_states: Option<Vec<ChildState>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1486,6 +1579,14 @@ pub struct SubWorkflowSpawn {
     pub role: Role,
     pub depth: u8,
     pub directive: StepDirective,
+    /// Of a `sub_flow`: the child's inputs, fixed text from the parent's
+    /// flow file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<BTreeMap<String, String>>,
+    /// Of a `sub_flow`: earlier stages of the parent whose outputs the
+    /// client hands to the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_stages: Option<Vec<String>>,
 }
 
 /// Explicit terminal outcome of a completed workflow run.
@@ -1961,11 +2062,13 @@ pub mod admin {
 /// its own `CELL_POOL`. Elsa instance ids and bookmark tokens are returned
 /// to the gateway only, which seals them inside the encrypted `run_token`.
 pub mod internal {
+    use std::collections::BTreeMap;
+
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
     use super::{
-        AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, DocumentSummary,
+        AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ChildState, DocumentSummary,
         EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind, IssueContext,
         ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier, StepReceipt, WaitOption,
         WaitQuestion,
@@ -2137,6 +2240,14 @@ pub mod internal {
         pub workflow_id: String,
         pub role: Role,
         pub step: InternalStep,
+        /// Of a `sub_flow`: the child's inputs, fixed text from the parent's
+        /// flow file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inputs: Option<BTreeMap<String, String>>,
+        /// Of a `sub_flow`: earlier stages of the parent whose outputs the
+        /// client hands to the child.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reads_stages: Option<Vec<String>>,
     }
 
     fn is_false(b: &bool) -> bool {
@@ -2217,6 +2328,11 @@ pub mod internal {
             stage_id: String,
             await_all: bool,
             children: Vec<InternalChildSpawn>,
+            /// Of a `sub_flow`: every unfinished child, by its
+            /// `elsa_instance_id`. `children` then holds only those at a
+            /// step.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            child_states: Option<Vec<ChildState>>,
         },
         AwaitHuman(InternalAwaitHuman),
     }
@@ -2291,6 +2407,10 @@ pub mod internal {
         pub child_instance_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub children: Option<Vec<InternalActiveRun>>,
+        /// While a `sub_flow` stage runs its child: where that child stands,
+        /// by its `elsa_instance_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub child_states: Option<Vec<ChildState>>,
         #[serde(default)]
         pub round: u32,
         pub bookmark_token: String,
