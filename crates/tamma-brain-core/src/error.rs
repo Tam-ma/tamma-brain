@@ -65,6 +65,11 @@ pub enum CoreError {
     PoolMismatch,
     #[error("workflow unsupported in this pool")]
     UnsupportedInPool,
+    /// The cell refused the start with `422 client_update_required`: the
+    /// flow, or a child flow it pins, uses `for_each`, which the client did
+    /// not declare (Tamma #799). The message starts with the cell's code.
+    #[error("client_update_required: this workflow needs a client that declares for_each; update the client")]
+    CellClientUpdateRequired,
     #[error("workflow cell unavailable")]
     CellUnavailable { retry_after_ms: u64 },
     #[error("workflow cell returned an invalid response")]
@@ -122,6 +127,7 @@ impl CoreError {
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
             CoreError::UnsupportedInPool => ErrorCode::CellUnsupportedInPool,
+            CoreError::CellClientUpdateRequired => ErrorCode::ProtocolUpdateRequired,
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
             CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
             CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
@@ -151,7 +157,7 @@ impl CoreError {
             | CoreError::Conflict(_)
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
-            CoreError::UnsupportedInPool => 422,
+            CoreError::UnsupportedInPool | CoreError::CellClientUpdateRequired => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => 502,
             CoreError::CellUnavailable { .. } | CoreError::NeedsGateway { .. } => 503,

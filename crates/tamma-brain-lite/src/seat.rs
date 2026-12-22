@@ -84,7 +84,12 @@ enum RevokeCaller {
     Seat(AuthContext),
 }
 
+/// A client body as `T`. A body that names an object key twice, at any
+/// depth, is refused (`duplicate_key`): a map or `Value` would keep the last
+/// one silently.
 fn parse<T: DeserializeOwned>(body: &[u8]) -> CoreResult<T> {
+    tamma_brain_protocol::refuse_duplicate_keys(body)
+        .map_err(|m| CoreError::BadRequest(format!("invalid JSON body: {m}")))?;
     serde_json::from_slice(body)
         .map_err(|e| CoreError::BadRequest(format!("invalid JSON body: {e}")))
 }

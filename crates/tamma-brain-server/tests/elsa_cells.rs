@@ -4205,6 +4205,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
         "poll_interval_ms",
         "retry_policy",
         "approval_policy",
+        "for_each",
     ] {
         assert_eq!(body[key], step_json[key], "{key}");
     }
@@ -4230,6 +4231,7 @@ async fn elsa_cell_step_without_extras_carries_none() {
         "poll_interval_ms",
         "retry_policy",
         "approval_policy",
+        "for_each",
     ] {
         assert!(!body.contains_key(key), "{key}");
     }
@@ -4567,11 +4569,25 @@ async fn sub_flow_child_fields_reach_the_client() {
     let got = &body["children"][0];
     assert_eq!(got["inputs"], child["inputs"]);
     assert_eq!(got["reads_stages"], child["reads_stages"]);
-    // The child at a step is named by its run id; one the answer does not
-    // start (the cell's own instance id) cannot be, and is left out.
+    // Every child is named by the run id the client gets for it: the one
+    // at a step by its token's, the other by the same derivation.
+    let run_id: uuid::Uuid = start.body["run_id"]
+        .as_str()
+        .expect("run_id")
+        .parse()
+        .expect("uuid");
+    let tokens = t.h.state.engine.tokens();
+    assert_eq!(
+        got["child_run_id"],
+        json!(tokens.child_run_id(&run_id, "inst-child-2").to_string())
+    );
     assert_eq!(
         body["child_states"],
-        json!([{"child_run_id": got["child_run_id"], "state": "running"}])
+        json!([
+            {"child_run_id": got["child_run_id"], "state": "running"},
+            {"child_run_id": tokens.child_run_id(&run_id, "inst-child-3").to_string(),
+             "state": "waiting_for_person"},
+        ])
     );
     assert!(!String::from_utf8_lossy(&next.raw).contains("inst-"));
 
@@ -4730,27 +4746,87 @@ async fn sub_flow_fields_out_of_bounds_are_refused() {
 }
 
 /// `/v1/workflows/active` never shows a cell's instance ids: its
-/// `child_states` name children by them, so they are left out there.
+/// `child_states` and child entries name each child by the run id the
+/// client got for it on the spawn answer, a grandchild by the same
+/// derivation from its parent's.
 #[tokio::test]
-async fn active_runs_never_show_child_instance_ids() {
-    let f = contract_fixture();
+async fn active_runs_name_children_by_their_client_run_ids() {
+    use tamma_brain_protocol::internal::InternalActiveRun;
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-sa", "seat-sa", CellPool::Desktop)
             .await;
-    let start = owner.start_v2("single-issue-cycle").await;
+    let start = owner.start_v2("subflow-parent").await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
-    let states: Vec<tamma_brain_protocol::ChildState> =
-        serde_json::from_value(f["active_runs"][0]["child_states"].clone()).expect("states");
-    t.desktop[0].active_child_states(Some(states));
+    let mut cur = Cursor::from_start(&start);
+    let (kind, spawn) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let child_id = spawn.body["decision"]["body"]["children"][0]["child_run_id"].clone();
+    let tokens = t.h.state.engine.tokens();
+    let child_token = tokens
+        .open_unchecked_expiry(
+            spawn.body["decision"]["body"]["children"][0]["child_run_token"]
+                .as_str()
+                .expect("token"),
+        )
+        .expect("child token");
+    let instance = child_token.cell.expect("cursor").elsa_instance_id;
+
+    t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState {
+        child_run_id: instance.clone(),
+        state: tamma_brain_protocol::ChildRunState::WaitingForPerson,
+    }]));
+    let entry = |run_id: &str, instance: &str, children: Option<Vec<InternalActiveRun>>| {
+        InternalActiveRun {
+            run_id: run_id.into(),
+            elsa_instance_id: instance.into(),
+            workflow_id: "desktop-coding".into(),
+            workflow_version: "2.3.0".into(),
+            stage_id: "red".into(),
+            stage_label: "Red".into(),
+            waiting_for: "step".into(),
+            decision: None,
+            child_instance_ids: None,
+            children,
+            child_states: None,
+            round: 0,
+            bookmark_token: "bm".into(),
+            run_context: None,
+            started_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    };
+    let root_run_id = start.body["run_id"].as_str().expect("run_id");
+    let grandchild = entry(root_run_id, "inst-grand-1", None);
+    t.desktop[0].active_children(Some(vec![entry(
+        root_run_id,
+        &instance,
+        Some(vec![grandchild]),
+    )]));
     let r = owner.post("/v1/workflows/active", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let runs = r.body["runs"].as_array().expect("runs");
-    assert!(!runs.is_empty(), "{}", r.body);
-    for run in runs {
-        assert!(run.get("child_states").is_none(), "{run}");
-    }
-    assert!(!String::from_utf8_lossy(&r.raw).contains("inst-child"));
+    let run = r.body["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|run| run["run_id"] == start.body["run_id"])
+        .expect("the parent run")
+        .clone();
+    assert_eq!(
+        run["child_states"],
+        json!([{"child_run_id": child_id, "state": "waiting_for_person"}])
+    );
+    assert_eq!(run["children"][0]["run_id"], child_id);
+    let child_uuid: uuid::Uuid = child_id.as_str().expect("id").parse().expect("uuid");
+    assert_eq!(
+        run["children"][0]["children"][0]["run_id"],
+        json!(tokens.child_run_id(&child_uuid, "inst-grand-1").to_string())
+    );
+    let raw = String::from_utf8_lossy(&r.raw);
+    assert!(
+        !raw.contains(&instance) && !raw.contains("inst-grand"),
+        "{raw}"
+    );
 }
 
 /// A fan-in may carry each child's `summary_id`: the gateway accepts it.
@@ -4797,4 +4873,587 @@ async fn a_fan_in_with_summary_ids_is_accepted() {
         fan_in.status,
         fan_in.body
     );
+}
+
+fn uuid_of(v: &Value) -> uuid::Uuid {
+    v.as_str().expect("id").parse().expect("uuid")
+}
+
+/// The child of a spawn answer: its run id and a cursor for its token.
+fn child_of(spawn: &Resp) -> (Value, Cursor) {
+    let ch = spawn.body["decision"]["body"]["children"][0].clone();
+    let cur = Cursor {
+        run_token: ch["child_run_token"].clone(),
+        step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: ch["directive"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .to_string(),
+    };
+    (ch["child_run_id"].clone(), cur)
+}
+
+async fn fan_in(owner: &Client<'_>, parent: &Cursor, child_id: &Value, proof: &Value) -> Resp {
+    let mut r = receipt(&[]);
+    r["child_summaries"] = json!([{
+        "child_run_id": child_id,
+        "outcome": "completed",
+        "completion_proof": proof,
+    }]);
+    owner
+        .next(&parent.run_token, parent.step_seq, &parent.stage, r)
+        .await
+}
+
+/// Tamma #798: asking again where a `sub_flow` parent is (respond with
+/// `resume_state`) answers its spawn again. The child keeps its run id, so
+/// its completion still counts at fan-in on the parent's newest token, and
+/// a child that waits for a person (no child at a step) keeps it too.
+#[tokio::test]
+async fn a_sub_flow_reask_keeps_the_child_id_through_completion() {
+    for waiting in [false, true] {
+        let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+        let owner =
+            t.h.client_on("tenant-ra", "seat-ra", CellPool::Desktop)
+                .await;
+        let start = owner.start_v2("subflow-parent").await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let mut parent = Cursor::from_start(&start);
+        let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+        let (child_id, mut child) = child_of(&spawn);
+        // Derived from the parent's run id and the child's instance.
+        let instance =
+            t.h.state
+                .engine
+                .tokens()
+                .open_unchecked_expiry(child.run_token.as_str().expect("token"))
+                .expect("child")
+                .cell
+                .expect("cursor")
+                .elsa_instance_id;
+        assert_eq!(
+            uuid_of(&child_id),
+            t.h.state
+                .engine
+                .tokens()
+                .child_run_id(&uuid_of(&start.body["run_id"]), &instance)
+        );
+
+        t.desktop[0].reask_child_waiting(waiting);
+        let again = owner
+            .respond(json!({"run_token": parent.run_token, "resume_state": "suspended"}))
+            .await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        let body = &again.body["decision"]["body"];
+        let state = if waiting {
+            "waiting_for_person"
+        } else {
+            "running"
+        };
+        assert_eq!(
+            body["child_states"],
+            json!([{"child_run_id": child_id, "state": state}])
+        );
+        if waiting {
+            assert_eq!(body["children"], json!([]));
+        } else {
+            assert_eq!(body["children"][0]["child_run_id"], child_id);
+            child = child_of(&again).1;
+        }
+        parent.apply(&again);
+        t.desktop[0].reask_child_waiting(false);
+
+        let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
+        assert_eq!(kind, "complete", "{}", done.body);
+        let joined = fan_in(&owner, &parent, &child_id, &done.body["run_token"]).await;
+        assert_eq!(
+            joined.status,
+            StatusCode::OK,
+            "waiting={waiting}: {}",
+            joined.body
+        );
+        assert_eq!(
+            joined.body["decision"]["kind"], "complete",
+            "{}",
+            joined.body
+        );
+    }
+}
+
+/// A parent token from before children were mapped to their instances
+/// (random child ids, no map) keeps its children's ids when asked again,
+/// and the re-asked token then carries the map.
+#[tokio::test]
+async fn a_reask_of_an_old_token_keeps_its_random_child_ids() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ro", "seat-ro", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("subflow-parent").await;
+    let mut parent = Cursor::from_start(&start);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let (_, child) = child_of(&spawn);
+    // Remint both tokens as a gateway before this change did.
+    let tokens = t.h.state.engine.tokens();
+    let legacy = uuid::Uuid::new_v4();
+    let mut p = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("parent");
+    assert_eq!(p.pending_child_instances.len(), 1);
+    p.pending_children = vec![legacy];
+    p.pending_child_instances.clear();
+    parent.run_token = json!(tokens.seal(&p).expect("seal"));
+    let mut c = tokens
+        .open_unchecked_expiry(child.run_token.as_str().expect("token"))
+        .expect("child");
+    c.run_id = legacy;
+    let mut child = Cursor {
+        run_token: json!(tokens.seal(&c).expect("seal")),
+        ..child
+    };
+
+    let again = owner
+        .respond(json!({"run_token": parent.run_token, "resume_state": "interrupted"}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let body = &again.body["decision"]["body"];
+    assert_eq!(
+        body["children"][0]["child_run_id"],
+        json!(legacy.to_string())
+    );
+    assert_eq!(
+        body["child_states"],
+        json!([{"child_run_id": legacy.to_string(), "state": "running"}])
+    );
+    parent.apply(&again);
+    let mapped = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("parent");
+    assert_eq!(mapped.pending_children, vec![legacy]);
+    assert_eq!(
+        mapped.pending_child_instances,
+        vec![c.cell.expect("cursor").elsa_instance_id]
+    );
+
+    let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let joined = fan_in(
+        &owner,
+        &parent,
+        &json!(legacy.to_string()),
+        &done.body["run_token"],
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+}
+
+/// A spawn answer with no child at a step is #798's re-ask, accepted only
+/// with unfinished children in `child_states`; every other one is refused.
+#[tokio::test]
+async fn an_empty_spawn_needs_child_states() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-es", "seat-es", CellPool::Desktop)
+            .await;
+    for (states, ok) in [
+        (Value::Null, false),
+        (json!([]), false),
+        (
+            json!([{"child_run_id": "inst-child-9", "state": "waiting_for_person"}]),
+            true,
+        ),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut sent = sub_flow_spawn(&f, &start.body, states.clone());
+        sent["decision"]["body"]["children"] = json!([]);
+        if states.is_null() {
+            sent["decision"]["body"]
+                .as_object_mut()
+                .expect("body")
+                .remove("child_states");
+        }
+        t.desktop[0].fail_next_with_body(200, sent);
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        if ok {
+            assert_eq!(next.status, StatusCode::OK, "{states}: {}", next.body);
+            let body = &next.body["decision"]["body"];
+            assert_eq!(body["children"], json!([]));
+            let named =
+                t.h.state
+                    .engine
+                    .tokens()
+                    .child_run_id(&uuid_of(&start.body["run_id"]), "inst-child-9");
+            assert_eq!(
+                body["child_states"],
+                json!([{"child_run_id": named.to_string(), "state": "waiting_for_person"}])
+            );
+            // The parent waits for that child.
+            let p =
+                t.h.state
+                    .engine
+                    .tokens()
+                    .open_unchecked_expiry(next.body["run_token"].as_str().expect("token"))
+                    .expect("parent");
+            assert_eq!(p.pending_children, vec![named]);
+        } else {
+            assert_eq!(
+                next.status,
+                StatusCode::BAD_GATEWAY,
+                "{states}: {}",
+                next.body
+            );
+        }
+    }
+}
+
+/// Tamma #799: a `for_each` step reaches the client as the cell sent it;
+/// out of the cell's bounds it is refused.
+#[tokio::test]
+async fn for_each_reaches_the_client_within_bounds() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fe", "seat-fe", CellPool::Desktop)
+            .await;
+    let each = f["steps"][0]["for_each"].clone();
+    let with = |fe: Value| {
+        let mut step = f["steps"][1].clone();
+        step["for_each"] = fe;
+        serde_json::from_value::<tamma_brain_protocol::internal::InternalStep>(step).expect("step")
+    };
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(with(each.clone())));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["for_each"], each);
+    for (field, bad) in [
+        ("max", json!(0)),
+        ("max", json!(33)),
+        ("from_stage", json!("")),
+        ("from_stage", json!("a b")),
+        ("from_stage", json!("s".repeat(65))),
+    ] {
+        let mut fe = each.clone();
+        fe[field] = bad.clone();
+        let start = owner.start_v2("single-issue-cycle").await;
+        let mut cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(with(fe)));
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_GATEWAY,
+            "{field}={bad}: {}",
+            r.body
+        );
+        cur.stage.clear();
+    }
+}
+
+/// A receipt's `items` reach the cell unchanged; an empty list stays `[]`
+/// and a receipt without them carries none. More than the cell's most
+/// targets is refused before the cell.
+#[tokio::test]
+async fn receipt_items_reach_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-it", "seat-it", CellPool::Desktop)
+            .await;
+    let listed = f["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .find(|r| r["items"].as_array().is_some_and(|i| !i.is_empty()))
+        .expect("items")["items"]
+        .clone();
+    for items in [Some(listed), Some(json!([])), None] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        if let Some(i) = &items {
+            r["items"] = i.clone();
+        }
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+        let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+        match &items {
+            Some(i) => assert_eq!(&hit.body["receipt"]["items"], i),
+            None => assert!(hit.body["receipt"].get("items").is_none()),
+        }
+    }
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let mut r = receipt(&["plan"]);
+    r["items"] = (0..33)
+        .map(|n| json!({"id": format!("target-{n}"), "status": "succeeded"}))
+        .collect();
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+        .await;
+    assert_eq!(next.status, StatusCode::BAD_REQUEST, "{}", next.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+}
+
+/// The cell's `for_each` refusals reach the client with their codes:
+/// `400 invalid_items` and `400 unexpected_items` on next-step, and
+/// `422 client_update_required` on start. Another `422` stays
+/// `CELL.UNSUPPORTED_IN_POOL`.
+#[tokio::test]
+async fn for_each_cell_refusals_reach_the_client() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-cr", "seat-cr", CellPool::Desktop)
+            .await;
+    for e in f["cell_errors"].as_array().expect("cell_errors") {
+        let status = e["status"].as_u64().expect("status") as u16;
+        let code = e["error"].as_str().expect("error");
+        let r = if status == 400 {
+            let start = owner.start_v2("single-issue-cycle").await;
+            let cur = Cursor::from_start(&start);
+            t.desktop[0].fail_next_with_error(status, code);
+            owner
+                .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+                .await
+        } else {
+            t.desktop[0].fail_next_with_error(status, code);
+            owner.start_v2("single-issue-cycle").await
+        };
+        assert_eq!(r.status.as_u16(), status, "{code}: {}", r.body);
+        let msg = r.body["message"].as_str().expect("message");
+        assert!(msg.contains(code), "{code}: {msg}");
+    }
+    t.desktop[0].fail_next_with_error(422, "CELL.UNSUPPORTED_IN_POOL");
+    let r = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(r.body["code"], "CELL.UNSUPPORTED_IN_POOL", "{}", r.body);
+}
+
+/// A body naming an object key twice is refused with `400 duplicate_key`,
+/// at any depth and in any spelling, before the cell sees it.
+#[tokio::test]
+async fn a_repeated_key_in_a_client_body_is_refused() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-dk", "seat-dk", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let token = cur.run_token.as_str().expect("token");
+    let next = |receipt: &str| {
+        format!(
+            r#"{{"run_token":"{token}","step_seq":{},"stage_id":"{}","receipt":{receipt}}}"#,
+            cur.step_seq, cur.stage
+        )
+    };
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    for body in [
+        next(r#"{"status":"failed","status":"succeeded"}"#),
+        next(r#"{"status":"succeeded","coding":{"tests_written":1,"tests_written":2}}"#),
+        next(
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":"failed","status":"succeeded"}]}"#,
+        ),
+        next(r#"{"status":"succeeded","notes":"a","notes":"b"}"#),
+        format!(
+            r#"{{"run_token":"{token}","run_token":"{token}","step_seq":1,"stage_id":"plan","receipt":{{"status":"succeeded"}}}}"#
+        ),
+    ] {
+        let r = owner.post_text("/v1/workflows/next-step", &body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
+        assert_eq!(r.body["code"], "bad_request", "{}", r.body);
+        assert!(
+            r.body["message"]
+                .as_str()
+                .expect("message")
+                .contains("duplicate_key"),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+    // The same key in two objects, and a plain receipt, pass.
+    let ok = owner
+        .post_text(
+            "/v1/workflows/next-step",
+            &next(r#"{"status":"succeeded","documents":[{"kind":"plan","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","byte_len":1,"summary":"s"}],"items":[{"id":"target-0","status":"succeeded"}],"review_issues":[{"id":"r-1"},{"id":"r-2"}]}"#),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    // A start body too.
+    let r = owner
+        .post_text(
+            "/v1/workflows/start",
+            r#"{"workflow_id":"single-issue-cycle","workflow_id":"other","issue":{"title":"t","summary":"s","labels":[]}}"#,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+}
+
+/// A start that declares `for_each` (body or header) starts as before:
+/// the capability is passed to the cell.
+#[tokio::test]
+async fn a_start_declaring_for_each_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fc", "seat-fc", CellPool::Desktop)
+            .await;
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    let caps: Vec<String> =
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities");
+    assert!(caps.iter().any(|c| c == "for_each"), "{caps:?}");
+}
+
+/// A child the parent's token maps keeps the id it has there, even when
+/// the derivation would now give another (a new token key): a key change
+/// never renames a running child.
+#[tokio::test]
+async fn a_reask_keeps_the_id_the_token_maps_whatever_the_key() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rk", "seat-rk", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("subflow-parent").await;
+    let mut parent = Cursor::from_start(&start);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let (_, child) = child_of(&spawn);
+    let tokens = t.h.state.engine.tokens();
+    // As if a gateway under another key had given the child this id.
+    let earlier = uuid::Uuid::new_v4();
+    let mut p = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("parent");
+    p.pending_children = vec![earlier];
+    parent.run_token = json!(tokens.seal(&p).expect("seal"));
+    let mut c = tokens
+        .open_unchecked_expiry(child.run_token.as_str().expect("token"))
+        .expect("child");
+    c.run_id = earlier;
+    let mut child = Cursor {
+        run_token: json!(tokens.seal(&c).expect("seal")),
+        ..child
+    };
+    let again = owner
+        .respond(json!({"run_token": parent.run_token, "resume_state": "suspended"}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["decision"]["body"]["children"][0]["child_run_id"],
+        json!(earlier.to_string())
+    );
+    parent.apply(&again);
+    let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let joined = fan_in(
+        &owner,
+        &parent,
+        &json!(earlier.to_string()),
+        &done.body["run_token"],
+    )
+    .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+}
+
+/// A re-ask that no longer names a child of the same stage (it ended)
+/// keeps it pending, so its completion proof still counts at fan-in.
+#[tokio::test]
+async fn a_reask_keeps_a_finished_sibling_pending() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fs", "seat-fs", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("fanout-review").await;
+    let mut parent = Cursor::from_start(&start);
+    let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let kids = spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children")
+        .clone();
+    assert_eq!(kids.len(), 2);
+    let cursor = |ch: &Value| Cursor {
+        run_token: ch["child_run_token"].clone(),
+        step_seq: ch["directive"]["step_seq"].as_u64().expect("seq"),
+        stage: ch["directive"]["stage_id"]
+            .as_str()
+            .expect("stage")
+            .to_string(),
+    };
+    let tokens = t.h.state.engine.tokens();
+    let open = |v: &Value| {
+        tokens
+            .open_unchecked_expiry(v.as_str().expect("token"))
+            .expect("token")
+    };
+    // The first child ends; the cell then names only the second.
+    let mut first = cursor(&kids[0]);
+    let (kind, first_done) = first.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", first_done.body);
+    let p = open(&parent.run_token).cell.expect("cursor");
+    let second = open(&kids[1]["child_run_token"]).cell.expect("cursor");
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "elsa_instance_id": p.elsa_instance_id,
+            "bookmark_token": p.bookmark_token,
+            "workflow_version": start.body["workflow_version"],
+            "pack_version": start.body["pack_version"],
+            "decision": {"kind": "spawn_sub_workflows", "body": {
+                "stage_id": "fan", "await_all": true,
+                "children": [{
+                    "elsa_instance_id": second.elsa_instance_id,
+                    "bookmark_token": second.bookmark_token,
+                    "workflow_id": "panel-reviewer", "role": "reviewer",
+                    "step": {"stage_id": "implement", "role": "reviewer",
+                             "recommended_tier": "fast", "brief": "child review",
+                             "acceptance_checks": [], "exact_calls": [], "max_retries": 0},
+                }],
+                "child_states": [{"child_run_id": second.elsa_instance_id, "state": "running"}],
+            }},
+        }),
+    );
+    let again = owner
+        .respond(json!({"run_token": parent.run_token, "resume_state": "suspended"}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["decision"]["body"]["children"][0]["child_run_id"],
+        kids[1]["child_run_id"]
+    );
+    parent.apply(&again);
+    let mut second_cur = cursor(&kids[1]);
+    let (kind, second_done) = second_cur.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", second_done.body);
+    let mut r = receipt(&[]);
+    r["child_summaries"] = json!([
+        {"child_run_id": kids[0]["child_run_id"], "outcome": "completed",
+         "completion_proof": first_done.body["run_token"]},
+        {"child_run_id": kids[1]["child_run_id"], "outcome": "completed",
+         "completion_proof": second_done.body["run_token"]},
+    ]);
+    let joined = owner
+        .next(&parent.run_token, parent.step_seq, &parent.stage, r)
+        .await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
 }

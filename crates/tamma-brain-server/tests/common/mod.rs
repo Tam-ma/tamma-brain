@@ -486,6 +486,24 @@ impl<'a> Client<'a> {
             .await
     }
 
+    /// POST `body` exactly as written (a body `Value` cannot hold, such as
+    /// a repeated key).
+    pub async fn post_text(&self, path: &str, body: &str) -> Resp {
+        let b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer))
+            .header("content-type", "application/json")
+            .header(DPOP_HEADER, self.proof("POST", path));
+        self.h
+            .send(
+                current_client(b, path)
+                    .body(Body::from(body.to_string()))
+                    .expect("req"),
+            )
+            .await
+    }
+
     pub async fn raw_post(&self, path: &str, body: Value, proof: Option<String>) -> Resp {
         let b = Request::builder()
             .method(Method::POST)

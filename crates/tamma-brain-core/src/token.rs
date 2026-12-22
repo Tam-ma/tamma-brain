@@ -11,6 +11,9 @@
 
 use tamma_brain_protocol::{CellPool, HumanWaitKind};
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Key, XChaCha20Poly1305, XNonce,
@@ -46,9 +49,18 @@ const PLAINTEXT_VERSION_V5: u8 = 5;
 /// v5 plus `ran_stages` (u64). Sealed only for a run whose workflow reads a
 /// stage that comes later in it, so other runs stay readable by v5 gateways.
 const PLAINTEXT_VERSION_V6: u8 = 6;
+/// v5 plus, in order: `ran_stages` (u64) when the v5 flags byte has
+/// [`V5_FLAG_TRACKS_RAN`], and the Elsa instance id of each pending child
+/// (`u8` count, equal to the pending children's, then the ids). Sealed only
+/// for an Elsa parent waiting for children, so a child keeps the run id it
+/// was given whatever key later derives new ones. Gateways from before v7
+/// refuse it: every pod must run v7 before it seals one.
+const PLAINTEXT_VERSION_V7: u8 = 7;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
+/// v7 only: `ran_stages` follows (v6 always carries it).
+const V5_FLAG_TRACKS_RAN: u8 = 0x04;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -137,6 +149,10 @@ pub struct RunClaims {
     pub depth: u8,
     /// Children awaiting fan-in at the current (fan-out) stage.
     pub pending_children: Vec<Uuid>,
+    /// Elsa cell runs: the `elsa_instance_id` of each of
+    /// [`RunClaims::pending_children`], in the same order. Empty in tokens
+    /// from before v7, whose children are named by run id only.
+    pub pending_child_instances: Vec<String>,
     pub run_started_ms: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -202,6 +218,28 @@ impl RunClaims {
     pub fn run_id_string(&self) -> String {
         self.run_id.to_string()
     }
+
+    /// No children pending any more (fan-in, or a new stage).
+    pub fn clear_pending_children(&mut self) {
+        self.pending_children.clear();
+        self.pending_child_instances.clear();
+    }
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Label of the child-run-id key: its own purpose, derived from the token
+/// key, never the token key itself.
+const CHILD_RUN_ID_KEY_LABEL: &[u8] = b"tamma-brain:child-run-id-key:v1";
+/// Domain prefix of every child run id input.
+const CHILD_RUN_ID_DOMAIN: &str = "tamma-brain-child-run:v1\n";
+
+/// The child-run-id key: HMAC-SHA256 of a fixed label under the token key.
+fn child_run_id_key(token_key: &[u8]) -> [u8; 32] {
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(token_key).expect("HMAC takes any key length");
+    mac.update(CHILD_RUN_ID_KEY_LABEL);
+    mac.finalize().into_bytes().into()
 }
 
 struct TokenKey {
@@ -214,6 +252,9 @@ struct TokenKey {
 pub struct TokenCodec {
     active: u8,
     keys: Vec<TokenKey>,
+    /// Derives child run ids ([`TokenCodec::child_run_id`]). From the active
+    /// key's material by its own label; never logged.
+    child_ids: [u8; 32],
 }
 
 impl std::fmt::Debug for TokenCodec {
@@ -229,6 +270,7 @@ impl TokenCodec {
     /// Build from `(kid, 32-byte key material)` pairs.
     pub fn new(material: Vec<(u8, Vec<u8>)>, active_kid: u8) -> CoreResult<Self> {
         let mut keys = Vec::with_capacity(material.len());
+        let mut child_ids = None;
         for (kid, bytes) in material {
             if bytes.len() != 32 {
                 return Err(CoreError::Internal("token key must be 32 bytes".into()));
@@ -236,19 +278,23 @@ impl TokenCodec {
             if keys.iter().any(|k: &TokenKey| k.kid == kid) {
                 return Err(CoreError::Internal("duplicate token key id".into()));
             }
+            if kid == active_kid {
+                child_ids = Some(child_run_id_key(&bytes));
+            }
             keys.push(TokenKey {
                 kid,
                 cipher: XChaCha20Poly1305::new(Key::from_slice(&bytes)),
             });
         }
-        if !keys.iter().any(|k| k.kid == active_kid) {
+        let Some(child_ids) = child_ids else {
             return Err(CoreError::Internal(
                 "active token key id not configured".into(),
             ));
-        }
+        };
         Ok(Self {
             active: active_kid,
             keys,
+            child_ids,
         })
     }
 
@@ -261,7 +307,31 @@ impl TokenCodec {
                 kid,
                 cipher: XChaCha20Poly1305::new(&generated),
             }],
+            child_ids: child_run_id_key(generated.as_slice()),
         }
+    }
+
+    /// The run id a client gets for the Elsa child `instance` of the run
+    /// `parent`: HMAC-SHA256, under a key of its own derived from the
+    /// active token key, of `"tamma-brain-child-run:v1\n" + parent + "\n" +
+    /// instance + "\n"` (`parent` as a lowercase hyphenated UUID). The first
+    /// 16 bytes make a UUID with version 8 (custom) and the RFC 9562
+    /// variant. The same child is named alike on every answer and every
+    /// replica, so a re-ask or `/v1/workflows/active` keeps its id.
+    pub fn child_run_id(&self, parent: &Uuid, instance: &str) -> Uuid {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.child_ids)
+            .expect("HMAC takes any key length");
+        mac.update(CHILD_RUN_ID_DOMAIN.as_bytes());
+        mac.update(parent.hyphenated().to_string().as_bytes());
+        mac.update(b"\n");
+        mac.update(instance.as_bytes());
+        mac.update(b"\n");
+        let digest = mac.finalize().into_bytes();
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&digest[..16]);
+        b[6] = (b[6] & 0x0f) | 0x80;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(b)
     }
 
     fn aad(kid: u8) -> Vec<u8> {
@@ -477,8 +547,13 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     }
     // v3/v4/v5 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    let needs_v6 = c.tracks_ran;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6;
+    // Only a full, matching list: anything else would pair a child with
+    // another child's instance.
+    let needs_v7 = !c.pending_child_instances.is_empty()
+        && c.pending_child_instances.len() == c.pending_children.len()
+        && c.pending_children.len() <= MAX_PENDING_CHILDREN;
+    let needs_v6 = c.tracks_ran && !needs_v7;
+    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6 || needs_v7;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -516,7 +591,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v6 {
+        w.0[0] = if needs_v7 {
+            PLAINTEXT_VERSION_V7
+        } else if needs_v6 {
             PLAINTEXT_VERSION_V6
         } else if needs_v5 {
             PLAINTEXT_VERSION_V5
@@ -532,10 +609,19 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             if c.protocol_v3 {
                 v5 |= V5_FLAG_PROTOCOL_V3;
             }
+            if needs_v7 && c.tracks_ran {
+                v5 |= V5_FLAG_TRACKS_RAN;
+            }
             w.u8(v5);
         }
-        if needs_v6 {
+        if needs_v6 || (needs_v7 && c.tracks_ran) {
             w.u64(c.ran_stages);
+        }
+        if needs_v7 {
+            w.u8(c.pending_child_instances.len() as u8);
+            for i in &c.pending_child_instances {
+                w.str(i);
+            }
         }
     }
     w.0
@@ -546,7 +632,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V6
+        PLAINTEXT_VERSION_V7
+            | PLAINTEXT_VERSION_V6
             | PLAINTEXT_VERSION_V5
             | PLAINTEXT_VERSION_V4
             | PLAINTEXT_VERSION
@@ -674,6 +761,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     };
     let mut optional_max_turns = false;
     let mut protocol_v3 = false;
+    let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
     }
@@ -681,11 +769,23 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         let v5 = r.u8()?;
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
+        if version == PLAINTEXT_VERSION_V7 {
+            tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
+        }
     }
     let mut ran_stages = 0;
-    let tracks_ran = version >= PLAINTEXT_VERSION_V6;
     if tracks_ran {
         ran_stages = r.u64()?;
+    }
+    let mut pending_child_instances = Vec::new();
+    if version == PLAINTEXT_VERSION_V7 {
+        let n = r.u8()? as usize;
+        if n == 0 || n != pending_children.len() {
+            return None;
+        }
+        for _ in 0..n {
+            pending_child_instances.push(r.string()?);
+        }
     }
     if !r.0.is_empty() {
         return None;
@@ -708,6 +808,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         parent_run_id,
         depth,
         pending_children,
+        pending_child_instances,
         run_started_ms,
         issued_at_ms,
         expires_at_ms,
@@ -752,6 +853,7 @@ mod tests {
             parent_run_id: Some(Uuid::new_v4()),
             depth: 1,
             pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
+            pending_child_instances: Vec::new(),
             run_started_ms: now,
             issued_at_ms: now,
             expires_at_ms: now + 60_000,
@@ -873,6 +975,81 @@ mod tests {
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION);
         c.optional_max_turns = true;
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);
+    }
+
+    /// A parent waiting for Elsa children keeps which instance each child
+    /// id names (v7). Older tokens decode without the map.
+    #[test]
+    fn v7_keeps_the_instance_of_each_pending_child() {
+        let mut c = claims(1_000);
+        c.pending_child_instances = vec!["elsa-child-a".into(), "elsa-child-b".into()];
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V7);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // With ran_stages and the other v5 flags too.
+        c.tracks_ran = true;
+        c.ran_stages = 1 << 5;
+        c.optional_max_turns = true;
+        c.protocol_v3 = true;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V7);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // A count that does not match the children is refused.
+        let mut bad = bytes.clone();
+        // The count, then two ids of 2 + 12 bytes each.
+        let n_at = bad.len() - 2 * (2 + 12) - 1;
+        assert_eq!(bad[n_at], 2);
+        bad[n_at] = 1;
+        assert!(decode_claims(&bad).is_none());
+        // No map: not v7, and an old token decodes with an empty map.
+        c.pending_child_instances.clear();
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // A map that does not match the children is never sealed.
+        c.pending_child_instances = vec!["only-one".into()];
+        let back = decode_claims(&encode_claims(&c)).expect("decode");
+        assert!(back.pending_child_instances.is_empty());
+        let mut cleared = c.clone();
+        cleared.clear_pending_children();
+        assert!(cleared.pending_children.is_empty() && cleared.pending_child_instances.is_empty());
+    }
+
+    #[test]
+    fn child_run_ids_are_derived_per_parent_and_instance() {
+        let key = vec![7u8; 32];
+        let codec = TokenCodec::new(vec![(1, key.clone())], 1).expect("codec");
+        let parent = Uuid::new_v4();
+        let a = codec.child_run_id(&parent, "elsa-child-a");
+        assert_eq!(a, codec.child_run_id(&parent, "elsa-child-a"));
+        assert_eq!(a.get_version_num(), 8);
+        assert_eq!(a.get_variant(), uuid::Variant::RFC4122);
+        assert_ne!(a, codec.child_run_id(&parent, "elsa-child-b"));
+        assert_ne!(a, codec.child_run_id(&Uuid::new_v4(), "elsa-child-a"));
+        // Another replica with the same keys names it alike.
+        let again = TokenCodec::new(vec![(1, key.clone()), (2, vec![9u8; 32])], 1).expect("codec");
+        assert_eq!(a, again.child_run_id(&parent, "elsa-child-a"));
+        // Another active key derives another id.
+        let other = TokenCodec::new(vec![(1, key.clone()), (2, vec![9u8; 32])], 2).expect("codec");
+        assert_ne!(a, other.child_run_id(&parent, "elsa-child-a"));
+        // The key has its own purpose: the token key used raw gives another id.
+        let mut raw = <HmacSha256 as Mac>::new_from_slice(&key).expect("mac");
+        raw.update(
+            format!(
+                "tamma-brain-child-run:v1\n{}\nelsa-child-a\n",
+                parent.hyphenated()
+            )
+            .as_bytes(),
+        );
+        let raw = raw.finalize().into_bytes();
+        let mut with_bits = [0u8; 16];
+        with_bits.copy_from_slice(&raw[..16]);
+        with_bits[6] = (with_bits[6] & 0x0f) | 0x80;
+        with_bits[8] = (with_bits[8] & 0x3f) | 0x80;
+        assert_ne!(a, Uuid::from_bytes(with_bits));
+        // The derived key never shows in Debug.
+        let shown = format!("{codec:?}");
+        assert!(!shown.contains("child_ids"), "{shown}");
     }
 
     #[test]

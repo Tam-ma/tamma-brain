@@ -19,8 +19,8 @@ use tamma_brain_core::{
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
     token::{
-        CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
-        FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        CellCursor, RunClaims, TokenCodec, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED,
+        FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -50,7 +50,8 @@ use tamma_brain_protocol::{
     OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 use uuid::Uuid;
 
@@ -222,35 +223,70 @@ fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn
     inputs_ok && reads_ok
 }
 
-/// A spawn answer's `child_states` as the client may see them: each child
-/// named by the run id the client holds for it, never by its
-/// `elsa_instance_id`. Only children of this same answer can be named so;
-/// the others are left out, and with none left the field is too.
-fn public_child_states(
-    states: Option<Vec<ChildState>>,
-    by_instance: &[(String, Uuid)],
-) -> CoreResult<Option<Vec<ChildState>>> {
-    let Some(states) = states else {
-        return Ok(None);
-    };
-    if states.len() > MAX_PENDING_CHILDREN
-        || states
+/// `child_states` from a cell within bounds: at most
+/// [`MAX_PENDING_CHILDREN`], each naming an instance id the gateway accepts.
+fn child_states_ok(states: &[ChildState]) -> bool {
+    states.len() <= MAX_PENDING_CHILDREN
+        && states
             .iter()
-            .any(|s| !opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
-    {
-        return Err(upstream("cell returned invalid child states"));
-    }
+            .all(|s| opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
+}
+
+/// `child_states` as the client sees them: each child named by its client
+/// run id, never by its `elsa_instance_id`. `None` when there are none.
+fn public_child_states(
+    states: Vec<ChildState>,
+    id_of: impl Fn(&str) -> Uuid,
+) -> Option<Vec<ChildState>> {
     let named: Vec<ChildState> = states
         .into_iter()
-        .filter_map(|s| {
-            let (_, id) = by_instance.iter().find(|(i, _)| *i == s.child_run_id)?;
-            Some(ChildState {
-                child_run_id: id.to_string(),
-                state: s.state,
-            })
+        .map(|s| ChildState {
+            child_run_id: id_of(&s.child_run_id).to_string(),
+            state: s.state,
         })
         .collect();
-    Ok((!named.is_empty()).then_some(named))
+    (!named.is_empty()).then_some(named)
+}
+
+/// The client run id of each child a spawn answer names (`instances`, each
+/// once, in order), and the instance of each.
+///
+/// A child the parent's token already maps keeps the id it has there, so a
+/// re-ask or a change of key never renames it. A token from before the map
+/// (ids only) keeps its ids when the answer names exactly as many children
+/// at the same stage: the cell names them in the order it started them,
+/// which is the order the ids were given in. Any other child gets the id
+/// derived from the parent's run id and its instance
+/// ([`TokenCodec::child_run_id`]), which `/v1/workflows/active` uses too.
+fn child_run_ids(
+    tokens: &TokenCodec,
+    parent: &RunClaims,
+    stage_id: &str,
+    instances: &[String],
+) -> Vec<(String, Uuid)> {
+    let mapped = !parent.pending_child_instances.is_empty();
+    let same_stage = parent.cell.as_ref().is_some_and(|c| c.stage_id == stage_id);
+    let legacy = !mapped
+        && same_stage
+        && !parent.pending_children.is_empty()
+        && parent.pending_children.len() == instances.len();
+    instances
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| {
+            let held = if legacy {
+                Some(parent.pending_children[i])
+            } else {
+                parent
+                    .pending_child_instances
+                    .iter()
+                    .position(|p| p == inst)
+                    .and_then(|at| parent.pending_children.get(at).copied())
+            };
+            let id = held.unwrap_or_else(|| tokens.child_run_id(&parent.run_id, inst));
+            (inst.clone(), id)
+        })
+        .collect()
 }
 
 fn unavailable() -> CoreError {
@@ -506,7 +542,21 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
 
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds.
-fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
+fn public_active_run(r: InternalActiveRun, tokens: &TokenCodec) -> Option<ActiveRun> {
+    // A client's run id is a UUID; only then can its children be named.
+    let me = Uuid::parse_str(&r.run_id).ok();
+    public_run(r, me, tokens, 0)
+}
+
+/// [`public_active_run`] of a run whose client run id is `me`, `depth`
+/// levels below the root. Its children and `child_states` are named by the
+/// run ids the client got for them ([`TokenCodec::child_run_id`]).
+fn public_run(
+    r: InternalActiveRun,
+    me: Option<Uuid>,
+    tokens: &TokenCodec,
+    depth: u8,
+) -> Option<ActiveRun> {
     let waiting_for: WaitingFor = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
     if !is_valid_id(&r.run_id)
         || !is_valid_id(&r.workflow_id)
@@ -538,12 +588,36 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
         }
         _ => None,
     };
-    // Cells report child entries under the root's run id, which matches no
-    // child token the client holds, so they are left out until cells and
-    // gateway share child ids. `waiting_for: children` still says why.
-    // `child_states` too: they name children by `elsa_instance_id`, which a
-    // client never sees, and only a spawn answer pairs one with the child
-    // run id the client holds.
+    if r.child_states
+        .as_deref()
+        .is_some_and(|s| !child_states_ok(s))
+    {
+        return None;
+    }
+    // Cells report child entries under the root's run id: each is renamed
+    // to the id the client holds for it, from its own instance.
+    let (children, child_states) = match me {
+        Some(me) => {
+            let children = r
+                .children
+                .into_iter()
+                .flatten()
+                .take(MAX_PENDING_CHILDREN)
+                .filter(|_| depth < L::MAX_WORKFLOW_DEPTH)
+                .filter(|c| opaque_ok(&c.elsa_instance_id, MAX_INSTANCE_ID_CHARS))
+                .filter_map(|mut c| {
+                    let id = tokens.child_run_id(&me, &c.elsa_instance_id);
+                    c.run_id = id.to_string();
+                    public_run(c, Some(id), tokens, depth + 1)
+                })
+                .collect();
+            let states = r
+                .child_states
+                .and_then(|s| public_child_states(s, |inst| tokens.child_run_id(&me, inst)));
+            (children, states)
+        }
+        None => (Vec::new(), None),
+    };
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -552,8 +626,8 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         wait,
-        children: Vec::new(),
-        child_states: None,
+        children,
+        child_states,
         round: r.round,
         run_context: bounded_context(r.run_context),
         started_at_ms: r.started_at_ms,
@@ -672,6 +746,13 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
                 .as_deref()
                 .map_or(true, |id| line_ok(id, L::MAX_ID_CHARS))
         })
+        // The cell's own bounds (`CatalogFlowPolicy.ValidateForEach`): a
+        // stage id of at most 64, and 1 to 32 targets.
+        && x.for_each.as_ref().map_or(true, |e| {
+            e.from_stage.len() <= MAX_SUB_FLOW_READ_ID
+                && is_valid_id(&e.from_stage)
+                && (1..=MAX_FOR_EACH_TARGETS as u32).contains(&e.max)
+        })
 }
 
 fn validate_step(step: &InternalStep) -> CoreResult<()> {
@@ -782,7 +863,17 @@ impl ElsaCellBackend {
                 return Err(CoreError::NotFound("workflow".into()));
             }
             409 => return Err(CoreError::Conflict("workflow cell rejected the step")),
-            422 => return Err(CoreError::UnsupportedInPool),
+            422 => {
+                // Tamma #799: a flow that uses `for_each` refuses a client
+                // that does not declare it. The client must see that code.
+                if read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code(CELL_ERROR_CLIENT_UPDATE_REQUIRED))
+                {
+                    return Err(CoreError::CellClientUpdateRequired);
+                }
+                return Err(CoreError::UnsupportedInPool);
+            }
             410 => return Err(CoreError::VersionRetired),
             502..=504 => {
                 tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
@@ -1343,7 +1434,15 @@ impl ElsaCellBackend {
         child_states: Option<Vec<ChildState>>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        if !is_valid_id(&stage_id) || children.is_empty() || children.len() > MAX_PENDING_CHILDREN {
+        if !is_valid_id(&stage_id)
+            || children.len() > MAX_PENDING_CHILDREN
+            || child_states.as_deref().is_some_and(|s| !child_states_ok(s))
+        {
+            return Err(upstream("cell returned an invalid fan-out"));
+        }
+        // No child at a step is Tamma #798's re-ask, and only with an
+        // unfinished child to wait for; any other empty fan-out is broken.
+        if children.is_empty() && child_states.as_deref().map_or(true, <[_]>::is_empty) {
             return Err(upstream("cell returned an invalid fan-out"));
         }
         let depth = parent.depth.saturating_add(1);
@@ -1354,21 +1453,55 @@ impl ElsaCellBackend {
             });
             return self.terminal(parent, FLAG_HALTED, d, now_ms);
         }
-        let mut out = Vec::with_capacity(children.len());
-        let mut ids = Vec::with_capacity(children.len());
-        // `elsa_instance_id` → the child run id the client gets.
-        let mut by_instance = Vec::with_capacity(children.len());
-        let mut watermark_ids = Vec::with_capacity(children.len());
-        for ch in children {
+        for ch in &children {
             if !opaque_ok(&ch.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
                 || !opaque_ok(&ch.bookmark_token, MAX_BOOKMARK_CHARS)
                 || !is_valid_id(&ch.workflow_id)
-                || !valid_sub_flow_fields(&ch)
+                || !valid_sub_flow_fields(ch)
             {
                 return Err(upstream("cell returned an invalid child"));
             }
-            let child_id = Uuid::new_v4();
-            by_instance.push((ch.elsa_instance_id.clone(), child_id));
+        }
+        // Every child the answer names: those at a step, then the others
+        // still running.
+        let mut named: Vec<String> = Vec::new();
+        for inst in children
+            .iter()
+            .map(|c| &c.elsa_instance_id)
+            .chain(child_states.iter().flatten().map(|s| &s.child_run_id))
+        {
+            if !named.contains(inst) {
+                named.push(inst.clone());
+            }
+        }
+        let mut pending = child_run_ids(self.engine.tokens(), &parent, &stage_id, &named);
+        // A child of this stage that ended is no longer named, but its
+        // completion proof may still come at fan-in: it stays pending.
+        if parent.cell.as_ref().is_some_and(|c| c.stage_id == stage_id) {
+            for (inst, id) in parent
+                .pending_child_instances
+                .iter()
+                .zip(&parent.pending_children)
+            {
+                if !pending.iter().any(|(i, _)| i == inst) {
+                    pending.push((inst.clone(), *id));
+                }
+            }
+        }
+        if pending.len() > MAX_PENDING_CHILDREN {
+            return Err(upstream("cell returned an invalid fan-out"));
+        }
+        let id_of = |inst: &str| {
+            pending
+                .iter()
+                .find(|(i, _)| i == inst)
+                .map(|(_, id)| *id)
+                .unwrap_or_else(|| self.engine.tokens().child_run_id(&parent.run_id, inst))
+        };
+        let mut out = Vec::with_capacity(children.len());
+        let mut watermark_ids = Vec::with_capacity(children.len());
+        for ch in children {
+            let child_id = id_of(&ch.elsa_instance_id);
             // Parent → child routing: same pool, same pinned cell.
             let mut child = RunClaims {
                 run_id: child_id,
@@ -1388,6 +1521,7 @@ impl ElsaCellBackend {
                 parent_run_id: Some(parent.run_id),
                 depth,
                 pending_children: Vec::new(),
+                pending_child_instances: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
                 expires_at_ms: 0,
@@ -1419,9 +1553,10 @@ impl ElsaCellBackend {
                 inputs: ch.inputs,
                 reads_stages: ch.reads_stages,
             });
-            ids.push(child_id);
         }
-        parent.pending_children = ids;
+        let public_states = child_states.and_then(|s| public_child_states(s, id_of));
+        parent.pending_children = pending.iter().map(|(_, id)| *id).collect();
+        parent.pending_child_instances = pending.into_iter().map(|(inst, _)| inst).collect();
         parent.flags &= !FLAG_AWAITING_HUMAN;
         parent.cell = Some(CellCursor {
             elsa_instance_id: instance,
@@ -1440,7 +1575,7 @@ impl ElsaCellBackend {
                     stage_id: stage_id.clone(),
                     await_all,
                     children: out,
-                    child_states: public_child_states(child_states, &by_instance)?,
+                    child_states: public_states,
                 }),
             },
             next_stage_id: Some(stage_id),
@@ -1527,6 +1662,7 @@ impl ElsaCellBackend {
             parent_run_id: None,
             depth: 0,
             pending_children: Vec::new(),
+            pending_child_instances: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
             expires_at_ms: 0,
@@ -1592,6 +1728,16 @@ impl ElsaCellBackend {
         validate_receipt(&req.receipt)?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
+        // The cell checks the list itself (`400 invalid_items`); the
+        // gateway only bounds its size.
+        if req
+            .receipt
+            .items
+            .as_ref()
+            .is_some_and(|i| i.len() > MAX_FOR_EACH_TARGETS)
+        {
+            return Err(CoreError::BadRequest("too many items".into()));
+        }
         // Fan-in: the gateway authenticates completion proofs itself and
         // forwards only verified child instance ids.
         let children = if req.receipt.child_summaries.is_empty() {
@@ -1653,7 +1799,7 @@ impl ElsaCellBackend {
         next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
         next.total_steps = claims.total_steps.saturating_add(1);
         next.step_seq = next_step_seq;
-        next.pending_children.clear();
+        next.clear_pending_children();
         next.issued_at_ms = now_ms;
         self.apply(next, resp, now_ms)
     }
@@ -1896,7 +2042,7 @@ impl ElsaCellBackend {
                     r.runs
                         .into_iter()
                         .take(L::MAX_ACTIVE_RUNS)
-                        .filter_map(public_active_run),
+                        .filter_map(|run| public_active_run(run, self.engine.tokens())),
                 ),
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}

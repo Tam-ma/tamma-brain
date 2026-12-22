@@ -120,6 +120,11 @@ struct Inner {
     next_reply: Mutex<Option<InternalCellDecision>>,
     /// `child_states` on every run `/workflows/active` reports.
     active_child_states: Mutex<Option<Vec<tamma_brain_protocol::ChildState>>>,
+    /// `children` entries on every run `/workflows/active` reports.
+    active_children: Mutex<Option<Vec<InternalActiveRun>>>,
+    /// A `subflow-parent` re-ask reports its child as waiting for a person
+    /// (no child at a step) instead of at its step.
+    reask_child_waiting: std::sync::atomic::AtomicBool,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
     /// How long every request takes, in milliseconds.
@@ -185,6 +190,8 @@ impl MockCell {
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             active_child_states: Mutex::new(None),
+            active_children: Mutex::new(None),
+            reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
         });
@@ -268,6 +275,16 @@ impl MockCell {
     }
 
     /// Every run `/workflows/active` reports carries `states`.
+    pub fn active_children(&self, children: Option<Vec<InternalActiveRun>>) {
+        *self.inner.active_children.lock().expect("lock") = children;
+    }
+
+    pub fn reask_child_waiting(&self, waiting: bool) {
+        self.inner
+            .reask_child_waiting
+            .store(waiting, Ordering::Relaxed);
+    }
+
     pub fn active_child_states(&self, states: Option<Vec<tamma_brain_protocol::ChildState>>) {
         *self.inner.active_child_states.lock().expect("lock") = states;
     }
@@ -620,6 +637,50 @@ async fn start(
     )
 }
 
+/// A `sub_flow` parent's spawn answer: its one child at its step, or, when
+/// the child waits for a person, no child at a step and only its state.
+fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
+    let m = inner.instances.lock().expect("lock");
+    let cid = m[&parent].children[0].clone();
+    let child = m[&cid].clone();
+    drop(m);
+    let waiting = inner.reask_child_waiting.load(Ordering::Relaxed);
+    let state = if waiting {
+        tamma_brain_protocol::ChildRunState::WaitingForPerson
+    } else {
+        tamma_brain_protocol::ChildRunState::Running
+    };
+    let children = if waiting || child.finished {
+        vec![]
+    } else {
+        vec![InternalChildSpawn {
+            elsa_instance_id: cid.clone(),
+            bookmark_token: child.bookmark.clone(),
+            workflow_id: "desktop-coding".into(),
+            role: Role::Developer,
+            step: step(&child.stage, "the child flow's step"),
+            inputs: None,
+            reads_stages: None,
+        }]
+    };
+    let states = (!child.finished).then(|| {
+        vec![tamma_brain_protocol::ChildState {
+            child_run_id: cid,
+            state,
+        }]
+    });
+    respond(
+        parent,
+        bookmark,
+        InternalCellDecision::SpawnSubWorkflows {
+            stage_id: "fan".into(),
+            await_all: true,
+            children,
+            child_states: states,
+        },
+    )
+}
+
 fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     let mut m = inner.instances.lock().expect("lock");
     let i = m.get_mut(id).expect("instance");
@@ -927,6 +988,13 @@ async fn next(
                 ctx,
             )
         }
+        // Tamma #798: a `sub_flow` stage runs one child flow.
+        "plan" if inst.workflow_id == "subflow-parent" => {
+            let (cid, _) = new_instance(inner, "desktop-coding", "red");
+            let bm = advance_bookmark(inner, &id, "fan");
+            adopt(inner, &id, vec![cid]);
+            subflow_answer(inner, id, bm)
+        }
         "plan" if inst.workflow_id == "coding-fanout" => {
             let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
             let bm = advance_bookmark(inner, &id, "fan");
@@ -1149,6 +1217,11 @@ async fn respond_wait(
                 }),
             );
         }
+        // Tamma #798: asking again where a `sub_flow` parent is answers
+        // its spawn again, with the same child.
+        if inst.workflow_id == "subflow-parent" && inst.stage == "fan" {
+            return subflow_answer(&inner, req.elsa_instance_id, inst.bookmark);
+        }
         let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
         if let Some(i) = inner
             .instances
@@ -1313,8 +1386,8 @@ async fn active(
                     .filter(|_| human)
                     .map(InternalCellDecision::AwaitHuman),
                 child_instance_ids: Some(vec![]),
-                children: None,
                 child_states: inner.active_child_states.lock().expect("lock").clone(),
+                children: inner.active_children.lock().expect("lock").clone(),
                 round: u32::from(human),
                 bookmark_token: i.bookmark.clone(),
                 run_context: ctx,
