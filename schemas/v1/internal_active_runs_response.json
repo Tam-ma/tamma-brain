@@ -1341,6 +1341,17 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "prompt": {
+          "description": "Tamma engine 13: the prompt this step runs with, in parts, in their final order. Passed on unchanged within [`StepPrompt::is_valid`]; left out when the stage names no prompt. `brief` stays as it is.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reads_stages": {
           "description": "Earlier stages whose output the client adds to this step, as on [`crate::StepDirective::reads_stages`].",
           "type": [
@@ -1516,6 +1527,83 @@
         "agent_instructions",
         "check_discovery",
         "hygiene_scan"
+      ]
+    },
+    "PromptPart": {
+      "description": "One part of a [`StepPrompt`], by where its text comes from. Each kind takes exactly its own names: a `role` part a `role`, an `action` part a `role` and an `action`, a `step` part neither.",
+      "oneOf": [
+        {
+          "description": "The role's own prompt.",
+          "type": "object",
+          "required": [
+            "role",
+            "source",
+            "text"
+          ],
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "role"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The prompt of one action of a role.",
+          "type": "object",
+          "required": [
+            "action",
+            "role",
+            "source",
+            "text"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "role": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "action"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The stage's own text.",
+          "type": "object",
+          "required": [
+            "source",
+            "text"
+          ],
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "step"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
       ]
     },
     "QuestionsFrom": {
@@ -1767,6 +1855,22 @@
           ],
           "items": {
             "$ref": "#/definitions/OutputRule"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "StepPrompt": {
+      "description": "The prompt a step runs with (Tamma engine 13): its parts, in their final order, from the client's prompt store. Placeholders (`{{name}}`) go out unfilled; only the client fills them. The cell and the gateway pass the parts on unchanged: never reordered, filled or trimmed.",
+      "type": "object",
+      "required": [
+        "parts"
+      ],
+      "properties": {
+        "parts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PromptPart"
           }
         }
       },

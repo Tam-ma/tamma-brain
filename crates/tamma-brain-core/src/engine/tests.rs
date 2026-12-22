@@ -3063,6 +3063,11 @@ fn pack_runs_refuse_calls_and_fill_with_the_cells_codes() {
         refused(|r| r.reason_code = Some(FillReasonCode::FillTooLong)),
         "invalid_reason_code"
     );
+    // Engine 13: a pack step has no prompt, so its code is refused too.
+    assert_eq!(
+        refused(|r| r.reason_code = Some(FillReasonCode::PromptTemplateInvalid)),
+        "invalid_reason_code"
+    );
 
     let mut run = main_at_send(&e);
     let wait = await_of(step(
@@ -3078,6 +3083,13 @@ fn pack_runs_refuse_calls_and_fill_with_the_cells_codes() {
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("taken"),
     }
+    req.reason_code = Some(FillReasonCode::PromptTemplateInvalid);
+    match e.respond(claims.clone(), &req, NOW + 5) {
+        Err(CoreError::BadRequest(m)) => assert_eq!(m, "unexpected_reason_code"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("taken"),
+    }
+    req.reason_code = Some(FillReasonCode::MissingStageOutput);
     // Never with a choice either.
     req.choice = Some("approve".into());
     assert!(matches!(

@@ -175,6 +175,15 @@ pub mod limits {
     /// `capabilities` on a start request, and the length of each.
     pub const MAX_CAPABILITIES: usize = 16;
     pub const MAX_CAPABILITY_CHARS: usize = 32;
+    /// A step's `prompt` (Tamma engine 13): 1 to this many parts.
+    pub const MAX_PROMPT_PARTS: usize = 8;
+    /// Longest `text` of one prompt part, in bytes of UTF-8 (64 KiB).
+    pub const MAX_PROMPT_PART_TEXT_BYTES: usize = 64 * 1024;
+    /// Longest the texts of one step's prompt parts are together, in bytes
+    /// of UTF-8 (128 KiB).
+    pub const MAX_PROMPT_TEXT_BYTES: usize = 128 * 1024;
+    /// Longest `role` or `action` of a prompt part.
+    pub const MAX_PROMPT_NAME_CHARS: usize = 64;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -525,6 +534,13 @@ pub const CAPABILITY_SEATS: &str = "seats";
 /// same target.
 pub const CAPABILITY_FOR_EACH_FLOWS: &str = "for_each_flows";
 
+/// Client capability declaring that the client runs a step with its
+/// [`StepExtras::prompt`] parts, fills their placeholders, and reports
+/// [`FillReasonCode::PromptTemplateInvalid`] on a `failed` receipt when it
+/// cannot (Tamma engine 13). A cell refuses a flow that has prompts for a
+/// client without it (`422 client_update_required`).
+pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -547,6 +563,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_CALLS_AND_FILL,
     CAPABILITY_SEATS,
     CAPABILITY_FOR_EACH_FLOWS,
+    CAPABILITY_STAGE_PROMPTS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -981,6 +998,11 @@ pub struct StepExtras {
     /// [`StepReceipt::targets`]. Only ever `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_targets: Option<bool>,
+    /// Tamma engine 13: the prompt this step runs with, in parts, in their
+    /// final order. Passed on unchanged within [`StepPrompt::is_valid`];
+    /// left out when the stage names no prompt. `brief` stays as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<StepPrompt>,
 }
 
 impl StepExtras {
@@ -1000,11 +1022,79 @@ impl StepExtras {
         seats: None,
         pass: None,
         count_targets: None,
+        prompt: None,
     };
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// The prompt a step runs with (Tamma engine 13): its parts, in their
+/// final order, from the client's prompt store. Placeholders (`{{name}}`)
+/// go out unfilled; only the client fills them. The cell and the gateway
+/// pass the parts on unchanged: never reordered, filled or trimmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepPrompt {
+    pub parts: Vec<PromptPart>,
+}
+
+/// One part of a [`StepPrompt`], by where its text comes from. Each kind
+/// takes exactly its own names: a `role` part a `role`, an `action` part a
+/// `role` and an `action`, a `step` part neither.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PromptPart {
+    /// The role's own prompt.
+    Role { role: String, text: String },
+    /// The prompt of one action of a role.
+    Action {
+        role: String,
+        action: String,
+        text: String,
+    },
+    /// The stage's own text.
+    Step { text: String },
+}
+
+impl PromptPart {
+    /// The part's text.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Role { text, .. } | Self::Action { text, .. } | Self::Step { text } => text,
+        }
+    }
+
+    /// Its names within [`prompt_name_ok`] and its text within
+    /// [`limits::MAX_PROMPT_PART_TEXT_BYTES`].
+    pub fn is_valid(&self) -> bool {
+        let names_ok = match self {
+            Self::Role { role, .. } => prompt_name_ok(role),
+            Self::Action { role, action, .. } => prompt_name_ok(role) && prompt_name_ok(action),
+            Self::Step { .. } => true,
+        };
+        names_ok && self.text().len() <= limits::MAX_PROMPT_PART_TEXT_BYTES
+    }
+}
+
+impl StepPrompt {
+    /// 1 to [`limits::MAX_PROMPT_PARTS`] parts, each [`PromptPart::is_valid`],
+    /// their texts together within [`limits::MAX_PROMPT_TEXT_BYTES`].
+    pub fn is_valid(&self) -> bool {
+        (1..=limits::MAX_PROMPT_PARTS).contains(&self.parts.len())
+            && self.parts.iter().all(PromptPart::is_valid)
+            && self.parts.iter().map(|p| p.text().len()).sum::<usize>()
+                <= limits::MAX_PROMPT_TEXT_BYTES
+    }
+}
+
+/// A prompt name: 1 to [`limits::MAX_PROMPT_NAME_CHARS`] characters, each
+/// a lower-case ASCII letter, a digit, `-` or `_`.
+pub fn prompt_name_ok(s: &str) -> bool {
+    (1..=limits::MAX_PROMPT_NAME_CHARS).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 /// Most targets one `for_each` step repeats over (the cell's
@@ -1445,8 +1535,10 @@ pub enum CallStatus {
 }
 
 /// Why the client could not fill a text or show a wait's questions
-/// (the cell's `CatalogFillReasons`): a receipt's `reason_code` with
-/// `failed`, or a respond's `reason_code` instead of a `choice`.
+/// (the cell's `CatalogFillReasons`), or could not use a step's prompt
+/// (Tamma engine 13): a receipt's `reason_code` with `failed`, or a
+/// respond's `reason_code` instead of a `choice`. Which codes a step or a
+/// wait takes is the cell's to judge; the Full gateway passes every one on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FillReasonCode {
@@ -1454,6 +1546,10 @@ pub enum FillReasonCode {
     FillTooLong,
     /// The client no longer has an output the text needs.
     MissingStageOutput,
+    /// Engine 13: the step's [`StepExtras::prompt`] could not be filled or
+    /// used.
+    #[serde(rename = "prompt.template_invalid")]
+    PromptTemplateInvalid,
 }
 
 /// Why a run ended `not_delivered`, when there is more to say than that.
@@ -1994,9 +2090,9 @@ pub struct StepReceipt {
     /// unchanged (`400 invalid_calls`, `400 unexpected_calls`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<Vec<StepReceiptCall>>,
-    /// With `failed`, on a step with a text to fill (Tamma #803): why the
-    /// client did not start it. Only catalog flows take one (`400
-    /// invalid_reason_code` otherwise).
+    /// With `failed`, on a step with a text to fill (Tamma #803) or a
+    /// `prompt` (engine 13): why the client did not start it. Only catalog
+    /// flows take one (`400 invalid_reason_code` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<FillReasonCode>,
     /// Of a step with `seats`, and only there (Tamma #805): how many seats
@@ -3218,7 +3314,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 25] = [
+        pub const KEYS: [&'static str; 26] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -3244,6 +3340,7 @@ pub mod internal {
             "seats",
             "pass",
             "count_targets",
+            "prompt",
         ];
     }
 

@@ -59,7 +59,7 @@ use tamma_brain_protocol::{
     WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
-    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, MAX_FOR_EACH_FLOWS,
+    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -114,6 +114,14 @@ const MAX_STEP_RETRIES: u8 = 10;
 const MAX_FINDINGS: usize = 32;
 const MAX_MESSAGE_CHARS: usize = 1_000;
 
+/// Upper bound on a cell answer: 1 MiB for all but prompts, and room for a
+/// spawn's every child (at most [`MAX_PENDING_CHILDREN`]) with a prompt at
+/// [`L::MAX_PROMPT_TEXT_BYTES`], each byte escaped as `\u00XX` (six bytes)
+/// at worst, as a cell's JSON writer may escape `<` or a control character.
+/// 7 MiB in all. The catalog keeps its own bound.
+pub const MAX_CELL_ANSWER_BYTES: usize =
+    1024 * 1024 + MAX_PENDING_CHILDREN * L::MAX_PROMPT_TEXT_BYTES * 6;
+
 /// Stages introduced in protocol v2 that v1 clients must NEVER receive.
 const V2_ONLY_STAGES: &[&str] = &["push", "open_pull_request", "open_pr", "merge"];
 
@@ -148,7 +156,7 @@ impl ElsaCellSettings {
             // Aligned with `step_ttl_ms` so a client-suspended resume window matches the step lifetime.
             suspension_ttl_ms: 60 * 60_000,
             run_ttl_ms: 24 * 60 * 60_000,
-            max_response_bytes: 1024 * 1024,
+            max_response_bytes: MAX_CELL_ANSWER_BYTES,
             erase_retry: EraseRetry::default(),
         }
     }
@@ -1284,6 +1292,10 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         })
         // Tamma #806: only ever `true`.
         && x.count_targets != Some(false)
+        // Engine 13: 1 to 8 parts, names and texts within bounds; outside
+        // them the step is refused (502), as labels and reads_stages are.
+        // Neither the names nor the texts are ever logged.
+        && x.prompt.as_ref().map_or(true, StepPrompt::is_valid)
         && x.output.as_deref().map_or(true, output_in_bounds)
         && x.hash.as_deref().map_or(true, hash_in_bounds)
         && x.brief_fill
@@ -1769,10 +1781,10 @@ impl ElsaCellBackend {
                 return Err(upstream("cell returned an error status"));
             }
         }
-        // A catalog answer may list 512 workflows: it has its own, larger
-        // bound. Every other answer keeps `max_response_bytes`.
+        // A catalog answer may list 512 workflows: it has its own bound.
+        // Every other answer keeps `max_response_bytes`.
         let max = if path == PATH_WORKFLOW_CATALOG {
-            self.s.max_response_bytes.max(MAX_CATALOG_RESPONSE_BYTES)
+            MAX_CATALOG_RESPONSE_BYTES
         } else {
             self.s.max_response_bytes
         };

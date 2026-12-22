@@ -496,6 +496,31 @@ client value outside them.
   that asked for none (`unexpected_targets`, after the shared bounds check) and an item with
   `merge_conflict` with `invalid_items`, on next-step and on evaluate alike.
 
+**Stage prompts (Tamma engine 13).** A step may carry the prompt it runs with, on the step body
+next to `stage_id` and `brief`, left out when the stage names none:
+`"prompt": {"parts": [{"source": "role", "role": "security", "text": "…"}, {"source": "action",
+"role": "security", "action": "threat-model", "text": "…"}, {"source": "step", "text": "…"}]}`.
+
+* The parts arrive in their final order. The gateway passes them on unchanged: never reordered,
+  filled or trimmed. `{{name}}` placeholders go out unfilled, as with `brief_fill`; `brief`
+  stays as it is.
+* `source` is `role` (with `role`), `action` (with `role` and `action`) or `step` (with
+  neither); any other combination or key does not decode. Names are 1 to 64 characters of
+  `a`-`z`, `0`-`9`, `-` and `_`. There are 1 to 8 parts, each `text` at most 64 KiB of UTF-8
+  and all together at most 128 KiB (`limits::MAX_PROMPT_*`). A cell answer outside these is
+  `502`, as `labels` and `reads_stages` are; the gateway never logs names or texts.
+* A cell answer may be up to `MAX_CELL_ANSWER_BYTES` (7 MiB): 1 MiB for all but prompts and room
+  for a spawn of 8 children, each with a full prompt escaped six bytes a byte at worst. The
+  catalog keeps its own 4 MiB bound.
+* A client that cannot use the prompt sends a `failed` receipt with `reason_code`
+  `prompt.template_invalid` (with the dot). The gateway passes it to the cell unchanged on
+  next-step and evaluate and does not ask whether the step had a prompt: the cell judges. A
+  respond's `reason_code` takes the same closed set and goes to the cell too.
+* Clients declare the start capability `stage_prompts`, in the body or the header; it reaches
+  the cell on a start and on the catalog request.
+* Lite's pack engine has no prompts: it refuses the code as every `reason_code`
+  (`invalid_reason_code` on a receipt, `unexpected_reason_code` on a respond).
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
@@ -563,7 +588,8 @@ The gateway reads every exact call type a cell sends (`provider_turn`,
 fields (`max_turns`, `timeout_ms`, `skill`, `checks`, `base_ref`,
 `allow_detached`). It also reads the optional step fields `reads_stages`,
 `labels`, `output_schema`, `review_vote`, `step_kind`, `narration`,
-`timeout_ms`, `poll_interval_ms`, `retry_policy` and `approval_policy`.
+`timeout_ms`, `poll_interval_ms`, `retry_policy`, `approval_policy` and
+`prompt` (engine 13).
 It checks their bounds and passes them to the client unchanged. Optional
 fields are in the directive hash only when they are set.
 

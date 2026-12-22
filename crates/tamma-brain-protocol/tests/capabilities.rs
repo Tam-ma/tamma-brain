@@ -132,3 +132,45 @@ fn for_each_flows_is_negotiable_in_the_header() {
         ])
     );
 }
+
+/// Tamma engine 13: Desktop declares `stage_prompts` in the header too,
+/// after the older ones. The token is within the capability bounds, and in
+/// the body it passes as any other.
+#[test]
+fn stage_prompts_is_negotiable_in_the_header_and_the_body() {
+    use tamma_brain_protocol::{
+        check_capabilities, limits, CAPABILITY_FOR_EACH, CAPABILITY_FOR_EACH_FLOWS,
+        CAPABILITY_STAGE_PROMPTS,
+    };
+    assert_eq!(CAPABILITY_STAGE_PROMPTS, "stage_prompts");
+    assert!(CAPABILITY_STAGE_PROMPTS.chars().count() <= limits::MAX_CAPABILITY_CHARS);
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["stage_prompts, for_each_flows, for_each"])
+        .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_FOR_EACH.to_string(),
+            CAPABILITY_FOR_EACH_FLOWS.to_string(),
+            CAPABILITY_STAGE_PROMPTS.to_string(),
+        ])
+    );
+    assert!(client_declares(
+        req.capabilities.as_deref(),
+        CAPABILITY_STAGE_PROMPTS
+    ));
+    // Every header capability at once stays within the header's bounds.
+    let mut req = request(None);
+    merge_header_capabilities_all(
+        &mut req,
+        ["optional_max_turns, reads_stages, for_each, calls_and_fill, seats, for_each_flows, stage_prompts"],
+    )
+    .expect("merge all");
+    assert_eq!(req.capabilities.as_ref().map(Vec::len), Some(7));
+    // In the body, kept as sent.
+    let req = request(Some(vec!["stage_prompts".into()]));
+    check_capabilities(&req).expect("body");
+    let mut merged = req.clone();
+    merge_header_capabilities_all(&mut merged, ["stage_prompts"]).expect("merge");
+    assert_eq!(merged.capabilities, Some(vec!["stage_prompts".to_string()]));
+}
