@@ -191,13 +191,13 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 84addf9 (main with #812 and #813: a stage can name a
-          # stored prompt; engine 13). Production's image of it is
-          # ghcr.io/tam-ma/tamma-elsa:sha-84addf9 (tamma run 51114147155). Built here from
-          # the same commit with the test store build arg, so run.sh signs a flow store
-          # (flows and prompts) of its own per run.
-          - name: engine 13, 84addf9
-            ref: 84addf99973a2c7fe46f1025b526e0e78c14de46
+          # The next cell: Tamma e9c4838 (engine 13: a stage can name a stored prompt,
+          # #812 and #813; plus #816, no crash on a wait that is overdue at start).
+          # Production's image of it is ghcr.io/tam-ma/tamma-elsa:sha-e9c4838. Built here
+          # from the same commit with the test store build arg, so run.sh signs a flow
+          # store (flows and prompts) of its own per run.
+          - name: engine 13, e9c4838
+            ref: e9c4838bf30cb839cadb8485bfd30ac8817df80b
             # S1 upgrade check: from the cells in production (bff40d0, below).
             upgrade_from: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
             # Rollback check: back to the cells in production on these databases,
