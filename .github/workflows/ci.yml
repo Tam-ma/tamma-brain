@@ -156,6 +156,8 @@ jobs:
         run: scripts/test-cell-health-wait.sh
       - name: Elsa cell log summary after a deploy
         run: scripts/test-cell-log-summary.sh
+      - name: Lite deploy failure path (contract retry, rollback; fake curl and wrangler)
+        run: scripts/test-lite-rollback.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
 
@@ -189,28 +191,33 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma bff40d0 (main with #810 and #811: the cell's workflow
-          # catalog and delivers_changes; engine 12), with the test store build arg,
-          # so run.sh signs a flow store of its own per run.
-          - name: catalog, bff40d0
-            ref: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
-            # S1 upgrade check: from the cells in production (dff2ab5, below).
-            upgrade_from: dff2ab5ed336880477e2033610aaa42bda6e875c
+          # The next cell: Tamma 84addf9 (main with #812 and #813: a stage can name a
+          # stored prompt; engine 13). Production's image of it is
+          # ghcr.io/tam-ma/tamma-elsa:sha-84addf9 (tamma run 51114147155). Built here from
+          # the same commit with the test store build arg, so run.sh signs a flow store
+          # (flows and prompts) of its own per run.
+          - name: engine 13, 84addf9
+            ref: 84addf99973a2c7fe46f1025b526e0e78c14de46
+            # S1 upgrade check: from the cells in production (bff40d0, below).
+            upgrade_from: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: dff2ab5ed336880477e2033610aaa42bda6e875c
+            rollback_to: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-dff2ab5 on both
-          # pools (Tamma #808, engine 12). Built here from the same commit, with the
-          # test store build arg as above: production's image trusts production's
-          # flow store, this one the run's own. No cell catalog route yet.
-          - name: live sha-dff2ab5
-            ref: dff2ab5ed336880477e2033610aaa42bda6e875c
-            # S1 upgrade check: from the cells before (sha-65fa001), on whose
+            # The stage prompt case must run (real_cell_contract 4.7): run.sh
+            # fails, rather than skips it, if it does not find the capability.
+            stage_prompts: "1"
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bff40d0 on both
+          # pools (Tamma #811, engine 12, the cell's workflow catalog). Built here from
+          # the same commit, with the test store build arg as above: production's image
+          # trusts production's flow store, this one the run's own.
+          - name: live sha-bff40d0
+            ref: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
+            # S1 upgrade check: from the cells before (sha-dff2ab5), on whose
             # databases the production cells now run.
-            upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            upgrade_from: dff2ab5ed336880477e2033610aaa42bda6e875c
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -227,6 +234,7 @@ jobs:
           UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
           ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
           UPGRADE_RUNS: ${{ matrix.cell.upgrade_runs }}
+          REQUIRE_STAGE_PROMPTS: ${{ matrix.cell.stage_prompts }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.

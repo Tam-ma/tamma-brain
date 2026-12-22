@@ -1734,6 +1734,24 @@ async fn real_cell_contract() {
         no_catalog_route_cases(&catalog_seat).await;
     }
 
+    // 4.7. A stage with a stored prompt (Tamma #813, engine 13), on a seat of
+    //      its own. CELL_CONTRACT_STAGE_PROMPTS=1: run.sh read it from the
+    //      cells' source, and put the made-up `spike` flow and its prompts in
+    //      the store.
+    let prompts_required = var("REQUIRE_STAGE_PROMPTS").is_ok_and(|v| v == "1");
+    let prompts_found = var("CELL_CONTRACT_STAGE_PROMPTS").is_ok_and(|v| v == "1");
+    assert!(
+        prompts_found || !prompts_required,
+        "this cell version requires the stage prompt case"
+    );
+    if prompts_found {
+        assert!(store, "the prompt cases need the run's flow store");
+        let prompt_seat = h
+            .client_on("contract", "prompt-seat", CellPool::Desktop)
+            .await;
+        stage_prompt_cases(&prompt_seat).await;
+    }
+
     // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
     let timed = task(&["plan-approval", "wait-timeout:2"]);
     let start_timed = c
@@ -2476,7 +2494,7 @@ async fn store_flow_cases(c: &Client<'_>) {
 }
 
 /// The flow ids of the run's made-up store (tests/cell-contract/flows).
-const STORE_FLOW_IDS: [&str; 8] = [
+const STORE_FLOW_IDS: [&str; 9] = [
     "contract-part",
     "desktop-coding",
     "desktop-issue-cycle",
@@ -2484,6 +2502,7 @@ const STORE_FLOW_IDS: [&str; 8] = [
     "plan",
     "research",
     "spec",
+    "spike",
     "split-work",
 ];
 
@@ -2731,6 +2750,230 @@ async fn catalog_cases(c: &Client<'_>) {
         Some(etag.as_str())
     );
     eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
+}
+
+/// The made-up prompt files of the store (tests/cell-contract/prompts): the
+/// role's text and the action's, each with `---` front matter, the action's
+/// with a part for use without a flow.
+const PROMPT_ROLE_FILE: &str =
+    include_str!("../../../tests/cell-contract/prompts/contract_role/_system.md");
+const PROMPT_ACTION_FILE: &str =
+    include_str!("../../../tests/cell-contract/prompts/contract_role/probe.md");
+/// What the cell sends of them: no front matter, nothing from the line
+/// `## Standalone input and reply` on, no space around it, and the
+/// placeholders (`{{role}}`, `{{conventions}}`) unfilled.
+const PROMPT_ROLE_TEXT: &str = "You are the made-up role of the cell contract test, written as {{role}}.\nNothing here is a real prompt.";
+const PROMPT_ACTION_TEXT: &str =
+    "Probe the made-up issue and keep {{conventions}} as written.\nKeep the note short.";
+/// The `probe` stage's own brief in tests/cell-contract/flows/spike/1.0.0.json.
+const SPIKE_BRIEF: &str =
+    "Input: the made-up issue. Output: one short note. Done when the note names the issue.";
+
+/// The made-up `spike` flow: one `work` stage, `probe`, that names the stored
+/// prompt `contract_role/probe`. A client with `stage_prompts` gets its step
+/// with the prompt in three parts, in order (role, action, step), and may
+/// fail it with `prompt.template_invalid`; one without it cannot start it,
+/// and the catalog leaves it out.
+async fn stage_prompt_cases(c: &Client<'_>) {
+    const ALL: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows";
+    const WITH: &str =
+        "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts";
+
+    // The files hold the texts, after their front matter.
+    for (file, text) in [
+        (PROMPT_ROLE_FILE, PROMPT_ROLE_TEXT),
+        (PROMPT_ACTION_FILE, PROMPT_ACTION_TEXT),
+    ] {
+        assert!(file.starts_with("---\nversion: "), "front matter");
+        assert!(file.contains(text), "the file holds the text");
+    }
+    assert!(PROMPT_ACTION_FILE.contains("\n## Standalone input and reply\n"));
+
+    // Without `stage_prompts`: the catalog leaves the flow out (as it does a
+    // flow gated on calls_and_fill, seats or for_each_flows), and its start
+    // is the cell's 422 client_update_required, which the gateway gives the
+    // client as 422 PROTOCOL.UPDATE_REQUIRED. No run is made.
+    let without = catalog_declaring(c, ALL, &[]).await;
+    let listed = catalog_entries("without stage_prompts", &without);
+    assert!(
+        catalog_entry(&listed, "spike").is_none(),
+        "spike is listed without stage_prompts: {}",
+        shown(&without.body)
+    );
+    let old = start_declaring(c, "spike", ALL).await;
+    assert_eq!(
+        old.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
+    assert!(old.body.get("run_token").is_none(), "{}", shown(&old.body));
+    assert!(!active_workflows(c).await.contains(&"spike".to_string()));
+    eprintln!(
+        ">>> Prompt check: without stage_prompts: spike not in the catalog, start HTTP {} {}",
+        old.status.as_u16(),
+        old.body["code"]
+    );
+
+    // With it: listed, available, and the start's step carries the prompt.
+    let with = catalog_declaring(c, WITH, &[]).await;
+    let listed = catalog_entries("with stage_prompts", &with);
+    let entry = catalog_entry(&listed, "spike")
+        .unwrap_or_else(|| panic!("spike is not listed: {}", shown(&with.body)))
+        .clone();
+    assert_eq!(entry["available"], true, "{}", shown(&entry));
+    let start = start_declaring(c, "spike", WITH).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    assert_eq!(
+        start.body["delivers_changes"],
+        entry["delivers_changes"],
+        "{}",
+        shown(&start.body)
+    );
+    let step = &start.body["directive"];
+    assert_eq!(step["stage_id"], "probe", "{}", shown(step));
+    let parts = step["prompt"]["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no prompt parts: {}", shown(step)));
+    let sources: Vec<&str> = parts
+        .iter()
+        .map(|p| p["source"].as_str().expect("source"))
+        .collect();
+    eprintln!(">>> Prompt check: the step's prompt parts, in order: {sources:?}");
+    assert_eq!(sources, ["role", "action", "step"], "{}", shown(step));
+    assert_eq!(
+        parts[0],
+        json!({"source": "role", "role": "contract_role", "text": PROMPT_ROLE_TEXT}),
+        "the role part"
+    );
+    assert_eq!(
+        parts[1],
+        json!({"source": "action", "role": "contract_role", "action": "probe", "text": PROMPT_ACTION_TEXT}),
+        "the action part"
+    );
+    // The stage's brief, then the gateway's watermark (checked below).
+    assert_eq!(parts[2]["source"], "step", "the step part");
+    assert!(
+        parts[2]
+            .as_object()
+            .is_some_and(|p| p.len() == 2 && p.contains_key("text")),
+        "the step part has only source and text"
+    );
+    assert!(
+        parts[2]["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(SPIKE_BRIEF)),
+        "the step part starts with the stage's brief"
+    );
+    for part in &parts[..2] {
+        let text = part["text"].as_str().expect("text");
+        assert!(
+            !text.contains("version:") && !text.contains("---"),
+            "front matter sent"
+        );
+        assert!(
+            !text.contains("Standalone"),
+            "the part for use without a flow sent"
+        );
+    }
+    assert!(
+        PROMPT_ROLE_TEXT.contains("{{role}}") && PROMPT_ACTION_TEXT.contains("{{conventions}}")
+    );
+    // The step part is the brief the client gets, byte for byte: Desktop
+    // fails a step where they differ. The wire brief is `compiled_brief`.
+    let brief = step["compiled_brief"].as_str().expect("compiled_brief");
+    let step_text = parts[2]["text"].as_str().expect("step part text");
+    eprintln!(
+        ">>> Prompt check: role and action texts as the files (front matter and the standalone part gone, \
+         {{{{role}}}} and {{{{conventions}}}} unfilled); step part {} bytes, compiled_brief {} bytes, equal: {}",
+        step_text.len(),
+        brief.len(),
+        brief == step_text
+    );
+    if brief != step_text {
+        eprintln!(
+            ">>> Prompt check: compiled_brief != step part: {}",
+            text_difference(step_text, brief)
+        );
+    }
+    assert!(
+        brief == step_text,
+        "compiled_brief ({} bytes) != the step part ({} bytes): {}",
+        brief.len(),
+        step_text.len(),
+        text_difference(step_text, brief)
+    );
+
+    // The client could not complete the prompt: a failed receipt with
+    // `prompt.template_invalid`. The cell takes it (the stage fails at once,
+    // no retry spent) and, with no failed route, escalates with that reason.
+    let mut cur = Cursor::from_start(&start);
+    let unusable = as_role(
+        json!({"status": "failed", "documents": [], "reason_code": "prompt.template_invalid"}),
+        step,
+    );
+    let (kind, end) = cur.step(c, unusable).await;
+    eprintln!(
+        ">>> Prompt check: failed receipt with prompt.template_invalid: decision {kind}, reason_code {}",
+        end.body["decision"]["body"]["reason_code"]
+    );
+    assert_eq!(kind, "escalate", "{}", shown(&end.body));
+    assert_eq!(
+        end.body["decision"]["body"]["reason_code"],
+        "prompt.template_invalid",
+        "{}",
+        shown(&end.body)
+    );
+    assert_eq!(
+        end.body["decision"]["body"]["stage_id"],
+        "probe",
+        "{}",
+        shown(&end.body)
+    );
+    let active = active_workflows(c).await;
+    eprintln!(
+        ">>> Prompt check: after the escalation the seat's active runs list spike: {}",
+        active.contains(&"spike".to_string())
+    );
+}
+
+/// How `got` differs from `want`, by structure only (never the text: a
+/// brief may carry a watermark): where they part, and the shape of what is
+/// before and after it, with letters as `a` and digits as `0`.
+fn text_difference(want: &str, got: &str) -> String {
+    let common = want
+        .bytes()
+        .zip(got.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let shape = |t: &str| -> String {
+        let (bytes, lines) = (t.len(), t.lines().count());
+        let t: String = t
+            .chars()
+            .take(120)
+            .map(|c| match c {
+                c if c.is_alphabetic() => 'a',
+                c if c.is_ascii_digit() => '0',
+                c => c,
+            })
+            .collect();
+        format!("{bytes} bytes, {lines} lines, shape {t:?}")
+    };
+    let tail = |t: &str| {
+        t.get(common..)
+            .map_or("(not on a char boundary)".into(), shape)
+    };
+    format!(
+        "{common} bytes in common; then the step part has {}; the brief has {}",
+        tail(want),
+        tail(got)
+    )
 }
 
 /// The same gateway on cells without the cell's catalog route (before Tamma
@@ -11986,11 +12229,13 @@ fn cell_answer(start: &Value, decision: Value) -> Value {
 }
 
 /// Tamma engine 13: a step's `prompt` parts reach the client in the step
-/// body, next to `stage_id` and `brief`, exactly as the cell sent them and
-/// in their order, placeholders unfilled; a step without one has none. At
-/// their bounds they pass; past them, or with names or keys a source does
-/// not take, they are the cell's fault (`502`), and no name or text is
-/// echoed in the answer.
+/// body, next to `stage_id` and `brief`, as the cell sent them and in their
+/// order, placeholders unfilled, except the `step` part: the cell sends the
+/// brief there, and the client gets the brief it gets, watermark included,
+/// byte for byte. A step without one has none. At their bounds (with the
+/// watermarked step part) they pass; past them, or with names or keys a
+/// source does not take, or a step part that is not the brief, they are the
+/// cell's fault (`502`), and no name or text is echoed in the answer.
 #[tokio::test]
 async fn step_prompt_parts_reach_the_client_unchanged() {
     use tamma_brain_protocol::limits as L;
@@ -12011,17 +12256,28 @@ async fn step_prompt_parts_reach_the_client_unchanged() {
             .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
             .await
     };
-    let step = fixture_where(&f, "steps", "prompt");
+    // The shared fixture's step part is not its step's brief; a cell sends
+    // the brief there, as Tamma's own step does.
+    let mut step = fixture_where(&f, "steps", "prompt");
+    let brief = step["brief"].as_str().expect("brief").to_string();
+    let n = step["prompt"]["parts"].as_array().expect("parts").len();
+    assert_eq!(step["prompt"]["parts"][n - 1]["source"], "step");
+    step["prompt"]["parts"][n - 1]["text"] = json!(brief);
     let r = send(step.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["decision"]["kind"], "execute");
     let body = &r.body["decision"]["body"];
-    assert_eq!(body["prompt"], step["prompt"], "{body}");
     assert_eq!(body["stage_id"], step["stage_id"]);
-    assert!(body["compiled_brief"]
-        .as_str()
-        .expect("brief")
-        .starts_with(step["brief"].as_str().expect("brief")));
+    let compiled = body["compiled_brief"].as_str().expect("brief").to_string();
+    assert!(compiled.starts_with(&brief) && compiled.len() > brief.len());
+    // The role and action parts unchanged and in order; the step part is the
+    // brief the client gets, watermark and all, byte for byte.
+    let mut want = step["prompt"].clone();
+    want["parts"][n - 1]["text"] = json!(compiled);
+    assert_eq!(body["prompt"], want, "{body}");
+    // What the watermark adds to the brief, `\n` included: its length
+    // varies from step to step, below MARK_ROOM.
+    assert!(compiled.len() - brief.len() < MARK_ROOM);
 
     let mut without = step.clone();
     without.as_object_mut().expect("step").remove("prompt");
@@ -12033,44 +12289,107 @@ async fn step_prompt_parts_reach_the_client_unchanged() {
         r.body
     );
 
-    let with_parts = |parts: Vec<Value>| {
+    // A step part that is not the cell's brief, two of them, or none: the
+    // cell's fault (502), nothing echoed.
+    let step_part = json!({"source": "step", "text": brief});
+    let role =
+        |bytes: usize| json!({"source": "role", "role": "security", "text": "x".repeat(bytes)});
+    let act = |bytes: usize| json!({"source": "action", "role": "security", "action": "probe", "text": "x".repeat(bytes)});
+    let exactly = |parts: Vec<Value>| {
         let mut s = step.clone();
         s["prompt"] = json!({"parts": parts});
         s
     };
-    let text = |bytes: usize| json!({"source": "step", "text": "x".repeat(bytes)});
+    for (what, parts) in [
+        (
+            "a step part that is not the brief",
+            vec![role(1), json!({"source": "step", "text": "marker-text"})],
+        ),
+        (
+            "two step parts",
+            vec![role(1), step_part.clone(), step_part.clone()],
+        ),
+        ("no step part", vec![role(1)]),
+        ("no parts", vec![]),
+    ] {
+        let r = send(exactly(parts)).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+        assert!(
+            !String::from_utf8_lossy(&r.raw).contains("marker-text"),
+            "{what}"
+        );
+    }
+
+    // The other parts, then the step part.
+    let with_parts = |mut parts: Vec<Value>| {
+        parts.push(step_part.clone());
+        exactly(parts)
+    };
     let half = L::MAX_PROMPT_TEXT_BYTES / L::MAX_PROMPT_PARTS;
     let full = L::MAX_PROMPT_PART_TEXT_BYTES;
-    // At the bounds.
+    // Near the bounds, with room for the watermark in the step part.
     for (what, parts) in [
         (
             "eight parts",
-            (0..L::MAX_PROMPT_PARTS).map(|_| text(half)).collect(),
+            (1..L::MAX_PROMPT_PARTS).map(|_| role(half)).collect(),
         ),
-        ("one part at 64 KiB", vec![text(full)]),
-        ("a 1-character text", vec![text(1)]),
-        ("128 KiB in all", vec![text(full), text(full)]),
+        ("a part at 64 KiB", vec![role(full)]),
+        ("a 1-character text", vec![role(1)]),
+        (
+            "128 KiB in all but the room for the watermark",
+            vec![
+                role(full),
+                act(L::MAX_PROMPT_TEXT_BYTES - full - brief.len() - MARK_ROOM),
+            ],
+        ),
     ] {
         let sent = with_parts(parts);
         let r = send(sent.clone()).await;
         assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
-        assert_eq!(
-            r.body["decision"]["body"]["prompt"], sent["prompt"],
-            "{what}"
-        );
+        let mut want = sent["prompt"].clone();
+        let last = want["parts"].as_array().expect("parts").len() - 1;
+        want["parts"][last]["text"] = r.body["decision"]["body"]["compiled_brief"].clone();
+        assert_eq!(r.body["decision"]["body"]["prompt"], want, "{what}");
     }
+    // Within the bounds as the cell sent them, past them once the watermark
+    // is in the step part: refused (502), never sent past them.
+    let at_cell = with_parts(vec![
+        role(full),
+        act(L::MAX_PROMPT_TEXT_BYTES - full - brief.len()),
+    ]);
+    let r = send(at_cell).await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_GATEWAY,
+        "128 KiB at the cell, more with the watermark: {}",
+        r.body
+    );
+    // A brief (and so a step part) of exactly 64 KiB at the cell, within
+    // the brief's 32,000 characters.
+    let long_brief = format!("{}x", "\u{20ac}".repeat(full / 3));
+    assert_eq!(long_brief.len(), full);
+    let mut long = exactly(vec![role(1), json!({"source": "step", "text": long_brief})]);
+    long["brief"] = json!(long_brief);
+    let r = send(long).await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_GATEWAY,
+        "a 64 KiB step part, more with the watermark: {}",
+        r.body
+    );
+
     // Past them, or names out of bounds: 502, nothing echoed.
+    let text = role;
     let long = "a".repeat(L::MAX_PROMPT_NAME_CHARS + 1);
     let name = |n: &str| json!({"source": "role", "role": n, "text": "marker-text"});
     let action = |n: &str| json!({"source": "action", "role": "security", "action": n, "text": "marker-text"});
     let cases: Vec<(&str, Vec<Value>)> = vec![
-        ("no parts", vec![]),
         (
             "nine parts",
-            (0..=L::MAX_PROMPT_PARTS).map(|_| text(1)).collect(),
+            (1..=L::MAX_PROMPT_PARTS).map(|_| text(1)).collect(),
         ),
         ("a text past 64 KiB", vec![text(full + 1)]),
-        ("an empty text", vec![text(0)]),
+        ("an empty text", vec![act(0)]),
         (
             "an empty role text",
             vec![json!({"source": "role", "role": "security", "text": ""})],
@@ -12155,8 +12474,14 @@ fn escaped_json(v: &Value) -> String {
 }
 
 /// The largest spawn a cell may send (Tamma engine 13): 8 children, each
-/// with a prompt at 128 KiB, a brief at 32,000 characters and 32
-/// acceptance checks at 512, in `prompt_char` and `text_char`.
+/// with 32 acceptance checks at 512 characters of `text_char`, and a prompt
+/// at 128 KiB once the gateway's watermark (under [`MARK_ROOM`] bytes) is
+/// in its step part: a role part at 64 KiB and an action part of
+/// `prompt_char`, and the step part, which is the brief: 32,000 bytes of
+/// `text_char`.
+/// Room left in a prompt for what the watermark adds to the step part.
+const MARK_ROOM: usize = 4096;
+
 fn largest_spawn(f: &Value, prompt_char: char, text_char: char) -> Value {
     use tamma_brain_protocol::limits as L;
     let template = f["decisions"]
@@ -12184,9 +12509,17 @@ fn largest_spawn(f: &Value, prompt_char: char, text_char: char) -> Value {
             let mut c = child.clone();
             c["elsa_instance_id"] = json!(format!("inst-child-{i}"));
             c["bookmark_token"] = json!(format!("bm-child-{i}"));
-            c["step"]["brief"] = json!(text_char.to_string().repeat(32_000));
+            let brief = text_char.to_string().repeat(32_000 / text_char.len_utf8());
+            let action = text(
+                L::MAX_PROMPT_TEXT_BYTES - L::MAX_PROMPT_PART_TEXT_BYTES - brief.len() - MARK_ROOM,
+            );
+            c["step"]["brief"] = json!(brief);
             c["step"]["acceptance_checks"] = json!(vec![text_char.to_string().repeat(512); 32]);
-            c["step"]["prompt"] = json!({"parts": [part("role"), part("step")]});
+            c["step"]["prompt"] = json!({"parts": [
+                part("role"),
+                {"source": "action", "role": "security", "action": "probe", "text": action},
+                {"source": "step", "text": brief},
+            ]});
             c
         })
         .collect();
@@ -12198,7 +12531,10 @@ fn largest_spawn(f: &Value, prompt_char: char, text_char: char) -> Value {
 /// Tamma engine 13: the largest spawn a cell may send, every character
 /// escaped at worst (prompt bytes as `\u0001`, six bytes each; briefs and
 /// checks outside the BMP, twelve bytes a character), is read whole and
-/// each child's directive carries its prompt unchanged. What the gateway
+/// each child's directive carries its prompt, the step part as the brief
+/// the client gets (watermark included). It is smaller than before engine
+/// 13's rule that the step part is the brief: the brief is counted in the
+/// prompt's 128 KiB. What the gateway
 /// keeps for a replay is its own answer, as the client got it, within the
 /// stated bounds; a replay gives the same bytes.
 #[tokio::test]
@@ -12223,7 +12559,7 @@ async fn the_largest_spawn_with_full_prompts_passes_and_is_kept_in_bounds() {
         let text = escaped_json(&answer);
         assert!(text.len() <= MAX_CELL_ANSWER_BYTES, "{}", text.len());
         if text_char != 'x' {
-            assert!(text.len() > 10 * 1024 * 1024, "{}", text.len());
+            assert!(text.len() > 7 * 1024 * 1024, "{}", text.len());
         }
         t.desktop[0].fail_next_with_text(200, text.clone());
         let receipt = receipt(&["plan"]);
@@ -12236,11 +12572,13 @@ async fn the_largest_spawn_with_full_prompts_passes_and_is_kept_in_bounds() {
             .expect("children");
         assert_eq!(got.len(), 8);
         for (i, ch) in got.iter().enumerate() {
-            assert_eq!(
-                ch["directive"]["prompt"],
-                answer["decision"]["body"]["children"][i]["step"]["prompt"],
-                "child {i}"
-            );
+            let sent = &answer["decision"]["body"]["children"][i]["step"];
+            let compiled = ch["directive"]["compiled_brief"].as_str().expect("brief");
+            let brief = sent["brief"].as_str().expect("brief");
+            assert!(compiled.starts_with(brief) && compiled.len() - brief.len() < MARK_ROOM);
+            let mut want = sent["prompt"].clone();
+            want["parts"][2]["text"] = json!(compiled);
+            assert_eq!(ch["directive"]["prompt"], want, "child {i}");
         }
         eprintln!(
             "largest spawn ({prompt_char:?}, {text_char:?}): cell answer {} bytes, kept {} bytes",

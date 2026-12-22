@@ -69,6 +69,22 @@ cell_engine() {
 if grep -q '"/workflows/catalog"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Endpoints/BrainCellEndpoints.cs"; then
   export CELL_CONTRACT_CATALOG=1
 fi
+# The engine of the cells under test. The store leaves out the flows that need a newer
+# one, so these cells skip none of its flows (an older baseline or rollback cell may).
+CELL_ENGINE="$(cell_engine "$TAMMA_CHECKOUT" "$(git -C "$TAMMA_CHECKOUT" rev-parse HEAD 2>/dev/null || echo unknown)")"
+echo ">>> Cells under test: engine $CELL_ENGINE"
+# Cells that send a step's stored prompt in parts (Tamma #813, engine 13):
+# real_cell_contract runs the prompt cases on them.
+if grep -q 'StagePrompts = "stage_prompts"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
+  export CELL_CONTRACT_STAGE_PROMPTS=1
+fi
+# A cell version whose matrix entry requires the prompt case (REQUIRE_STAGE_PROMPTS=1)
+# fails here when the source check above misses it, instead of skipping the case.
+if [[ "${REQUIRE_STAGE_PROMPTS:-0}" == "1" && "${CELL_CONTRACT_STAGE_PROMPTS:-0}" != "1" ]]; then
+  echo "::error::this cell version requires the stage prompt case, but its source does not declare stage_prompts where run.sh looks" >&2
+  exit 1
+fi
+echo ">>> Stage prompt case: ${CELL_CONTRACT_STAGE_PROMPTS:-0} (required: ${REQUIRE_STAGE_PROMPTS:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -77,15 +93,18 @@ if reads_store "$TAMMA_CHECKOUT"; then
   export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
   export FLOWS_CHANNEL=production
   # `research` is listed with "enabled": false: a start of it is 409 WORKFLOW.NOT_AVAILABLE.
+  # The made-up prompts are listed under the index's `prompts` (a cell before engine 13
+  # reads past them); a flow that needs a newer engine than CELL_ENGINE is left out.
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
-    --channel "$FLOWS_CHANNEL" --disable research)"
+    --channel "$FLOWS_CHANNEL" --disable research --prompts tests/cell-contract/prompts \
+    --max-engine "$CELL_ENGINE")"
   BUILD_ARGS=(--build-arg "BRAIN_FLOWS_TEST_STORE_KEY=$store_key")
-  # The store holds the signed index and the flow files, nothing else: the signing key
+  # The store holds the signed index, the flow files and the prompt files, nothing else: the signing key
   # never leaves the build step's memory, and the relay keys reach the relays only
   # through their environment. So the relay container's user may read all of it
   # (mktemp -d makes the folder 0700, owned by the runner's user).
   unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
-    ! -path "./$FLOWS_CHANNEL/flows/*/*.json" -print)"
+    ! -path "./$FLOWS_CHANNEL/flows/*/*.json" ! -path "./$FLOWS_CHANNEL/prompts/*/*/*.md" -print)"
   if [[ -n "$unexpected" ]]; then
     echo "::error::the flow store holds files it should not: $unexpected" >&2
     exit 1
