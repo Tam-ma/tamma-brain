@@ -1074,6 +1074,7 @@ impl Engine {
             assumed: None,
             assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
+            binds: None,
         };
         Ok(Advanced {
             response: NextStepResponse {

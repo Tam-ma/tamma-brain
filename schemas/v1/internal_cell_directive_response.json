@@ -575,6 +575,23 @@
         }
       }
     },
+    "HashBinding": {
+      "description": "The locked hash a person's answer is for (Tamma #800).",
+      "type": "object",
+      "required": [
+        "name",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "HumanWaitKind": {
       "description": "Kind of human decision/input the paused workflow is waiting for.",
       "type": "string",
@@ -627,6 +644,17 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "binds": {
+          "description": "The locked hash this approval is for (Tamma #800).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HashBinding"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "expires_at_ms": {
@@ -998,6 +1026,17 @@
             }
           ]
         },
+        "hash": {
+          "description": "Tamma #800: the hash this step locks or must match ([`StepReceipt::hashes`]).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepHash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "labels": {
           "description": "Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).",
           "type": [
@@ -1018,6 +1057,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/NarrationCue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "description": "Tamma #800 (engine 8): what the receipt's [`StepReceipt::report`] must hold, and caps the client checks on the output it keeps.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepOutput"
             },
             {
               "type": "null"
@@ -1135,6 +1185,24 @@
       },
       "additionalProperties": false
     },
+    "OutputRule": {
+      "description": "`{\"if\": {\"ne\": [\"met\", \"total\"]}, \"result\": \"poor\"}`.",
+      "type": "object",
+      "required": [
+        "if",
+        "result"
+      ],
+      "properties": {
+        "if": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "result": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "ProjectProbeKind": {
       "type": "string",
       "enum": [
@@ -1145,6 +1213,40 @@
         "check_discovery",
         "hygiene_scan"
       ]
+    },
+    "ReportField": {
+      "description": "The type of one reported value: exactly one of these is set.",
+      "type": "object",
+      "properties": {
+        "bool": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "count": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enum": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sha256": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Role": {
       "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
@@ -1245,6 +1347,31 @@
       },
       "additionalProperties": false
     },
+    "StepHash": {
+      "description": "The hash a step reports in its receipt's `hashes`: one it locks, or one it must match (with the locked value).",
+      "type": "object",
+      "properties": {
+        "lock": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "match": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "StepKind": {
       "type": "string",
       "enum": [
@@ -1258,6 +1385,46 @@
         "tracker_action",
         "compose_instructions"
       ]
+    },
+    "StepOutput": {
+      "description": "What a step must hand back (Tamma #800). The client checks its whole output on its own computer and sends only [`StepReceipt::report`].",
+      "type": "object",
+      "properties": {
+        "local": {
+          "description": "Caps on the output that stays on the computer; only the client checks them. Passed on as the cell sent them.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "report": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/definitions/ReportField"
+          }
+        },
+        "result_from": {
+          "description": "The reported enum that is the step's `result`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/OutputRule"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "StepRetryPolicy": {
       "type": "object",

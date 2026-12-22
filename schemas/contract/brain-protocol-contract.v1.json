@@ -184,6 +184,86 @@
         "max": 10,
         "mode": "sequential",
         "on_error": "stop"
+      },
+      "output": {
+        "report": {
+          "verdict": {
+            "enum": [
+              "good",
+              "poor"
+            ]
+          },
+          "met": {
+            "count": true
+          },
+          "total": {
+            "count": true
+          },
+          "tested": {
+            "bool": true
+          },
+          "digest": {
+            "sha256": true
+          }
+        },
+        "result_from": "verdict",
+        "rules": [
+          {
+            "if": {
+              "ne": [
+                "met",
+                "total"
+              ]
+            },
+            "result": "poor"
+          },
+          {
+            "if": {
+              "gt": [
+                "met",
+                3
+              ]
+            },
+            "result": "good"
+          },
+          {
+            "if": {
+              "is": [
+                "tested",
+                false
+              ]
+            },
+            "result": "failed"
+          },
+          {
+            "if": {
+              "in": [
+                "verdict",
+                [
+                  "poor"
+                ]
+              ]
+            },
+            "result": "poor"
+          }
+        ],
+        "local": {
+          "summary": {
+            "max_items": 5,
+            "max_chars": 2000
+          },
+          "sections": [
+            "intro",
+            "plan"
+          ],
+          "documents": [
+            "plan"
+          ]
+        }
+      },
+      "hash": {
+        "match": "draft",
+        "sha256": "abababababababababababababababababababababababababababababababab"
       }
     },
     {
@@ -437,6 +517,18 @@
       "approval_policy": {
         "mode": "auto"
       }
+    },
+    {
+      "stage_id": "draft",
+      "role": "planner",
+      "recommended_tier": "fast",
+      "brief": "A step with no optional fields.",
+      "acceptance_checks": [],
+      "exact_calls": [],
+      "max_retries": 0,
+      "hash": {
+        "lock": "draft"
+      }
     }
   ],
   "escalations": [
@@ -627,6 +719,21 @@
       "status": "succeeded",
       "documents": [],
       "items": []
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "poor",
+      "report": {
+        "verdict": "poor",
+        "met": 2,
+        "total": 3,
+        "tested": true,
+        "digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      "hashes": {
+        "draft": "abababababababababababababababababababababababababababababababab"
+      }
     }
   ],
   "malformed_receipt_results": [
@@ -729,6 +836,27 @@
             "label": "Go"
           }
         ]
+      },
+      {
+        "wait_id": "wait-bound",
+        "stage_id": "confirm",
+        "kind": "plan_decision",
+        "question": "Go ahead with the draft?",
+        "options": [
+          {
+            "id": "yes",
+            "label": "Go ahead"
+          },
+          {
+            "id": "edit",
+            "label": "Change it"
+          }
+        ],
+        "expires_at_ms": 0,
+        "binds": {
+          "name": "draft",
+          "sha256": "abababababababababababababababababababababababababababababababab"
+        }
       }
     ]
   },
@@ -1009,6 +1137,54 @@
     {
       "status": 422,
       "error": "client_update_required"
+    },
+    {
+      "status": 400,
+      "error": "missing_inputs"
+    },
+    {
+      "status": 400,
+      "error": "invalid_inputs"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_inputs"
+    },
+    {
+      "status": 400,
+      "error": "invalid_report"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_report"
+    },
+    {
+      "status": 400,
+      "error": "invalid_hashes"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_hashes"
+    }
+  ],
+  "start_requests": [
+    {
+      "workflow_id": "sample-flow",
+      "issue": {
+        "title": "Sample issue",
+        "summary": "A made-up issue.",
+        "labels": [
+          "sample"
+        ]
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each"
+      ],
+      "inputs": {
+        "size": "large",
+        "mode": "fast-path"
+      }
     }
   ],
   "lite": {

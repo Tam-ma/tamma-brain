@@ -25,6 +25,16 @@
         "null"
       ]
     },
+    "inputs": {
+      "description": "A value for every input the flow declares (Tamma #800), each name and value an id ([`inputs_ok`]). The client works them out from the issue's labels; label text never leaves the computer. Passed to the cell unchanged.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },

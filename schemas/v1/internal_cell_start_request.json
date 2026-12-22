@@ -23,6 +23,16 @@
         "type": "string"
       }
     },
+    "inputs": {
+      "description": "The start's `inputs` (Tamma #800), as the client sent them.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },

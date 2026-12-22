@@ -353,6 +353,22 @@
         "secret-tracked-rotate"
       ]
     },
+    "ReportValue": {
+      "description": "One reported value: a closed id or a SHA-256 (text), a count or a bool. Never free text, a fraction, a list or an object.",
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "RequirementsReceipt": {
       "description": "`desktop-requirements` step results: `assess` reports `verdict`, `ask` reports `questions`, `incorporate` reports `new_questions`.",
       "type": "object",
@@ -573,6 +589,16 @@
             }
           ]
         },
+        "hashes": {
+          "description": "Of a step with `hash` (Tamma #800): each hash's name and SHA-256 in lower-case hex, within [`hashes_ok`].",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "items": {
           "description": "A `for_each` step's targets, and only there (Tamma #799). An empty list is sent and kept as `[]`; left out means \"not reported\", which is never a success. Passed to the cell unchanged; the cell checks the list (`400 invalid_items`, `400 unexpected_items`).",
           "type": [
@@ -605,6 +631,16 @@
               "type": "null"
             }
           ]
+        },
+        "report": {
+          "description": "Of a step with `output` (Tamma #800): the values it declares, each an id, a count, a bool or a SHA-256. Passed to the cell unchanged within [`report_ok`]; the cell checks them against the step.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/definitions/ReportValue"
+          }
         },
         "requirements": {
           "description": "`desktop-requirements` stages only.",

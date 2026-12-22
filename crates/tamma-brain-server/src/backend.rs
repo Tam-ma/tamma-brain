@@ -27,7 +27,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
-    check_capabilities,
+    check_capabilities, hashes_ok, inputs_ok,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
@@ -39,7 +39,7 @@ use tamma_brain_protocol::{
         PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    limits as L,
+    is_sha256_hex, limits as L, receipt_result_ok, report_ok,
     triage::{
         answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
         is_closed_vocabulary_workflow, needs_run_context,
@@ -449,6 +449,9 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
         && w.questions.as_ref().map_or(true, |qs| {
             qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
         })
+        && w.binds.as_ref().map_or(true, |b| {
+            receipt_result_ok(&b.name) && is_sha256_hex(&b.sha256)
+        })
 }
 
 /// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
@@ -584,6 +587,7 @@ fn public_run(
                 assumed,
                 assumption_reason,
                 expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
+                binds: w.binds,
             })
         }
         _ => None,
@@ -752,6 +756,50 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
             e.from_stage.len() <= MAX_SUB_FLOW_READ_ID
                 && is_valid_id(&e.from_stage)
                 && (1..=MAX_FOR_EACH_TARGETS as u32).contains(&e.max)
+        })
+        && x.output.as_ref().map_or(true, output_in_bounds)
+        && x.hash.as_ref().map_or(true, |h| {
+            h.lock.as_deref().map_or(true, receipt_result_ok)
+                && h.matches.as_deref().map_or(true, receipt_result_ok)
+                && h.sha256.as_deref().map_or(true, is_sha256_hex)
+        })
+}
+
+/// Most values one `enum` of a step's report lists, as the cell's stage
+/// `result` (`MaxResults`).
+const MAX_REPORT_ENUM_VALUES: usize = 16;
+/// Largest `local` part or rule condition passed on, serialized.
+const MAX_OUTPUT_PART_BYTES: usize = 4 * 1024;
+
+/// A step's `output` within the cell's own bounds (`ValidateOutputs`):
+/// names and values are ids, and the counts are capped. The cell checks
+/// the meaning; the gateway only keeps text and size out.
+fn output_in_bounds(o: &tamma_brain_protocol::StepOutput) -> bool {
+    let small = |v: &serde_json::Value| {
+        serde_json::to_vec(v).is_ok_and(|b| b.len() <= MAX_OUTPUT_PART_BYTES)
+    };
+    o.report.as_ref().map_or(true, |r| {
+        r.len() <= tamma_brain_protocol::MAX_REPORT_FIELDS
+            && r.iter().all(|(k, f)| {
+                receipt_result_ok(k)
+                    && f.values.as_ref().map_or(true, |vs| {
+                        vs.len() <= MAX_REPORT_ENUM_VALUES
+                            && vs.iter().all(|v| receipt_result_ok(v))
+                    })
+            })
+    }) && o.result_from.as_deref().map_or(true, receipt_result_ok)
+        && o.rules.as_ref().map_or(true, |rs| {
+            rs.len() <= tamma_brain_protocol::MAX_OUTPUT_RULES
+                && rs.iter().all(|r| {
+                    receipt_result_ok(&r.result)
+                        && r.condition.len() == 1
+                        && r.condition.keys().all(|k| receipt_result_ok(k))
+                        && r.condition.values().all(small)
+                })
+        })
+        && o.local.as_ref().map_or(true, |l| {
+            l.len() <= tamma_brain_protocol::MAX_OUTPUT_LOCAL_FIELDS
+                && l.iter().all(|(k, v)| receipt_result_ok(k) && small(v))
         })
 }
 
@@ -1304,6 +1352,7 @@ impl ElsaCellBackend {
                     assumed,
                     assumption_reason,
                     expires_at_ms: wire_expires_at_ms,
+                    binds: wait.binds,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -1605,6 +1654,11 @@ impl ElsaCellBackend {
         };
         let issue = compact_issue(&req.issue)?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
+        // The cell's own bounds (`AreWellFormedInputs`); whether the flow
+        // declares them is the cell's to say (`missing_inputs`, …).
+        if req.inputs.as_ref().is_some_and(|i| !inputs_ok(i)) {
+            return Err(CoreError::BadRequest("invalid_inputs".into()));
+        }
         if needs_run_context(&req.workflow_id) && (!is_v2 || req.run_context.is_none()) {
             return Err(CoreError::BadRequest(
                 "this workflow needs protocol_version v2 and a run_context".into(),
@@ -1636,6 +1690,7 @@ impl ElsaCellBackend {
                 language: issue.language.clone(),
             },
             protocol_version: Some(negotiated.into()),
+            inputs: req.inputs.clone(),
         };
         let resp: InternalCellDirectiveResponse = self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
@@ -1737,6 +1792,13 @@ impl ElsaCellBackend {
             .is_some_and(|i| i.len() > MAX_FOR_EACH_TARGETS)
         {
             return Err(CoreError::BadRequest("too many items".into()));
+        }
+        // Closed values only, within the cell's own bounds.
+        if req.receipt.report.as_ref().is_some_and(|r| !report_ok(r)) {
+            return Err(CoreError::BadRequest("invalid_report".into()));
+        }
+        if req.receipt.hashes.as_ref().is_some_and(|h| !hashes_ok(h)) {
+            return Err(CoreError::BadRequest("invalid_hashes".into()));
         }
         // Fan-in: the gateway authenticates completion proofs itself and
         // forwards only verified child instance ids.

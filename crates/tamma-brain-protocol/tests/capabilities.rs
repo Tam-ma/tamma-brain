@@ -18,6 +18,7 @@ fn request(capabilities: Option<Vec<String>>) -> StartRunRequest {
         protocol_version: None,
         run_context: None,
         capabilities,
+        inputs: None,
     }
 }
 

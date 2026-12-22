@@ -70,6 +70,8 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         executed_role: None,
         result: None,
         items: None,
+        hashes: None,
+        report: None,
     }
 }
 
@@ -110,6 +112,8 @@ fn failed() -> StepReceipt {
         executed_role: None,
         result: None,
         items: None,
+        hashes: None,
+        report: None,
     }
 }
 
@@ -140,6 +144,7 @@ fn start_with(
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: protocol_version.map(str::to_string),
+                inputs: None,
             },
             NOW,
         )
@@ -636,6 +641,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            inputs: None,
         },
         NOW,
     );
@@ -651,6 +657,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            inputs: None,
         },
         NOW,
     );
@@ -1296,6 +1303,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
+                inputs: None,
             },
             NOW,
         );
@@ -2173,6 +2181,7 @@ fn clients_without_optional_max_turns_are_told_to_update() {
         protocol_version: protocol.map(Into::into),
         run_context: None,
         capabilities,
+        inputs: None,
     };
     for (protocol, caps) in [
         (Some("v2"), None),
@@ -2507,6 +2516,8 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         executed_role: role,
         result: None,
         items: None,
+        hashes: None,
+        report: None,
     };
 
     // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.
@@ -2731,6 +2742,7 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         issue: issue(),
         client_request_id: None,
         protocol_version: Some("v2".into()),
+        inputs: None,
     };
     let err = e
         .start_run(&auth(), &request(&["optional_max_turns"]), NOW)

@@ -793,6 +793,7 @@ async fn next(
                 assumed: None,
                 assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
+                binds: None,
             }),
         );
     }
@@ -823,6 +824,7 @@ async fn next(
                         text: "Which platforms?".into(),
                         options: vec!["macOS".into(), "Windows".into()],
                     }]),
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -885,6 +887,7 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -961,6 +964,7 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());

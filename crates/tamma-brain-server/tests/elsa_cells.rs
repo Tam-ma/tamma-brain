@@ -2589,6 +2589,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             assumed: None,
             assumption_reason: None,
             expires_at_ms: Some(0),
+            binds: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -3613,6 +3614,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         assumption_reason: Some("round_cap".into()),
         expires_at_ms: Some(0),
         questions: None,
+        binds: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3670,6 +3672,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         assumption_reason: None,
         expires_at_ms: Some(0),
         questions: None,
+        binds: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -3724,6 +3727,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             assumption_reason: None,
             expires_at_ms: Some(0),
             questions: None,
+            binds: None,
         })
     };
 
@@ -3867,6 +3871,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
         assumption_reason: None,
         expires_at_ms: Some(0),
         questions: None,
+        binds: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);

@@ -509,6 +509,13 @@ fn cell_error_codes_are_listed() {
         (400, "invalid_items"),
         (400, "unexpected_items"),
         (422, "client_update_required"),
+        (400, "missing_inputs"),
+        (400, "invalid_inputs"),
+        (400, "unexpected_inputs"),
+        (400, "invalid_report"),
+        (400, "unexpected_report"),
+        (400, "invalid_hashes"),
+        (400, "unexpected_hashes"),
     ] {
         assert!(codes.contains(&want), "{want:?}");
     }
@@ -524,5 +531,71 @@ fn for_each_failure_reasons_have_examples() {
         .collect();
     for want in tamma_brain_protocol::FOR_EACH_FAILURE_REASONS {
         assert!(codes.contains(want), "{want}");
+    }
+}
+
+/// Tamma #800 (engine 8): a step's `output` and `hash`, a receipt's
+/// `report` and `hashes`, a wait's `binds` and a start's `inputs` round-trip
+/// unchanged, and their closed parts refuse anything else.
+#[test]
+fn engine_8_fields_round_trip_and_refuse_unknown_fields() {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, StartRunRequest, StepReceipt};
+    let f = fixture();
+    let step = &items(&f, "steps")[0];
+    for key in ["output", "hash"] {
+        assert!(step[key].is_object(), "steps[0].{key}");
+    }
+    assert!(items(&f, "steps")
+        .iter()
+        .any(|s| s["hash"]["lock"].is_string()));
+    let receipt = items(&f, "receipts")
+        .iter()
+        .find(|r| r.get("report").is_some() && r.get("hashes").is_some())
+        .expect("a receipt with report and hashes");
+    round_trips::<StepReceipt>("receipt with report", receipt);
+    let wait = items(&f["waits"], "kinds")
+        .iter()
+        .find(|w| w.get("binds").is_some())
+        .expect("a wait with binds");
+    round_trips::<InternalAwaitHuman>("wait with binds", wait);
+    for (i, s) in items(&f, "start_requests").iter().enumerate() {
+        round_trips::<StartRunRequest>(&format!("start_requests[{i}]"), s);
+    }
+    assert!(items(&f, "start_requests")
+        .iter()
+        .any(|s| s["inputs"].is_object()));
+
+    let refused = |what: &str, v: Value, ok: bool| {
+        assert_eq!(
+            serde_json::from_value::<InternalStep>(v).is_ok(),
+            ok,
+            "{what}"
+        );
+    };
+    for (key, field) in [
+        ("output", "sample_future_field"),
+        ("hash", "sample_future_field"),
+    ] {
+        let mut bad = step.clone();
+        bad[key][field] = Value::Bool(true);
+        refused(key, bad, false);
+    }
+    let mut bad = step.clone();
+    bad["output"]["report"]["met"] = serde_json::json!({"count": true, "range": 3});
+    refused("report field", bad, false);
+    let mut bad = wait.clone();
+    bad["binds"]["sample_future_field"] = Value::Bool(true);
+    assert!(serde_json::from_value::<InternalAwaitHuman>(bad).is_err());
+    // A report value is an id, a count, a bool or a sha256: never an
+    // object, a list or a fraction.
+    for v in [
+        serde_json::json!({"a": 1}),
+        serde_json::json!([1]),
+        serde_json::json!(1.5),
+        serde_json::json!(-1),
+    ] {
+        let mut bad = receipt.clone();
+        bad["report"]["met"] = v.clone();
+        assert!(serde_json::from_value::<StepReceipt>(bad).is_err(), "{v}");
     }
 }

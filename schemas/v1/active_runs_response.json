@@ -135,6 +135,17 @@
             "null"
           ]
         },
+        "binds": {
+          "description": "The locked hash this answer is for (Tamma #800).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HashBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "expires_at_ms": {
           "type": [
             "integer",
@@ -209,6 +220,23 @@
           "$ref": "#/definitions/ChildRunState"
         }
       }
+    },
+    "HashBinding": {
+      "description": "The locked hash a person's answer is for (Tamma #800).",
+      "type": "object",
+      "required": [
+        "name",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     },
     "HumanWaitKind": {
       "description": "Kind of human decision/input the paused workflow is waiting for.",

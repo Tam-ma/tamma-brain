@@ -339,6 +339,7 @@ mod flow_ref_tests {
             },
             client_request_id: None,
             protocol_version: Some("v2".into()),
+            inputs: None,
         };
         let resp = e.start_run(&auth, &req, 1).expect("start");
         let evs = on_start(&resp, "sample-main", 1);
