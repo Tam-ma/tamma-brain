@@ -573,6 +573,16 @@
             }
           ]
         },
+        "items": {
+          "description": "A `for_each` step's targets, and only there (Tamma #799). An empty list is sent and kept as `[]`; left out means \"not reported\", which is never a success. Passed to the cell unchanged; the cell checks the list (`400 invalid_items`, `400 unexpected_items`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/StepReceiptItem"
+          }
+        },
         "lint_passed": {
           "type": [
             "boolean",
@@ -661,6 +671,63 @@
           ]
         }
       }
+    },
+    "StepReceiptItem": {
+      "description": "How one target of a `for_each` step ended.",
+      "type": "object",
+      "required": [
+        "id",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "description": "`target-0`, `target-1`, … without a gap.",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "Left out on `succeeded`, required otherwise (the cell checks it).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/TargetStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TargetReasonCode": {
+      "description": "Why a target did not succeed: Tamma #799's closed list.",
+      "type": "string",
+      "enum": [
+        "failed",
+        "skipped_after_failure",
+        "approval_denied",
+        "plan_changed",
+        "missing_stage_output",
+        "truncated_stage_output",
+        "cancelled",
+        "interrupted",
+        "timed_out",
+        "unreachable",
+        "governance_denied",
+        "unknown_state",
+        "too_many_items"
+      ]
+    },
+    "TargetStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "skipped",
+        "unknown"
+      ]
     },
     "TriageAutomation": {
       "type": "string",

@@ -491,6 +491,49 @@
       },
       "additionalProperties": false
     },
+    "ForEach": {
+      "description": "How a step repeats once per target (Tamma #799). The client reads the targets from its own output of `from_stage`; their names never leave the computer.",
+      "type": "object",
+      "required": [
+        "from_stage",
+        "max",
+        "mode",
+        "on_error"
+      ],
+      "properties": {
+        "from_stage": {
+          "description": "The earlier stage whose output lists the targets.",
+          "type": "string"
+        },
+        "max": {
+          "description": "The most targets, 1 to [`MAX_FOR_EACH_TARGETS`].",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "mode": {
+          "$ref": "#/definitions/ForEachMode"
+        },
+        "on_error": {
+          "$ref": "#/definitions/ForEachOnError"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ForEachMode": {
+      "description": "The only mode engine 7 runs.",
+      "type": "string",
+      "enum": [
+        "sequential"
+      ]
+    },
+    "ForEachOnError": {
+      "description": "The only error handling engine 7 runs: stop at the first target that fails.",
+      "type": "string",
+      "enum": [
+        "stop"
+      ]
+    },
     "HaltCode": {
       "oneOf": [
         {
@@ -943,6 +986,17 @@
           "items": {
             "$ref": "#/definitions/ExactCall"
           }
+        },
+        "for_each": {
+          "description": "Tamma #799 (engine 7): the client repeats this step once per target an earlier stage listed, and sends one receipt with [`StepReceipt::items`]. The cell always fills in the defaults.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ForEach"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "labels": {
           "description": "Brain-supplied tracker labels on `labels.write` stages (Story D15-2b).",

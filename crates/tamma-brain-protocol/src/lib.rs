@@ -9,9 +9,11 @@
 
 pub mod erasure_log;
 pub mod github;
+pub mod json_keys;
 pub mod repo_hygiene;
 pub mod schema;
 pub mod triage;
 pub mod v1;
 
+pub use json_keys::{refuse_duplicate_keys, ERROR_DUPLICATE_KEY};
 pub use v1::*;

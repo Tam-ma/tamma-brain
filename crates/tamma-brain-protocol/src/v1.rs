@@ -439,6 +439,11 @@ pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 /// run history. A workflow that reads stages starts only for such a client.
 pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
 
+/// Client capability declaring that the client runs `for_each` steps and
+/// reports their `items` (Tamma #799). A cell refuses a flow that uses
+/// `for_each` for a client without it (`422 client_update_required`).
+pub const CAPABILITY_FOR_EACH: &str = "for_each";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -454,8 +459,11 @@ pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> boo
 /// Only transport-level compatibility capabilities that plain v1 start bodies cannot carry
 /// safely are accepted from the HTTP header; workflow feature capabilities such as `file_issue`
 /// or `acceptance` must come from the JSON start body.
-const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] =
-    &[CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES];
+const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+    CAPABILITY_FOR_EACH,
+];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
 const MAX_CAPABILITIES_HEADER_BYTES: usize =
@@ -840,6 +848,11 @@ pub struct StepExtras {
     pub retry_policy: Option<StepRetryPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<StepApprovalPolicy>,
+    /// Tamma #799 (engine 7): the client repeats this step once per target
+    /// an earlier stage listed, and sends one receipt with
+    /// [`StepReceipt::items`]. The cell always fills in the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<ForEach>,
 }
 
 impl StepExtras {
@@ -851,12 +864,105 @@ impl StepExtras {
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        for_each: None,
     };
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
+
+/// Most targets one `for_each` step repeats over (the cell's
+/// `CatalogForEach.MaxTargets`).
+pub const MAX_FOR_EACH_TARGETS: usize = 32;
+
+/// How a step repeats once per target (Tamma #799). The client reads the
+/// targets from its own output of `from_stage`; their names never leave
+/// the computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForEach {
+    /// The earlier stage whose output lists the targets.
+    pub from_stage: String,
+    /// The most targets, 1 to [`MAX_FOR_EACH_TARGETS`].
+    pub max: u32,
+    pub mode: ForEachMode,
+    pub on_error: ForEachOnError,
+}
+
+/// The only mode engine 7 runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachMode {
+    Sequential,
+}
+
+/// The only error handling engine 7 runs: stop at the first target that
+/// fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachOnError {
+    Stop,
+}
+
+/// How one target of a `for_each` step ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepReceiptItem {
+    /// `target-0`, `target-1`, … without a gap.
+    pub id: String,
+    pub status: TargetStatus,
+    /// Left out on `succeeded`, required otherwise (the cell checks it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<TargetReasonCode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetStatus {
+    Succeeded,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+/// Why a target did not succeed: Tamma #799's closed list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetReasonCode {
+    Failed,
+    SkippedAfterFailure,
+    ApprovalDenied,
+    PlanChanged,
+    MissingStageOutput,
+    TruncatedStageOutput,
+    Cancelled,
+    Interrupted,
+    TimedOut,
+    Unreachable,
+    GovernanceDenied,
+    UnknownState,
+    TooManyItems,
+}
+
+/// Reasons a `for_each` stage fails with (Tamma #799). They reach the
+/// client as an escalation's or a wait's `reason_code`, unchanged.
+pub const FOR_EACH_FAILURE_REASONS: [&str; 5] = [
+    "targets_failed",
+    "targets_unknown",
+    "items_missing",
+    "no_targets",
+    "plan_changed",
+];
+
+/// Cell `400` codes for a `for_each` receipt: a malformed `items` list, and
+/// `items` on a stage without `for_each`. The client sees them unchanged.
+pub const CELL_ERROR_INVALID_ITEMS: &str = "invalid_items";
+pub const CELL_ERROR_UNEXPECTED_ITEMS: &str = "unexpected_items";
+/// Cell `422` on start: the flow, or a child flow it pins, uses `for_each`
+/// and the client did not declare [`CAPABILITY_FOR_EACH`]. No run is made.
+/// The client sees the code unchanged.
+pub const CELL_ERROR_CLIENT_UPDATE_REQUIRED: &str = "client_update_required";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1131,6 +1237,12 @@ pub struct StepReceipt {
     /// malformed value is refused (see [`receipt_result_ok`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// A `for_each` step's targets, and only there (Tamma #799). An empty
+    /// list is sent and kept as `[]`; left out means "not reported", which
+    /// is never a success. Passed to the cell unchanged; the cell checks
+    /// the list (`400 invalid_items`, `400 unexpected_items`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<StepReceiptItem>>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -2211,7 +2323,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 17] = [
+        pub const KEYS: [&'static str; 18] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -2229,6 +2341,7 @@ pub mod internal {
             "poll_interval_ms",
             "retry_policy",
             "approval_policy",
+            "for_each",
         ];
     }
 

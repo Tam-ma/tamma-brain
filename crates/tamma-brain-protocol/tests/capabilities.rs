@@ -54,3 +54,25 @@ fn header_capabilities_merge_in_a_fixed_order_without_duplicates() {
     ));
     assert!(!client_declares(None, CAPABILITY_READS_STAGES));
 }
+
+/// Tamma #799: Desktop declares `for_each` in the header too.
+#[test]
+fn for_each_is_negotiable_in_the_header() {
+    use tamma_brain_protocol::CAPABILITY_FOR_EACH;
+    assert_eq!(CAPABILITY_FOR_EACH, "for_each");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["for_each"]).expect("merge");
+    assert_eq!(req.capabilities, Some(vec!["for_each".to_string()]));
+    // Fixed order: after the two older ones.
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["for_each, reads_stages, optional_max_turns"])
+        .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_OPTIONAL_MAX_TURNS.to_string(),
+            CAPABILITY_READS_STAGES.to_string(),
+            CAPABILITY_FOR_EACH.to_string(),
+        ])
+    );
+}

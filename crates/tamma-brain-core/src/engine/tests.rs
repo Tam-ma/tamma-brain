@@ -69,6 +69,7 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         changed: None,
         executed_role: None,
         result: None,
+        items: None,
     }
 }
 
@@ -108,6 +109,7 @@ fn failed() -> StepReceipt {
         changed: None,
         executed_role: None,
         result: None,
+        items: None,
     }
 }
 
@@ -2504,6 +2506,7 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         acceptance: None,
         executed_role: role,
         result: None,
+        items: None,
     };
 
     // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.

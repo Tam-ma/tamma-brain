@@ -1,6 +1,6 @@
 {
   "format": "tamma.brain-protocol-contract.v1",
-  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once.",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out.",
   "exact_calls": [
     {
       "type": "provider_turn",
@@ -178,6 +178,12 @@
         "mode": "always_ask",
         "action_id": "sample-action",
         "action_level": 2
+      },
+      "for_each": {
+        "from_stage": "find",
+        "max": 10,
+        "mode": "sequential",
+        "on_error": "stop"
       }
     },
     {
@@ -443,6 +449,31 @@
       "stage_id": "deliver",
       "reason_code": "undo_failed",
       "message": "The change failed and could not be undone."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "targets_failed",
+      "message": "Stage 'tidy' did not finish all its targets: 1 succeeded, 1 failed, 0 skipped, 0 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "targets_unknown",
+      "message": "Stage 'tidy' did not finish all its targets: 1 succeeded, 0 failed, 0 skipped, 1 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "items_missing",
+      "message": "Stage 'tidy' did not report its targets."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "no_targets",
+      "message": "Stage 'tidy' did not finish all its targets: 0 succeeded, 0 failed, 0 skipped, 0 unknown."
+    },
+    {
+      "stage_id": "tidy",
+      "reason_code": "plan_changed",
+      "message": "Stage 'tidy' reported another number of targets than before for the same list."
     }
   ],
   "unknown_exact_call": {
@@ -516,6 +547,86 @@
           "summary_id": "sum-1"
         }
       ]
+    },
+    {
+      "status": "failed",
+      "documents": [],
+      "items": [
+        {
+          "id": "target-0",
+          "status": "succeeded"
+        },
+        {
+          "id": "target-1",
+          "status": "failed",
+          "reason_code": "failed"
+        },
+        {
+          "id": "target-2",
+          "status": "skipped",
+          "reason_code": "skipped_after_failure"
+        },
+        {
+          "id": "target-3",
+          "status": "unknown",
+          "reason_code": "approval_denied"
+        },
+        {
+          "id": "target-4",
+          "status": "failed",
+          "reason_code": "plan_changed"
+        },
+        {
+          "id": "target-5",
+          "status": "skipped",
+          "reason_code": "missing_stage_output"
+        },
+        {
+          "id": "target-6",
+          "status": "unknown",
+          "reason_code": "truncated_stage_output"
+        },
+        {
+          "id": "target-7",
+          "status": "failed",
+          "reason_code": "cancelled"
+        },
+        {
+          "id": "target-8",
+          "status": "skipped",
+          "reason_code": "interrupted"
+        },
+        {
+          "id": "target-9",
+          "status": "unknown",
+          "reason_code": "timed_out"
+        },
+        {
+          "id": "target-10",
+          "status": "failed",
+          "reason_code": "unreachable"
+        },
+        {
+          "id": "target-11",
+          "status": "skipped",
+          "reason_code": "governance_denied"
+        },
+        {
+          "id": "target-12",
+          "status": "unknown",
+          "reason_code": "unknown_state"
+        },
+        {
+          "id": "target-13",
+          "status": "failed",
+          "reason_code": "too_many_items"
+        }
+      ]
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "items": []
     }
   ],
   "malformed_receipt_results": [
@@ -884,6 +995,20 @@
       "bookmark_token": "bm-parent-1",
       "started_at_ms": 1800000000000,
       "updated_at_ms": 1800000060000
+    }
+  ],
+  "cell_errors": [
+    {
+      "status": 400,
+      "error": "invalid_items"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_items"
+    },
+    {
+      "status": 422,
+      "error": "client_update_required"
     }
   ],
   "lite": {
