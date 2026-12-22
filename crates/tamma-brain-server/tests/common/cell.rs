@@ -127,6 +127,10 @@ struct Inner {
     /// A `subflow-parent` re-ask reports its child as waiting for a person
     /// (no child at a step) instead of at its step.
     reask_child_waiting: std::sync::atomic::AtomicBool,
+    /// A `subflow-parent` re-ask reports its child as running its own
+    /// children (a nested spawn): not at a step, and not waiting for a
+    /// person, as the bridge reports such a child.
+    reask_child_nested: std::sync::atomic::AtomicBool,
     /// The next `subflow-parent` re-ask reports its child where it was
     /// before its last step: a re-ask the cell answered just before another
     /// replica's step of the child went through.
@@ -135,6 +139,12 @@ struct Inner {
     busy: AtomicU32,
     /// How long every request takes, in milliseconds.
     delay_ms: AtomicU64,
+    /// A resume of a finished instance answers with how it ended, as the
+    /// bridge does for an ending it marks replayable.
+    replay_endings: std::sync::atomic::AtomicBool,
+    /// The next `respond` is answered at once and its reply held back this
+    /// long (milliseconds): a reply still on its way while others go on.
+    respond_reply_delay_ms: AtomicU64,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -198,9 +208,12 @@ impl MockCell {
             active_child_states: Mutex::new(None),
             active_children: Mutex::new(None),
             reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
+            reask_child_nested: std::sync::atomic::AtomicBool::new(false),
             stale_reask: std::sync::atomic::AtomicBool::new(false),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
+            replay_endings: std::sync::atomic::AtomicBool::new(false),
+            respond_reply_delay_ms: AtomicU64::new(0),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -294,6 +307,14 @@ impl MockCell {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A `subflow-parent` re-ask reports its child as running children of
+    /// its own (no child at a step; its state `running`).
+    pub fn reask_child_nested(&self, nested: bool) {
+        self.inner
+            .reask_child_nested
+            .store(nested, Ordering::Relaxed);
+    }
+
     pub fn reask_child_waiting(&self, waiting: bool) {
         self.inner
             .reask_child_waiting
@@ -307,6 +328,21 @@ impl MockCell {
     /// The next `n` seat erases answer `503 {"error":"seat_busy"}`.
     pub fn busy_next(&self, n: u32) {
         self.inner.busy.store(n, Ordering::Relaxed);
+    }
+
+    /// A resume of a finished instance answers with how it ended (the
+    /// bridge's replayable endings), not a bare `409`.
+    pub fn replay_endings(&self, on: bool) {
+        self.inner.replay_endings.store(on, Ordering::Relaxed);
+    }
+
+    /// The next `respond` is done at once, and its reply reaches the
+    /// gateway only `delay` later.
+    pub fn delay_next_respond_reply(&self, delay: Duration) {
+        let ms = delay.as_millis() as u64;
+        self.inner
+            .respond_reply_delay_ms
+            .store(ms, Ordering::Relaxed);
     }
 
     /// Every request takes `delay` from now on.
@@ -672,7 +708,8 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     } else {
         tamma_brain_protocol::ChildRunState::Running
     };
-    let children = if waiting || child.finished {
+    let nested = inner.reask_child_nested.load(Ordering::Relaxed);
+    let children = if waiting || nested || child.finished {
         vec![]
     } else {
         vec![InternalChildSpawn {
@@ -1180,6 +1217,19 @@ async fn next(
 
 async fn respond_wait(
     State(inner): State<Arc<Inner>>,
+    tenant: Extension<VerifiedTenant>,
+    req: Json<InternalCellRespondRequest>,
+) -> Response {
+    let reply = respond_now(State(inner.clone()), tenant, req).await;
+    let delay = inner.respond_reply_delay_ms.swap(0, Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    reply
+}
+
+async fn respond_now(
+    State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
     Json(req): Json<InternalCellRespondRequest>,
 ) -> Response {
@@ -1202,6 +1252,13 @@ async fn respond_wait(
         )
             .into_response();
     };
+    // The bridge replays a replayable ending to any resume, whatever its
+    // bookmark: the instance has finished.
+    if req.resume_state.is_some() && inst.finished && inner.replay_endings.load(Ordering::Relaxed) {
+        if let Some(ended) = inst.outcome.clone() {
+            return respond(req.elsa_instance_id, inst.bookmark, ended);
+        }
+    }
     if inst.bookmark != req.bookmark_token {
         return StatusCode::CONFLICT.into_response();
     }

@@ -552,8 +552,16 @@ impl Engine {
         sealed: &str,
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
-        let c = self.tokens.open_unchecked_expiry(sealed)?;
-        Self::check_binding(auth, &c)?;
+        let c = self.open_bound_unchecked_expiry(auth, sealed)?;
+        Self::check_step_expiry(&c, now_ms)?;
+        Ok(c)
+    }
+
+    /// The expiry [`Self::open_bound`] enforces, for a token opened with
+    /// [`Self::open_bound_unchecked_expiry`]: a request served from the
+    /// idempotency cache (within its replay window) skips it, and every
+    /// other request must pass it.
+    pub fn check_step_expiry(c: &RunClaims, now_ms: u64) -> CoreResult<()> {
         if c.cell.is_none()
             && !c.is_terminal()
             && now_ms
@@ -567,7 +575,7 @@ impl Engine {
         if !exempt_expiry && now_ms >= c.expires_at_ms {
             return Err(CoreError::RunTokenExpired);
         }
-        Ok(c)
+        Ok(())
     }
 
     /// Open a run token and verify its pool, seat, and device binding without

@@ -680,6 +680,33 @@ fn reemitted(st: &AppState, advanced: &Advanced, step_seq: u32) -> bool {
         .is_ok_and(|c| c.step_seq == step_seq && !c.is_terminal())
 }
 
+/// Whether a cached respond answer `body` is a cell's re-emission of the
+/// step a token at `step_seq` is at (see [`reemitted`]).
+fn cached_reemission(st: &AppState, body: &[u8], step_seq: u32) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("run_token")?.as_str().map(str::to_owned))
+        .and_then(|t| st.engine.tokens().open_unchecked_expiry(&t).ok())
+        .is_some_and(|c| c.step_seq == step_seq && !c.is_terminal())
+}
+
+/// Whether step `step_seq` of the run `scope` has been answered (its
+/// high-water mark, or its kept position, is at or past it).
+fn answered(st: &AppState, scope: &[u8; 16], step_seq: u32, now: u64) -> Result<bool, ApiError> {
+    Ok(st
+        .idem
+        .high_water(scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
+        .is_some_and(|h| h >= step_seq))
+}
+
+/// The answer to a resume after the run moved on without it: nothing it
+/// could return is on the run's chain, so it returns nothing, and the
+/// client asks again with its newest token (or the parent's re-ask).
+fn moved_on() -> CoreError {
+    CoreError::Conflict("the run moved on; ask again with its newest token")
+}
+
 /// The 503 for a store that cannot answer: nothing is known to be
 /// recorded, and a retry is safe.
 fn store_unavailable() -> CoreError {
@@ -727,7 +754,11 @@ async fn next_step(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
-    let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
+    // The seal and the seat binding are checked before anything is read;
+    // the token's expiry only after the cache: the answer to a step sent
+    // again within the replay window is served even when the token that
+    // sent it has since expired (its answer was lost on the way).
+    let claims = match st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token) {
         Ok(c) => c,
         Err(e) => {
             if matches!(
@@ -746,11 +777,14 @@ async fn next_step(
         op: Op::NextStep,
     };
     let fp = sha256(&[&encode(&req)?]);
-    match st.idem.lookup(&key, &fp, now) {
-        IdemOutcome::Hit(body) => {
-            st.metrics.idempotent_replay();
-            return Ok(json_bytes(body, true));
-        }
+    let cached = st.idem.lookup(&key, &fp, now);
+    if let IdemOutcome::Hit(body) = cached {
+        st.metrics.idempotent_replay();
+        return Ok(json_bytes(body, true));
+    }
+    tamma_brain_core::engine::Engine::check_step_expiry(&claims, now)?;
+    match cached {
+        IdemOutcome::Hit(_) | IdemOutcome::Miss => {}
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -759,7 +793,6 @@ async fn next_step(
             )
             .into());
         }
-        IdemOutcome::Miss => {}
     }
     if st
         .idem
@@ -871,6 +904,15 @@ async fn respond(
             };
             match st.idem.lookup(&key, &fp, now) {
                 IdemOutcome::Hit(body) => {
+                    // A cached re-emission holds the step it was asked at:
+                    // once a receipt has answered that step, its token is
+                    // used, and it is not handed out again.
+                    if claims.cell.is_some()
+                        && cached_reemission(&st, &body, claims.step_seq)
+                        && answered(&st, claims.run_id.as_bytes(), claims.step_seq, now)?
+                    {
+                        return Err(moved_on().into());
+                    }
                     st.metrics.idempotent_replay();
                     return Ok(json_bytes(body, true));
                 }
@@ -942,8 +984,17 @@ async fn respond(
     // The cell answered a resume with the step it was at, under the same
     // bookmark: nothing moved, so nothing is claimed. The step stays open
     // for the receipt that answers it, and the run's position stays where
-    // it is (`ElsaCellBackend::respond` keeps the step sequence).
-    if !(is_cell && reemitted(&st, &advanced, step_seq)) {
+    // it is (`ElsaCellBackend::respond` keeps the step sequence). A
+    // receipt may have answered that step while the resume was out; then
+    // the token it would return is used, and the client re-asks.
+    if is_cell && reemitted(&st, &advanced, step_seq) {
+        if answered(&st, &key.scope, step_seq, now)? {
+            return Err(moved_on().into());
+        }
+        if let Some(cid_key) = cid_idem {
+            let _ = st.idem.store(cid_key, fp, body.clone(), now);
+        }
+    } else {
         let position = child_position(&st, is_child, &advanced, step_seq);
         match st
             .idem

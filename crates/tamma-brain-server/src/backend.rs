@@ -2210,6 +2210,16 @@ impl ElsaCellBackend {
                 resp.decision,
                 InternalCellDecision::Execute(_) | InternalCellDecision::SpawnSubWorkflows { .. }
             );
+        // A resume carries no answer, so it never moves the run's chain on.
+        // The bridge answers one with anything else only when the run has
+        // already moved without it (a replayed ending, after a receipt or
+        // the cell's own timer): that answer belongs to whoever moved it,
+        // so this resume gets nothing built on its old token, and asks again.
+        if req.resume_state.is_some() && !reemitted {
+            return Err(CoreError::Conflict(
+                "the run moved on; ask again with its newest token",
+            ));
+        }
         let mut next = claims;
         if !reemitted {
             next.step_seq = next_step_seq;

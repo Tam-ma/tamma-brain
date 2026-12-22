@@ -768,7 +768,12 @@ fn a_kept_position_is_a_floor_after_its_mark_expires() {
         ),
         IdemOutcome::Miss
     );
-    m.expire_now(&format!("tamma:brain:v1:hwm:{{{}}}", hex::encode(scope)));
+    // The mark and the cached answer both expire: only the position is
+    // left, so the floor alone refuses the old steps below.
+    let keys = tamma_brain_redis::KeySpace::new(tamma_brain_redis::DEFAULT_PREFIX).expect("keys");
+    m.expire_now(&keys.hwm(&scope));
+    m.expire_now(&keys.idem(&scope, Op::NextStep, 3));
+    assert_eq!(a.idempotency.lookup(&ik(3), &[0; 32], 0), IdemOutcome::Miss);
     assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(3)));
     for seq in [1, 2, 3] {
         let old = tamma_brain_core::store::RunPosition {

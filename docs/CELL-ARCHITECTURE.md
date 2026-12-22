@@ -213,7 +213,25 @@ never leave the gateway.
   sequence and on its chain, claims nothing in the idempotency store and moves no position.
   The receipt for that step can still answer it, on any replica and in either order, so a
   resume can never take a step from the receipt the cell accepted. A resume of a step whose
-  receipt was already answered is stale (`409`) and returns no token.
+  receipt was already answered is stale (`409`) and returns no token, and so is one whose
+  re-emission comes back after a receipt answered the step meanwhile (the gateway reads the
+  mark again before it answers).
+* **A resume never moves the chain.** A `respond` with only `resume_state` (no wait, no
+  choice) carries no answer, so the gateway never advances a token on it and never claims a
+  step for it. Any answer from the cell other than a re-emission under the same bookmark
+  means the run moved without this resume (a replayed ending after another receipt, or after
+  the cell's own timer): that answer is `409` ("ask again with its newest token"), with no
+  token, proof or decision. In the bridge (`RespondAsync` with a resume state, the gateway
+  always sending `expired: false`) the only other success is a finished run's replayable
+  ending; a `sub_flow` spawn that was cut off (`SpawnRequest`) does advance on a resume, but
+  its bookmark is never put in an answer, so no gateway token can carry it. A run the cell
+  ended on its own timer is read through `events`.
+* A resume sent again with the same `client_request_id` gets the same answer back, marked
+  as a replay, without asking the cell and still claiming nothing. Once a receipt has
+  answered that step, the cached re-emission is not served again (`409`): its token is used.
+* The answer to a step sent again within the replay window (15 min) is served from the
+  cache even when the step token has since expired: the token's seal and seat binding are
+  checked first, and its expiry only for a request the cache does not answer.
 * **A kept position never goes back.** The step a position follows is a floor for the run's
   high-water mark, in the pre-check and in the atomic claim (the same Lua script reads it in
   Redis), even after the mark itself has expired.
@@ -237,6 +255,12 @@ never leave the gateway.
   token answers nothing. Recovering it needs the cell to send, for each child at a wait on the
   re-ask, its bookmark and the wait itself (as `InternalAwaitHuman`), so the gateway can mint a
   wait token bound to that bookmark and the child's kept position, as it does for a step.
+* A third known exception: a child that spawned children of its own (a nested spawn) is not
+  at a step, so the bridge's re-ask of its parent names it only in `child_states`, as
+  `running`, with no bookmark. The gateway gives no token for it and invents none. If the
+  answer carrying that child's own spawn is lost past the replay window, it is not
+  recovered through the parent; it fails closed, as a waiting child does. Recovering it
+  needs the same cell change: the bookmark of each such child on the re-ask.
 * Lite runs no cell spawns, so it keeps no positions.
 
 Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer

@@ -111,11 +111,17 @@ All are `POST` with a JSON body.
    back continues the run as `next-step` would.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
+   A resume carries no answer: it gives back the step the run is at, with the same step
+   sequence, and takes nothing. If the run moved on without it (another device answered
+   the step, or the run ended on its own), it is `409` with no token: ask again with the
+   newest token you hold, or read the run's `events`.
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    `events` returns none, so keep the current token. Repeating one of those three calls,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
-   replays the original answer and sets `x-tamma-idempotent-replay: true`.
+   replays the original answer and sets `x-tamma-idempotent-replay: true`. A step sent
+   again within the replay window (15 min) is answered even if its token has expired
+   since; any other call needs a live token.
 
 A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.
 
