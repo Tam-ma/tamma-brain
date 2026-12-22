@@ -185,26 +185,28 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The go-live cell: Tamma dff2ab5 (#808, engine 12), with #809's test store
-          # build arg, so run.sh signs a flow store of its own per run.
-          - name: engine 12
-            ref: dff2ab5ed336880477e2033610aaa42bda6e875c
-            # S1 upgrade check: the go-live upgrade, from the cells in production.
-            upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+          # The next cell: Tamma bff40d0 (main with #810 and #811: the cell's workflow
+          # catalog and delivers_changes; engine 12), with the test store build arg,
+          # so run.sh signs a flow store of its own per run.
+          - name: catalog, bff40d0
+            ref: bff40d0f090dc85e4a6bb51a768a7e4384cc7207
+            # S1 upgrade check: from the cells in production (dff2ab5, below).
+            upgrade_from: dff2ab5ed336880477e2033610aaa42bda6e875c
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: 65fa001f8d9cfbd868404bae371100c8ccb54d69
-            # Runs paused on the baseline cells go on after the upgrade
+            rollback_to: dff2ab5ed336880477e2033610aaa42bda6e875c
+            # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
-          # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
-          # It still has its flows built in; newer cells read them from the
-          # signed flow store. REMOVE THIS ENTRY once the dff2ab5 image is live.
-          - name: live sha-65fa001
-            ref: 65fa001f8d9cfbd868404bae371100c8ccb54d69
-            # S1 upgrade check: from the cell before #588 (Tamma #587).
-            upgrade_from: e70a78934d640ea2d235313ca5e0bd35aa0a7965
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-dff2ab5 on both
+          # pools (Tamma #808, engine 12). Built here from the same commit, with the
+          # test store build arg as above: production's image trusts production's
+          # flow store, this one the run's own. No cell catalog route yet.
+          - name: live sha-dff2ab5
+            ref: dff2ab5ed336880477e2033610aaa42bda6e875c
+            # S1 upgrade check: from the cells before (sha-65fa001), on whose
+            # databases the production cells now run.
+            upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
