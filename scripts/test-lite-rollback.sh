@@ -7,6 +7,8 @@
 #                                   back to
 #   deploy/lite/rollback.sh         roll back, check through the route, and
 #                                   say whether the route stays
+#   deploy/lite/relay-secrets.sh    the relay's secrets, which no Lite deploy
+#                                   writes, are still there after each write
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -241,12 +243,14 @@ case "\$url" in
 esac
 EOF
 # The fake gh: FAKE_GH_<k> or FAKE_GH is the number of running Hetzner
-# deploys, or "fail".
+# deploys, or "fail"; FAKE_GH_API the same for the Flow relay API key
+# workflow.
 cat >"$T/bin/fake-gh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$T/gh-calls"
 k=\$(( \$(cat "$T/n.gh" 2>/dev/null || echo 0) + 1 )); echo "\$k" >"$T/n.gh"
 var="FAKE_GH_\$k"; a="\${!var:-\${FAKE_GH:-0}}"
+case "\$*" in *flow-relay-api-key.yml*) a="\${FAKE_GH_API:-0}" ;; esac
 [ "\$a" != fail ] || { echo "HTTP 502" >&2; exit 1; }
 echo "\$a"
 EOF
@@ -261,6 +265,7 @@ echo '{"success":false,"errors":[{"code":10013,"message":"internal"}]}' >"$T/err
 c10220 ours.json "$MSG TOKEN_KEYS, WATERMARK_KEY"
 c10220 admin.json "$MSG TOKEN_KEYS, WATERMARK_KEY, ADMIN_TOKEN_SHA256"
 c10220 relay.json "$MSG TOKEN_KEYS, FLOW_RELAY_KEYS"
+c10220 api-relay.json "$MSG TOKEN_KEYS, FLOW_RELAY_API_KEYS"
 c10220 unnamed.json "Cannot deploy: secrets have changed."
 c10220 empty-list.json "$MSG "
 c10220 gap.json "$MSG TOKEN_KEYS, , WATERMARK_KEY"
@@ -277,6 +282,8 @@ deployments router-r1.json true "$R1"
 echo '{"success":true,"result":[{"name":"TOKEN_KEYS"},{"name":"FLOW_RELAY_KEYS"}]}' >"$T/secrets.json"
 echo '{"success":false,"result":[{"name":"TOKEN_KEYS"},{"name":"FLOW_RELAY_KEYS"}]}' >"$T/secrets-unsure.json"
 echo '{"success":true,"result":[{"name":"TOKEN_KEYS"}]}' >"$T/no-relay.json"
+echo '{"success":true,"result":[{"name":"TOKEN_KEYS"},{"name":"FLOW_RELAY_KEYS"},{"name":"FLOW_RELAY_API_KEYS"}]}' >"$T/secrets-api.json"
+echo '{"success":true,"result":[{"name":"FLOW_RELAY_API_KEYS"}]}' >"$T/api-only.json"
 echo '{"channel":"production","seq":36,"packs":{"reference":"2.0.0"}}' >"$T/flows.json"
 
 LITE_OK=(FAKE_POST_tamma_brain_lite_deployments="200 ok.json" FAKE_GET_tamma_brain_lite_deployments="200 lite-v1.json"
@@ -296,7 +303,7 @@ rb() {
     LITE_SCRIPT=tamma-brain-lite ROUTER_SCRIPT=tamma-brain-router \
     LITE_SECRETS="TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256" \
     LITE_PREV="$V1" LITE_PREV_ADMIN_FP="$FP" ADMIN_FP="$FP" ROUTE_LIVE=1 RELAY_KEYS_BEFORE=true \
-    REPO=o/r GH_TOKEN=gh-token ROLLBACK_GH="$T/bin/fake-gh" \
+    REPO=o/r API_KEY_REPO=o/api GH_TOKEN=gh-token ROLLBACK_GH="$T/bin/fake-gh" \
     ROLLBACK_CURL="$T/bin/fake-curl" ROLLBACK_CLOCK="cat $T/clock" ROLLBACK_SLEEP="$T/bin/fake-sleep" \
     "$@" bash deploy/lite/rollback.sh 2>&1)" || status=$?
   printf -- '--- rollback: %s (exit %s, clock %s)\n%s\n%s\n' "$name" "$status" "$(cat "$T/clock")" "$out" "$(cat "$T/summary")"
@@ -327,6 +334,22 @@ rb "this deploy's secrets changed: asked twice, forced once" 0 'route kept' \
 [ "$(forced)" = 1 ] || fail "forced: $(forced) forced deployments, want 1"
 [ "$(posted tamma-brain-lite deployments)" = 2 ] || fail "forced: $(posted tamma-brain-lite deployments) unforced asks, want 2"
 grep -q 'actions/workflows/deploy-hetzner.yml/runs?status=in_progress' "$T/gh-calls" || fail "forced: did not ask about Hetzner deploys"
+grep -q '^api repos/o/api/actions/workflows/flow-relay-api-key.yml/runs?status=in_progress' "$T/gh-calls" \
+  || fail "forced: did not ask about the Flow relay API key workflow"
+
+rb "the Flow relay API key workflow is running: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH_API=1
+[ "$(forced)" = 0 ] || fail "api key workflow running: forced"
+grep -q 'the Flow relay API key workflow is running: it may be rotating FLOW_RELAY_API_KEYS' <<<"$LAST_OUT" \
+  || fail "api key workflow running: not said"
+rb "GitHub cannot say about the API key workflow: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH_API=fail
+[ "$(forced)" = 0 ] || fail "api gh fails: forced"
+rb "no API key repository given: not forced" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" API_KEY_REPO=
+[ "$(forced)" = 0 ] || fail "no api repo: forced"
+grep -q 'whether the Flow relay API key workflow is running (no repository given)' <<<"$LAST_OUT" \
+  || fail "no api repo: not said"
 
 rb "a Hetzner deploy is running: not forced" 1 'could not roll Lite back' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH=1
@@ -358,6 +381,23 @@ rb "a forced deployment with no answer is not sent again" 1 'could not roll Lite
 rb "a relay key changed: not put back" 1 'could not roll Lite back' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused relay.json)" "$FORCE_OK"
 [ "$(forced)" = 0 ] || fail "relay: forced anyway"
+
+# A pending FLOW_RELAY_API_KEYS change is never this deploy's: no force, the
+# route goes off. Not even if LITE_SECRETS were (wrongly) to name it.
+rb "an API relay key changed: not put back, route off" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused api-relay.json)" "$FORCE_OK"
+[ "$(forced)" = 0 ] || fail "api relay: forced anyway"
+grep -q "secret FLOW_RELAY_API_KEYS changed since the recorded version; it is the flow-store relay's" <<<"$LAST_OUT" \
+  || fail "api relay: not said"
+grep -q '^### Deploy failed: route off$' "$T/summary" || fail "api relay: the route is not off"
+rb "an API relay key named in LITE_SECRETS: still not put back" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused api-relay.json)" "$FORCE_OK" \
+  LITE_SECRETS="TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256 FLOW_RELAY_API_KEYS"
+[ "$(forced)" = 0 ] || fail "api relay in LITE_SECRETS: forced anyway"
+rb "the cells' relay key named in LITE_SECRETS: still not put back" 1 'could not roll Lite back' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused relay.json)" "$FORCE_OK" \
+  LITE_SECRETS="TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256 FLOW_RELAY_KEYS"
+[ "$(forced)" = 0 ] || fail "cells' relay in LITE_SECRETS: forced anyway"
 
 rb "admin hash changed, same fingerprint: forced" 0 'route kept' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused admin.json)" "$FORCE_OK"
@@ -403,6 +443,17 @@ rb "relay keys gone after the rollback: route off" 1 'FLOW_RELAY_KEYS is not on 
   "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_secrets="200 no-relay.json"
 rb "secrets answer without success: route off" 1 'FLOW_RELAY_KEYS is not on Lite' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" FAKE_GET_tamma_brain_lite_secrets="200 secrets-unsure.json"
+rb "API relay keys there before and after: route kept" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" RELAY_API_KEYS_BEFORE=true FAKE_GET_tamma_brain_lite_secrets="200 secrets-api.json"
+rb "API relay keys gone after the rollback: route off" 1 'FLOW_RELAY_API_KEYS is not on Lite after the rollback' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" RELAY_API_KEYS_BEFORE=true
+grep -q 'run the Flow relay API key workflow to set it again' "$T/summary" || fail "api gone: the fix is not named"
+rb "API relay keys there, the cells' gone: route off" 1 'FLOW_RELAY_KEYS is not on Lite' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" RELAY_API_KEYS_BEFORE=true FAKE_GET_tamma_brain_lite_secrets="200 api-only.json"
+rb "no API relay keys before: not asked for after" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" RELAY_API_KEYS_BEFORE=false
+rb "no relay keys before at all: the secrets are not needed" 0 'route kept' \
+  "${LITE_OK[@]}" "${HEALTHY[@]}" RELAY_KEYS_BEFORE=false FAKE_GET_tamma_brain_lite_secrets="200 no-relay.json"
 
 # -- the check through the route (review item 4) -----------------------------
 rb "rollback check fails: route off" 1 'did not pass the check through https://brain.test within 120s' \
@@ -427,6 +478,78 @@ grep -q "^- rolled back Lite to $V1\$" "$T/summary" || fail "no router prev: Lit
 rb "route was off before the run: back, then route off" 1 'the route was not on before this run' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" ROUTE_LIVE=
 [ "$(cat "$T/n.probe" 2>/dev/null || echo 0)" = 0 ] || fail "route was off: checked through the route"
+
+# ---------------------------------------------------------------------------
+# relay-secrets.sh
+# ---------------------------------------------------------------------------
+# FAKE_SECRETS: the secret list wrangler prints, or "fail".
+cat >"$T/bin/fake-wrangler-secrets" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/wrangler-calls"
+[ "\$*" = "secret list --format json" ] || { echo "unexpected: \$*" >&2; exit 2; }
+[ "\$FAKE_SECRETS" != fail ] || { echo "API error" >&2; exit 1; }
+printf '%s\n' "\$FAKE_SECRETS"
+EOF
+chmod +x "$T/bin/fake-wrangler-secrets"
+BOTH='[{"name":"TOKEN_KEYS","type":"secret_text"},{"name":"FLOW_RELAY_KEYS","type":"secret_text"},{"name":"FLOW_RELAY_API_KEYS","type":"secret_text"}]'
+CELLS='[{"name":"TOKEN_KEYS","type":"secret_text"},{"name":"FLOW_RELAY_KEYS","type":"secret_text"}]'
+NONE='[{"name":"TOKEN_KEYS","type":"secret_text"}]'
+
+# rs <name> <want exit> <want output pattern> <cmd> [env...]
+rs() {
+  local name="$1" want="$2" pattern="$3" cmd="$4"; shift 4
+  local status=0 out
+  : >"$T/wrangler-calls"
+  out="$(env -i PATH="$PATH" "$@" bash deploy/lite/relay-secrets.sh "$cmd" -- "$T/bin/fake-wrangler-secrets" 2>&1)" || status=$?
+  printf -- '--- relay-secrets: %s (exit %s)\n%s\n' "$name" "$status" "$out"
+  [ "$status" = "$want" ] || fail "relay-secrets $name: exit $status, want $want"
+  grep -qE -- "$pattern" <<<"$out" || fail "relay-secrets $name: output does not match: $pattern"
+  # Names only: it never sets or deletes a secret.
+  [ "$(grep -cv '^secret list --format json$' "$T/wrangler-calls")" = 0 ] || fail "relay-secrets $name: ran more than secret list"
+  LAST_OUT="$out"
+}
+rs "record both" 0 '^RELAY_KEYS_BEFORE=true$' record FAKE_SECRETS="$BOTH"
+grep -qx 'RELAY_API_KEYS_BEFORE=true' <<<"$LAST_OUT" || fail "record both: FLOW_RELAY_API_KEYS not recorded"
+rs "record the cells' alone" 0 '^RELAY_API_KEYS_BEFORE=false$' record FAKE_SECRETS="$CELLS"
+grep -qx 'RELAY_KEYS_BEFORE=true' <<<"$LAST_OUT" || fail "record cells: FLOW_RELAY_KEYS not recorded"
+rs "record none" 0 '^RELAY_KEYS_BEFORE=false$' record FAKE_SECRETS="$NONE"
+rs "record: the list fails" 1 'could not list' record FAKE_SECRETS=fail
+rs "record: the list is not JSON" 1 'not a JSON array' record FAKE_SECRETS='{"error":"x"}'
+rs "check: both kept" 0 '^$' check FAKE_SECRETS="$BOTH" RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
+rs "check: the API keys dropped" 1 '^::error::FLOW_RELAY_API_KEYS was dropped by this deploy; run the Flow relay API key workflow' \
+  check FAKE_SECRETS="$CELLS" RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
+rs "check: the cells' keys dropped" 1 '^::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy' \
+  check FAKE_SECRETS='[{"name":"FLOW_RELAY_API_KEYS"}]' RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
+rs "check: both dropped, both named" 1 'FLOW_RELAY_KEYS was dropped' \
+  check FAKE_SECRETS="$NONE" RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
+grep -q 'FLOW_RELAY_API_KEYS was dropped' <<<"$LAST_OUT" || fail "check both dropped: the API keys not named"
+rs "check: none there before, none needed" 0 '^$' check FAKE_SECRETS="$NONE" RELAY_KEYS_BEFORE=false RELAY_API_KEYS_BEFORE=false
+rs "check: nothing recorded, none needed" 0 '^$' check FAKE_SECRETS="$NONE"
+rs "check: the list fails" 1 'could not list' check FAKE_SECRETS=fail RELAY_API_KEYS_BEFORE=true
+rs "check: none there before, the list is not read" 0 '^$' check FAKE_SECRETS=fail RELAY_KEYS_BEFORE=false
+[ ! -s "$T/wrangler-calls" ] || fail "check none before: listed the secrets"
+rs "usage" 2 'usage' write
+
+# ---------------------------------------------------------------------------
+# Nothing in this repository writes the relay's API keys, and the Lite
+# deploy's own secrets never include a relay secret.
+# ---------------------------------------------------------------------------
+writes="$(grep -rnE 'secret (put|delete)[^|]*FLOW_RELAY_API_KEYS|FLOW_RELAY_API_KEYS[[:space:]]*:[[:space:]]*(input|\$)' \
+  .github deploy scripts --exclude=test-lite-rollback.sh || true)"
+[ -z "$writes" ] || fail "something writes FLOW_RELAY_API_KEYS: $writes"
+lite_secrets="$(sed -n 's/^[[:space:]]*LITE_SECRETS:[[:space:]]*//p' .github/workflows/deploy-lite.yml)"
+[ -n "$lite_secrets" ] || fail "deploy-lite.yml: no LITE_SECRETS"
+case " $lite_secrets " in *" FLOW_RELAY_KEYS "* | *" FLOW_RELAY_API_KEYS "*)
+  fail "deploy-lite.yml: LITE_SECRETS names a relay secret: $lite_secrets" ;; esac
+bulk="$(grep -nE "'\{TOKEN_KEYS: " .github/workflows/deploy-lite.yml || true)"
+[ -n "$bulk" ] || fail "deploy-lite.yml: the secret bulk file was not found"
+if grep -q FLOW_RELAY <<<"$bulk"; then fail "deploy-lite.yml: the secret bulk file sets a relay secret"; fi
+# shellcheck disable=SC2016 # the pattern matches a literal $api
+for f in deploy/lite/contract-retry.sh deploy/lite/record-version.sh deploy/lite/relay-secrets.sh deploy/lite/rollback.sh; do
+  if grep -nE 'secret[[:space:]]+(put|bulk|delete)|/secrets' "$f" | grep -vE '^[0-9]+:[[:space:]]*#|cf GET "\$api/\$LITE_SCRIPT/secrets"'; then
+    fail "$f may write a secret"
+  fi
+done
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
 echo "all Lite rollback checks passed"

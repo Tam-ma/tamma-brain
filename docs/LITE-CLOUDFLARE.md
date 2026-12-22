@@ -338,9 +338,11 @@ Answers:
 
 Every answer is `no-store`. The secret `FLOW_RELAY_KEYS` (`kid:base64url[,kid:base64url]`)
 is set by the Hetzner deploy alone (`docs/HETZNER-DEPLOYMENT.md`, "The flow-store relay
-key"). Without it the relay serves nothing. The Lite deploy checks first that its token
+key"). Without it the relay serves nothing. A second reader, the SaaS API, has its own
+secret, `FLOW_RELAY_API_KEYS` (see [Registering a relay reader](#registering-a-relay-reader)).
+The Lite deploy checks first that its token
 can read `tamma-flows-brain`: the error names a missing right or the bucket's
-jurisdiction. It also checks afterwards that `FLOW_RELAY_KEYS` is still set.
+jurisdiction. It also checks afterwards that both relay secrets it found are still set.
 
 **Check a store folder** with the Worker's own code and keys, before or after
 publishing:
@@ -361,6 +363,60 @@ it read a signed channel in the bucket `tamma-brain-lite-packs`, which stays but
 1.1.0 and nothing newer. Once a newer version is published, do not go back to those:
 runs on the newer version would get `404` until a Worker that reads the store is live
 again. Their tokens stay good until they expire.
+
+### Registering a relay reader
+
+The relay has two readers, each with its own Worker secret and its own writer. Both
+read the same thing: one object of a served channel per signed `GET`, nothing else.
+
+| Secret | Reader | Key ids | Written by |
+|---|---|---|---|
+| `FLOW_RELAY_KEYS` | the Elsa cells | not starting with `api-` (`r-…`) | the Hetzner deploy (`deploy/hetzner/flow-relay-keys.sh`) |
+| `FLOW_RELAY_API_KEYS` | the SaaS API (Tamma.Api) | each starting with `api-` | **Flow relay API key** in Tam-ma/tamma (`.github/workflows/flow-relay-api-key.yml`: manual, `main` only) |
+
+Nothing in this repository writes `FLOW_RELAY_API_KEYS` (`scripts/test-lite-rollback.sh`
+checks that). `deploy/hetzner/flow-relay-keys.sh` is not reused for it: it keeps the
+cells' rotation state on the Hetzner server.
+
+Both secrets have the same format: `kid:base64url[,kid:base64url]`, one or two keys,
+newest first, each a random 32 bytes (unpadded base64url, 43 characters), ids
+`[a-z0-9-]{1,32}`, distinct. A key is made like the cells' are:
+
+```sh
+head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
+```
+
+The Worker reads both on every relay request (`RelayKeys::from_secrets` in
+`crates/tamma-brain-core/src/flow_relay.rs`):
+
+- `FLOW_RELAY_API_KEYS` absent, empty or blank: no API reader; the cells are served as
+  before.
+- Fail closed, as for a bad `FLOW_RELAY_KEYS`: if either list does not parse, an
+  `api-` id is in `FLOW_RELAY_KEYS`, an id in `FLOW_RELAY_API_KEYS` does not start with
+  `api-`, or an id is in both, the relay serves nothing, **to the cells too** (`503`),
+  and logs `flow store relay: <SECRET>: <reason>` (never key material). Check a list
+  before writing it.
+- `FLOW_RELAY_KEYS` absent: nothing is served, whatever `FLOW_RELAY_API_KEYS` holds.
+
+The API signs exactly as a cell does (headers and test vector above), with its own key
+id. To rotate its key, write `api-new:…,api-old:…`, move the API to `api-new`, then
+write `api-new:…` alone.
+
+The Lite deploy never writes either secret, and keeps both:
+
+- Before it changes anything, it records which of the two Lite has
+  (`deploy/lite/relay-secrets.sh record`); after setting its own secrets and after its
+  last deploy, it fails red if one that was there is gone
+  (`deploy/lite/relay-secrets.sh check`), naming the workflow that sets it again.
+- A rollback never puts either back: a Cloudflare 10220 refusal naming
+  `FLOW_RELAY_KEYS` or `FLOW_RELAY_API_KEYS` is never forced (the route goes off), and
+  no refusal is forced while a Hetzner deploy or a **Flow relay API key** run is in
+  progress. After a rollback, each relay secret that was there must still be listed,
+  or the route goes off.
+
+Known limit: these checks read secret names, never values. A change that put an older
+`FLOW_RELAY_API_KEYS` value back under the same name would pass them; the API would
+then get `401` until the workflow sets the current list again.
 
 ## Deploying
 
@@ -418,9 +474,11 @@ Run **Deploy Tamma AI Lite** by hand with:
   only if the answer is exactly one 10220 error with a non-empty list of secrets
   this deploy sets; `ADMIN_TOKEN_SHA256` only if the recorded version's
   `ADMIN_HASH_FP` var (a fingerprint the run's last deploy sets) matches this run's
-  admin hash, so admin erasures keep working; and only if no Hetzner deploy (the
-  writer of `FLOW_RELAY_KEYS`) is running and a second refusal, asked right after
-  that check, names the same kind of list. The route then stays only if it was on
+  admin hash, so admin erasures keep working; never if it names `FLOW_RELAY_KEYS` or
+  `FLOW_RELAY_API_KEYS` (the relay's, never this deploy's); and only if neither a
+  Hetzner deploy (the writer of `FLOW_RELAY_KEYS`) nor Tam-ma/tamma's **Flow relay API
+  key** workflow (the writer of `FLOW_RELAY_API_KEYS`) is running and a second
+  refusal, asked right after that check, names the same kind of list. The route then stays only if it was on
   before the run and the rolled-back versions pass a check through it (the router
   answers, `/v1/lite/flows` is served, three times in a row, within two minutes).
   Otherwise the route is deleted. The run summary says which ("rolled back, route

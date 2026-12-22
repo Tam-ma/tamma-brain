@@ -16,23 +16,30 @@
 #   ROUTER_DEPLOYED=1        this run started the router deploy
 #   ROUTE_LIVE=1             the route was on before this run
 #   RELAY_KEYS_BEFORE=true   Lite had FLOW_RELAY_KEYS before this run
+#   RELAY_API_KEYS_BEFORE=true   Lite had FLOW_RELAY_API_KEYS before this run
 #   LITE_SCRIPT, ROUTER_SCRIPT   the Worker names
 #   LITE_SECRETS             the secrets this deploy sets on Lite (space
 #                            separated): the only ones a rollback may put back
 #   HOST                     https://brain.tamma.dev
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
 #   GH_TOKEN, REPO           to see whether the Hetzner deploy is running
+#   API_KEY_REPO             the repository of the "Flow relay API key"
+#                            workflow (.github/workflows/flow-relay-api-key.yml),
+#                            to see whether it is running (unset: no force)
 #
 # A Worker version carries its secrets, so deploying the recorded version
 # puts back its secrets. Cloudflare refuses that (code 10220) and names the
 # secrets changed since; the deployment is forced only when:
 #   * the answer is exactly one 10220 error naming a non-empty list of
-#     secrets, each one this deploy sets;
+#     secrets, each one this deploy sets; the relay's FLOW_RELAY_KEYS (the
+#     Hetzner deploy's) and FLOW_RELAY_API_KEYS (the API key workflow's) are
+#     never this deploy's, whatever LITE_SECRETS says;
 #   * ADMIN_TOKEN_SHA256 is not among them, unless the recorded version's
 #     admin fingerprint is this run's (the same value goes back: erasures
 #     keep working);
-#   * no Hetzner deploy is running (it alone writes FLOW_RELAY_KEYS), and a
-#     fresh refusal, asked right after that check, still names only those.
+#   * no Hetzner deploy (it alone writes FLOW_RELAY_KEYS) and no API key
+#     workflow (it alone writes FLOW_RELAY_API_KEYS) is running, and a fresh
+#     refusal, asked right after that check, still names only those.
 # A forced deployment is sent once, never again.
 #
 # Tests: ROLLBACK_CURL (curl), ROLLBACK_GH (gh), ROLLBACK_CLOCK (date +%s),
@@ -123,6 +130,11 @@ allowed() {
   local name="$1"; shift
   local ok=" $* " s
   for s in $CHANGED; do
+    case "$s" in
+      FLOW_RELAY_KEYS | FLOW_RELAY_API_KEYS)
+        echo "$name: secret $s changed since the recorded version; it is the flow-store relay's, never this deploy's: not putting it back"
+        return 1 ;;
+    esac
     if [[ "$ok" != *" $s "* ]]; then
       echo "$name: secret $s changed since the recorded version and this deploy does not set it; not putting it back"
       return 1
@@ -134,13 +146,20 @@ allowed() {
   done
 }
 
-# hetzner_idle: no Hetzner deploy (the writer of FLOW_RELAY_KEYS) is running.
-hetzner_idle() {
+# running_none REPO WORKFLOW WHAT SECRET: no WORKFLOW run is in progress in REPO.
+running_none() {
   local n
-  n="$($GH api "repos/${REPO:-}/actions/workflows/deploy-hetzner.yml/runs?status=in_progress" --jq '.total_count' 2>/dev/null)" \
-    || { echo "could not ask GitHub whether a Hetzner deploy is running"; return 1; }
-  [[ "$n" =~ ^[0-9]+$ ]] || { echo "could not ask GitHub whether a Hetzner deploy is running"; return 1; }
-  [ "$n" = 0 ] || { echo "a Hetzner deploy is running: it may be rotating FLOW_RELAY_KEYS"; return 1; }
+  [ -n "$1" ] || { echo "could not ask GitHub whether $3 is running (no repository given)"; return 1; }
+  n="$($GH api "repos/$1/actions/workflows/$2/runs?status=in_progress" --jq '.total_count' 2>/dev/null)" \
+    || { echo "could not ask GitHub whether $3 is running"; return 1; }
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "could not ask GitHub whether $3 is running"; return 1; }
+  [ "$n" = 0 ] || { echo "$3 is running: it may be rotating $4"; return 1; }
+}
+
+# writers_idle: neither writer of the relay's secrets is running.
+writers_idle() {
+  running_none "${REPO:-}" deploy-hetzner.yml "a Hetzner deploy" FLOW_RELAY_KEYS || return 1
+  running_none "${API_KEY_REPO:-}" flow-relay-api-key.yml "the Flow relay API key workflow" FLOW_RELAY_API_KEYS
 }
 
 # roll_back NAME VERSION [SECRET...]: deploy VERSION at 100%.
@@ -157,7 +176,7 @@ roll_back() {
     return 1
   fi
   allowed "$name" "$@" || return 1
-  hetzner_idle || return 1
+  writers_idle || return 1
   # Asked again right before forcing: what changed may have changed.
   deploy_unforced "$name" "$body"
   ok_answer && return 0
@@ -202,10 +221,16 @@ serving "$LITE_SCRIPT" "$LITE_PREV" || off "Lite's deployment is not $LITE_PREV 
 if [ "${ROUTER_DEPLOYED:-}" = 1 ]; then
   serving "$ROUTER_SCRIPT" "$ROUTER_PREV" || off "the router's deployment is not $ROUTER_PREV at 100% after the rollback (or the API did not say)"
 fi
-if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
+# The relay's secrets are not this deploy's: each one Lite had must still be there.
+relay_secrets=()
+[ "${RELAY_KEYS_BEFORE:-false}" != true ] || relay_secrets+=("FLOW_RELAY_KEYS:run the Hetzner deploy")
+[ "${RELAY_API_KEYS_BEFORE:-false}" != true ] || relay_secrets+=("FLOW_RELAY_API_KEYS:run the Flow relay API key workflow")
+if [ "${#relay_secrets[@]}" -gt 0 ]; then
   cf GET "$api/$LITE_SCRIPT/secrets"
-  { ok_answer && jq -e 'any(.result[]?; .name == "FLOW_RELAY_KEYS")' <<<"$CF_BODY" >/dev/null 2>&1; } \
-    || off "FLOW_RELAY_KEYS is not on Lite after the rollback, or the API did not say (run the Hetzner deploy to set it again)"
+  for r in "${relay_secrets[@]}"; do
+    { ok_answer && jq -e --arg n "${r%%:*}" 'any(.result[]?; .name == $n)' <<<"$CF_BODY" >/dev/null 2>&1; } \
+      || off "${r%%:*} is not on Lite after the rollback, or the API did not say (${r#*:} to set it again)"
+  done
 fi
 
 [ "${ROUTE_LIVE:-}" = 1 ] || off "the route was not on before this run"

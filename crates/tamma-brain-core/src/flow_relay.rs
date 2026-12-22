@@ -14,6 +14,10 @@
 //! `path` is the request path as sent, without a query. The Worker holds up to
 //! two keys (`FLOW_RELAY_KEYS`, `kid:base64url[,kid:base64url]`) so a rotation
 //! never refuses a cell; a cell holds one.
+//!
+//! A second, separate list (`FLOW_RELAY_API_KEYS`, same format and limits) is
+//! the SaaS API's: its ids all start with `api-`, no cell key id does, and no
+//! id is in both. It reads exactly what a cell reads.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
@@ -34,8 +38,14 @@ pub const MAX_SKEW_MS: u64 = 120_000;
 pub const MAX_KEY_BYTES: usize = 512;
 /// Largest object the relay passes on.
 pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
-/// Most keys the Worker accepts at once (current and next).
+/// Most keys the Worker accepts at once (current and next), per list.
 pub const MAX_KEYS: usize = 2;
+/// Every API reader key id starts with this; no cell key id does.
+pub const API_KID_PREFIX: &str = "api-";
+/// The secret holding the cells' keys.
+pub const CELL_KEYS_SECRET: &str = "FLOW_RELAY_KEYS";
+/// The secret holding the SaaS API's keys.
+pub const API_KEYS_SECRET: &str = "FLOW_RELAY_API_KEYS";
 const KEY_BYTES: usize = 32;
 
 /// One relay key.
@@ -89,35 +99,35 @@ impl RelayKey {
 pub struct RelayKeys(Vec<RelayKey>);
 
 impl RelayKeys {
-    /// `kid:base64url[,kid:base64url]`: one or two keys, distinct ids, each
-    /// 32 bytes. The error never repeats key material.
+    /// The cells' list (`FLOW_RELAY_KEYS`): `kid:base64url[,kid:base64url]`,
+    /// one or two keys, distinct ids, each 32 bytes, no id starting with
+    /// `api-`. The error never repeats key material.
     pub fn parse(s: &str) -> Result<Self, String> {
-        let mut keys: Vec<RelayKey> = Vec::new();
-        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (kid, b64) = part
-                .split_once(':')
-                .ok_or("FLOW_RELAY_KEYS: each entry is kid:base64url")?;
-            // Checked first, so no error below echoes anything but a valid id.
-            if !kid_ok(kid) {
-                return Err("FLOW_RELAY_KEYS: a key id is not [a-z0-9-]{1,32}".into());
-            }
-            let raw = URL_SAFE_NO_PAD
-                .decode(b64.trim_end_matches('='))
-                .map_err(|_| format!("FLOW_RELAY_KEYS: key {kid} is not base64url"))?;
-            let material: [u8; KEY_BYTES] = raw
-                .try_into()
-                .map_err(|_| format!("FLOW_RELAY_KEYS: key {kid} is not {KEY_BYTES} bytes"))?;
-            let key = RelayKey {
-                kid: kid.to_string(),
-                material,
-            };
+        parse_list(CELL_KEYS_SECRET, s, false).map(Self)
+    }
+
+    /// The SaaS API's list (`FLOW_RELAY_API_KEYS`): the same format and
+    /// limits, every id starting with `api-`.
+    pub fn parse_api(s: &str) -> Result<Self, String> {
+        parse_list(API_KEYS_SECRET, s, true).map(Self)
+    }
+
+    /// The keys the Worker accepts: the cells' list and, when `api` is set
+    /// and not blank, the API's. Either list failing, or an id in both,
+    /// fails the whole: the relay then serves nothing.
+    pub fn from_secrets(cells: &str, api: Option<&str>) -> Result<Self, String> {
+        let mut keys = parse_list(CELL_KEYS_SECRET, cells, false)?;
+        let Some(api) = api.filter(|a| !a.trim().is_empty()) else {
+            return Ok(Self(keys));
+        };
+        for key in parse_list(API_KEYS_SECRET, api, true)? {
             if keys.iter().any(|k| k.kid == key.kid) {
-                return Err(format!("FLOW_RELAY_KEYS: key id {kid} is listed twice"));
+                return Err(format!(
+                    "{API_KEYS_SECRET}: key id {} is also in {CELL_KEYS_SECRET}",
+                    key.kid
+                ));
             }
             keys.push(key);
-        }
-        if keys.is_empty() || keys.len() > MAX_KEYS {
-            return Err(format!("FLOW_RELAY_KEYS: between 1 and {MAX_KEYS} keys"));
         }
         Ok(Self(keys))
     }
@@ -148,6 +158,48 @@ impl RelayKeys {
         };
         ct_eq(&presented, &key.mac(path, ts_ms))
     }
+}
+
+/// One secret's list. `api`: every id must start with `api-`; otherwise
+/// none may. Errors name the secret and, at most, a well-formed id.
+fn parse_list(name: &str, s: &str, api: bool) -> Result<Vec<RelayKey>, String> {
+    let mut keys: Vec<RelayKey> = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (kid, b64) = part
+            .split_once(':')
+            .ok_or_else(|| format!("{name}: each entry is kid:base64url"))?;
+        // Checked first, so no error below echoes anything but a valid id.
+        if !kid_ok(kid) {
+            return Err(format!("{name}: a key id is not [a-z0-9-]{{1,32}}"));
+        }
+        if api && !kid.starts_with(API_KID_PREFIX) {
+            return Err(format!(
+                "{name}: key id {kid} does not start with {API_KID_PREFIX}"
+            ));
+        }
+        if !api && kid.starts_with(API_KID_PREFIX) {
+            return Err(format!(
+                "{name}: key id {kid} starts with {API_KID_PREFIX}, which only {API_KEYS_SECRET} may use"
+            ));
+        }
+        let raw = URL_SAFE_NO_PAD
+            .decode(b64.trim_end_matches('='))
+            .map_err(|_| format!("{name}: key {kid} is not base64url"))?;
+        let material: [u8; KEY_BYTES] = raw
+            .try_into()
+            .map_err(|_| format!("{name}: key {kid} is not {KEY_BYTES} bytes"))?;
+        if keys.iter().any(|k| k.kid == kid) {
+            return Err(format!("{name}: key id {kid} is listed twice"));
+        }
+        keys.push(RelayKey {
+            kid: kid.to_string(),
+            material,
+        });
+    }
+    if keys.is_empty() || keys.len() > MAX_KEYS {
+        return Err(format!("{name}: between 1 and {MAX_KEYS} keys"));
+    }
+    Ok(keys)
 }
 
 /// Why an authenticated request names no object the relay serves.
@@ -311,6 +363,113 @@ mod tests {
                 .kids(),
             ["r-a", "r-b"]
         );
+    }
+
+    fn b64(b: u8) -> String {
+        URL_SAFE_NO_PAD.encode([b; 32])
+    }
+
+    #[test]
+    fn api_ids_are_kept_to_the_api_list() {
+        // A cell list may not hold an api- id, alone or beside a cell key.
+        for cells in [
+            format!("api-a:{}", b64(1)),
+            format!("r-a:{},api-a:{}", b64(1), b64(2)),
+        ] {
+            let err = RelayKeys::parse(&cells).expect_err(&cells);
+            assert!(
+                err.starts_with("FLOW_RELAY_KEYS: key id api-a starts with api-"),
+                "{err}"
+            );
+            let err = RelayKeys::from_secrets(&cells, None).expect_err(&cells);
+            assert!(err.contains("api-"), "{err}");
+        }
+        // Every API id starts with api-.
+        for api in [
+            format!("r-a:{}", b64(1)),
+            format!("api-a:{},apix:{}", b64(1), b64(2)),
+            format!("api:{}", b64(1)),
+        ] {
+            let err = RelayKeys::parse_api(&api).expect_err(&api);
+            assert!(err.starts_with("FLOW_RELAY_API_KEYS: key id "), "{err}");
+            assert!(err.ends_with("does not start with api-"), "{err}");
+            assert!(RelayKeys::from_secrets(&format!("r-c:{}", b64(9)), Some(&api)).is_err());
+        }
+        assert_eq!(
+            RelayKeys::parse_api(&format!("api-new:{},api-old:{}", b64(1), b64(2)))
+                .expect("ok")
+                .kids(),
+            ["api-new", "api-old"]
+        );
+    }
+
+    #[test]
+    fn the_api_list_has_the_same_limits_and_never_echoes_material() {
+        let good = b64(7);
+        for bad in [
+            ",".to_string(),
+            "api-a".into(),
+            format!("API-A:{good}"),
+            format!("{good}:api-a"),
+            "api-a:AAAA".into(),
+            "api-a:not base64!".into(),
+            format!("api-a:{good},api-a:{good}"),
+            format!("api-a:{good},api-b:{good},api-c:{good}"),
+        ] {
+            let err = RelayKeys::parse_api(&bad).expect_err(&bad);
+            assert!(err.starts_with("FLOW_RELAY_API_KEYS: "), "{err}");
+            assert!(!err.contains(&good), "{err}");
+            let err = RelayKeys::from_secrets(&format!("r-c:{good}"), Some(&bad)).expect_err(&bad);
+            assert!(!err.contains(&good), "{err}");
+        }
+    }
+
+    #[test]
+    fn no_id_is_in_both_lists() {
+        // The prefix rule alone keeps the lists apart; from_secrets refuses a
+        // shared id whichever rule catches it, and never serves either list.
+        let cells = format!("r-a:{},api-a:{}", b64(1), b64(2));
+        let api = format!("api-a:{}", b64(3));
+        assert!(RelayKeys::from_secrets(&cells, Some(&api)).is_err());
+        let cells = format!("r-a:{}", b64(1));
+        let api = format!("api-a:{},r-a:{}", b64(3), b64(1));
+        assert!(RelayKeys::from_secrets(&cells, Some(&api)).is_err());
+    }
+
+    #[test]
+    fn without_the_api_secret_the_cells_keep_working() {
+        let cells = format!("r-a:{}", b64(1));
+        for api in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                RelayKeys::from_secrets(&cells, api).expect("ok").kids(),
+                ["r-a"],
+                "{api:?}"
+            );
+        }
+        // The cells' list is still required and still checked.
+        assert!(RelayKeys::from_secrets("", Some(&format!("api-a:{}", b64(2)))).is_err());
+        // A broken API list fails the whole, as a broken cells' list does.
+        assert!(RelayKeys::from_secrets(&cells, Some("api-a:AAAA")).is_err());
+    }
+
+    #[test]
+    fn an_api_key_reads_what_a_cell_key_reads() {
+        let keys = RelayKeys::from_secrets(
+            &format!("r-new:{},r-old:{}", b64(1), b64(2)),
+            Some(&format!("api-new:{},api-old:{}", b64(3), b64(4))),
+        )
+        .expect("keys");
+        assert_eq!(keys.kids(), ["r-new", "r-old", "api-new", "api-old"]);
+        let path = "/v1/lite/flow-store/production/index.json";
+        for (kid, m) in [("r-new", 1), ("r-old", 2), ("api-new", 3), ("api-old", 4)] {
+            let k = RelayKey::new(kid, [m; 32]).expect("key");
+            assert!(keys.verify(path, kid, "5", &k.sign(path, 5), 5), "{kid}");
+        }
+        // An API key under a cell's id, or the other way round, is refused.
+        let api = RelayKey::new("api-new", [3; 32]).expect("key");
+        assert!(!keys.verify(path, "r-new", "5", &api.sign(path, 5), 5));
+        let cell = RelayKey::new("r-new", [1; 32]).expect("key");
+        assert!(!keys.verify(path, "api-new", "5", &cell.sign(path, 5), 5));
     }
 
     #[test]
