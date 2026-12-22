@@ -48,6 +48,64 @@ pub enum IdemOutcome {
     Conflict,
 }
 
+/// Where a run stands once a step of it was answered: what a token minted
+/// for it again must carry for the step and high-water checks to pass. Kept
+/// with the run's high-water mark, for as long, and written in the same
+/// store as the answer, so the two never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPosition {
+    /// The step sequence of the answer this follows (its high-water mark).
+    pub answered: u32,
+    /// The run's next step sequence.
+    pub step_seq: u32,
+    /// The head of its receipt chain.
+    pub prev_receipt_hash: [u8; 32],
+    pub total_steps: u32,
+    pub run_started_ms: u64,
+}
+
+impl RunPosition {
+    const VERSION: u8 = 1;
+    const LEN: usize = 1 + 4 + 4 + 32 + 4 + 8;
+
+    /// Fixed-size bytes: a version, then the fields, little-endian.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(Self::LEN);
+        v.push(Self::VERSION);
+        v.extend_from_slice(&self.answered.to_le_bytes());
+        v.extend_from_slice(&self.step_seq.to_le_bytes());
+        v.extend_from_slice(&self.prev_receipt_hash);
+        v.extend_from_slice(&self.total_steps.to_le_bytes());
+        v.extend_from_slice(&self.run_started_ms.to_le_bytes());
+        v
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN || b[0] != Self::VERSION {
+            return None;
+        }
+        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+        Some(Self {
+            answered: u32_at(1),
+            step_seq: u32_at(5),
+            prev_receipt_hash: b[9..41].try_into().ok()?,
+            total_steps: u32_at(41),
+            run_started_ms: u64::from_le_bytes(b[45..53].try_into().ok()?),
+        })
+    }
+}
+
+/// A run's high-water mark and the position kept with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunMark {
+    pub high_water: Option<u32>,
+    pub position: Option<RunPosition>,
+}
+
+/// The store could not answer (Redis down or slow): retry later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreUnavailable;
+
 pub trait IdempotencyStore: Send + Sync {
     fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome;
     /// Insert-if-absent. Returns `Miss` when inserted.
@@ -57,9 +115,24 @@ pub trait IdempotencyStore: Send + Sync {
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
         now_ms: u64,
+    ) -> IdemOutcome {
+        self.store_at(key, fingerprint, body, None, now_ms)
+    }
+    /// [`IdempotencyStore::store`], and when it wins a step, keeps
+    /// `position` with the run's high-water mark in the same write.
+    fn store_at(
+        &self,
+        key: IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: Option<&RunPosition>,
+        now_ms: u64,
     ) -> IdemOutcome;
     /// Highest step sequence answered for a run scope.
     fn high_water(&self, scope: &[u8; 16]) -> Option<u32>;
+    /// The run's high-water mark and position, or `Err` when the store
+    /// cannot say (never guessed).
+    fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable>;
     fn purge_expired(&self, now_ms: u64) -> usize;
 }
 
@@ -72,6 +145,8 @@ struct Cached {
 pub struct InMemoryIdempotencyStore {
     entries: DashMap<IdemKey, Cached>,
     hwm: DashMap<[u8; 16], (u32, u64)>,
+    /// Kept with `hwm`, written under its entry's lock.
+    positions: DashMap<[u8; 16], (RunPosition, u64)>,
     ttl_ms: u64,
     hwm_ttl_ms: u64,
 }
@@ -106,6 +181,7 @@ impl InMemoryIdempotencyStore {
         Self {
             entries: DashMap::new(),
             hwm: DashMap::new(),
+            positions: DashMap::new(),
             ttl_ms,
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
         }
@@ -134,11 +210,12 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         }
     }
 
-    fn store(
+    fn store_at(
         &self,
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
+        position: Option<&RunPosition>,
         now_ms: u64,
     ) -> IdemOutcome {
         use dashmap::mapref::entry::Entry;
@@ -209,6 +286,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                     target_hwm
                 };
                 *h.get_mut() = (next_hwm, now_ms);
+                if let Some(p) = position {
+                    self.positions.insert(key.scope, (p.clone(), now_ms));
+                }
                 IdemOutcome::Miss
             }
             Entry::Vacant(hv) => {
@@ -229,6 +309,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                         stored_at_ms: now_ms,
                     },
                 );
+                if let Some(p) = position {
+                    self.positions.insert(key.scope, (p.clone(), now_ms));
+                }
                 hv.insert((target_hwm, now_ms));
                 IdemOutcome::Miss
             }
@@ -237,6 +320,18 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
 
     fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
         self.hwm.get(scope).map(|h| h.0)
+    }
+
+    fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        let live = |at: u64| now_ms.saturating_sub(at) < self.hwm_ttl_ms;
+        Ok(RunMark {
+            high_water: self.hwm.get(scope).filter(|h| live(h.1)).map(|h| h.0),
+            position: self
+                .positions
+                .get(scope)
+                .filter(|p| live(p.1))
+                .map(|p| p.0.clone()),
+        })
     }
 
     fn purge_expired(&self, now_ms: u64) -> usize {
@@ -248,6 +343,8 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         // stay rejected after their cached response has been evicted.
         let hwm_ttl = self.hwm_ttl_ms;
         self.hwm.retain(|_, h| now_ms.saturating_sub(h.1) < hwm_ttl);
+        self.positions
+            .retain(|_, p| now_ms.saturating_sub(p.1) < hwm_ttl);
         before - self.entries.len()
     }
 }
@@ -456,6 +553,69 @@ async fn flush(backend: &dyn AuditBackend, buf: &mut Vec<AuditEvent>, stats: &Au
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's position is kept with its high-water mark, atomically with
+    /// the answer, for as long as the mark: a token can be minted again at
+    /// the step after it.
+    #[test]
+    fn a_position_is_kept_with_its_high_water_mark() {
+        let s = InMemoryIdempotencyStore::with_high_water_ttl(1_000, 10_000);
+        let scope = [7u8; 16];
+        let body: Arc<[u8]> = Arc::from(&b"answer"[..]);
+        assert_eq!(s.run_mark(&scope, 0), Ok(RunMark::default()));
+        let p = RunPosition {
+            answered: 1,
+            step_seq: 2,
+            prev_receipt_hash: [3; 32],
+            total_steps: 1,
+            run_started_ms: 5,
+        };
+        let key = |step_seq| IdemKey {
+            scope,
+            step_seq,
+            op: Op::NextStep,
+        };
+        assert_eq!(
+            s.store_at(key(1), [1; 32], body.clone(), Some(&p), 0),
+            IdemOutcome::Miss
+        );
+        assert_eq!(
+            s.run_mark(&scope, 0),
+            Ok(RunMark {
+                high_water: Some(1),
+                position: Some(p.clone()),
+            })
+        );
+        // A losing store changes nothing.
+        let other = RunPosition {
+            step_seq: 9,
+            ..p.clone()
+        };
+        assert_eq!(
+            s.store_at(key(1), [2; 32], body.clone(), Some(&other), 0),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(
+            s.run_mark(&scope, 0).expect("mark").position,
+            Some(p.clone())
+        );
+        // A step answered without a position keeps the older one, which
+        // then no longer follows the mark.
+        assert_eq!(s.store(key(2), [1; 32], body, 0), IdemOutcome::Miss);
+        let mark = s.run_mark(&scope, 0).expect("mark");
+        assert_eq!(mark.high_water, Some(2));
+        assert_eq!(mark.position.map(|p| p.answered), Some(1));
+        // Both go with the mark.
+        assert_eq!(s.run_mark(&scope, 10_001), Ok(RunMark::default()));
+        s.purge_expired(10_001);
+        assert_eq!(s.run_mark(&scope, 0), Ok(RunMark::default()));
+        // The wire form round-trips and refuses anything else.
+        assert_eq!(RunPosition::decode(&p.encode()), Some(p.clone()));
+        assert_eq!(RunPosition::decode(&p.encode()[1..]), None);
+        let mut v = p.encode();
+        v[0] = 9;
+        assert_eq!(RunPosition::decode(&v), None);
+    }
 
     fn idem_at(seq: u32) -> IdemKey {
         IdemKey {

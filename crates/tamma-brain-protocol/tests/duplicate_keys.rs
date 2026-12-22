@@ -163,7 +163,42 @@ fn malformed_receipt_values_get_the_cells_codes() {
             r#"{"status":"succeeded","items":[{"id":"target-0","status":"failed","reason_code":"oops"}]}"#,
             Some("invalid_items"),
         ),
-        // Not about a value: left to the typed parse's own message.
+        // Fields the cell reads as null, then refuses as a list.
+        (
+            r#"{"status":"succeeded","items":[null]}"#,
+            Some("invalid_items"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0"}]}"#,
+            Some("invalid_items"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":null}]}"#,
+            Some("invalid_items"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"status":"succeeded"}]}"#,
+            Some("invalid_items"),
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":null,"status":"succeeded"}]}"#,
+            Some("invalid_items"),
+        ),
+        // Not about a value: left to the typed parse's own message (the
+        // cell's `invalid_body`), whatever else is wrong.
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","x":1}]}"#,
+            None,
+        ),
+        (
+            r#"{"status":"succeeded","items":[{"id":"target-0","status":1}]}"#,
+            None,
+        ),
+        (r#"{"status":"succeeded","items":[5]}"#, None),
+        (
+            r#"{"status":"succeeded","items":[null,{"id":"target-1","x":1}]}"#,
+            None,
+        ),
         (
             r#"{"status":"succeeded","items":[{"id":"target-0","status":"succeeded","x":1}]}"#,
             None,

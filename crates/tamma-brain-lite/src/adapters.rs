@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{seat_key, DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, RunMark, RunPosition, StoreUnavailable},
     util::ct_eq,
     CoreError, CoreResult,
 };
@@ -178,11 +178,15 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         }
     }
 
-    fn store(
+    /// Lite runs no cell spawns, so no re-ask mints a child's token here:
+    /// no position is kept, and [`Self::run_mark`] gives the mark alone (a
+    /// mint from it would answer `503`, never a token in the wrong place).
+    fn store_at(
         &self,
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
+        _position: Option<&RunPosition>,
         now_ms: u64,
     ) -> IdemOutcome {
         let k = idem_key_string(&key);
@@ -229,6 +233,13 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
 
     fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
         self.store.hwm_get(&hex::encode(scope))
+    }
+
+    fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        Ok(RunMark {
+            high_water: self.high_water(scope),
+            position: None,
+        })
     }
 
     fn purge_expired(&self, _now_ms: u64) -> usize {

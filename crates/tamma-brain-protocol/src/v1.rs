@@ -1145,19 +1145,23 @@ pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
 
 /// The cell's code for a client body whose `receipt` the typed parse
 /// refused because of a value the cell would take as JSON and refuse as
-/// out of its closed set: an item's `status` or `reason_code` that is not
-/// one of them ([`CELL_ERROR_INVALID_ITEMS`]), a call's `status`
-/// ([`CELL_ERROR_INVALID_CALLS`]), a receipt's or a respond's `reason_code`
-/// ([`CELL_ERROR_INVALID_REASON_CODE`]), or a `report` value that is
-/// not an id, a SHA-256, a count from 0 to [`MAX_REPORT_COUNT`] or a bool
-/// ([`CELL_ERROR_INVALID_REPORT`]). `None` for anything else, which keeps
-/// the typed parse's own message (the cell's `invalid_body`). Read only
-/// after the typed parse failed.
+/// out of its closed set: an item that is `null`, an item without its `id`
+/// or `status` (or with `null` there), or with a `status` or `reason_code`
+/// that is not one of them ([`CELL_ERROR_INVALID_ITEMS`]); a call's
+/// `status` ([`CELL_ERROR_INVALID_CALLS`]); a receipt's or a respond's
+/// `reason_code` ([`CELL_ERROR_INVALID_REASON_CODE`]); or a `report`
+/// value that is not an id, a SHA-256, a count from 0 to
+/// [`MAX_REPORT_COUNT`] or a bool ([`CELL_ERROR_INVALID_REPORT`]). `None`
+/// for anything the cell could not read at all (an item that is not an
+/// object, a field of another kind or one it does not know), which keeps the
+/// typed parse's own message, as the cell answers `invalid_body` first.
+/// Read only after the typed parse failed.
 pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
-    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let not_one_of = |v: &serde_json::Value, closed: fn(serde_json::Value) -> bool| {
+    use serde_json::Value;
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let not_one_of = |v: &Value, closed: fn(Value) -> bool| {
         v.as_str()
-            .is_some_and(|s| !closed(serde_json::Value::String(s.to_owned())))
+            .is_some_and(|s| !closed(Value::String(s.to_owned())))
     };
     // A respond's `reason_code` (Tamma #803), sent instead of a choice.
     if body.get("wait_id").is_some()
@@ -1168,28 +1172,49 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         return Some(CELL_ERROR_INVALID_REASON_CODE);
     }
     let receipt = body.get("receipt")?.as_object()?;
-    let bad_item = |item: &serde_json::Value| {
-        not_one_of(&item["status"], |v| {
-            serde_json::from_value::<TargetStatus>(v).is_ok()
-        }) || not_one_of(&item["reason_code"], |v| {
-            serde_json::from_value::<TargetReasonCode>(v).is_ok()
-        })
-    };
-    if receipt
-        .get("items")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| items.iter().any(bad_item))
-    {
-        return Some(CELL_ERROR_INVALID_ITEMS);
+    if let Some(items) = receipt.get("items").and_then(Value::as_array) {
+        const FIELDS: [&str; 3] = ["id", "status", "reason_code"];
+        // What the cell reads: every item `null` or an object of known
+        // fields, each a string or `null`.
+        let readable = items.iter().all(|item| match item {
+            Value::Null => true,
+            Value::Object(m) => m
+                .iter()
+                .all(|(k, v)| FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())),
+            _ => false,
+        });
+        if !readable {
+            return None;
+        }
+        let closed = |v: Option<&Value>, ok: fn(Value) -> bool| match v {
+            None | Some(Value::Null) => true,
+            Some(v) => ok(v.clone()),
+        };
+        let bad_item = |item: &Value| {
+            let Some(m) = item.as_object() else {
+                return true;
+            };
+            !m.get("id").is_some_and(Value::is_string)
+                || !m.get("status").is_some_and(Value::is_string)
+                || !closed(m.get("status"), |v| {
+                    serde_json::from_value::<TargetStatus>(v).is_ok()
+                })
+                || !closed(m.get("reason_code"), |v| {
+                    serde_json::from_value::<TargetReasonCode>(v).is_ok()
+                })
+        };
+        if items.iter().any(bad_item) {
+            return Some(CELL_ERROR_INVALID_ITEMS);
+        }
     }
-    let bad_call = |call: &serde_json::Value| {
+    let bad_call = |call: &Value| {
         not_one_of(&call["status"], |v| {
             serde_json::from_value::<CallStatus>(v).is_ok()
         })
     };
     if receipt
         .get("calls")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .is_some_and(|calls| calls.iter().any(bad_call))
     {
         return Some(CELL_ERROR_INVALID_CALLS);
@@ -1213,6 +1238,7 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
     }
     None
 }
+
 /// Cell `422` on start: the flow, or a child flow it pins, uses `for_each`
 /// and the client did not declare [`CAPABILITY_FOR_EACH`]. No run is made.
 /// The client sees the code unchanged.

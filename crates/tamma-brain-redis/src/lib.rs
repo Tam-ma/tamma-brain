@@ -44,7 +44,10 @@ use redis::{RedisError, Script, Value};
 use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, TenantCellStore},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, DEFAULT_HIGH_WATER_TTL_MS},
+    store::{
+        IdemKey, IdemOutcome, IdempotencyStore, Op, RunMark, RunPosition, StoreUnavailable,
+        DEFAULT_HIGH_WATER_TTL_MS,
+    },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
 };
@@ -267,16 +270,19 @@ impl IdempotencyStore for RedisIdempotencyStore {
         }
     }
 
-    fn store(
+    fn store_at(
         &self,
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
+        position: Option<&RunPosition>,
         _now_ms: u64,
     ) -> IdemOutcome {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
+        let pos = sh.keys.pos(&key.scope);
+        let position = position.map(RunPosition::encode).unwrap_or_default();
         let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
         {
             "1"
@@ -292,6 +298,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
             sh.idem_store
                 .key(&entry)
                 .key(&hwm)
+                .key(&pos)
                 .arg(&fingerprint[..])
                 .arg(&body[..])
                 .arg(self.ttl_ms)
@@ -299,6 +306,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .arg(next)
                 .arg(self.hwm_ttl_ms)
                 .arg(target_hwm)
+                .arg(&position[..])
                 .invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
         });
@@ -332,6 +340,33 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 Some(u32::MAX)
             }
         }
+    }
+
+    fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        let sh = &self.shared;
+        let (hwm, pos) = (sh.keys.hwm(scope), sh.keys.pos(scope));
+        let read = sh.pool.with_conn(|c| {
+            let hwm = redis::cmd("GET").arg(&hwm).query::<Option<String>>(c)?;
+            let pos = redis::cmd("GET").arg(&pos).query::<Option<Vec<u8>>>(c)?;
+            Ok((hwm, pos))
+        });
+        let (hwm, pos) = read.map_err(|e| {
+            log_err("idempotency.run_mark", &e);
+            StoreUnavailable
+        })?;
+        // Unreadable values are never guessed at.
+        let high_water = match hwm {
+            None => None,
+            Some(s) => Some(s.parse().map_err(|_| StoreUnavailable)?),
+        };
+        let position = match pos {
+            None => None,
+            Some(b) => Some(RunPosition::decode(&b).ok_or(StoreUnavailable)?),
+        };
+        Ok(RunMark {
+            high_water,
+            position,
+        })
     }
 
     /// Entries expire server-side via `PX`; nothing to purge.

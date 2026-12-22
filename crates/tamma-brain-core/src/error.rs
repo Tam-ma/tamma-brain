@@ -73,6 +73,10 @@ pub enum CoreError {
     CellClientUpdateRequired,
     #[error("workflow cell unavailable")]
     CellUnavailable { retry_after_ms: u64 },
+    /// The gateway's shared store could not say what an answer needs (a
+    /// child's position): nothing was answered; retry later.
+    #[error("state store unavailable")]
+    StoreUnavailable { retry_after_ms: u64 },
     #[error("workflow cell returned an invalid response")]
     CellUpstream(String),
     /// The cell sent an exact call type this gateway does not read. Holds a
@@ -131,6 +135,7 @@ impl CoreError {
             CoreError::CellClientUpdateRequired => ErrorCode::ProtocolUpdateRequired,
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
             CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
+            CoreError::StoreUnavailable { .. } => ErrorCode::Unavailable,
             CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
             CoreError::UnknownCallType(_) => ErrorCode::CellUnknownCallType,
             CoreError::Pack(_) | CoreError::Internal(_) => ErrorCode::Internal,
@@ -161,7 +166,9 @@ impl CoreError {
             CoreError::UnsupportedInPool | CoreError::CellClientUpdateRequired => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => 502,
-            CoreError::CellUnavailable { .. } | CoreError::NeedsGateway { .. } => 503,
+            CoreError::CellUnavailable { .. }
+            | CoreError::StoreUnavailable { .. }
+            | CoreError::NeedsGateway { .. } => 503,
             CoreError::Pack(_) | CoreError::Internal(_) => 500,
         }
     }
@@ -179,7 +186,8 @@ impl CoreError {
             message,
             retry_after_ms: match self {
                 CoreError::RateLimited { retry_after_ms }
-                | CoreError::CellUnavailable { retry_after_ms } => Some(*retry_after_ms),
+                | CoreError::CellUnavailable { retry_after_ms }
+                | CoreError::StoreUnavailable { retry_after_ms } => Some(*retry_after_ms),
                 CoreError::NeedsGateway { .. } => Some(NEEDS_GATEWAY_RETRY_MS),
                 _ => None,
             },

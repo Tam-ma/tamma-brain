@@ -1456,6 +1456,10 @@ impl Engine {
             &claims.workflow_id,
             &claims.workflow_version,
         )?;
+        // Any receipt given is checked, whatever the kind reads.
+        if let Some(r) = &req.receipt {
+            validate_receipt(r)?;
+        }
         let g = &wf.gates;
         let need_receipt = || {
             req.receipt
@@ -1473,13 +1477,11 @@ impl Engine {
             }
             EvaluateKind::PlanCritique => {
                 let r = need_receipt()?;
-                validate_receipt(r)?;
                 let (s, f) = score_plan(r);
                 (s, f, &g.plan)
             }
             EvaluateKind::Gate => {
                 let r = need_receipt()?;
-                validate_receipt(r)?;
                 let (s, f) = score_gate(r, claims.is_v2());
                 (s, f, &g.gate)
             }

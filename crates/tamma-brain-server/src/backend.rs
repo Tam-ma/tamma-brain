@@ -19,6 +19,7 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
+    store::IdempotencyStore,
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
@@ -180,7 +181,14 @@ pub struct ElsaCellBackend {
     engine: Arc<Engine>,
     cells: Arc<CellDirectory>,
     s: ElsaCellSettings,
+    /// The shared idempotency store: where each child run stands
+    /// ([`IdempotencyStore::run_mark`]), to mint its token again.
+    positions: Arc<dyn IdempotencyStore>,
 }
+
+/// How long a client waits before asking again when the store cannot say
+/// where a child is.
+const STORE_RETRY_MS: u64 = 1_000;
 
 fn opaque_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
@@ -895,13 +903,15 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
 }
 
 /// A step's `hash` as the cell makes it (`ValidateHashes`, `StepHashOf`):
-/// exactly one of `lock` and `match`, naming an id; the locked value only
-/// with `match`, as a SHA-256 in lower-case hex.
+/// exactly one of `lock` and `match`, naming an id; with `match` always the
+/// locked value, as a SHA-256 in lower-case hex, and with `lock` none.
 fn hash_in_bounds(h: &tamma_brain_protocol::StepHash) -> bool {
     match (h.lock.as_deref(), h.matches.as_deref()) {
         (Some(name), None) => receipt_result_ok(name) && h.sha256.is_none(),
+        // The cell always sends the locked value with `match` (`StepHashOf`;
+        // `MatchProblem` refuses a stage with nothing locked).
         (None, Some(name)) => {
-            receipt_result_ok(name) && h.sha256.as_deref().map_or(true, is_sha256_hex)
+            receipt_result_ok(name) && h.sha256.as_deref().is_some_and(is_sha256_hex)
         }
         _ => false,
     }
@@ -954,10 +964,21 @@ fn output_in_bounds(o: &tamma_brain_protocol::StepOutput) -> bool {
     let result_from_ok = o.result_from.as_deref().map_or(true, |from| {
         report.get(from).is_some_and(|f| f.values.is_some())
     });
+    // With `result_from`, its enum is the stage's result set (the cell
+    // checks they are equal), so a rule's result is one of it or `failed`.
+    // Without it the stage's set is not on the step: only the shape is
+    // checked here.
+    let results = o
+        .result_from
+        .as_deref()
+        .and_then(|from| report.get(from))
+        .and_then(|f| f.values.as_ref());
     let rules_ok = o.rules.as_ref().map_or(true, |rs| {
         (1..=tamma_brain_protocol::MAX_OUTPUT_RULES).contains(&rs.len())
             && rs.iter().all(|r| {
-                (r.result == RULE_FAILED || receipt_result_ok(&r.result))
+                (r.result == RULE_FAILED
+                    || (receipt_result_ok(&r.result)
+                        && results.map_or(true, |vs| vs.contains(&r.result))))
                     && condition_ok(&r.condition, report)
             })
     });
@@ -1096,10 +1117,16 @@ impl ElsaCellBackend {
         self.s.run_ttl_ms
     }
 
-    pub fn new(engine: Arc<Engine>, cells: Arc<CellDirectory>, settings: ElsaCellSettings) -> Self {
+    pub fn new(
+        engine: Arc<Engine>,
+        cells: Arc<CellDirectory>,
+        settings: ElsaCellSettings,
+        positions: Arc<dyn IdempotencyStore>,
+    ) -> Self {
         Self {
             engine,
             cells,
+            positions,
             s: settings,
         }
     }
@@ -1820,6 +1847,11 @@ impl ElsaCellBackend {
                 ran_stages: 0,
                 tracks_ran: false,
             };
+            // A child the parent already waits for may have gone on since
+            // its first token: its token is minted where it is.
+            if parent.pending_children.contains(&child_id) {
+                self.at_position(&mut child, now_ms)?;
+            }
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -1868,6 +1900,37 @@ impl ElsaCellBackend {
             next_stage_id: Some(stage_id),
             watermark_ids,
         })
+    }
+
+    /// Puts `child` (a fresh token at the cell's current step) where the
+    /// child run stands: after its high-water mark, with its receipt chain
+    /// and its count, as kept with the mark when its last step was answered.
+    /// A child never answered keeps its first position. When the store
+    /// cannot say, or what it keeps does not follow the mark, nothing is
+    /// answered: `503`, retry later. A token that could not be used is never
+    /// handed out, and an answer is never given without it.
+    fn at_position(&self, child: &mut RunClaims, now_ms: u64) -> CoreResult<()> {
+        let unavailable = || CoreError::StoreUnavailable {
+            retry_after_ms: STORE_RETRY_MS,
+        };
+        let mark = self
+            .positions
+            .run_mark(child.run_id.as_bytes(), now_ms)
+            .map_err(|_| unavailable())?;
+        match (mark.high_water, mark.position) {
+            (None, _) => Ok(()),
+            (Some(h), Some(p)) if p.answered == h && p.step_seq > h => {
+                child.step_seq = p.step_seq;
+                child.prev_receipt_hash = p.prev_receipt_hash;
+                child.total_steps = p.total_steps;
+                child.run_started_ms = p.run_started_ms;
+                Ok(())
+            }
+            _ => {
+                tracing::warn!("child run has a high-water mark without its position");
+                Err(unavailable())
+            }
+        }
     }
 
     pub async fn start(

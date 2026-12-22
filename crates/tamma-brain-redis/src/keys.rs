@@ -9,6 +9,7 @@
 //! | `<p>:dpop:<hex proof id>` | string | single-use DPoP proof id (`PX` TTL) |
 //! | `<p>:idem:{<hex scope>}:<op>:<step_seq>` | string | `fingerprint(32) ‖ response body` (`PX` TTL) |
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
+//! | `<p>:pos:{<hex scope>}` | string | the run's position with that mark (`RunPosition`, same TTL) |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
@@ -82,6 +83,11 @@ impl KeySpace {
 
     pub fn hwm(&self, scope: &[u8; 16]) -> String {
         format!("{}:hwm:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
+    /// A run's position, kept with its high-water mark (same hash slot).
+    pub fn pos(&self, scope: &[u8; 16]) -> String {
+        format!("{}:pos:{{{}}}", self.prefix, hex::encode(scope))
     }
 
     /// `(active, revoked)` keys of a seat; `None` for ids that fail
