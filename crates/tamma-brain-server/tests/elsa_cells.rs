@@ -2565,7 +2565,8 @@ async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
         shown(&start.body)
     );
     assert_eq!(
-        start.body["delivers_changes"], entry["delivers_changes"],
+        start.body["delivers_changes"],
+        entry["delivers_changes"],
         "{id}: the start and the catalog disagree: {}",
         shown(&start.body)
     );
@@ -2601,7 +2602,12 @@ async fn catalog_cases(c: &Client<'_>) {
     assert_eq!(research["available"], false, "{}", shown(research));
     let off = start_declaring(c, "research", BASE).await;
     assert_eq!(off.status, StatusCode::CONFLICT, "{}", shown(&off.body));
-    assert_eq!(off.body["code"], "WORKFLOW.NOT_AVAILABLE", "{}", shown(&off.body));
+    assert_eq!(
+        off.body["code"],
+        "WORKFLOW.NOT_AVAILABLE",
+        "{}",
+        shown(&off.body)
+    );
 
     // Children only other flows start are never listed.
     for child in ["contract-part", "desktop-subtask"] {
@@ -2641,7 +2647,8 @@ async fn catalog_cases(c: &Client<'_>) {
             shown(&old.body)
         );
         assert_eq!(
-            old.body["code"], "PROTOCOL.UPDATE_REQUIRED",
+            old.body["code"],
+            "PROTOCOL.UPDATE_REQUIRED",
             "{flow}: {}",
             shown(&old.body)
         );
@@ -2713,7 +2720,12 @@ async fn no_catalog_route_cases(c: &Client<'_>) {
         shown(&started.body)
     );
     let cancelled = cancel(c, &started.body["run_token"]).await;
-    assert_eq!(cancelled.status, StatusCode::OK, "{}", shown(&cancelled.body));
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
 }
 
 /// The four compose cells, by service name and the environment variable of
@@ -3134,10 +3146,18 @@ async fn real_cell_rollback() {
     let start_wait = c
         .post(
             "/v1/workflows/start",
-            made_up_cycle("Rollback check: a run left at plan approval", &["plan-approval"]),
+            made_up_cycle(
+                "Rollback check: a run left at plan approval",
+                &["plan-approval"],
+            ),
         )
         .await;
-    assert_eq!(start_wait.status, StatusCode::OK, "{}", shown(&start_wait.body));
+    assert_eq!(
+        start_wait.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_wait.body)
+    );
     let mut waiting = Cursor::from_start(&start_wait);
     let (kind, wait) = waiting
         .step(&c, cycle_receipt(&waiting.stage.clone()))
@@ -3225,17 +3245,21 @@ async fn real_cell_rollback() {
     }
 
     // The run at plan approval: the person's answer on the rollback cells.
-    let answered = after_swap(RB, "the answer to the left wait on the rollback cells", || {
-        c.post(
-            "/v1/workflows/respond",
-            json!({
-                "run_token": waiting.run_token,
-                "wait_id": wait_id,
-                "choice": "approve",
-                "answered_by": "user"
-            }),
-        )
-    })
+    let answered = after_swap(
+        RB,
+        "the answer to the left wait on the rollback cells",
+        || {
+            c.post(
+                "/v1/workflows/respond",
+                json!({
+                    "run_token": waiting.run_token,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                    "answered_by": "user"
+                }),
+            )
+        },
+    )
     .await;
     eprintln!(
         ">>> Rollback check: the answer to the left wait on the rollback cells: HTTP {}, code {}, decision {}",
@@ -3302,7 +3326,12 @@ async fn real_cell_rollback() {
             "the rollback cells did not refuse the engine-9 run: {}",
             shown(&stepped9.body)
         );
-        assert_eq!(stepped9.body["code"], "conflict", "{}", shown(&stepped9.body));
+        assert_eq!(
+            stepped9.body["code"],
+            "conflict",
+            "{}",
+            shown(&stepped9.body)
+        );
         assert_eq!(
             stepped9.body["message"],
             "conflict: needs_newer_cell",
