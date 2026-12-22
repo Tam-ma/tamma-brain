@@ -31,6 +31,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 win32job = "2.1"
 
 [dev-dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 
 [[bin]]

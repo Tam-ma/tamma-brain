@@ -464,8 +464,24 @@ impl Workerd {
         objects: &[(String, Vec<u8>)],
         stop: Arc<AtomicBool>,
     ) -> Result<Self, Stop> {
+        let runner = std::env::current_exe()
+            .map_err(|e| Stop::failed("RUNNER.GATEWAY", format!("local gateway: {e}")))?;
+        Self::start_with(&runner, worker, wrangler, vars, objects, stop)
+    }
+
+    /// The same, with `runner`, a `tamma-brain-flows` program, as the
+    /// supervisor: for tests, where this process is the test harness.
+    pub fn start_with(
+        runner: &Path,
+        worker: &Path,
+        wrangler: &[String],
+        vars: &Value,
+        objects: &[(String, Vec<u8>)],
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, Stop> {
         let failed = |e: String| Stop::failed("RUNNER.GATEWAY", e);
-        let mut gateway = Self::spawn(worker, wrangler, vars, objects, stop).map_err(failed)?;
+        let mut gateway =
+            Self::spawn(runner, worker, wrangler, vars, objects, stop).map_err(failed)?;
         let mut until = Instant::now() + INSTALL_TIMEOUT;
         let mut installed = false;
         loop {
@@ -489,7 +505,13 @@ impl Workerd {
         self.starting.set(false);
     }
 
+    /// Where workerd keeps the run's Durable Objects and R2 (`--persist-to`).
+    pub fn state_dir(&self) -> PathBuf {
+        self.dir.join(supervisor::STATE)
+    }
+
     fn spawn(
+        runner: &Path,
         worker: &Path,
         wrangler: &[String],
         vars: &Value,
@@ -507,7 +529,7 @@ impl Workerd {
 
         // The supervisor makes the directory, so that there is none without
         // someone to delete it.
-        let mut c = supervisor::command(wrangler).map_err(io)?;
+        let mut c = supervisor::command_of(runner, wrangler);
         offline(&mut c);
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())

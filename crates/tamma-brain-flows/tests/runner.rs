@@ -719,9 +719,20 @@ fn switch_store(keys: &Keys) -> (Value, Vec<(String, Vec<u8>)>, CompiledPack) {
     (vars, objects, pack)
 }
 
+/// What a failed check shows of an answer: never a run token.
+fn said(status: u16, body: &Value) -> String {
+    format!("{status} {} run_id {}", body["code"], body["run_id"])
+}
+
 /// On any gateway: `off` is listed as unavailable and refused with 409
-/// WORKFLOW.NOT_AVAILABLE, and starts nothing; `on` is listed and starts.
-fn a_workflow_turned_off_starts_nowhere(gateway: &dyn Gateway, keys: &Keys, pack: &CompiledPack) {
+/// WORKFLOW.NOT_AVAILABLE, leaving the stored run state as it was; `on` is
+/// listed and starts. `runs` is everything the gateway stores about runs.
+fn a_workflow_turned_off_starts_nowhere(
+    gateway: &dyn Gateway,
+    keys: &Keys,
+    pack: &CompiledPack,
+    runs: &dyn Fn() -> Vec<String>,
+) {
     let mut seat = Seat::register(gateway, &keys.seat).expect("seat");
     let (status, catalog) = seat
         .get(
@@ -755,22 +766,29 @@ fn a_workflow_turned_off_starts_nowhere(gateway: &dyn Gateway, keys: &Keys, pack
         });
         seat.post("/v1/workflows/start", &body).expect("start")
     };
+    let before = runs();
     for _ in 0..2 {
         let (status, body) = start(&mut seat, "off");
-        assert_eq!(status, 409, "{body}");
-        assert_eq!(body["code"], "WORKFLOW.NOT_AVAILABLE", "{body}");
-        assert!(body.get("run_id").is_none(), "{body}");
+        let shown = said(status, &body);
+        assert_eq!(status, 409, "{shown}");
+        assert_eq!(body["code"], "WORKFLOW.NOT_AVAILABLE", "{shown}");
+        assert!(body.get("run_id").is_none(), "{shown}");
+        assert!(body.get("run_token").is_none(), "{shown}");
     }
-    // The day's only start is still there: the refusals started nothing.
+    // Nothing stored about any run, and the day's only start is still there.
+    assert_eq!(runs(), before, "a refused start changed the run state");
     let (status, body) = start(&mut seat, "on");
-    assert_eq!(status, 200, "{body}");
+    let shown = said(status, &body);
+    assert_eq!(status, 200, "{shown}");
     assert!(
         body["run_id"].as_str().is_some_and(|r| !r.is_empty()),
-        "{body}"
+        "{shown}"
     );
+    // The state does show a start: the comparison above is not blind.
+    assert_ne!(runs(), before, "a start left no run state");
     // And it is used up now, so a start does count.
     let (status, body) = start(&mut seat, "on");
-    assert_eq!(status, 429, "{body}");
+    assert_eq!(status, 429, "{}", said(status, &body));
 }
 
 #[test]
@@ -778,7 +796,8 @@ fn a_workflow_turned_off_in_the_index_starts_nowhere() {
     let keys = Keys::generate();
     let (vars, objects, pack) = switch_store(&keys);
     let gateway = InProcess::with(&vars, objects);
-    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack);
+    let runs = || gateway.service.storage().run_state();
+    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack, &runs);
 }
 
 /// The same on the real Worker in workerd. `scripts/test-flow-runner.sh` runs
@@ -795,8 +814,67 @@ fn a_workflow_turned_off_in_the_index_starts_nowhere_on_workerd() {
     let (vars, objects, pack) = switch_store(&keys);
     let wrangler = wrangler_command(None, None).expect("wrangler");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let gateway = Workerd::start(&worker, &wrangler, &vars, &objects, stop)
+    // In a test this process is the harness: the supervisor is the CLI.
+    let runner = std::path::Path::new(env!("CARGO_BIN_EXE_tamma-brain-flows"));
+    let gateway = Workerd::start_with(runner, &worker, &wrangler, &vars, &objects, stop)
         .unwrap_or_else(|e| panic!("local gateway: {e:?}"));
     gateway.started();
-    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack);
+    let state = gateway.state_dir();
+    let runs = || durable_object_runs(&state);
+    a_workflow_turned_off_starts_nowhere(&gateway, &keys, &pack, &runs);
+}
+
+/// The run tables of every Durable Object workerd keeps under `state`, one
+/// line a row. Devices and single-use proofs are left out, as in
+/// `MemSeatStorage::run_state`.
+fn durable_object_runs(state: &std::path::Path) -> Vec<String> {
+    const TABLES: &[&str] = &[
+        "meta",
+        "idem",
+        "hwm",
+        "runs",
+        "run_events",
+        "run_starts",
+        "run_event_seq",
+    ];
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "sqlite") {
+                out.push(p);
+            }
+        }
+    }
+    let mut dbs = Vec::new();
+    files(state, &mut dbs);
+    let mut out = Vec::new();
+    let mut seen = false;
+    for db in dbs {
+        let c = rusqlite::Connection::open(&db).expect("open");
+        for t in TABLES {
+            let Ok(mut q) = c.prepare(&format!("SELECT * FROM {t}")) else {
+                continue;
+            };
+            seen |= *t == "runs";
+            let n = q.column_count();
+            let rows = q
+                .query_map([], |r| {
+                    let cells: Vec<String> = (0..n)
+                        .map(|i| format!("{:?}", r.get_ref(i).map(|v| v.to_owned()).ok()))
+                        .collect();
+                    Ok(format!("{t} {}", cells.join(" ")))
+                })
+                .expect("query");
+            out.extend(rows.map(|r| r.expect("row")));
+        }
+    }
+    assert!(
+        seen,
+        "no Durable Object with a runs table under {}",
+        state.display()
+    );
+    out.sort();
+    out
 }
