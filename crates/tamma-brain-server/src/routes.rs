@@ -670,6 +670,16 @@ impl ChildWrite {
     }
 }
 
+/// Whether `advanced` re-emits the step a token at `step_seq` was already
+/// at: a live token with the same step sequence (only a cell's pure
+/// re-emission leaves it so; every step taken moves it on).
+fn reemitted(st: &AppState, advanced: &Advanced, step_seq: u32) -> bool {
+    st.engine
+        .tokens()
+        .open_unchecked_expiry(&advanced.response.run_token)
+        .is_ok_and(|c| c.step_seq == step_seq && !c.is_terminal())
+}
+
 /// The 503 for a store that cannot answer: nothing is known to be
 /// recorded, and a retry is safe.
 fn store_unavailable() -> CoreError {
@@ -754,6 +764,7 @@ async fn next_step(
     if st
         .idem
         .high_water(&key.scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
         .is_some_and(|h| h >= req.step_seq)
     {
         signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -908,6 +919,7 @@ async fn respond(
     if st
         .idem
         .high_water(&key.scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
         .is_some_and(|h| h >= step_seq)
     {
         signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -915,6 +927,7 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_child = claims.parent_run_id.is_some();
+    let is_cell = claims.cell.is_some();
     let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -926,23 +939,29 @@ async fn respond(
         }
     };
     let body = encode(&advanced.response)?;
-    let position = child_position(&st, is_child, &advanced, step_seq);
-    match st
-        .idem
-        .store_at(key, fp, body.clone(), position.as_write(), now)
-    {
-        IdemOutcome::Miss => {}
-        IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
-        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-        IdemOutcome::Conflict => {
-            return Err(CoreError::Conflict(
-                "a different response was already submitted for this wait",
-            )
-            .into())
+    // The cell answered a resume with the step it was at, under the same
+    // bookmark: nothing moved, so nothing is claimed. The step stays open
+    // for the receipt that answers it, and the run's position stays where
+    // it is (`ElsaCellBackend::respond` keeps the step sequence).
+    if !(is_cell && reemitted(&st, &advanced, step_seq)) {
+        let position = child_position(&st, is_child, &advanced, step_seq);
+        match st
+            .idem
+            .store_at(key, fp, body.clone(), position.as_write(), now)
+        {
+            IdemOutcome::Miss => {}
+            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            IdemOutcome::Conflict => {
+                return Err(CoreError::Conflict(
+                    "a different response was already submitted for this wait",
+                )
+                .into())
+            }
         }
-    }
-    if let Some(cid_key) = cid_idem {
-        let _ = st.idem.store(cid_key, fp, body.clone(), now);
+        if let Some(cid_key) = cid_idem {
+            let _ = st.idem.store(cid_key, fp, body.clone(), now);
+        }
     }
     let (kind, detail) = match &advanced.response.decision {
         Decision::Execute(_) => (AuditKind::RunResumed, "respond_execute"),

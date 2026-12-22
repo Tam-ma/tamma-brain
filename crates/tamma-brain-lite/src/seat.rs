@@ -862,6 +862,7 @@ impl<S: SeatStorage> SeatService<S> {
         if self
             .idem
             .high_water(&key.scope, now)
+            .map_err(|_| STORAGE_UNAVAILABLE)?
             .is_some_and(|h| h >= body.step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;
@@ -976,6 +977,7 @@ impl<S: SeatStorage> SeatService<S> {
         if self
             .idem
             .high_water(&key.scope, now)
+            .map_err(|_| STORAGE_UNAVAILABLE)?
             .is_some_and(|h| h >= step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;
@@ -1043,6 +1045,7 @@ impl<S: SeatStorage> SeatService<S> {
         if self
             .idem
             .high_water(&key.scope, now)
+            .map_err(|_| STORAGE_UNAVAILABLE)?
             .is_some_and(|h| h >= step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;

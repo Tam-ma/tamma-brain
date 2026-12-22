@@ -207,6 +207,19 @@ never leave the gateway.
   A child the cell ends on its own (the parked-run sweep, retention, a seat erase) leaves its
   position behind: about 120 bytes, no personal data. A child that advanced before this was
   deployed has no position, so a re-ask for it answers 503 until its next step is answered.
+* **A resume that re-emits a step takes no step.** The bridge answers a `resume_state` with
+  the step the run is at, under the same bookmark (an `execute`, or a `sub_flow` parent's
+  spawn, which is how a parent is re-asked). The gateway then keeps the token at its step
+  sequence and on its chain, claims nothing in the idempotency store and moves no position.
+  The receipt for that step can still answer it, on any replica and in either order, so a
+  resume can never take a step from the receipt the cell accepted. A resume of a step whose
+  receipt was already answered is stale (`409`) and returns no token.
+* **A kept position never goes back.** The step a position follows is a floor for the run's
+  high-water mark, in the pre-check and in the atomic claim (the same Lua script reads it in
+  Redis), even after the mark itself has expired.
+* A store failure (Redis or Lite storage) while reading the mark, looking up an answer or
+  recording one is a retryable `503 unavailable`, never `409`: nothing says another receipt
+  won the step. Lite's storage tells a claim that lost the step apart from one that failed.
 * A store failure while recording an answer the cell gave is a retryable `503`, not `409`:
   nothing says another receipt won the step. The cell has moved on by then, so a retry with
   the old token gets the cell's stale-bookmark refusal, and a re-ask answers 503 while the
@@ -216,6 +229,14 @@ never leave the gateway.
   at; the client keeps the child tokens it holds). Such tokens predate this gateway's child
   runs in production, so none exist. A pre-v7 child that is paired also has no spawn
   bookmark, so its re-ask is 503 unless a position at the cell's bookmark is kept.
+* A second known exception: the answer that moved a child into a wait for a person is lost.
+  Within the replay window (15 min) the client gets it back by sending the step again. Past
+  it, no path hands out a token for the wait: `/workflows/active` carries no tokens, and the
+  bridge's re-ask lists a waiting child only in `child_states` (`waiting_for_person`), with no
+  bookmark. The gateway then says where the child is and gives no token for it; the old step
+  token answers nothing. Recovering it needs the cell to send, for each child at a wait on the
+  re-ask, its bookmark and the wait itself (as `InternalAwaitHuman`), so the gateway can mint a
+  wait token bound to that bookmark and the child's kept position, as it does for a step.
 * Lite runs no cell spawns, so it keeps no positions.
 
 Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer

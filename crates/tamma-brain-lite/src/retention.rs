@@ -214,7 +214,7 @@ mod tests {
             on_alarm(&st, RETENTION_MS),
             AlarmAction::SetAt(10 * H + RUN_DATA_RETENTION_MS)
         );
-        assert_eq!(st.hwm_get("scope"), None);
+        assert_eq!(st.hwm_get("scope"), Ok(None));
         assert_eq!(
             on_alarm(&st, 10 * H + RUN_DATA_RETENTION_MS),
             AlarmAction::SetAt(10 * H + RETENTION_MS)
