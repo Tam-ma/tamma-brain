@@ -1019,6 +1019,8 @@ const MAX_PARAM_TEXT_CHARS: usize = 4_000;
 
 /// A literal param text: 1 to [`MAX_PARAM_TEXT_CHARS`] UTF-16 units; line
 /// breaks and tabs allowed, no other control character.
+/// Stricter than the cell, which lets BEL, DEL or U+0085 through: on
+/// purpose, as this text goes to a tracker.
 fn param_text_ok(s: &str) -> bool {
     !s.is_empty()
         && s.encode_utf16().count() <= MAX_PARAM_TEXT_CHARS
@@ -1027,8 +1029,9 @@ fn param_text_ok(s: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
-/// Most params one call names. The activity catalog's keys take two at
-/// most; this is only a floor against a cell that sends a heap of them.
+/// Most params one call names. The activity catalog's keys take three at
+/// most (`file_issue`: title, body, labels); this is only a floor against a
+/// cell that sends a heap of them.
 const MAX_CALL_PARAMS: usize = 8;
 
 /// A call's `params` as the cell's checker makes them (`ValidateParam`):

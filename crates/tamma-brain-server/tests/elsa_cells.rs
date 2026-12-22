@@ -7805,12 +7805,16 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
             }),
         ),
         (
-            "a multi-line literal body at the cap",
+            "file_issue with a multi-line literal body at the cap",
             Box::new(move |s| {
-                s["exact_calls"][2]["params"] = json!({
-                    "title": "Fixed title",
-                    "body": literal_at_cap(4000),
-                    "labels": ["tamma:docs"],
+                s["exact_calls"][2] = json!({
+                    "type": "tracker_action",
+                    "action": "file_issue",
+                    "params": {
+                        "title": "Fixed title",
+                        "body": literal_at_cap(4000),
+                        "labels": ["known-issue"],
+                    },
                 })
             }),
         ),

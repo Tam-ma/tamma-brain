@@ -354,7 +354,8 @@ them, `400` with the cell's code for a client value outside them):
   none. A `tracker_action` call may carry `params`: at most 8, each name an id, each value a
   bool, a literal text, `{fill}`, or a list of 1 to 16 of those texts and fills. A literal
   text (on its own or in a list) is 1 to 4000 UTF-16 units, as the cell counts it, and may
-  hold line breaks and tabs but no other control character.
+  hold line breaks and tabs but no other control character. The cell lets BEL, DEL or
+  U+0085 through; the gateway refuses them on purpose, as the text goes to a tracker.
 * A template (`{fill}`) is checked as the cell checks it: at most 4000 UTF-16 units (1000
   for `question_fill`), at least one placeholder `{stage.field}` or `{input.field}` (the
   stage part may hold dots, the field is a result name), and no other brace. The cell has
