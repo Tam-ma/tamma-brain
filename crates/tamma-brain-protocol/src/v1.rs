@@ -862,11 +862,11 @@ pub struct StepExtras {
     /// Tamma #800 (engine 8): what the receipt's [`StepReceipt::report`]
     /// must hold, and caps the client checks on the output it keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<StepOutput>,
+    pub output: Option<Box<StepOutput>>,
     /// Tamma #800: the hash this step locks or must match
     /// ([`StepReceipt::hashes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<StepHash>,
+    pub hash: Option<Box<StepHash>>,
 }
 
 impl StepExtras {

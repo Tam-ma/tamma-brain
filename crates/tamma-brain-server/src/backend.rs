@@ -757,7 +757,7 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
                 && is_valid_id(&e.from_stage)
                 && (1..=MAX_FOR_EACH_TARGETS as u32).contains(&e.max)
         })
-        && x.output.as_ref().map_or(true, output_in_bounds)
+        && x.output.as_deref().map_or(true, output_in_bounds)
         && x.hash.as_ref().map_or(true, |h| {
             h.lock.as_deref().map_or(true, receipt_result_ok)
                 && h.matches.as_deref().map_or(true, receipt_result_ok)

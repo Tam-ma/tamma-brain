@@ -142,17 +142,47 @@ optional fields, each left out when not set:
 * `child_states: [{child_run_id, state}]`, `state` one of `running` and
   `waiting_for_person` (a closed set; anything else refuses the answer), on the spawn answer
   and on each run of `/workflows/active`. The cell names a child by its `elsa_instance_id`,
-  which no client ever sees. The gateway renames each child of the same spawn answer to the
-  `child_run_id` it gives the client, and leaves out the rest; on `/workflows/active` it
-  leaves `child_states` out, as it does the cell's child entries, until cells and gateway
-  share child ids.
+  which no client ever sees. The gateway renames each child to the `child_run_id` it gives
+  the client, on the spawn answer and on `/workflows/active` (child entries too), and leaves
+  out the rest. A spawn answer with no new `children` is accepted only when it carries
+  `child_states`: it is the cell answering again while children run.
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.
 
-Not supported yet: a `sub_flow` spawn as a flow's first decision, at start (the gateway
-answers `502`), and asking the cell again for the same spawn, which gives its children new
-ids; both wait for child ids derived from the run.
+**Child run ids.** A new child's `child_run_id` is derived from the parent's run id and the
+child's Elsa instance id: an HMAC-SHA256 under a key of its own, derived from the run-token
+key material for this one purpose, over a domain-separated input, written as a UUID v8. The
+same parent and instance always give the same id, so asking the cell again for the same spawn
+(after a lost answer, or while a child runs) gives the client the ids it already has, and
+`/workflows/active` can name children without storing anything. The parent's run token keeps
+the id of each child it is waiting for; that id wins over the derived one, so runs started
+before this change, whose children have random ids, keep them. The instance ids never leave
+the gateway.
+
+Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer
+always carries a step, so it cannot hold a spawn; the gateway answers `502`.
+
+**A stage over a list (`for_each`, Tamma #799) and declared outputs (Tamma #800).** These
+fields are optional and pass through unchanged, each within the cell's own bounds. An
+answer outside them is the cell's fault (`502`); a request outside them is refused (`400`)
+before the cell sees it:
+
+* On a step: `for_each {from_stage, max ≤ 32, mode: sequential, on_error: stop}`,
+  `output {report, result_from, rules, local}` and `hash {lock | match, sha256}`.
+* On a receipt: `items[] {id, status, reason_code?}` with closed values, at most 32 (an
+  empty list stays `[]`); `report {name: enum | count | bool | sha256}`, at most 16; and
+  `hashes {name: sha256}`, at most 4.
+* On a start: `inputs {name: value}`, at most 16. On a wait: `binds {name, sha256}`, also
+  on `/workflows/active`.
+* The cell's codes reach the client as they are: `400 invalid_items`, `unexpected_items`,
+  `missing_inputs`, `invalid_inputs`, `unexpected_inputs`, `invalid_report`,
+  `unexpected_report`, `invalid_hashes` and `unexpected_hashes`. A cell's `422
+  client_update_required` reaches the client as `422 PROTOCOL.UPDATE_REQUIRED`. `for_each` is
+  a capability a client can declare in the header.
+
+Every client body the gateways parse is refused with `400 duplicate_key` if it names an
+object key twice, at any depth.
 
 ### Pause/resume, per-action outcomes, version gating, and run events
 

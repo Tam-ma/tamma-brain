@@ -5462,3 +5462,269 @@ async fn a_reask_keeps_a_finished_sibling_pending() {
         .await;
     assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
 }
+
+/// The fixture's first example of `kind` in `list`.
+fn fixture_where(f: &Value, list: &str, field: &str) -> Value {
+    f[list]
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|x| x.get(field).is_some())
+        .expect("example")
+        .clone()
+}
+
+/// A step's `output` and `hash` (Tamma #800) reach the client unchanged;
+/// one past the cell's own bounds is the cell's fault (`502`).
+#[tokio::test]
+async fn output_and_hash_reach_the_client_within_bounds() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-oh", "seat-oh", CellPool::Desktop)
+            .await;
+    let step = f["steps"][0].clone();
+    let with = |field: &str, v: Value| {
+        let mut s = f["steps"][1].clone();
+        s[field] = v;
+        serde_json::from_value::<tamma_brain_protocol::internal::InternalStep>(s).expect("step")
+    };
+    let lock = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["hash"].get("lock").is_some())
+        .expect("lock")["hash"]
+        .clone();
+    for (field, v) in [
+        ("output", step["output"].clone()),
+        ("hash", step["hash"].clone()),
+        ("hash", lock),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let mut cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(with(field, v.clone())));
+        let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "execute", "{}", next.body);
+        assert_eq!(next.body["decision"]["body"][field], v, "{field}");
+    }
+    let output = |edit: &dyn Fn(&mut Value)| {
+        let mut o = step["output"].clone();
+        edit(&mut o);
+        ("output", o)
+    };
+    let many = |n: usize, v: Value| -> Value {
+        (0..n)
+            .map(|i| (format!("f{i}"), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    for (field, bad) in [
+        output(&|o| o["report"] = many(17, json!({"bool": true}))),
+        output(&|o| o["report"]["verdict"]["enum"] = json!(["a b"])),
+        output(&|o| o["report"]["bad name"] = json!({"bool": true})),
+        output(&|o| {
+            o["report"]["verdict"]["enum"] =
+                json!((0..17).map(|i| format!("v{i}")).collect::<Vec<_>>())
+        }),
+        output(&|o| o["result_from"] = json!("a b")),
+        output(&|o| o["rules"] = json!(vec![o["rules"][0].clone(); 9])),
+        output(&|o| o["rules"][0]["result"] = json!("a b")),
+        output(&|o| o["local"] = many(17, json!(1))),
+        output(&|o| o["local"]["summary"] = json!("x".repeat(5000))),
+        ("hash", json!({"match": "draft", "sha256": "ABAB"})),
+        ("hash", json!({"lock": "a b"})),
+        ("hash", json!({"match": "a b"})),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(with(field, bad.clone())));
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_GATEWAY,
+            "{field}={bad}: {}",
+            r.body
+        );
+    }
+}
+
+/// A wait's `binds` (Tamma #800) reaches the client on the decision and on
+/// `/v1/workflows/active`; a malformed one is the cell's fault.
+#[tokio::test]
+async fn binds_reach_the_client_on_the_wait_and_active() {
+    let f = contract_fixture();
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-bd", "seat-bd").await;
+    let example = f["waits"]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|w| w.get("binds").is_some())
+        .expect("binds")
+        .clone();
+    let start = |thread: &str| {
+        owner.post(
+            "/v1/workflows/start",
+            json!({
+                "workflow_id": "desktop-requirements",
+                "issue": issue(),
+                "protocol_version": "v2",
+                "run_context": {"device_id": "dev-1", "thread_id": thread, "origin": "chat"}
+            }),
+        )
+    };
+    let started = start("thread-bound").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let mut cur = Cursor::from_start(&started);
+    let wait: tamma_brain_protocol::internal::InternalAwaitHuman =
+        serde_json::from_value(example.clone()).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    assert_eq!(next.body["decision"]["body"]["binds"], example["binds"]);
+    let active = owner
+        .post(
+            "/v1/workflows/active",
+            json!({"device_id": "dev-1", "thread_id": "thread-bound"}),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", active.body);
+    assert_eq!(
+        runs[0]["wait"]["binds"], example["binds"],
+        "{}",
+        active.body
+    );
+
+    for bad in [
+        json!({"name": "a b", "sha256": example["binds"]["sha256"]}),
+        json!({"name": "draft", "sha256": "abab"}),
+    ] {
+        let started = start("thread-bad").await;
+        let cur = Cursor::from_start(&started);
+        let mut w = example.clone();
+        w["binds"] = bad.clone();
+        let wait: tamma_brain_protocol::internal::InternalAwaitHuman =
+            serde_json::from_value(w).expect("wait");
+        t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{bad}: {}", r.body);
+    }
+}
+
+/// A start's `inputs` (Tamma #800) reach the cell unchanged, and a start
+/// without them carries none. Ones past the cell's bounds are refused
+/// before the cell with its own code.
+#[tokio::test]
+async fn start_inputs_reach_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-in", "seat-in", CellPool::Desktop)
+            .await;
+    let inputs = fixture_where(&f, "start_requests", "inputs")["inputs"].clone();
+    let body = |inputs: Option<Value>| {
+        let mut b = json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"});
+        if let Some(i) = inputs {
+            b["inputs"] = i;
+        }
+        b
+    };
+    for given in [Some(inputs.clone()), None] {
+        let r = owner.post("/v1/workflows/start", body(given.clone())).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+        match &given {
+            Some(i) => assert_eq!(&hit.body["inputs"], i),
+            None => assert!(hit.body.get("inputs").is_none(), "{}", hit.body),
+        }
+    }
+    let before = t.desktop[0].hits_on(PATH_START).len();
+    let many: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("in{i}"), json!("v"))).collect();
+    for bad in [
+        json!({"size": "a b"}),
+        json!({"bad name": "large"}),
+        Value::Object(many),
+    ] {
+        let r = owner
+            .post("/v1/workflows/start", body(Some(bad.clone())))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+        assert!(
+            r.body["message"]
+                .as_str()
+                .expect("message")
+                .contains("invalid_inputs"),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(t.desktop[0].hits_on(PATH_START).len(), before);
+}
+
+/// A receipt's `report` and `hashes` (Tamma #800) reach the cell unchanged;
+/// ones past the cell's bounds are refused before the cell with its codes.
+#[tokio::test]
+async fn receipt_report_and_hashes_reach_the_cell_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rh", "seat-rh", CellPool::Desktop)
+            .await;
+    let example = fixture_where(&f, "receipts", "report");
+    let mut r = receipt(&["plan"]);
+    r["report"] = example["report"].clone();
+    r["hashes"] = example["hashes"].clone();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
+    assert_eq!(hit.body["receipt"]["report"], example["report"]);
+    assert_eq!(hit.body["receipt"]["hashes"], example["hashes"]);
+
+    let sha = example["hashes"]["draft"].clone();
+    let many = |n: usize, v: Value| -> Value {
+        (0..n)
+            .map(|i| (format!("f{i}"), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    for (field, bad, code) in [
+        ("report", json!({"verdict": "a b"}), "invalid_report"),
+        ("report", json!({"bad name": true}), "invalid_report"),
+        ("report", json!({"met": 1_000_001}), "invalid_report"),
+        ("report", many(17, json!(true)), "invalid_report"),
+        ("hashes", json!({"draft": "ABAB"}), "invalid_hashes"),
+        ("hashes", json!({"bad name": sha}), "invalid_hashes"),
+        ("hashes", many(5, sha.clone()), "invalid_hashes"),
+    ] {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let mut r = receipt(&["plan"]);
+        r[field] = bad.clone();
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(next.status, StatusCode::BAD_REQUEST, "{bad}: {}", next.body);
+        assert!(
+            next.body["message"]
+                .as_str()
+                .expect("message")
+                .contains(code),
+            "{bad}: {}",
+            next.body
+        );
+    }
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+}
