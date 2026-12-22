@@ -1721,6 +1721,19 @@ async fn real_cell_contract() {
         store_flow_cases(&c).await;
     }
 
+    // 4.6. The gateway's Full catalog, on a seat of its own (its runs are
+    //      cancelled again). CELL_CONTRACT_CATALOG=1: the cells have the
+    //      cell's catalog route (run.sh reads it from their source).
+    let catalog_seat = h
+        .client_on("contract", "catalog-seat", CellPool::Desktop)
+        .await;
+    if var("CELL_CONTRACT_CATALOG").is_ok_and(|v| v == "1") {
+        assert!(store, "the catalog cases need the run's flow store");
+        catalog_cases(&catalog_seat).await;
+    } else {
+        no_catalog_route_cases(&catalog_seat).await;
+    }
+
     // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
     let timed = task(&["plan-approval", "wait-timeout:2"]);
     let start_timed = c
@@ -2462,6 +2475,300 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(parent.apply(&report), "complete", "{}", shown(&report.body));
 }
 
+/// The flow ids of the run's made-up store (tests/cell-contract/flows).
+const STORE_FLOW_IDS: [&str; 8] = [
+    "contract-part",
+    "desktop-coding",
+    "desktop-issue-cycle",
+    "desktop-subtask",
+    "plan",
+    "research",
+    "spec",
+    "split-work",
+];
+
+/// `GET /v1/workflows/catalog` as a v2 client declaring `capabilities`, with
+/// `extra` headers.
+async fn catalog_declaring(c: &Client<'_>, capabilities: &str, extra: &[(&str, &str)]) -> Resp {
+    let mut headers = vec![(
+        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+        capabilities,
+    )];
+    headers.extend_from_slice(extra);
+    c.catalog_with(&headers).await
+}
+
+/// The entries of a 200 catalog answer, after the checks every answer must
+/// pass: protocol v2, `tier: "full"`, sorted by id, each id once and one of
+/// the store's, and `unavailable_reason` (the neutral text) exactly on the
+/// entries listed unavailable. Each entry is printed (id, availability,
+/// `delivers_changes`, version): the catalog holds nothing else of a flow.
+fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
+    assert_eq!(r.status, StatusCode::OK, "{what}: {}", shown(&r.body));
+    assert_eq!(r.body["protocol_version"], "v2", "{}", shown(&r.body));
+    let workflows = r.body["workflows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: no workflows list: {}", shown(&r.body)))
+        .clone();
+    let ids: Vec<&str> = workflows
+        .iter()
+        .map(|w| w["id"].as_str().expect("catalog id"))
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(ids, sorted, "{what}: not sorted by id, or an id twice");
+    for w in &workflows {
+        let id = w["id"].as_str().expect("catalog id");
+        assert!(
+            STORE_FLOW_IDS.contains(&id),
+            "{what}: '{id}' is not a flow of the store: {}",
+            shown(w)
+        );
+        assert_eq!(w["tier"], "full", "{}", shown(w));
+        assert!(w["delivers_changes"].is_boolean(), "{}", shown(w));
+        assert!(w["roles"].is_array(), "{}", shown(w));
+        match w["available"].as_bool() {
+            Some(true) => assert!(w.get("unavailable_reason").is_none(), "{}", shown(w)),
+            Some(false) => assert_eq!(
+                w["unavailable_reason"],
+                tamma_brain_protocol::WORKFLOW_UNAVAILABLE_REASON,
+                "{}",
+                shown(w)
+            ),
+            None => panic!("{what}: no available flag: {}", shown(w)),
+        }
+        eprintln!(
+            ">>> Catalog check: {what}: {id} available={} delivers_changes={} version={}",
+            w["available"], w["delivers_changes"], w["workflow_version"]
+        );
+    }
+    workflows
+}
+
+fn catalog_entry<'a>(entries: &'a [Value], id: &str) -> Option<&'a Value> {
+    entries.iter().find(|w| w["id"] == id)
+}
+
+/// The start answer's `delivers_changes` is the catalog's for that flow, and
+/// the run is cancelled again (it was only started to compare).
+async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
+    let id = &entry["id"];
+    assert_eq!(start.status, StatusCode::OK, "{id}: {}", shown(&start.body));
+    eprintln!(
+        ">>> Catalog check: start of {id}: HTTP 200, delivers_changes={} (catalog: {})",
+        start.body["delivers_changes"], entry["delivers_changes"]
+    );
+    assert!(
+        start.body["delivers_changes"].is_boolean(),
+        "{id}: the start answer has no delivers_changes: {}",
+        shown(&start.body)
+    );
+    assert_eq!(
+        start.body["delivers_changes"],
+        entry["delivers_changes"],
+        "{id}: the start and the catalog disagree: {}",
+        shown(&start.body)
+    );
+    let cancelled = cancel(c, &start.body["run_token"]).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{id}: {}",
+        shown(&cancelled.body)
+    );
+}
+
+/// A v2 start of a listed root as a client declaring `capabilities`: the
+/// Desktop cycle for a made-up `docs` task, `desktop-coding` with the
+/// `run_context` a Desktop-only root needs, any other with a plain issue.
+async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp {
+    let id = entry["id"].as_str().expect("id");
+    let body = match id {
+        "desktop-issue-cycle" => made_up_cycle("Catalog check: a listed flow starts", &[]),
+        "desktop-coding" => json!({
+            "workflow_id": id,
+            "issue": issue(),
+            "protocol_version": "v2",
+            "run_context": {"device_id": "dev-1", "thread_id": "catalog-thread", "origin": "chat"}
+        }),
+        _ => json!({"workflow_id": id, "issue": issue(), "protocol_version": "v2"}),
+    };
+    c.post_with_headers(
+        "/v1/workflows/start",
+        body,
+        &[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            capabilities,
+        )],
+    )
+    .await
+}
+
+/// The gateway's Full catalog (`GET /v1/workflows/catalog`) on cells with the
+/// cell's catalog route (Tamma #811), over the run's made-up store: what it
+/// lists agrees with what a start does, flow by flow.
+async fn catalog_cases(c: &Client<'_>) {
+    const BASE: &str = "optional_max_turns, for_each";
+    const ALL: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows";
+    // The store flows that need a capability beyond BASE, and that capability.
+    const GATED: [(&str, &str); 3] = [
+        ("plan", "calls_and_fill"),
+        ("spec", "seats"),
+        ("split-work", "for_each_flows"),
+    ];
+
+    let base = catalog_declaring(c, BASE, &[]).await;
+    let listed = catalog_entries("without the gated capabilities", &base);
+
+    // The switched-off flow is listed, unavailable, in neutral words; its
+    // start is refused as before.
+    let research = catalog_entry(&listed, "research")
+        .unwrap_or_else(|| panic!("research is not listed: {}", shown(&base.body)));
+    assert_eq!(research["available"], false, "{}", shown(research));
+    let off = start_declaring(c, "research", BASE).await;
+    assert_eq!(off.status, StatusCode::CONFLICT, "{}", shown(&off.body));
+    assert_eq!(
+        off.body["code"],
+        "WORKFLOW.NOT_AVAILABLE",
+        "{}",
+        shown(&off.body)
+    );
+
+    // Children only other flows start are never listed.
+    for child in ["contract-part", "desktop-subtask"] {
+        assert!(
+            catalog_entry(&listed, child).is_none(),
+            "{child} is only a child flow: {}",
+            shown(&base.body)
+        );
+    }
+
+    // Exactly the store's roots this client could start: the Desktop roots
+    // (desktop-coding too: Tamma lists it as a Desktop root) and the
+    // switched-off `research`; never a child flow, nor a gated flow.
+    let ids = |entries: &[Value]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|w| w["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    assert_eq!(
+        ids(&listed),
+        ["desktop-coding", "desktop-issue-cycle", "research"],
+        "{}",
+        shown(&base.body)
+    );
+
+    // Every root listed available starts, with the catalog's `delivers_changes`.
+    for entry in listed.iter().filter(|w| w["available"] == true) {
+        let started = start_listed(c, entry, BASE).await;
+        start_matches_catalog(c, entry, &started).await;
+    }
+
+    // Without its capability a gated flow is left out (the cell lists only
+    // what this client could start) and its start says the client must update.
+    for (flow, capability) in GATED {
+        let old = start_declaring(c, flow, BASE).await;
+        assert_eq!(
+            old.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{flow}: {}",
+            shown(&old.body)
+        );
+        assert_eq!(
+            old.body["code"],
+            "PROTOCOL.UPDATE_REQUIRED",
+            "{flow}: {}",
+            shown(&old.body)
+        );
+        eprintln!(">>> Catalog check: {flow} without {capability}: not listed, start 422");
+    }
+
+    // With every capability the gated flows are listed too, available, and
+    // every available root starts with the catalog's `delivers_changes`.
+    let all = catalog_declaring(c, ALL, &[]).await;
+    let full = catalog_entries("with every capability", &all);
+    assert_eq!(
+        ids(&full),
+        [
+            "desktop-coding",
+            "desktop-issue-cycle",
+            "plan",
+            "research",
+            "spec",
+            "split-work"
+        ],
+        "{}",
+        shown(&all.body)
+    );
+    for entry in full.iter().filter(|w| w["id"] != "research") {
+        assert_eq!(entry["available"], true, "{}", shown(entry));
+        let started = start_listed(c, entry, ALL).await;
+        start_matches_catalog(c, entry, &started).await;
+    }
+    for entry in &listed {
+        let same = catalog_entry(&full, entry["id"].as_str().expect("id"));
+        assert_eq!(same, Some(entry), "more capabilities changed an entry");
+    }
+
+    // The strong ETag: the same list again is a 304.
+    let etag = base
+        .headers
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("catalog ETag")
+        .to_string();
+    let again = catalog_declaring(c, BASE, &[("if-none-match", &etag)]).await;
+    assert_eq!(
+        again.status,
+        StatusCode::NOT_MODIFIED,
+        "{}",
+        shown(&again.body)
+    );
+    assert_eq!(
+        again.headers.get("etag").and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+    eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
+}
+
+/// The same gateway on cells without the cell's catalog route (before Tamma
+/// #811): the catalog is an empty list, not an error, and a start answer
+/// carries no `delivers_changes` (those cells never send it).
+async fn no_catalog_route_cases(c: &Client<'_>) {
+    let r = c.catalog().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+    assert_eq!(r.body["workflows"], json!([]), "{}", shown(&r.body));
+    eprintln!(">>> Catalog check: a cell without the catalog route: HTTP 200, no workflows");
+    let started = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle("Catalog check: a start on a cell before the catalog", &[]),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    eprintln!(
+        ">>> Catalog check: a start on a cell without the catalog route: delivers_changes {}",
+        started
+            .body
+            .get("delivers_changes")
+            .map_or("absent".to_string(), Value::to_string)
+    );
+    assert!(
+        started.body.get("delivers_changes").is_none(),
+        "{}",
+        shown(&started.body)
+    );
+    let cancelled = cancel(c, &started.body["run_token"]).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
+}
+
 /// The four compose cells, by service name and the environment variable of
 /// their URL (run.sh pins each to its own port, so a swap keeps them).
 const CONTRACT_CELLS: [(&str, &str); 4] = [
@@ -2529,19 +2836,52 @@ fn swap_cells(check: &str, label: &str, image: &str, files: &str, store: bool) {
         "the cells did not come up on {label}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Each of the four cells must now run exactly `image`: a cell left on the
+    // image before would pass every later check (both are engine 12 on the
+    // same store) without testing the swap at all.
+    let want = std::process::Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+        .expect("docker image inspect");
+    assert!(
+        want.status.success(),
+        "{check}: cannot inspect {image}: {}",
+        String::from_utf8_lossy(&want.stderr)
+    );
+    let want = String::from_utf8_lossy(&want.stdout).trim().to_string();
+    assert!(!want.is_empty(), "{check}: {image} has no image ID");
     for (svc, _) in CONTRACT_CELLS {
         let id = compose(files)
             .args(["ps", "-q", svc])
             .output()
             .expect("docker compose ps");
+        assert!(
+            id.status.success(),
+            "{check}: docker compose ps {svc}: {}",
+            String::from_utf8_lossy(&id.stderr)
+        );
         let id = String::from_utf8_lossy(&id.stdout).trim().to_string();
-        let image = std::process::Command::new("docker")
-            .args(["inspect", "--format", "{{.Config.Image}} {{.Image}}", &id])
+        assert!(
+            !id.is_empty() && !id.contains('\n'),
+            "{check}: {svc} is not one running container: '{id}'"
+        );
+        let inspected = std::process::Command::new("docker")
+            .args(["inspect", "--format", "{{.Image}} {{.State.Running}}", &id])
             .output()
             .expect("docker inspect");
-        eprintln!(
-            ">>> {check}: {svc} on {label} runs {}",
-            String::from_utf8_lossy(&image.stdout).trim()
+        assert!(
+            inspected.status.success(),
+            "{check}: docker inspect {svc}: {}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let inspected = String::from_utf8_lossy(&inspected.stdout)
+            .trim()
+            .to_string();
+        eprintln!(">>> {check}: {svc} on {label} runs {inspected}");
+        assert_eq!(
+            inspected,
+            format!("{want} true"),
+            "{check}: {svc} does not run {label} ({image})"
         );
     }
 }
@@ -2687,9 +3027,9 @@ fn made_up_cycle(title: &str, labels: &[&str]) -> Value {
 const RB: &str = "Rollback check";
 const UP: &str = "Upgrade check";
 
-/// Paused runs across the upgrade (run.sh, engine 12 entry, before
-/// real_cell_contract): on the cells in production before the switch (the S1
-/// baseline image, as production runs them), (a) a run paused at a person's
+/// Paused runs across the upgrade (run.sh, UPGRADE_RUNS=1, before
+/// real_cell_contract): on the cells in production (the S1 baseline image, as
+/// production runs them), (a) a run paused at a person's
 /// plan approval and (b) a run paused at a client step; the new cells then
 /// take their place on the same databases, and the answer to (a) and the
 /// receipt of (b) must carry both on.
@@ -2708,6 +3048,10 @@ async fn real_cell_upgrade() {
     let (h, http) = contract_gateway();
     let c = h.client_on("upgrade", "seat", CellPool::Desktop).await;
     all_cells_ready(UP, &http, "the baseline cells").await;
+    // A baseline that reads its flows from a store runs on this run's (run.sh).
+    if var("CELL_CONTRACT_BASELINE_STORE").is_ok_and(|v| v == "1") {
+        store_in_use(UP, &forward_files).await;
+    }
 
     // (a) Paused at a person's plan approval (no wait timeout: it waits).
     let start_a = c
@@ -2802,15 +3146,20 @@ fn plan_tidy_done(directive: &Value) -> Value {
     done
 }
 
-/// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
-/// cells in production before the switch (ROLLBACK image) start on the databases
-/// the new cells have used, start and step a new run, and answer a run the new
-/// cells left at a client step without a 5xx; the new cells then take that run
-/// on again as if nothing had happened. A second left run needs a newer engine
-/// than the rollback cells have (the store's engine-9 `plan`): they refuse it
-/// with the cell's `409 needs_newer_cell` and leave it, and the new cells then
-/// carry it to its end.
+/// The engine the store's `plan` needs (tests/cell-contract/flows/generate.py).
+const PLAN_ENGINE: u32 = 9;
 
+/// The way back (run.sh, after real_cell_contract passed): the cells in
+/// production (ROLLBACK image) start on the databases the new cells have used,
+/// with the run's flow store when they read one (CELL_CONTRACT_ROLLBACK_STORE=1),
+/// start and step a new run, and answer what the new cells left: a run at a
+/// client step, a run at a person's plan approval, and a run of the store's
+/// engine-9 `plan`. Rollback cells of engine CELL_CONTRACT_ROLLBACK_ENGINE ≥ 9
+/// (Tamma's BrainEngine.ApiVersion, read by run.sh from their source) carry all
+/// three on; older ones answer the first without a 5xx and refuse the engine-9
+/// run with the cell's `409 needs_newer_cell`, leaving it as it is. The new
+/// cells then take every run that is still open on again, to its next step or
+/// its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -2826,6 +3175,17 @@ async fn real_cell_rollback() {
     let rollback_files =
         var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("rollback compose files");
     let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let rollback_store = var("CELL_CONTRACT_ROLLBACK_STORE").is_ok_and(|v| v == "1");
+    let rollback_engine: u32 = var("CELL_CONTRACT_ROLLBACK_ENGINE")
+        .expect("rollback engine")
+        .parse()
+        .expect("rollback engine is a number");
+    // The rollback cells run what the new cells left (same engine line).
+    let carries_on = rollback_engine >= PLAN_ENGINE;
+    eprintln!(
+        ">>> Rollback check: the rollback cells are engine {rollback_engine}, {} the flow store",
+        if rollback_store { "with" } else { "without" }
+    );
     let (h, http) = contract_gateway();
     let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
     let made_up = |title: &str| made_up_cycle(title, &[]);
@@ -2856,15 +3216,46 @@ async fn real_cell_rollback() {
         engine9.stage, engine9.step_seq
     );
 
+    // 1c. On the new cells: a run left at a person's plan approval.
+    let start_wait = c
+        .post(
+            "/v1/workflows/start",
+            made_up_cycle(
+                "Rollback check: a run left at plan approval",
+                &["plan-approval"],
+            ),
+        )
+        .await;
+    assert_eq!(
+        start_wait.status,
+        StatusCode::OK,
+        "{}",
+        shown(&start_wait.body)
+    );
+    let mut waiting = Cursor::from_start(&start_wait);
+    assert_eq!(waiting.stage, "plan", "{}", shown(&start_wait.body));
+    let (kind, wait) = waiting
+        .step(&c, cycle_receipt(&waiting.stage.clone()))
+        .await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_string();
+    eprintln!(">>> Rollback check: a run left on the new cells at a human wait ({wait_id})");
+
     // 2. Back: the old cells on the same databases, as production runs them.
     swap_cells(
         RB,
         "the rollback cells",
         &rollback_image,
         &rollback_files,
-        false,
+        rollback_store,
     );
     all_cells_ready(RB, &http, "the rollback cells").await;
+    if rollback_store {
+        store_in_use(RB, &rollback_files).await;
+    }
 
     let fresh = after_swap(RB, "a new run on the rollback cells", || {
         c.post(
@@ -2875,6 +3266,7 @@ async fn real_cell_rollback() {
     .await;
     assert_eq!(fresh.status, StatusCode::OK, "{}", shown(&fresh.body));
     let mut fresh_cur = Cursor::from_start(&fresh);
+    assert_eq!(fresh_cur.stage, "plan", "{}", shown(&fresh.body));
     let stepped = after_swap(RB, "its first step", || {
         c.next(
             &fresh_cur.run_token,
@@ -2886,6 +3278,7 @@ async fn real_cell_rollback() {
     .await;
     let kind = fresh_cur.apply(&stepped);
     assert_eq!(kind, "execute", "{}", shown(&stepped.body));
+    assert_eq!(fresh_cur.stage, "implement", "{}", shown(&stepped.body));
     eprintln!(
         ">>> Rollback check: a new run on the rollback cells started and moved to stage '{}'",
         fresh_cur.stage
@@ -2911,17 +3304,76 @@ async fn real_cell_rollback() {
         "the rollback cells answered the left run with a server error: {}",
         shown(&old.body)
     );
+    if carries_on {
+        assert_eq!(
+            old.status,
+            StatusCode::OK,
+            "the rollback cells did not take the left run on: {}",
+            shown(&old.body)
+        );
+    }
     if old.status == StatusCode::OK {
         let kind = left.apply(&old);
         eprintln!(
             ">>> Rollback check: the rollback cells took the left run on: {kind} at stage '{}'",
             left.stage
         );
+        assert_eq!(kind, "execute", "{}", shown(&old.body));
+        assert_eq!(left.stage, "implement", "{}", shown(&old.body));
+    }
+    let left_on_rollback = old.status == StatusCode::OK;
+
+    // The run at plan approval: the person's answer on the rollback cells.
+    let answered = after_swap(
+        RB,
+        "the answer to the left wait on the rollback cells",
+        || {
+            c.post(
+                "/v1/workflows/respond",
+                json!({
+                    "run_token": waiting.run_token,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                    "answered_by": "user"
+                }),
+            )
+        },
+    )
+    .await;
+    eprintln!(
+        ">>> Rollback check: the answer to the left wait on the rollback cells: HTTP {}, code {}, decision {}",
+        answered.status.as_u16(),
+        answered.body["code"],
+        answered.body["decision"]["kind"]
+    );
+    assert!(
+        answered.status.as_u16() < 500,
+        "the rollback cells answered the left wait with a server error: {}",
+        shown(&answered.body)
+    );
+    if carries_on {
+        assert_eq!(
+            answered.status,
+            StatusCode::OK,
+            "the rollback cells did not take the left wait on: {}",
+            shown(&answered.body)
+        );
+    }
+    let wait_answered = answered.status == StatusCode::OK;
+    if wait_answered {
+        let kind = waiting.apply(&answered);
+        assert_eq!(kind, "execute", "{}", shown(&answered.body));
+        assert_eq!(waiting.stage, "implement", "{}", shown(&answered.body));
+        eprintln!(
+            ">>> Rollback check: the rollback cells took the left wait on to stage '{}'",
+            waiting.stage
+        );
     }
 
-    // The engine-9 run is beyond the rollback cells: they refuse it with the
-    // cell's own conflict code, passed on by the gateway, and leave it as it is.
-    let refused = after_swap(RB, "the engine-9 run on the rollback cells", || {
+    // The engine-9 run: rollback cells of engine 9 or later carry it to its
+    // end; older ones refuse it with the cell's own conflict code, passed on
+    // by the gateway, and leave it as it is.
+    let stepped9 = after_swap(RB, "the engine-9 run on the rollback cells", || {
         c.next(
             &engine9.run_token,
             engine9.step_seq,
@@ -2932,24 +3384,41 @@ async fn real_cell_rollback() {
     .await;
     eprintln!(
         ">>> Rollback check: the engine-9 run, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
-        refused.status.as_u16(),
-        refused.body["code"],
-        refused.body["message"],
-        refused.body["decision"]["kind"]
+        stepped9.status.as_u16(),
+        stepped9.body["code"],
+        stepped9.body["message"],
+        stepped9.body["decision"]["kind"]
     );
-    assert_eq!(
-        refused.status,
-        StatusCode::CONFLICT,
-        "the rollback cells did not refuse the engine-9 run: {}",
-        shown(&refused.body)
-    );
-    assert_eq!(refused.body["code"], "conflict", "{}", shown(&refused.body));
-    assert_eq!(
-        refused.body["message"],
-        "conflict: needs_newer_cell",
-        "{}",
-        shown(&refused.body)
-    );
+    if carries_on {
+        assert_eq!(
+            stepped9.status,
+            StatusCode::OK,
+            "the rollback cells (engine {rollback_engine}) did not take the engine-9 run on: {}",
+            shown(&stepped9.body)
+        );
+        let kind = engine9.apply(&stepped9);
+        assert_eq!(kind, "complete", "{}", shown(&stepped9.body));
+        eprintln!(">>> Rollback check: the rollback cells carried the engine-9 run to its end");
+    } else {
+        assert_eq!(
+            stepped9.status,
+            StatusCode::CONFLICT,
+            "the rollback cells did not refuse the engine-9 run: {}",
+            shown(&stepped9.body)
+        );
+        assert_eq!(
+            stepped9.body["code"],
+            "conflict",
+            "{}",
+            shown(&stepped9.body)
+        );
+        assert_eq!(
+            stepped9.body["message"],
+            "conflict: needs_newer_cell",
+            "{}",
+            shown(&stepped9.body)
+        );
+    }
 
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
@@ -2972,11 +3441,63 @@ async fn real_cell_rollback() {
     );
     let kind = left.apply(&resumed);
     assert_eq!(kind, "execute", "{}", shown(&resumed.body));
+    // plan -> implement (rollback cells) -> verify, or plan -> implement here.
+    let want = if left_on_rollback {
+        "verify"
+    } else {
+        "implement"
+    };
+    assert_eq!(left.stage, want, "{}", shown(&resumed.body));
     eprintln!(
         ">>> Rollback check: the new cells took the left run on: {kind} at stage '{}'",
         left.stage
     );
 
+    // The run that waited: its next step on the new cells, or (if the
+    // rollback cells left it) the answer to its wait.
+    let next_wait = if wait_answered {
+        after_swap(RB, "the answered run on the new cells", || {
+            c.next(
+                &waiting.run_token,
+                waiting.step_seq,
+                &waiting.stage,
+                cycle_receipt(&waiting.stage),
+            )
+        })
+        .await
+    } else {
+        after_swap(RB, "the answer to the left wait on the new cells", || {
+            c.post(
+                "/v1/workflows/respond",
+                json!({
+                    "run_token": waiting.run_token,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                    "answered_by": "user"
+                }),
+            )
+        })
+        .await
+    };
+    assert_eq!(
+        next_wait.status,
+        StatusCode::OK,
+        "the new cells did not take the run that waited on: {}",
+        shown(&next_wait.body)
+    );
+    let kind = waiting.apply(&next_wait);
+    assert_eq!(kind, "execute", "{}", shown(&next_wait.body));
+    // Approved -> implement (rollback cells) -> verify, or approved -> implement here.
+    let want = if wait_answered { "verify" } else { "implement" };
+    assert_eq!(waiting.stage, want, "{}", shown(&next_wait.body));
+    eprintln!(
+        ">>> Rollback check: the new cells took the run that waited on: {kind} at stage '{}'",
+        waiting.stage
+    );
+
+    if carries_on {
+        return;
+    }
     // ...and carry the engine-9 run the rollback cells left to its end.
     let finished = after_swap(RB, "the engine-9 run on the new cells", || {
         c.next(
