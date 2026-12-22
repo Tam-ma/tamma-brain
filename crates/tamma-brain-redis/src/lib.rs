@@ -76,6 +76,7 @@ pub struct RedisShared {
     pool: RedisPool,
     keys: KeySpace,
     idem_store: Script,
+    terminal_claim: Script,
     dev_register: Script,
     dev_revoke: Script,
     dev_erase: Script,
@@ -101,6 +102,7 @@ impl RedisShared {
             pool: RedisPool::new(cfg)?,
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
+            terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -282,9 +284,15 @@ impl IdempotencyStore for RedisIdempotencyStore {
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
         let pos = sh.keys.pos(&key.scope);
+        let term = sh.keys.term(&key.scope);
+        let ends = if matches!(position, PositionWrite::End) {
+            "1"
+        } else {
+            "0"
+        };
         let position = match position {
             PositionWrite::Keep => Vec::new(),
-            PositionWrite::Clear => b"-".to_vec(),
+            PositionWrite::Clear | PositionWrite::End => b"-".to_vec(),
             PositionWrite::Set(p) => p.encode(),
         };
         let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
@@ -303,6 +311,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .key(&entry)
                 .key(&hwm)
                 .key(&pos)
+                .key(&term)
                 .arg(&fingerprint[..])
                 .arg(&body[..])
                 .arg(self.ttl_ms)
@@ -311,6 +320,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .arg(self.hwm_ttl_ms)
                 .arg(target_hwm)
                 .arg(&position[..])
+                .arg(ends)
                 .invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
         });
@@ -318,6 +328,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
             Ok((0, _)) => IdemOutcome::Miss,
             Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
             Ok((2, _)) => IdemOutcome::Conflict,
+            // The run had already ended: its terminal record, as it was.
+            Ok((3, Some(record))) => IdemOutcome::Hit(Arc::from(record)),
             // Not known to be recorded: the answer is not sent, and the
             // client may retry (no other receipt claimed the step).
             Ok(_) => {
@@ -388,6 +400,40 @@ impl IdempotencyStore for RedisIdempotencyStore {
     /// Entries expire server-side via `PX`; nothing to purge.
     fn purge_expired(&self, _now_ms: u64) -> usize {
         0
+    }
+
+    fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let key = self.shared.keys.term(scope);
+        self.shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&key).query::<Option<Vec<u8>>>(c))
+            .map(|r| r.map(Arc::from))
+            .map_err(|e| {
+                log_err("idempotency.terminal", &e);
+                StoreUnavailable
+            })
+    }
+
+    fn claim_terminal(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, StoreUnavailable> {
+        let sh = &self.shared;
+        let (term, pos) = (sh.keys.term(scope), sh.keys.pos(scope));
+        sh.pool
+            .with_conn(|c| {
+                sh.terminal_claim
+                    .key(&term)
+                    .key(&pos)
+                    .arg(&record[..])
+                    .invoke::<Vec<u8>>(c)
+            })
+            .map(Arc::from)
+            .map_err(|e| {
+                log_err("idempotency.claim_terminal", &e);
+                StoreUnavailable
+            })
     }
 }
 

@@ -650,14 +650,18 @@ async fn start_run(
     Ok(json_bytes(body, false))
 }
 
-/// What a child's answered step does to its position.
+/// What a cell run's answered step does to its position.
 enum ChildWrite {
-    /// A root run: no re-ask ever asks for it.
+    /// Not a cell run: it keeps no position.
     Keep,
-    /// Where the child now stands, and the bookmark the cell left it at.
+    /// Where the run now stands, and the bookmark the cell left it at.
     Set(RunPosition),
-    /// The child has ended.
+    /// The run has ended, and its terminal record is already claimed (the
+    /// cell's own ending).
     Clear,
+    /// The run ends with this answer: the answer is claimed as its
+    /// terminal record with the step, once.
+    End,
 }
 
 impl ChildWrite {
@@ -666,6 +670,7 @@ impl ChildWrite {
             ChildWrite::Keep => PositionWrite::Keep,
             ChildWrite::Set(p) => PositionWrite::Set(p),
             ChildWrite::Clear => PositionWrite::Clear,
+            ChildWrite::End => PositionWrite::End,
         }
     }
 }
@@ -680,6 +685,23 @@ fn reemitted(st: &AppState, advanced: &Advanced, step_seq: u32) -> bool {
         .is_ok_and(|c| c.step_seq == step_seq && !c.is_terminal())
 }
 
+/// Whether step `step_seq` of the run `scope` has been answered (its
+/// high-water mark, or its kept position, is at or past it).
+fn answered(st: &AppState, scope: &[u8; 16], step_seq: u32, now: u64) -> Result<bool, ApiError> {
+    Ok(st
+        .idem
+        .high_water(scope, now)
+        .map_err(|_| ApiError::from(store_unavailable()))?
+        .is_some_and(|h| h >= step_seq))
+}
+
+/// The answer to a resume after the run moved on without it: nothing it
+/// could return is on the run's chain, so it returns nothing, and the
+/// client asks again with its newest token (or the parent's re-ask).
+fn moved_on() -> CoreError {
+    CoreError::Conflict("the run moved on; ask again with its newest token")
+}
+
 /// The 503 for a store that cannot answer: nothing is known to be
 /// recorded, and a retry is safe.
 fn store_unavailable() -> CoreError {
@@ -690,12 +712,16 @@ fn store_unavailable() -> CoreError {
 
 const STORE_RETRY_MS: u64 = 1_000;
 
-/// Where a child run stands after `advanced` answered its step `answered`,
-/// written with its high-water mark so a re-ask of its parent can mint its
-/// token there again, while the cell still reports the same bookmark.
-fn child_position(st: &AppState, is_child: bool, advanced: &Advanced, answered: u32) -> ChildWrite {
-    if !is_child {
+/// Where a cell run stands after `advanced` answered its step `answered`,
+/// written with its high-water mark: so a re-ask of a child's parent can
+/// mint its token there again while the cell still reports the same
+/// bookmark, and so the cell's own ending of any run is sealed from there.
+fn child_position(st: &AppState, is_cell: bool, advanced: &Advanced, answered: u32) -> ChildWrite {
+    if !is_cell {
         return ChildWrite::Keep;
+    }
+    if advanced.stored.is_some() {
+        return ChildWrite::Clear;
     }
     let Ok(c) = st
         .engine
@@ -716,6 +742,7 @@ fn child_position(st: &AppState, is_child: bool, advanced: &Advanced, answered: 
             run_started_ms: c.run_started_ms,
             bookmark: bookmark_tag(&cur.bookmark_token),
         }),
+        _ if c.is_terminal() => ChildWrite::End,
         _ => ChildWrite::Clear,
     }
 }
@@ -727,7 +754,13 @@ async fn next_step(
 ) -> Result<Response, ApiError> {
     let now = st.now();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
-    let claims = match st.engine.open_bound(&ctx, &req.run_token, now) {
+    // The seal and the seat binding are checked before anything is read;
+    // the token's expiry only after the cache. The cache is keyed on the
+    // run, the step and the receipt's fingerprint (a next-step request has
+    // no request id): the same receipt for the same step, sent again within
+    // the replay window, is the same operation, and its answer is served
+    // even when the token has since expired (the answer was lost).
+    let claims = match st.engine.open_bound_unchecked_expiry(&ctx, &req.run_token) {
         Ok(c) => c,
         Err(e) => {
             if matches!(
@@ -746,11 +779,14 @@ async fn next_step(
         op: Op::NextStep,
     };
     let fp = sha256(&[&encode(&req)?]);
-    match st.idem.lookup(&key, &fp, now) {
-        IdemOutcome::Hit(body) => {
-            st.metrics.idempotent_replay();
-            return Ok(json_bytes(body, true));
-        }
+    let cached = st.idem.lookup(&key, &fp, now);
+    if let IdemOutcome::Hit(body) = cached {
+        st.metrics.idempotent_replay();
+        return Ok(json_bytes(body, true));
+    }
+    tamma_brain_core::engine::Engine::check_step_expiry(&claims, now)?;
+    match cached {
+        IdemOutcome::Hit(_) | IdemOutcome::Miss => {}
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -759,7 +795,6 @@ async fn next_step(
             )
             .into());
         }
-        IdemOutcome::Miss => {}
     }
     if st
         .idem
@@ -771,7 +806,7 @@ async fn next_step(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let is_child = claims.parent_run_id.is_some();
+    let is_cell = claims.cell.is_some();
     let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
         Ok(a) => a,
         Err(e) => {
@@ -782,8 +817,11 @@ async fn next_step(
             return Err(e.into());
         }
     };
-    let body = encode(&advanced.response)?;
-    let position = child_position(&st, is_child, &advanced, req.step_seq);
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
+    let position = child_position(&st, is_cell, &advanced, req.step_seq);
     match st
         .idem
         .store_at(key, fp, body.clone(), position.as_write(), now)
@@ -849,7 +887,14 @@ async fn respond(
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
     let mut cid_conflict = false;
-    let cid_idem = match &req.client_request_id {
+    // A resume (only `resume_state`) is a read: it changes nothing, so it
+    // is never cached under its request id, and every resume is answered
+    // fresh from the cell and the kept positions.
+    let cid_idem = match req
+        .client_request_id
+        .as_ref()
+        .filter(|_| req.resume_state.is_none())
+    {
         Some(cid) => {
             // Scope respond idempotency per run as well as per seat so two runs on the same
             // seat whose waits share a local wait_id (e.g. `wait-approve-1`) never collide.
@@ -871,6 +916,8 @@ async fn respond(
             };
             match st.idem.lookup(&key, &fp, now) {
                 IdemOutcome::Hit(body) => {
+                    // The answer as it was, child tokens included: the
+                    // client keeps any newer tokens it has since.
                     st.metrics.idempotent_replay();
                     return Ok(json_bytes(body, true));
                 }
@@ -926,7 +973,6 @@ async fn respond(
         return Err(CoreError::StaleStep.into());
     }
     let run_id = claims.run_id.to_string();
-    let is_child = claims.parent_run_id.is_some();
     let is_cell = claims.cell.is_some();
     let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
         Ok(a) => a,
@@ -938,29 +984,58 @@ async fn respond(
             return Err(e.into());
         }
     };
-    let body = encode(&advanced.response)?;
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
     // The cell answered a resume with the step it was at, under the same
     // bookmark: nothing moved, so nothing is claimed. The step stays open
     // for the receipt that answers it, and the run's position stays where
-    // it is (`ElsaCellBackend::respond` keeps the step sequence).
-    if !(is_cell && reemitted(&st, &advanced, step_seq)) {
-        let position = child_position(&st, is_child, &advanced, step_seq);
-        match st
-            .idem
-            .store_at(key, fp, body.clone(), position.as_write(), now)
-        {
-            IdemOutcome::Miss => {}
-            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
-            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-            IdemOutcome::Conflict => {
-                return Err(CoreError::Conflict(
-                    "a different response was already submitted for this wait",
-                )
-                .into())
+    // it is (`ElsaCellBackend::respond` keeps the step sequence). A
+    // receipt may have answered that step while the resume was out; then
+    // the token it would return is used, and the client re-asks.
+    if is_cell && reemitted(&st, &advanced, step_seq) {
+        if answered(&st, &key.scope, step_seq, now)? {
+            return Err(moved_on().into());
+        }
+    } else {
+        // The run's terminal record (the cell's own ending, claimed once)
+        // is the answer to every late answer, whatever it chose: nothing
+        // is written under the step, where two of them would conflict.
+        if advanced.stored.is_none() {
+            let position = child_position(&st, is_cell, &advanced, step_seq);
+            match st
+                .idem
+                .store_at(key, fp, body.clone(), position.as_write(), now)
+            {
+                IdemOutcome::Miss => {}
+                IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "a different response was already submitted for this wait",
+                    )
+                    .into())
+                }
             }
         }
+        // Two requests with one request id can both miss the cache: the
+        // one whose write loses answers with what was stored.
         if let Some(cid_key) = cid_idem {
-            let _ = st.idem.store(cid_key, fp, body.clone(), now);
+            match st.idem.store(cid_key, fp, body.clone(), now) {
+                IdemOutcome::Miss => {}
+                IdemOutcome::Hit(stored) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(stored, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into())
+                }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            }
         }
     }
     let (kind, detail) = match &advanced.response.decision {
@@ -1079,27 +1154,18 @@ async fn cancel_run(
         };
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
-    // A cell run and the children it waits for end here: nothing will ask
-    // for their positions again.
-    let ended: Vec<[u8; 16]> = if claims.cell.is_some() {
-        std::iter::once(&claims.run_id)
-            .chain(&claims.pending_children)
-            .map(|id| *id.as_bytes())
-            .collect()
-    } else {
-        Vec::new()
-    };
     let advanced = st
         .backend
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    if !ended.is_empty() && st.idem.clear_positions(&ended).is_err() {
-        // Only space: a position is used only while the cell reports its
-        // bookmark, and an ended run reports none.
-        tracing::warn!("could not delete the positions of a cancelled run");
-    }
-    let body = encode(&advanced.response)?;
+    // The run's position went with its terminal record (or stays until a
+    // receipt's ending lands). Its children keep theirs: a child the cell
+    // cancelled with it is sealed from its own position when it is asked.
+    let body = match &advanced.stored {
+        Some(record) => record.clone(),
+        None => encode(&advanced.response)?,
+    };
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.
     let kind = match &advanced.response.decision {

@@ -234,6 +234,42 @@ fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn
 
 /// `child_states` from a cell within bounds: at most
 /// [`MAX_PENDING_CHILDREN`], each naming an instance id the gateway accepts.
+/// An ending the cell makes on its own, never from a client's receipt or
+/// answer: a cancel (this one, an earlier one, the parent's), a wait timer
+/// and the parked-run sweep (`wait_expired`, `run_expired`), also when a
+/// flow's route escalates with one of those codes after its timer.
+fn is_own_ending(d: &InternalCellDecision) -> bool {
+    match d {
+        InternalCellDecision::Halt(h) => matches!(
+            h.code,
+            HaltCode::Cancelled | HaltCode::WaitExpired | HaltCode::RunExpired
+        ),
+        InternalCellDecision::Escalate(e) => {
+            matches!(e.reason_code.as_str(), "wait_expired" | "run_expired")
+        }
+        _ => false,
+    }
+}
+
+/// The retryable `503` for a store that cannot answer.
+fn store_retry() -> CoreError {
+    CoreError::StoreUnavailable {
+        retry_after_ms: STORE_RETRY_MS,
+    }
+}
+
+/// A run's terminal record, as the answer it is.
+fn stored_answer(record: Arc<[u8]>) -> CoreResult<Advanced> {
+    let response: NextStepResponse = serde_json::from_slice(&record)
+        .map_err(|_| CoreError::Internal("unreadable terminal record".into()))?;
+    Ok(Advanced {
+        response,
+        next_stage_id: None,
+        watermark_ids: Vec::new(),
+        stored: Some(record),
+    })
+}
+
 fn child_states_ok(states: &[ChildState]) -> bool {
     states.len() <= MAX_PENDING_CHILDREN
         && states
@@ -1261,6 +1297,9 @@ impl ElsaCellBackend {
             }
         }
         let buf = self.read_body(resp).await?;
+        // A `not_delivered` body is typed (Tamma #803), so it decodes as
+        // it is and one out of bounds is malformed: no retry without it.
+        // A field named twice fails the typed decode too.
         let out = serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))?;
         warn_unknown_step_keys(&buf);
         Ok(out)
@@ -1527,6 +1566,75 @@ impl ElsaCellBackend {
         )
     }
 
+    /// The cell ended the run on its own (see [`is_own_ending`]). Its one
+    /// terminal record answers: claimed here by the first request to see
+    /// the ending, sealed from the run's kept position (its chain head and
+    /// counts), never from `request`'s chain, so any of the run's tokens
+    /// gets the same proof. Without a kept position, only the run's newest
+    /// token may seal; any other is a retryable `503`, never a guess.
+    fn own_ending(
+        &self,
+        request: RunClaims,
+        resp: InternalCellDirectiveResponse,
+        now_ms: u64,
+        allow_budget_halt: bool,
+    ) -> CoreResult<Advanced> {
+        let scope = *request.run_id.as_bytes();
+        if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
+            return stored_answer(record);
+        }
+        let mark = self
+            .positions
+            .run_mark(&scope, now_ms)
+            .map_err(|_| store_retry())?;
+        let mut next = request;
+        match mark.position {
+            Some(p) => {
+                next.step_seq = p.step_seq;
+                next.prev_receipt_hash = p.prev_receipt_hash;
+                next.total_steps = p.total_steps;
+                next.run_started_ms = p.run_started_ms;
+            }
+            None => {
+                let newest = match mark.high_water {
+                    Some(h) => h.checked_add(1) == Some(next.step_seq),
+                    None => next.step_seq == 1,
+                };
+                if !newest {
+                    // Another request may have claimed the ending (and
+                    // taken the position) since the read above: answer with
+                    // its record. Only with none is this worth a retry.
+                    return match self.positions.terminal(&scope).map_err(|_| store_retry())? {
+                        Some(record) => stored_answer(record),
+                        None => Err(store_retry()),
+                    };
+                }
+            }
+        }
+        next.step_seq = next
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.issued_at_ms = now_ms;
+        next.flags &= !FLAG_AWAITING_HUMAN;
+        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt)?;
+        let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
+            .map_err(|e| CoreError::Internal(e.to_string()))?
+            .into();
+        let won = self
+            .positions
+            .claim_terminal(&scope, body.clone())
+            .map_err(|_| store_retry())?;
+        if won == body {
+            Ok(Advanced {
+                stored: Some(won),
+                ..adv
+            })
+        } else {
+            stored_answer(won)
+        }
+    }
+
     fn pinned_cell(&self, claims: &RunClaims) -> CoreResult<(CellInfo, CellCursor)> {
         let (Some(cell_id), Some(cursor)) = (&claims.cell_id, &claims.cell) else {
             // Pack-engine token presented to the Elsa backend.
@@ -1557,6 +1665,7 @@ impl ElsaCellBackend {
             },
             next_stage_id: None,
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1630,6 +1739,7 @@ impl ElsaCellBackend {
                     },
                     next_stage_id: Some(stage),
                     watermark_ids: vec![wm],
+                    stored: None,
                 })
             }
             InternalCellDecision::AwaitHuman(wait) => {
@@ -1695,6 +1805,7 @@ impl ElsaCellBackend {
                     },
                     next_stage_id: Some(stage),
                     watermark_ids: Vec::new(),
+                    stored: None,
                 })
             }
             InternalCellDecision::Complete(body) => {
@@ -1992,6 +2103,7 @@ impl ElsaCellBackend {
             },
             next_stage_id: Some(stage_id),
             watermark_ids,
+            stored: None,
         })
     }
 
@@ -2252,6 +2364,11 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await?;
+        // An ending the cell made on its own: the run's one record, never
+        // a proof built on this receipt.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, false);
+        }
         let canonical =
             serde_json::to_vec(&req.receipt).map_err(|e| CoreError::Internal(e.to_string()))?;
         let mut next = claims.clone();
@@ -2377,6 +2494,22 @@ impl ElsaCellBackend {
                 resp.decision,
                 InternalCellDecision::Execute(_) | InternalCellDecision::SpawnSubWorkflows { .. }
             );
+        // A resume carries no answer, so it never moves the run's chain on.
+        // The bridge answers one with anything else only when the run has
+        // already moved without it (a replayed ending, after a receipt or
+        // the cell's own timer): that answer belongs to whoever moved it,
+        // so this resume gets nothing built on its old token, and asks again.
+        if req.resume_state.is_some() && !reemitted {
+            return Err(CoreError::Conflict(
+                "the run moved on; ask again with its newest token",
+            ));
+        }
+        // A late answer to a wait the cell's timer ended gets that ending
+        // replayed: it goes through the run's one claim, and never seals
+        // its own proof.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, false);
+        }
         let mut next = claims;
         if !reemitted {
             next.step_seq = next_step_seq;
@@ -2565,7 +2698,8 @@ impl ElsaCellBackend {
         // Root and child runs alike: a child's token is pinned to the child's
         // own cell and instance, and the cell checks the owner (Tamma #633).
         let (cell, cursor) = self.pinned_cell(&claims)?;
-        let next_step_seq = claims
+        // Refused before the cell is asked: an ending needs a next step.
+        claims
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
@@ -2602,10 +2736,23 @@ impl ElsaCellBackend {
         ) {
             return Err(upstream("cell cancel must return a terminal directive"));
         }
-        let mut next = claims;
-        next.step_seq = next_step_seq;
-        next.issued_at_ms = now_ms;
-        self.apply_inner(next, resp, now_ms, true)
+        // One terminal record per run. The cell's own endings (this
+        // cancel, an earlier one, the parent's, its timers and sweep) are
+        // sealed once, from the run's kept position, whichever of its
+        // tokens asks. Any other ending came from a receipt or an answer,
+        // which claimed the record with its step: that record, or, while
+        // it has not landed, `409 instance_finished`. Never a second proof.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, true);
+        }
+        match self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            Some(record) => stored_answer(record),
+            None => Err(CoreError::InstanceFinished),
+        }
     }
 
     pub async fn orc_decide(

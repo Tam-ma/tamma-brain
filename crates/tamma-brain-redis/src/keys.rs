@@ -81,6 +81,12 @@ impl KeySpace {
         )
     }
 
+    /// A run's terminal record: its ending and proof as first sealed. No
+    /// TTL; it outlives the position and the mark, so a run ends once.
+    pub fn term(&self, scope: &[u8; 16]) -> String {
+        format!("{}:term:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
     pub fn hwm(&self, scope: &[u8; 16]) -> String {
         format!("{}:hwm:{{{}}}", self.prefix, hex::encode(scope))
     }
