@@ -43,6 +43,9 @@ const AAD_DOMAIN: &[u8] = b"tamma-brain:run-token:v1";
 /// gateway pod must run this version before any Desktop client sends the
 /// `optional_max_turns` capability.
 const PLAINTEXT_VERSION_V5: u8 = 5;
+/// v5 plus `ran_stages` (u64). Sealed only for a run whose workflow reads a
+/// stage that comes later in it, so other runs stay readable by v5 gateways.
+const PLAINTEXT_VERSION_V6: u8 = 6;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
@@ -159,6 +162,10 @@ pub struct RunClaims {
     /// True when protocol v3 was negotiated at run start (inherited by children).
     /// `FLAG_PROTOCOL_V2` is also set on v3 runs so all v2+ features stay active.
     pub protocol_v3: bool,
+    /// Stages (bit = index) issued at least once in this run, kept only for
+    /// stages that an earlier stage reads (`reads_stages`): a later stage is
+    /// named to the client only once the run has looped back from it.
+    pub ran_stages: u64,
 }
 
 impl RunClaims {
@@ -466,7 +473,8 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     }
     // v3/v4/v5 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3;
+    let needs_v6 = c.ran_stages != 0;
+    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -504,7 +512,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v5 {
+        w.0[0] = if needs_v6 {
+            PLAINTEXT_VERSION_V6
+        } else if needs_v5 {
             PLAINTEXT_VERSION_V5
         } else {
             PLAINTEXT_VERSION_V4
@@ -520,6 +530,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             }
             w.u8(v5);
         }
+        if needs_v6 {
+            w.u64(c.ran_stages);
+        }
     }
     w.0
 }
@@ -529,7 +542,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V5
+        PLAINTEXT_VERSION_V6
+            | PLAINTEXT_VERSION_V5
             | PLAINTEXT_VERSION_V4
             | PLAINTEXT_VERSION
             | PLAINTEXT_VERSION_V2
@@ -664,6 +678,10 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
     }
+    let mut ran_stages = 0;
+    if version >= PLAINTEXT_VERSION_V6 {
+        ran_stages = r.u64()?;
+    }
     if !r.0.is_empty() {
         return None;
     }
@@ -701,6 +719,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         user_decisions,
         optional_max_turns,
         protocol_v3,
+        ran_stages,
     })
 }
 
@@ -754,6 +773,7 @@ mod tests {
             user_decisions: vec!["push:approve".into()],
             optional_max_turns: false,
             protocol_v3: false,
+            ran_stages: 0,
         }
     }
 
@@ -829,6 +849,19 @@ mod tests {
         let sealed = codec.seal(&c).expect("seal v4");
         let opened = codec.open(&sealed, 2_000).expect("open v4");
         assert_eq!(opened.total_steps, 70_123);
+    }
+
+    #[test]
+    fn v6_carries_ran_stages_only_when_there_are_any() {
+        let mut c = claims(1_000);
+        c.ran_stages = (1 << 3) | (1 << 63);
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        c.ran_stages = 0;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION);
+        c.optional_max_turns = true;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);
     }
 
     #[test]
