@@ -1,0 +1,16 @@
+c  | [10:00:00 ERR] Identifier ending in Exception FAKE
+c  | secret_value_Exception: FAKE
+c  | [10:00:01 ERR] Dotted fake namespace FAKE
+c  | Fake.Secret.Namespace.TokenException: FAKE
+c  | [10:00:02 ERR] Arrow mid-line FAKE
+c  | some prefix ---> System.InvalidOperationException: FAKE
+c  | [10:00:03 ERR] No boundary after the type FAKE
+c  | System.InvalidOperationExceptionFAKE: FAKE
+c  | [10:00:04 ERR] Listed namespace, not a type name FAKE
+c  | System.secret_value_Exception: FAKE
+c  | [10:00:05 ERR] Leading arrow FAKE
+c  |    ---> Npgsql.PostgresException (0x80004005): FAKE
+c  | [10:00:06 ERR] Bare listed name FAKE
+c  | TaskCanceledException: FAKE
+c  | [10:00:07 ERR] Bare unlisted name FAKE
+c  | MyTaskCanceledException: FAKE

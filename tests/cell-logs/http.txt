@@ -1,0 +1,6 @@
+c  | [10:00:00 ERR] HTTP GET /internal/brain/v1/health responded 503 in 12.3456 ms
+c  | [10:00:01 ERR] HTTP GET /internal/brain/v1/health responded 503 in 1.0 ms
+c  | [10:00:02 ERR] HTTP POST /internal/brain/v1/runs/FAKE-run-id responded 500 in 40.1 ms
+c  | [10:00:03 ERR] HTTP GET /internal/brain/v1/health?x=FAKE responded 502 in 1.0 ms
+c  | [10:00:04 ERR] HTTP GET /internal/brain/v1/health responded 5031 in 1.0 ms
+c  | [10:00:05 ERR] HTTP GET /internal/brain/v1/health responded 404 in 1.0 ms
