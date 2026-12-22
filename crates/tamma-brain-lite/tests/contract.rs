@@ -213,7 +213,7 @@ fn lite_cancel_long_pause_and_long_event_log_work_end_to_end() {
         IdemOutcome::Conflict
     );
     assert_eq!(idem.lookup(&k_respond, &[2; 32], 101), IdemOutcome::Miss);
-    assert_eq!(idem.high_water(&scope, 0), Some(u32::MAX));
+    assert_eq!(idem.high_water(&scope, 0), Ok(Some(u32::MAX)));
 }
 
 /// Run the contract against a deployed Lite Worker.

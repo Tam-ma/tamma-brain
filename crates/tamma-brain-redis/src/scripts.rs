@@ -15,6 +15,9 @@
 ///   empty to leave it, `-` to delete it (the run ended), anything else is
 ///   the new position
 ///
+/// The step a kept position follows (bytes 2..5, little-endian) bounds the
+/// claim like the mark, even after the mark has expired.
+///
 /// The position changes only when this call wins the step, in the same
 /// transaction as the mark. It has no TTL: a cell run can wait on a person
 /// for as long as it takes, and its position goes when the run ends.
@@ -30,6 +33,13 @@ end
 if ARGV[5] == '1' then
   local seq = tonumber(ARGV[4])
   local hwm = tonumber(redis.call('GET', KEYS[2]) or '-1')
+  -- A kept position's step is a floor even once the mark has expired.
+  local pos = redis.call('GET', KEYS[3])
+  if pos and string.len(pos) >= 5 then
+    local answered = string.byte(pos, 2) + string.byte(pos, 3) * 256
+      + string.byte(pos, 4) * 65536 + string.byte(pos, 5) * 16777216
+    if answered > hwm then hwm = answered end
+  end
   if hwm >= seq then
     return {2}
   end

@@ -660,7 +660,8 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
     let cid = m[&parent].children[0].clone();
     let child = m[&cid].clone();
     drop(m);
-    let waiting = inner.reask_child_waiting.load(Ordering::Relaxed);
+    // A child at a wait for a person is not at a step, as in the bridge.
+    let waiting = inner.reask_child_waiting.load(Ordering::Relaxed) || child.pending_wait.is_some();
     let stale = inner.stale_reask.swap(false, Ordering::Relaxed);
     let child_bookmark = match (&child.prev_bookmark, stale) {
         (Some(prev), true) => prev.clone(),
