@@ -1,0 +1,3 @@
+c  | [10:00:00 ERR] HTTP GET /FAKE/platform_events/x responded 502 in 1.0 ms
+c  | [10:00:01 ERR] HTTP GET /internal/brain/v1/health	FAKE responded 503 in 1.0 ms
+c  | [10:00:02 ERR] HTTP GET /internal/brain/v1/health responded 503

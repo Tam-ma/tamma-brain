@@ -16,7 +16,7 @@ failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
 # Every fixture must be committed (.txt: .gitignore ignores *.log).
-for f in skip platform-events secret-tail stack-trace empty inject categories http brain-cell poller exception-type restart; do
+for f in skip platform-events secret-tail stack-trace empty inject categories http brain-cell poller exception-type restart exception-adversarial start-marker http-edge poller-restart; do
   if [ ! -f "$fixtures/$f.txt" ]; then
     echo "fixture missing: $fixtures/$f.txt" >&2
     exit 1
@@ -26,7 +26,7 @@ command -v timeout >/dev/null || { echo "needs timeout (GNU coreutils)" >&2; exi
 
 # Never in any output: synthetic secrets, message text, workflow commands
 # taken from a log.
-FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' Runner.cs /internal GET POST 'in 1')
+FORBIDDEN=(FAKE Bearer @example hunter2 key= must-not-print '##[' '::warning::' Runner.cs /internal GET POST 'in 1' secret_value Fake.Secret TokenException MyTask platform_events/ 'listening on: http')
 
 # run <name> <cell> <file> [env...]: prints and keeps the output in OUT.
 run() {
@@ -147,13 +147,59 @@ run "25 skips" c "$tmp/many-skips.txt"
 grep -q '^skipped: c 5 x skipped (not shown)$' <<<"$OUT" || fail "25 skips: rest not counted"
 grep -q '^log summary: c skipped=25 errors=0 errors_since_start=0 last start not in window$' <<<"$OUT" || fail "25 skips: total"
 
-# More than 15 labels in a section: the rest in one line.
-for i in $(seq 1 18); do
-  printf 'c  | [10:00:00 ERR] New thing %s\nc  | Tamma.Type%sException: FAKE\n' "$i" "$i"
-done > "$tmp/many-types.txt"
-run "18 exception types" c "$tmp/many-types.txt"
-[ "$(grep -c '^errors (since last start): c 1 x other (Tamma\.Type[0-9]*Exception)$' <<<"$OUT")" -eq 15 ] || fail "18 types: not 15 shown"
-grep -q '^errors (since last start): c 3 x (3 more labels)$' <<<"$OUT" || fail "18 types: rest not counted"
+# Exception types: only complete, listed .NET names, at the start of a
+# continuation line or right after a leading "---> ".
+run "adversarial exception types" c "$fixtures/exception-adversarial.txt"
+want "adversarial exception types" "errors (since last start): c 4 x other (unlisted type)
+errors (since last start): c 2 x other (no type)
+errors (since last start): c 1 x other (Npgsql.PostgresException)
+errors (since last start): c 1 x other (TaskCanceledException)
+log summary: c skipped=0 errors=8 errors_since_start=8 last start not in window"
+
+# Only a full INF header starts the app: not a continuation line, not the
+# text inside a message, not another level.
+run "start marker" c "$fixtures/start-marker.txt"
+want "start marker" "errors (before last start): c 1 x other (no type)
+errors (since last start): c 2 x other (no type)
+log summary: c skipped=0 errors=3 errors_since_start=2"
+
+# HTTP first: platform_events in the path is still HTTP; whitespace in the
+# path is not parsed.
+run "HTTP edge cases" c "$fixtures/http-edge.txt"
+want "HTTP edge cases" "errors (since last start): c 1 x HTTP 5xx health 503
+errors (since last start): c 1 x HTTP 5xx other-route 502
+errors (since last start): c 1 x HTTP unparsed
+log summary: c skipped=0 errors=3 errors_since_start=3 last start not in window"
+
+# The poller lookahead stops at a start and at the next ERR/FTL entry.
+run "poller lookahead bounds" c "$fixtures/poller-restart.txt"
+want "poller lookahead bounds" "errors (before last start): c 1 x DbCommand failed
+errors (since last start): c 1 x DbCommand failed
+errors (since last start): c 1 x other (no type)
+log summary: c skipped=0 errors=3 errors_since_start=2"
+
+# More than 15 labels in a section: 14 labels, then the rest in one line.
+for i in $(seq 500 517); do
+  echo "c  | [10:00:00 ERR] HTTP GET /x responded $i in 1.0 ms"
+done > "$tmp/many-labels.txt"
+run "18 labels" c "$tmp/many-labels.txt"
+[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 15 ] || fail "18 labels: section not 15 lines"
+grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 513$' <<<"$OUT" || fail "18 labels: 14th label missing"
+grep -q '^errors (since last start): c 4 x (4 more labels)$' <<<"$OUT" || fail "18 labels: rest not counted"
+grep -q '^errors (since last start): c 1 x HTTP 5xx other-route 514$' <<<"$OUT" && fail "18 labels: 15th label shown"
+
+# 10,000 distinct labels over 20,000 lines: bounded work, well under 2s.
+for i in $(seq 1 10000); do
+  printf 'c  | [10:00:00 ERR] Distinct %s\nc  | System.Type%sException: x\n' "$i" "$i"
+done > "$tmp/distinct.txt"
+t0="$(date +%s%N)"
+OUT="$(bash "$script" c < "$tmp/distinct.txt")"
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+printf -- '--- 10,000 labels (%sms)\n%s\n' "$ms" "$(tail -n 2 <<<"$OUT")"
+[ "$ms" -lt 2500 ] || fail "10,000 labels: ${ms}ms"
+[ "$(grep -c '^errors (since last start): ' <<<"$OUT")" -eq 15 ] || fail "10,000 labels: section not 15 lines"
+grep -q '^errors (since last start): c 9986 x (9986 more labels)$' <<<"$OUT" || fail "10,000 labels: rest"
+grep -q '^log summary: c skipped=0 errors=10000 errors_since_start=10000 last start not in window$' <<<"$OUT" || fail "10,000 labels: summary"
 
 # 20k lines through a pipe under pipefail: the writer must not get SIGPIPE.
 {

@@ -25,8 +25,11 @@
 #       fixed label (see category() below: HTTP 5xx with the checked status,
 #       Brain cell, sweeps, flow store, seeding, the known platform_events
 #       poller), else "other (<exception type>)" from the next 5 lines of the
-#       entry, or "other (no type)". Most frequent first, at most 15 lines
-#       each; never the message, the path or the exception message.
+#       entry: only a listed .NET type name (listed() below), else
+#       "other (unlisted type)" or "other (no type)". The start is a full
+#       "[HH:MM:SS INF] Now listening on:" or "Application started." header.
+#       Most frequent first, at most 15 lines each (14 labels and one for the
+#       rest); never the message, the path or the exception message.
 #   log summary: <cell> skipped=<n> errors=<n> errors_since_start=<n> [last start not in window]
 #
 # or only "log summary: <cell> unknown" (the command failed or timed out, or
@@ -78,6 +81,12 @@ BEGIN {
   pat[4] = "TenantCleanupRequestedTrigger"; label[4] = "TenantCleanupRequestedTrigger"
   pat[5] = "TenantDeleteRequestedTrigger";  label[5] = "TenantDeleteRequestedTrigger"
   pat[6] = "nalytics rollup";               label[6] = "analytics rollup"
+  # Exception types that may be printed: these names, or a type name in
+  # these namespaces.
+  split("TaskCanceledException OperationCanceledException TimeoutException InvalidOperationException ArgumentException NullReferenceException HttpRequestException DbUpdateException NpgsqlException PostgresException", t, " ")
+  for (i in t) bare[t[i]] = 1
+  split("System. Npgsql. Microsoft.EntityFrameworkCore. System.Net.Http. System.Text.Json. Elsa.", t, " ")
+  for (i in t) nspace[t[i]] = 1
 }
 # skip_line(line): the rebuilt "Brain flow ..." text, or "" if it is not
 # exactly the cell format.
@@ -108,41 +117,70 @@ function body(line) {
   sub(/^[A-Za-z0-9._-]+ +\| /, "", line)
   return line
 }
-# mentions(i, n, text): one of the n lines after line i contains text.
-function mentions(i, n, text,    j) {
-  for (j = i + 1; j <= i + n && j <= NR; j++) if (index(L[j], text)) return 1
+# is_start(i): line i is the start line of the app, with a full INF header.
+function is_start(i,    t) {
+  t = body(L[i])
+  return t ~ /^\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] INF\] (Now listening on: |Application started\.)/
+}
+# is_entry(i, levels): line i starts a Serilog entry at one of levels.
+function is_entry(i, levels) {
+  return body(L[i]) ~ ("^\\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] (" levels ")\\]")
+}
+# poller_known(i): platform_events in the 15 lines after line i, before
+# the app starts again or the next ERR/FTL entry (INF entries are crossed:
+# the SQL comes on later lines).
+function poller_known(i,    j) {
+  for (j = i + 1; j <= i + 15 && j <= NR; j++) {
+    if (is_start(j) || is_entry(j, "ERR|FTL")) return 0
+    if (index(L[j], "platform_events")) return 1
+  }
   return 0
 }
-# exc_type(i): the exception type at the start of one of the 5 lines after
-# line i (or after "---> "), in the same entry; "" if none.
-function exc_type(i,    j, t, k) {
-  for (j = i + 1; j <= i + 5 && j <= NR; j++) {
-    t = body(L[j])
-    if (t ~ /^\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] [A-Z][A-Z][A-Z]\]/) return ""
-    sub(/^[ \t]+/, "", t)
-    k = index(t, "---> ")
-    if (k) t = substr(t, k + 5)
-    if (match(t, /^[A-Za-z0-9_.]+Exception/) && RLENGTH - 9 <= 120) return substr(t, 1, RLENGTH)
+# listed(t): t is a complete .NET exception type name we may print.
+function listed(t,    ns, rest) {
+  if (length(t) > 120) return 0
+  if (t in bare) return 1
+  for (ns in nspace) {
+    if (index(t, ns) == 1) {
+      rest = substr(t, length(ns) + 1)
+      if (rest ~ /^([A-Z][A-Za-z0-9]*\.)*[A-Z][A-Za-z0-9]*Exception$/) return 1
+    }
   }
-  return ""
+  return 0
+}
+# exc_type(i): for the 5 lines after line i, in the same entry: the first
+# token ending in "Exception" at the start of a trimmed line (or right after
+# a leading "---> "), followed by a boundary. Its name if listed,
+# "unlisted type" if not, "no type" if there is none.
+function exc_type(i,    j, t, tok) {
+  for (j = i + 1; j <= i + 5 && j <= NR; j++) {
+    if (is_entry(j, "[A-Z][A-Z][A-Z]")) break
+    t = body(L[j])
+    sub(/^[ \t]+/, "", t)
+    if (index(t, "---> ") == 1) t = substr(t, 6)
+    if (!match(t, /^[A-Za-z0-9_.]+/)) continue
+    tok = substr(t, 1, RLENGTH)
+    if (tok !~ /.Exception$/) continue
+    return listed(tok) ? tok : "unlisted type"
+  }
+  return "no type"
 }
 # category(i, msg): the fixed label of the error on line i, whose message
 # (after the level) is msg.
-function category(i, msg,    f, st, k) {
-  if (index(msg, "platform_events")) return "platform_events (known)"
-  if (msg ~ /^HTTP [A-Z]+ [^ ]+ responded /) {
-    split(msg, f, " ")
-    st = f[5]
-    if (st ~ /^5[0-9][0-9]$/) {
-      if (f[3] == "/internal/brain/v1/health") return "HTTP 5xx health " st
-      return "HTTP 5xx other-route " st
-    }
-    return "HTTP not 5xx"
+function category(i, msg,    rest, st, k) {
+  if (index(msg, "HTTP ") == 1) {
+    if (msg !~ /^HTTP [A-Z]+ [^ \t]+ responded [^ \t]+( |$)/) return "HTTP unparsed"
+    rest = substr(msg, index(msg, " responded ") + 11)
+    st = rest; sub(/ .*$/, "", st)
+    if (st !~ /^5[0-9][0-9]$/) return "HTTP not 5xx"
+    k = substr(msg, 6); sub(/^[A-Z]+ /, "", k); sub(/ responded .*$/, "", k)
+    return (k == "/internal/brain/v1/health" ? "HTTP 5xx health " : "HTTP 5xx other-route ") st
   }
+  if (index(msg, "platform_events")) return "platform_events (known)"
   if (index(msg, "An exception occurred while iterating") == 1)
-    return mentions(i, 15, "platform_events") ? "platform_events (known)" : "exception while iterating"
+    return poller_known(i) ? "platform_events (known)" : "exception while iterating"
   if (index(msg, "Failed executing DbCommand") == 1)
-    return mentions(i, 15, "platform_events") ? "platform_events (known)" : "DbCommand failed"
+    return poller_known(i) ? "platform_events (known)" : "DbCommand failed"
   if (index(msg, "Brain cell start of") == 1) return "Brain cell start"
   if (index(msg, "Brain cell fan-out of instance") == 1) return "Brain cell fan-out"
   if (index(msg, "Brain cell could not start the sub-flow") == 1) return "Brain cell sub-flow start"
@@ -154,30 +192,33 @@ function category(i, msg,    f, st, k) {
   if (index(msg, "Workflow seeding failed after") == 1) return "workflow seeding"
   if (index(msg, "Failed to seed JSON workflow from") == 1) return "JSON workflow seed"
   for (k = 2; k <= ncat; k++) if (index(msg, pat[k])) return label[k]
-  k = exc_type(i)
-  return k == "" ? "other (no type)" : "other (" k ")"
+  return "other (" exc_type(i) ")"
 }
 # report(which, cnt): "errors (<which>): ..." lines, most frequent first,
-# then by name.
-function report(which, cnt,    k, n, nm, i, j, best, t, rest) {
+# then by name: at most 15 in all, 14 labels and one line for the rest when
+# there are more. Bounded work: 14 passes, however many labels.
+function report(which, cnt,    k, n, nm, i, j, best, t, rest, shown) {
   n = 0
   for (k in cnt) nm[++n] = k
-  for (i = 1; i <= n; i++) {
+  shown = (n <= 15) ? n : 14
+  for (i = 1; i <= shown; i++) {
     best = i
     for (j = i + 1; j <= n; j++)
       if (cnt[nm[j]] > cnt[nm[best]] || (cnt[nm[j]] == cnt[nm[best]] && nm[j] < nm[best])) best = j
     t = nm[i]; nm[i] = nm[best]; nm[best] = t
-    if (i <= 15) print "errors (" which "): " cell " " cnt[nm[i]] " x " nm[i]
-    else rest += cnt[nm[i]]
+    print "errors (" which "): " cell " " cnt[nm[i]] " x " nm[i]
   }
-  if (n > 15) print "errors (" which "): " cell " " rest " x (" (n - 15) " more labels)"
+  if (n > shown) {
+    rest = 0
+    for (j = shown + 1; j <= n; j++) rest += cnt[nm[j]]
+    print "errors (" which "): " cell " " rest " x (" (n - shown) " more labels)"
+  }
 }
 END {
   # The last start of the app in the window, if any.
   start = 0
   for (i = 1; i <= NR; i++) {
-    b = body(L[i])
-    if (index(b, "Now listening on:") || index(b, "Application started.")) start = i
+    if (is_start(i)) start = i
   }
   since = 0
   for (i = 1; i <= NR; i++) {
@@ -192,10 +233,10 @@ END {
       continue
     }
     if (index(L[i], "Brain flow") && index(L[i], "skipped")) unparsed++
-    if (match(L[i], /\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] (ERR|FTL)\] ?/)) {
+    b = body(L[i])
+    if (match(b, /^\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] (ERR|FTL)\] ?/)) {
       errors++
-      k = category(i, substr(L[i], RSTART + RLENGTH))
-      sub(/\r$/, "", k)
+      k = category(i, substr(b, RLENGTH + 1))
       if (i > start) { since++; after[k]++ } else { before[k]++ }
     }
   }
