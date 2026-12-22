@@ -12,7 +12,7 @@
   ],
   "properties": {
     "delivers_changes": {
-      "description": "Whether the pinned workflow version has a stage that delivers the change (push, pull request, merge). Set by Tamma AI Lite; the Full gateway leaves it out.",
+      "description": "Whether the pinned workflow version has a stage that delivers the change (push, pull request, merge). Set by Tamma AI Lite; the Full gateway passes on what its cell says, and leaves it out when the cell does not say.",
       "type": [
         "boolean",
         "null"

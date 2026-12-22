@@ -1,6 +1,6 @@
 {
   "format": "tamma.brain-protocol-contract.v1",
-  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them. Tamma #805 (engine 10): a review_vote step's seats (1 to 6 different canonical roles) and pass (majority or all), a receipt's votes {approved, rejected, undecided} sent with result, the start capability seats, and complete's body.next_flow {workflow_id, version}: a flow the client may offer next, which the cell never starts. Tamma #806 (engine 11): a sub_flow stage with for_each starts one child flow per target (at most 8): the spawn body's for_each (mode sequential or parallel, on_error stop or continue; a step's for_each stays sequential and stop) and output (local only), each child's and child_states entry's target (target-0 up; a sequential round names one, a round that starts again only those left, such as target-1 and target-4), child_states state ended (only there; a child at a step is running), the cell's index and count inputs when the child declares them, count_targets on a step or on the ordinary child flow that makes the list (never on a flow per target) with targets in that step's or that child's fan-in receipt (0 to 1000000), the fan-in receipt's items with one per child of the answer and reason merge_conflict only for a child that completed, the start capability for_each_flows, the failure reason too_many_items, and the cell's 409 codes, which reach the client with status 409.",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them. Tamma #805 (engine 10): a review_vote step's seats (1 to 6 different canonical roles) and pass (majority or all), a receipt's votes {approved, rejected, undecided} sent with result, the start capability seats, and complete's body.next_flow {workflow_id, version}: a flow the client may offer next, which the cell never starts. Tamma #806 (engine 11): a sub_flow stage with for_each starts one child flow per target (at most 8): the spawn body's for_each (mode sequential or parallel, on_error stop or continue; a step's for_each stays sequential and stop) and output (local only), each child's and child_states entry's target (target-0 up; a sequential round names one, a round that starts again only those left, such as target-1 and target-4), child_states state ended (only there; a child at a step is running), the cell's index and count inputs when the child declares them, count_targets on a step or on the ordinary child flow that makes the list (never on a flow per target) with targets in that step's or that child's fan-in receipt (0 to 1000000), the fan-in receipt's items with one per child of the answer and reason merge_conflict only for a child that completed, the start capability for_each_flows, the failure reason too_many_items, and the cell's 409 codes, which reach the client with status 409. The Full gateway's workflow catalog (GET /v1/workflows/catalog, tier full) asks the cell a start would go to (POST /internal/brain/v1/workflows/catalog, signed as every internal call, with the start's caller, protocol_version and capabilities); a cell that answers 404 lists nothing. A cell's start answer may say delivers_changes, which reaches the client's start answer; left out, the client's is left out too.",
   "exact_calls": [
     {
       "type": "provider_turn",
@@ -132,6 +132,17 @@
           {
             "fill": "{input.label}"
           }
+        ]
+      }
+    },
+    {
+      "type": "tracker_action",
+      "action": "file_issue",
+      "params": {
+        "title": "Sample known issue",
+        "body": "First line of a made-up issue.\n\nSteps:\n1. Open the sample.\n2. See the made-up error.",
+        "labels": [
+          "known-issue"
         ]
       }
     }
@@ -2006,6 +2017,97 @@
         "directive_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
         "expires_at_ms": 1800005400000,
         "watermark_id": "wm-1"
+      },
+      "delivers_changes": true
+    }
+  },
+  "full": {
+    "description": "The Full gateway: its workflow catalog (GET /v1/workflows/catalog, same shape as Lite's with tier full), the cell's signed catalog endpoint (POST /internal/brain/v1/workflows/catalog) request and answer, and a cell start answer that says delivers_changes. In the cell's answer pack_version and each entry's workflow_version are required strings. The gateway refuses the answer whole as CELL.UPSTREAM_ERROR when it is over 4 MiB, does not decode, lists more than 512 workflows, names an id twice, or has a pack_version missing, null or not 1 to 64 printable ASCII characters. An entry out of bounds is left out and the rest listed: a shape that does not decode (a field missing or null, an unknown role), an id not [A-Za-z0-9._:-]{1,128}, a title empty, over 256 characters or with a control character, a workflow_version not 1 to 64 printable ASCII characters, or a role twice. The gateway sorts the rest by id, adds tier and the neutral unavailable_reason, and names pack_version only when something is listed. A cell that answers 404 (an older image) lists nothing; any other failure, such as 503 {\"error\":\"flow_unavailable\"} from a cell with no flows, maps as on a start (503 CELL.UNAVAILABLE).",
+    "cell_catalog_request": {
+      "caller": {
+        "tenant_id": "tenant-1",
+        "seat_id": "seat-1",
+        "seat_tier": "pro",
+        "pool": "desktop"
+      },
+      "protocol_version": "v2",
+      "capabilities": [
+        "for_each",
+        "calls_and_fill"
+      ]
+    },
+    "cell_catalog_response": {
+      "pack_version": "tamma-elsa@1.0.0",
+      "workflows": [
+        {
+          "id": "sample-tidy",
+          "title": "Tidy up",
+          "workflow_version": "sample-tidy@3",
+          "delivers_changes": true,
+          "roles": [
+            "architect",
+            "developer"
+          ],
+          "available": true
+        },
+        {
+          "id": "sample-review",
+          "title": "Review the change",
+          "workflow_version": "sample-review@2",
+          "delivers_changes": false,
+          "roles": [
+            "reviewer"
+          ],
+          "available": false
+        }
+      ]
+    },
+    "workflow_catalog": {
+      "protocol_version": "v2",
+      "pack_version": "tamma-elsa@1.0.0",
+      "workflows": [
+        {
+          "id": "sample-review",
+          "title": "Review the change",
+          "workflow_version": "sample-review@2",
+          "tier": "full",
+          "delivers_changes": false,
+          "roles": [
+            "reviewer"
+          ],
+          "available": false,
+          "unavailable_reason": "This workflow is not available right now."
+        },
+        {
+          "id": "sample-tidy",
+          "title": "Tidy up",
+          "workflow_version": "sample-tidy@3",
+          "tier": "full",
+          "delivers_changes": true,
+          "roles": [
+            "architect",
+            "developer"
+          ],
+          "available": true
+        }
+      ]
+    },
+    "cell_start_response": {
+      "elsa_instance_id": "inst-sample",
+      "bookmark_token": "bm-sample",
+      "workflow_version": "sample-tidy@3",
+      "pack_version": "tamma-elsa@1.0.0",
+      "decision": {
+        "kind": "execute",
+        "body": {
+          "stage_id": "plain",
+          "role": "planner",
+          "recommended_tier": "fast",
+          "brief": "A step with no optional fields.",
+          "acceptance_checks": [],
+          "exact_calls": [],
+          "max_retries": 0
+        }
       },
       "delivers_changes": true
     }

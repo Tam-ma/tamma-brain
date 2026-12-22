@@ -26,6 +26,7 @@ use tamma_brain_protocol::{
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
     PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    WORKFLOW_CATALOG_PATH,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -56,6 +57,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/devices/register", post(register_device))
         .route("/v1/devices/revoke", post(revoke_device))
         .route("/v1/workflows/start", post(start_run))
+        .route(WORKFLOW_CATALOG_PATH, get(workflow_catalog))
         .route("/v1/workflows/next-step", post(next_step))
         .route("/v1/workflows/respond", post(respond))
         .route("/v1/workflows/events", post(run_events))
@@ -512,14 +514,9 @@ async fn erase_seat(
     .into_response())
 }
 
-async fn start_run(
-    State(st): State<AppState>,
-    Authed(ctx): Authed,
-    headers: HeaderMap,
-    WireJson(mut req): WireJson<StartRunRequest>,
-) -> Result<Response, ApiError> {
-    let now = st.now();
-    let seat = ctx.seat_key();
+/// `x-tamma-protocol-version` and `x-tamma-client-capabilities` into
+/// `req`, as a start reads them (the catalog reads them the same way).
+fn negotiate(headers: &HeaderMap, req: &mut StartRunRequest) -> Result<(), ApiError> {
     if let Some(hdr) = headers
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -559,8 +556,75 @@ async fn start_run(
             .map_err(|_| CoreError::BadRequest("invalid x-tamma-client-capabilities".into()))?;
         cap_hdrs.push(s);
     }
-    tamma_brain_protocol::merge_header_capabilities_all(&mut req, cap_hdrs)
+    tamma_brain_protocol::merge_header_capabilities_all(req, cap_hdrs)
         .map_err(|m| CoreError::BadRequest(m.into()))?;
+    Ok(())
+}
+
+/// `GET /v1/workflows/catalog`: the workflows a start from this client could
+/// pin, from the cell a start would go to. Authenticated, limited and
+/// negotiated as a start, from the headers alone. Strong `ETag`;
+/// `If-None-Match` gives `304`.
+async fn workflow_catalog(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let mut probe = StartRunRequest {
+        workflow_id: String::new(),
+        issue: tamma_brain_protocol::IssueContext {
+            title: String::new(),
+            summary: String::new(),
+            labels: Vec::new(),
+            language: None,
+        },
+        client_request_id: None,
+        protocol_version: None,
+        run_context: None,
+        capabilities: None,
+        inputs: None,
+    };
+    negotiate(&headers, &mut probe)?;
+    tamma_brain_core::engine::require_current_client(&probe)?;
+    let resp = st
+        .backend
+        .catalog(&ctx, &probe, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    let body = encode(&resp)?;
+    let etag = format!("\"{}\"", hex::encode(sha256(&[&body])));
+    let fresh = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| tamma_brain_protocol::etag_matches(v, &etag));
+    let mut out = if fresh {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        json_bytes(body, false)
+    };
+    let h = out.headers_mut();
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).map_err(|e| CoreError::Internal(e.to_string()))?,
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    Ok(out)
+}
+
+async fn start_run(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    headers: HeaderMap,
+    WireJson(mut req): WireJson<StartRunRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let seat = ctx.seat_key();
+    negotiate(&headers, &mut req)?;
     // Before any replay, limit or count.
     tamma_brain_core::engine::require_current_client(&req)?;
     let idem = match &req.client_request_id {

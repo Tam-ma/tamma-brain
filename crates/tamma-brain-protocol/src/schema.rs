@@ -152,6 +152,14 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
             "internal_cell_directive_response",
             schema_for!(v1::internal::InternalCellDirectiveResponse),
         ),
+        (
+            "internal_cell_catalog_request",
+            schema_for!(v1::internal::InternalCellCatalogRequest),
+        ),
+        (
+            "internal_cell_catalog_response",
+            schema_for!(v1::internal::InternalCellCatalogResponse),
+        ),
     ]
 }
 

@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InternalCellCatalogResponse",
+  "description": "The cell's catalog. The gateway checks its bounds, sorts it by `id` and adds `tier` and the neutral `unavailable_reason`. Out of bounds as a whole (too many entries, `pack_version`, an id twice) it is refused; an entry out of bounds is left out and the rest listed.",
+  "type": "object",
+  "required": [
+    "pack_version",
+    "workflows"
+  ],
+  "properties": {
+    "pack_version": {
+      "description": "The pack version (`pack_id@version`) a new run pins. Required; missing or null, the answer is refused whole.",
+      "type": "string"
+    },
+    "workflows": {
+      "description": "At most [`super::MAX_CATALOG_WORKFLOWS`].",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/InternalCatalogWorkflow"
+      },
+      "maxItems": 512
+    }
+  },
+  "definitions": {
+    "InternalCatalogWorkflow": {
+      "description": "One workflow in an [`InternalCellCatalogResponse`].",
+      "type": "object",
+      "required": [
+        "available",
+        "delivers_changes",
+        "id",
+        "roles",
+        "title",
+        "workflow_version"
+      ],
+      "properties": {
+        "available": {
+          "description": "Decided by the same code as a start.",
+          "type": "boolean"
+        },
+        "delivers_changes": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "roles": {
+          "description": "Each once, in stage order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Role"
+          }
+        },
+        "title": {
+          "type": "string"
+        },
+        "workflow_version": {
+          "description": "Required; missing or null, the entry is left out.",
+          "type": "string"
+        }
+      }
+    },
+    "Role": {
+      "description": "Agent role a step must be executed as.\n\nCovers all 15 canonical roles (Story D15-1) plus the 3 legacy v1/v2 wire roles (`planner`, `implementer`, `repairer`) kept for backward compatibility with v1/v2 workflows and clients. `\"triager\"` and any other unknown role names are rejected on deserialization.",
+      "type": "string",
+      "enum": [
+        "orchestrator",
+        "product_owner",
+        "developer",
+        "devops",
+        "sre",
+        "tester",
+        "architect",
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "researcher",
+        "dba",
+        "scrum_master",
+        "support",
+        "planner",
+        "implementer",
+        "repairer"
+      ]
+    }
+  }
+}

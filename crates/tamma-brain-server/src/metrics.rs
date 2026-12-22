@@ -17,7 +17,7 @@ use tamma_brain_protocol::admin::{AnalyticsTotals, RouteMetricsSnapshot};
 
 use crate::state::AppState;
 
-pub const ROUTES: [&str; 25] = [
+pub const ROUTES: [&str; 26] = [
     "/healthz",
     "/readyz",
     "/version",
@@ -26,6 +26,7 @@ pub const ROUTES: [&str; 25] = [
     "/v1/devices/revoke",
     "/v1/seats/erase",
     "/v1/workflows/start",
+    "/v1/workflows/catalog",
     "/v1/workflows/next-step",
     "/v1/workflows/respond",
     "/v1/workflows/events",
