@@ -1111,15 +1111,22 @@ fn engine_11_fields_round_trip_and_refuse_unknown_values() {
         let items = r["items"].as_array().expect("items");
         let children = r["child_summaries"].as_array().expect("child_summaries");
         assert_eq!(children.len(), items.len(), "{r}");
-        let completed_items = items
-            .iter()
-            .filter(|i| i["status"] == "succeeded" || i["reason_code"] == "merge_conflict")
-            .count();
-        let completed = children
-            .iter()
-            .filter(|c| c["outcome"] == "completed")
-            .count();
-        assert_eq!(completed, completed_items, "{r}");
+        // Each item with its own target's child (`child-run-part-N` for
+        // `target-N` in these examples), as the cell pairs them: only a
+        // child that completed succeeds or could not be merged.
+        for item in items {
+            let n = item["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("target-"))
+                .expect("a target id");
+            let child = children
+                .iter()
+                .find(|c| c["child_run_id"] == format!("child-run-part-{n}").as_str())
+                .unwrap_or_else(|| panic!("no child for target-{n}: {r}"));
+            let completed = child["outcome"] == "completed";
+            let should = item["status"] == "succeeded" || item["reason_code"] == "merge_conflict";
+            assert_eq!(completed, should, "target-{n}: {r}");
+        }
     }
 
     let ended = items(&f, "active_runs")
