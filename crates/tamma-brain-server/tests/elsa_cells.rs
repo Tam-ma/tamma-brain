@@ -2363,9 +2363,7 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(exact[2]["type"], "git_action", "{}", shown(step));
     assert_eq!(exact[2]["action_key"], "commit", "{}", shown(step));
     let mut cur = Cursor::from_start(&calls);
-    let mut done = as_role(receipt(&[]), step);
-    done["calls"] = json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]);
-    let (kind, end) = cur.step(c, done).await;
+    let (kind, end) = cur.step(c, plan_tidy_done(step)).await;
     assert_eq!(kind, "complete", "{}", shown(&end.body));
 
     // Engine 10: a panel of three seats that passes by majority.
@@ -2796,11 +2794,23 @@ async fn real_cell_upgrade() {
     eprintln!(">>> {UP}: (b) went on to stage '{}'", b.stage);
 }
 
+/// The receipt that ends the store's `plan` at `tidy`: the role the step asked
+/// for, and both calls after the model's turn done.
+fn plan_tidy_done(directive: &Value) -> Value {
+    let mut done = as_role(receipt(&[]), directive);
+    done["calls"] = json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]);
+    done
+}
+
 /// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
 /// cells in production before the switch (ROLLBACK image) start on the databases
 /// the new cells have used, start and step a new run, and answer a run the new
 /// cells left at a client step without a 5xx; the new cells then take that run
-/// on again as if nothing had happened.
+/// on again as if nothing had happened. A second left run needs a newer engine
+/// than the rollback cells have (the store's engine-9 `plan`): they refuse it
+/// with the cell's `409 needs_newer_cell` and leave it, and the new cells then
+/// carry it to its end.
+
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -2833,6 +2843,17 @@ async fn real_cell_rollback() {
     eprintln!(
         ">>> Rollback check: a run left on the new cells at stage '{}', step {}",
         left.stage, left.step_seq
+    );
+
+    // 1b. On the new cells: a run of the store's engine-9 `plan` left at `tidy`.
+    let newer = start_declaring(&c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
+    assert_eq!(newer.status, StatusCode::OK, "{}", shown(&newer.body));
+    let newer_step = newer.body["directive"].clone();
+    assert_eq!(newer_step["stage_id"], "tidy", "{}", shown(&newer_step));
+    let mut engine9 = Cursor::from_start(&newer);
+    eprintln!(
+        ">>> Rollback check: an engine-9 run (store flow 'plan') left on the new cells at stage '{}', step {}",
+        engine9.stage, engine9.step_seq
     );
 
     // 2. Back: the old cells on the same databases, as production runs them.
@@ -2898,6 +2919,38 @@ async fn real_cell_rollback() {
         );
     }
 
+    // The engine-9 run is beyond the rollback cells: they refuse it with the
+    // cell's own conflict code, passed on by the gateway, and leave it as it is.
+    let refused = after_swap(RB, "the engine-9 run on the rollback cells", || {
+        c.next(
+            &engine9.run_token,
+            engine9.step_seq,
+            &engine9.stage,
+            plan_tidy_done(&newer_step),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the engine-9 run, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
+        refused.status.as_u16(),
+        refused.body["code"],
+        refused.body["message"],
+        refused.body["decision"]["kind"]
+    );
+    assert_eq!(
+        refused.status,
+        StatusCode::CONFLICT,
+        "the rollback cells did not refuse the engine-9 run: {}",
+        shown(&refused.body)
+    );
+    assert_eq!(refused.body["code"], "conflict", "{}", shown(&refused.body));
+    assert_eq!(
+        refused.body["message"],
+        "conflict: needs_newer_cell",
+        "{}",
+        shown(&refused.body)
+    );
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -2923,6 +2976,31 @@ async fn real_cell_rollback() {
         ">>> Rollback check: the new cells took the left run on: {kind} at stage '{}'",
         left.stage
     );
+
+    // ...and carry the engine-9 run the rollback cells left to its end.
+    let finished = after_swap(RB, "the engine-9 run on the new cells", || {
+        c.next(
+            &engine9.run_token,
+            engine9.step_seq,
+            &engine9.stage,
+            plan_tidy_done(&newer_step),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the engine-9 run on the new cells: HTTP {}, code {}, decision {}",
+        finished.status.as_u16(),
+        finished.body["code"],
+        finished.body["decision"]["kind"]
+    );
+    assert_eq!(
+        finished.status,
+        StatusCode::OK,
+        "the new cells did not take the engine-9 run on: {}",
+        shown(&finished.body)
+    );
+    let kind = engine9.apply(&finished);
+    assert_eq!(kind, "complete", "{}", shown(&finished.body));
 }
 
 /// Tamma #626: `run_context`, wait `questions`, the `complete` body,
