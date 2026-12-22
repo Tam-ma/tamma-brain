@@ -80,6 +80,13 @@
           ]
         },
         {
+          "description": "The flow is held back (being rewritten): new runs may not start on it, and no other flow is chosen. Runs already going carry on. HTTP 409.",
+          "type": "string",
+          "enum": [
+            "WORKFLOW.NOT_AVAILABLE"
+          ]
+        },
+        {
           "description": "The workflow needs a newer protocol than the client speaks (a v1 client asking for a v2-only workflow). HTTP 426.",
           "type": "string",
           "enum": [
