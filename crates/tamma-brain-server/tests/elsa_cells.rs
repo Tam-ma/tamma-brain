@@ -13223,29 +13223,25 @@ async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
         active.body
     );
 
-    // A wait with no flagged option: exactly today's bytes. An explicit
-    // `false` from the cell is left out, as an absent flag is.
+    // A wait with no flagged option: exactly today's bytes, no key at all.
+    let person_only =
+        r#""options":[{"id":"try_again","label":"Try again"},{"id":"stop","label":"Stop here"}]"#;
     let started = start("thread-person").await;
     let cur = Cursor::from_start(&started);
     let mut plain = example.clone();
     plain["wait_id"] = json!("wait-person-only");
     plain["options"] = json!([
-        {"id": "try_again", "label": "Try again", "orchestrator": false},
+        {"id": "try_again", "label": "Try again"},
         {"id": "stop", "label": "Stop here"}
     ]);
-    let wait: InternalAwaitHuman = serde_json::from_value(plain).expect("wait");
+    let wait: InternalAwaitHuman = serde_json::from_value(plain.clone()).expect("wait");
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
     let next = owner
         .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
         .await;
     assert_eq!(next.status, StatusCode::OK, "{}", next.body);
     let raw = String::from_utf8_lossy(&next.raw).into_owned();
-    assert!(
-        raw.contains(
-            r#""options":[{"id":"try_again","label":"Try again"},{"id":"stop","label":"Stop here"}]"#
-        ),
-        "{raw}"
-    );
+    assert!(raw.contains(person_only), "{raw}");
     assert!(!raw.contains("orchestrator"), "{raw}");
     let active = owner
         .post(
@@ -13254,11 +13250,42 @@ async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
         )
         .await;
     assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let active_raw = String::from_utf8_lossy(&active.raw).into_owned();
+    assert!(active_raw.contains(person_only), "{active_raw}");
+    assert!(!active_raw.contains("orchestrator"), "{active_raw}");
+
+    // The cell's own bytes say `"orchestrator":false`: the client gets the
+    // same bytes as for a wait without the key.
+    let started = start("thread-explicit-false").await;
+    let cur = Cursor::from_start(&started);
+    let mut sent = plain.clone();
+    sent["wait_id"] = json!("wait-explicit-false");
+    sent["options"][0]["orchestrator"] = json!(false);
+    let text = json!({
+        "elsa_instance_id": "inst-explicit-false",
+        "bookmark_token": "bm-explicit-false",
+        "workflow_version": started.body["workflow_version"],
+        "pack_version": started.body["pack_version"],
+        "decision": {"kind": "await_human", "body": sent},
+    })
+    .to_string();
     assert!(
-        !String::from_utf8_lossy(&active.raw).contains("orchestrator"),
-        "{}",
-        active.body
+        text.contains(r#"{"id":"try_again","label":"Try again","orchestrator":false}"#),
+        "{text}"
     );
+    t.desktop[0].fail_next_with_text(200, text);
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    assert_eq!(
+        next.body["decision"]["kind"], "await_human",
+        "{}",
+        next.body
+    );
+    let raw = String::from_utf8_lossy(&next.raw).into_owned();
+    assert!(raw.contains(person_only), "{raw}");
+    assert!(!raw.contains("orchestrator"), "{raw}");
 }
 
 /// An `orchestrator` that is not a JSON boolean is a malformed cell answer:
