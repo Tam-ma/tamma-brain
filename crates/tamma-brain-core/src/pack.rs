@@ -268,6 +268,48 @@ pub struct StageDef {
     /// itself. Engine 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads_stages: Vec<String>,
+    /// The prompt this stage runs with, from the flow store's prompts: the
+    /// role's own text (`<role>/_system`), then this action's, then the
+    /// stage's compiled brief. Engine 6; clients must declare
+    /// `stage_prompts`. Not on a fan-out stage.
+    /// An explicit `null` is refused, never read as left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_prompt"
+    )]
+    #[schemars(with = "StagePromptDef")]
+    pub prompt: Option<StagePromptDef>,
+}
+
+/// `prompt` when the key is there: an object, never `null`.
+fn present_prompt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<StagePromptDef>, D::Error> {
+    StagePromptDef::deserialize(d).map(Some)
+}
+
+/// A stage's prompt, by name: `<role>/<action>` in the flow store's index.
+/// Each name is 1 to 64 of `a-z 0-9 - _`; `_system` is not an action.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StagePromptDef {
+    #[schemars(regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
+    pub role: String,
+    #[schemars(regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
+    pub action: String,
+}
+
+impl StagePromptDef {
+    /// The index key of the action's text.
+    pub fn action_key(&self) -> String {
+        crate::stage_prompt::key(&self.role, &self.action)
+    }
+
+    /// The index key of the role's own text.
+    pub fn role_key(&self) -> String {
+        crate::stage_prompt::key(&self.role, crate::stage_prompt::SYSTEM)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -349,6 +391,8 @@ pub struct CompiledStage {
     pub on_denied: Target,
     /// Earlier stages whose output the client adds to this stage's turns.
     pub reads_stages: Vec<String>,
+    /// The stage's prompt, by name (engine 6).
+    pub prompt: Option<StagePromptDef>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +489,41 @@ impl CompiledPack {
             }
         }
         false
+    }
+
+    /// The prompts a run of `workflow_id` can need, by index key: those its
+    /// stages name, and those of every child it can spawn. Each stage's role
+    /// text and action text. Empty when none names a prompt.
+    pub fn prompts_from(&self, workflow_id: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for st in self.stages_from(workflow_id) {
+            if let Some(p) = &st.prompt {
+                out.insert(p.role_key());
+                out.insert(p.action_key());
+            }
+        }
+        out
+    }
+
+    /// Every stage a run of `workflow_id` can reach: its own and those of
+    /// every child it can spawn.
+    pub fn stages_from(&self, workflow_id: &str) -> Vec<&CompiledStage> {
+        let mut seen = HashSet::new();
+        let mut todo = vec![workflow_id];
+        let mut out = Vec::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(wf) = self.workflows.get(id) else {
+                continue;
+            };
+            for st in &wf.stages {
+                out.push(st);
+                todo.extend(st.spawn.iter().map(|sp| sp.workflow_id.as_str()));
+            }
+        }
+        out
     }
 
     /// Parse and compile a pack. `files` resolves `template_file` references
@@ -636,6 +715,30 @@ fn compile_workflow(
                 ));
             }
         }
+        if let Some(p) = &s.prompt {
+            let ok = tamma_brain_protocol::prompt_name_ok;
+            if !ok(&p.role) || !ok(&p.action) {
+                return Err(format!(
+                    "stage '{}': prompt names must be 1 to {} of a-z 0-9 - _",
+                    s.stage_id,
+                    tamma_brain_protocol::limits::MAX_PROMPT_NAME_CHARS
+                ));
+            }
+            if p.action == crate::stage_prompt::SYSTEM {
+                return Err(format!(
+                    "stage '{}': prompt action '{}' is the role's own text",
+                    s.stage_id,
+                    crate::stage_prompt::SYSTEM
+                ));
+            }
+            if s.kind == StageKind::Fanout {
+                // A fan-out step runs no provider turn.
+                return Err(format!(
+                    "stage '{}': a fan-out stage cannot name a prompt",
+                    s.stage_id
+                ));
+            }
+        }
         if s.kind == StageKind::Fanout && !s.reads_stages.is_empty() {
             // A fan-out step runs no provider turn: its children have their
             // own runs and histories.
@@ -787,6 +890,7 @@ fn compile_workflow(
             depth_limit_explicit: s.on_depth_limit.is_some(),
             on_denied,
             reads_stages: s.reads_stages.clone(),
+            prompt: s.prompt.clone(),
         });
     }
 
@@ -1682,6 +1786,68 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// Engine 6: a stage names a prompt by role and action, each 1 to 64 of
+    /// `a-z 0-9 - _`; nothing else in it, never `_system` as the action,
+    /// never on a fan-out stage.
+    #[test]
+    fn a_stage_names_its_prompt_by_role_and_action() {
+        let named =
+            |p: serde_json::Value| mutate_lite(move |wf| lite_stage(wf, "build")["prompt"] = p);
+        let pack =
+            named(serde_json::json!({"role": "builder", "action": "patch-it_2"})).expect("valid");
+        let wf = pack.workflows.get("sample-main").expect("wf");
+        let build = wf
+            .stages
+            .iter()
+            .find(|s| s.stage_id == "build")
+            .expect("build");
+        let p = build.prompt.as_ref().expect("prompt");
+        assert_eq!(
+            (p.role_key(), p.action_key()),
+            ("builder/_system".into(), "builder/patch-it_2".into())
+        );
+        assert!(wf
+            .stages
+            .iter()
+            .filter(|s| s.stage_id != "build")
+            .all(|s| s.prompt.is_none()));
+        let keys: Vec<_> = pack.prompts_from("sample-main").into_iter().collect();
+        assert_eq!(keys, ["builder/_system", "builder/patch-it_2"]);
+        assert!(pack.prompts_from("sample-quick").is_empty());
+        let long = "a".repeat(64);
+        named(serde_json::json!({"role": long, "action": long})).expect("64 chars");
+        for bad in [
+            serde_json::json!({"role": "builder"}),
+            serde_json::json!({"action": "patch"}),
+            serde_json::json!({"role": "builder", "action": "patch", "extra": 1}),
+            serde_json::json!({"role": "Builder", "action": "patch"}),
+            serde_json::json!({"role": "builder", "action": "patch.v2"}),
+            serde_json::json!({"role": "builder", "action": "patch/x"}),
+            serde_json::json!({"role": "", "action": "patch"}),
+            serde_json::json!({"role": "a".repeat(65), "action": "patch"}),
+            serde_json::json!({"role": "builder", "action": "_system"}),
+            serde_json::json!({"role": 3, "action": "patch"}),
+            serde_json::json!("builder/patch"),
+            serde_json::json!(null),
+        ] {
+            named(bad.clone()).expect_err(&bad.to_string());
+        }
+        // A fan-out stage runs no provider turn.
+        let mut v: serde_json::Value = serde_json::from_str(sample::V1_0_0).expect("json");
+        let mut fanned = false;
+        for w in v["workflows"].as_array_mut().expect("workflows") {
+            for st in w["stages"].as_array_mut().expect("stages") {
+                if st["kind"] == "fanout" {
+                    st["prompt"] = serde_json::json!({"role": "lead", "action": "split"});
+                    fanned = true;
+                }
+            }
+        }
+        assert!(fanned);
+        let err = CompiledPack::compile(&v.to_string(), &|_| None).expect_err("fan-out");
+        assert!(err.to_string().contains("fan-out"), "{err}");
     }
 
     #[test]

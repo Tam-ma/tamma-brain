@@ -258,7 +258,7 @@
   ],
   "engine": {
     "baseline": 1,
-    "current": 5,
+    "current": 6,
     "features": {
       "call:git_action": 1,
       "call:mcp_tool": 1,
@@ -321,6 +321,7 @@
       "field:StageDef.on_fail": 1,
       "field:StageDef.on_pass": 1,
       "field:StageDef.on_revise": 1,
+      "field:StageDef.prompt": 6,
       "field:StageDef.reads_stages": 5,
       "field:StageDef.requires": 1,
       "field:StageDef.role": 1,
@@ -330,6 +331,8 @@
       "field:StageDef.template_file": 1,
       "field:StageDef.tier": 1,
       "field:StageDef.title": 1,
+      "field:StagePromptDef.action": 6,
+      "field:StagePromptDef.role": 6,
       "field:WorkflowDef.changelog": 2,
       "field:WorkflowDef.child_only": 1,
       "field:WorkflowDef.entry": 1,
@@ -497,6 +500,13 @@
       "max_items": 8,
       "note": "Stages of the same workflow; not the stage itself; no duplicates.",
       "path": "workflows[].stages[].reads_stages"
+    },
+    {
+      "chars": "a-z 0-9 - _",
+      "max_chars": 64,
+      "min_chars": 1,
+      "note": "role and action name prompts in the flow store; action is never _system. Not on fan-out stages. The flow is offered only while the store lists both texts and they fit a step's prompt bounds.",
+      "path": "workflows[].stages[].prompt"
     },
     {
       "max_items": 16,

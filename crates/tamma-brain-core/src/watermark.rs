@@ -276,6 +276,20 @@ impl Watermarker {
     }
 }
 
+/// The length in bytes of the shortest block [`render`] can give, for any
+/// tag: what every brief carries at the least.
+pub fn shortest_block_len() -> usize {
+    let lines: usize = LINES
+        .iter()
+        .map(|(label, phrases)| {
+            let phrase = phrases.iter().map(|p| p.len()).min().unwrap_or(0);
+            // bullet, space, emphasis around the label, ": ", the phrase, "\n".
+            2 + 2 * 2 + label.len() + 2 + phrase + 1
+        })
+        .sum();
+    HEADING.len() + 2 + lines
+}
+
 /// Render the agreements block for a tag.
 pub fn render(tag: u32) -> String {
     let mut out = String::with_capacity(700);
@@ -340,6 +354,22 @@ pub fn extract(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_block_is_shorter_than_the_shortest() {
+        // The tag that picks each line's shortest phrase gives it exactly.
+        let mut tag = 0u32;
+        for (i, (_, phrases)) in LINES.iter().enumerate() {
+            let at = (0..phrases.len())
+                .min_by_key(|&j| phrases[j].len())
+                .expect("phrase");
+            tag |= (at as u32) << (4 * i + 2);
+        }
+        assert_eq!(render(tag).len(), shortest_block_len());
+        for t in (0..u32::MAX).step_by(9_973) {
+            assert!(render(t).len() >= shortest_block_len(), "{t}");
+        }
+    }
+
     use super::*;
 
     #[test]

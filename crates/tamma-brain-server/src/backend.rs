@@ -2095,6 +2095,7 @@ impl ElsaCellBackend {
                 labels: step.labels.as_deref(),
                 reads_stages: step.reads_stages.as_deref().unwrap_or_default(),
                 extras: &step.extras,
+                prompt_head: Vec::new(),
             },
             now_ms,
         )
