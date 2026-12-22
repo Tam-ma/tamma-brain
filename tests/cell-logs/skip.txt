@@ -1,0 +1,3 @@
+desktop-cell-1  | [10:00:01 INF] Brain flow store: seq 42 verified
+desktop-cell-1  | [33m[10:00:02 WRN] Brain flow desktop-coding@1.0.0 (38251d2f…) skipped: loosened_floor[0m
+desktop-cell-1  | [10:00:03 INF] Brain flow desktop-triage@2.1.0 (9a0b1c2d…) loaded

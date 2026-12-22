@@ -571,22 +571,19 @@ jobs:
           read -r -a CELL_LIST <<<"$CELLS"
           ROWS="$(ssh "${SSH_OPTS[@]}" "$TARGET" "cat /opt/tamma-brain/deploy/cell-health.tsv 2>/dev/null" || true)"
 
-          # Each cell's last 30 minutes of logs, summarized on the runner
-          # (deploy/hetzner/cell-log-summary.sh): skipped flows, error counts
-          # by kind only. Read whole into LOG first (no reader that stops
-          # early, so no SIGPIPE). Never fails the deploy.
+          # Each cell's last 30 minutes of logs (at most 20000 lines, 30s on
+          # the host, 45s in all), summarized on the runner by
+          # deploy/hetzner/cell-log-summary.sh: skipped flows rebuilt from
+          # checked fields, error counts by fixed category; never message
+          # text. Before the health decision, so a failed rollout gets it too.
+          # Never fails the deploy.
           for entry in "${CELL_LIST[@]}"; do
             svc="${entry%%=*}"
-            {
-              if LOG="$(ssh "${SSH_OPTS[@]}" "$TARGET" \
-                   "cd /opt/tamma-brain/deploy && docker compose -f docker-compose.cells.yml logs --no-color --since 30m '$svc'" \
-                   </dev/null 2>/dev/null)"; then
-                bash deploy/hetzner/cell-log-summary.sh "$svc" <<<"$LOG" || echo "log summary: $svc unknown"
-              else
-                echo "log summary: $svc unknown"
-              fi
-            } || true
+            bash deploy/hetzner/cell-log-summary.sh "$svc" -- ssh "${SSH_OPTS[@]}" "$TARGET" \
+              "cd /opt/tamma-brain/deploy && timeout --kill-after=5s 30s docker compose -f docker-compose.cells.yml logs --no-color --since 30m --tail 20000 '$svc'" \
+              || echo "log summary: $svc unknown"
           done
+
           if [ "$DEPLOY_STATUS" -ne 0 ]; then
             if [ -n "$ROWS" ]; then
               printf '%s\n' "$ROWS" | bash deploy/hetzner/cell-health-check.sh "${CELL_LIST[@]}" || true

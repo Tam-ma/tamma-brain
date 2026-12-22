@@ -1,0 +1,5 @@
+saas-cell-1  | [10:01:00 ERR] Failed executing DbCommand (12ms) [Parameters=[], CommandType='Text'] INSERT INTO platform_events (id, body) VALUES ('evt-1', 'payload-must-not-print')
+saas-cell-1  | Npgsql.PostgresException (0x80004005): 42P01: relation "platform_events" does not exist
+saas-cell-1  |    at Npgsql.Internal.NpgsqlConnector.ReadMessageLong(Boolean async)
+saas-cell-1  | [10:01:05 ERR] Could not publish to platform_events: relation missing
+saas-cell-1  | [10:01:09 FTL] Writer for platform_events stopped
