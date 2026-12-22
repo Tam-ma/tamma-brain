@@ -2344,10 +2344,12 @@ fn push_bounded(ledger: &mut Vec<String>, item: String) {
 /// Wait option on deliver-stage escalations: take the stage's `on_denied` route.
 const USE_FALLBACK: &str = "use_fallback";
 
+/// Lite's own waits are the person's alone: never `orchestrator`.
 fn option(id: &str, label: &str) -> WaitOption {
     WaitOption {
         id: id.into(),
         label: label.into(),
+        orchestrator: false,
     }
 }
 

@@ -102,7 +102,7 @@ All are `POST` with a JSON body.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
-- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`.
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`.
 
 ## Pause and resume (protocol v2)
 

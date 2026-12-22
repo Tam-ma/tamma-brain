@@ -2430,6 +2430,11 @@ pub enum HumanWaitKind {
 pub struct WaitOption {
     pub id: String,
     pub label: String,
+    /// Tamma engine 15: the Orchestrator may pick this option
+    /// (`answered_by: auto`). Left out when false, and left out means only
+    /// the person may pick it; the cell decides. Must be a JSON boolean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orchestrator: bool,
 }
 
 /// Non-terminal human wait directive with question, options and expiry.
@@ -2505,6 +2510,8 @@ impl WaitQuestion {
 /// Who answered a paused decision/approval request. The gateway passes it
 /// on exactly as the client sent it. Elsa engine 5 refuses an answer to an
 /// ask or a named choice unless it is `user`; other waits accept both.
+/// Engine 15: a cell may accept `auto` for an option flagged
+/// `orchestrator: true`; the cell decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AnsweredBy {
@@ -2545,7 +2552,10 @@ pub struct RespondRequest {
     pub answer: Option<String>,
     /// `"auto"` (Desktop answered within the user's automation level) or
     /// `"user"` (a person answered). Passed to the cell as sent, never filled
-    /// in. An ask or a named choice needs `"user"`: the cell refuses others.
+    /// in. An ask or a named choice needs `"user"`: the cell refuses others,
+    /// with `400 approval_requires_user`. Engine 15: the cell may take
+    /// `"auto"` for an option the wait flags `orchestrator: true`; the cell
+    /// decides, and the gateway forwards every value unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within

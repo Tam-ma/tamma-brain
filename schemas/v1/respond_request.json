@@ -15,7 +15,7 @@
       ]
     },
     "answered_by": {
-      "description": "`\"auto\"` (Desktop answered within the user's automation level) or `\"user\"` (a person answered). Passed to the cell as sent, never filled in. An ask or a named choice needs `\"user\"`: the cell refuses others.",
+      "description": "`\"auto\"` (Desktop answered within the user's automation level) or `\"user\"` (a person answered). Passed to the cell as sent, never filled in. An ask or a named choice needs `\"user\"`: the cell refuses others, with `400 approval_requires_user`. Engine 15: the cell may take `\"auto\"` for an option the wait flags `orchestrator: true`; the cell decides, and the gateway forwards every value unchanged.",
       "anyOf": [
         {
           "$ref": "#/definitions/AnsweredBy"
@@ -75,7 +75,7 @@
   "additionalProperties": false,
   "definitions": {
     "AnsweredBy": {
-      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both.",
+      "description": "Who answered a paused decision/approval request. The gateway passes it on exactly as the client sent it. Elsa engine 5 refuses an answer to an ask or a named choice unless it is `user`; other waits accept both. Engine 15: a cell may accept `auto` for an option flagged `orchestrator: true`; the cell decides.",
       "type": "string",
       "enum": [
         "auto",
