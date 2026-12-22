@@ -561,8 +561,12 @@ mod tests {
         assert_eq!(need("GET", LITE_START_PATH), Need::Nothing);
         assert_eq!(need("GET", LITE_FLOWS_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_FLOWS_PATH), Need::Nothing);
-        assert_eq!(need("GET", LITE_FLOWS_HOLDS_PATH), Need::Lite);
-        assert_eq!(need("POST", LITE_FLOWS_HOLDS_PATH), Need::Nothing);
+        // The holds relay is gone: Lite serves nothing there.
+        assert_eq!(need("GET", "/v1/lite/flows/holds"), Need::Nothing);
+        assert_eq!(
+            on_router_error("/v1/lite/flows/holds"),
+            OnRouterError::Hetzner
+        );
         assert_eq!(need("GET", LITE_WORKFLOW_CATALOG_PATH), Need::Lite);
         assert_eq!(need("POST", LITE_WORKFLOW_CATALOG_PATH), Need::Nothing);
         let relay = format!("{FLOW_RELAY_PREFIX}production/index.json");

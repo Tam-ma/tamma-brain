@@ -458,65 +458,40 @@ fn a_workflow_needing_a_capability_the_client_lacks_is_left_out() {
     assert_eq!(s.start_v2("sample-main").status, 200);
 }
 
-/// Store a signed holds document holding `ids` for Lite.
-fn put_lite_holds(f: &Fixture, seq: u64, ids: &[&str]) {
-    use tamma_brain_core::flow_holds::{sign_holds, FlowHolds, Hold, HOLDS_SCHEMA};
-    let lite = ids
-        .iter()
-        .map(|id| {
-            (
-                id.to_string(),
-                Hold {
-                    until_version: None,
-                },
-            )
-        })
-        .collect();
-    let h = FlowHolds {
-        schema: HOLDS_SCHEMA.into(),
-        channel: CHANNEL.into(),
-        seq,
-        commit: "0123456789abcdef0123456789abcdef01234567".into(),
-        reason: "being rewritten".into(),
-        held: [("lite".to_string(), lite)].into(),
-    };
-    f.r2.lock().expect("lock").insert(
-        format!("{CHANNEL}/holds.json"),
-        sign_holds(&h, KEY_ID, &f.flow_signer),
-    );
-}
-
-/// A workflow held for Lite is listed as unavailable with the flag's
-/// neutral text, never the hold's own reason; a hold changes the tag.
+/// A `holds.json` left in the store is ignored: what it names starts and
+/// is listed as available, and the catalog's tag does not change. Only the
+/// index's `enabled: false` turns a workflow off.
 #[test]
-fn a_held_workflow_is_listed_unavailable_with_the_neutral_text() {
+fn a_stray_holds_document_is_ignored_and_only_the_flag_refuses() {
     let t = demo();
     let s = Seat::new(&t, &t.fixture.keys, "tenant-h", "seat-1");
     assert_eq!(s.register().status, 201);
     let first = t.send(s.catalog_request(Some("v2"), None));
     let etag = header(&first, "etag").expect("etag").to_string();
 
-    put_lite_holds(&t.fixture, 1, &["sample-quick"]);
+    t.fixture.put_stray_holds(&["sample-quick", "sample-main"]);
     t.advance(2 * MINUTE);
     let r = s.start_v2("sample-quick");
-    assert_eq!(r.status, 409, "{}", r.body);
-    let raw = t.send(s.catalog_request(Some("v2"), Some(&etag)));
-    assert_eq!(raw.status, 200, "a hold changes the tag");
-    let held_etag = header(&raw, "etag").expect("etag").to_string();
-    assert_ne!(held_etag, etag);
-    let body: Value = serde_json::from_slice(&raw.body).expect("json");
-    let quick = entry(&body, "sample-quick");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(s.start_v2("sample-main").status, 200);
+    let r = t.send(s.catalog_request(Some("v2"), Some(&etag)));
+    assert_eq!(r.status, 304, "the stray file changes nothing");
+
+    // The index's flag still refuses, with the holds file still there.
+    let (tag, json) = pack("demo");
+    t.fixture
+        .publish_with(3, &[(&tag, json)], |i| off(i, "demo", "sample-quick"));
+    t.advance(2 * MINUTE);
+    refused(&s.start_v2("sample-quick"));
+    let c = s.catalog();
+    assert_eq!(c.status, 200, "{}", c.body);
+    let quick = entry(&c.body, "sample-quick");
     assert_eq!(quick["available"], false);
     assert_eq!(quick["unavailable_reason"], NOT_AVAILABLE);
-    assert!(!String::from_utf8_lossy(&raw.body).contains("being rewritten"));
-    assert_eq!(entry(&body, "sample-check")["available"], true);
-
-    // Lifted by a newer document: available again, under the first tag.
-    put_lite_holds(&t.fixture, 2, &[]);
-    t.advance(2 * MINUTE);
-    let r = t.send(s.catalog_request(Some("v2"), Some(&held_etag)));
-    assert_eq!(r.status, 200);
-    assert_eq!(header(&r, "etag"), Some(etag.as_str()));
+    assert!(!c.body.to_string().contains("being rewritten"));
+    // What the stray file names but the index leaves on stays available.
+    assert_eq!(entry(&c.body, "sample-main")["available"], true);
+    assert_eq!(s.start_v2("sample-main").status, 200);
 }
 
 /// When new runs wait for a newer gateway, the catalog asks to retry and
