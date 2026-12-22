@@ -158,7 +158,9 @@ pub trait IdempotencyStore: Send + Sync {
         self.store_at(key, fingerprint, body, PositionWrite::Keep, now_ms)
     }
     /// [`IdempotencyStore::store`], and when it wins a step, applies
-    /// `position` to the run's position in the same write.
+    /// `position` to the run's position in the same write. A run with a
+    /// terminal record answers an `End` or `Set` write with `Hit(record)`
+    /// and writes nothing.
     fn store_at(
         &self,
         key: IdemKey,
@@ -334,8 +336,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 };
             }
         }
-        // A run that already has its ending answers with it.
-        if let (PositionWrite::End, Some(t)) = (position, &run.terminal) {
+        // A run that already has its ending answers with it: an ending, or
+        // a step write that lands late, never brings back a position.
+        if let (PositionWrite::End | PositionWrite::Set(_), Some(t)) = (position, &run.terminal) {
             return IdemOutcome::Hit(t.clone());
         }
         // The kept position's step is a floor even once the mark expires:
@@ -783,6 +786,20 @@ mod tests {
             s.store_at(idem_at(2), [2; 32], second.clone(), PositionWrite::End, 0),
             IdemOutcome::Hit(first.clone())
         );
+        assert_eq!(s.high_water(&scope, 0), Ok(Some(1)));
+        // A step write that lands late (its receipt answered before the
+        // ending) never brings back a position: the record, nothing written.
+        assert_eq!(
+            s.store_at(
+                idem_at(3),
+                [4; 32],
+                second.clone(),
+                PositionWrite::Set(&p),
+                0
+            ),
+            IdemOutcome::Hit(first.clone())
+        );
+        assert_eq!(s.run_mark(&scope, 0).expect("mark").position, None);
         assert_eq!(s.high_water(&scope, 0), Ok(Some(1)));
         s.clear_positions(&[scope]).expect("clear");
         s.purge_expired(1_000_000);

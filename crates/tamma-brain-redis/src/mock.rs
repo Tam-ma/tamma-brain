@@ -600,7 +600,9 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
                 let ends = a(8)?.as_slice() == b"1";
-                if ends {
+                let sets =
+                    a(4)?.as_slice() == b"1" && !a(7)?.is_empty() && a(7)?.as_slice() != b"-";
+                if ends || sets {
                     if let Some(t) = db.get_str(k(3)?)? {
                         return Ok(Reply::Array(vec![Reply::Int(3), Reply::Bulk(t)]));
                     }

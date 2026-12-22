@@ -282,6 +282,7 @@ never leave the gateway.
   `503` while the store holds no position at the cell's bookmark. The only recovery today
   is to cancel the run. Fixing it needs the cell to replay the answer it gave for a
   bookmark it has already used (tracked in #84).
+* **Known limits until the cell sends `ended_by` (client or cell) and `ended_at` (the bookmark it ended at):** a cancel that the cell ends while a receipt's step write is still pending seals its proof from the position before that receipt (the late write then gets that record, never a position); and a cancel after an undo approval's timer gets `escalate` (`undo_failed`) replayed, which the gateway cannot tell from an answer's ending, so it answers `409` every time.
 * A cancel never forks a finished chain: every ending is the run's one terminal record (see
   **One terminal record per run** above).
 * The one known exception: a parent token from before v7, with more than one child it cannot

@@ -155,6 +155,7 @@ struct Inner {
     /// The next owner cancel that answers `not_delivered` carries this body
     /// (as newer cells send it).
     not_delivered_body: Mutex<Option<Value>>,
+    duplicate_instance_id: Mutex<Option<String>>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -227,6 +228,7 @@ impl MockCell {
             respond_reply_delay_ms: AtomicU64::new(0),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
+            duplicate_instance_id: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -385,6 +387,12 @@ impl MockCell {
     /// The next owner cancel that answers `not_delivered` sends `body` with it.
     pub fn not_delivered_body(&self, body: Value) {
         *self.inner.not_delivered_body.lock().expect("lock") = Some(body);
+    }
+
+    /// The next owner cancel that answers `not_delivered` with a body also
+    /// names a second `elsa_instance_id` (a duplicate key, first).
+    pub fn duplicate_instance_id_next_cancel(&self, other: &str) {
+        *self.inner.duplicate_instance_id.lock().expect("lock") = Some(other.to_string());
     }
 
     /// Every request takes `delay` from now on.
@@ -1607,6 +1615,19 @@ async fn cancel(
                 })
                 .expect("json");
                 v["decision"]["body"] = body;
+                if let Some(other) = inner.duplicate_instance_id.lock().expect("lock").take() {
+                    let raw = v.to_string();
+                    let raw = format!(
+                        "{{\"elsa_instance_id\":{},{}",
+                        Value::String(other),
+                        &raw[1..]
+                    );
+                    return (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        raw,
+                    )
+                        .into_response();
+                }
                 return Json(v).into_response();
             }
         }

@@ -1181,7 +1181,12 @@ impl ElsaCellBackend {
         let buf = self.read_body(resp).await?;
         let out = match serde_json::from_slice(&buf) {
             Ok(out) => out,
-            Err(_) => without_not_delivered_body(&buf)
+            // The one retry: a `not_delivered` body (newer cells send one).
+            // A detour through `Value` would keep only one of a duplicate
+            // key's values, so an answer with one is refused first.
+            Err(_) => tamma_brain_protocol::refuse_duplicate_keys(&buf)
+                .ok()
+                .and_then(|()| without_not_delivered_body(&buf))
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .ok_or_else(|| decode_error(&buf))?,
         };
@@ -1485,7 +1490,13 @@ impl ElsaCellBackend {
                     None => next.step_seq == 1,
                 };
                 if !newest {
-                    return Err(store_retry());
+                    // Another request may have claimed the ending (and
+                    // taken the position) since the read above: answer with
+                    // its record. Only with none is this worth a retry.
+                    return match self.positions.terminal(&scope).map_err(|_| store_retry())? {
+                        Some(record) => stored_answer(record),
+                        None => Err(store_retry()),
+                    };
                 }
             }
         }

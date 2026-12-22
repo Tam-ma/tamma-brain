@@ -17,8 +17,9 @@
 ///   the new position, `ARGV[9]` `1` iff this answer ends the run: its body
 ///   is then claimed as the run's terminal record (no TTL) with the step
 ///
-/// A run that already has a terminal record answers an ending write with
-/// `{3, record}` and writes nothing: the run ends once.
+/// A run that already has a terminal record answers an ending write, or a
+/// step write that sets a position (one that lands late), with
+/// `{3, record}` and writes nothing: the run ends once, and stays ended.
 /// The step a kept position follows (bytes 2..5, little-endian) bounds the
 /// claim like the mark, even after the mark has expired.
 ///
@@ -34,7 +35,8 @@ local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
 end
-if ARGV[9] == '1' then
+-- An ending, or a step write that lands late, never brings back a position.
+if ARGV[9] == '1' or (ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-') then
   local ended = redis.call('GET', KEYS[4])
   if ended then
     return {3, ended}

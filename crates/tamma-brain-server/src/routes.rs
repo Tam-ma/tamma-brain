@@ -999,19 +999,24 @@ async fn respond(
             return Err(moved_on().into());
         }
     } else {
-        let position = child_position(&st, is_cell, &advanced, step_seq);
-        match st
-            .idem
-            .store_at(key, fp, body.clone(), position.as_write(), now)
-        {
-            IdemOutcome::Miss => {}
-            IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
-            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-            IdemOutcome::Conflict => {
-                return Err(CoreError::Conflict(
-                    "a different response was already submitted for this wait",
-                )
-                .into())
+        // The run's terminal record (the cell's own ending, claimed once)
+        // is the answer to every late answer, whatever it chose: nothing
+        // is written under the step, where two of them would conflict.
+        if advanced.stored.is_none() {
+            let position = child_position(&st, is_cell, &advanced, step_seq);
+            match st
+                .idem
+                .store_at(key, fp, body.clone(), position.as_write(), now)
+            {
+                IdemOutcome::Miss => {}
+                IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "a different response was already submitted for this wait",
+                    )
+                    .into())
+                }
             }
         }
         // Two requests with one request id can both miss the cache: the

@@ -1341,6 +1341,22 @@ fn a_terminal_record_is_claimed_once_across_replicas() {
         IdemOutcome::Hit(first.clone())
     );
     assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(1)));
+    // A step write that lands late never brings back a position.
+    assert_eq!(
+        a.idempotency.store_at(
+            ik(3),
+            rand::random(),
+            second.clone(),
+            PositionWrite::Set(&p),
+            0
+        ),
+        IdemOutcome::Hit(first.clone())
+    );
+    assert_eq!(
+        b.idempotency.run_mark(&scope, 0).expect("mark").position,
+        None
+    );
+    assert_eq!(b.idempotency.high_water(&scope, 0), Ok(Some(1)));
     a.idempotency.clear_positions(&[scope]).expect("clear");
     let keys = tamma_brain_redis::KeySpace::new(tamma_brain_redis::DEFAULT_PREFIX).expect("keys");
     assert_eq!(m.pttl(&keys.term(&scope)), None, "no TTL");

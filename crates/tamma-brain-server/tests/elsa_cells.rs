@@ -6085,6 +6085,9 @@ struct ScriptedStore {
     fail_request_id_writes: std::sync::atomic::AtomicBool,
     held: std::sync::Mutex<Vec<HeldWrite>>,
     read_as: std::sync::Mutex<Option<RunMark>>,
+    /// The next terminal-record read finds none (it ran before another
+    /// request's claim landed).
+    miss_terminal_once: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedStore {
@@ -6098,6 +6101,7 @@ impl ScriptedStore {
             fail_request_id_writes: false.into(),
             held: Default::default(),
             read_as: Default::default(),
+            miss_terminal_once: false.into(),
         })
     }
 
@@ -6175,6 +6179,9 @@ impl IdempotencyStore for ScriptedStore {
         self.inner.clear_positions(scopes)
     }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        if self.miss_terminal_once.swap(false, Relaxed) {
+            return Ok(None);
+        }
         self.inner.terminal(scope)
     }
     fn claim_terminal(
@@ -7662,4 +7669,78 @@ async fn a_reask_of_an_old_token_with_two_children_never_guesses() {
             .await;
         assert_eq!(joined.status, StatusCode::OK, "{case}: {}", joined.body);
     }
+}
+
+/// Two cancels of a child the cell ended on its own, with tokens of
+/// different ages. The older one reads no record, the newer one claims it
+/// (and the position goes), and only then does the older one look for the
+/// position: it answers with the record, never a `503`.
+#[tokio::test]
+async fn an_older_cancel_that_loses_the_claim_gets_the_record() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-lc", "seat-lc", CellPool::Desktop)
+            .await;
+    let (_parent, _child_id, older, newest) = child_with_two_tokens(&t, &owner).await;
+    t.desktop[0].end_children_with(halt(HaltCode::WaitExpired));
+    let new = cancel(&owner, &newest.run_token).await;
+    assert_eq!(new.status, StatusCode::OK, "{}", new.body);
+    // The older cancel's first read ran before the claim above landed.
+    store.miss_terminal_once.store(true, Relaxed);
+    let old = cancel(&owner, &older.run_token).await;
+    assert_eq!(old.status, StatusCode::OK, "{}", old.body);
+    assert!(old.raw == new.raw, "{} {}", old.body, new.body);
+}
+
+/// Two late answers, with different request ids, to a wait the cell's
+/// timer ended: both get the run's one ending, and each is cached under
+/// its own request id.
+#[tokio::test]
+async fn two_late_answers_with_different_request_ids_get_the_same_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-la", "seat-la", CellPool::Desktop)
+            .await;
+    t.desktop[0].replay_endings(true);
+    let (_parent, _child_id, wait) = child_at_a_wait(&t, &owner).await;
+    t.desktop[0].end_children_with(halt(HaltCode::WaitExpired));
+    let answer = |cid: &str| {
+        owner.respond(json!({"run_token": wait, "wait_id": "wait-child-1",
+                             "choice": "go", "answered_by": "user",
+                             "client_request_id": cid}))
+    };
+    let a = answer("late-answer-1").await;
+    let b = answer("late-answer-2").await;
+    for r in [&a, &b] {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["code"], "wait_expired",
+            "{}",
+            r.body
+        );
+    }
+    assert!(a.raw == b.raw, "one ending: {} {}", a.body, b.body);
+    let asked = t.desktop[0].hits_on(PATH_RESPOND).len();
+    let again = answer("late-answer-2").await;
+    assert!(replayed(&again), "{}", again.body);
+    assert!(again.raw == a.raw, "{}", again.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), asked);
+}
+
+/// A cell answer with a duplicate key is malformed, body or no body:
+/// `502`, never decoded through the `not_delivered` body retry.
+#[tokio::test]
+async fn a_not_delivered_body_never_hides_a_duplicate_key() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-dk", "seat-dk", CellPool::Desktop)
+            .await;
+    let (_parent, _child_id, child) = child_one_step_on(&t, &owner).await;
+    t.desktop[0].cancel_next_with(InternalCellDecision::NotDelivered);
+    t.desktop[0].not_delivered_body(json!({"reason_code": "undo_failed"}));
+    t.desktop[0].duplicate_instance_id_next_cancel("elsa-instance-made-up");
+    let r = cancel(&owner, &child.run_token).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
 }
