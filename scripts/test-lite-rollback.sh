@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # many patterns below match a literal $
 # Tests the Lite deploy's failure path with a fake curl, gh, wrangler,
 # timeout, clock and sleep:
 #   deploy/lite/contract-retry.sh   the router contract, run again only on a
@@ -340,11 +341,15 @@ grep -q '^api repos/o/api/actions/workflows/flow-relay-api-key.yml/runs?status=i
 rb "the Flow relay API key workflow is running: not forced" 1 'could not roll Lite back' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH_API=1
 [ "$(forced)" = 0 ] || fail "api key workflow running: forced"
+if grep -q 'until .github/workflows/flow-relay-api-key.yml' <<<"$LAST_OUT"; then fail "api key workflow running: called a 404"; fi
 grep -q 'the Flow relay API key workflow is running: it may be rotating FLOW_RELAY_API_KEYS' <<<"$LAST_OUT" \
   || fail "api key workflow running: not said"
-rb "GitHub cannot say about the API key workflow: not forced" 1 'could not roll Lite back' \
+rb "GitHub cannot say about the API key workflow (a 404 before it exists): not forced" 1 'could not roll Lite back' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" FAKE_GH_API=fail
 [ "$(forced)" = 0 ] || fail "api gh fails: forced"
+grep -q "until .github/workflows/flow-relay-api-key.yml is on o/api's main (GitHub answers 404 for it before then), a rollback that needs forcing turns the route off instead" <<<"$LAST_OUT" \
+  || fail "api gh fails: the fail-closed reason is not said"
+grep -q '^### Deploy failed: route off$' "$T/summary" || fail "api gh fails: the route is not off"
 rb "no API key repository given: not forced" 1 'could not roll Lite back' \
   "${LITE_OK[@]}" "${HEALTHY[@]}" "$(refused ours.json)" "$FORCE_OK" API_KEY_REPO=
 [ "$(forced)" = 0 ] || fail "no api repo: forced"
@@ -515,6 +520,12 @@ grep -qx 'RELAY_KEYS_BEFORE=true' <<<"$LAST_OUT" || fail "record cells: FLOW_REL
 rs "record none" 0 '^RELAY_KEYS_BEFORE=false$' record FAKE_SECRETS="$NONE"
 rs "record: the list fails" 1 'could not list' record FAKE_SECRETS=fail
 rs "record: the list is not JSON" 1 'not a JSON array' record FAKE_SECRETS='{"error":"x"}'
+for bad in '[{}]' '[{"name":null}]' '[{"name":""}]' '[{"name":7}]' '["FLOW_RELAY_KEYS"]' \
+           '[{"name":"FLOW_RELAY_KEYS"},{}]' '[{"name":"FLOW_RELAY_KEYS"},null]'; do
+  rs "record: an entry without a name ($bad)" 1 'not a JSON array of entries with a name' record FAKE_SECRETS="$bad"
+  rs "check: an entry without a name ($bad)" 1 'not a JSON array of entries with a name' check FAKE_SECRETS="$bad" RELAY_KEYS_BEFORE=true
+done
+rs "record: an empty list" 0 '^RELAY_API_KEYS_BEFORE=false$' record FAKE_SECRETS='[]'
 rs "check: both kept" 0 '^$' check FAKE_SECRETS="$BOTH" RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
 rs "check: the API keys dropped" 1 '^::error::FLOW_RELAY_API_KEYS was dropped by this deploy; run the Flow relay API key workflow' \
   check FAKE_SECRETS="$CELLS" RELAY_KEYS_BEFORE=true RELAY_API_KEYS_BEFORE=true
@@ -530,6 +541,30 @@ rs "check: none there before, the list is not read" 0 '^$' check FAKE_SECRETS=fa
 [ ! -s "$T/wrangler-calls" ] || fail "check none before: listed the secrets"
 rs "usage" 2 'usage' write
 
+# guard: a relay secret's name as a key in wrangler.toml, however written.
+# g <name> <want exit> <toml>
+g() {
+  local status=0 out
+  printf '%b' "$3" >"$T/w.toml"
+  out="$(bash deploy/lite/relay-secrets.sh guard "$T/w.toml" 2>&1)" || status=$?
+  printf -- '--- guard: %s (exit %s)\n%s\n' "$1" "$status" "$out"
+  [ "$status" = "$2" ] || fail "guard $1: exit $status, want $2"
+}
+g "bare" 1 '[vars]\nFLOW_RELAY_API_KEYS = "x"\n'
+g "indented" 1 '[vars]\n  FLOW_RELAY_KEYS="x"\n'
+g "double quoted" 1 '[vars]\n"FLOW_RELAY_API_KEYS" = "x"\n'
+g "single quoted" 1 "[vars]\n'FLOW_RELAY_API_KEYS' = 'x'\n"
+g "dotted" 1 'vars.FLOW_RELAY_API_KEYS = "x"\n'
+g "inline table" 1 'vars = { A = "1", FLOW_RELAY_API_KEYS = "x" }\n'
+g "in an env" 1 '[env.staging.vars]\nFLOW_RELAY_KEYS = "x"\n'
+if python3 -I -c 'import tomllib' 2>/dev/null; then
+  g "escaped (TOML parse)" 1 '[vars]\n"FLOW_\\u0052ELAY_API_KEYS" = "x"\n'
+  g "not TOML" 1 '[vars\n'
+fi
+g "named in a comment and a value only" 0 '# FLOW_RELAY_API_KEYS is set elsewhere\n[vars]\nNOTE = "FLOW_RELAY_KEYS"\nFLOW_RELAY_KEYS_OLD = "x"\n'
+out="$(bash deploy/lite/relay-secrets.sh guard crates/tamma-brain-lite-worker/wrangler.toml 2>&1)" || fail "guard: the real wrangler.toml is refused: $out"
+rs "guard usage" 2 'usage' guard
+
 # ---------------------------------------------------------------------------
 # Nothing in this repository writes the relay's API keys, and the Lite
 # deploy's own secrets never include a relay secret.
@@ -537,6 +572,37 @@ rs "usage" 2 'usage' write
 writes="$(grep -rnE 'secret (put|delete)[^|]*FLOW_RELAY_API_KEYS|FLOW_RELAY_API_KEYS[[:space:]]*:[[:space:]]*(input|\$)' \
   .github deploy scripts --exclude=test-lite-rollback.sh || true)"
 [ -z "$writes" ] || fail "something writes FLOW_RELAY_API_KEYS: $writes"
+# Every secret write here is one of the two known ones (a new one must be
+# looked at, and added here, by hand): the Hetzner deploy's FLOW_RELAY_KEYS
+# and the Lite deploy's own three.
+all_writes="$(grep -rnE 'secret[[:space:]]+(put|bulk|delete)|wrangler[^|]*secret[^|]*(put|bulk|delete)' \
+  .github deploy scripts --exclude=test-lite-rollback.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+known='^\.github/workflows/deploy-hetzner\.yml:[0-9]+:[[:space:]]*npx --yes wrangler@[0-9.]+ secret bulk \\"\\\$f\\" --name tamma-brain-lite > /dev/null"$|^\.github/workflows/deploy-lite\.yml:[0-9]+:[[:space:]]*\$WRANGLER secret bulk "\$f"$'
+others="$(grep -vE "$known" <<<"$all_writes" || true)"
+[ -z "$others" ] || fail "an unknown secret write: $others"
+[ "$(grep -cE "$known" <<<"$all_writes")" = 2 ] || fail "the two known secret writes were not found: $all_writes"
+grep -qF "jq -Rn '{FLOW_RELAY_KEYS: input}'" .github/workflows/deploy-hetzner.yml \
+  || fail "deploy-hetzner.yml: the relay bulk file is not FLOW_RELAY_KEYS alone"
+# Cloudflare API secret writes (PUT/DELETE on .../secrets): only rollback.sh
+# touches /secrets, and only with GET.
+api_writes="$(grep -rnE '/secrets' .github deploy scripts --exclude=test-lite-rollback.sh \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -vF 'cf GET "$api/$LITE_SCRIPT/secrets"' || true)"
+[ -z "$api_writes" ] || fail "a Cloudflare secrets API call besides rollback.sh's GET: $api_writes"
+# The API secret's name, or the pieces of it, only where it is read or kept.
+mentions="$(grep -rnliE 'relay_api|api_keys' .github deploy scripts --exclude=test-lite-rollback.sh | sort | paste -sd' ' -)"
+[ "$mentions" = ".github/workflows/deploy-lite.yml deploy/lite/relay-secrets.sh deploy/lite/rollback.sh" ] \
+  || fail "FLOW_RELAY_API_KEYS (or a piece of it) is named in an unexpected place: $mentions"
+# The deploy records the relay secrets, checks them after both writes, and
+# guards wrangler.toml.
+wf=.github/workflows/deploy-lite.yml
+[ "$(grep -cE '^[[:space:]]*had=\$\(bash \.\./\.\./deploy/lite/relay-secrets\.sh record -- \$WRANGLER\)$' "$wf")" = 1 ] \
+  || fail "$wf: relay-secrets.sh record is not called once"
+[ "$(grep -cE '^[[:space:]]*bash \.\./\.\./deploy/lite/relay-secrets\.sh check -- \$WRANGLER$' "$wf")" = 2 ] \
+  || fail "$wf: relay-secrets.sh check is not called after both writes"
+[ "$(grep -cE '^[[:space:]]*bash \.\./\.\./deploy/lite/relay-secrets\.sh guard wrangler\.toml$' "$wf")" = 1 ] \
+  || fail "$wf: relay-secrets.sh guard is not called"
+grep -qE '^[[:space:]]*echo "\$had" >> "\$GITHUB_ENV"$' "$wf" || fail "$wf: the record is not kept in GITHUB_ENV"
+grep -qE '^[[:space:]]*API_KEY_REPO: Tam-ma/tamma$' "$wf" || fail "$wf: the rollback is not told the API key repository"
 lite_secrets="$(sed -n 's/^[[:space:]]*LITE_SECRETS:[[:space:]]*//p' .github/workflows/deploy-lite.yml)"
 [ -n "$lite_secrets" ] || fail "deploy-lite.yml: no LITE_SECRETS"
 case " $lite_secrets " in *" FLOW_RELAY_KEYS "* | *" FLOW_RELAY_API_KEYS "*)

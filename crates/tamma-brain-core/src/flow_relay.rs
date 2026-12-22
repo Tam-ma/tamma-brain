@@ -112,24 +112,38 @@ impl RelayKeys {
         parse_list(API_KEYS_SECRET, s, true).map(Self)
     }
 
-    /// The keys the Worker accepts: the cells' list and, when `api` is set
-    /// and not blank, the API's. Either list failing, or an id in both,
-    /// fails the whole: the relay then serves nothing.
-    pub fn from_secrets(cells: &str, api: Option<&str>) -> Result<Self, String> {
-        let mut keys = parse_list(CELL_KEYS_SECRET, cells, false)?;
-        let Some(api) = api.filter(|a| !a.trim().is_empty()) else {
-            return Ok(Self(keys));
-        };
-        for key in parse_list(API_KEYS_SECRET, api, true)? {
-            if keys.iter().any(|k| k.kid == key.kid) {
+    /// The keys the Worker accepts, from its two secrets, and why the API's
+    /// list was refused (`None`: served, or not set).
+    ///
+    /// * An id in both lists (read from the raw entries, before either
+    ///   list's own rules) fails the whole: the relay serves nothing.
+    /// * A bad cells' list fails the whole, as it always has.
+    /// * A bad API list (format, `api-` prefix, limits) is refused alone: no
+    ///   API reader, the cells' keys still served, the reason returned.
+    /// * `api` unset or blank: the cells' keys alone.
+    ///
+    /// No error or reason carries key material.
+    pub fn from_secrets(cells: &str, api: Option<&str>) -> Result<(Self, Option<String>), String> {
+        let api = api.filter(|a| !a.trim().is_empty());
+        if let Some(api) = api {
+            let cell_ids = raw_ids(cells);
+            if let Some(kid) = raw_ids(api).into_iter().find(|k| cell_ids.contains(k)) {
                 return Err(format!(
-                    "{API_KEYS_SECRET}: key id {} is also in {CELL_KEYS_SECRET}",
-                    key.kid
+                    "{API_KEYS_SECRET}: key id {kid} is also in {CELL_KEYS_SECRET}"
                 ));
             }
-            keys.push(key);
         }
-        Ok(Self(keys))
+        let mut keys = parse_list(CELL_KEYS_SECRET, cells, false)?;
+        let Some(api) = api else {
+            return Ok((Self(keys), None));
+        };
+        match parse_list(API_KEYS_SECRET, api, true) {
+            Ok(api_keys) => {
+                keys.extend(api_keys);
+                Ok((Self(keys), None))
+            }
+            Err(e) => Ok((Self(keys), Some(e))),
+        }
     }
 
     pub fn kids(&self) -> Vec<&str> {
@@ -158,6 +172,16 @@ impl RelayKeys {
         };
         ct_eq(&presented, &key.mac(path, ts_ms))
     }
+}
+
+/// The well-formed ids a list names, however broken the rest of it is. Only
+/// `[a-z0-9-]{1,32}` ids: never anything that could be key material.
+fn raw_ids(s: &str) -> Vec<&str> {
+    s.split(',')
+        .filter_map(|p| p.trim().split_once(':'))
+        .map(|(kid, _)| kid)
+        .filter(|kid| kid_ok(kid))
+        .collect()
 }
 
 /// One secret's list. `api`: every id must start with `api-`; otherwise
@@ -369,9 +393,16 @@ mod tests {
         URL_SAFE_NO_PAD.encode([b; 32])
     }
 
+    /// The keys `from_secrets` serves, or why the relay serves nothing.
+    fn served(cells: &str, api: Option<&str>) -> Result<(Vec<String>, Option<String>), String> {
+        RelayKeys::from_secrets(cells, api)
+            .map(|(k, refused)| (k.kids().into_iter().map(String::from).collect(), refused))
+    }
+
     #[test]
     fn api_ids_are_kept_to_the_api_list() {
-        // A cell list may not hold an api- id, alone or beside a cell key.
+        // A cell list may not hold an api- id, alone or beside a cell key:
+        // a bad cells' list serves nothing, as before.
         for cells in [
             format!("api-a:{}", b64(1)),
             format!("r-a:{},api-a:{}", b64(1), b64(2)),
@@ -381,19 +412,24 @@ mod tests {
                 err.starts_with("FLOW_RELAY_KEYS: key id api-a starts with api-"),
                 "{err}"
             );
-            let err = RelayKeys::from_secrets(&cells, None).expect_err(&cells);
+            let err = served(&cells, None).expect_err(&cells);
             assert!(err.contains("api-"), "{err}");
         }
-        // Every API id starts with api-.
+        // Every API id starts with api-; a list that breaks it is refused
+        // whole, and the cells keep working.
         for api in [
-            format!("r-a:{}", b64(1)),
+            format!("r-b:{}", b64(1)),
             format!("api-a:{},apix:{}", b64(1), b64(2)),
             format!("api:{}", b64(1)),
         ] {
             let err = RelayKeys::parse_api(&api).expect_err(&api);
             assert!(err.starts_with("FLOW_RELAY_API_KEYS: key id "), "{err}");
             assert!(err.ends_with("does not start with api-"), "{err}");
-            assert!(RelayKeys::from_secrets(&format!("r-c:{}", b64(9)), Some(&api)).is_err());
+            let (kids, refused) = served(&format!("r-c:{}", b64(9)), Some(&api)).expect(&api);
+            assert_eq!(kids, ["r-c"], "{api}");
+            assert!(refused
+                .expect("refused")
+                .ends_with("does not start with api-"));
         }
         assert_eq!(
             RelayKeys::parse_api(&format!("api-new:{},api-old:{}", b64(1), b64(2)))
@@ -404,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_api_list_has_the_same_limits_and_never_echoes_material() {
+    fn a_bad_api_list_is_dropped_alone_and_never_echoes_material() {
         let good = b64(7);
         for bad in [
             ",".to_string(),
@@ -419,21 +455,36 @@ mod tests {
             let err = RelayKeys::parse_api(&bad).expect_err(&bad);
             assert!(err.starts_with("FLOW_RELAY_API_KEYS: "), "{err}");
             assert!(!err.contains(&good), "{err}");
-            let err = RelayKeys::from_secrets(&format!("r-c:{good}"), Some(&bad)).expect_err(&bad);
-            assert!(!err.contains(&good), "{err}");
+            // No API reader, the cells' keys still served, a clean reason.
+            let (kids, refused) = served(&format!("r-c:{good}"), Some(&bad)).expect(&bad);
+            assert_eq!(kids, ["r-c"], "{bad}");
+            let refused = refused.expect("refused");
+            assert!(refused.starts_with("FLOW_RELAY_API_KEYS: "), "{refused}");
+            assert!(!refused.contains(&good), "{refused}");
         }
     }
 
     #[test]
-    fn no_id_is_in_both_lists() {
-        // The prefix rule alone keeps the lists apart; from_secrets refuses a
-        // shared id whichever rule catches it, and never serves either list.
-        let cells = format!("r-a:{},api-a:{}", b64(1), b64(2));
-        let api = format!("api-a:{}", b64(3));
-        assert!(RelayKeys::from_secrets(&cells, Some(&api)).is_err());
-        let cells = format!("r-a:{}", b64(1));
-        let api = format!("api-a:{},r-a:{}", b64(3), b64(1));
-        assert!(RelayKeys::from_secrets(&cells, Some(&api)).is_err());
+    fn an_id_in_both_lists_serves_nothing() {
+        // Checked before the API list's own rules: a cell's id in the API
+        // list is a shared id, not just a bad API list, and the whole relay
+        // fails closed. (Without that check these lists would be dropped
+        // for their prefix and the cells served.)
+        let cells = format!("r-a:{},r-b:{}", b64(1), b64(2));
+        for api in [
+            format!("r-a:{}", b64(3)),
+            format!("api-x:{},r-b:{}", b64(3), b64(4)),
+            // Shared even when the API entry is otherwise malformed.
+            "r-a:AAAA".to_string(),
+        ] {
+            let err = served(&cells, Some(&api)).expect_err(&api);
+            assert!(err.starts_with("FLOW_RELAY_API_KEYS: key id r-"), "{err}");
+            assert!(err.contains("is also in FLOW_RELAY_KEYS"), "{err}");
+            assert!(!err.contains(&b64(3)) && !err.contains(&b64(4)), "{err}");
+        }
+        // An api- id in both: the cells' list is bad, so nothing either.
+        let cells = format!("r-a:{},api-x:{}", b64(1), b64(2));
+        assert!(served(&cells, Some(&format!("api-x:{}", b64(3)))).is_err());
     }
 
     #[test]
@@ -441,24 +492,24 @@ mod tests {
         let cells = format!("r-a:{}", b64(1));
         for api in [None, Some(""), Some("  ")] {
             assert_eq!(
-                RelayKeys::from_secrets(&cells, api).expect("ok").kids(),
-                ["r-a"],
+                served(&cells, api).expect("ok"),
+                (vec!["r-a".to_string()], None),
                 "{api:?}"
             );
         }
         // The cells' list is still required and still checked.
-        assert!(RelayKeys::from_secrets("", Some(&format!("api-a:{}", b64(2)))).is_err());
-        // A broken API list fails the whole, as a broken cells' list does.
-        assert!(RelayKeys::from_secrets(&cells, Some("api-a:AAAA")).is_err());
+        assert!(served("", Some(&format!("api-a:{}", b64(2)))).is_err());
+        assert!(served("r-a:AAAA", Some(&format!("api-a:{}", b64(2)))).is_err());
     }
 
     #[test]
     fn an_api_key_reads_what_a_cell_key_reads() {
-        let keys = RelayKeys::from_secrets(
+        let (keys, refused) = RelayKeys::from_secrets(
             &format!("r-new:{},r-old:{}", b64(1), b64(2)),
             Some(&format!("api-new:{},api-old:{}", b64(3), b64(4))),
         )
         .expect("keys");
+        assert_eq!(refused, None);
         assert_eq!(keys.kids(), ["r-new", "r-old", "api-new", "api-old"]);
         let path = "/v1/lite/flow-store/production/index.json";
         for (kid, m) in [("r-new", 1), ("r-old", 2), ("api-new", 3), ("api-old", 4)] {

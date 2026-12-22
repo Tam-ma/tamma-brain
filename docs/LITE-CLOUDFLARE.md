@@ -391,11 +391,17 @@ The Worker reads both on every relay request (`RelayKeys::from_secrets` in
 
 - `FLOW_RELAY_API_KEYS` absent, empty or blank: no API reader; the cells are served as
   before.
-- Fail closed, as for a bad `FLOW_RELAY_KEYS`: if either list does not parse, an
-  `api-` id is in `FLOW_RELAY_KEYS`, an id in `FLOW_RELAY_API_KEYS` does not start with
-  `api-`, or an id is in both, the relay serves nothing, **to the cells too** (`503`),
-  and logs `flow store relay: <SECRET>: <reason>` (never key material). Check a list
-  before writing it.
+- An id in both lists, read from the raw entries before either list's own rules (for
+  example a cell's `r-…` id written into `FLOW_RELAY_API_KEYS`): the relay serves
+  nothing, **to the cells too** (`503`), and logs
+  `flow store relay: FLOW_RELAY_API_KEYS: key id <id> is also in FLOW_RELAY_KEYS`.
+- A bad `FLOW_RELAY_KEYS` (does not parse, or holds an `api-` id): the relay serves
+  nothing, as it always has.
+- A bad `FLOW_RELAY_API_KEYS` otherwise (does not parse, an id without `api-`, more
+  than two keys): the whole API list is refused, so there is no API reader, and the
+  cells are still served. The Worker logs
+  `flow store relay: API reader refused: FLOW_RELAY_API_KEYS: <reason>` on each relay
+  request. No log line carries key material.
 - `FLOW_RELAY_KEYS` absent: nothing is served, whatever `FLOW_RELAY_API_KEYS` holds.
 
 The API signs exactly as a cell does (headers and test vector above), with its own key
@@ -407,16 +413,39 @@ The Lite deploy never writes either secret, and keeps both:
 - Before it changes anything, it records which of the two Lite has
   (`deploy/lite/relay-secrets.sh record`); after setting its own secrets and after its
   last deploy, it fails red if one that was there is gone
-  (`deploy/lite/relay-secrets.sh check`), naming the workflow that sets it again.
+  (`deploy/lite/relay-secrets.sh check`), naming the workflow that sets it again. The
+  list must be a JSON array of entries with a non-empty string `name`, or it fails red.
+- It refuses to start if the Lite `wrangler.toml` sets either name as a key, bare,
+  quoted, dotted or inline, and also parses the file as TOML
+  (`deploy/lite/relay-secrets.sh guard`).
 - A rollback never puts either back: a Cloudflare 10220 refusal naming
   `FLOW_RELAY_KEYS` or `FLOW_RELAY_API_KEYS` is never forced (the route goes off), and
   no refusal is forced while a Hetzner deploy or a **Flow relay API key** run is in
   progress. After a rollback, each relay secret that was there must still be listed,
   or the route goes off.
 
-Known limit: these checks read secret names, never values. A change that put an older
-`FLOW_RELAY_API_KEYS` value back under the same name would pass them; the API would
-then get `401` until the workflow sets the current list again.
+Until `.github/workflows/flow-relay-api-key.yml` is on Tam-ma/tamma's `main`, GitHub
+answers `404` when the rollback asks about its runs. That counts as "could not say",
+so the rollback fails closed: a rollback that needs forcing turns the route off
+instead, and its log says so. A rollback Cloudflare takes without forcing is not
+affected.
+
+Known limits:
+
+- These checks read secret names, never values. A change that put an older
+  `FLOW_RELAY_API_KEYS` value back under the same name would pass them.
+- A race remains. The rollback asks GitHub whether a **Flow relay API key** run is in
+  progress, then asks Cloudflare again, then forces. A run that starts and writes
+  `FLOW_RELAY_API_KEYS` in that gap is not seen. The force then puts the recorded
+  version's list back, which may be an older list or none at all. Either way the API
+  gets `401` from the relay while the cells keep working. The Lite deploy may even pass
+  its name checks: the force can restore the old value under the same name.
+- Afterwards, an operator reruns Tam-ma/tamma's **Flow relay API key** workflow. It
+  writes the current list again. Do the same after any failed Lite deploy that ran
+  while that workflow ran.
+- The other half of the coordination belongs to Tam-ma/tamma: its workflow is to
+  wait while a **Deploy Tamma AI Lite** run is in progress. Until it does, an API key
+  rotation must not be started during a Lite deploy.
 
 ## Deploying
 
@@ -477,7 +506,9 @@ Run **Deploy Tamma AI Lite** by hand with:
   admin hash, so admin erasures keep working; never if it names `FLOW_RELAY_KEYS` or
   `FLOW_RELAY_API_KEYS` (the relay's, never this deploy's); and only if neither a
   Hetzner deploy (the writer of `FLOW_RELAY_KEYS`) nor Tam-ma/tamma's **Flow relay API
-  key** workflow (the writer of `FLOW_RELAY_API_KEYS`) is running and a second
+  key** workflow (the writer of `FLOW_RELAY_API_KEYS`) is running, both known for sure
+  (see [Registering a relay reader](#registering-a-relay-reader) for the race that
+  remains and the `404` before that workflow exists), and a second
   refusal, asked right after that check, names the same kind of list. The route then stays only if it was on
   before the run and the rolled-back versions pass a check through it (the router
   answers, `/v1/lite/flows` is served, three times in a row, within two minutes).

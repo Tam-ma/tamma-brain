@@ -221,12 +221,9 @@ jobs:
         run: |
           set -euo pipefail
           brain=tamma-flows-brain
-          if grep -qE '^[[:space:]]*FLOW_RELAY_KEYS[[:space:]]*=' wrangler.toml; then
-            echo "::error::wrangler.toml sets FLOW_RELAY_KEYS: it is a secret the Hetzner deploy sets"; exit 1
-          fi
-          if grep -qE '^[[:space:]]*FLOW_RELAY_API_KEYS[[:space:]]*=' wrangler.toml; then
-            echo "::error::wrangler.toml sets FLOW_RELAY_API_KEYS: it is a secret the Flow relay API key workflow in Tam-ma/tamma sets"; exit 1
-          fi
+          # Neither relay secret may be a key in wrangler.toml (bare, quoted,
+          # dotted or inline; parsed as TOML too).
+          bash ../../deploy/lite/relay-secrets.sh guard wrangler.toml
           j=$(sed -n '/^binding = "BRAIN_FLOWS"/,/^$/s/^jurisdiction = "\(.*\)"/\1/p' wrangler.toml)
           on() { if [ -n "$1" ]; then echo "--jurisdiction $1"; fi; }
           # shellcheck disable=SC2046

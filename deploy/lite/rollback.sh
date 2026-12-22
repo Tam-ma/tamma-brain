@@ -146,20 +146,28 @@ allowed() {
   done
 }
 
-# running_none REPO WORKFLOW WHAT SECRET: no WORKFLOW run is in progress in REPO.
+# running_none REPO WORKFLOW WHAT SECRET: no WORKFLOW run is in progress in
+# REPO. Returns 1 if one is, 2 if GitHub could not say (no repository, an
+# error such as a 404 for a workflow not on the default branch, or junk).
 running_none() {
   local n
-  [ -n "$1" ] || { echo "could not ask GitHub whether $3 is running (no repository given)"; return 1; }
+  [ -n "$1" ] || { echo "could not ask GitHub whether $3 is running (no repository given)"; return 2; }
   n="$($GH api "repos/$1/actions/workflows/$2/runs?status=in_progress" --jq '.total_count' 2>/dev/null)" \
-    || { echo "could not ask GitHub whether $3 is running"; return 1; }
-  [[ "$n" =~ ^[0-9]+$ ]] || { echo "could not ask GitHub whether $3 is running"; return 1; }
+    || { echo "could not ask GitHub whether $3 is running"; return 2; }
+  [[ "$n" =~ ^[0-9]+$ ]] || { echo "could not ask GitHub whether $3 is running"; return 2; }
   [ "$n" = 0 ] || { echo "$3 is running: it may be rotating $4"; return 1; }
 }
 
-# writers_idle: neither writer of the relay's secrets is running.
+# writers_idle: neither writer of the relay's secrets is running. Fails
+# closed: in doubt, nothing is forced (and the route goes off).
 writers_idle() {
+  local s=0
   running_none "${REPO:-}" deploy-hetzner.yml "a Hetzner deploy" FLOW_RELAY_KEYS || return 1
-  running_none "${API_KEY_REPO:-}" flow-relay-api-key.yml "the Flow relay API key workflow" FLOW_RELAY_API_KEYS
+  running_none "${API_KEY_REPO:-}" flow-relay-api-key.yml "the Flow relay API key workflow" FLOW_RELAY_API_KEYS || s=$?
+  if [ "$s" = 2 ]; then
+    echo "not forcing: until .github/workflows/flow-relay-api-key.yml is on ${API_KEY_REPO:-the API key repository}'s main (GitHub answers 404 for it before then), a rollback that needs forcing turns the route off instead"
+  fi
+  [ "$s" = 0 ]
 }
 
 # roll_back NAME VERSION [SECRET...]: deploy VERSION at 100%.
