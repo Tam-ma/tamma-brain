@@ -241,7 +241,20 @@ jobs:
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            deploy/docker-compose.cells.yml deploy/hetzner/paused-runs.sh "${TARGET}:/opt/tamma-brain/deploy/"
+            deploy/docker-compose.cells.yml "${TARGET}:/opt/tamma-brain/deploy/docker-compose.cells.yml"
+          # The paused-run count (a diagnostic) is copied on its own: if this
+          # fails the deploy goes on, and the host says the count is unknown.
+          PAUSED_RUNS_UPLOADED=""
+          if scp -P "$SSH_PORT" \
+            -i "$SSH_DIR/id" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            deploy/hetzner/paused-runs.sh "${TARGET}:/opt/tamma-brain/deploy/paused-runs.sh"; then
+            PAUSED_RUNS_UPLOADED=1
+          else
+            echo "::warning::Could not upload paused-runs.sh; the deploy goes on without the paused-run count."
+          fi
 
           # 30-day log retention on the host (journald, Docker logs, wtmp/btmp,
           # daily cleanup timer). Idempotent; re-applied on every deploy. Needs
@@ -365,7 +378,7 @@ jobs:
 
           # Pull, roll out, and verify /readyz locally over loopback.
           DEPLOY_STATUS=0
-          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
+          ssh "${SSH_OPTS[@]}" "$TARGET" "USE_TUNNEL='$USE_TUNNEL' CELLS='$CELLS' PAUSED_RUNS_UPLOADED='$PAUSED_RUNS_UPLOADED' bash -s" <<'REMOTE_DEPLOY' || DEPLOY_STATUS=$?
           set -euo pipefail
           cd /opt/tamma-brain/deploy
           rm -f cell-health.tsv
@@ -471,8 +484,13 @@ jobs:
 
           # How many runs each pool holds as its cells are about to be
           # recreated: counts only, "unknown" when a database cannot be read.
-          # Never stops the deploy (deploy/hetzner/paused-runs.sh).
-          bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true
+          # Never stops the deploy (deploy/hetzner/paused-runs.sh). A copy left
+          # by an earlier deploy is not run.
+          if [ "$PAUSED_RUNS_UPLOADED" = 1 ]; then
+            bash paused-runs.sh docker-compose.cells.yml desktop saas </dev/null || true
+          else
+            echo "paused runs: unknown (script not uploaded)"
+          fi
 
           # A cell that reads the store is unhealthy until it has flows. If its
           # first read fails it asks again every minute, so keep waiting.
