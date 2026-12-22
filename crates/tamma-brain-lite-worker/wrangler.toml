@@ -16,6 +16,10 @@ name = "tamma-brain-lite"
 main = "build/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = false
+# The flow-store relay alone is routed to this Worker directly. It is more
+# specific than the router's brain.tamma.dev/*, so it wins, and a Lite rollback
+# (which deletes only the router's route) never cuts the Elsa cells off.
+routes = [{ pattern = "brain.tamma.dev/v1/lite/flow-store/*", zone_name = "tamma.dev" }]
 
 [build]
 command = "worker-build --release"
@@ -64,6 +68,8 @@ DAILY_RUN_STARTS = "0" # 0 = no daily cap (owner decision)
 [env.staging]
 name = "tamma-brain-lite-staging"
 workers_dev = true
+# Not inherited: the relay route is production's alone.
+routes = []
 
 [[env.staging.durable_objects.bindings]]
 name = "SEATS"

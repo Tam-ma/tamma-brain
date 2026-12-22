@@ -136,7 +136,7 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `lite/workflows/start`, `lite/devices/register` | Lite, whatever the tier: the caller chose Lite. The DPoP proof binds the path, so the choice is signed. No fallback: if Lite is down the caller gets `503 CELL.UNAVAILABLE` |
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
-| `/v1/lite/flow-store/*` (the flow-store relay, any method) | Lite alone; every status Lite gives is passed through. A query is refused with `400` by the router. If Lite is unreachable: `503 CELL.UNAVAILABLE` |
+| `/v1/lite/flow-store/*` (the flow-store relay) | Not through the router: the Lite Worker has its own, more specific route for it (`wrangler.toml`), so a Lite rollback, which deletes only the router's route, never cuts the cells off. Were the router to see one: Lite alone, every status passed through, a query refused with `400`, `503` if Lite is unreachable |
 | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
 | anything else | Hetzner, untouched |
 
@@ -278,7 +278,8 @@ Full gateway.
 
 **The brain flow store relay.** Elsa cells read the brain flow store (bucket
 `tamma-flows-brain`, binding `BRAIN_FLOWS`, production only) through
-`GET https://brain.tamma.dev/v1/lite/flow-store/<channel>/<key>`. It is read-only: one
+`GET https://brain.tamma.dev/v1/lite/flow-store/<channel>/<key>` (a route of the Lite
+Worker itself, not the router's). It is read-only: one
 object per request, from a channel in `BRAIN_FLOW_CHANNELS` (default `production`), never a
 listing. The Worker does not check the object: the cells check the index's signature
 and every file's hash themselves.

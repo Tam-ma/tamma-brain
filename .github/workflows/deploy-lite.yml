@@ -431,7 +431,14 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: $WRANGLER deploy
+        run: |
+          set -euo pipefail
+          $WRANGLER deploy
+          # The last deploy of the run must keep the relay's keys too.
+          if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
+            $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
+              || { echo "::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy to set it again"; exit 1; }
+          fi
 
       - name: Route off
         if: >-

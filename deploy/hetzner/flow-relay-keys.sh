@@ -12,7 +12,9 @@
 # printed, never passed in argv, and reaches the hooks on stdin only.
 #
 # Hooks (executables; each reads its input on stdin):
-#   RELAY_READ_STATE    prints the saved state (nothing if there is none)
+#   RELAY_READ_STATE    prints the saved state: nothing only on a first
+#                       deploy; fails if the state cannot be read, or is
+#                       missing while the cells already hold a relay key
 #   RELAY_SAVE_STATE    saves the state it reads
 #   RELAY_SET_WORKER    sets the Worker's FLOW_RELAY_KEYS to what it reads
 #   RELAY_PROBE         exits 0 if a read signed with the `<kid>:<key>` it
@@ -45,9 +47,9 @@ state_get() {
   local v
   v="$(sed -n "s/^$1=//p" <<<"$2" | head -1)"
   if [ -n "$v" ] && [[ ! "$v" =~ $KEY_RE ]]; then
-    # Never echo it: it may be a key.
-    echo "::warning::The saved relay state's $1 key is malformed; it is replaced." >&2
-    v=""
+    # Never echo it: it may be a key. Never replace it either: cells may hold
+    # it, and a new key alone would lock them out. Fix the file by hand.
+    bad "The saved relay state's $1 key is malformed; nothing was changed."
   fi
   printf '%s' "$v"
 }
@@ -70,6 +72,9 @@ prepare)
   state="$("$RELAY_READ_STATE" </dev/null)" || bad "Could not read the saved relay state."
   current="$(state_get current "$state")"
   pending="$(state_get pending "$state")"
+  if [ -n "$state" ] && [ -z "$current$pending" ]; then
+    bad "The saved relay state has no key; nothing was changed."
+  fi
   if [ "$pending" = "$current" ]; then pending=""; fi
   if [ -z "$pending" ] && { [ -z "$current" ] || [ "${ROTATE:-}" = 1 ]; }; then
     pending="$(new_key)"

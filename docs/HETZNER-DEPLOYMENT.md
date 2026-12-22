@@ -90,6 +90,8 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 - **First deploy.** The deploy makes a key, sets it on the Worker, and reads the index through the relay with it.
 - **Rotation.** Run the deploy with `rotate_flow_relay_key: true`. The new key is saved as pending on the server first, and the Worker then accepts both keys. The deploy probes the relay with the new key, gives it to the cells, and waits until every cell is healthy. Only then does the new key become current and the old one leave the Worker.
 - **A deploy that fails part-way** leaves the pending key in place, and the Worker still accepts both keys, so a cell holding either one is served. The next deploy takes the pending key up again, rotation asked or not. If the relay refuses the new key, the cells keep the current one.
+- **A state file that cannot be read, is malformed, or is missing while the cells hold a key** stops the deploy before anything changes. A fresh key alone would lock the cells out. Fix the file by hand from the cells' `.env`.
+- **While both pools run `sha-65fa001`**, none of this can hold a deploy up. A failure in the key step, the Worker secret or the probe is a warning, so a rollback to the built-in image never waits on Cloudflare.
 
 `scripts/test-flow-relay-keys.sh` fails a rotation at every step in turn and checks both rules.
 

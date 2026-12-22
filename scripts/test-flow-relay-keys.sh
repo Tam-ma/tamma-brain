@@ -31,9 +31,10 @@ EOF
 hook read_state 'cat "$W/state" 2>/dev/null || true'
 hook save_state 'cat > "$W/state"'
 hook set_worker 'cat > "$W/worker"
-if [ -s "$W/cell" ] && ! tr "," "\n" < "$W/worker" | grep -qxF "$(cat "$W/cell")"; then
-  echo "cells locked out" >> "$W/violations"
-fi'
+for c in "$W"/cell-*; do
+  [ -s "$c" ] || continue
+  tr "," "\n" < "$W/worker" | grep -qxF "$(cat "$c")" || echo "cells locked out" >> "$W/violations"
+done'
 hook probe 'k="$(cat)"
 [ -z "${RELAY_DOWN:-}" ] || exit 1
 [ -z "${REFUSE:-}" ] || [ "${k%%:*}" != "$REFUSE" ] || exit 1
@@ -48,13 +49,18 @@ deploy() {
   local out="$WORLD/out"
   bash "$script" prepare "$out" 2>>"$WORLD/err" || return 1
   grep -q '^RELAY_PROBED=1$' "$out" || return 1
-  echo roll >> "$WORLD/calls"
-  if [ "${FAIL_AT:-}" = "roll:1" ]; then return 1; fi
-  sed -n 's/^FLOW_RELAY_KEY_ID=//p' "$out" > "$WORLD/kid"
-  printf '%s:%s' "$(cat "$WORLD/kid")" "$(sed -n 's/^FLOW_RELAY_KEY=//p' "$out")" > "$WORLD/cell"
-  if ! tr "," "\n" < "$WORLD/worker" | grep -qxF "$(cat "$WORLD/cell")"; then
-    echo "cells rolled to a key the Worker refuses" >> "$WORLD/violations"
-  fi
+  # Two cells, rolled one at a time: a failure between them leaves the cells
+  # on different keys.
+  local key n
+  key="$(sed -n 's/^FLOW_RELAY_KEY_ID=//p' "$out"):$(sed -n 's/^FLOW_RELAY_KEY=//p' "$out")"
+  for n in 1 2; do
+    echo "roll" >> "$WORLD/calls"
+    if [ "${FAIL_AT:-}" = "roll:$n" ]; then return 1; fi
+    printf '%s' "$key" > "$WORLD/cell-$n"
+    if ! tr "," "\n" < "$WORLD/worker" | grep -qxF "$key"; then
+      echo "cells rolled to a key the Worker refuses" >> "$WORLD/violations"
+    fi
+  done
   bash "$script" finish "$out" 2>>"$WORLD/err" || return 1
 }
 new_world() {
@@ -65,7 +71,7 @@ settled() { # the state has one current key, the Worker only it, the cells it
   [ -n "$cur" ] || fail "$1: no current key"
   ! grep -q '^pending=.' "$WORLD/state" || fail "$1: a key is still pending"
   [ "$(cat "$WORLD/worker")" = "$cur" ] || fail "$1: the Worker has $(tr -cd ',' < "$WORLD/worker" | wc -c | tr -d ' ') extra keys"
-  [ "$(cat "$WORLD/cell")" = "$cur" ] || fail "$1: the cells do not hold the current key"
+  [ "$(cat "$WORLD/cell-1")" = "$cur" ] && [ "$(cat "$WORLD/cell-2")" = "$cur" ] || fail "$1: the cells do not hold the current key"
   [ ! -s "$WORLD/violations" ] || fail "$1: $(sort -u "$WORLD/violations" | tr '\n' ';')"
   # No key ever reaches stderr.
   if grep -qE '[A-Za-z0-9_-]{43}' "$WORLD/err"; then fail "$1: a key in the log"; fi
@@ -73,14 +79,14 @@ settled() { # the state has one current key, the Worker only it, the cells it
 
 # First deploy makes a key; later ones keep it.
 new_world first; deploy || fail "first deploy"; settled "first deploy"
-first="$(cat "$WORLD/cell")"
+first="$(cat "$WORLD/cell-1")"
 [[ "$first" =~ ^r-[0-9]{8}-[0-9]{6}-[0-9a-f]{4}:[A-Za-z0-9_-]{43}$ ]] || fail "the key's form"
 deploy || fail "second deploy"; settled "second deploy"
-[ "$(cat "$WORLD/cell")" = "$first" ] || fail "a plain deploy changed the key"
+[ "$(cat "$WORLD/cell-1")" = "$first" ] || fail "a plain deploy changed the key"
 
 # A rotation that succeeds.
 ROTATE=1 deploy || fail "rotation"; settled "rotation"
-[ "$(cat "$WORLD/cell")" != "$first" ] || fail "the rotation kept the old key"
+[ "$(cat "$WORLD/cell-1")" != "$first" ] || fail "the rotation kept the old key"
 
 # Count a rotation's steps, then fail at each one in turn.
 new_world count; deploy; : > "$WORLD/calls"; ROTATE=1 deploy
@@ -89,7 +95,7 @@ while IFS= read -r s; do steps+=("$s"); done < <(awk '{ print $0 ":" ++n[$0] }' 
 [ "${#steps[@]}" -ge 6 ] || fail "a rotation has only ${#steps[@]} steps"
 for step in "${steps[@]}"; do
   new_world "fail-${step/:/-}"; deploy; settled "before failing at $step"
-  before="$(cat "$WORLD/cell")"; : > "$WORLD/calls"
+  before="$(cat "$WORLD/cell-1")"; : > "$WORLD/calls"
   # Some failures are survived (a refused probe leaves the cells on the
   # current key); either way the cells must stay readable.
   ROTATE=1 FAIL_AT="$step" deploy || true
@@ -99,33 +105,44 @@ for step in "${steps[@]}"; do
   deploy || fail "the deploy after a failed $step"
   settled "the deploy after a failed $step"
   if [ -n "$pending" ]; then
-    [ "$(cat "$WORLD/cell")" = "$pending" ] || fail "the deploy after a failed $step did not reuse the pending key"
+    [ "$(cat "$WORLD/cell-1")" = "$pending" ] || fail "the deploy after a failed $step did not reuse the pending key"
   fi
-  [ "$(cat "$WORLD/cell")" != "$before" ] || [ -z "$pending" ] || fail "failed at $step: rotation lost"
+  [ "$(cat "$WORLD/cell-1")" != "$before" ] || [ -z "$pending" ] || fail "failed at $step: rotation lost"
 done
 
 # The relay down: nothing moves, the next deploy picks up.
-new_world down; deploy; before="$(cat "$WORLD/cell")"
+new_world down; deploy; before="$(cat "$WORLD/cell-1")"
 if ROTATE=1 RELAY_DOWN=1 deploy; then fail "deployed relay pools with the relay down"; fi
-[ "$(cat "$WORLD/cell")" = "$before" ] || fail "the cells moved with the relay down"
+[ "$(cat "$WORLD/cell-1")" = "$before" ] || fail "the cells moved with the relay down"
 deploy || fail "the deploy after the relay was down"; settled "after the relay was down"
-[ "$(cat "$WORLD/cell")" != "$before" ] || fail "the rotation was lost while the relay was down"
+[ "$(cat "$WORLD/cell-1")" != "$before" ] || fail "the rotation was lost while the relay was down"
 
 # The relay up but not taking the new key: the cells keep the current one.
-new_world refuse; deploy; before="$(cat "$WORLD/cell")"
+new_world refuse; deploy; before="$(cat "$WORLD/cell-1")"
 ROTATE=1 FAIL_AT=roll:1 deploy || true
 pending="$(sed -n 's/^pending=//p' "$WORLD/state")"; [ -n "$pending" ] || fail "no pending key"
 REFUSE="${pending%%:*}" deploy || fail "a deploy while the relay refuses the new key"
-[ "$(cat "$WORLD/cell")" = "$before" ] || fail "the cells moved to a key the relay refuses"
+[ "$(cat "$WORLD/cell-1")" = "$before" ] || fail "the cells moved to a key the relay refuses"
 grep -q "^pending=$pending$" "$WORLD/state" || fail "the refused pending key was dropped"
 tr "," "\n" < "$WORLD/worker" | grep -qxF "$pending" || fail "the Worker dropped the pending key"
 deploy || fail "the deploy after the refusal"; settled "after the refusal"
-[ "$(cat "$WORLD/cell")" = "$pending" ] || fail "the pending key was not reused"
+[ "$(cat "$WORLD/cell-1")" = "$pending" ] || fail "the pending key was not reused"
 
-# A malformed saved key is replaced, and not shown.
-new_world bad; printf 'current=r-x:%s\n' "$(printf 'k%.0s' $(seq 42))" > "$WORLD/state"
-deploy || fail "a malformed saved key"; settled "a malformed saved key"
-if grep -q 'kkkkkkkk' "$WORLD/err"; then fail "the malformed key was shown"; fi
+# A malformed or empty saved state stops the deploy and changes nothing:
+# the cells may hold a key, and a new one alone would lock them out.
+for bad in "current=r-x:$(printf 'k%.0s' $(seq 42))" "junk"; do
+  new_world bad; deploy; good="$(cat "$WORLD/cell-1")"
+  printf '%s\n' "$bad" > "$WORLD/state"; cp "$WORLD/worker" "$WORLD/worker.before"
+  if deploy; then fail "deployed over a bad saved state"; fi
+  [ "$(cat "$WORLD/state")" = "$bad" ] || fail "the bad saved state was rewritten"
+  cmp -s "$WORLD/worker" "$WORLD/worker.before" || fail "the Worker changed over a bad saved state"
+  [ "$(cat "$WORLD/cell-1")" = "$good" ] || fail "the cells changed over a bad saved state"
+  if grep -q 'kkkkkkkk' "$WORLD/err"; then fail "the malformed key was shown"; fi
+done
+# A state that cannot be read stops the deploy before anything is changed.
+new_world unread; deploy; cp "$WORLD/worker" "$WORLD/worker.before"; : > "$WORLD/calls"
+if FAIL_AT=read_state:1 deploy; then fail "deployed without reading the state"; fi
+cmp -s "$WORLD/worker" "$WORLD/worker.before" || fail "the Worker changed without the state"
 
 # Hooks that are not set.
 if env -u RELAY_PROBE bash "$script" prepare "$work/x" 2>/dev/null; then fail "ran without a probe hook"; fi

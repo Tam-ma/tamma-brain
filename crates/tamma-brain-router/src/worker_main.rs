@@ -92,9 +92,11 @@ async fn to_hetzner(
         .await
 }
 
+/// An answer the router makes itself: an error or a retry, never cached.
 fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response> {
     let h = Headers::new();
     h.set("content-type", "application/json")?;
+    h.set("cache-control", "no-store")?;
     if let Some(s) = retry_after_s {
         h.set("retry-after", s)?;
     }
