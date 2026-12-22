@@ -599,7 +599,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 }
                 if a(4)?.as_slice() == b"1" {
                     let seq = num(3)?;
-                    let cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    let mut cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    if let Some(p) = db.get_str(k(2)?)?.filter(|p| p.len() >= 5) {
+                        cur = cur.max(i64::from(u32::from_le_bytes([p[1], p[2], p[3], p[4]])));
+                    }
                     if cur >= seq {
                         return Ok(Reply::Array(vec![Reply::Int(2)]));
                     }

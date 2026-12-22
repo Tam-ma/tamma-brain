@@ -331,21 +331,13 @@ impl IdempotencyStore for RedisIdempotencyStore {
         }
     }
 
-    fn high_water(&self, scope: &[u8; 16], _now_ms: u64) -> Option<u32> {
-        let rk = self.shared.keys.hwm(scope);
-        match self
-            .shared
-            .pool
-            .with_conn(|c| redis::cmd("GET").arg(&rk).query::<Option<String>>(c))
-        {
-            Ok(None) => None,
-            // An unparsable mark is treated like an outage: everything stale.
-            Ok(Some(s)) => Some(s.parse().unwrap_or(u32::MAX)),
-            Err(e) => {
-                log_err("idempotency.high_water", &e);
-                Some(u32::MAX)
-            }
-        }
+    fn high_water(&self, scope: &[u8; 16], now_ms: u64) -> Result<Option<u32>, StoreUnavailable> {
+        // The mark, never below the step a kept position follows (as the
+        // claim script reads it). An unreadable store is not a stale step.
+        let mark = self.run_mark(scope, now_ms)?;
+        Ok(mark
+            .high_water
+            .max(mark.position.as_ref().map(|p| p.answered)))
     }
 
     fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {

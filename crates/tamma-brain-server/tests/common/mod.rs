@@ -627,6 +627,7 @@ pub fn failing() -> Value {
 }
 
 /// Cursor of an in-progress run as seen by a client.
+#[derive(Clone)]
 pub struct Cursor {
     pub run_token: Value,
     pub step_seq: u64,

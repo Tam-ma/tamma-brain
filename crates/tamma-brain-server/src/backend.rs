@@ -2521,6 +2521,10 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        let held = (
+            cursor.elsa_instance_id.clone(),
+            cursor.bookmark_token.clone(),
+        );
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -2550,8 +2554,21 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await?;
+        // A resume the cell answers with the step it was at, under the same
+        // bookmark (`Execute`, or a `sub_flow` parent's spawn), re-emits that
+        // step: the token stays at its step, on its chain, and the route
+        // claims nothing. A receipt for that step can still answer it.
+        let reemitted = req.resume_state.is_some()
+            && (resp.elsa_instance_id.as_str(), resp.bookmark_token.as_str())
+                == (held.0.as_str(), held.1.as_str())
+            && matches!(
+                resp.decision,
+                InternalCellDecision::Execute(_) | InternalCellDecision::SpawnSubWorkflows { .. }
+            );
         let mut next = claims;
-        next.step_seq = next_step_seq;
+        if !reemitted {
+            next.step_seq = next_step_seq;
+        }
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)

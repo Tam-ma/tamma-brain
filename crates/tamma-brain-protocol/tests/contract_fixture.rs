@@ -731,12 +731,28 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
             "{what}"
         );
     }
-    // A call that is `null`, or has no id or status, is not well formed
-    // (the cell's `AreWellFormed`); one that is not an object it cannot read.
+    // A call that is `null`, or names its id or status as `null`, is not
+    // well formed (the cell's `AreWellFormed`). One without an id or status
+    // the cell cannot read at all (both are required when it reads the body,
+    // `invalid_body`), nor one that is not an object: the gateway's generic
+    // invalid-body answer, not `invalid_calls`.
     for (call, code) in [
         (Value::Null, "invalid_calls"),
-        (serde_json::json!({"id": "call-1"}), "invalid_calls"),
-        (serde_json::json!({"status": "done"}), "invalid_calls"),
+        (
+            serde_json::json!({"id": "call-1", "status": null}),
+            "invalid_calls",
+        ),
+        (
+            serde_json::json!({"id": null, "status": "done"}),
+            "invalid_calls",
+        ),
+        (
+            serde_json::json!({"id": null, "status": null}),
+            "invalid_calls",
+        ),
+        (serde_json::json!({"id": "call-1"}), ""),
+        (serde_json::json!({"status": "done"}), ""),
+        (serde_json::json!({}), ""),
         (Value::from("call-1"), ""),
     ] {
         let mut bad = with_calls.clone();

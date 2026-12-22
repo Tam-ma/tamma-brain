@@ -19,6 +19,17 @@ use crate::retention::{Retention, ERASE_AT_KEY};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageError;
 
+/// How an atomic step claim ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The mark advanced and the answer is cached, together.
+    Claimed,
+    /// The mark is already at or past the step: another answer won it.
+    Conflict,
+    /// Storage failed: nothing is known to be written (retry later).
+    Failed,
+}
+
 /// A cached idempotent response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdemRow {
@@ -51,16 +62,18 @@ pub trait SeatStorage: Send + Sync + 'static {
     fn replay_insert(&self, id: [u8; 32], expires_at_ms: u64, now_ms: u64) -> bool;
 
     // Idempotency and high-water marks.
-    fn idem_get(&self, key: &str) -> Option<IdemRow>;
+    /// `Err` when the read failed (not a miss).
+    fn idem_get(&self, key: &str) -> Result<Option<IdemRow>, StorageError>;
     /// `false` if the row could not be written.
     fn idem_put(&self, key: &str, row: IdemRow) -> bool;
-    fn hwm_get(&self, scope: &str) -> Option<u32>;
+    /// `Err` when the read failed (not a stale step).
+    fn hwm_get(&self, scope: &str) -> Result<Option<u32>, StorageError>;
     /// `false` if the mark could not be written.
     fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool;
     /// Atomically verify `hwm(scope) < step_seq`, advance `hwm(scope)` to
-    /// `max(current, target_hwm)`, and cache `row` under `key`. Returns `true`
-    /// iff both writes succeeded together; on any conflict or storage error
-    /// neither `hwm` nor `idem` is modified.
+    /// `max(current, target_hwm)`, and cache `row` under `key`. On a
+    /// conflict or a storage failure neither `hwm` nor `idem` is modified;
+    /// the two are told apart.
     fn idem_claim_step(
         &self,
         key: &str,
@@ -68,7 +81,7 @@ pub trait SeatStorage: Send + Sync + 'static {
         scope: &str,
         step_seq: u32,
         target_hwm: u32,
-    ) -> bool;
+    ) -> Claim;
 
     /// Append a run event, assigning the next `seq` (1-based). Events past
     /// `MAX_RUN_EVENTS` for a run are dropped (`None`). The first event of a
@@ -216,8 +229,8 @@ impl SeatStorage for MemSeatStorage {
             }
         })
     }
-    fn idem_get(&self, key: &str) -> Option<IdemRow> {
-        self.with(|m| m.idem.get(key).cloned())
+    fn idem_get(&self, key: &str) -> Result<Option<IdemRow>, StorageError> {
+        Ok(self.with(|m| m.idem.get(key).cloned()))
     }
     fn idem_put(&self, key: &str, row: IdemRow) -> bool {
         self.with(|m| {
@@ -225,8 +238,8 @@ impl SeatStorage for MemSeatStorage {
         });
         true
     }
-    fn hwm_get(&self, scope: &str) -> Option<u32> {
-        self.with(|m| m.hwm.get(scope).map(|h| h.0))
+    fn hwm_get(&self, scope: &str) -> Result<Option<u32>, StorageError> {
+        Ok(self.with(|m| m.hwm.get(scope).map(|h| h.0)))
     }
     fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool {
         self.with(|m| {
@@ -243,10 +256,10 @@ impl SeatStorage for MemSeatStorage {
         scope: &str,
         step_seq: u32,
         target_hwm: u32,
-    ) -> bool {
+    ) -> Claim {
         self.with(|m| {
             if m.hwm.get(scope).is_some_and(|h| h.0 >= step_seq) {
-                return false;
+                return Claim::Conflict;
             }
             let now_ms = row.stored_at_ms;
             let h = m
@@ -256,7 +269,7 @@ impl SeatStorage for MemSeatStorage {
             h.0 = h.0.max(target_hwm);
             h.1 = now_ms;
             m.idem.insert(key.to_string(), row);
-            true
+            Claim::Claimed
         })
     }
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {
