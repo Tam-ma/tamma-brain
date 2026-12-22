@@ -92,28 +92,30 @@ async fn topology_keys(
     redis: Option<tamma_brain_redis::RedisStores>,
     with_saas_key: bool,
 ) -> Topology {
-    topology_replica(
+    topology_opts(
         desktop_ids,
         saas_ids,
         gateway_desktop_material,
-        cells,
-        redis,
         with_saas_key,
-        None,
+        Options {
+            cells,
+            redis,
+            ..Options::default()
+        },
     )
     .await
 }
 
-/// [`topology_keys`] with the gateway's keys from `replica`.
-async fn topology_replica(
+/// [`topology_keys`] on top of `base` (its keys, stores and cell
+/// directory); the cells and their settings are added here.
+async fn topology_opts(
     desktop_ids: &[&str],
     saas_ids: &[&str],
     gateway_desktop_material: Option<Vec<u8>>,
-    cells: Arc<CellDirectory>,
-    redis: Option<tamma_brain_redis::RedisStores>,
     with_saas_key: bool,
-    replica: Option<ReplicaIdentity>,
+    base: Options,
 ) -> Topology {
+    let cells = base.cells.clone();
     let (_, desktop_material) = CellServiceKey::generate();
     let (_, saas_material) = CellServiceKey::generate();
     let mut desktop = Vec::new();
@@ -149,10 +151,7 @@ async fn topology_replica(
     };
     let h = Harness::with(Options {
         cell_settings: Some(settings),
-        cells: cells.clone(),
-        redis,
-        replica,
-        ..Options::default()
+        ..base
     });
     for m in desktop.iter().chain(saas.iter()) {
         m.set_clock(h.clock());
@@ -5626,6 +5625,10 @@ async fn output_and_hash_reach_the_client_within_bounds() {
         output(&|o| o["rules"][0]["if"] = json!({"in": ["verdict", []]})),
         output(&|o| o["rules"][0]["if"] = json!({"in": ["verdict", ["other"]]})),
         output(&|o| o["rules"][0]["if"] = json!({"in": ["met", [1]]})),
+        // A rule's result is the step's: one of `result_from`'s enum, or
+        // `failed`.
+        output(&|o| o["rules"][0]["result"] = json!("other")),
+        ("hash", json!({"match": "draft"})),
         ("hash", json!({"lock": "draft", "match": "draft"})),
         ("hash", json!({})),
         ("hash", json!({"lock": "draft", "sha256": "ab".repeat(32)})),
@@ -5858,47 +5861,80 @@ async fn receipt_report_and_hashes_reach_the_cell_unchanged() {
     assert_eq!(t.desktop[0].hits_on(PATH_EVALUATE).len(), before);
 }
 
-/// Tamma #798's re-ask after the child has advanced: the cell names the
-/// child at its newest step, but a child token the gateway would mint for
-/// it now starts its count again, and the child's own token already went
-/// past that. So the child is left out of `children` and named only in
-/// `child_states`: the client keeps the token it holds for it, which still
-/// works, and its completion counts at fan-in.
-#[tokio::test]
-async fn a_reask_after_the_child_advanced_keeps_the_childs_own_token() {
+/// Drives `subflow-parent` to its spawn and its child one step on, staying
+/// at a step: the parent's cursor, the child's id and the child's cursor
+/// after that step.
+async fn child_one_step_on(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Cursor) {
     let f = contract_fixture();
-    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
-    let owner =
-        t.h.client_on("tenant-ad", "seat-ad", CellPool::Desktop)
-            .await;
     let start = owner.start_v2("subflow-parent").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut parent = Cursor::from_start(&start);
-    let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let (kind, spawn) = parent.step(owner, receipt(&["plan"])).await;
     assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
     let (child_id, mut child) = child_of(&spawn);
-    // The child takes one step and stays at a step.
     let mut again_red = f["steps"][1].clone();
     again_red["stage_id"] = json!("red");
     t.desktop[0].next_step_with(InternalCellDecision::Execute(
         serde_json::from_value(again_red).expect("step"),
     ));
-    let (kind, moved) = child.step(&owner, receipt(&["test_report"])).await;
+    let (kind, moved) = child.step(owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "execute", "{}", moved.body);
+    (parent, child_id, child)
+}
 
-    let again = owner
+/// Re-asks `parent` (respond with `resume_state`).
+async fn reask(owner: &Client<'_>, parent: &Cursor) -> Resp {
+    owner
         .respond(json!({"run_token": parent.run_token, "resume_state": "suspended"}))
-        .await;
+        .await
+}
+
+/// Tamma #798's re-ask after the child has advanced: the gateway mints the
+/// child's token at the child's own position (the step after its
+/// high-water mark, its receipt chain and its count), kept with the mark,
+/// and the cell's current step. That token works, and the child's
+/// completion counts at fan-in.
+#[tokio::test]
+async fn a_reask_after_the_child_advanced_mints_its_token_where_it_is() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ad", "seat-ad", CellPool::Desktop)
+            .await;
+    let (mut parent, child_id, held) = child_one_step_on(&t, &owner).await;
+    let again = reask(&owner, &parent).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     let body = &again.body["decision"]["body"];
-    assert_eq!(body["children"], json!([]), "{}", again.body);
     assert_eq!(
-        body["child_states"],
-        json!([{"child_run_id": child_id, "state": "running"}])
+        body["children"][0]["child_run_id"], child_id,
+        "{}",
+        again.body
+    );
+    let (_, mut minted) = child_of(&again);
+    assert_eq!(minted.step_seq, held.step_seq, "{}", again.body);
+    let tokens = t.h.state.engine.tokens();
+    let open = |v: &Value| {
+        tokens
+            .open_unchecked_expiry(v.as_str().expect("token"))
+            .expect("token")
+    };
+    let (m, h) = (open(&minted.run_token), open(&held.run_token));
+    assert_eq!(
+        (
+            m.step_seq,
+            m.prev_receipt_hash,
+            m.total_steps,
+            m.run_started_ms
+        ),
+        (
+            h.step_seq,
+            h.prev_receipt_hash,
+            h.total_steps,
+            h.run_started_ms
+        )
     );
     parent.apply(&again);
 
-    // The token the client holds goes on, and counts at fan-in.
-    let (kind, done) = child.step(&owner, receipt(&["test_report"])).await;
+    let (kind, done) = minted.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
     let joined = fan_in(&owner, &parent, &child_id, &done.body["run_token"]).await;
     assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
@@ -5907,6 +5943,181 @@ async fn a_reask_after_the_child_advanced_keeps_the_childs_own_token() {
         "{}",
         joined.body
     );
+}
+
+/// The answer to a child's step is lost, and its replay has expired while
+/// its high-water mark has not: the old token is stale for good. A re-ask
+/// of the parent gives a token where the child is, and the run goes on.
+#[tokio::test]
+async fn a_lost_answer_is_recovered_by_a_reask() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-la", "seat-la", CellPool::Desktop)
+            .await;
+    let f = contract_fixture();
+    let start = owner.start_v2("subflow-parent").await;
+    let mut parent = Cursor::from_start(&start);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let (child_id, child) = child_of(&spawn);
+    let mut again_red = f["steps"][1].clone();
+    again_red["stage_id"] = json!("red");
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(
+        serde_json::from_value(again_red).expect("step"),
+    ));
+    // The answer never reaches the client.
+    let lost = owner
+        .next(
+            &child.run_token,
+            child.step_seq,
+            &child.stage,
+            receipt(&["test_report"]),
+        )
+        .await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.body);
+    // Past the replay window (15 minutes here), within the mark's.
+    t.h.advance(16 * 60_000);
+    let retried = owner
+        .next(
+            &child.run_token,
+            child.step_seq,
+            &child.stage,
+            receipt(&["test_report"]),
+        )
+        .await;
+    assert_eq!(retried.status, StatusCode::CONFLICT, "{}", retried.body);
+
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["decision"]["body"]["children"][0]["child_run_id"],
+        child_id
+    );
+    let (_, mut minted) = child_of(&again);
+    assert_eq!(minted.step_seq, child.step_seq + 1);
+    parent.apply(&again);
+    let (kind, done) = minted.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let joined = fan_in(&owner, &parent, &child_id, &done.body["run_token"]).await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+}
+
+/// An idempotency store whose position reads can be made to fail, as Redis
+/// does when it cannot answer.
+struct FlakyPositions {
+    inner: tamma_brain_core::store::InMemoryIdempotencyStore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl tamma_brain_core::store::IdempotencyStore for FlakyPositions {
+    fn lookup(
+        &self,
+        key: &tamma_brain_core::store::IdemKey,
+        fingerprint: &[u8; 32],
+        now_ms: u64,
+    ) -> tamma_brain_core::store::IdemOutcome {
+        self.inner.lookup(key, fingerprint, now_ms)
+    }
+    fn store_at(
+        &self,
+        key: tamma_brain_core::store::IdemKey,
+        fingerprint: [u8; 32],
+        body: Arc<[u8]>,
+        position: Option<&tamma_brain_core::store::RunPosition>,
+        now_ms: u64,
+    ) -> tamma_brain_core::store::IdemOutcome {
+        self.inner
+            .store_at(key, fingerprint, body, position, now_ms)
+    }
+    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
+        self.inner.high_water(scope)
+    }
+    fn run_mark(
+        &self,
+        scope: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<tamma_brain_core::store::RunMark, tamma_brain_core::store::StoreUnavailable> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(tamma_brain_core::store::StoreUnavailable);
+        }
+        self.inner.run_mark(scope, now_ms)
+    }
+    fn purge_expired(&self, now_ms: u64) -> usize {
+        self.inner.purge_expired(now_ms)
+    }
+}
+
+/// When the store cannot say where a child is, a spawn never answers
+/// without its token: a new spawn needs no position and gets its tokens; a
+/// re-ask of a child the parent already waits for is `503` (retry later),
+/// and goes through once the store answers again.
+#[tokio::test]
+async fn a_store_failure_never_answers_a_spawn_without_its_token() {
+    let store = Arc::new(FlakyPositions {
+        inner: tamma_brain_core::store::InMemoryIdempotencyStore::new(15 * 60_000),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let t = topology_opts(
+        &["desktop-cell-1"],
+        &["saas-cell-1"],
+        None,
+        true,
+        Options {
+            idempotency: Some(store.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let owner =
+        t.h.client_on("tenant-sf", "seat-sf", CellPool::Desktop)
+            .await;
+    // A new spawn while the store fails: every child has its token.
+    let start = owner.start_v2("fanout-review").await;
+    let mut fanout = Cursor::from_start(&start);
+    let (kind, spawn) = fanout.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let kids = spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children");
+    assert_eq!(kids.len(), 2);
+    assert!(
+        kids.iter().all(|c| c["child_run_token"].is_string()),
+        "{}",
+        spawn.body
+    );
+
+    // A re-ask of a known child while the store fails: 503, no token.
+    store
+        .fail
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let (parent, child_id, _) = child_one_step_on(&t, &owner).await;
+    store.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let refused = reask(&owner, &parent).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["code"], "unavailable", "{}", refused.body);
+    assert!(
+        refused.body["retry_after_ms"].as_u64().is_some(),
+        "{}",
+        refused.body
+    );
+    assert!(refused.body.get("run_token").is_none(), "{}", refused.body);
+    // Asked again once the store answers: the token where the child is.
+    store
+        .fail
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(
+        again.body["decision"]["body"]["children"][0]["child_run_id"],
+        child_id
+    );
+    let (_, mut minted) = child_of(&again);
+    let (kind, done) = minted.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
 }
 
 /// A real rotation of the run-token key: a second replica seals with a new
@@ -5918,14 +6129,15 @@ async fn a_reask_after_the_child_advanced_keeps_the_childs_own_token() {
 async fn a_token_key_rotation_never_renames_a_child() {
     use tamma_brain_protocol::internal::InternalActiveRun;
     let id = ReplicaIdentity::generate();
-    let t = topology_replica(
+    let t = topology_opts(
         &["desktop-cell-1"],
         &["saas-cell-1"],
         None,
-        Arc::new(CellDirectory::default()),
-        None,
         true,
-        Some(id.clone()),
+        Options {
+            replica: Some(id.clone()),
+            ..Options::default()
+        },
     )
     .await;
     let owner =

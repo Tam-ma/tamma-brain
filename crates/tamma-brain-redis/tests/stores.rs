@@ -106,6 +106,58 @@ mod suite {
             IdemOutcome::Conflict
         );
         assert_eq!(b.idempotency.high_water(&scope), Some(1));
+        // A position is kept with the mark it follows, and read on B.
+        let pos_scope: [u8; 16] = rand::random();
+        let position = tamma_brain_core::store::RunPosition {
+            answered: 3,
+            step_seq: 4,
+            prev_receipt_hash: rand::random(),
+            total_steps: 3,
+            run_started_ms: 1_800_000_000_000,
+        };
+        assert_eq!(
+            b.idempotency.run_mark(&pos_scope, 0),
+            Ok(tamma_brain_core::store::RunMark::default())
+        );
+        assert_eq!(
+            a.idempotency.store_at(
+                k(pos_scope, 3, Op::NextStep),
+                fp,
+                body.clone(),
+                Some(&position),
+                0
+            ),
+            IdemOutcome::Miss
+        );
+        assert_eq!(
+            b.idempotency.run_mark(&pos_scope, 0),
+            Ok(tamma_brain_core::store::RunMark {
+                high_water: Some(3),
+                position: Some(position.clone()),
+            })
+        );
+        // A losing store leaves it.
+        let other = tamma_brain_core::store::RunPosition {
+            step_seq: 9,
+            ..position.clone()
+        };
+        assert_eq!(
+            b.idempotency.store_at(
+                k(pos_scope, 3, Op::NextStep),
+                other_fp,
+                body.clone(),
+                Some(&other),
+                0
+            ),
+            IdemOutcome::Conflict
+        );
+        assert_eq!(
+            a.idempotency
+                .run_mark(&pos_scope, 0)
+                .expect("mark")
+                .position,
+            Some(position)
+        );
         // Concurrent duplicate store on B returns A's bytes, not a second Miss.
         assert_eq!(
             b.idempotency

@@ -59,6 +59,8 @@ pub struct Options {
     pub replica: Option<ReplicaIdentity>,
     /// Shared Redis stores (replay, idempotency, devices) + `/readyz` probe.
     pub redis: Option<tamma_brain_redis::RedisStores>,
+    /// The idempotency store, when neither Redis nor the in-memory default.
+    pub idempotency: Option<Arc<dyn IdempotencyStore>>,
     /// GitHub App settings (unconfigured by default: its endpoints answer 503).
     pub github: tamma_brain_server::github::GitHubSettings,
     pub holds: Arc<tamma_brain_server::holds::FlowHolds>,
@@ -107,6 +109,7 @@ impl Default for Options {
             cells: Arc::new(CellDirectory::default()),
             replica: None,
             redis: None,
+            idempotency: None,
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
             holds: Arc::new(tamma_brain_server::holds::FlowHolds::off()),
             live_clock: false,
@@ -189,9 +192,10 @@ impl Harness {
             Some(r) => r.replay.clone(),
             None => Arc::new(ReplayCache::new(100_000)),
         };
-        let idempotency: Arc<dyn IdempotencyStore> = match &opts.redis {
-            Some(r) => r.idempotency.clone(),
-            None => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+        let idempotency: Arc<dyn IdempotencyStore> = match (&opts.idempotency, &opts.redis) {
+            (Some(i), _) => i.clone(),
+            (None, Some(r)) => r.idempotency.clone(),
+            (None, None) => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
         };
         let (cell_settings, pools) = match opts.cell_settings {
             Some(s) => (s, None),

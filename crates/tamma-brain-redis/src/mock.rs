@@ -599,6 +599,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         next_hwm.to_string().into_bytes(),
                         Some(num(5)? as u64),
                     );
+                    let position = a(7)?;
+                    if !position.is_empty() {
+                        db.set_str(k(2)?, position.clone(), Some(num(5)? as u64));
+                    }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
                 let mut v = a(0)?.clone();

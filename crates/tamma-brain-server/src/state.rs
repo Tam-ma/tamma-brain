@@ -126,7 +126,12 @@ impl AppState {
         // The engine's keys seal run tokens and watermark briefs. It has no flows.
         let registry = Arc::new(PlaybookRegistry::empty());
         let engine = Arc::new(Engine::new(registry, s.tokens, s.watermark));
-        let backend = ElsaCellBackend::new(engine.clone(), s.cells.clone(), s.cell_settings);
+        let backend = ElsaCellBackend::new(
+            engine.clone(),
+            s.cells.clone(),
+            s.cell_settings,
+            s.idempotency.clone(),
+        );
         let inner = Inner {
             engine,
             backend,

@@ -2978,3 +2978,42 @@ fn receipt_bounds_are_checked_on_every_path_with_the_cells_codes() {
         "{err:?}"
     );
 }
+
+/// An evaluation checks any receipt it is given, whatever its kind: an
+/// ambiguity evaluation does not read it, but it is still refused out of
+/// bounds, as on the other paths.
+#[test]
+fn every_evaluation_checks_a_receipt_it_is_given() {
+    use tamma_brain_protocol::{AutonomyLevel, EvaluateKind, StepReceiptItem, TargetStatus};
+    let e = engine();
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let mut r = ok(&[]);
+    r.items = Some(
+        (0..33)
+            .map(|n| StepReceiptItem {
+                id: format!("target-{n}"),
+                status: TargetStatus::Succeeded,
+                reason_code: None,
+            })
+            .collect(),
+    );
+    for kind in [
+        EvaluateKind::Ambiguity,
+        EvaluateKind::PlanCritique,
+        EvaluateKind::Gate,
+    ] {
+        let req = EvaluateRequest {
+            run_token: run.sealed.clone(),
+            kind,
+            autonomy: AutonomyLevel::Guided,
+            issue: None,
+            receipt: Some(r.clone()),
+        };
+        let err = e.evaluate(&claims, &req).expect_err("refused");
+        assert!(
+            matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
+            "{kind:?}: {err:?}"
+        );
+    }
+}
