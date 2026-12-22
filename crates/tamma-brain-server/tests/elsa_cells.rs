@@ -1222,17 +1222,15 @@ async fn real_cell_contract() {
 
     // A cell that reads its flows from a signed store (Tamma #809 and later) runs the
     // made-up flows of tests/cell-contract/flows from the run's own store (run.sh).
-    // Two things changed for the Desktop cycle there (Tamma #806, #807): a code task
-    // hands `implement` to `desktop-coding` children, so these runs say they are a
-    // `docs` task, which keeps the single `implement` step (and fan-out to
-    // `desktop-subtask`) they test; and a `sync` step comes after `verify`.
+    // Two things changed for the Desktop cycle (already in the live 65fa001 image):
+    // a code task hands `implement` to `desktop-coding` children, so these runs say
+    // they are a `docs` task, which keeps the single `implement` step (and fan-out
+    // to `desktop-subtask`) they test; and a `sync` step comes after `verify`.
     let store = var("CELL_CONTRACT_FLOW_STORE").is_ok_and(|v| v == "1");
     let task = |labels: &[&str]| {
         let mut i = issue();
         let mut l: Vec<&str> = labels.to_vec();
-        if store {
-            l.push("docs");
-        }
+        l.push("docs");
         i["labels"] = json!(l);
         i
     };
@@ -1414,15 +1412,12 @@ async fn real_cell_contract() {
     // 2.5. Strict v1 backward compatibility: a v1 client (omitting protocol_version)
     //      runs the Desktop cycle unchanged (plan -> implement -> verify -> review -> complete)
     //      and NEVER receives push / open_pull_request / merge or await_human.
-    let v1_start = if store {
-        c.post(
+    let v1_start = c
+        .post(
             "/v1/workflows/start",
             json!({"workflow_id": "desktop-issue-cycle", "issue": task(&["bug"])}),
         )
-        .await
-    } else {
-        c.start("desktop-issue-cycle").await
-    };
+        .await;
     assert_eq!(v1_start.status, StatusCode::OK, "{}", v1_start.body);
     assert_eq!(v1_start.body["protocol_version"], "v1");
     let mut v1_cur = Cursor::from_start(&v1_start);
