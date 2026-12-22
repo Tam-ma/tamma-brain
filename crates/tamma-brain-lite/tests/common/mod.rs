@@ -866,11 +866,15 @@ pub fn run_contract(t: &dyn Transport, k: &ClientKeys) -> Vec<&'static str> {
     done.push("seat isolation");
 
     // -- denied delivery ends not_delivered ----------------------------------
+    // A flow may offer one more delivery action after a denied push (a
+    // merge) or none; either way, every action denied ends not_delivered.
     let mut run = at_push(&b, k);
-    run.step(&b, action_receipt("push", "denied"));
-    assert_eq!(run.action.as_deref(), Some("merge"));
-    let (kind, r) = run.step(&b, action_receipt("merge", "denied"));
-    assert_eq!(kind, "complete");
+    let (mut kind, mut r) = run.step(&b, action_receipt("push", "denied"));
+    if kind == "execute" {
+        assert_eq!(run.action.as_deref(), Some("merge"), "{}", r.body);
+        (kind, r) = run.step(&b, action_receipt("merge", "denied"));
+    }
+    assert_eq!(kind, "complete", "{}", r.body);
     assert_eq!(r.body["decision"]["body"]["outcome"], "not_delivered");
     done.push("denied actions → not_delivered");
 
