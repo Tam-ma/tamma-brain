@@ -115,13 +115,18 @@ token: a child token is pinned to the child's cell and Elsa instance, so the cel
 child's `run_id` and instance. The cell checks that the caller's tenant and seat own the
 run (`404` otherwise) and answers with a terminal decision: `halt(cancelled)` when this
 call ended the run, or the run's earlier outcome (`complete`, `not_delivered`, `escalate`
-or `halt`) when it had already ended, so a repeat cancel is safe. Any other decision is an
-upstream error. A cancelled child ends `halted`; once the client submits that terminal
+or `halt`) when it had already ended. Any other decision is an upstream error. The gateway
+seals a terminal token (a fan-in proof) only for endings no client answer produces:
+`halt(cancelled)` (this cancel, an earlier one or the parent's), and the cell's own
+`halt(wait_expired)` and `halt(run_expired)` (its wait timer, the parked-run sweep, a parent
+past its deadline), those two only from the run's newest token. Every other ending
+(`complete`, `not_delivered`, `escalate` including `undo_failed`, any other `halt`, and route
+endings the bridge marks replayable) can come from a receipt or an answer that got its own
+proof, so the cancel answers `409 instance_finished` and seals nothing, whatever the store
+says yet. A cancelled child ends `halted`; once the client submits that terminal
 token at the parent's fan-in, the cell escalates `child_not_completed` instead of
-waiting. For an already-ended run the gateway seals the summary from the token it was
-sent, so `steps_executed` and `receipt_chain_hash` can lag the original completion; it
-does so only when nothing answered that token's step, and answers `409 instance_finished`
-otherwise (a receipt that ended the run already got its proof). Cancelling a parent cascades to its
+waiting. For a run the cell ended on its own, the gateway seals the summary from the token
+it was sent. Cancelling a parent cascades to its
 unfinished children, which also end `halted`. The
 gateway answers `409 instance_finished` without asking the cell when the token itself is
 already terminal, and also when an older cell answers `409`.
@@ -228,20 +233,22 @@ never leave the gateway.
   ending; a `sub_flow` spawn that was cut off (`SpawnRequest`) does advance on a resume, but
   its bookmark is never put in an answer, so no gateway token can carry it. A run the cell
   ended on its own timer is read through `events`.
-* A resume sent again with the same `client_request_id` gets the same answer back, marked
-  as a replay, without asking the cell and still claiming nothing. Once a receipt has
-  answered that step, the cached re-emission is not served again (`409`): its token is used.
+* **A resume is never cached.** A `respond` with only `resume_state` is a read with no side
+  effect, so it is not stored under its `client_request_id`: every resume, also a repeat or
+  two at once, is answered fresh from the cell and the kept positions, and never as a
+  replay. A parent's re-ask therefore always gives each child where it is now.
 * The same receipt for the same step, sent again within the replay window (15 min), is
   served from the cache even when the step token has since expired: `next-step` has no
   request id, so the run, the step and the receipt's fingerprint are the key, and an exact
   repeat is the same operation. The token's seal and seat binding are checked first, and
   its expiry only for a request the cache does not answer.
-* Two resumes with one `client_request_id` that both miss the cache (two replicas at once)
-  get one answer: the one whose write loses returns what was stored, as a replay; a
-  different request under that id at the same time is `409`, and a store failure `503`.
-* A parent's re-ask cached under its `client_request_id` is not served again once a child
-  it names has moved on with the token it handed out (`409`: ask again with a new request
-  id), so a cached answer never hands back a used child token.
+* A `respond` with a side effect (an answer to a wait, which may start children) keeps its
+  idempotency: retried with the same `client_request_id`, it gets the stored answer as it
+  was, child tokens included, even when a child has moved on since (the client keeps its
+  newer tokens). Two such requests that both miss the cache get one answer: the one whose
+  write under the request id loses returns what was stored, as a replay; a different
+  request under that id is `409`, and a store failure `503` (a retry replays the answer
+  recorded for the step).
 * **A kept position never goes back.** The step a position follows is a floor for the run's
   high-water mark, in the pre-check and in the atomic claim (the same Lua script reads it in
   Redis), even after the mark itself has expired.
@@ -255,11 +262,9 @@ never leave the gateway.
   `503` while the store holds no position at the cell's bookmark. The only recovery today
   is to cancel the run. Fixing it needs the cell to replay the answer it gave for a
   bookmark it has already used (tracked in #84).
-* A cancel of a run that had already ended another way seals a terminal token (a fan-in
-  proof) only if nothing answered its token's step: an ending the cell reached on its own
-  after the newest token gets its one proof here. When the step was answered (the receipt
-  that ended the run got its own proof), the cancel is `409 instance_finished` and seals
-  nothing, so a finished chain is never forked into a second proof.
+* A cancel never forks a finished chain: it seals a proof only for `halt(cancelled)` and,
+  from the newest token, for the cell's own `wait_expired` / `run_expired`; any ending a
+  client answer can produce is `409 instance_finished` (see **Cancel** above).
 * The one known exception: a parent token from before v7, with more than one child it cannot
   name, answers the re-ask `200` without tokens for those children (they are never guessed
   at; the client keeps the child tokens it holds). Such tokens predate this gateway's child

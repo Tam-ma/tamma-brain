@@ -112,14 +112,18 @@ All are `POST` with a JSON body.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
    A resume carries no answer: it gives back the step the run is at, with the same step
-   sequence, and takes nothing. If the run moved on without it (another device answered
+   sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
+   resume, with or without a `client_request_id`, gives the current answer (for a parent,
+   each child where it is now). If the run moved on without it (another device answered
    the step, or the run ended on its own), it is `409` with no token: ask again with the
    newest token you hold, or read the run's `events`.
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    `events` returns none, so keep the current token. Repeating one of those three calls,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
-   replays the original answer and sets `x-tamma-idempotent-replay: true`. The same
+   replays the original answer and sets `x-tamma-idempotent-replay: true` (a resume
+   excepted, see 3). A replayed answer to a wait is the answer as it was, child tokens
+   included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the
    receipt are the key); any other call needs a live token.
@@ -150,13 +154,12 @@ Full Brain only (Desktop pool).
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
-  `404`. The answer is the run's terminal decision: `halt` with code `cancelled` when this
-  call ended it, or how it had already ended (`complete`, `escalate` or `halt`), so a
-  repeat cancel with a token you kept is safe. When the run had already ended, the
-  summary's `steps_executed` and `receipt_chain_hash` describe the token you sent, so
-  keep the original terminal response if you have it. If a step was answered after the
-  token you sent (the run ended through that answer), the cancel is `409` with
-  `code: "instance_finished"` and no token: the answer that ended it holds the only proof. A token that is itself terminal answers
+  `404`. The answer is `halt` with code `cancelled` when this call (or an earlier cancel)
+  ended the run, so a repeat cancel with a token you kept is safe. A run the cell ended on
+  its own (`halt` with `wait_expired` or `run_expired`) answers that ending, with a token,
+  when you send its newest token. A run that ended any other way (`complete`, `escalate`,
+  another `halt`) answers `409` with `code: "instance_finished"` and no token: the answer
+  that ended it holds the only proof, so keep it. A token that is itself terminal answers
   `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`

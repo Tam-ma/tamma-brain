@@ -131,6 +131,9 @@ struct Inner {
     /// children (a nested spawn): not at a step, and not waiting for a
     /// person, as the bridge reports such a child.
     reask_child_nested: std::sync::atomic::AtomicBool,
+    /// An approval of a `subflow-parent`'s wait starts its child (its
+    /// `sub_flow` stage), as an answer that spawns.
+    wait_answer_spawns: std::sync::atomic::AtomicBool,
     /// The next `subflow-parent` re-ask reports its child where it was
     /// before its last step: a re-ask the cell answered just before another
     /// replica's step of the child went through.
@@ -209,6 +212,7 @@ impl MockCell {
             active_children: Mutex::new(None),
             reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
             reask_child_nested: std::sync::atomic::AtomicBool::new(false),
+            wait_answer_spawns: std::sync::atomic::AtomicBool::new(false),
             stale_reask: std::sync::atomic::AtomicBool::new(false),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
@@ -313,6 +317,11 @@ impl MockCell {
         self.inner
             .reask_child_nested
             .store(nested, Ordering::Relaxed);
+    }
+
+    /// An approval of a `subflow-parent`'s wait starts its child.
+    pub fn wait_answer_spawns(&self, on: bool) {
+        self.inner.wait_answer_spawns.store(on, Ordering::Relaxed);
     }
 
     pub fn reask_child_waiting(&self, waiting: bool) {
@@ -1385,6 +1394,12 @@ async fn respond_now(
     }
     if choice == "deny" {
         return respond(req.elsa_instance_id, bm, InternalCellDecision::NotDelivered);
+    }
+    if inst.workflow_id == "subflow-parent" && inner.wait_answer_spawns.load(Ordering::Relaxed) {
+        let (cid, _) = new_instance(&inner, "desktop-coding", "red");
+        let bm = advance_bookmark(&inner, &req.elsa_instance_id, "fan");
+        adopt(&inner, &req.elsa_instance_id, vec![cid]);
+        return subflow_answer(&inner, req.elsa_instance_id, bm);
     }
     respond(
         req.elsa_instance_id,

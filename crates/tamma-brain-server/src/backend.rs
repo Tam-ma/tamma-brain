@@ -2445,26 +2445,37 @@ impl ElsaCellBackend {
         ) {
             return Err(upstream("cell cancel must return a terminal directive"));
         }
-        // A run that had already ended another way: when its token's step
-        // was answered (the receipt that ended it got its own terminal
-        // token, its proof), sealing one here from this older chain would
-        // fork it, so the run is reported finished and nothing is sealed.
-        // An ending the cell reached on its own, after the newest token,
-        // never got a proof: that one is sealed here, once.
-        let ended_by_this = matches!(
-            &resp.decision,
-            InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled
-        );
-        if !ended_by_this
-            && self
-                .positions
-                .high_water(claims.run_id.as_bytes(), now_ms)
-                .map_err(|_| CoreError::StoreUnavailable {
-                    retry_after_ms: STORE_RETRY_MS,
-                })?
-                .is_some_and(|h| h >= claims.step_seq)
-        {
-            return Err(CoreError::InstanceFinished);
+        // A terminal token is a fan-in proof, sealed here only for endings
+        // no client answer could have produced: this cancel (or an earlier
+        // one, or the parent's), and the cell's own timers and sweep
+        // (`wait_expired`, `run_expired`), and those only from the run's
+        // newest token. Any other ending (`complete`, `not_delivered`,
+        // `escalate`, another `halt`) came from a receipt or an answer,
+        // which got its own proof: sealing one here from this token's
+        // older chain would fork it, whatever the store says yet. So that
+        // is `409 instance_finished`, and nothing is sealed.
+        let own_ending = match &resp.decision {
+            InternalCellDecision::Halt(h) => match h.code {
+                HaltCode::Cancelled => Some(false),
+                HaltCode::WaitExpired | HaltCode::RunExpired => Some(true),
+                _ => None,
+            },
+            _ => None,
+        };
+        match own_ending {
+            None => return Err(CoreError::InstanceFinished),
+            Some(true)
+                if self
+                    .positions
+                    .high_water(claims.run_id.as_bytes(), now_ms)
+                    .map_err(|_| CoreError::StoreUnavailable {
+                        retry_after_ms: STORE_RETRY_MS,
+                    })?
+                    .is_some_and(|h| h >= claims.step_seq) =>
+            {
+                return Err(CoreError::InstanceFinished)
+            }
+            Some(_) => {}
         }
         let mut next = claims;
         next.step_seq = next_step_seq;

@@ -680,37 +680,6 @@ fn reemitted(st: &AppState, advanced: &Advanced, step_seq: u32) -> bool {
         .is_ok_and(|c| c.step_seq == step_seq && !c.is_terminal())
 }
 
-/// Whether a cached respond answer `body` is a cell's re-emission of the
-/// step a token at `step_seq` is at (see [`reemitted`]).
-fn cached_reemission(st: &AppState, body: &[u8], step_seq: u32) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("run_token")?.as_str().map(str::to_owned))
-        .and_then(|t| st.engine.tokens().open_unchecked_expiry(&t).ok())
-        .is_some_and(|c| c.step_seq == step_seq && !c.is_terminal())
-}
-
-/// Whether a cached spawn answer `body` hands out a child token whose step
-/// has since been answered (the child moved on with it).
-fn a_child_moved_on(st: &AppState, body: &[u8], now: u64) -> Result<bool, ApiError> {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Ok(false);
-    };
-    let children = v["decision"]["body"]["children"].as_array();
-    for t in children.into_iter().flatten() {
-        let Some(token) = t["child_run_token"].as_str() else {
-            continue;
-        };
-        let Ok(c) = st.engine.tokens().open_unchecked_expiry(token) else {
-            continue;
-        };
-        if answered(st, c.run_id.as_bytes(), c.step_seq, now)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Whether step `step_seq` of the run `scope` has been answered (its
 /// high-water mark, or its kept position, is at or past it).
 fn answered(st: &AppState, scope: &[u8; 16], step_seq: u32, now: u64) -> Result<bool, ApiError> {
@@ -905,7 +874,14 @@ async fn respond(
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
     let mut cid_conflict = false;
-    let cid_idem = match &req.client_request_id {
+    // A resume (only `resume_state`) is a read: it changes nothing, so it
+    // is never cached under its request id, and every resume is answered
+    // fresh from the cell and the kept positions.
+    let cid_idem = match req
+        .client_request_id
+        .as_ref()
+        .filter(|_| req.resume_state.is_none())
+    {
         Some(cid) => {
             // Scope respond idempotency per run as well as per seat so two runs on the same
             // seat whose waits share a local wait_id (e.g. `wait-approve-1`) never collide.
@@ -927,23 +903,8 @@ async fn respond(
             };
             match st.idem.lookup(&key, &fp, now) {
                 IdemOutcome::Hit(body) => {
-                    // A cached re-emission holds the step it was asked at:
-                    // once a receipt has answered that step, its token is
-                    // used, and it is not handed out again.
-                    if claims.cell.is_some()
-                        && cached_reemission(&st, &body, claims.step_seq)
-                        && answered(&st, claims.run_id.as_bytes(), claims.step_seq, now)?
-                    {
-                        return Err(moved_on().into());
-                    }
-                    // Nor is a cached spawn whose child tokens were used:
-                    // a child that moved on needs a new re-ask.
-                    if claims.cell.is_some() && a_child_moved_on(&st, &body, now)? {
-                        return Err(CoreError::Conflict(
-                            "a child has moved on since; ask again with a new client_request_id",
-                        )
-                        .into());
-                    }
+                    // The answer as it was, child tokens included: the
+                    // client keeps any newer tokens it has since.
                     st.metrics.idempotent_replay();
                     return Ok(json_bytes(body, true));
                 }
@@ -1022,24 +983,6 @@ async fn respond(
         if answered(&st, &key.scope, step_seq, now)? {
             return Err(moved_on().into());
         }
-        // Two resumes with one request id can both miss the cache: the
-        // one whose write loses answers with what was stored.
-        if let Some(cid_key) = cid_idem {
-            match st.idem.store(cid_key, fp, body.clone(), now) {
-                IdemOutcome::Miss => {}
-                IdemOutcome::Hit(stored) => {
-                    st.metrics.idempotent_replay();
-                    return Ok(json_bytes(stored, true));
-                }
-                IdemOutcome::Conflict => {
-                    return Err(CoreError::Conflict(
-                        "client_request_id reused with a different request",
-                    )
-                    .into())
-                }
-                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
-            }
-        }
     } else {
         let position = child_position(&st, is_child, &advanced, step_seq);
         match st
@@ -1056,8 +999,23 @@ async fn respond(
                 .into())
             }
         }
+        // Two requests with one request id can both miss the cache: the
+        // one whose write loses answers with what was stored.
         if let Some(cid_key) = cid_idem {
-            let _ = st.idem.store(cid_key, fp, body.clone(), now);
+            match st.idem.store(cid_key, fp, body.clone(), now) {
+                IdemOutcome::Miss => {}
+                IdemOutcome::Hit(stored) => {
+                    st.metrics.idempotent_replay();
+                    return Ok(json_bytes(stored, true));
+                }
+                IdemOutcome::Conflict => {
+                    return Err(CoreError::Conflict(
+                        "client_request_id reused with a different request",
+                    )
+                    .into())
+                }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
+            }
         }
     }
     let (kind, detail) = match &advanced.response.decision {
