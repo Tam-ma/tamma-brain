@@ -1316,22 +1316,28 @@ async fn real_cell_contract() {
             .iter()
             .find(|d| d["definitionId"] == required_id && d["isLatest"] == json!(true))
             .unwrap_or_else(|| {
-                panic!("latest seeded workflow '{required_id}' missing from {defs_body}")
+                panic!(
+                    "latest seeded workflow '{required_id}' missing from {}",
+                    shown(&defs_body)
+                )
             });
         assert_eq!(
             def["isPublished"],
             json!(true),
-            "latest seeded workflow '{required_id}' must be published: {def}"
+            "latest seeded workflow '{required_id}' must be published: {}",
+            shown(def)
         );
         assert_eq!(
             def["isReadonly"],
             json!(false),
-            "seeded workflow '{required_id}' must be editable in Studio: {def}"
+            "seeded workflow '{required_id}' must be editable in Studio: {}",
+            shown(def)
         );
         assert_eq!(
             def["materializerName"],
             json!("Json"),
-            "S1: seeded workflow '{required_id}' must be Json-materialized (not CLR): {def}"
+            "S1: seeded workflow '{required_id}' must be Json-materialized (not CLR): {}",
+            shown(def)
         );
         cell1_versions.insert(required_id, def["version"].as_i64().expect("version"));
     }
@@ -2094,29 +2100,17 @@ fn compose_args(project: &str, service: &str) -> Vec<String> {
     args
 }
 
-/// The Desktop cycle's `sync` step after `verify` (Tamma #806 and later): the
-/// branch is up to date, nothing changed. A cell without it asks nothing here.
+/// The Desktop cycle's `sync` step after the root's `verify` (Tamma #610; both
+/// pinned cells have it): the branch is up to date, nothing changed.
 async fn past_sync(cur: &mut Cursor, c: &Client<'_>) {
-    if cur.stage == "sync" {
-        let synced = json!({"status": "succeeded", "documents": [], "action_outcome": "done", "changed": false});
-        let (kind, r) = cur.step(c, synced).await;
-        assert_eq!(kind, "execute", "{}", shown(&r.body));
-    }
-}
-
-/// `body` without its tokens (any key ending in `token`, at any depth), for an
-/// assertion message: a failing run prints the body, never a token in it.
-fn shown(body: &Value) -> Value {
-    match body {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(k, _)| !k.to_ascii_lowercase().ends_with("token"))
-                .map(|(k, v)| (k.clone(), shown(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(shown).collect()),
-        other => other.clone(),
-    }
+    assert_eq!(
+        cur.stage, "sync",
+        "the root's verify must be followed by sync"
+    );
+    let synced =
+        json!({"status": "succeeded", "documents": [], "action_outcome": "done", "changed": false});
+    let (kind, r) = cur.step(c, synced).await;
+    assert_eq!(kind, "execute", "{}", shown(&r.body));
 }
 
 /// `receipt` for a catalog flow's AI stage: its `executed_role` is the role
@@ -2382,6 +2376,12 @@ async fn store_flow_cases(c: &Client<'_>) {
         "{}",
         shown(&old.body)
     );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
+        "{}",
+        shown(&old.body)
+    );
     let seats = start_declaring(c, "spec", "optional_max_turns, for_each, seats").await;
     assert_eq!(seats.status, StatusCode::OK, "{}", shown(&seats.body));
     let mut cur = Cursor::from_start(&seats);
@@ -2411,6 +2411,12 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(
         old.status,
         StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shown(&old.body)
+    );
+    assert_eq!(
+        old.body["code"],
+        "PROTOCOL.UPDATE_REQUIRED",
         "{}",
         shown(&old.body)
     );
@@ -2456,6 +2462,338 @@ async fn store_flow_cases(c: &Client<'_>) {
     )
     .await;
     assert_eq!(parent.apply(&report), "complete", "{}", shown(&report.body));
+}
+
+/// The four compose cells, by service name and the environment variable of
+/// their URL (run.sh pins each to its own port, so a swap keeps them).
+const CONTRACT_CELLS: [(&str, &str); 4] = [
+    ("desktop-cell-1", "DESKTOP_CELL_URL"),
+    ("desktop-cell-2", "DESKTOP_CELL_2_URL"),
+    ("saas-cell-1", "SAAS_CELL_URL"),
+    ("saas-cell-2", "SAAS_CELL_2_URL"),
+];
+
+/// The flow store settings a cell gets from run.sh; production gives a cell
+/// that has its flows built in none of them.
+const RELAY_ENV: [&str; 6] = [
+    "FLOWS_DESKTOP_RELAY_URL",
+    "FLOWS_DESKTOP_RELAY_KEY_ID",
+    "FLOWS_DESKTOP_RELAY_KEY",
+    "FLOWS_SAAS_RELAY_URL",
+    "FLOWS_SAAS_RELAY_KEY_ID",
+    "FLOWS_SAAS_RELAY_KEY",
+];
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+/// `docker compose` on the contract project with `files` (`:`-separated).
+fn compose(files: &str) -> std::process::Command {
+    let project = std::env::var("CELL_CONTRACT_COMPOSE_PROJECT").expect("compose project");
+    let mut cmd = std::process::Command::new("docker");
+    cmd.current_dir(repo_root())
+        .args(["compose", "-p", &project]);
+    for f in files.split(':').filter(|f| !f.is_empty()) {
+        cmd.args(["-f", f]);
+    }
+    cmd
+}
+
+/// Recreate the four cells on `image`, on the same database volumes, with the
+/// flow store settings or without them, and wait until compose sees them healthy.
+fn swap_cells(label: &str, image: &str, files: &str, store: bool) {
+    eprintln!(">>> Rollback check: swapping the four cells to {label} ({image})");
+    let mut up = compose(files);
+    up.args([
+        "up",
+        "-d",
+        "--no-deps",
+        "--force-recreate",
+        "--wait",
+        "--wait-timeout",
+        "180",
+    ])
+    .args(CONTRACT_CELLS.map(|(svc, _)| svc))
+    .env("TAMMA_ELSA_SERVER_IMAGE", image);
+    if !store {
+        for k in RELAY_ENV {
+            up.env_remove(k);
+        }
+    }
+    let out = up.output().expect("docker compose up");
+    assert!(
+        out.status.success(),
+        "the cells did not come up on {label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (svc, _) in CONTRACT_CELLS {
+        let id = compose(files)
+            .args(["ps", "-q", svc])
+            .output()
+            .expect("docker compose ps");
+        let id = String::from_utf8_lossy(&id.stdout).trim().to_string();
+        let image = std::process::Command::new("docker")
+            .args(["inspect", "--format", "{{.Config.Image}} {{.Image}}", &id])
+            .output()
+            .expect("docker inspect");
+        eprintln!(
+            ">>> Rollback check: {svc} on {label} runs {}",
+            String::from_utf8_lossy(&image.stdout).trim()
+        );
+    }
+}
+
+/// Every cell answers its health route 200: ready, its definitions seeded.
+async fn all_cells_ready(http: &reqwest::Client, label: &str) {
+    for (svc, url_env) in CONTRACT_CELLS {
+        let url = std::env::var(url_env).expect("cell URL");
+        let mut last = String::from("no answer");
+        let mut ready = false;
+        for _ in 0..120 {
+            match http
+                .get(format!("{url}/internal/brain/v1/health"))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().as_u16() == 200 => {
+                    ready = true;
+                    break;
+                }
+                Ok(r) => last = format!("HTTP {}", r.status().as_u16()),
+                Err(e) => last = format!("{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(ready, "{svc} is not ready on {label}: {last}");
+        eprintln!(">>> Rollback check: {svc} ready on {label}");
+    }
+}
+
+/// A gateway call right after a swap may meet a connection to the old
+/// container: a 502 or 503 is tried again, at most 20 times in 10 s, each one
+/// printed. Anything else, or a 5xx that persists, is the answer.
+async fn after_swap<F, Fut>(what: &str, call: F) -> Resp
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Resp>,
+{
+    let mut tries = 0;
+    loop {
+        let r = call().await;
+        let transient = matches!(r.status.as_u16(), 502 | 503);
+        if !transient || tries == 20 {
+            return r;
+        }
+        tries += 1;
+        eprintln!(
+            ">>> Rollback check: {what}: transient HTTP {} {}, trying again",
+            r.status.as_u16(),
+            r.body["code"]
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The receipt for a stage of the Desktop cycle with a `docs` task.
+fn cycle_receipt(stage: &str) -> Value {
+    match stage {
+        "plan" => receipt(&["plan"]),
+        "implement" => receipt(&["patch"]),
+        "verify" => receipt(&["test_report"]),
+        "review" => receipt(&["review"]),
+        _ => receipt(&[]),
+    }
+}
+
+/// The way back (run.sh, engine 12 entry, after real_cell_contract passed): the
+/// cells in production before the switch (ROLLBACK image) start on the databases
+/// the new cells have used, start and step a new run, and answer a run the new
+/// cells left at a client step without a 5xx; the new cells then take that run
+/// on again as if nothing had happened.
+#[tokio::test]
+#[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
+async fn real_cell_rollback() {
+    use std::env::var;
+    use tamma_brain_core::util::b64d;
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let rollback_image = var("CELL_CONTRACT_ROLLBACK_IMAGE").expect("rollback image");
+    let forward_image = var("CELL_CONTRACT_FORWARD_IMAGE").expect("forward image");
+    let rollback_files =
+        var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("rollback compose files");
+    let forward_files = var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+
+    let directory = Arc::new(CellDirectory::default());
+    let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
+        .expect("cell HTTP/2 client");
+    let mut settings = ElsaCellSettings::new(http.clone());
+    for (pool, url_env, key_env) in [
+        (CellPool::Desktop, "DESKTOP_CELL_URL", "CELL_KEY_DESKTOP"),
+        (CellPool::Saas, "SAAS_CELL_URL", "CELL_KEY_SAAS"),
+    ] {
+        directory
+            .register_cell(&AdminRegisterCellRequest {
+                pool,
+                cell_id: format!("{}-cell-1", pool.as_str()),
+                base_url: var(url_env).expect("cell URL"),
+                region: "local".into(),
+                weight: 100,
+                max_tenants: 0,
+            })
+            .expect("register cell");
+        let key = CellServiceKey::new(
+            &b64d(&var(key_env).expect("pool key environment")).expect("base64url pool key"),
+        )
+        .expect("valid pool key");
+        match pool {
+            CellPool::Desktop => settings.desktop_key = Some(key),
+            CellPool::Saas => settings.saas_key = Some(key),
+        }
+    }
+    let h = Harness::with(Options {
+        live_clock: true,
+        cell_settings: Some(settings),
+        cells: directory,
+        ..Options::default()
+    });
+    let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
+    let made_up = |title: &str| {
+        let mut i = issue();
+        i["title"] = json!(title);
+        i["labels"] = json!(["docs"]);
+        json!({"workflow_id": "desktop-issue-cycle", "issue": i, "protocol_version": "v2"})
+    };
+
+    // 1. On the new cells: a run left at its first client step.
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            made_up("Rollback check: a run left at its first step"),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut left = Cursor::from_start(&start);
+    assert_eq!(left.stage, "plan", "{}", shown(&start.body));
+    eprintln!(
+        ">>> Rollback check: a run left on the new cells at stage '{}', step {}",
+        left.stage, left.step_seq
+    );
+
+    // 2. Back: the old cells on the same databases, as production runs them.
+    swap_cells(
+        "the rollback cells",
+        &rollback_image,
+        &rollback_files,
+        false,
+    );
+    all_cells_ready(&http, "the rollback cells").await;
+
+    let fresh = after_swap("a new run on the rollback cells", || {
+        c.post(
+            "/v1/workflows/start",
+            made_up("Rollback check: a new run on the rollback cells"),
+        )
+    })
+    .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", shown(&fresh.body));
+    let mut fresh_cur = Cursor::from_start(&fresh);
+    let stepped = after_swap("its first step", || {
+        c.next(
+            &fresh_cur.run_token,
+            fresh_cur.step_seq,
+            &fresh_cur.stage,
+            cycle_receipt(&fresh_cur.stage),
+        )
+    })
+    .await;
+    let kind = fresh_cur.apply(&stepped);
+    assert_eq!(kind, "execute", "{}", shown(&stepped.body));
+    eprintln!(
+        ">>> Rollback check: a new run on the rollback cells started and moved to stage '{}'",
+        fresh_cur.stage
+    );
+
+    let old = after_swap("the left run on the rollback cells", || {
+        c.next(
+            &left.run_token,
+            left.step_seq,
+            &left.stage,
+            cycle_receipt(&left.stage),
+        )
+    })
+    .await;
+    eprintln!(
+        ">>> Rollback check: the left run, stepped on the rollback cells: HTTP {}, code {}, decision {}",
+        old.status.as_u16(),
+        old.body["code"],
+        old.body["decision"]["kind"]
+    );
+    assert!(
+        old.status.as_u16() < 500,
+        "the rollback cells answered the left run with a server error: {}",
+        shown(&old.body)
+    );
+    if old.status == StatusCode::OK {
+        let kind = left.apply(&old);
+        eprintln!(
+            ">>> Rollback check: the rollback cells took the left run on: {kind} at stage '{}'",
+            left.stage
+        );
+    }
+
+    // 3. Forward again: the new cells, with their store, take the left run on.
+    swap_cells("the new cells", &forward_image, &forward_files, true);
+    all_cells_ready(&http, "the new cells").await;
+    for (svc, _) in CONTRACT_CELLS {
+        let mut in_use = false;
+        for _ in 0..60 {
+            let log = compose(&forward_files)
+                .args(["logs", "--no-color", svc])
+                .output()
+                .expect("docker compose logs");
+            let log = String::from_utf8_lossy(&log.stdout).into_owned();
+            if log
+                .lines()
+                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
+            {
+                in_use = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(in_use, "{svc} took no store index after the way back");
+        eprintln!(">>> Rollback check: {svc} has the store index in use again");
+    }
+    let resumed = after_swap("the left run on the new cells", || {
+        c.next(
+            &left.run_token,
+            left.step_seq,
+            &left.stage,
+            cycle_receipt(&left.stage),
+        )
+    })
+    .await;
+    assert_eq!(
+        resumed.status,
+        StatusCode::OK,
+        "the new cells did not take the left run on: {}",
+        shown(&resumed.body)
+    );
+    let kind = left.apply(&resumed);
+    assert_eq!(kind, "execute", "{}", shown(&resumed.body));
+    eprintln!(
+        ">>> Rollback check: the new cells took the left run on: {kind} at stage '{}'",
+        left.stage
+    );
 }
 
 /// Tamma #626: `run_context`, wait `questions`, the `complete` body,

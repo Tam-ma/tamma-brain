@@ -562,25 +562,25 @@ fn decode_kind(e: &serde_json::Error) -> &'static str {
 }
 
 /// Where in a cell body the typed decode of `T` failed (`decision.body.steps[0]`),
-/// for the log. The body's own text never appears: a key that is not a plain
-/// lowercase field name is written `?`, and the path stops at 16 segments.
-fn decode_path<T: DeserializeOwned>(buf: &[u8]) -> String {
+/// for the log. The body's own text never appears: a segment is written only
+/// when it is a field name of `T`'s protocol types (from its JSON schema); a
+/// key of a dynamic map is `{key}`, any other variant `{variant}`, an array
+/// index `[n]`, and the path stops at 16 segments.
+fn decode_path<T: DeserializeOwned + schemars::JsonSchema>(buf: &[u8]) -> String {
     use serde_path_to_error::Segment;
     let mut de = serde_json::Deserializer::from_slice(buf);
     let Err(e) = serde_path_to_error::deserialize::<_, T>(&mut de) else {
         return "?".into();
     };
-    let field = |k: &str| {
-        if !k.is_empty()
-            && k.len() <= 40
-            && k.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        {
+    let names = field_names::<T>();
+    let known = |k: &str, placeholder: &str| {
+        if names.contains(k) {
             k.to_string()
         } else {
-            "?".into()
+            placeholder.to_string()
         }
     };
+    let field = |k: &str| known(k, "{key}");
     let mut out = String::new();
     for (i, seg) in e.path().iter().enumerate() {
         if i == 16 {
@@ -599,7 +599,7 @@ fn decode_path<T: DeserializeOwned>(buf: &[u8]) -> String {
                 if !out.is_empty() {
                     out.push('.');
                 }
-                out.push_str(&field(variant));
+                out.push_str(&known(variant, "{variant}"));
             }
             Segment::Unknown => {
                 if !out.is_empty() {
@@ -614,6 +614,28 @@ fn decode_path<T: DeserializeOwned>(buf: &[u8]) -> String {
     } else {
         out
     }
+}
+
+/// Every object property name in `T`'s JSON schema: the protocol's own field
+/// names. A dynamic map's keys are data (`additionalProperties`), never these.
+fn field_names<T: schemars::JsonSchema>() -> std::collections::BTreeSet<String> {
+    fn collect(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(serde_json::Value::Object(props)) = m.get("properties") {
+                    out.extend(props.keys().cloned());
+                }
+                m.values().for_each(|x| collect(x, out));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|x| collect(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    if let Ok(schema) = serde_json::to_value(schemars::schema_for!(T)) {
+        collect(&schema, &mut out);
+    }
+    out
 }
 
 /// The innermost cause of a transport error (`connection reset`, `stream
@@ -1560,7 +1582,7 @@ impl ElsaCellBackend {
     }
 
     /// Signed POST to a cell, with bounded body read and clean error mapping.
-    async fn call<Req: Serialize, Resp: DeserializeOwned>(
+    async fn call<Req: Serialize, Resp: DeserializeOwned + schemars::JsonSchema>(
         &self,
         cell: &CellInfo,
         expected_pool: CellPool,
@@ -3193,5 +3215,48 @@ mod wait_expiry_tests {
         assert_eq!(wait_expiry(Some(0)), 0);
         assert_eq!(wait_expiry(Some(500)), 500);
         assert_eq!(wait_expiry(Some(5_000)), 5_000);
+    }
+}
+
+#[cfg(test)]
+mod decode_path_tests {
+    use std::collections::BTreeMap;
+
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    use super::decode_path;
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Reply {
+        known: Inner,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Inner {
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        steps: Vec<Step>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Deserialize, JsonSchema)]
+    struct Step {
+        name: String,
+    }
+
+    #[test]
+    fn a_key_of_a_dynamic_map_is_never_logged() {
+        let body = br#"{"known": {"inputs": {"private_customer_id_5e1d": 42}}}"#;
+        assert_eq!(decode_path::<Reply>(body), "known.inputs.{key}");
+    }
+
+    #[test]
+    fn field_names_and_indexes_are_logged() {
+        let body = br#"{"known": {"steps": [{"name": "a"}, {"name": 7}]}}"#;
+        assert_eq!(decode_path::<Reply>(body), "known.steps[1].name");
     }
 }

@@ -189,6 +189,9 @@ jobs:
             ref: dff2ab5ed336880477e2033610aaa42bda6e875c
             # S1 upgrade check: the go-live upgrade, from the cells in production.
             upgrade_from: 65fa001f8d9cfbd868404bae371100c8ccb54d69
+            # Rollback check: back to the cells in production on these databases,
+            # then forward again (real_cell_rollback).
+            rollback_to: 65fa001f8d9cfbd868404bae371100c8ccb54d69
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-65fa001, built
           # from Tamma 65fa001f by "Build & Publish Docker Images" run 50649384811.
           # It still has its flows built in; newer cells read them from the
@@ -211,6 +214,7 @@ jobs:
         env:
           TAMMA_CHECKOUT: elsa-source
           UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
+          ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.

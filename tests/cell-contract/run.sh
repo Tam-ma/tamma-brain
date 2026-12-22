@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 export TAMMA_ELSA_SERVER_IMAGE="tamma-elsa:contract-$$"
 PRE_UPGRADE_IMAGE=""
 PRE_UPGRADE_DIR=""
+ROLLBACK_IMAGE=""
+ROLLBACK_DIR=""
 
 # Compose validates all substitutions, including unused gateway and tunnel services.
 export TAMMA_BRAIN_SEAT_PUBKEYS=unused TAMMA_BRAIN_TOKEN_KEYS=unused TAMMA_BRAIN_WATERMARK_KEY=unused
@@ -17,9 +19,11 @@ export ELSA_DESKTOP_SIGNING_KEY="$(openssl rand -hex 32)"
 export ELSA_SAAS_SIGNING_KEY="$(openssl rand -hex 32)"
 export ELSA_DESKTOP_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 export ELSA_SAAS_ADMIN_PASSWORD="$(openssl rand -hex 16)"
-# Pin desktop-cell-1 to a free localhost port so `docker compose restart desktop-cell-1`
-# preserves the port mapping during the S7 post-restart timer durability test.
-export DESKTOP_CELL_1_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+# Pin every cell to a free localhost port, so a restart (S7) or a swap of the cells'
+# image (the rollback check) keeps the addresses the test's gateway uses.
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+export DESKTOP_CELL_1_PORT="$(free_port)" DESKTOP_CELL_2_PORT="$(free_port)"
+export SAAS_CELL_1_PORT="$(free_port)" SAAS_CELL_2_PORT="$(free_port)"
 
 export CELL_CONTRACT_COMPOSE_PROJECT="cell-contract-$$"
 compose_files=(deploy/docker-compose.cells.yml tests/cell-contract/compose.yml)
@@ -71,6 +75,20 @@ for f in "${compose_files[@]}"; do dc+=(-f "$f"); done
 # `logs | grep -q` fails on a long log: grep stops at the first match and
 # `docker compose logs` dies of SIGPIPE.
 service_log() { "${dc[@]}" logs --no-color "$1" 2>/dev/null || true; }
+# One query in the Desktop pool's database, unaligned (counts and names only).
+db_query() { "${dc[@]}" exec -T elsa-desktop-db psql -U elsa -d elsa -tA -F ' ' -c "$1"; }
+# Elsa's workflow definitions table, schema-qualified, wherever its migrations put it.
+definitions_table() {
+  local schema
+  schema="$(db_query "SELECT table_schema FROM information_schema.tables WHERE table_name = 'WorkflowDefinitions' LIMIT 1" 2>/dev/null || true)"
+  [[ -n "$schema" ]] && echo "\"$schema\".\"WorkflowDefinitions\""
+}
+definition_rows() {
+  local table
+  table="$(definitions_table)" || true
+  if [[ -z "$table" ]]; then echo "no WorkflowDefinitions table"; return; fi
+  db_query "SELECT count(*) FROM $table" 2>/dev/null || echo "query failed"
+}
 
 cleanup() {
   local status=$?
@@ -94,6 +112,12 @@ cleanup() {
   fi
   if [[ -n "$PRE_UPGRADE_DIR" && -d "$PRE_UPGRADE_DIR" ]]; then
     rm -rf "$PRE_UPGRADE_DIR"
+  fi
+  if [[ -n "$ROLLBACK_IMAGE" ]]; then
+    docker image rm "$ROLLBACK_IMAGE" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$ROLLBACK_DIR" && -d "$ROLLBACK_DIR" ]]; then
+    rm -rf "$ROLLBACK_DIR"
   fi
 }
 trap cleanup EXIT
@@ -137,7 +161,22 @@ else
     -f "$PRE_UPGRADE_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
     "$PRE_UPGRADE_DIR/apps/tamma-elsa"
   TAMMA_ELSA_SERVER_IMAGE="$PRE_UPGRADE_IMAGE" "${dc[@]}" up -d --wait --wait-timeout 180 desktop-cell-1
-  sleep 2
+  # Some baselines answer health before they have seeded, so the check is the
+  # database itself: the baseline's workflow definition rows (counts only).
+  # Without them S1 would only be a fresh seed, not an upgrade.
+  rows=0
+  for _ in $(seq 1 60); do
+    rows="$(definition_rows)"
+    [[ "$rows" =~ ^[0-9]+$ && "$rows" -gt 0 ]] && break
+    sleep 1
+  done
+  if ! [[ "$rows" =~ ^[0-9]+$ && "$rows" -gt 0 ]]; then
+    echo "::error::S1 upgrade check: baseline '$BASE_REF' left no workflow definition rows in elsa-desktop-db (got '$rows')" >&2
+    exit 1
+  fi
+  echo ">>> S1 upgrade check: baseline seeded $rows workflow definition rows, by materializer:"
+  db_query 'SELECT "MaterializerName", count(*) FROM '"$(definitions_table)"' GROUP BY 1 ORDER BY 1' | sed 's/^/>>>   /' \
+    || echo ">>>   (no breakdown: the table has no MaterializerName column)"
   "${dc[@]}" rm -sf desktop-cell-1
   echo ">>> Baseline '$BASE_REF' seeded; upgrading DB with two #588 Desktop cells + two SaaS cells..."
 fi
@@ -200,6 +239,41 @@ export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
 # decode error kind and path; never a body) reach the test output.
 RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
   cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
+
+# Rollback check (ROLLBACK_REF, the cells in production before the switch): the cells
+# of that commit start on the databases the cells above have just used, answer a new
+# run and a run left at a client step by the cells above, and then the cells above
+# take that run on again (real_cell_rollback). Production gives those older cells no
+# flow store settings, so neither do we.
+if [[ -n "${ROLLBACK_REF:-}" ]]; then
+  rollback_sha="$ROLLBACK_REF"
+  if ! git -C "$TAMMA_CHECKOUT" rev-parse --verify --quiet "$rollback_sha^{commit}" >/dev/null; then
+    if ! git -C "$TAMMA_CHECKOUT" fetch --quiet --depth=1 origin "$ROLLBACK_REF"; then
+      echo "::error::Rollback check: cannot fetch '$ROLLBACK_REF' into $TAMMA_CHECKOUT" >&2
+      exit 1
+    fi
+    rollback_sha="$(git -C "$TAMMA_CHECKOUT" rev-parse FETCH_HEAD)"
+  fi
+  echo ">>> Rollback check: building the cells of '$rollback_sha'..."
+  ROLLBACK_DIR="$(mktemp -d)"
+  ROLLBACK_IMAGE="tamma-elsa:rollback-$$"
+  git -C "$TAMMA_CHECKOUT" archive "$rollback_sha" apps/tamma-elsa | tar -x -C "$ROLLBACK_DIR"
+  docker build -t "$ROLLBACK_IMAGE" \
+    -f "$ROLLBACK_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
+    "$ROLLBACK_DIR/apps/tamma-elsa"
+  rollback_files=()
+  for f in "${compose_files[@]}"; do
+    [[ "$f" == tests/cell-contract/flow-store.yml ]] || rollback_files+=("$f")
+  done
+  export CELL_CONTRACT_ROLLBACK_IMAGE="$ROLLBACK_IMAGE"
+  export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
+  export CELL_CONTRACT_ROLLBACK_COMPOSE_FILES="$(IFS=:; echo "${rollback_files[*]}")"
+  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    cargo test -p tamma-brain-server --test elsa_cells real_cell_rollback -- --ignored --exact --nocapture
+  echo ">>> Rollback check: passed"
+else
+  echo ">>> Rollback check NOT RUN: no ROLLBACK_REF for this cell version"
+fi
 
 # nginx writes every access to stdout. Any request to the dispatch mediator is a failure.
 access_log=$("${dc[@]}" logs dispatch-observer)

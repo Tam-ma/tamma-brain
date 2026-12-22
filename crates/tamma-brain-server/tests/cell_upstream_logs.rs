@@ -18,6 +18,9 @@ use tamma_brain_protocol::{internal::PATH_START, CellPool};
 
 /// In the body as a value and as a key: neither may reach a log.
 const CANARY: &str = "Canary-Cell-Body-5e1d";
+/// A plain lowercase key, as a field name is, but one the cell made up: a
+/// key of a dynamic map (a child's `inputs`) never reaches the log.
+const KEY_CANARY: &str = "private_customer_id_5e1d";
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -81,6 +84,18 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
         assert_eq!(r.body["code"], "CELL.UPSTREAM_ERROR");
 
+        // A dynamic map (a child's `inputs`) with a value that does not decode.
+        // Serde buffers a struct variant's body, so the path stops at
+        // `decision`; wherever it is tracked, a map key is `{key}` (unit tests
+        // of decode_path), and the key itself never reaches the log.
+        let body = json!({"decision": {"kind": "spawn_sub_workflows", "body": {
+            "stage_id": "implement",
+            "children": [{"inputs": {KEY_CANARY: 42}}],
+        }}});
+        cell.fail_next_with_body(200, body);
+        let r = c.start("single-issue-cycle").await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+
         // A status the gateway does not map.
         cell.fail_next_with(500);
         let r = c.start("single-issue-cycle").await;
@@ -91,6 +106,20 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
     let lines = sink.lines();
     let raw = String::from_utf8(sink.0.lock().expect("lock").clone()).expect("utf8");
     assert!(!raw.contains(CANARY), "a body byte reached the log: {raw}");
+    assert!(
+        !raw.contains(KEY_CANARY),
+        "a dynamic map key reached the log: {raw}"
+    );
+    let in_map = lines
+        .iter()
+        .filter(|l| l["fields"]["message"] == "elsa cell response did not decode")
+        .map(|l| &l["fields"]["decode_path"])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        in_map,
+        [&json!("decision.kind"), &json!("decision")],
+        "{in_map:?}"
+    );
 
     let decode = &find(&lines, "elsa cell response did not decode")["fields"];
     assert_eq!(decode["cell_id"], "stand-in-desktop", "{decode}");
