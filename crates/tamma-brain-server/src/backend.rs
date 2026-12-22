@@ -1824,6 +1824,24 @@ impl ElsaCellBackend {
             .read_body_max(resp, max)
             .await
             .inspect_err(|e| log_unread_body(cell, path, status, e))?;
+        // A key named twice inside a free-form value (a call's `params`,
+        // such as two `from`) passes the typed decode, which keeps the last;
+        // the cell's checker never makes one, so the answer is refused
+        // whole. Only a repeat is refused here: a body that is not JSON
+        // fails the typed decode below, as before.
+        if tamma_brain_protocol::refuse_duplicate_keys(&buf)
+            == Err(tamma_brain_protocol::ERROR_DUPLICATE_KEY)
+        {
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = path,
+                status,
+                body_bytes = buf.len(),
+                decode_kind = "duplicate_key",
+                "elsa cell response did not decode"
+            );
+            return Err(decode_error(&buf));
+        }
         // A `not_delivered` body is typed (Tamma #803), so it decodes as
         // it is and one out of bounds is malformed: no retry without it.
         // A field named twice fails the typed decode too.

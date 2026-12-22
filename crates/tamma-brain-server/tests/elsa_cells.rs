@@ -9547,7 +9547,7 @@ async fn data_calls_reach_the_client_unchanged_within_bounds() {
             json!({"items": {"from": "Draft-2_x:y.issues-2_b"}}),
         ),
         (
-            "stage and field at their caps",
+            "stage (128 ASCII bytes) and field at their caps",
             json!({"items": {"from": format!("{max_stage}.{max_field}")}}),
         ),
         (
@@ -9579,11 +9579,18 @@ async fn data_calls_reach_the_client_unchanged_within_bounds() {
         ("field starts with a digit", from(json!("draft_issues.2nd"))),
         ("space in the field", from(json!("draft_issues.the issues"))),
         ("space in the stage", from(json!("draft issues.issues"))),
+        // Today's gateway stage-id rule (`is_valid_id`): ASCII only, up to
+        // 128 bytes. Tamma's own `reads_stages` check also takes Unicode
+        // letters and digits, up to 64 UTF-16 units; these pin the
+        // gateway's side of that difference until it is settled.
+        ("Unicode letter in the stage", from(json!("dräft.issues"))),
+        ("Unicode stage", from(json!("草稿.issues"))),
+        ("Unicode digit in the stage", from(json!("draft٣.issues"))),
         ("slash in the stage", from(json!("draft/issues.issues"))),
         ("line break", from(json!("draft_issues.\nissues"))),
         ("brace", from(json!("{draft_issues.issues}"))),
         (
-            "stage too long",
+            "stage one past the cap (129 ASCII bytes)",
             from(json!(format!("{max_stage}s.issues"))),
         ),
         (
@@ -9626,6 +9633,73 @@ async fn data_calls_reach_the_client_unchanged_within_bounds() {
         s["exact_calls"][1]["params"] = params;
         let r = send(s).await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+    }
+}
+
+/// A key named twice in a cell answer refuses it whole (`502`), read from
+/// the raw bytes: a decode to `Value` or a map keeps only the last one, so
+/// `{"from": 123, "from": "draft_issues.issues"}` would pass as the second.
+/// The same answer without the repeat passes.
+#[tokio::test]
+async fn a_cell_answer_with_a_key_named_twice_is_refused() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-dd", "seat-dd", CellPool::Desktop)
+            .await;
+    let step = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["exact_calls"][1]["params"]["items"]["from"].is_string())
+        .expect("a step with a from call")
+        .clone();
+    let step: tamma_brain_protocol::internal::InternalStep =
+        serde_json::from_value(step).expect("step");
+    let decision = serde_json::to_value(InternalCellDecision::Execute(step)).expect("decision");
+    let from = r#""items":{"from":"draft_issues.issues"}"#;
+    let cases: [(&str, Option<&str>); 5] = [
+        ("as sent", None),
+        (
+            "a number, then the path",
+            Some(r#""items":{"from":123,"from":"draft_issues.issues"}"#),
+        ),
+        (
+            "the path, then a number",
+            Some(r#""items":{"from":"draft_issues.issues","from":123}"#),
+        ),
+        (
+            "the same path twice",
+            Some(r#""items":{"from":"draft_issues.issues","from":"draft_issues.issues"}"#),
+        ),
+        (
+            "the param twice",
+            Some(r#""items":{"from":"nowhere"},"items":{"from":"draft_issues.issues"}"#),
+        ),
+    ];
+    for (what, edit) in cases {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let text =
+            serde_json::to_string(&cell_answer(&start.body, decision.clone())).expect("answer");
+        assert_eq!(text.matches(from).count(), 1, "{text}");
+        let text = edit.map_or(text.clone(), |e| text.replace(from, e));
+        t.desktop[0].fail_next_with_text(200, text);
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        if edit.is_none() {
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+            assert_eq!(
+                r.body["decision"]["body"]["exact_calls"][1]["params"]["items"],
+                json!({"from": "draft_issues.issues"}),
+                "{what}"
+            );
+        } else {
+            assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{what}: {}", r.body);
+            let raw = String::from_utf8_lossy(&r.raw);
+            assert!(!raw.contains("draft_issues"), "{what}: {raw}");
+        }
     }
 }
 

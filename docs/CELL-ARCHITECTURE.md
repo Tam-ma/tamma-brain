@@ -542,6 +542,8 @@ client has; the cell and the gateway never see what is in it.
 * Anything else is `502`, as any param out of bounds: another key next to `from`, a `from` that
   is not such a text, or a `from` inside a list. The gateway passes the call on unchanged and
   never logs the path.
+* A cell answer that names any key twice, at any depth (such as two `from` in one param), is
+  `502` too, read from the raw bytes before the typed decode: a decode keeps only the last one.
 * Clients declare the start capability `data_calls`, in the body or the header; it reaches the
   cell on a start and on the catalog request.
 * Lite's pack engine has no data calls: it refuses every `tracker_action` when a pack loads
