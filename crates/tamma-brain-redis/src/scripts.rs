@@ -11,10 +11,13 @@
 /// * `ARGV[1]` fingerprint (32 bytes), `ARGV[2]` body, `ARGV[3]` entry TTL ms,
 ///   `ARGV[4]` step_seq, `ARGV[5]` `1` iff step-advancing op (`next`/`respond`/`cancel`
 ///   with `step_seq > 0`), `ARGV[6]` hwm TTL ms, `ARGV[7]` target hwm (`u32::MAX`
-///   for cancel, else `step_seq`), `ARGV[8]` the run's position, or empty for none
+///   for cancel, else `step_seq`), `ARGV[8]` what to do to the run's position:
+///   empty to leave it, `-` to delete it (the run ended), anything else is
+///   the new position
 ///
-/// A position is written with the high-water mark, with its TTL, only when
-/// this call wins the step.
+/// The position changes only when this call wins the step, in the same
+/// transaction as the mark. It has no TTL: a cell run can wait on a person
+/// for as long as it takes, and its position goes when the run ends.
 ///
 /// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
 /// already exists (`stored` = `fingerprint ‖ body`), or `{2}` when another
@@ -34,8 +37,10 @@ if ARGV[5] == '1' then
   if next_hwm < seq then next_hwm = seq end
   redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
   redis.call('SET', KEYS[2], tostring(next_hwm), 'PX', ARGV[6])
-  if ARGV[8] ~= '' then
-    redis.call('SET', KEYS[3], ARGV[8], 'PX', ARGV[6])
+  if ARGV[8] == '-' then
+    redis.call('DEL', KEYS[3])
+  elseif ARGV[8] ~= '' then
+    redis.call('SET', KEYS[3], ARGV[8])
   end
   return {0}
 end

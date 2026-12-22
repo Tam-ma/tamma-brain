@@ -14,7 +14,7 @@ use tamma_brain_core::engine::Advanced;
 use tamma_brain_core::{
     auth::seat_key,
     limits::Signal,
-    store::RunPosition,
+    store::{bookmark_tag, PositionWrite, RunPosition},
     store::{AuditEvent, AuditKind, IdemKey, IdemOutcome, Op},
     util::is_valid_id,
     util::sha256,
@@ -595,6 +595,7 @@ async fn start_run(
                     st.metrics.idempotent_replay();
                     return Ok(json_bytes(body, true));
                 }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
                         "client_request_id reused with a different request",
@@ -622,6 +623,7 @@ async fn start_run(
         match st.idem.store(key, fp, body.clone(), now) {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+            IdemOutcome::Unavailable => return Err(store_unavailable().into()),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "client_request_id reused with a different request",
@@ -648,31 +650,64 @@ async fn start_run(
     Ok(json_bytes(body, false))
 }
 
-/// Where a child run stands after `advanced` answered its step
-/// `answered`, kept with its high-water mark so a re-ask of its parent can
-/// mint its token there again. `None` for a root run, which is never
-/// re-asked for.
-fn child_position(
-    st: &AppState,
-    is_child: bool,
-    advanced: &Advanced,
-    answered: u32,
-) -> Option<RunPosition> {
-    if !is_child {
-        return None;
+/// What a child's answered step does to its position.
+enum ChildWrite {
+    /// A root run: no re-ask ever asks for it.
+    Keep,
+    /// Where the child now stands, and the bookmark the cell left it at.
+    Set(RunPosition),
+    /// The child has ended.
+    Clear,
+}
+
+impl ChildWrite {
+    fn as_write(&self) -> PositionWrite<'_> {
+        match self {
+            ChildWrite::Keep => PositionWrite::Keep,
+            ChildWrite::Set(p) => PositionWrite::Set(p),
+            ChildWrite::Clear => PositionWrite::Clear,
+        }
     }
-    let c = st
+}
+
+/// The 503 for a store that cannot answer: nothing is known to be
+/// recorded, and a retry is safe.
+fn store_unavailable() -> CoreError {
+    CoreError::StoreUnavailable {
+        retry_after_ms: STORE_RETRY_MS,
+    }
+}
+
+const STORE_RETRY_MS: u64 = 1_000;
+
+/// Where a child run stands after `advanced` answered its step `answered`,
+/// written with its high-water mark so a re-ask of its parent can mint its
+/// token there again, while the cell still reports the same bookmark.
+fn child_position(st: &AppState, is_child: bool, advanced: &Advanced, answered: u32) -> ChildWrite {
+    if !is_child {
+        return ChildWrite::Keep;
+    }
+    let Ok(c) = st
         .engine
         .tokens()
         .open_unchecked_expiry(&advanced.response.run_token)
-        .ok()?;
-    Some(RunPosition {
-        answered,
-        step_seq: c.step_seq,
-        prev_receipt_hash: c.prev_receipt_hash,
-        total_steps: c.total_steps,
-        run_started_ms: c.run_started_ms,
-    })
+    else {
+        // Never the case for a token this gateway just sealed. Whatever
+        // is kept no longer matches the cell's bookmark, so a re-ask
+        // answers 503, never a wrong token.
+        return ChildWrite::Keep;
+    };
+    match &c.cell {
+        Some(cur) if !c.is_terminal() => ChildWrite::Set(RunPosition {
+            answered,
+            step_seq: c.step_seq,
+            prev_receipt_hash: c.prev_receipt_hash,
+            total_steps: c.total_steps,
+            run_started_ms: c.run_started_ms,
+            bookmark: bookmark_tag(&cur.bookmark_token),
+        }),
+        _ => ChildWrite::Clear,
+    }
 }
 
 async fn next_step(
@@ -706,6 +741,7 @@ async fn next_step(
             st.metrics.idempotent_replay();
             return Ok(json_bytes(body, true));
         }
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
             return Err(CoreError::Conflict(
@@ -717,7 +753,7 @@ async fn next_step(
     }
     if st
         .idem
-        .high_water(&key.scope)
+        .high_water(&key.scope, now)
         .is_some_and(|h| h >= req.step_seq)
     {
         signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -739,10 +775,11 @@ async fn next_step(
     let position = child_position(&st, is_child, &advanced, req.step_seq);
     match st
         .idem
-        .store_at(key, fp, body.clone(), position.as_ref(), now)
+        .store_at(key, fp, body.clone(), position.as_write(), now)
     {
         IdemOutcome::Miss => {}
         IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(
                 "a different receipt was already submitted for this step",
@@ -826,6 +863,7 @@ async fn respond(
                     st.metrics.idempotent_replay();
                     return Ok(json_bytes(body, true));
                 }
+                IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
                     cid_conflict = true;
                     None
@@ -847,6 +885,7 @@ async fn respond(
             st.metrics.idempotent_replay();
             return Ok(json_bytes(body, true));
         }
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             wait_conflict = true;
         }
@@ -868,7 +907,7 @@ async fn respond(
     }
     if st
         .idem
-        .high_water(&key.scope)
+        .high_water(&key.scope, now)
         .is_some_and(|h| h >= step_seq)
     {
         signal(&st, &seat, Signal::OutOfOrder, now)?;
@@ -890,10 +929,11 @@ async fn respond(
     let position = child_position(&st, is_child, &advanced, step_seq);
     match st
         .idem
-        .store_at(key, fp, body.clone(), position.as_ref(), now)
+        .store_at(key, fp, body.clone(), position.as_write(), now)
     {
         IdemOutcome::Miss => {}
         IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+        IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(
                 "a different response was already submitted for this wait",
@@ -1020,11 +1060,26 @@ async fn cancel_run(
         };
     let run_id = claims.run_id.to_string();
     let step_seq = claims.step_seq;
+    // A cell run and the children it waits for end here: nothing will ask
+    // for their positions again.
+    let ended: Vec<[u8; 16]> = if claims.cell.is_some() {
+        std::iter::once(&claims.run_id)
+            .chain(&claims.pending_children)
+            .map(|id| *id.as_bytes())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let advanced = st
         .backend
         .cancel(&ctx, claims, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
+    if !ended.is_empty() && st.idem.clear_positions(&ended).is_err() {
+        // Only space: a position is used only while the cell reports its
+        // bookmark, and an ended run reports none.
+        tracing::warn!("could not delete the positions of a cancelled run");
+    }
     let body = encode(&advanced.response)?;
     // The cell may report a run that had already ended another way; audit
     // the outcome it reports, not a halt.

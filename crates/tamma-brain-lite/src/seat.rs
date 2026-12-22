@@ -675,6 +675,7 @@ impl<S: SeatStorage> SeatService<S> {
                 };
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+                    IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
                     IdemOutcome::Conflict => {
                         return Err(CoreError::Conflict(
                             "client_request_id reused with a different request",
@@ -733,6 +734,7 @@ impl<S: SeatStorage> SeatService<S> {
                 IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
                 // The answer could not be cached: a retry would start a second
                 // run, so do not hand this one out.
+                IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
                 IdemOutcome::Conflict => return Err(STORAGE_UNAVAILABLE),
             }
         }
@@ -848,6 +850,7 @@ impl<S: SeatStorage> SeatService<S> {
         let fp = sha256(&[&encode(&body)?]);
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 self.signal(&seat, Signal::OutOfOrder, now)?;
                 return Err(CoreError::Conflict(
@@ -858,7 +861,7 @@ impl<S: SeatStorage> SeatService<S> {
         }
         if self
             .idem
-            .high_water(&key.scope)
+            .high_water(&key.scope, now)
             .is_some_and(|h| h >= body.step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;
@@ -880,6 +883,7 @@ impl<S: SeatStorage> SeatService<S> {
         match self.idem.store(key, fp, Arc::from(out.clone()), now) {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "a different receipt was already submitted for this step",
@@ -931,6 +935,7 @@ impl<S: SeatStorage> SeatService<S> {
                 };
                 match self.idem.lookup(&key, &fp, now) {
                     IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+                    IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
                     IdemOutcome::Conflict => {
                         cid_conflict = true;
                         None
@@ -949,6 +954,7 @@ impl<S: SeatStorage> SeatService<S> {
         let mut wait_conflict = false;
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 wait_conflict = true;
             }
@@ -969,7 +975,7 @@ impl<S: SeatStorage> SeatService<S> {
         }
         if self
             .idem
-            .high_water(&key.scope)
+            .high_water(&key.scope, now)
             .is_some_and(|h| h >= step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;
@@ -993,6 +999,7 @@ impl<S: SeatStorage> SeatService<S> {
         match self.idem.store(key, fp, shared.clone(), now) {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
                     "a different response was already submitted for this wait",
@@ -1026,6 +1033,7 @@ impl<S: SeatStorage> SeatService<S> {
         let fp = sha256(&[&encode(&body)?]);
         match self.idem.lookup(&key, &fp, now) {
             IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 self.signal(&seat, Signal::OutOfOrder, now)?;
                 return Err(CoreError::Conflict("cancel request conflict"));
@@ -1034,7 +1042,7 @@ impl<S: SeatStorage> SeatService<S> {
         }
         if self
             .idem
-            .high_water(&key.scope)
+            .high_water(&key.scope, now)
             .is_some_and(|h| h >= step_seq)
         {
             self.signal(&seat, Signal::OutOfOrder, now)?;
@@ -1048,6 +1056,7 @@ impl<S: SeatStorage> SeatService<S> {
         match self.idem.store(key, fp, Arc::from(out.clone()), now) {
             IdemOutcome::Miss => {}
             IdemOutcome::Hit(existing) => return Ok(LiteResponse::replay(existing.to_vec())),
+            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
         }
         self.record(

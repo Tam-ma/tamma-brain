@@ -530,6 +530,19 @@ impl Db {
                 self.set_str(&a[0], a[1].clone(), px);
                 Ok(Reply::Ok)
             }
+            "MGET" if !a.is_empty() => {
+                let mut out = Vec::with_capacity(a.len());
+                for k in a {
+                    // A key of another type reads as nil, as in Redis.
+                    out.push(
+                        self.get_str(k)
+                            .ok()
+                            .flatten()
+                            .map_or(Reply::Nil, Reply::Bulk),
+                    );
+                }
+                Ok(Reply::Array(out))
+            }
             "DEL" if !a.is_empty() => Ok(Reply::Int(
                 a.iter().filter(|k| self.map.remove(*k).is_some()).count() as i64,
             )),
@@ -600,8 +613,10 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         Some(num(5)? as u64),
                     );
                     let position = a(7)?;
-                    if !position.is_empty() {
-                        db.set_str(k(2)?, position.clone(), Some(num(5)? as u64));
+                    if position.as_slice() == b"-" {
+                        db.map.remove(k(2)?);
+                    } else if !position.is_empty() {
+                        db.set_str(k(2)?, position.clone(), None);
                     }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
