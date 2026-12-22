@@ -152,6 +152,8 @@ jobs:
         run: scripts/test-flow-relay-keys.sh
       - name: Elsa cell health check after a deploy
         run: scripts/test-cell-health-check.sh
+      - name: Paused-run count before the cells are recreated
+        run: scripts/test-paused-runs.sh --postgres
 
   guard:
     name: no-secret / no-instance guard

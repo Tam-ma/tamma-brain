@@ -97,6 +97,8 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
+Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>` and `running runs: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. If a database cannot be read, the count is `unknown` and the deploy goes on. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
+
 The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 
 `scripts/test-flow-store-env.sh --network` checks all of this with made-up values.
