@@ -104,16 +104,18 @@ fn step_keys_match_the_type_and_the_fixture() {
         .collect();
     let listed: BTreeSet<String> = InternalStep::KEYS.iter().map(|k| k.to_string()).collect();
     assert_eq!(in_type, listed, "InternalStep::KEYS");
-    // The fullest fixture step uses every key, so a field Elsa adds to the
-    // fixture fails here until the gateway reads it.
+    // The fixture steps together use every key, so a field Elsa adds to the
+    // fixture fails here until the gateway reads it. `steps[0]` uses every
+    // key but `after_calls`, which a step with `for_each` never has (Tamma
+    // #803).
     let f = fixture();
-    let in_fixture: BTreeSet<String> = items(&f, "steps")[0]
-        .as_object()
-        .expect("step")
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(in_fixture, listed, "fixture steps[0]");
+    let keys_of =
+        |s: &Value| -> BTreeSet<String> { s.as_object().expect("step").keys().cloned().collect() };
+    let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
+    assert_eq!(in_fixture, listed, "fixture steps");
+    let mut fullest = keys_of(&items(&f, "steps")[0]);
+    fullest.insert("after_calls".into());
+    assert_eq!(fullest, listed, "fixture steps[0]");
 }
 
 #[test]
@@ -630,9 +632,28 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
         malformed_receipt_code, RespondRequest, StepReceipt,
     };
     let f = fixture();
-    let step = &items(&f, "steps")[0];
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s.get("after_calls").is_some())
+        .expect("a step with after_calls");
     assert!(step["brief_fill"]["fill"].is_string());
     assert!(step["after_calls"].is_u64());
+    // `after` never goes with `for_each`; the calls after the turn are the
+    // last ones, after a provider turn.
+    for s in items(&f, "steps") {
+        assert!(
+            s.get("after_calls").is_none() || s.get("for_each").is_none(),
+            "{s}"
+        );
+    }
+    let calls = step["exact_calls"].as_array().expect("calls");
+    let n = usize::try_from(step["after_calls"].as_u64().expect("n")).expect("n");
+    assert!(calls[..calls.len() - n]
+        .iter()
+        .any(|c| c["type"] == "provider_turn"));
+    assert!(calls[calls.len() - n..]
+        .iter()
+        .all(|c| c["type"] != "provider_turn"));
     let refused = |what: &str, v: Value| {
         assert!(serde_json::from_value::<InternalStep>(v).is_err(), "{what}");
     };
@@ -670,7 +691,10 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
     };
     for (what, edit, code) in [
         ("status", ("status", Value::from("ok")), "invalid_calls"),
+        ("null status", ("status", Value::Null), "invalid_calls"),
+        ("null id", ("id", Value::Null), "invalid_calls"),
         ("field", ("note", Value::from("text")), ""),
+        ("number status", ("status", Value::from(1)), ""),
     ] {
         let mut bad = with_calls.clone();
         bad["calls"][1][edit.0] = edit.1;
@@ -682,6 +706,26 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
             malformed_receipt_code(&body(&bad)).unwrap_or(""),
             code,
             "{what}"
+        );
+    }
+    // A call that is `null`, or has no id or status, is not well formed
+    // (the cell's `AreWellFormed`); one that is not an object it cannot read.
+    for (call, code) in [
+        (Value::Null, "invalid_calls"),
+        (serde_json::json!({"id": "call-1"}), "invalid_calls"),
+        (serde_json::json!({"status": "done"}), "invalid_calls"),
+        (Value::from("call-1"), ""),
+    ] {
+        let mut bad = with_calls.clone();
+        bad["calls"][1] = call.clone();
+        assert!(
+            serde_json::from_value::<StepReceipt>(bad.clone()).is_err(),
+            "{call}"
+        );
+        assert_eq!(
+            malformed_receipt_code(&body(&bad)).unwrap_or(""),
+            code,
+            "{call}"
         );
     }
     let mut bad = with_reason.clone();
@@ -698,6 +742,7 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
         .expect("a wait with questions_from");
     assert!(wait["question_fill"]["fill"].is_string());
     assert!(wait["reads_stages"].is_array());
+    assert_eq!(wait["answer_stays_local"], Value::Bool(true));
     for key in ["question_fill", "questions_from"] {
         let mut bad = wait.clone();
         bad[key]["sample_future_field"] = Value::Bool(true);

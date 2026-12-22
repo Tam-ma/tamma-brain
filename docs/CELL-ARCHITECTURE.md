@@ -235,18 +235,24 @@ before the cell sees it:
 through unchanged within the cell's own bounds, as above (`502` for a cell answer outside
 them, `400` with the cell's code for a client value outside them):
 
-* On a step: `brief_fill {fill}`, the brief as a template of at most 4000 characters, and
-  `after_calls`, 1 to 4, never more than the step's `exact_calls`: how many of the last calls
-  the client makes after the model's turn. A `tracker_action` call may carry `params`: at
-  most 8, each name an id, each value a bool, one line, `{fill}` (at most 4000 characters)
-  or a list of 1 to 16 of those lines and fills. Which names and values a key takes is the
+* On a step: `brief_fill {fill}`, the brief as a template, and `after_calls`, 1 to 4: how
+  many of the last calls the client makes after the model's turn. As the cell has it, those
+  calls come after a `provider_turn`, are each a `verify_gate`, `git_action`,
+  `tracker_action`, `hygiene_action` or `project_probe`, and a step with `for_each` has
+  none. A `tracker_action` call may carry `params`: at most 8, each name an id, each value a
+  bool, one line, `{fill}`, or a list of 1 to 16 of those lines and fills.
+* A template (`{fill}`) is checked as the cell checks it: at most 4000 UTF-16 units (1000
+  for `question_fill`), at least one placeholder `{stage.field}` or `{input.field}` (the
+  stage part may hold dots, the field is a result name), and no other brace. The cell has
+  no rule on control characters, so neither has the gateway. Which names and values a key takes is the
   activity catalog's data, which the cell checks; the gateway codes none of it.
-* On a wait (also on `/workflows/active`): `question_fill {fill}` (at most 1000 characters),
-  `questions_from {stage, field, dedupe?}` and `reads_stages` (1 to 8 different stage ids).
+* On a wait (also on `/workflows/active`): `question_fill {fill}`,
+  `questions_from {stage, field, dedupe?}`, `reads_stages` (1 to 8 different stage ids) and
+  `answer_stays_local` (a bool: the client keeps a free-text answer on the computer).
   Templates go out unfilled; only the client fills them, on its own computer.
 * On a receipt: `calls [{id, status}]`, at most 4 with ids `call-0`, `call-1`, … each once
   and `status` one of `done`, `needs_approval`, `denied`, `failed`, `skipped`, `unknown`
-  (`400 invalid_calls`, in the shared receipt check); and `reason_code`, one of
+  (`400 invalid_calls`, in the shared receipt check, a `null` call included); and `reason_code`, one of
   `fill_too_long` and `missing_stage_output` (`400 invalid_reason_code`).
 * On respond: `reason_code`, one of the same two, instead of `choice`, when the client could
   not show the wait. Never with `choice`, `answer` or `resume_state` (`400`).
@@ -254,16 +260,18 @@ them, `400` with the cell's code for a client value outside them):
   push, pull request or merge failed; the client sees it as the summary's `reason_code`.
   Without a failed undo there is no body and no `reason_code`.
 * A refused delivery in a child flow ends every flow above it as `not_delivered` (the cell
-  decides this; the gateway passes it on). The child's `not_delivered` proof counts as
-  `completed` at fan-in, as before.
+  decides this; the gateway passes it on). The cell counts a child's `not_delivered` as not
+  completed, so the gateway seals the child's proof as `escalated` and the parent's fan-in
+  claims it so (a claim of `completed` is refused). A root run's `not_delivered` reads
+  completed, as before.
 * The cell's `400 unexpected_calls`, `invalid_calls`, `invalid_reason_code` and
   `unexpected_reason_code` reach the client unchanged. A flow that uses any of these needs
   the capability `calls_and_fill`, which a client can declare in the header; without it the
   cell answers `422 client_update_required` (`PROTOCOL.UPDATE_REQUIRED`).
 * Lite's pack engine has no step with `after_calls` and no text to fill, so it refuses what a
   client sends for them with the cell's codes: a receipt's `calls` (`unexpected_calls`) and
-  `reason_code` (`invalid_reason_code`), and a respond's `reason_code`
-  (`unexpected_reason_code`). Lite runs flows with children only on protocol v1, which has no
+  `reason_code` (`invalid_reason_code`), on advance and on evaluate alike, and a respond's
+  `reason_code` (`unexpected_reason_code`). Lite runs flows with children only on protocol v1, which has no
   `not_delivered`, so the child refusal rule does not arise there.
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an

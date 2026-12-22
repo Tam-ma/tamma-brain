@@ -797,12 +797,25 @@ async fn next(
                 question_fill: None,
                 questions_from: None,
                 reads_stages: None,
+                answer_stays_local: None,
             }),
         );
     }
     if req.receipt.action_outcome == Some(ActionOutcome::Denied) {
+        // Tamma #803: notes `undo_failed` stand for a refusal whose undo
+        // failed. The run ends, and a parent reads how at fan-in.
+        let body = (req.receipt.notes.as_deref() == Some("undo_failed")).then_some(
+            tamma_brain_protocol::internal::NotDeliveredBody {
+                reason_code: tamma_brain_protocol::NotDeliveredReason::UndoFailed,
+            },
+        );
+        let ended = InternalCellDecision::NotDelivered(body);
         let bm = advance_bookmark(inner, &id, "done");
-        return respond(id, bm, InternalCellDecision::NotDelivered(None));
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
+            i.finished = true;
+            i.outcome = Some(ended.clone());
+        }
+        return respond(id, bm, ended);
     }
     match inst.stage.as_str() {
         "plan" if inst.workflow_id == "desktop-requirements" => {
@@ -831,6 +844,7 @@ async fn next(
                     question_fill: None,
                     questions_from: None,
                     reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -897,6 +911,7 @@ async fn next(
                     question_fill: None,
                     questions_from: None,
                     reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -977,6 +992,7 @@ async fn next(
                     question_fill: None,
                     questions_from: None,
                     reads_stages: None,
+                    answer_stays_local: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1138,6 +1154,39 @@ async fn next(
             want.sort();
             if got != want {
                 return StatusCode::CONFLICT.into_response();
+            }
+            // The cell's rule (`SubFlowResultOf`, Tamma #803): only a child
+            // that ended `complete` is completed; a client that says
+            // otherwise is `409 child_outcome_mismatch`.
+            let ended: Vec<Option<InternalCellDecision>> = {
+                let m = inner.instances.lock().expect("lock");
+                req.children
+                    .iter()
+                    .map(|c| m.get(&c.elsa_instance_id).and_then(|i| i.outcome.clone()))
+                    .collect()
+            };
+            // (A child this mock finished without recording how is left
+            // to the claim, as before.)
+            for (c, ended) in req.children.iter().zip(&ended) {
+                let Some(ended) = ended else { continue };
+                let completed = matches!(ended, InternalCellDecision::Complete(_));
+                if completed != (c.outcome == ChildOutcome::Completed) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "child_outcome_mismatch"})),
+                    )
+                        .into_response();
+                }
+            }
+            // A refused delivery in a child ends the parent `not_delivered`,
+            // before any route (with `undo_failed` when the child's undo
+            // failed).
+            if let Some(body) = ended.iter().find_map(|e| match e {
+                Some(InternalCellDecision::NotDelivered(body)) => Some(body.clone()),
+                _ => None,
+            }) {
+                let bm = advance_bookmark(inner, &id, "done");
+                return respond(id, bm, InternalCellDecision::NotDelivered(body));
             }
             if req
                 .children

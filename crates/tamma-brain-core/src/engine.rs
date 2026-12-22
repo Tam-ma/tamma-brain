@@ -156,6 +156,24 @@ pub fn compact_issue(issue: &IssueContext) -> CoreResult<CompactIssue> {
 }
 
 /// Bound-check a receipt (never trusts sizes from the client).
+/// Tamma #803: no pack step has a text to fill or calls after its turn, so
+/// a receipt naming either is refused with the cell's codes for such a run
+/// (a pack flow is not a catalog flow), never taken silently: on advance
+/// and on evaluate alike.
+fn refuse_calls_and_fill(r: &StepReceipt) -> CoreResult<()> {
+    if r.reason_code.is_some() {
+        return Err(CoreError::BadRequest(
+            tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE.into(),
+        ));
+    }
+    if r.calls.is_some() {
+        return Err(CoreError::BadRequest(
+            tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS.into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     let bad = |m: &str| CoreError::BadRequest(m.to_string());
     if r.documents.len() > L::MAX_DOCUMENTS {
@@ -678,19 +696,7 @@ impl Engine {
             return Err(CoreError::StaleStep);
         }
         validate_receipt(&req.receipt)?;
-        // Tamma #803: no pack step has a text to fill or calls after its
-        // turn, so these are refused with the cell's codes for such a run
-        // (a pack flow is not a catalog flow), never taken silently.
-        if req.receipt.reason_code.is_some() {
-            return Err(CoreError::BadRequest(
-                tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE.into(),
-            ));
-        }
-        if req.receipt.calls.is_some() {
-            return Err(CoreError::BadRequest(
-                tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS.into(),
-            ));
-        }
+        refuse_calls_and_fill(&req.receipt)?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
 
@@ -1138,6 +1144,7 @@ impl Engine {
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1459,6 +1466,7 @@ impl Engine {
         // Any receipt given is checked, whatever the kind reads.
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
+            refuse_calls_and_fill(r)?;
         }
         let g = &wf.gates;
         let need_receipt = || {

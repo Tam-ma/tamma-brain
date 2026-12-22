@@ -48,6 +48,13 @@
             "null"
           ]
         },
+        "answer_stays_local": {
+          "description": "Tamma #803: Desktop keeps free-text answers on the computer and sends only the choice. The cell sets it on a wait with `questions_from`; left out when not set.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "assumed": {
           "type": [
             "boolean",

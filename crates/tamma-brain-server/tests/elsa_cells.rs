@@ -2637,6 +2637,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -3665,6 +3666,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -3726,6 +3728,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -3784,6 +3787,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             question_fill: None,
             questions_from: None,
             reads_stages: None,
+            answer_stays_local: None,
         })
     };
 
@@ -3931,6 +3935,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
         question_fill: None,
         questions_from: None,
         reads_stages: None,
+        answer_stays_local: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);
@@ -6385,7 +6390,10 @@ async fn a_reask_of_an_old_token_with_two_children_never_guesses() {
 
 /// A step's `brief_fill` and `after_calls`, and a `tracker_action`'s
 /// `params`, reach the client as the cell sent them (templates unfilled).
-/// One past the cell's own bounds is the cell's fault (`502`).
+/// One the cell's own checker would never make is the cell's fault (`502`):
+/// calls after the turn that are not the last ones after a provider turn,
+/// `after_calls` with `for_each`, and a template that is not one (no
+/// placeholder, a stray brace, over the cap in UTF-16 units).
 #[tokio::test]
 async fn calls_and_fill_reach_the_client_within_bounds() {
     let f = contract_fixture();
@@ -6393,18 +6401,7 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     let owner =
         t.h.client_on("tenant-cf", "seat-cf", CellPool::Desktop)
             .await;
-    let with_params = f["exact_calls"]
-        .as_array()
-        .expect("calls")
-        .iter()
-        .find(|c| c["params"].is_object())
-        .expect("params")
-        .clone();
-    let good = {
-        let mut s = f["steps"][0].clone();
-        s["exact_calls"] = json!([f["exact_calls"][0], with_params]);
-        s
-    };
+    let good = fixture_where(&f, "steps", "after_calls");
     let (owner, t) = (&owner, &t);
     let send = |step: Value| async move {
         let step: tamma_brain_protocol::internal::InternalStep =
@@ -6421,64 +6418,154 @@ async fn calls_and_fill_reach_the_client_within_bounds() {
     let body = &r.body["decision"]["body"];
     assert_eq!(body["brief_fill"], good["brief_fill"]);
     assert_eq!(body["after_calls"], good["after_calls"]);
-    assert_eq!(body["exact_calls"][1], with_params);
+    assert_eq!(body["exact_calls"], good["exact_calls"]);
+    // A list param takes `{fill}` entries.
+    assert!(body["exact_calls"][2]["params"]["labels"][1]["fill"].is_string());
 
+    // At the cell's caps, counted in UTF-16 units as the cell counts them,
+    // and with any character the cell's template check lets through.
+    let emoji = "\u{1F600}"; // two UTF-16 units
+    let at_cap = |cap: usize| {
+        format!(
+            "{{plan.files}}{}{}",
+            emoji.repeat((cap - 12) / 2),
+            "x".repeat((cap - 12) % 2)
+        )
+    };
+    let passing: Vec<(&str, Edit)> = vec![
+        (
+            "brief at the cap",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": at_cap(4000)})),
+        ),
+        (
+            "form feed",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "Ship {plan.files}\u{c} now.\n\tDone."})),
+        ),
+        (
+            "input and dotted stage",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "{input.size} {plan.v2.files}"})),
+        ),
+        ("one call after", Box::new(|s| s["after_calls"] = json!(1))),
+        (
+            "a list of fills",
+            Box::new(|s| {
+                s["exact_calls"][2]["params"] =
+                    json!({"labels": [{"fill": "{input.label}"}, {"fill": "{triage.kind}"}]})
+            }),
+        ),
+    ];
+    for (what, edit) in passing {
+        let mut s = good.clone();
+        edit(&mut s);
+        let r = send(s.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["brief_fill"], s["brief_fill"],
+            "{what}"
+        );
+    }
+
+    let over_cap = format!("{{plan.files}}x{}", emoji.repeat(1994));
+    assert!(over_cap.chars().count() < 4000 && over_cap.encode_utf16().count() == 4001);
     let edits: Vec<(&str, Edit)> = vec![
         ("after_calls 0", Box::new(|s| s["after_calls"] = json!(0))),
         ("after_calls 5", Box::new(|s| s["after_calls"] = json!(5))),
         (
             "after_calls past the calls",
+            Box::new(|s| s["after_calls"] = json!(4)),
+        ),
+        (
+            "a provider turn after the turn",
             Box::new(|s| s["after_calls"] = json!(3)),
+        ),
+        (
+            "no provider turn before the calls",
+            Box::new(|s| {
+                let calls = s["exact_calls"].as_array().expect("calls")[1..].to_vec();
+                s["exact_calls"] = Value::Array(calls);
+            }),
+        ),
+        (
+            "only a provider turn",
+            Box::new(|s| {
+                s["exact_calls"] = json!([s["exact_calls"][0]]);
+                s["after_calls"] = json!(1);
+            }),
+        ),
+        (
+            "an mcp_tool after the turn",
+            Box::new(|s| {
+                s["exact_calls"][2] =
+                    json!({"type": "mcp_tool", "server": "s", "tool": "t", "args_schema_ref": "r"})
+            }),
+        ),
+        (
+            "with for_each",
+            Box::new(|s| {
+                s["for_each"] = json!({"from_stage": "find", "max": 3, "mode": "sequential", "on_error": "stop"})
+            }),
         ),
         (
             "empty brief_fill",
             Box::new(|s| s["brief_fill"] = json!({"fill": ""})),
         ),
         (
-            "long brief_fill",
-            Box::new(|s| s["brief_fill"] = json!({"fill": "x".repeat(4001)})),
+            "plain text brief_fill",
+            Box::new(|s| s["brief_fill"] = json!({"fill": "Ship it."})),
         ),
         (
-            "params name",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"a b": true})),
+            "long brief_fill",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": over_cap.clone()})),
         ),
+    ];
+    let mut edits = edits;
+    for bad in [
+        "{plan.files",
+        "plan.files}",
+        "{plan}",
+        "{.files}",
+        "{plan.Files}",
+        "{plan.files}}",
+        "{{plan.files}}",
+        "{plan.a b}",
+    ] {
+        edits.push((
+            "malformed placeholder",
+            Box::new(move |s| s["brief_fill"] = json!({"fill": format!("Ship {bad} now.")})),
+        ));
+    }
+    let params: Vec<(&str, Value)> = vec![
+        ("params name", json!({"a b": true})),
         (
             "params object without fill",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": {"text": "x"}})),
+            json!({"labels": {"text": "x"}}),
+        ),
+        (
+            "params fill without placeholder",
+            json!({"labels": [{"fill": "tamma:docs"}]}),
         ),
         (
             "params long fill",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] = json!({"labels": {"fill": "x".repeat(4001)}})
-            }),
+            json!({"labels": {"fill": format!("{{input.x}}{}", "x".repeat(3992))}}),
         ),
         (
             "params list too long",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] =
-                    json!({"labels": (0..17).map(|i| format!("l{i}")).collect::<Vec<_>>()})
-            }),
+            json!({"labels": (0..17).map(|i| format!("l{i}")).collect::<Vec<_>>()}),
         ),
-        (
-            "params empty list",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": []})),
-        ),
-        (
-            "params number",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": 3})),
-        ),
-        (
-            "params nested list",
-            Box::new(|s| s["exact_calls"][1]["params"] = json!({"labels": [["x"]]})),
-        ),
+        ("params empty list", json!({"labels": []})),
+        ("params number", json!({"labels": 3})),
+        ("params nested list", json!({"labels": [["x"]]})),
         (
             "params too many",
-            Box::new(|s| {
-                s["exact_calls"][1]["params"] =
-                    Value::Object((0..9).map(|i| (format!("p{i}"), json!(true))).collect())
-            }),
+            Value::Object((0..9).map(|i| (format!("p{i}"), json!(true))).collect()),
         ),
     ];
+    for (what, p) in params {
+        edits.push((
+            what,
+            Box::new(move |s| s["exact_calls"][2]["params"] = p.clone()),
+        ));
+    }
     for (what, edit) in edits {
         let mut s = good.clone();
         edit(&mut s);
@@ -6524,18 +6611,49 @@ async fn filled_wait_fields_reach_the_client_on_the_wait_and_active() {
     assert_eq!(active.status, StatusCode::OK, "{}", active.body);
     let runs = active.body["runs"].as_array().expect("runs");
     assert_eq!(runs.len(), 1, "{}", active.body);
-    for key in ["question_fill", "questions_from", "reads_stages"] {
+    for key in [
+        "question_fill",
+        "questions_from",
+        "reads_stages",
+        "answer_stays_local",
+    ] {
         assert_eq!(next.body["decision"]["body"][key], example[key], "{key}");
         assert_eq!(runs[0]["wait"][key], example[key], "active {key}");
     }
+
+    // At the cap in UTF-16 units, the cell's count: 1000 passes.
+    let emoji = "\u{1F600}";
+    let started = start("thread-cap").await;
+    let mut cur = Cursor::from_start(&started);
+    let mut w = example.clone();
+    w["question_fill"] = json!({"fill": format!("{{plan.files}}xx{}", emoji.repeat(493))});
+    let wait: tamma_brain_protocol::internal::InternalAwaitHuman =
+        serde_json::from_value(w.clone()).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(wait));
+    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", next.body);
+    assert_eq!(
+        next.body["decision"]["body"]["question_fill"],
+        w["question_fill"]
+    );
 
     for (what, key, bad) in [
         (
             "long question_fill",
             "question_fill",
-            json!({"fill": "x".repeat(1001)}),
+            json!({"fill": format!("{{plan.files}}xxx{}", emoji.repeat(493))}),
         ),
         ("empty question_fill", "question_fill", json!({"fill": " "})),
+        (
+            "plain question_fill",
+            "question_fill",
+            json!({"fill": "Tidy the files?"}),
+        ),
+        (
+            "stray brace in question_fill",
+            "question_fill",
+            json!({"fill": "Tidy {plan.files} {files?"}),
+        ),
         (
             "questions_from stage",
             "questions_from",
@@ -6803,14 +6921,82 @@ async fn not_delivered_says_when_the_undo_failed() {
 }
 
 /// A refused delivery in a child flow ends the flow above it as
-/// `not_delivered` (Tamma #803): the child's `not_delivered` proof counts
-/// as `completed` at fan-in, and the parent's `not_delivered` reaches the
-/// client as the cell sent it, never as an escalation.
+/// `not_delivered` (Tamma #803), through a real fan-in: nothing is scripted.
+/// The child's `not_delivered` (with `undo_failed` or without) is sealed so
+/// its proof says `escalated`, which is how the cell classes such a child
+/// (`SubFlowResultOf`): a `completed` claim for it is refused by the gateway
+/// (it would be the cell's `409 child_outcome_mismatch`), an `escalated`
+/// one reaches the cell, and the parent ends `not_delivered`, carrying
+/// `undo_failed` when the child's undo failed.
 #[tokio::test]
 async fn a_refusal_in_a_child_ends_the_parent_not_delivered() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-cn", "seat-cn", CellPool::Desktop)
+            .await;
+    for undo_failed in [false, true] {
+        let parent = owner
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
+        let mut pcur = Cursor::from_start(&parent);
+        let (kind, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+        let (child_id, mut ccur) = child_of(&spawn);
+        let mut refused = receipt(&["test_report"]);
+        refused["action_key"] = json!("push");
+        refused["action_outcome"] = json!("denied");
+        if undo_failed {
+            refused["notes"] = json!("undo_failed");
+        }
+        let (kind, done) = ccur.step(&owner, refused).await;
+        assert_eq!(kind, "complete", "{}", done.body);
+        let summary = &done.body["decision"]["body"];
+        assert_eq!(summary["outcome"], "not_delivered", "{}", done.body);
+        assert_eq!(
+            summary.get("reason_code").is_some(),
+            undo_failed,
+            "{}",
+            done.body
+        );
+        let proof = &done.body["run_token"];
+        let fan_in_as = |outcome: &'static str| {
+            let mut r = receipt(&[]);
+            r["child_summaries"] = json!([{
+                "child_run_id": child_id,
+                "outcome": outcome,
+                "completion_proof": proof,
+            }]);
+            owner.next(&pcur.run_token, pcur.step_seq, &pcur.stage, r)
+        };
+        let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+        let wrong = fan_in_as("completed").await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+        let end = fan_in_as("escalated").await;
+        assert_eq!(end.status, StatusCode::OK, "{}", end.body);
+        assert_eq!(end.body["decision"]["kind"], "complete", "{}", end.body);
+        let summary = &end.body["decision"]["body"];
+        assert_eq!(summary["outcome"], "not_delivered", "{}", end.body);
+        if undo_failed {
+            assert_eq!(summary["reason_code"], "undo_failed", "{}", end.body);
+        } else {
+            assert!(summary.get("reason_code").is_none(), "{}", end.body);
+        }
+    }
+}
+
+/// A child that completes still fans in as `completed`, and one that the
+/// cell ended otherwise but a client claims completed is the cell's
+/// `409 child_outcome_mismatch` (the mock cell keeps the cell's rule).
+#[tokio::test]
+async fn the_mock_cell_keeps_the_cells_fan_in_outcome_rule() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-fr", "seat-fr", CellPool::Desktop)
             .await;
     let parent = owner
         .post(
@@ -6818,24 +7004,14 @@ async fn a_refusal_in_a_child_ends_the_parent_not_delivered() {
             json!({"workflow_id": "coding-fanout", "issue": issue(), "protocol_version": "v2"}),
         )
         .await;
-    assert_eq!(parent.status, StatusCode::OK, "{}", parent.body);
     let mut pcur = Cursor::from_start(&parent);
-    let (kind, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (_, spawn) = pcur.step(&owner, receipt(&["plan"])).await;
     let (child_id, mut ccur) = child_of(&spawn);
-    t.desktop[0].next_step_with(InternalCellDecision::NotDelivered(None));
     let (kind, done) = ccur.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete", "{}", done.body);
-    assert_eq!(done.body["decision"]["body"]["outcome"], "not_delivered");
-    t.desktop[0].next_step_with(InternalCellDecision::NotDelivered(None));
     let end = fan_in(&owner, &pcur, &child_id, &done.body["run_token"]).await;
     assert_eq!(end.status, StatusCode::OK, "{}", end.body);
-    assert_eq!(end.body["decision"]["kind"], "complete", "{}", end.body);
-    assert_eq!(
-        end.body["decision"]["body"]["outcome"], "not_delivered",
-        "{}",
-        end.body
-    );
+    assert_eq!(end.body["decision"]["body"]["outcome"], "succeeded");
 }
 
 /// A start that declares `calls_and_fill` in the header passes it to the
