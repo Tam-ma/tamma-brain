@@ -234,6 +234,12 @@ impl Seen {
             self.add("for_each_mode", &e.mode);
             self.add("for_each_on_error", &e.on_error);
         }
+        for r in x.seats.iter().flatten() {
+            self.add("role", r);
+        }
+        if let Some(p) = &x.pass {
+            self.add("seats_pass", p);
+        }
     }
 
     fn receipt(&mut self, r: &tamma_brain_protocol::StepReceipt) {
@@ -317,7 +323,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext,
         RunOrigin, StepApprovalMode, StepKind, TargetReasonCode, TargetStatus,
     };
-    use tamma_brain_protocol::{CallStatus, FillReasonCode, NotDeliveredReason};
+    use tamma_brain_protocol::{CallStatus, FillReasonCode, NotDeliveredReason, SeatsPass};
     let f = fixture();
     let mut seen = Seen::default();
     for c in items(&f, "exact_calls") {
@@ -345,7 +351,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
             seen.add("child_state", &c.state);
         }
     }
-    let want: [(&str, BTreeSet<String>); 22] = [
+    let want: [(&str, BTreeSet<String>); 23] = [
         ("role", enum_values::<Role>()),
         ("tier", enum_values::<ModelTier>()),
         ("step_kind", enum_values::<StepKind>()),
@@ -367,6 +373,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("call_status", enum_values::<CallStatus>()),
         ("fill_reason", enum_values::<FillReasonCode>()),
         ("not_delivered_reason", enum_values::<NotDeliveredReason>()),
+        ("seats_pass", enum_values::<SeatsPass>()),
         (
             "call_type",
             ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
@@ -531,6 +538,8 @@ fn cell_error_codes_are_listed() {
         (400, "invalid_calls"),
         (400, "invalid_reason_code"),
         (400, "unexpected_reason_code"),
+        (400, "unexpected_votes"),
+        (400, "invalid_votes"),
     ] {
         assert!(codes.contains(&want), "{want:?}");
     }
@@ -547,6 +556,7 @@ fn for_each_failure_reasons_have_examples() {
     for want in tamma_brain_protocol::FOR_EACH_FAILURE_REASONS
         .into_iter()
         .chain(tamma_brain_protocol::CALLS_FAILURE_REASONS)
+        .chain(tamma_brain_protocol::SEATS_FAILURE_REASONS)
     {
         assert!(codes.contains(want), "{want}");
     }
@@ -735,5 +745,154 @@ fn engine_9_fields_round_trip_and_refuse_unknown_values() {
             serde_json::from_value::<InternalCellDecision>(bad.clone()).is_err(),
             "{bad}"
         );
+    }
+}
+
+/// Tamma #805 (engine 10): a step's `seats` and `pass`, a receipt's `votes`,
+/// a start's capability `seats` and `complete`'s `next_flow` round-trip
+/// unchanged, and their closed parts refuse anything else.
+#[test]
+fn engine_10_fields_round_trip_and_refuse_unknown_values() {
+    use tamma_brain_protocol::{
+        internal::InternalCellDecision, votes_ok, StartRunRequest, StepReceipt, StepVotes,
+        MAX_SEATS,
+    };
+    let f = fixture();
+    let steps = items(&f, "steps");
+    let panel = steps
+        .iter()
+        .find(|s| s["seats"].as_array().is_some_and(|r| r.len() == MAX_SEATS))
+        .expect("a step with six seats");
+    assert_eq!(panel["review_vote"], true);
+    assert!(steps.iter().any(|s| s["pass"] == "majority"));
+    assert!(steps.iter().any(|s| s["pass"] == "all"));
+    for (what, key, bad) in [
+        ("pass", "pass", Value::from("most")),
+        ("seat", "seats", serde_json::json!(["reviewer", "boss"])),
+        ("seats as text", "seats", Value::from("reviewer")),
+    ] {
+        let mut s = panel.clone();
+        s[key] = bad;
+        assert!(serde_json::from_value::<InternalStep>(s).is_err(), "{what}");
+    }
+
+    let receipts = items(&f, "receipts");
+    let voted: Vec<&Value> = receipts
+        .iter()
+        .filter(|r| r.get("votes").is_some())
+        .collect();
+    assert!(voted.len() >= 2);
+    for r in &voted {
+        assert!(["approved", "rejected"].contains(&r["result"].as_str().expect("result")));
+        let parsed: StepReceipt = parse(r);
+        assert!(votes_ok(parsed.votes.as_ref().expect("votes")), "{r}");
+    }
+    // All three counts, and nothing else; whole numbers the cell can read.
+    for (what, votes) in [
+        (
+            "missing count",
+            serde_json::json!({"approved": 1, "rejected": 0}),
+        ),
+        (
+            "unknown field",
+            serde_json::json!({"approved": 1, "rejected": 0, "undecided": 0, "absent": 1}),
+        ),
+        (
+            "fraction",
+            serde_json::json!({"approved": 1.5, "rejected": 0, "undecided": 0}),
+        ),
+        (
+            "past the cell's int",
+            serde_json::json!({"approved": 2_147_483_648_u64, "rejected": 0, "undecided": 0}),
+        ),
+        ("a list", serde_json::json!([1, 0, 0])),
+    ] {
+        let mut bad = voted[0].clone();
+        bad["votes"] = votes;
+        assert!(
+            serde_json::from_value::<StepReceipt>(bad).is_err(),
+            "{what}"
+        );
+    }
+    // What the cell reads and then refuses (`invalid_votes`) parses here too,
+    // so the shared receipt check can refuse it with the cell's code.
+    let v = |a: i32, r: i32, u: i32| StepVotes {
+        approved: a,
+        rejected: r,
+        undecided: u,
+    };
+    assert!(votes_ok(&v(6, 0, 0)));
+    assert!(votes_ok(&v(0, 0, 0)));
+    for bad in [
+        v(-1, 0, 0),
+        v(0, -1, 2),
+        v(4, 2, 1),
+        v(i32::MAX, i32::MAX, 2),
+    ] {
+        assert!(!votes_ok(&bad), "{bad:?}");
+    }
+
+    let start: StartRunRequest = parse(&items(&f, "start_requests")[0]);
+    assert!(start
+        .capabilities
+        .expect("caps")
+        .iter()
+        .any(|c| c == "seats"));
+
+    let decisions = items(&f, "decisions");
+    let offer = decisions
+        .iter()
+        .find(|d| d["kind"] == "complete" && d["body"].get("next_flow").is_some())
+        .expect("complete with next_flow");
+    assert!(decisions
+        .iter()
+        .any(|d| d["kind"] == "complete" && d["body"].get("next_flow").is_none()));
+    for (what, next) in [
+        (
+            "unknown field",
+            serde_json::json!({"workflow_id": "a", "version": "1.0.0", "x": 1}),
+        ),
+        ("no version", serde_json::json!({"workflow_id": "a"})),
+        ("a text", Value::from("sample-release")),
+    ] {
+        let mut bad = offer.clone();
+        bad["body"]["next_flow"] = next;
+        assert!(
+            serde_json::from_value::<InternalCellDecision>(bad).is_err(),
+            "{what}"
+        );
+    }
+}
+
+/// Tamma #805: the flow ids and versions a `next_flow` names, as the cell
+/// makes them (`FlowIdPattern`, `FlowSemVer`).
+#[test]
+fn next_flow_ids_and_versions_follow_the_cell() {
+    use tamma_brain_protocol::{next_flow_ok, NextFlow};
+    let ok = |id: &str, version: &str| {
+        next_flow_ok(&NextFlow {
+            workflow_id: id.into(),
+            version: version.into(),
+        })
+    };
+    assert!(ok("sample-release", "1.0.0"));
+    assert!(ok("a", "0.10.999999999"));
+    assert!(ok(&"a".repeat(64), "1.2.3"));
+    for (id, version) in [
+        ("", "1.0.0"),
+        (&"a".repeat(65), "1.0.0"),
+        ("Sample", "1.0.0"),
+        ("1sample", "1.0.0"),
+        ("sample-", "1.0.0"),
+        ("sample--release", "1.0.0"),
+        ("sample_release", "1.0.0"),
+        ("sample", "1.0"),
+        ("sample", "^1.0.0"),
+        ("sample", "01.0.0"),
+        ("sample", "1.0.0-rc1"),
+        ("sample", "1.0.1234567890"),
+        ("sample", " 1.0.0"),
+    ] {
+        assert!(!ok(id, version), "{id} {version}");
     }
 }

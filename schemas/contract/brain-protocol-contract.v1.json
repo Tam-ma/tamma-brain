@@ -1,6 +1,6 @@
 {
   "format": "tamma.brain-protocol-contract.v1",
-  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them.",
+  "description": "Shared contract fixture: what an Elsa cell may send the gateway and the gateway passes to the client unchanged. Every example is made up. The gateway, Elsa and Desktop each read this file and check that every value round-trips exactly; a field one side drops fails its CI. Receipts go client -> gateway -> cell; waits go cell -> gateway -> client and the answer back. Every enum value a cell can send appears at least once. A for_each step's receipt sends an empty items list as [], never leaves it out. Tamma #803 (engine 9): a step's brief_fill and after_calls, a tracker_action's params, a receipt's calls and reason_code, a wait's question_fill, questions_from and reads_stages, a respond with reason_code instead of choice, and not_delivered with body.reason_code undo_failed only when the undo after a refusal failed (without one there is no body). Templates go out unfilled; only the client fills them. Tamma #805 (engine 10): a review_vote step's seats (1 to 6 different canonical roles) and pass (majority or all), a receipt's votes {approved, rejected, undecided} sent with result, the start capability seats, and complete's body.next_flow {workflow_id, version}: a flow the client may offer next, which the cell never starts.",
   "exact_calls": [
     {
       "type": "provider_turn",
@@ -280,7 +280,13 @@
         "match": "draft",
         "sha256": "abababababababababababababababababababababababababababababababab"
       },
-      "after_calls": 1
+      "after_calls": 1,
+      "seats": [
+        "reviewer",
+        "tester",
+        "architect"
+      ],
+      "pass": "majority"
     },
     {
       "stage_id": "plain",
@@ -545,6 +551,35 @@
       "hash": {
         "lock": "draft"
       }
+    },
+    {
+      "stage_id": "panel",
+      "role": "reviewer",
+      "recommended_tier": "balanced",
+      "brief": "Review the sample widget as a panel.",
+      "acceptance_checks": [],
+      "exact_calls": [
+        {
+          "type": "provider_turn",
+          "role": "reviewer",
+          "tier": "balanced",
+          "allowed_tools": [
+            "read"
+          ]
+        }
+      ],
+      "max_retries": 1,
+      "output_schema": "review_vote",
+      "review_vote": true,
+      "seats": [
+        "reviewer",
+        "pentester",
+        "tech_writer",
+        "ux_designer",
+        "dba",
+        "support"
+      ],
+      "pass": "all"
     }
   ],
   "escalations": [
@@ -592,6 +627,11 @@
       "stage_id": "build",
       "reason_code": "calls_incomplete",
       "message": "Stage 'build' did not finish all its calls."
+    },
+    {
+      "stage_id": "panel",
+      "reason_code": "votes_invalid",
+      "message": "Stage 'panel' failed proof validation (votes_invalid)."
     }
   ],
   "unknown_exact_call": {
@@ -834,6 +874,26 @@
       "status": "failed",
       "documents": [],
       "reason_code": "missing_stage_output"
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "approved",
+      "votes": {
+        "approved": 2,
+        "rejected": 1,
+        "undecided": 0
+      }
+    },
+    {
+      "status": "succeeded",
+      "documents": [],
+      "result": "rejected",
+      "votes": {
+        "approved": 0,
+        "rejected": 0,
+        "undecided": 0
+      }
     }
   ],
   "malformed_receipt_results": [
@@ -1059,6 +1119,17 @@
           "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
           "byte_len": 10,
           "summary": "Sample other."
+        }
+      }
+    },
+    {
+      "kind": "complete",
+      "body": {
+        "stage_id": "a",
+        "assumed": false,
+        "next_flow": {
+          "workflow_id": "sample-release",
+          "version": "1.0.0"
         }
       }
     },
@@ -1319,6 +1390,14 @@
     {
       "status": 400,
       "error": "unexpected_reason_code"
+    },
+    {
+      "status": 400,
+      "error": "unexpected_votes"
+    },
+    {
+      "status": 400,
+      "error": "invalid_votes"
     }
   ],
   "start_requests": [
@@ -1334,7 +1413,8 @@
       "protocol_version": "v2",
       "capabilities": [
         "for_each",
-        "calls_and_fill"
+        "calls_and_fill",
+        "seats"
       ],
       "inputs": {
         "size": "large",

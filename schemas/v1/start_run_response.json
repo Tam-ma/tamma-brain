@@ -657,6 +657,25 @@
         "connector"
       ]
     },
+    "SeatsPass": {
+      "description": "How many seats of a review must approve (Tamma #805). Every seat counts, also one that did not answer or did not decide.",
+      "oneOf": [
+        {
+          "description": "More than half of all the seats.",
+          "type": "string",
+          "enum": [
+            "majority"
+          ]
+        },
+        {
+          "description": "Every seat.",
+          "type": "string",
+          "enum": [
+            "all"
+          ]
+        }
+      ]
+    },
     "StepApprovalMode": {
       "type": "string",
       "enum": [
@@ -835,6 +854,17 @@
           "description": "Pinned pack version (`pack_id@version`).",
           "type": "string"
         },
+        "pass": {
+          "description": "Tamma #805: with [`Self::seats`], how many must approve.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SeatsPass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "poll_interval_ms": {
           "type": [
             "integer",
@@ -875,6 +905,16 @@
         },
         "role": {
           "$ref": "#/definitions/Role"
+        },
+        "seats": {
+          "description": "Tamma #805 (engine 10): on a review, the 1 to [`MAX_SEATS`] different canonical roles that each review once, on their own. The client sends one receipt with `result` (`approved` or `rejected`) and [`StepReceipt::votes`]; the cell decides whether they pass. Always with [`Self::pass`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Role"
+          }
         },
         "stage_id": {
           "type": "string"

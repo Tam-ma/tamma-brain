@@ -457,6 +457,13 @@ pub const CAPABILITY_FOR_EACH: &str = "for_each";
 /// any of them for a client without it (`422 client_update_required`).
 pub const CAPABILITY_CALLS_AND_FILL: &str = "calls_and_fill";
 
+/// Client capability declaring that the client runs a review with
+/// [`StepExtras::seats`] once per role and reports [`StepReceipt::votes`]
+/// (Tamma #805, engine 10). A cell refuses a flow, or one it starts, that
+/// has seats for a client without it (`422 client_update_required`): such
+/// a client would ask a single reviewer.
+pub const CAPABILITY_SEATS: &str = "seats";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -477,6 +484,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_READS_STAGES,
     CAPABILITY_FOR_EACH,
     CAPABILITY_CALLS_AND_FILL,
+    CAPABILITY_SEATS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -893,6 +901,16 @@ pub struct StepExtras {
     /// [`StepReceipt::calls`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_calls: Option<u8>,
+    /// Tamma #805 (engine 10): on a review, the 1 to [`MAX_SEATS`] different
+    /// canonical roles that each review once, on their own. The client
+    /// sends one receipt with `result` (`approved` or `rejected`) and
+    /// [`StepReceipt::votes`]; the cell decides whether they pass. Always
+    /// with [`Self::pass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seats: Option<Vec<Role>>,
+    /// Tamma #805: with [`Self::seats`], how many must approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<SeatsPass>,
 }
 
 impl StepExtras {
@@ -909,6 +927,8 @@ impl StepExtras {
         hash: None,
         brief_fill: None,
         after_calls: None,
+        seats: None,
+        pass: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -1355,6 +1375,126 @@ pub const CELL_ERROR_UNEXPECTED_REASON_CODE: &str = "unexpected_reason_code";
 /// the client as an escalation's or a wait's `reason_code`, unchanged.
 pub const CALLS_FAILURE_REASONS: [&str; 2] = ["calls_missing", "calls_incomplete"];
 
+/// Most seats a review has (the cell's `CatalogFlowPolicy.MaxSeats`).
+pub const MAX_SEATS: usize = 6;
+
+/// How many seats of a review must approve (Tamma #805). Every seat counts,
+/// also one that did not answer or did not decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatsPass {
+    /// More than half of all the seats.
+    Majority,
+    /// Every seat.
+    All,
+}
+
+/// How the seats of a review voted (Tamma #805): counts only, who voted
+/// what stays on the client's computer. The cell reads each as a 32-bit
+/// integer, so a value it could not read does not parse here either; nor
+/// does a list, which the cell does not read as votes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepVotes {
+    pub approved: i32,
+    pub rejected: i32,
+    /// Seats that ran and gave no clear vote. A seat that never answered
+    /// may be left out of every count.
+    pub undecided: i32,
+}
+
+impl<'de> Deserialize<'de> for StepVotes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Counts {
+            approved: i32,
+            rejected: i32,
+            undecided: i32,
+        }
+        struct OnlyAnObject;
+        impl<'de> serde::de::Visitor<'de> for OnlyAnObject {
+            type Value = Counts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of approved, rejected and undecided")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Counts, A::Error> {
+                Counts::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let c = d.deserialize_map(OnlyAnObject)?;
+        Ok(Self {
+            approved: c.approved,
+            rejected: c.rejected,
+            undecided: c.undecided,
+        })
+    }
+}
+
+/// A receipt's `votes` as the cell takes them (`StepVotes.Fits` for the
+/// most seats a step has): no count below zero and at most [`MAX_SEATS`]
+/// in all. Whether the step has that many seats is the cell's to judge.
+pub fn votes_ok(v: &StepVotes) -> bool {
+    v.approved >= 0
+        && v.rejected >= 0
+        && v.undecided >= 0
+        && i64::from(v.approved) + i64::from(v.rejected) + i64::from(v.undecided)
+            <= MAX_SEATS as i64
+}
+
+/// Cell `400` codes of engine 10 (Tamma #805). The client sees them unchanged.
+pub const ENGINE_10_CELL_ERRORS: [&str; 2] =
+    [CELL_ERROR_UNEXPECTED_VOTES, CELL_ERROR_INVALID_VOTES];
+/// `votes` on a step without `seats`.
+pub const CELL_ERROR_UNEXPECTED_VOTES: &str = "unexpected_votes";
+/// `votes` below zero, or more than the step has seats.
+pub const CELL_ERROR_INVALID_VOTES: &str = "invalid_votes";
+
+/// Reasons a review with seats fails with (Tamma #805): the votes are
+/// missing, or the `result` is not what they add up to. They reach the
+/// client as an escalation's or a wait's `reason_code`, unchanged.
+pub const SEATS_FAILURE_REASONS: [&str; 1] = ["votes_invalid"];
+
+/// The flow a finished run offers the person next (Tamma #805): a flow id
+/// and the version the run pinned at its start. The cell never starts it,
+/// and a start always takes the newest version, so the version is
+/// information, not a promise. Not `next_workflow_id`, which a client may
+/// act on by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextFlow {
+    pub workflow_id: String,
+    pub version: String,
+}
+
+/// Longest flow id (the cell's `IsFlowId`).
+pub const MAX_FLOW_ID_CHARS: usize = 64;
+
+/// A [`NextFlow`] as the cell makes it: a flow id (`[a-z][a-z0-9]*` in
+/// parts joined by single `-`, at most [`MAX_FLOW_ID_CHARS`]) and a
+/// `major.minor.patch` version, each part `0` or up to nine digits without
+/// a leading zero (`FlowSemVer`).
+pub fn next_flow_ok(n: &NextFlow) -> bool {
+    let id = n.workflow_id.as_bytes();
+    let id_ok = !id.is_empty()
+        && id.len() <= MAX_FLOW_ID_CHARS
+        && id[0].is_ascii_lowercase()
+        && n.workflow_id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        });
+    let parts: Vec<&str> = n.version.split('.').collect();
+    let version_ok = parts.len() == 3
+        && parts.iter().all(|p| {
+            (1..=9).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (*p == "0" || !p.starts_with('0'))
+        });
+    id_ok && version_ok
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
@@ -1654,6 +1794,12 @@ pub struct StepReceipt {
     /// invalid_reason_code` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<FillReasonCode>,
+    /// Of a step with `seats`, and only there (Tamma #805): how many seats
+    /// approved, rejected or did not decide, sent with `result`. Passed to
+    /// the cell unchanged within [`votes_ok`] (`400 invalid_votes`,
+    /// `400 unexpected_votes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<StepVotes>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -2189,6 +2335,11 @@ pub struct RunSummary {
     /// `desktop-requirements`: the stage the run completed at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// Tamma #805: a flow the client may offer the person next, on the
+    /// version the run pinned. Only on a run that completed; nothing starts
+    /// it by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_flow: Option<NextFlow>,
     /// `desktop-debug`: digest of the fix patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<DocumentSummary>,
@@ -2774,7 +2925,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 22] = [
+        pub const KEYS: [&'static str; 24] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -2797,6 +2948,8 @@ pub mod internal {
             "hash",
             "brief_fill",
             "after_calls",
+            "seats",
+            "pass",
         ];
     }
 
@@ -2997,6 +3150,10 @@ pub mod internal {
         /// `desktop-coding`: the coding result.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+        /// Tamma #805: the flow the client may offer next (only the root
+        /// run of a catalog flow that completed has one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_flow: Option<super::NextFlow>,
     }
 
     /// The caller's unfinished root runs on this cell.

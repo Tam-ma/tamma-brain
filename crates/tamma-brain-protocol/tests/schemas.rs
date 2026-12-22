@@ -130,3 +130,46 @@ fn provider_turn_null_max_turns_means_no_limit() {
         "null max_turns re-serializes as omitted"
     );
 }
+
+/// Tamma #805: the committed schemas take a `complete` with and without
+/// `next_flow`, and (as before) without a body, on the cell's answer and
+/// on the client's. A `next_flow` of another shape is refused.
+#[test]
+fn schemas_take_complete_with_and_without_next_flow() {
+    use serde_json::json;
+    let read = |name: &str| -> serde_json::Value {
+        let text = fs::read_to_string(schema_dir().join(format!("{name}.json"))).expect("read");
+        serde_json::from_str(&text).expect("schema")
+    };
+    let next = json!({"workflow_id": "sample-release", "version": "1.0.0"});
+    let cell = jsonschema::validator_for(&read("internal_cell_directive_response")).expect("cell");
+    let envelope = |decision: serde_json::Value| {
+        json!({"elsa_instance_id": "i", "bookmark_token": "b", "workflow_version": "1",
+               "pack_version": "p", "decision": decision})
+    };
+    for decision in [
+        json!({"kind": "complete"}),
+        json!({"kind": "complete", "body": {"stage_id": "a", "assumed": false}}),
+        json!({"kind": "complete", "body": {"stage_id": "a", "assumed": false, "next_flow": next}}),
+    ] {
+        assert!(cell.is_valid(&envelope(decision.clone())), "{decision}");
+    }
+    assert!(!cell.is_valid(&envelope(json!({"kind": "complete",
+        "body": {"stage_id": "a", "next_flow": {"workflow_id": "a"}}}))));
+
+    let public = jsonschema::validator_for(&read("next_step_response")).expect("public");
+    let response = |body: serde_json::Value| {
+        json!({"protocol_version": "v2", "run_token": "t",
+               "decision": {"kind": "complete", "body": body}})
+    };
+    let summary = json!({"run_id": "r", "steps_executed": 3, "receipt_chain_hash": "h",
+                         "outcome": "succeeded", "stage_id": "a"});
+    let mut offered = summary.clone();
+    offered["next_flow"] = next;
+    for body in [summary, offered] {
+        assert!(public.is_valid(&response(body.clone())), "{body}");
+    }
+    let mut bad = response(json!({"run_id": "r", "steps_executed": 3, "receipt_chain_hash": "h"}));
+    bad["decision"]["body"]["next_flow"] = json!("sample-release");
+    assert!(!public.is_valid(&bad));
+}

@@ -898,6 +898,23 @@
       },
       "additionalProperties": false
     },
+    "NextFlow": {
+      "description": "The flow a finished run offers the person next (Tamma #805): a flow id and the version the run pinned at its start. The cell never starts it, and a start always takes the newest version, so the version is information, not a promise. Not `next_workflow_id`, which a client may act on by itself.",
+      "type": "object",
+      "required": [
+        "version",
+        "workflow_id"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "workflow_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "NotDeliveredReason": {
       "description": "Why a run ended `not_delivered`, when there is more to say than that.",
       "oneOf": [
@@ -1128,6 +1145,17 @@
             }
           ]
         },
+        "next_flow": {
+          "description": "Tamma #805: a flow the client may offer the person next, on the version the run pinned. Only on a run that completed; nothing starts it by itself.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NextFlow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "next_workflow_id": {
           "description": "`desktop-requirements`: the workflow the client starts next, with the same `run_context`.",
           "type": [
@@ -1195,6 +1223,25 @@
           "minimum": 0.0
         }
       }
+    },
+    "SeatsPass": {
+      "description": "How many seats of a review must approve (Tamma #805). Every seat counts, also one that did not answer or did not decide.",
+      "oneOf": [
+        {
+          "description": "More than half of all the seats.",
+          "type": "string",
+          "enum": [
+            "majority"
+          ]
+        },
+        {
+          "description": "Every seat.",
+          "type": "string",
+          "enum": [
+            "all"
+          ]
+        }
+      ]
     },
     "SpawnSubWorkflows": {
       "type": "object",
@@ -1415,6 +1462,17 @@
           "description": "Pinned pack version (`pack_id@version`).",
           "type": "string"
         },
+        "pass": {
+          "description": "Tamma #805: with [`Self::seats`], how many must approve.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SeatsPass"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "poll_interval_ms": {
           "type": [
             "integer",
@@ -1455,6 +1513,16 @@
         },
         "role": {
           "$ref": "#/definitions/Role"
+        },
+        "seats": {
+          "description": "Tamma #805 (engine 10): on a review, the 1 to [`MAX_SEATS`] different canonical roles that each review once, on their own. The client sends one receipt with `result` (`approved` or `rejected`) and [`StepReceipt::votes`]; the cell decides whether they pass. Always with [`Self::pass`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Role"
+          }
         },
         "stage_id": {
           "type": "string"

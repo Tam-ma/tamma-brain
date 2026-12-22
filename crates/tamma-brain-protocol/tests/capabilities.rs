@@ -96,3 +96,21 @@ fn calls_and_fill_is_negotiable_in_the_header() {
         ])
     );
 }
+
+/// Tamma #805: Desktop declares `seats` in the header too, after the older
+/// ones.
+#[test]
+fn seats_is_negotiable_in_the_header() {
+    use tamma_brain_protocol::{CAPABILITY_CALLS_AND_FILL, CAPABILITY_FOR_EACH, CAPABILITY_SEATS};
+    assert_eq!(CAPABILITY_SEATS, "seats");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["seats, calls_and_fill, for_each"]).expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_FOR_EACH.to_string(),
+            CAPABILITY_CALLS_AND_FILL.to_string(),
+            CAPABILITY_SEATS.to_string(),
+        ])
+    );
+}

@@ -706,6 +706,17 @@
               "type": "null"
             }
           ]
+        },
+        "votes": {
+          "description": "Of a step with `seats`, and only there (Tamma #805): how many seats approved, rejected or did not decide, sent with `result`. Passed to the cell unchanged within [`votes_ok`] (`400 invalid_votes`, `400 unexpected_votes`).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepVotes"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -752,6 +763,31 @@
         },
         "status": {
           "$ref": "#/definitions/TargetStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StepVotes": {
+      "description": "How the seats of a review voted (Tamma #805): counts only, who voted what stays on the client's computer. The cell reads each as a 32-bit integer, so a value it could not read does not parse here either; nor does a list, which the cell does not read as votes.",
+      "type": "object",
+      "required": [
+        "approved",
+        "rejected",
+        "undecided"
+      ],
+      "properties": {
+        "approved": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rejected": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "undecided": {
+          "description": "Seats that ran and gave no clear vote. A seat that never answered may be left out of every count.",
+          "type": "integer",
+          "format": "int32"
         }
       },
       "additionalProperties": false
