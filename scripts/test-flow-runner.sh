@@ -68,6 +68,18 @@ edited() {
   has edited 'any(.[]; .type == "replay.difference" and .event.to_stage == "outline")'
   echo "ok: replay on an edited playbook reports the differences"
 }
+# A workflow turned off in the signed index: refused with 409
+# WORKFLOW.NOT_AVAILABLE, starting nothing, and listed as unavailable, while
+# the one beside it starts (crates/tamma-brain-flows/tests/runner.rs).
+switched_off() {
+  local w=$worker
+  if command -v cygpath >/dev/null; then w=$(cygpath -w "$w"); fi
+  TAMMA_LITE_WORKER=$w cargo test -q -p tamma-brain-flows --test runner -- \
+    --ignored --exact a_workflow_turned_off_in_the_index_starts_nowhere_on_workerd \
+    >"$tmp/switched_off.log" 2>&1 || { tail -30 "$tmp/switched_off.log"; die "switched_off"; }
+  grep -q '^test result: ok. 1 passed' "$tmp/switched_off.log" || { tail -30 "$tmp/switched_off.log"; die "switched_off: did not run"; }
+  echo "ok: a workflow turned off in the index starts nowhere; the other starts"
+}
 # Each run has its own gateway and directory, so they can go side by side.
 together() {
   local pids=() p failed=0
@@ -77,3 +89,4 @@ together() {
 }
 together dry sandbox aborted
 together replay edited
+switched_off
