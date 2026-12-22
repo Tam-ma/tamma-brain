@@ -150,6 +150,8 @@ jobs:
         run: scripts/test-flow-store-env.sh --network
       - name: Relay key rotation, failed at every step
         run: scripts/test-flow-relay-keys.sh
+      - name: Elsa cell health check after a deploy
+        run: scripts/test-cell-health-check.sh
 
   guard:
     name: no-secret / no-instance guard

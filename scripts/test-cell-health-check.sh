@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Feeds deploy/hetzner/cell-health-check.sh the cell answers in
+# tests/cell-health/ and checks which pass and what is printed. Also checks
+# that the deploy finds the four cells and their pools in
+# deploy/docker-compose.cells.yml.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check="deploy/hetzner/cell-health-check.sh"
+fixtures="tests/cell-health"
+new_image="ghcr.io/tam-ma/tamma-elsa:sha-0123456"
+mid_image="ghcr.io/tam-ma/tamma-elsa:sha-89abcde"
+old_image="ghcr.io/tam-ma/tamma-elsa:sha-65fa001"
+hint="To go back, set the pool's previous image tag and deploy\."
+failures=0
+
+b64() { if [ -n "$1" ]; then printf '%s' "$1" | base64 | tr -d '\n'; else printf -- '-'; fi; }
+fx() { if [ -n "$1" ]; then tr -d '\n' < "$fixtures/$1"; fi; }
+# fxc <fixture> <cell>: the fixture as answered by another cell of its pool.
+fxc() { jq -c --arg c "$2" '.cell_id = $c' "$fixtures/$1"; }
+
+# line <service> <pool> <image> <reads store> <health body> <manifest body>
+line() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(b64 "$5")" "$(b64 "$6")"; }
+
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+# expect <name> <want exit> <grep -E pattern on the output> <input> [expected cells...]
+# With no expected cells, the cells are the services in the input.
+expect() {
+  local name="$1" want="$2" pattern="$3" input="$4"; shift 4
+  local out status=0 cells=("$@")
+  if [ "${#cells[@]}" -eq 0 ]; then
+    while IFS=$'\t' read -r s p _; do [ -n "$s" ] && cells+=("$s=$p"); done <<<"$input"
+  fi
+  out="$(printf '%s' "$input" | bash "$check" ${cells[@]+"${cells[@]}"} 2>&1)" || status=$?
+  printf -- '--- %s (exit %s)\n%s\n' "$name" "$status" "$out"
+  if [ "$status" -ne "$want" ]; then
+    fail "$name: exit $status, want $want"
+  elif ! grep -qE -- "$pattern" <<<"$out"; then
+    fail "$name: output does not match: $pattern"
+  fi
+  LAST_OUT="$out"
+}
+
+expect "new image, healthy" 0 \
+  '^desktop-cell-1 cell_id=desktop-cell-1 pool=desktop ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-0123456 flows=\{"channel":"production","seq":42,"commit":"0123456789abcdef0123456789abcdef01234567","checked_at":"2026-12-22T10:00:00\+00:00","last_failure":null\}$' \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")"
+
+expect "rollback: sha-65fa001, ready, no flows, manifest without flow_store" 0 \
+  '^saas-cell-1 cell_id=saas-cell-1 pool=saas ready=true image=ghcr\.io/tam-ma/tamma-elsa:sha-65fa001 flows: not reported \(old image\)$' \
+  "$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "$(fx old-image-manifest.json)")"
+
+expect "rollback: sha-65fa001 in a pool that reads the store" 1 \
+  "^::error title=Elsa cell health::saas-cell-1: reports no flow store\. $hint$" \
+  "$(line saas-cell-1 saas "$old_image" 1 "$(fx old-image-no-flows.json)" "$(fx old-image-manifest.json)")"
+
+expect "intermediate image: no flows in health, manifest flow_store" 0 \
+  '^saas-cell-1 .* flows: not reported \(old image\); manifest flow_store=\{"channel":"production","seq":41,.*"last_failure":null\}$' \
+  "$(line saas-cell-1 saas "$mid_image" 1 "$(fx old-image-no-flows.json)" "$(fx intermediate-image-manifest.json)")"
+
+expect "intermediate image, manifest reports a failed read" 1 \
+  "saas-cell-1: last read of the flow store failed: store_unreachable\. $hint$" \
+  "$(line saas-cell-1 saas "$mid_image" 1 "$(fx old-image-no-flows.json)" \
+    "$(jq -c '.flow_store.last_failure = "store_unreachable"' "$fixtures/intermediate-image-manifest.json")")"
+
+expect "not ready" 1 \
+  "^::error title=Elsa cell health::desktop-cell-2: not ready \(reason: seeding\)\. $hint$" \
+  "$(line desktop-cell-2 desktop "$new_image" 1 "$(fx not-ready.json)" "")"
+grep -qE '^desktop-cell-2 .* ready=false reason=seeding image=' <<<"$LAST_OUT" || fail "not ready: reason not on the cell line"
+
+expect "old image, not ready" 1 \
+  "saas-cell-1: not ready \(reason: none given\)\. $hint$" \
+  "$(line saas-cell-1 saas "$old_image" 0 "$(jq -c '.ready = false' "$fixtures/old-image-no-flows.json")" "")"
+
+expect "seq missing" 1 \
+  "^::error title=Elsa cell health::saas-cell-2: no flows from the flow store \(no seq\)\. $hint$" \
+  "$(line saas-cell-2 saas "$new_image" 1 "$(fx seq-missing.json)" "")"
+
+expect "last failure set" 1 \
+  "^::error title=Elsa cell health::desktop-cell-1: last read of the flow store failed: bad_signature\. $hint$" \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx last-failure.json)" "")"
+
+expect "no answer" 1 \
+  "^::error title=Elsa cell health::saas-cell-2 did not answer GET /internal/brain/v1/health with JSON\. $hint$" \
+  "$(line saas-cell-2 saas "$new_image" 1 "" "$(fx intermediate-image-manifest.json)")"
+
+expect "health not JSON" 1 \
+  'desktop-cell-2 did not answer' \
+  "$(line desktop-cell-2 desktop "$new_image" 1 '<html>' "")"
+
+# Only the allowed fields are printed, whatever else a cell sends.
+expect "unexpected fields are not printed" 0 '^desktop-cell-1 .*flows=\{"channel":"production","seq":42,' \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-extra-fields.json)" "")"
+if grep -q secret <<<"$LAST_OUT"; then fail "unexpected field printed (health)"; fi
+expect "unexpected fields in the manifest are not printed" 1 \
+  'saas-cell-1: reports cell_id <array>, pool saas; not ready \(reason: <object>\)' \
+  "$(line saas-cell-1 saas "$mid_image" 1 \
+    "$(jq -c '.ready = false | .reason = {"secret":"x"} | .cell_id = ["secret"]' "$fixtures/old-image-no-flows.json")" \
+    "$(jq -c '.secret = "x" | .flow_store.secret = "x" | .flow_store.commit = {"secret":"x"}' "$fixtures/intermediate-image-manifest.json")")"
+if grep -q secret <<<"$LAST_OUT"; then fail "unexpected field printed (manifest, non-scalar values)"; fi
+
+# The collection must hold every expected cell exactly once.
+all=(desktop-cell-1=desktop desktop-cell-2=desktop saas-cell-1=saas saas-cell-2=saas)
+healthy4="$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")
+$(line desktop-cell-2 desktop "$new_image" 1 "$(fxc new-image-healthy.json desktop-cell-2)" "")
+$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "")
+$(line saas-cell-2 saas "$old_image" 0 "$(fxc old-image-no-flows.json saas-cell-2)" "")"
+
+expect "all four cells" 0 '^saas-cell-2 ' "$healthy4" "${all[@]}"
+
+expect "missing cell" 1 '^::error title=Elsa cell health::saas-cell-2: no answer was collected\.' \
+  "$(head -n 3 <<<"$healthy4")" "${all[@]}"
+
+expect "only one healthy row" 1 '^::error title=Elsa cell health::desktop-cell-2: no answer was collected\.' \
+  "$(head -n 1 <<<"$healthy4")" "${all[@]}"
+
+expect "duplicated cell" 1 '^::error title=Elsa cell health::desktop-cell-1: reported more than once\.' \
+  "$healthy4
+$(head -n 1 <<<"$healthy4")" "${all[@]}"
+
+expect "truncated row" 1 '^::error title=Elsa cell health::a collected row is malformed \(row 4, 5 of 6 fields\)' \
+  "$(head -n 3 <<<"$healthy4")
+$(printf 'saas-cell-2\tsaas\t%s\t0\t%s' "$old_image" "$(b64 "$(fx old-image-no-flows.json)")")" "${all[@]}"
+grep -q '::error title=Elsa cell health::saas-cell-2: no answer was collected' <<<"$LAST_OUT" \
+  || fail "truncated row: the cell should count as missing"
+
+expect "row cut inside the health field" 1 'a collected row is malformed \(row 1, 4 of 6 fields\)' \
+  "$(printf 'desktop-cell-1\tdesktop\t%s\t1\t' "$new_image")" desktop-cell-1=desktop
+
+expect "unexpected cell" 1 '^::error title=Elsa cell health::a collected row is for desktop-cell-9, not an expected cell' \
+  "$healthy4
+$(line desktop-cell-9 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")" "${all[@]}"
+
+expect "cell in the wrong pool" 1 'saas-cell-1: collected as pool desktop, expected saas' \
+  "$(line saas-cell-1 desktop "$old_image" 0 "$(fx old-image-no-flows.json)" "")" saas-cell-1=saas
+
+# An answer from another cell, or another pool, is not this cell's health.
+expect "health from another cell" 1 '^::error title=Elsa cell health::desktop-cell-2: reports cell_id desktop-cell-1, pool desktop\.' \
+  "$(line desktop-cell-2 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")"
+expect "health from another pool" 1 'saas-cell-1: reports cell_id saas-cell-1, pool desktop\.' \
+  "$(line saas-cell-1 saas "$old_image" 0 "$(jq -c '.pool = "desktop"' "$fixtures/old-image-no-flows.json")" "")"
+
+expect "no cells expected" 1 'no Elsa cells to check' "" 
+
+# One bad cell fails the step, but every cell is still printed.
+expect "mixed pools" 1 \
+  '^saas-cell-1 .*flows: not reported \(old image\)$' \
+  "$(line desktop-cell-1 desktop "$new_image" 1 "$(fx new-image-healthy.json)" "")
+$(line saas-cell-1 saas "$old_image" 0 "$(fx old-image-no-flows.json)" "")
+$(line desktop-cell-2 desktop "$new_image" 1 "$(fx not-ready.json)" "")"
+
+# The workflow lists the cells from the compose file: each service with a
+# CELL_ID, with its CELL_POOL.
+if command -v yq >/dev/null 2>&1; then
+  listed="$(yq -r '.services | to_entries | .[] | select(.value.environment.CELL_ID != null) | .key + "=" + .value.environment.CELL_POOL' \
+    deploy/docker-compose.cells.yml | tr '\n' ' ')"
+  echo "--- cells in the compose file: $listed"
+  [ "$listed" = "${all[*]} " ] || fail "compose cells: $listed"
+elif [ -n "${CI:-}" ]; then
+  fail "yq is needed in CI"
+else
+  echo "--- yq not installed: the compose cell list is checked in CI only"
+fi
+
+if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "all cell health checks passed"
