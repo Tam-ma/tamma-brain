@@ -303,6 +303,22 @@
         "secret-tracked-rotate"
       ]
     },
+    "ReportValue": {
+      "description": "One reported value: a closed id or a SHA-256 (text), a count or a bool. Never free text, a fraction, a list or an object.",
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "RequirementsReceipt": {
       "description": "`desktop-requirements` step results: `assess` reports `verdict`, `ask` reports `questions`, `incorporate` reports `new_questions`.",
       "type": "object",
@@ -523,6 +539,26 @@
             }
           ]
         },
+        "hashes": {
+          "description": "Of a step with `hash` (Tamma #800): each hash's name and SHA-256 in lower-case hex, within [`hashes_ok`].",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "items": {
+          "description": "A `for_each` step's targets, and only there (Tamma #799). An empty list is sent and kept as `[]`; left out means \"not reported\", which is never a success. Passed to the cell unchanged; the cell checks the list (`400 invalid_items`, `400 unexpected_items`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/StepReceiptItem"
+          }
+        },
         "lint_passed": {
           "type": [
             "boolean",
@@ -545,6 +581,16 @@
               "type": "null"
             }
           ]
+        },
+        "report": {
+          "description": "Of a step with `output` (Tamma #800): the values it declares, each an id, a count, a bool or a SHA-256. Passed to the cell unchanged within [`report_ok`]; the cell checks them against the step.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/definitions/ReportValue"
+          }
         },
         "requirements": {
           "description": "`desktop-requirements` stages only.",
@@ -611,6 +657,63 @@
           ]
         }
       }
+    },
+    "StepReceiptItem": {
+      "description": "How one target of a `for_each` step ended.",
+      "type": "object",
+      "required": [
+        "id",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "description": "`target-0`, `target-1`, … without a gap.",
+          "type": "string"
+        },
+        "reason_code": {
+          "description": "Left out on `succeeded`, required otherwise (the cell checks it).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TargetReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/TargetStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TargetReasonCode": {
+      "description": "Why a target did not succeed: Tamma #799's closed list.",
+      "type": "string",
+      "enum": [
+        "failed",
+        "skipped_after_failure",
+        "approval_denied",
+        "plan_changed",
+        "missing_stage_output",
+        "truncated_stage_output",
+        "cancelled",
+        "interrupted",
+        "timed_out",
+        "unreachable",
+        "governance_denied",
+        "unknown_state",
+        "too_many_items"
+      ]
+    },
+    "TargetStatus": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "skipped",
+        "unknown"
+      ]
     },
     "TriageAutomation": {
       "type": "string",

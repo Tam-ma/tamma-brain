@@ -16,6 +16,14 @@ use crate::{
     settings::LiteSettings,
 };
 
+/// An admin body as `T`, refused as the seat service refuses it: a key
+/// named twice, at any depth, is `duplicate_key`.
+fn read_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, LiteResponse> {
+    tamma_brain_protocol::refuse_duplicate_keys(body)
+        .map_err(|m| LiteResponse::bad_request(format!("invalid JSON body: {m}")))?;
+    serde_json::from_slice(body).map_err(|_| LiteResponse::bad_request("invalid JSON body"))
+}
+
 pub struct Front {
     seats: SeatVerifier,
     admin_token_sha256: Option<[u8; 32]>,
@@ -47,8 +55,7 @@ impl Front {
             if !ct_eq(&sha256(&[bearer.as_bytes()]), &expected) {
                 return Err(CoreError::Unauthorized("invalid admin credential").into());
             }
-            let body: EraseSeatRequest = serde_json::from_slice(&req.body)
-                .map_err(|_| LiteResponse::bad_request("invalid JSON body"))?;
+            let body: EraseSeatRequest = read_body(&req.body)?;
             if !is_valid_id(&body.tenant_id) || !is_valid_id(&body.seat_id) {
                 return Err(LiteResponse::bad_request("invalid tenant_id or seat_id"));
             }
@@ -57,8 +64,7 @@ impl Front {
         if req.path == "/v1/devices/revoke" {
             if let Some(expected) = self.admin_token_sha256 {
                 if ct_eq(&sha256(&[bearer.as_bytes()]), &expected) {
-                    let body: RevokeDeviceRequest = serde_json::from_slice(&req.body)
-                        .map_err(|_| LiteResponse::bad_request("invalid JSON body"))?;
+                    let body: RevokeDeviceRequest = read_body(&req.body)?;
                     return match (body.tenant_id, body.seat_id) {
                         (Some(t), Some(s)) if is_valid_id(&t) && is_valid_id(&s) => {
                             Ok(seat_key(&t, &s))

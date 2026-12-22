@@ -5,12 +5,12 @@ use std::sync::Arc;
 use ed25519_dalek::VerifyingKey;
 use tamma_brain_core::{
     auth::{seat_key, DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
+    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, StoreUnavailable},
     util::ct_eq,
     CoreError, CoreResult,
 };
 
-use crate::storage::{IdemRow, SeatStorage};
+use crate::storage::{Claim, IdemRow, SeatStorage, StorageError};
 
 /// Device registry of one seat. Same rules as the gateway's
 /// `InMemoryDeviceRegistry`: idempotent re-registration, conflict on a new key
@@ -167,7 +167,8 @@ pub(crate) fn idem_key_string(key: &IdemKey) -> String {
 impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
     fn lookup(&self, key: &IdemKey, fingerprint: &[u8; 32], now_ms: u64) -> IdemOutcome {
         match self.store.idem_get(&idem_key_string(key)) {
-            Some(r) if now_ms.saturating_sub(r.stored_at_ms) < self.ttl_ms => {
+            Err(StorageError) => IdemOutcome::Unavailable,
+            Ok(Some(r)) if now_ms.saturating_sub(r.stored_at_ms) < self.ttl_ms => {
                 if ct_eq(&r.fingerprint, fingerprint) {
                     IdemOutcome::Hit(Arc::from(r.body))
                 } else {
@@ -178,15 +179,23 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         }
     }
 
-    fn store(
+    /// Lite runs no cell spawns, so no re-ask mints a child's token here:
+    /// no position is kept, and [`Self::run_mark`] gives the mark alone (a
+    /// mint from it would answer `503`, never a token in the wrong place).
+    fn store_at(
         &self,
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
+        _position: PositionWrite<'_>,
         now_ms: u64,
     ) -> IdemOutcome {
         let k = idem_key_string(&key);
-        if let Some(r) = self.store.idem_get(&k) {
+        let cached = match self.store.idem_get(&k) {
+            Ok(r) => r,
+            Err(StorageError) => return IdemOutcome::Unavailable,
+        };
+        if let Some(r) = cached {
             if now_ms.saturating_sub(r.stored_at_ms) < self.ttl_ms {
                 return if ct_eq(&r.fingerprint, &fingerprint) {
                     IdemOutcome::Hit(Arc::from(r.body))
@@ -202,7 +211,7 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
         };
         let step_advancing =
             matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0;
-        let committed = if step_advancing {
+        let claim = if step_advancing {
             let scope = hex::encode(key.scope);
             let target_hwm = if key.op == Op::Cancel {
                 u32::MAX
@@ -214,21 +223,35 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
             // exposed unless the high-water claim persisted too.
             self.store
                 .idem_claim_step(&k, row, &scope, key.step_seq, target_hwm)
+        } else if self.store.idem_put(&k, row) {
+            Claim::Claimed
         } else {
-            self.store.idem_put(&k, row)
+            Claim::Failed
         };
-        if committed {
-            IdemOutcome::Miss
-        } else {
-            // Fail closed: a step whose answer or high-water mark was not
-            // recorded is not sent, so its token can never be replayed into
-            // a second branch.
-            IdemOutcome::Conflict
+        // Either way the answer is not sent unless it was recorded, so its
+        // token can never be replayed into a second branch.
+        match claim {
+            Claim::Claimed => IdemOutcome::Miss,
+            Claim::Conflict => IdemOutcome::Conflict,
+            Claim::Failed => IdemOutcome::Unavailable,
         }
     }
 
-    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
-        self.store.hwm_get(&hex::encode(scope))
+    fn high_water(&self, scope: &[u8; 16], _now_ms: u64) -> Result<Option<u32>, StoreUnavailable> {
+        self.store
+            .hwm_get(&hex::encode(scope))
+            .map_err(|StorageError| StoreUnavailable)
+    }
+
+    fn run_mark(&self, scope: &[u8; 16], now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        Ok(RunMark {
+            high_water: self.high_water(scope, now_ms)?,
+            position: None,
+        })
+    }
+
+    fn clear_positions(&self, _scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
+        Ok(())
     }
 
     fn purge_expired(&self, _now_ms: u64) -> usize {

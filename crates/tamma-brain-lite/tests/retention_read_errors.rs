@@ -1,11 +1,11 @@
 //! Retention decisions when seat storage reads fail. A failed read must never
 //! schedule a wipe, and stored data must still get an alarm.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tamma_brain_lite::{
     retention::{after_request, on_alarm, AlarmAction, Retention, ALARM_RETRY_MS, ERASE_AT_KEY},
-    storage::{IdemRow, MemSeatStorage, SeatStorage, StorageError},
+    storage::{Claim, IdemRow, MemSeatStorage, SeatStorage, StorageError},
 };
 use tamma_brain_protocol::RunEvent;
 
@@ -16,6 +16,10 @@ use tamma_brain_protocol::RunEvent;
 struct Failing {
     m: MemSeatStorage,
     fail: AtomicBool,
+    /// Only the atomic step claim fails; every read works.
+    fail_claims: AtomicBool,
+    /// Step claims attempted.
+    claims: AtomicU32,
 }
 
 impl Failing {
@@ -55,13 +59,19 @@ impl SeatStorage for Failing {
     fn replay_insert(&self, i: [u8; 32], e: u64, n: u64) -> bool {
         self.m.replay_insert(i, e, n)
     }
-    fn idem_get(&self, k: &str) -> Option<IdemRow> {
+    fn idem_get(&self, k: &str) -> Result<Option<IdemRow>, StorageError> {
+        if self.failing() {
+            return Err(StorageError);
+        }
         self.m.idem_get(k)
     }
     fn idem_put(&self, k: &str, r: IdemRow) -> bool {
         self.m.idem_put(k, r)
     }
-    fn hwm_get(&self, s: &str) -> Option<u32> {
+    fn hwm_get(&self, s: &str) -> Result<Option<u32>, StorageError> {
+        if self.failing() {
+            return Err(StorageError);
+        }
         self.m.hwm_get(s)
     }
     fn hwm_put(&self, s: &str, q: u32, n: u64) -> bool {
@@ -74,9 +84,10 @@ impl SeatStorage for Failing {
         scope: &str,
         step_seq: u32,
         target_hwm: u32,
-    ) -> bool {
-        if self.failing() {
-            return false;
+    ) -> Claim {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+        if self.failing() || self.fail_claims.load(Ordering::SeqCst) {
+            return Claim::Failed;
         }
         self.m.idem_claim_step(k, r, scope, step_seq, target_hwm)
     }
@@ -162,12 +173,36 @@ fn failed_atomic_step_claim_leaves_no_replayable_cache_or_hwm() {
         op: Op::Cancel,
     };
     let fp = [0x11; 32];
+    // Reads that fail are unavailable, not a miss (503).
+    assert_eq!(idem.lookup(&key, &fp, 1_001), IdemOutcome::Unavailable);
+    assert_eq!(
+        idem.high_water(&key.scope, 0),
+        Err(tamma_brain_core::store::StoreUnavailable)
+    );
+    // Reads work and only the claim itself fails: the write gets as far as
+    // the claim, and that failure is not a conflict: nothing is known (503).
+    st.fail.store(false, Ordering::SeqCst);
+    st.fail_claims.store(true, Ordering::SeqCst);
     assert_eq!(
         idem.store(key, fp, Arc::from(&b"{\"decision\":\"halt\"}"[..]), 1_000),
+        IdemOutcome::Unavailable
+    );
+    assert_eq!(st.claims.load(Ordering::SeqCst), 1, "the claim was tried");
+    // Neither cached response nor HWM was written when the atomic claim failed.
+    assert_eq!(idem.lookup(&key, &fp, 1_001), IdemOutcome::Miss);
+    assert_eq!(idem.high_water(&key.scope, 0), Ok(None));
+    st.fail_claims.store(false, Ordering::SeqCst);
+    // A real conflict stays one.
+    assert_eq!(
+        idem.store(key, fp, Arc::from(&b"{}"[..]), 1_002),
+        IdemOutcome::Miss
+    );
+    let later = IdemKey {
+        op: Op::NextStep,
+        ..key
+    };
+    assert_eq!(
+        idem.store(later, [0x22; 32], Arc::from(&b"{}"[..]), 1_003),
         IdemOutcome::Conflict
     );
-    // Neither cached response nor HWM was written when the atomic claim failed.
-    st.fail.store(false, Ordering::SeqCst);
-    assert_eq!(idem.lookup(&key, &fp, 1_001), IdemOutcome::Miss);
-    assert_eq!(idem.high_water(&key.scope), None);
 }

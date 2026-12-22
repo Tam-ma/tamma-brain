@@ -7,11 +7,25 @@
 
 /// Idempotency insert-if-absent + atomic high-water claim.
 ///
-/// * `KEYS[1]` entry key, `KEYS[2]` high-water key
+/// * `KEYS[1]` entry key, `KEYS[2]` high-water key, `KEYS[3]` position key,
+///   `KEYS[4]` terminal-record key (all of one run share a hash slot)
 /// * `ARGV[1]` fingerprint (32 bytes), `ARGV[2]` body, `ARGV[3]` entry TTL ms,
 ///   `ARGV[4]` step_seq, `ARGV[5]` `1` iff step-advancing op (`next`/`respond`/`cancel`
 ///   with `step_seq > 0`), `ARGV[6]` hwm TTL ms, `ARGV[7]` target hwm (`u32::MAX`
-///   for cancel, else `step_seq`)
+///   for cancel, else `step_seq`), `ARGV[8]` what to do to the run's position:
+///   empty to leave it, `-` to delete it (the run ended), anything else is
+///   the new position, `ARGV[9]` `1` iff this answer ends the run: its body
+///   is then claimed as the run's terminal record (no TTL) with the step
+///
+/// A run that already has a terminal record answers an ending write, or a
+/// step write that sets a position (one that lands late), with
+/// `{3, record}` and writes nothing: the run ends once, and stays ended.
+/// The step a kept position follows (bytes 2..5, little-endian) bounds the
+/// claim like the mark, even after the mark has expired.
+///
+/// The position changes only when this call wins the step, in the same
+/// transaction as the mark. It has no TTL: a cell run can wait on a person
+/// for as long as it takes, and its position goes when the run ends.
 ///
 /// Returns `{0}` when claimed and inserted, `{1, stored}` when this exact entry
 /// already exists (`stored` = `fingerprint ‖ body`), or `{2}` when another
@@ -21,9 +35,23 @@ local cur = redis.call('GET', KEYS[1])
 if cur then
   return {1, cur}
 end
+-- An ending, or a step write that lands late, never brings back a position.
+if ARGV[9] == '1' or (ARGV[5] == '1' and ARGV[8] ~= '' and ARGV[8] ~= '-') then
+  local ended = redis.call('GET', KEYS[4])
+  if ended then
+    return {3, ended}
+  end
+end
 if ARGV[5] == '1' then
   local seq = tonumber(ARGV[4])
   local hwm = tonumber(redis.call('GET', KEYS[2]) or '-1')
+  -- A kept position's step is a floor even once the mark has expired.
+  local pos = redis.call('GET', KEYS[3])
+  if pos and string.len(pos) >= 5 then
+    local answered = string.byte(pos, 2) + string.byte(pos, 3) * 256
+      + string.byte(pos, 4) * 65536 + string.byte(pos, 5) * 16777216
+    if answered > hwm then hwm = answered end
+  end
   if hwm >= seq then
     return {2}
   end
@@ -31,10 +59,35 @@ if ARGV[5] == '1' then
   if next_hwm < seq then next_hwm = seq end
   redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
   redis.call('SET', KEYS[2], tostring(next_hwm), 'PX', ARGV[6])
+  if ARGV[8] == '-' then
+    redis.call('DEL', KEYS[3])
+  elseif ARGV[8] ~= '' then
+    redis.call('SET', KEYS[3], ARGV[8])
+  end
+  if ARGV[9] == '1' then
+    redis.call('SET', KEYS[4], ARGV[2])
+  end
   return {0}
 end
 redis.call('SET', KEYS[1], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
 return {0}
+"#;
+
+/// A run's terminal record, claimed once (the cell's own endings).
+///
+/// * `KEYS[1]` terminal-record key, `KEYS[2]` position key (one hash slot)
+/// * `ARGV[1]` the record
+///
+/// Returns the run's record: the one it had, or `ARGV[1]`, written with no
+/// TTL while the position (the run has ended) is deleted.
+pub const TERMINAL_CLAIM: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  return cur
+end
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2])
+return ARGV[1]
 "#;
 
 /// Device registration.

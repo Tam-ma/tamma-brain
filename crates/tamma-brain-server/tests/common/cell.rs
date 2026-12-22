@@ -97,6 +97,8 @@ struct Instance {
     finished: bool,
     /// Child instances only: the parent's instance id.
     parent: Option<String>,
+    /// The bookmark before the last advance (for a stale re-ask).
+    prev_bookmark: Option<String>,
     /// How a cancelled instance ended (returned by a repeat cancel).
     outcome: Option<InternalCellDecision>,
 }
@@ -120,10 +122,40 @@ struct Inner {
     next_reply: Mutex<Option<InternalCellDecision>>,
     /// `child_states` on every run `/workflows/active` reports.
     active_child_states: Mutex<Option<Vec<tamma_brain_protocol::ChildState>>>,
+    /// `children` entries on every run `/workflows/active` reports.
+    active_children: Mutex<Option<Vec<InternalActiveRun>>>,
+    /// A `subflow-parent` re-ask reports its child as waiting for a person
+    /// (no child at a step) instead of at its step.
+    reask_child_waiting: std::sync::atomic::AtomicBool,
+    /// A `subflow-parent` re-ask reports its child as running its own
+    /// children (a nested spawn): not at a step, and not waiting for a
+    /// person, as the bridge reports such a child.
+    reask_child_nested: std::sync::atomic::AtomicBool,
+    /// An approval of a `subflow-parent`'s wait starts its child (its
+    /// `sub_flow` stage), as an answer that spawns.
+    wait_answer_spawns: std::sync::atomic::AtomicBool,
+    /// The next `subflow-parent` re-ask reports its child where it was
+    /// before its last step: a re-ask the cell answered just before another
+    /// replica's step of the child went through.
+    stale_reask: std::sync::atomic::AtomicBool,
     /// Seat erases still to answer `503 seat_busy`.
     busy: AtomicU32,
     /// How long every request takes, in milliseconds.
     delay_ms: AtomicU64,
+    /// A resume of a finished instance answers with how it ended, as the
+    /// bridge does for an ending it marks replayable.
+    replay_endings: std::sync::atomic::AtomicBool,
+    /// The next `respond` is answered at once and its reply held back this
+    /// long (milliseconds): a reply still on its way while others go on.
+    respond_reply_delay_ms: AtomicU64,
+    /// Requests still to hold at the rendezvous, and the barrier they meet
+    /// at: each waits there until all have arrived, so they provably run
+    /// at the same time.
+    rendezvous: Mutex<Option<(u32, Arc<tokio::sync::Barrier>)>>,
+    /// The next owner cancel that answers `not_delivered` carries this body
+    /// (as newer cells send it).
+    not_delivered_body: Mutex<Option<Value>>,
+    duplicate_instance_id: Mutex<Option<String>>,
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -185,8 +217,18 @@ impl MockCell {
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             active_child_states: Mutex::new(None),
+            active_children: Mutex::new(None),
+            reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
+            reask_child_nested: std::sync::atomic::AtomicBool::new(false),
+            wait_answer_spawns: std::sync::atomic::AtomicBool::new(false),
+            stale_reask: std::sync::atomic::AtomicBool::new(false),
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
+            replay_endings: std::sync::atomic::AtomicBool::new(false),
+            respond_reply_delay_ms: AtomicU64::new(0),
+            rendezvous: Mutex::new(None),
+            not_delivered_body: Mutex::new(None),
+            duplicate_instance_id: Mutex::new(None),
         });
         let app = Router::new()
             .route(PATH_START, post(start))
@@ -268,6 +310,37 @@ impl MockCell {
     }
 
     /// Every run `/workflows/active` reports carries `states`.
+    pub fn active_children(&self, children: Option<Vec<InternalActiveRun>>) {
+        *self.inner.active_children.lock().expect("lock") = children;
+    }
+
+    /// The next `subflow-parent` re-ask reports its child at the bookmark
+    /// it had before its last step.
+    pub fn stale_reask_once(&self) {
+        self.inner
+            .stale_reask
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A `subflow-parent` re-ask reports its child as running children of
+    /// its own (no child at a step; its state `running`).
+    pub fn reask_child_nested(&self, nested: bool) {
+        self.inner
+            .reask_child_nested
+            .store(nested, Ordering::Relaxed);
+    }
+
+    /// An approval of a `subflow-parent`'s wait starts its child.
+    pub fn wait_answer_spawns(&self, on: bool) {
+        self.inner.wait_answer_spawns.store(on, Ordering::Relaxed);
+    }
+
+    pub fn reask_child_waiting(&self, waiting: bool) {
+        self.inner
+            .reask_child_waiting
+            .store(waiting, Ordering::Relaxed);
+    }
+
     pub fn active_child_states(&self, states: Option<Vec<tamma_brain_protocol::ChildState>>) {
         *self.inner.active_child_states.lock().expect("lock") = states;
     }
@@ -275,6 +348,51 @@ impl MockCell {
     /// The next `n` seat erases answer `503 {"error":"seat_busy"}`.
     pub fn busy_next(&self, n: u32) {
         self.inner.busy.store(n, Ordering::Relaxed);
+    }
+
+    /// A resume of a finished instance answers with how it ended (the
+    /// bridge's replayable endings), not a bare `409`.
+    pub fn replay_endings(&self, on: bool) {
+        self.inner.replay_endings.store(on, Ordering::Relaxed);
+    }
+
+    /// The next `respond` is done at once, and its reply reaches the
+    /// gateway only `delay` later.
+    pub fn delay_next_respond_reply(&self, delay: Duration) {
+        let ms = delay.as_millis() as u64;
+        self.inner
+            .respond_reply_delay_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    /// The next `n` requests wait inside the cell until all `n` have
+    /// arrived (at most 5 s; one that waits longer is answered `500`), so
+    /// they provably overlap.
+    pub fn rendezvous(&self, n: u32) {
+        *self.inner.rendezvous.lock().expect("lock") =
+            Some((n, Arc::new(tokio::sync::Barrier::new(n as usize))));
+    }
+
+    /// Every unfinished child instance ends on its own with `decision` (a
+    /// wait timer or the parked-run sweep, as the cell ends a run).
+    pub fn end_children_with(&self, decision: InternalCellDecision) {
+        let mut m = self.inner.instances.lock().expect("lock");
+        for i in m.values_mut().filter(|i| i.parent.is_some() && !i.finished) {
+            i.finished = true;
+            i.pending_wait = None;
+            i.outcome = Some(decision.clone());
+        }
+    }
+
+    /// The next owner cancel that answers `not_delivered` sends `body` with it.
+    pub fn not_delivered_body(&self, body: Value) {
+        *self.inner.not_delivered_body.lock().expect("lock") = Some(body);
+    }
+
+    /// The next owner cancel that answers `not_delivered` with a body also
+    /// names a second `elsa_instance_id` (a duplicate key, first).
+    pub fn duplicate_instance_id_next_cancel(&self, other: &str) {
+        *self.inner.duplicate_instance_id.lock().expect("lock") = Some(other.to_string());
     }
 
     /// Every request takes `delay` from now on.
@@ -353,6 +471,24 @@ async fn verify(State(inner): State<Arc<Inner>>, req: Request, next: Next) -> Re
     let delay = inner.delay_ms.load(Ordering::Relaxed);
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let meet = {
+        let mut r = inner.rendezvous.lock().expect("lock");
+        match r.as_mut() {
+            Some((left, barrier)) if *left > 0 => {
+                *left -= 1;
+                Some(barrier.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(barrier) = meet {
+        if tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .is_err()
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
     let (mut parts, body) = req.into_parts();
     let h = |n: &str| {
@@ -502,6 +638,7 @@ fn new_instance(inner: &Inner, workflow_id: &str, stage: &str) -> (String, Strin
             last_wait: None,
             finished: false,
             parent: None,
+            prev_bookmark: None,
             outcome: None,
             events: vec![RunEvent {
                 acceptance: None,
@@ -620,11 +757,68 @@ async fn start(
     )
 }
 
+/// A `sub_flow` parent's spawn answer: its one child at its step, or, when
+/// the child waits for a person, no child at a step and only its state.
+fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
+    let m = inner.instances.lock().expect("lock");
+    let cid = m[&parent].children[0].clone();
+    let child = m[&cid].clone();
+    drop(m);
+    // A child at a wait for a person is not at a step, as in the bridge.
+    let waiting = inner.reask_child_waiting.load(Ordering::Relaxed) || child.pending_wait.is_some();
+    let stale = inner.stale_reask.swap(false, Ordering::Relaxed);
+    let child_bookmark = match (&child.prev_bookmark, stale) {
+        (Some(prev), true) => prev.clone(),
+        _ => child.bookmark.clone(),
+    };
+    let state = if waiting {
+        tamma_brain_protocol::ChildRunState::WaitingForPerson
+    } else {
+        tamma_brain_protocol::ChildRunState::Running
+    };
+    let nested = inner.reask_child_nested.load(Ordering::Relaxed);
+    let children = if waiting || nested || child.finished {
+        vec![]
+    } else {
+        vec![InternalChildSpawn {
+            elsa_instance_id: cid.clone(),
+            bookmark_token: child_bookmark,
+            workflow_id: "desktop-coding".into(),
+            role: Role::Developer,
+            step: step(&child.stage, "the child flow's step"),
+            inputs: None,
+            reads_stages: None,
+        }]
+    };
+    let states = (!child.finished).then(|| {
+        vec![tamma_brain_protocol::ChildState {
+            child_run_id: cid,
+            state,
+        }]
+    });
+    respond(
+        parent,
+        bookmark,
+        InternalCellDecision::SpawnSubWorkflows {
+            stage_id: "fan".into(),
+            await_all: true,
+            children,
+            child_states: states,
+        },
+    )
+}
+
 fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     let mut m = inner.instances.lock().expect("lock");
     let i = m.get_mut(id).expect("instance");
     i.stage = stage.into();
-    i.bookmark = format!("bookmark-{id}-{stage}");
+    // Like Elsa: every suspension has its own bookmark, even at the same
+    // stage again.
+    let n = inner.seq.fetch_add(1, Ordering::Relaxed);
+    i.prev_bookmark = Some(std::mem::replace(
+        &mut i.bookmark,
+        format!("bookmark-{id}-{stage}-{n}"),
+    ));
     i.bookmark.clone()
 }
 
@@ -732,6 +926,7 @@ async fn next(
                 assumed: None,
                 assumption_reason: None,
                 expires_at_ms: Some(now + 60_000),
+                binds: None,
             }),
         );
     }
@@ -762,6 +957,7 @@ async fn next(
                         text: "Which platforms?".into(),
                         options: vec!["macOS".into(), "Windows".into()],
                     }]),
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -824,6 +1020,7 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -900,6 +1097,7 @@ async fn next(
                     assumption_reason: None,
                     expires_at_ms: None,
                     questions: None,
+                    binds: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -926,6 +1124,13 @@ async fn next(
                 })),
                 ctx,
             )
+        }
+        // Tamma #798: a `sub_flow` stage runs one child flow.
+        "plan" if inst.workflow_id == "subflow-parent" => {
+            let (cid, _) = new_instance(inner, "desktop-coding", "red");
+            let bm = advance_bookmark(inner, &id, "fan");
+            adopt(inner, &id, vec![cid]);
+            subflow_answer(inner, id, bm)
         }
         "plan" if inst.workflow_id == "coding-fanout" => {
             let (cid, cbm) = new_instance(inner, "desktop-coding", "red");
@@ -1080,6 +1285,19 @@ async fn next(
 
 async fn respond_wait(
     State(inner): State<Arc<Inner>>,
+    tenant: Extension<VerifiedTenant>,
+    req: Json<InternalCellRespondRequest>,
+) -> Response {
+    let reply = respond_now(State(inner.clone()), tenant, req).await;
+    let delay = inner.respond_reply_delay_ms.swap(0, Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    reply
+}
+
+async fn respond_now(
+    State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
     Json(req): Json<InternalCellRespondRequest>,
 ) -> Response {
@@ -1102,6 +1320,14 @@ async fn respond_wait(
         )
             .into_response();
     };
+    // The bridge replays a replayable ending to any respond (a resume or a
+    // late answer to a wait), whatever its bookmark: the instance has
+    // finished.
+    if inst.finished && inner.replay_endings.load(Ordering::Relaxed) {
+        if let Some(ended) = inst.outcome.clone() {
+            return respond(req.elsa_instance_id, inst.bookmark, ended);
+        }
+    }
     if inst.bookmark != req.bookmark_token {
         return StatusCode::CONFLICT.into_response();
     }
@@ -1149,7 +1375,13 @@ async fn respond_wait(
                 }),
             );
         }
-        let bm = advance_bookmark(&inner, &req.elsa_instance_id, &inst.stage);
+        // Tamma #798: asking again where a `sub_flow` parent is answers
+        // its spawn again, with the same child.
+        if inst.workflow_id == "subflow-parent" && inst.stage == "fan" {
+            return subflow_answer(&inner, req.elsa_instance_id, inst.bookmark);
+        }
+        // The cell answers the step again with its existing bookmark.
+        let bm = inst.bookmark.clone();
         if let Some(i) = inner
             .instances
             .lock()
@@ -1222,6 +1454,12 @@ async fn respond_wait(
     }
     if choice == "deny" {
         return respond(req.elsa_instance_id, bm, InternalCellDecision::NotDelivered);
+    }
+    if inst.workflow_id == "subflow-parent" && inner.wait_answer_spawns.load(Ordering::Relaxed) {
+        let (cid, _) = new_instance(&inner, "desktop-coding", "red");
+        let bm = advance_bookmark(&inner, &req.elsa_instance_id, "fan");
+        adopt(&inner, &req.elsa_instance_id, vec![cid]);
+        return subflow_answer(&inner, req.elsa_instance_id, bm);
     }
     respond(
         req.elsa_instance_id,
@@ -1313,8 +1551,8 @@ async fn active(
                     .filter(|_| human)
                     .map(InternalCellDecision::AwaitHuman),
                 child_instance_ids: Some(vec![]),
-                children: None,
                 child_states: inner.active_child_states.lock().expect("lock").clone(),
+                children: inner.active_children.lock().expect("lock").clone(),
                 round: u32::from(human),
                 bookmark_token: i.bookmark.clone(),
                 run_context: ctx,
@@ -1365,6 +1603,34 @@ async fn cancel(
     let bookmark = i.bookmark.clone();
     let children = i.children.clone();
     if let Some(d) = inner.cancel_reply.lock().expect("lock").take() {
+        if matches!(d, InternalCellDecision::NotDelivered) {
+            if let Some(body) = inner.not_delivered_body.lock().expect("lock").take() {
+                let mut v = serde_json::to_value(InternalCellDirectiveResponse {
+                    run_context: ctx,
+                    elsa_instance_id: req.elsa_instance_id.clone(),
+                    bookmark_token: bookmark,
+                    workflow_version: "2.3.0".into(),
+                    pack_version: "tamma-elsa@46".into(),
+                    decision: d,
+                })
+                .expect("json");
+                v["decision"]["body"] = body;
+                if let Some(other) = inner.duplicate_instance_id.lock().expect("lock").take() {
+                    let raw = v.to_string();
+                    let raw = format!(
+                        "{{\"elsa_instance_id\":{},{}",
+                        Value::String(other),
+                        &raw[1..]
+                    );
+                    return (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        raw,
+                    )
+                        .into_response();
+                }
+                return Json(v).into_response();
+            }
+        }
         return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
     }
     if i.finished {

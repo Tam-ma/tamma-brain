@@ -69,6 +69,9 @@ fn ok(kinds: &[DocumentKind]) -> StepReceipt {
         changed: None,
         executed_role: None,
         result: None,
+        items: None,
+        hashes: None,
+        report: None,
     }
 }
 
@@ -108,6 +111,9 @@ fn failed() -> StepReceipt {
         changed: None,
         executed_role: None,
         result: None,
+        items: None,
+        hashes: None,
+        report: None,
     }
 }
 
@@ -138,6 +144,7 @@ fn start_with(
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: protocol_version.map(str::to_string),
+                inputs: None,
             },
             NOW,
         )
@@ -634,6 +641,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            inputs: None,
         },
         NOW,
     );
@@ -649,6 +657,7 @@ fn child_only_workflows_cannot_be_started() {
             issue: issue(),
             client_request_id: None,
             protocol_version: None,
+            inputs: None,
         },
         NOW,
     );
@@ -1294,6 +1303,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
                 issue: issue(),
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
+                inputs: None,
             },
             NOW,
         );
@@ -2171,6 +2181,7 @@ fn clients_without_optional_max_turns_are_told_to_update() {
         protocol_version: protocol.map(Into::into),
         run_context: None,
         capabilities,
+        inputs: None,
     };
     for (protocol, caps) in [
         (Some("v2"), None),
@@ -2504,6 +2515,9 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         acceptance: None,
         executed_role: role,
         result: None,
+        items: None,
+        hashes: None,
+        report: None,
     };
 
     // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.
@@ -2728,6 +2742,7 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         issue: issue(),
         client_request_id: None,
         protocol_version: Some("v2".into()),
+        inputs: None,
     };
     let err = e
         .start_run(&auth(), &request(&["optional_max_turns"]), NOW)
@@ -2895,4 +2910,110 @@ fn new_run_workflow_ids_are_those_of_the_active_pack() {
     let mut want: Vec<_> = active.workflows.keys().cloned().collect();
     want.sort();
     assert_eq!(ids, want);
+}
+
+/// The cell's bounds on `items`, `report` and `hashes` are checked by the
+/// shared receipt check, so every path (Elsa advance, evaluate, and the
+/// pack engine of Full and Lite) refuses the same receipts with the cell's
+/// codes.
+#[test]
+fn receipt_bounds_are_checked_on_every_path_with_the_cells_codes() {
+    use tamma_brain_protocol::{ReportValue, StepReceiptItem, TargetStatus};
+    let item = |n: usize| StepReceiptItem {
+        id: format!("target-{n}"),
+        status: TargetStatus::Succeeded,
+        reason_code: None,
+    };
+    let code = |r: &StepReceipt| match validate_receipt(r) {
+        Err(CoreError::BadRequest(m)) => Some(m),
+        Err(e) => panic!("{e:?}"),
+        Ok(()) => None,
+    };
+    let mut r = ok(&[]);
+    r.items = Some((0..32).map(item).collect());
+    assert_eq!(code(&r), None);
+    r.items = Some((0..33).map(item).collect());
+    assert_eq!(code(&r).as_deref(), Some("invalid_items"));
+
+    let mut r = ok(&[]);
+    let sha = "a".repeat(64);
+    r.hashes = Some((0..4).map(|n| (format!("h{n}"), sha.clone())).collect());
+    assert_eq!(code(&r), None);
+    r.hashes = Some((0..5).map(|n| (format!("h{n}"), sha.clone())).collect());
+    assert_eq!(code(&r).as_deref(), Some("invalid_hashes"));
+    r.hashes = Some([("h".to_string(), sha.to_uppercase())].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_hashes"));
+
+    let mut r = ok(&[]);
+    r.report = Some([("met".to_string(), ReportValue::Count(1_000_000))].into());
+    assert_eq!(code(&r), None);
+    r.report = Some([("met".to_string(), ReportValue::Count(1_000_001))].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+    r.report = Some([("met".to_string(), ReportValue::Text("Free text".into()))].into());
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+    r.report = Some(
+        (0..17)
+            .map(|n| (format!("f{n}"), ReportValue::Bool(true)))
+            .collect(),
+    );
+    assert_eq!(code(&r).as_deref(), Some("invalid_report"));
+
+    // The pack engine refuses it before anything else.
+    let e = engine();
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
+    let mut r = ok(&[]);
+    r.items = Some((0..33).map(item).collect());
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let req = NextStepRequest {
+        run_token: run.sealed.clone(),
+        step_seq: run.seq,
+        stage_id: run.stage.clone(),
+        receipt: r,
+    };
+    let Err(err) = e.advance(claims, &req, NOW + 1) else {
+        panic!("33 items were taken");
+    };
+    assert!(
+        matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
+        "{err:?}"
+    );
+}
+
+/// An evaluation checks any receipt it is given, whatever its kind: an
+/// ambiguity evaluation does not read it, but it is still refused out of
+/// bounds, as on the other paths.
+#[test]
+fn every_evaluation_checks_a_receipt_it_is_given() {
+    use tamma_brain_protocol::{AutonomyLevel, EvaluateKind, StepReceiptItem, TargetStatus};
+    let e = engine();
+    let (run, _) = start_with(&e, "sample-main", Some("v2"));
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 1).expect("open");
+    let mut r = ok(&[]);
+    r.items = Some(
+        (0..33)
+            .map(|n| StepReceiptItem {
+                id: format!("target-{n}"),
+                status: TargetStatus::Succeeded,
+                reason_code: None,
+            })
+            .collect(),
+    );
+    for kind in [
+        EvaluateKind::Ambiguity,
+        EvaluateKind::PlanCritique,
+        EvaluateKind::Gate,
+    ] {
+        let req = EvaluateRequest {
+            run_token: run.sealed.clone(),
+            kind,
+            autonomy: AutonomyLevel::Guided,
+            issue: None,
+            receipt: Some(r.clone()),
+        };
+        let err = e.evaluate(&claims, &req).expect_err("refused");
+        assert!(
+            matches!(&err, CoreError::BadRequest(m) if m == "invalid_items"),
+            "{kind:?}: {err:?}"
+        );
+    }
 }

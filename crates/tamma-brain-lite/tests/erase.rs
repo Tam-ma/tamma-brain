@@ -176,8 +176,8 @@ fn storage_erase_drops_every_row_but_the_binding_and_tombstones() {
     assert_eq!(st.device_key("d1"), None);
     assert!(st.device_is_revoked("d1") && st.device_is_revoked("d2"));
     assert!(st.device_is_revoked(tamma_brain_core::auth::ERASED_SEAT_MARKER));
-    assert_eq!(st.idem_get("k"), None);
-    assert_eq!(st.hwm_get("scope"), None);
+    assert_eq!(st.idem_get("k"), Ok(None));
+    assert_eq!(st.hwm_get("scope"), Ok(None));
     assert_eq!(st.meta_get("channel_seq").expect("read"), None);
     // The proof id record is gone too.
     assert!(st.replay_insert([1; 32], 10_000, 6));

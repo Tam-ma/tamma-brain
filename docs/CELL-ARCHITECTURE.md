@@ -115,11 +115,14 @@ token: a child token is pinned to the child's cell and Elsa instance, so the cel
 child's `run_id` and instance. The cell checks that the caller's tenant and seat own the
 run (`404` otherwise) and answers with a terminal decision: `halt(cancelled)` when this
 call ended the run, or the run's earlier outcome (`complete`, `not_delivered`, `escalate`
-or `halt`) when it had already ended, so a repeat cancel is safe. Any other decision is an
-upstream error. A cancelled child ends `halted`; once the client submits that terminal
-token at the parent's fan-in, the cell escalates `child_not_completed` instead of
-waiting. For an already-ended run the gateway seals the summary from the token it was
-sent, so `steps_executed` and `receipt_chain_hash` can lag the original completion. Cancelling a parent cascades to its
+or `halt`) when it had already ended. Any other decision is an upstream error. Newer cells
+send `not_delivered` with a body (`reason_code`); this gateway decodes it and ignores the
+body. What the cancel answers follows the run's one terminal record (below): the record
+when the run has one; for an ending the cell made itself, the record this cancel claims;
+and otherwise (an ending a receipt or answer produced whose write has not landed yet)
+`409 instance_finished`, with nothing sealed. A cancelled child ends `halted`; once the
+client submits that terminal token at the parent's fan-in, the cell escalates
+`child_not_completed` instead of waiting. Cancelling a parent cascades to its
 unfinished children, which also end `halted`. The
 gateway answers `409 instance_finished` without asking the cell when the token itself is
 already terminal, and also when an older cell answers `409`.
@@ -142,17 +145,210 @@ optional fields, each left out when not set:
 * `child_states: [{child_run_id, state}]`, `state` one of `running` and
   `waiting_for_person` (a closed set; anything else refuses the answer), on the spawn answer
   and on each run of `/workflows/active`. The cell names a child by its `elsa_instance_id`,
-  which no client ever sees. The gateway renames each child of the same spawn answer to the
-  `child_run_id` it gives the client, and leaves out the rest; on `/workflows/active` it
-  leaves `child_states` out, as it does the cell's child entries, until cells and gateway
-  share child ids.
+  which no client ever sees. The gateway renames each child to the `child_run_id` it gives
+  the client, on the spawn answer and on `/workflows/active` (child entries too), and leaves
+  out the rest. A spawn answer with no new `children` is accepted only when it carries
+  `child_states`: it is the cell answering again while children run.
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.
 
-Not supported yet: a `sub_flow` spawn as a flow's first decision, at start (the gateway
-answers `502`), and asking the cell again for the same spawn, which gives its children new
-ids; both wait for child ids derived from the run.
+**Child run ids.** A new child's `child_run_id` is derived from the parent's run id and the
+child's Elsa instance id: an HMAC-SHA256 under a key of its own, derived for this one purpose
+from the watermark key (`TAMMA_BRAIN_WATERMARK_KEY`), over a domain-separated input, written
+as a UUID v8. The watermark key is one key that every replica shares and that a run-token key
+rotation leaves alone, so the same parent and instance give the same id on every replica,
+before and after a rotation: asking the cell again for the same spawn (after a lost answer, or
+while a child runs) gives the client the ids it already has, and `/workflows/active` names
+children without storing anything. Rotating the watermark key itself would rename children in
+`/workflows/active` (the parent's token still keeps their ids for a re-ask). The instance ids
+never leave the gateway.
+
+* The parent's run token keeps the id of each child it waits for, with the child's instance
+  (token plaintext v7). That id wins over the derived one. v7 is sealed only for a parent
+  whose waiting children all have a known instance; every other token, with or without
+  children, is sealed exactly as before, so a replica from before v7 still reads it. Replicas
+  from before v7 refuse a v7 token, and no Full flow runs children yet, so a rolling deploy
+  (readers first, use later) never hands one to an old pod.
+* A parent token from before v7 names its children by random ids only, and nothing says which
+  instance each is. The gateway never pairs them by position: it pairs the one child such a
+  token waits for with the one child an answer at the same stage names that the token does
+  not hold. In every other case it shows none of the children it cannot name, hands out no
+  new id, and the parent keeps its ids; the client keeps the child tokens it holds.
+* On `/workflows/active` such a child shows under its derived id, which the client never got:
+  the cell's state does not say which children an older gateway named, so the gateway cannot
+  tell. The client keeps the ids it holds and ignores a child id it does not know.
+* **Asking again after a child advanced.** The cell names the child at its newest step, but a
+  token minted from that alone would start the child's count again (step 1, a new receipt
+  chain), which its own token has already gone past. So whenever a child run's step is
+  answered, the gateway keeps where the child stands (and so for every cell run, root runs
+  too: the cell's own ending of a run is sealed from there): the step it answered, its next
+  `step_seq`, the head of its receipt chain, its counters, and a tag (a domain-separated
+  SHA-256, cut to 16 bytes) of the cell bookmark that answer left it at. That position is
+  written in the same store call as the answer and the high-water mark (one Lua script in
+  Redis, `<p>:pos:{scope}` in the mark's hash slot), and read with the mark in one command
+  (`MGET`). The cell gives every suspension its own bookmark and re-emits a step with the
+  bookmark it has, so the bookmark says where the child is.
+* The parent's v7 token keeps, next to each child's instance, the tag of the bookmark the
+  child was spawned at. A re-ask that names a child the parent already waits for mints its
+  token only when one of these holds:
+  * a kept position is at the bookmark the cell reports now (and the mark, while it lives, is
+    the step that position followed): the token goes on from that position;
+  * nothing at all is kept for the child and the cell still reports the bookmark it was
+    spawned at: it never advanced, and it gets its first token again.
+
+  Anything else is answered with a retryable `503 unavailable` and `retry_after_ms`, and no
+  token: a step still in flight on another replica, a write that is late or was lost, a read
+  of the store that fails, or records that are gone while the child had advanced. A missing
+  record never counts as a fresh child, and an answer is never sent without the token of a
+  child it names. A child the parent does not yet wait for (a new spawn) is never looked up,
+  so it always gets its token.
+* Lifetimes. The cell keeps a run that waits on a person with no deadline until the person
+  answers or cancels (Tamma #800 and the cell's retention rules), so no TTL would be safe for a
+  position: it has none. It is deleted when the run's terminal record is claimed (in the same
+  write). A parent's cancel leaves its children's positions: a child the cell cancelled with
+  it is sealed from its own position when it is next asked. The high-water mark keeps its
+  48 h TTL; a position outlives it, and still binds to the bookmark. A run that ends where no
+  request ever asks for it (retention, a seat erase, a cascaded child nobody asks about)
+  leaves its position behind: about 120 bytes, no personal data. A child that advanced before
+  this was deployed has no position, so a re-ask for it answers 503 until its next step is
+  answered.
+* **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
+  sealed once and kept: `<p>:term:{scope}`, in the position's hash slot, with no TTL (about a
+  response's size; kept also when positions go, so a run can never end twice). It holds the
+  answer that carried the ending, as sent.
+  * An ending a receipt or an answer produced (`complete`, `not_delivered`, `escalate`, any
+    other `halt`): only the request whose step write commits seals it, and the record is
+    claimed in that same write (the Lua script). If the run already has a record, that
+    write writes nothing and answers the record. A cancel that sees such an ending answers
+    the record, or `409 instance_finished` while it has not landed.
+  * An ending the cell made itself: `halt` with `cancelled` (a cancel, or the parent's),
+    `wait_expired` or `run_expired` (its wait timer, the parked-run sweep, a parent past its
+    deadline), and an `escalate` with one of those two codes (a flow's route after its
+    timer). It is sealed once, from the run's kept position (its chain head and counts),
+    never from the token of the request, so any valid token of the run may ask: a cancel, a
+    late answer to the wait (the bridge replays the ending), or a late receipt. The first
+    claims the record (`SET` if absent, one script, deleting the position); every later
+    request gets the same record. Without a kept position only the run's newest token may
+    seal (its step follows the mark); any other is a retryable `503`, never a guess.
+  * A flow with routes can also end `complete` or `not_delivered` after its timer; the
+    gateway cannot tell those from a receipt's ending, so they follow the receipt rule: the
+    first late answer that gets the ending replayed seals it with its step.
+* **A resume that re-emits a step takes no step.** The bridge answers a `resume_state` with
+  the step the run is at, under the same bookmark (an `execute`, or a `sub_flow` parent's
+  spawn, which is how a parent is re-asked). The gateway then keeps the token at its step
+  sequence and on its chain, claims nothing in the idempotency store and moves no position.
+  The receipt for that step can still answer it, on any replica and in either order, so a
+  resume can never take a step from the receipt the cell accepted. A resume of a step whose
+  receipt was already answered is stale (`409`) and returns no token, and so is one whose
+  re-emission comes back after a receipt answered the step meanwhile (the gateway reads the
+  mark again before it answers).
+* **A resume never moves the chain.** A `respond` with only `resume_state` (no wait, no
+  choice) carries no answer, so the gateway never advances a token on it and never claims a
+  step for it. Any answer from the cell other than a re-emission under the same bookmark
+  means the run moved without this resume (a replayed ending after another receipt, or after
+  the cell's own timer): that answer is `409` ("ask again with its newest token"), with no
+  token, proof or decision. In the bridge (`RespondAsync` with a resume state, the gateway
+  always sending `expired: false`) the only other success is a finished run's replayable
+  ending; a `sub_flow` spawn that was cut off (`SpawnRequest`) does advance on a resume, but
+  its bookmark is never put in an answer, so no gateway token can carry it. A run the cell
+  ended on its own timer is read through `events`.
+* **A resume is never cached.** A `respond` with only `resume_state` is a read with no side
+  effect, so it is not stored under its `client_request_id`: every resume, also a repeat or
+  two at once, is answered fresh from the cell and the kept positions, and never as a
+  replay. A parent's re-ask therefore always gives each child where it is now.
+* The same receipt for the same step, sent again within the replay window (15 min), is
+  served from the cache even when the step token has since expired: `next-step` has no
+  request id, so the run, the step and the receipt's fingerprint are the key, and an exact
+  repeat is the same operation. The token's seal and seat binding are checked first, and
+  its expiry only for a request the cache does not answer.
+* A `respond` with a side effect (an answer to a wait, which may start children) keeps its
+  idempotency: retried with the same `client_request_id`, it gets the stored answer as it
+  was, child tokens included, even when a child has moved on since (the client keeps its
+  newer tokens). Two such requests that both miss the cache get one answer: the one whose
+  write under the request id loses returns what was stored, as a replay; a different
+  request under that id is `409`, and a store failure `503` (a retry replays the answer
+  recorded for the step).
+* **A kept position never goes back.** The step a position follows is a floor for the run's
+  high-water mark, in the pre-check and in the atomic claim (the same Lua script reads it in
+  Redis), even after the mark itself has expired.
+* A store failure (Redis or Lite storage) while reading the mark, looking up an answer or
+  recording one is a retryable `503 unavailable`, never `409`: nothing says another receipt
+  won the step. Lite's storage tells a claim that lost the step apart from one that failed.
+* **Known limit: a store write that fails after the cell has used the bookmark.** The
+  answer is a retryable `503`, not `409`: nothing says another receipt won the step. But
+  the cell has already moved on, and the gateway recorded nothing, so the answer is lost:
+  a retry with the old token gets the cell's stale-bookmark refusal, and a re-ask answers
+  `503` while the store holds no position at the cell's bookmark. The only recovery today
+  is to cancel the run. Fixing it needs the cell to replay the answer it gave for a
+  bookmark it has already used (tracked in #84).
+* **Known limits until the cell sends `ended_by` (client or cell) and `ended_at` (the bookmark it ended at):** a cancel that the cell ends while a receipt's step write is still pending seals its proof from the position before that receipt (the late write then gets that record, never a position); and a cancel after an undo approval's timer gets `escalate` (`undo_failed`) replayed, which the gateway cannot tell from an answer's ending, so it answers `409` every time.
+* A cancel never forks a finished chain: every ending is the run's one terminal record (see
+  **One terminal record per run** above).
+* The one known exception: a parent token from before v7, with more than one child it cannot
+  name, answers the re-ask `200` without tokens for those children (they are never guessed
+  at; the client keeps the child tokens it holds). Such tokens predate this gateway's child
+  runs in production, so none exist. A pre-v7 child that is paired also has no spawn
+  bookmark, so its re-ask is 503 unless a position at the cell's bookmark is kept.
+* A second known exception: the answer that moved a child into a wait for a person is lost.
+  Within the replay window (15 min) the client gets it back by sending the step again. Past
+  it, no path hands out a token for the wait: `/workflows/active` carries no tokens, and the
+  bridge's re-ask lists a waiting child only in `child_states` (`waiting_for_person`), with no
+  bookmark. The gateway then says where the child is and gives no token for it; the old step
+  token answers nothing. Recovering it needs the cell to send, for each child at a wait on the
+  re-ask, its bookmark and the wait itself (as `InternalAwaitHuman`), so the gateway can mint a
+  wait token bound to that bookmark and the child's kept position, as it does for a step.
+* A third known exception: a child that spawned children of its own (a nested spawn) is not
+  at a step, so the bridge's re-ask of its parent names it only in `child_states`, as
+  `running`, with no bookmark. The gateway gives no token for it and invents none. If the
+  answer carrying that child's own spawn is lost past the replay window, it is not
+  recovered through the parent; it fails closed, as a waiting child does. Recovering it
+  needs the same cell change: the bookmark of each such child on the re-ask.
+* Lite runs no cell spawns, so it keeps no positions and no terminal records.
+
+Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer
+always carries a step, so it cannot hold a spawn; the gateway answers `502`.
+
+**A stage over a list (`for_each`, Tamma #799) and declared outputs (Tamma #800).** These
+fields are optional and pass through unchanged, each within the cell's own bounds. An
+answer outside them is the cell's fault (`502`); a request outside them is refused (`400`)
+before the cell sees it:
+
+* On a step: `for_each {from_stage, max ≤ 32, mode: sequential, on_error: stop}`,
+  `output {report, result_from, rules, local}` and `hash {lock | match, sha256}`.
+* On a receipt: `items[] {id, status, reason_code?}` with closed values, at most 32 (an
+  empty list stays `[]`); `report {name: enum | count | bool | sha256}`, at most 16; and
+  `hashes {name: sha256}`, at most 4.
+* On a start: `inputs {name: value}`, at most 16. On a wait: `binds {name, sha256}`, also
+  on `/workflows/active`.
+* `items`, `report` and `hashes` are bounded by the shared receipt check, on next-step, on
+  evaluate and in the pack engine (Full and Lite) alike, with the cell's codes. A value the
+  typed parse refuses for being outside a closed set (an item `status` or `reason_code`, a
+  negative or fractional count) gets the cell's code too, not a parse error, and so does an
+  item that is `null` or has a missing or `null` `id` or `status` (`invalid_items`). Evaluate
+  checks any receipt it is given before it looks at what kind of evaluation it is.
+* On a step, `output` and `hash` must be ones the cell's own checker would let a flow have:
+  `report` 1 to 16 fields, each exactly one of `enum` (1 to 16 different ids), `count`,
+  `bool`, `sha256`; `result_from` an enum of the report; `rules` 1 to 8, each one of `eq`,
+  `ne`, `gt`, `lte` (a count against a count), `is` (a bool against `true` or `false`), `in`
+  (an enum against some of its values); `local` 1 to 16 fields, `sections` and `documents`
+  listing 1 to 16 ids, any other with `max_items` 1 to 100 and/or `max_chars` 1 to 10000; a
+  `hash` with exactly one of `lock` and `match`: with `match` always the locked value (a
+  SHA-256 in lower-case hex), with `lock` none. With `result_from`, each rule's result is one of
+  that enum's values or `failed` (the cell keeps that enum equal to the stage's result set, which
+  is not on the step, so the gateway checks against the enum).
+* The cell's codes reach the client as they are: `400 invalid_items`, `unexpected_items`,
+  `missing_inputs`, `invalid_inputs`, `unexpected_inputs`, `invalid_report`,
+  `unexpected_report`, `invalid_hashes` and `unexpected_hashes`. A cell's `422
+  client_update_required` reaches the client as `422 PROTOCOL.UPDATE_REQUIRED`. `for_each` is
+  a capability a client can declare in the header.
+
+Every client body the gateways parse is refused with `400 duplicate_key` if it names an
+object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and
+`invalid_json` when the check cannot read it to its end (a part it did not read could still
+hold a repeat). That covers the bodies Lite reads before its seat service (admin erase and
+revocation, and the run token that picks the pack version) and the GitHub webhook, which is
+checked after its signature and before its delivery id is used up.
 
 ### Pause/resume, per-action outcomes, version gating, and run events
 

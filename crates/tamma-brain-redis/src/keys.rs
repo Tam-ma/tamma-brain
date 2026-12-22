@@ -9,6 +9,7 @@
 //! | `<p>:dpop:<hex proof id>` | string | single-use DPoP proof id (`PX` TTL) |
 //! | `<p>:idem:{<hex scope>}:<op>:<step_seq>` | string | `fingerprint(32) ‖ response body` (`PX` TTL) |
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
+//! | `<p>:pos:{<hex scope>}` | string | a child run's position (`RunPosition`), no TTL: deleted when the run ends |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
@@ -80,8 +81,19 @@ impl KeySpace {
         )
     }
 
+    /// A run's terminal record: its ending and proof as first sealed. No
+    /// TTL; it outlives the position and the mark, so a run ends once.
+    pub fn term(&self, scope: &[u8; 16]) -> String {
+        format!("{}:term:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
     pub fn hwm(&self, scope: &[u8; 16]) -> String {
         format!("{}:hwm:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
+    /// A run's position, kept with its high-water mark (same hash slot).
+    pub fn pos(&self, scope: &[u8; 16]) -> String {
+        format!("{}:pos:{{{}}}", self.prefix, hex::encode(scope))
     }
 
     /// `(active, revoked)` keys of a seat; `None` for ids that fail

@@ -90,6 +90,9 @@ pub struct Advanced {
     pub response: NextStepResponse,
     pub next_stage_id: Option<String>,
     pub watermark_ids: Vec<String>,
+    /// The run's terminal record as stored, when this answer is it (a cell
+    /// run's one ending): sent as these bytes, never encoded again.
+    pub stored: Option<std::sync::Arc<[u8]>>,
 }
 
 fn genesis(run_id: &Uuid) -> [u8; 32] {
@@ -194,6 +197,27 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
         .is_some_and(|s| !tamma_brain_protocol::receipt_result_ok(s))
     {
         return Err(bad("result must match ^[a-z][a-z0-9_-]{0,31}$"));
+    }
+    // The cell's own bounds on the closed values of Tamma #799 and #800,
+    // with the cell's codes. Whether the step asked for them, and the
+    // items' ids, are the cell's (or the pack's) to judge.
+    if r.items
+        .as_ref()
+        .is_some_and(|i| i.len() > tamma_brain_protocol::MAX_FOR_EACH_TARGETS)
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_ITEMS));
+    }
+    if r.report
+        .as_ref()
+        .is_some_and(|rep| !tamma_brain_protocol::report_ok(rep))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_REPORT));
+    }
+    if r.hashes
+        .as_ref()
+        .is_some_and(|h| !tamma_brain_protocol::hashes_ok(h))
+    {
+        return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_HASHES));
     }
     Ok(())
 }
@@ -424,6 +448,13 @@ impl Engine {
         &self.tokens
     }
 
+    /// The run id of the Elsa child `instance` of `parent`
+    /// ([`Watermarker::child_run_id`]): stable across run-token key
+    /// rotations.
+    pub fn child_run_id(&self, parent: &uuid::Uuid, instance: &str) -> uuid::Uuid {
+        self.watermark.child_run_id(parent, instance)
+    }
+
     // -----------------------------------------------------------------------
     // Start
     // -----------------------------------------------------------------------
@@ -479,6 +510,8 @@ impl Engine {
             parent_run_id: None,
             depth: 0,
             pending_children: Vec::new(),
+            pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
             expires_at_ms: step_expiry(&wf, now_ms),
@@ -522,8 +555,16 @@ impl Engine {
         sealed: &str,
         now_ms: u64,
     ) -> CoreResult<RunClaims> {
-        let c = self.tokens.open_unchecked_expiry(sealed)?;
-        Self::check_binding(auth, &c)?;
+        let c = self.open_bound_unchecked_expiry(auth, sealed)?;
+        Self::check_step_expiry(&c, now_ms)?;
+        Ok(c)
+    }
+
+    /// The expiry [`Self::open_bound`] enforces, for a token opened with
+    /// [`Self::open_bound_unchecked_expiry`]: a request served from the
+    /// idempotency cache (within its replay window) skips it, and every
+    /// other request must pass it.
+    pub fn check_step_expiry(c: &RunClaims, now_ms: u64) -> CoreResult<()> {
         if c.cell.is_none()
             && !c.is_terminal()
             && now_ms
@@ -537,7 +578,7 @@ impl Engine {
         if !exempt_expiry && now_ms >= c.expires_at_ms {
             return Err(CoreError::RunTokenExpired);
         }
-        Ok(c)
+        Ok(())
     }
 
     /// Open a run token and verify its pool, seat, and device binding without
@@ -1002,6 +1043,7 @@ impl Engine {
             },
             next_stage_id: Some(stage_id),
             watermark_ids: vec![wm],
+            stored: None,
         })
     }
 
@@ -1073,6 +1115,7 @@ impl Engine {
             assumed: None,
             assumption_reason: None,
             expires_at_ms: wait_expires_at_ms,
+            binds: None,
         };
         Ok(Advanced {
             response: NextStepResponse {
@@ -1083,6 +1126,7 @@ impl Engine {
             },
             next_stage_id: Some(stage_id),
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1168,6 +1212,7 @@ impl Engine {
             },
             next_stage_id: None,
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1216,6 +1261,8 @@ impl Engine {
                 parent_run_id: Some(parent.run_id),
                 depth: child_depth,
                 pending_children: Vec::new(),
+                pending_child_instances: Vec::new(),
+                pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
                 expires_at_ms: step_expiry(child_wf, now_ms),
@@ -1264,6 +1311,7 @@ impl Engine {
             },
             next_stage_id: Some(stage.stage_id.clone()),
             watermark_ids,
+            stored: None,
         })
     }
 
@@ -1388,6 +1436,10 @@ impl Engine {
             &claims.workflow_id,
             &claims.workflow_version,
         )?;
+        // Any receipt given is checked, whatever the kind reads.
+        if let Some(r) = &req.receipt {
+            validate_receipt(r)?;
+        }
         let g = &wf.gates;
         let need_receipt = || {
             req.receipt
@@ -1405,13 +1457,11 @@ impl Engine {
             }
             EvaluateKind::PlanCritique => {
                 let r = need_receipt()?;
-                validate_receipt(r)?;
                 let (s, f) = score_plan(r);
                 (s, f, &g.plan)
             }
             EvaluateKind::Gate => {
                 let r = need_receipt()?;
-                validate_receipt(r)?;
                 let (s, f) = score_gate(r, claims.is_v2());
                 (s, f, &g.gate)
             }

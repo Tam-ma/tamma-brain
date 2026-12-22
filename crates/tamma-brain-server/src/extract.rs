@@ -10,8 +10,13 @@
 //! 4. device-bound DPoP proof (one Ed25519 verify + replay cache insert).
 
 use axum::{
+    body::Bytes,
     extract::{FromRequest, FromRequestParts, Request},
-    http::{header::AUTHORIZATION, request::Parts},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        request::Parts,
+        StatusCode,
+    },
     Json,
 };
 use serde::de::DeserializeOwned;
@@ -21,12 +26,31 @@ use tamma_brain_core::{
     util::{ct_eq, sha256},
     CoreError,
 };
-use tamma_brain_protocol::DPOP_HEADER;
+use tamma_brain_protocol::{refuse_duplicate_keys, ErrorCode, DPOP_HEADER};
 
 use crate::{error::ApiError, state::AppState};
 
-/// `Json<T>` whose rejections use the `BrainError` envelope.
+/// `Json<T>` whose rejections use the `BrainError` envelope. A body that
+/// names an object key twice, at any depth, is refused (`400`,
+/// `duplicate_key`): a map or `Value` would keep the last one silently.
 pub struct WireJson<T>(pub T);
+
+/// `Content-Type: application/json` or `application/*+json`, as `Json` takes.
+fn is_json(req: &Request) -> bool {
+    let Some(ct) = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = ct.split(';').next().unwrap_or_default().trim();
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    ty.eq_ignore_ascii_case("application")
+        && (sub.eq_ignore_ascii_case("json") || sub.to_ascii_lowercase().ends_with("+json"))
+}
 
 impl<S, T> FromRequest<S> for WireJson<T>
 where
@@ -36,7 +60,39 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let Json(v) = Json::<T>::from_request(req, state).await?;
+        if !is_json(&req) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+                "Expected request with `Content-Type: application/json`",
+            ));
+        }
+        let bytes = Bytes::from_request(req, state).await.map_err(|r| {
+            if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    ErrorCode::PayloadTooLarge,
+                    "request body too large",
+                )
+            } else {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    r.body_text(),
+                )
+            }
+        })?;
+        refuse_duplicate_keys(&bytes)
+            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, m))?;
+        // A receipt value outside a closed set gets the cell's code, as the
+        // cell's own refusal reaches the client; anything else keeps the
+        // parser's message.
+        let Json(v) = Json::<T>::from_bytes(&bytes).map_err(|r| {
+            match tamma_brain_protocol::malformed_receipt_code(&bytes) {
+                Some(code) => ApiError::from(CoreError::BadRequest(code.into())),
+                None => ApiError::from(r),
+            }
+        })?;
         Ok(WireJson(v))
     }
 }

@@ -174,6 +174,11 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Body)
     if !is_handled(event) {
         return ack(StatusCode::ACCEPTED, "ignored");
     }
+    // As every client body: a key named twice would be read as its last
+    // value. Before the delivery id is used up, so a redelivery still goes.
+    if let Err(m) = tamma_brain_protocol::refuse_duplicate_keys(&body) {
+        return ApiError::from(CoreError::BadRequest(m.into())).into_response();
+    }
     let now = st.now();
     let reduced = reduce(event, delivery, &body, now);
     // The payload is not needed past this point.

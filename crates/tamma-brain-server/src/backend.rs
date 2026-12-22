@@ -6,6 +6,7 @@
 //! traffic to an Elsa cell.
 
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,6 +19,7 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
+    store::{bookmark_tag, IdempotencyStore},
     token::{
         CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
         FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
@@ -27,7 +29,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
-    check_capabilities,
+    check_capabilities, inputs_ok,
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellDecision,
@@ -39,7 +41,7 @@ use tamma_brain_protocol::{
         PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE,
         PATH_RESPOND, PATH_START,
     },
-    limits as L,
+    is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
         answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
         is_closed_vocabulary_workflow, needs_run_context,
@@ -50,7 +52,8 @@ use tamma_brain_protocol::{
     OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 use uuid::Uuid;
 
@@ -178,7 +181,14 @@ pub struct ElsaCellBackend {
     engine: Arc<Engine>,
     cells: Arc<CellDirectory>,
     s: ElsaCellSettings,
+    /// The shared idempotency store: where each child run stands
+    /// ([`IdempotencyStore::run_mark`]), to mint its token again.
+    positions: Arc<dyn IdempotencyStore>,
 }
+
+/// How long a client waits before asking again when the store cannot say
+/// where a child is.
+const STORE_RETRY_MS: u64 = 1_000;
 
 fn opaque_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
@@ -222,35 +232,179 @@ fn valid_sub_flow_fields(ch: &tamma_brain_protocol::internal::InternalChildSpawn
     inputs_ok && reads_ok
 }
 
-/// A spawn answer's `child_states` as the client may see them: each child
-/// named by the run id the client holds for it, never by its
-/// `elsa_instance_id`. Only children of this same answer can be named so;
-/// the others are left out, and with none left the field is too.
-fn public_child_states(
-    states: Option<Vec<ChildState>>,
-    by_instance: &[(String, Uuid)],
-) -> CoreResult<Option<Vec<ChildState>>> {
-    let Some(states) = states else {
-        return Ok(None);
-    };
-    if states.len() > MAX_PENDING_CHILDREN
-        || states
-            .iter()
-            .any(|s| !opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
-    {
-        return Err(upstream("cell returned invalid child states"));
+/// `child_states` from a cell within bounds: at most
+/// [`MAX_PENDING_CHILDREN`], each naming an instance id the gateway accepts.
+/// An ending the cell makes on its own, never from a client's receipt or
+/// answer: a cancel (this one, an earlier one, the parent's), a wait timer
+/// and the parked-run sweep (`wait_expired`, `run_expired`), also when a
+/// flow's route escalates with one of those codes after its timer.
+fn is_own_ending(d: &InternalCellDecision) -> bool {
+    match d {
+        InternalCellDecision::Halt(h) => matches!(
+            h.code,
+            HaltCode::Cancelled | HaltCode::WaitExpired | HaltCode::RunExpired
+        ),
+        InternalCellDecision::Escalate(e) => {
+            matches!(e.reason_code.as_str(), "wait_expired" | "run_expired")
+        }
+        _ => false,
     }
+}
+
+/// The retryable `503` for a store that cannot answer.
+fn store_retry() -> CoreError {
+    CoreError::StoreUnavailable {
+        retry_after_ms: STORE_RETRY_MS,
+    }
+}
+
+/// A run's terminal record, as the answer it is.
+fn stored_answer(record: Arc<[u8]>) -> CoreResult<Advanced> {
+    let response: NextStepResponse = serde_json::from_slice(&record)
+        .map_err(|_| CoreError::Internal("unreadable terminal record".into()))?;
+    Ok(Advanced {
+        response,
+        next_stage_id: None,
+        watermark_ids: Vec::new(),
+        stored: Some(record),
+    })
+}
+
+/// `body` with the body of a `not_delivered` decision taken out. Newer
+/// cells send `{"kind":"not_delivered","body":{"reason_code":…}}`; this
+/// gateway has no field for it yet and ignores it. Used only when the
+/// answer does not decode as it is.
+fn without_not_delivered_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let d = v.get_mut("decision")?.as_object_mut()?;
+    if d.get("kind")?.as_str()? != "not_delivered" {
+        return None;
+    }
+    d.remove("body")?;
+    serde_json::to_vec(&v).ok()
+}
+
+fn child_states_ok(states: &[ChildState]) -> bool {
+    states.len() <= MAX_PENDING_CHILDREN
+        && states
+            .iter()
+            .all(|s| opaque_ok(&s.child_run_id, MAX_INSTANCE_ID_CHARS))
+}
+
+/// `child_states` as the client sees them: each child named by its client
+/// run id, never by its `elsa_instance_id`. A child `id_of` cannot name is
+/// left out. `None` when none is left.
+fn public_child_states(
+    states: Vec<ChildState>,
+    id_of: impl Fn(&str) -> Option<Uuid>,
+) -> Option<Vec<ChildState>> {
     let named: Vec<ChildState> = states
         .into_iter()
         .filter_map(|s| {
-            let (_, id) = by_instance.iter().find(|(i, _)| *i == s.child_run_id)?;
             Some(ChildState {
-                child_run_id: id.to_string(),
+                child_run_id: id_of(&s.child_run_id)?.to_string(),
                 state: s.state,
             })
         })
         .collect();
-    Ok((!named.is_empty()).then_some(named))
+    (!named.is_empty()).then_some(named)
+}
+
+/// The client run ids of the children a spawn answer names, and the children
+/// the parent waits for after it.
+struct ChildIds {
+    /// Each child of the answer the gateway can name, with its run id. A
+    /// child left out here is not shown to the client at all: the client
+    /// keeps the id and token it holds for it.
+    named: Vec<(String, Uuid)>,
+    /// What the parent waits for: each with its instance when known.
+    pending: Vec<(Option<String>, Uuid)>,
+}
+
+/// Names the children `instances` of a spawn answer at `stage_id` (each
+/// once, in order).
+///
+/// A child keeps the id the parent's token holds for it: the one its
+/// instance map gives, or the id derived from the parent's run id and its
+/// instance ([`Engine::child_run_id`]) when the token holds that one. A
+/// token from before the map holds random ids only, and nothing says which
+/// instance each is, so they are never paired by position: only when the
+/// token waits for one such child and the answer names one child the token
+/// does not hold are the two paired. Otherwise no child the token cannot
+/// name is shown, no new id is handed out, and the parent keeps its ids;
+/// the client keeps the child tokens it holds. Any other child is new and
+/// gets the derived id.
+///
+/// The parent then waits for the named children and, at the same stage,
+/// for the ones it waited for that the answer no longer names (they ended,
+/// and their completion proofs may still come at fan-in).
+fn child_run_ids(
+    engine: &Engine,
+    parent: &RunClaims,
+    stage_id: &str,
+    instances: &[String],
+) -> ChildIds {
+    let same_stage = parent.cell.as_ref().is_some_and(|c| c.stage_id == stage_id);
+    let held_by_map = |inst: &str| {
+        parent
+            .pending_child_instances
+            .iter()
+            .position(|p| p == inst)
+            .and_then(|at| parent.pending_children.get(at).copied())
+    };
+    let derived = |inst: &str| engine.child_run_id(&parent.run_id, inst);
+    // Each instance with the id the token holds for it, if any.
+    let held: Vec<(String, Option<Uuid>)> = instances
+        .iter()
+        .map(|inst| {
+            let id = held_by_map(inst).or_else(|| {
+                let d = derived(inst);
+                parent.pending_children.contains(&d).then_some(d)
+            });
+            (inst.clone(), id)
+        })
+        .collect();
+    // Ids the token holds that no instance above accounts for.
+    let unclaimed: Vec<(Option<String>, Uuid)> = if same_stage {
+        parent
+            .pending_children
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !held.iter().any(|(_, h)| *h == Some(**id)))
+            .map(|(at, id)| (parent.pending_child_instances.get(at).cloned(), *id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Random ids from before the map: they could be any of the children
+    // the token does not hold.
+    let legacy: Vec<Uuid> = unclaimed
+        .iter()
+        .filter(|(inst, _)| inst.is_none())
+        .map(|(_, id)| *id)
+        .collect();
+    let unheld = held.iter().filter(|(_, id)| id.is_none()).count();
+    let pair = legacy.len() == 1 && unheld == 1;
+    let mut named = Vec::with_capacity(held.len());
+    let mut pending = Vec::with_capacity(held.len() + unclaimed.len());
+    for (inst, id) in held {
+        let id = match id {
+            Some(id) => Some(id),
+            None if pair => Some(legacy[0]),
+            None if legacy.is_empty() => Some(derived(&inst)),
+            None => None,
+        };
+        if let Some(id) = id {
+            pending.push((Some(inst.clone()), id));
+            named.push((inst, id));
+        }
+    }
+    for (inst, id) in unclaimed {
+        if !(pair && inst.is_none()) {
+            pending.push((inst, id));
+        }
+    }
+    ChildIds { named, pending }
 }
 
 fn unavailable() -> CoreError {
@@ -413,6 +567,9 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
         && w.questions.as_ref().map_or(true, |qs| {
             qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
         })
+        && w.binds.as_ref().map_or(true, |b| {
+            receipt_result_ok(&b.name) && is_sha256_hex(&b.sha256)
+        })
 }
 
 /// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
@@ -506,7 +663,28 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
 
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds.
-fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
+fn public_active_run(r: InternalActiveRun, engine: &Engine) -> Option<ActiveRun> {
+    // A client's run id is a UUID; only then can its children be named.
+    let me = Uuid::parse_str(&r.run_id).ok();
+    public_run(r, me, engine, 0)
+}
+
+/// [`public_active_run`] of a run whose client run id is `me`, `depth`
+/// levels below the root. Its children and `child_states` are named by the
+/// run ids the client got for them ([`Engine::child_run_id`]), which a
+/// run-token key rotation never changes.
+///
+/// A child that an older gateway gave a random id (before child ids were
+/// derived; no Full flow ran children then) cannot be told apart here: the
+/// cell's state says nothing of it. Such a child is shown under its derived
+/// id, which the client never got; the client keeps the id it holds and
+/// ignores a child id it does not know.
+fn public_run(
+    r: InternalActiveRun,
+    me: Option<Uuid>,
+    engine: &Engine,
+    depth: u8,
+) -> Option<ActiveRun> {
     let waiting_for: WaitingFor = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
     if !is_valid_id(&r.run_id)
         || !is_valid_id(&r.workflow_id)
@@ -534,16 +712,41 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
                 assumed,
                 assumption_reason,
                 expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
+                binds: w.binds,
             })
         }
         _ => None,
     };
-    // Cells report child entries under the root's run id, which matches no
-    // child token the client holds, so they are left out until cells and
-    // gateway share child ids. `waiting_for: children` still says why.
-    // `child_states` too: they name children by `elsa_instance_id`, which a
-    // client never sees, and only a spawn answer pairs one with the child
-    // run id the client holds.
+    if r.child_states
+        .as_deref()
+        .is_some_and(|s| !child_states_ok(s))
+    {
+        return None;
+    }
+    // Cells report child entries under the root's run id: each is renamed
+    // to the id the client holds for it, from its own instance.
+    let (children, child_states) = match me {
+        Some(me) => {
+            let children = r
+                .children
+                .into_iter()
+                .flatten()
+                .take(MAX_PENDING_CHILDREN)
+                .filter(|_| depth < L::MAX_WORKFLOW_DEPTH)
+                .filter(|c| opaque_ok(&c.elsa_instance_id, MAX_INSTANCE_ID_CHARS))
+                .filter_map(|mut c| {
+                    let id = engine.child_run_id(&me, &c.elsa_instance_id);
+                    c.run_id = id.to_string();
+                    public_run(c, Some(id), engine, depth + 1)
+                })
+                .collect();
+            let states = r
+                .child_states
+                .and_then(|s| public_child_states(s, |inst| Some(engine.child_run_id(&me, inst))));
+            (children, states)
+        }
+        None => (Vec::new(), None),
+    };
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -552,8 +755,8 @@ fn public_active_run(r: InternalActiveRun) -> Option<ActiveRun> {
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         wait,
-        children: Vec::new(),
-        child_states: None,
+        children,
+        child_states,
         round: r.round,
         run_context: bounded_context(r.run_context),
         started_at_ms: r.started_at_ms,
@@ -672,6 +875,172 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
                 .as_deref()
                 .map_or(true, |id| line_ok(id, L::MAX_ID_CHARS))
         })
+        // The cell's own bounds (`CatalogFlowPolicy.ValidateForEach`): a
+        // stage id of at most 64, and 1 to 32 targets.
+        && x.for_each.as_ref().map_or(true, |e| {
+            e.from_stage.len() <= MAX_SUB_FLOW_READ_ID
+                && is_valid_id(&e.from_stage)
+                && (1..=MAX_FOR_EACH_TARGETS as u32).contains(&e.max)
+        })
+        && x.output.as_deref().map_or(true, output_in_bounds)
+        && x.hash.as_deref().map_or(true, hash_in_bounds)
+}
+
+/// A step's `hash` as the cell makes it (`ValidateHashes`, `StepHashOf`):
+/// exactly one of `lock` and `match`, naming an id; with `match` always the
+/// locked value, as a SHA-256 in lower-case hex, and with `lock` none.
+fn hash_in_bounds(h: &tamma_brain_protocol::StepHash) -> bool {
+    match (h.lock.as_deref(), h.matches.as_deref()) {
+        (Some(name), None) => receipt_result_ok(name) && h.sha256.is_none(),
+        // The cell always sends the locked value with `match` (`StepHashOf`;
+        // `MatchProblem` refuses a stage with nothing locked).
+        (None, Some(name)) => {
+            receipt_result_ok(name) && h.sha256.as_deref().is_some_and(is_sha256_hex)
+        }
+        _ => false,
+    }
+}
+
+/// Most values one `enum` of a step's report lists (the cell's
+/// `MaxResults`).
+const MAX_REPORT_ENUM_VALUES: usize = 16;
+/// Most items and characters a `local` field may cap (the cell's
+/// `MaxLocalItems`, `MaxLocalChars`).
+const MAX_LOCAL_ITEMS: u64 = 100;
+const MAX_LOCAL_CHARS: u64 = 10_000;
+/// A rule's result that fails the attempt.
+const RULE_FAILED: &str = "failed";
+
+/// A step's `output` as the cell's checker takes it (`ValidateOutputs`,
+/// Tamma #800): a cell answer it would never make is the cell's fault
+/// (`502`), never passed to the client. What needs the stage itself (its
+/// `result` list, gates) stays the cell's to judge.
+fn output_in_bounds(o: &tamma_brain_protocol::StepOutput) -> bool {
+    use tamma_brain_protocol::ReportField;
+    if o.report.is_none() && o.local.is_none() {
+        return false;
+    }
+    let empty = Default::default();
+    let report = o.report.as_ref().unwrap_or(&empty);
+    let one_type = |f: &ReportField| {
+        [
+            f.values.is_some(),
+            f.count == Some(true),
+            f.bool == Some(true),
+            f.sha256 == Some(true),
+        ]
+        .into_iter()
+        .filter(|t| *t)
+        .count()
+            == 1
+    };
+    let enum_ok = |vs: &Vec<String>| {
+        (1..=MAX_REPORT_ENUM_VALUES).contains(&vs.len())
+            && vs.iter().all(|v| receipt_result_ok(v))
+            && vs.iter().collect::<std::collections::BTreeSet<_>>().len() == vs.len()
+    };
+    let report_ok = o.report.as_ref().map_or(true, |r| {
+        (1..=tamma_brain_protocol::MAX_REPORT_FIELDS).contains(&r.len())
+            && r.iter().all(|(k, f)| {
+                receipt_result_ok(k) && one_type(f) && f.values.as_ref().map_or(true, enum_ok)
+            })
+    });
+    let result_from_ok = o.result_from.as_deref().map_or(true, |from| {
+        report.get(from).is_some_and(|f| f.values.is_some())
+    });
+    // With `result_from`, its enum is the stage's result set (the cell
+    // checks they are equal), so a rule's result is one of it or `failed`.
+    // Without it the stage's set is not on the step: only the shape is
+    // checked here.
+    let results = o
+        .result_from
+        .as_deref()
+        .and_then(|from| report.get(from))
+        .and_then(|f| f.values.as_ref());
+    let rules_ok = o.rules.as_ref().map_or(true, |rs| {
+        (1..=tamma_brain_protocol::MAX_OUTPUT_RULES).contains(&rs.len())
+            && rs.iter().all(|r| {
+                (r.result == RULE_FAILED
+                    || (receipt_result_ok(&r.result)
+                        && results.map_or(true, |vs| vs.contains(&r.result))))
+                    && condition_ok(&r.condition, report)
+            })
+    });
+    let local_ok = o.local.as_ref().map_or(true, |l| {
+        (1..=tamma_brain_protocol::MAX_OUTPUT_LOCAL_FIELDS).contains(&l.len())
+            && l.iter()
+                .all(|(k, v)| receipt_result_ok(k) && local_field_ok(k, v))
+    });
+    report_ok && result_from_ok && rules_ok && local_ok
+}
+
+/// A count as the cell reads one (`CatalogReport.CountOf`).
+fn report_count(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .filter(|n| *n <= u64::from(tamma_brain_protocol::MAX_REPORT_COUNT))
+}
+
+/// One rule's `if` (`IsCondition`): one operator with two operands, the
+/// first naming a reported field of the operator's type: `eq`, `ne`, `gt`,
+/// `lte` on a count, against a count or another count field; `is` on a bool,
+/// against `true` or `false`; `in` on an enum, against some of its values.
+fn condition_ok(
+    condition: &BTreeMap<String, serde_json::Value>,
+    report: &BTreeMap<String, tamma_brain_protocol::ReportField>,
+) -> bool {
+    let mut ops = condition.iter();
+    let (Some((op, operands)), None) = (ops.next(), ops.next()) else {
+        return false;
+    };
+    let Some([first, other]) = operands.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let field_of = |v: &serde_json::Value| v.as_str().and_then(|name| report.get(name));
+    let Some(field) = field_of(first) else {
+        return false;
+    };
+    match op.as_str() {
+        "eq" | "ne" | "gt" | "lte" => {
+            field.count == Some(true)
+                && (report_count(other).is_some()
+                    || field_of(other).is_some_and(|f| f.count == Some(true)))
+        }
+        "is" => field.bool == Some(true) && other.is_boolean(),
+        "in" => field.values.as_ref().is_some_and(|values| {
+            other.as_array().is_some_and(|picked| {
+                !picked.is_empty()
+                    && picked
+                        .iter()
+                        .all(|p| p.as_str().is_some_and(|p| values.iter().any(|v| v == p)))
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// One field of `local` (`ValidateLocal`): `sections` and `documents` list
+/// 1 to 16 ids; any other has `max_items` (1 to 100), `max_chars` (1 to
+/// 10000) or both, and nothing else.
+fn local_field_ok(name: &str, v: &serde_json::Value) -> bool {
+    if matches!(name, "sections" | "documents") {
+        return v.as_array().is_some_and(|ids| {
+            (1..=tamma_brain_protocol::MAX_OUTPUT_LOCAL_FIELDS).contains(&ids.len())
+                && ids
+                    .iter()
+                    .all(|id| id.as_str().is_some_and(receipt_result_ok))
+        });
+    }
+    v.as_object().is_some_and(|caps| {
+        !caps.is_empty()
+            && caps.iter().all(|(cap, n)| {
+                let most = match cap.as_str() {
+                    "max_items" => MAX_LOCAL_ITEMS,
+                    "max_chars" => MAX_LOCAL_CHARS,
+                    _ => return false,
+                };
+                report_count(n).is_some_and(|n| (1..=most).contains(&n))
+            })
+    })
 }
 
 fn validate_step(step: &InternalStep) -> CoreResult<()> {
@@ -727,10 +1096,16 @@ impl ElsaCellBackend {
         self.s.run_ttl_ms
     }
 
-    pub fn new(engine: Arc<Engine>, cells: Arc<CellDirectory>, settings: ElsaCellSettings) -> Self {
+    pub fn new(
+        engine: Arc<Engine>,
+        cells: Arc<CellDirectory>,
+        settings: ElsaCellSettings,
+        positions: Arc<dyn IdempotencyStore>,
+    ) -> Self {
         Self {
             engine,
             cells,
+            positions,
             s: settings,
         }
     }
@@ -782,7 +1157,17 @@ impl ElsaCellBackend {
                 return Err(CoreError::NotFound("workflow".into()));
             }
             409 => return Err(CoreError::Conflict("workflow cell rejected the step")),
-            422 => return Err(CoreError::UnsupportedInPool),
+            422 => {
+                // Tamma #799: a flow that uses `for_each` refuses a client
+                // that does not declare it. The client must see that code.
+                if read_cell_error_body(&mut resp)
+                    .await
+                    .is_some_and(|b| b.has_code(CELL_ERROR_CLIENT_UPDATE_REQUIRED))
+                {
+                    return Err(CoreError::CellClientUpdateRequired);
+                }
+                return Err(CoreError::UnsupportedInPool);
+            }
             410 => return Err(CoreError::VersionRetired),
             502..=504 => {
                 tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
@@ -794,7 +1179,17 @@ impl ElsaCellBackend {
             }
         }
         let buf = self.read_body(resp).await?;
-        let out = serde_json::from_slice(&buf).map_err(|_| decode_error(&buf))?;
+        let out = match serde_json::from_slice(&buf) {
+            Ok(out) => out,
+            // The one retry: a `not_delivered` body (newer cells send one).
+            // A detour through `Value` would keep only one of a duplicate
+            // key's values, so an answer with one is refused first.
+            Err(_) => tamma_brain_protocol::refuse_duplicate_keys(&buf)
+                .ok()
+                .and_then(|()| without_not_delivered_body(&buf))
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .ok_or_else(|| decode_error(&buf))?,
+        };
         warn_unknown_step_keys(&buf);
         Ok(out)
     }
@@ -1060,6 +1455,75 @@ impl ElsaCellBackend {
         )
     }
 
+    /// The cell ended the run on its own (see [`is_own_ending`]). Its one
+    /// terminal record answers: claimed here by the first request to see
+    /// the ending, sealed from the run's kept position (its chain head and
+    /// counts), never from `request`'s chain, so any of the run's tokens
+    /// gets the same proof. Without a kept position, only the run's newest
+    /// token may seal; any other is a retryable `503`, never a guess.
+    fn own_ending(
+        &self,
+        request: RunClaims,
+        resp: InternalCellDirectiveResponse,
+        now_ms: u64,
+        allow_budget_halt: bool,
+    ) -> CoreResult<Advanced> {
+        let scope = *request.run_id.as_bytes();
+        if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
+            return stored_answer(record);
+        }
+        let mark = self
+            .positions
+            .run_mark(&scope, now_ms)
+            .map_err(|_| store_retry())?;
+        let mut next = request;
+        match mark.position {
+            Some(p) => {
+                next.step_seq = p.step_seq;
+                next.prev_receipt_hash = p.prev_receipt_hash;
+                next.total_steps = p.total_steps;
+                next.run_started_ms = p.run_started_ms;
+            }
+            None => {
+                let newest = match mark.high_water {
+                    Some(h) => h.checked_add(1) == Some(next.step_seq),
+                    None => next.step_seq == 1,
+                };
+                if !newest {
+                    // Another request may have claimed the ending (and
+                    // taken the position) since the read above: answer with
+                    // its record. Only with none is this worth a retry.
+                    return match self.positions.terminal(&scope).map_err(|_| store_retry())? {
+                        Some(record) => stored_answer(record),
+                        None => Err(store_retry()),
+                    };
+                }
+            }
+        }
+        next.step_seq = next
+            .step_seq
+            .checked_add(1)
+            .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        next.issued_at_ms = now_ms;
+        next.flags &= !FLAG_AWAITING_HUMAN;
+        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt)?;
+        let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
+            .map_err(|e| CoreError::Internal(e.to_string()))?
+            .into();
+        let won = self
+            .positions
+            .claim_terminal(&scope, body.clone())
+            .map_err(|_| store_retry())?;
+        if won == body {
+            Ok(Advanced {
+                stored: Some(won),
+                ..adv
+            })
+        } else {
+            stored_answer(won)
+        }
+    }
+
     fn pinned_cell(&self, claims: &RunClaims) -> CoreResult<(CellInfo, CellCursor)> {
         let (Some(cell_id), Some(cursor)) = (&claims.cell_id, &claims.cell) else {
             // Pack-engine token presented to the Elsa backend.
@@ -1090,6 +1554,7 @@ impl ElsaCellBackend {
             },
             next_stage_id: None,
             watermark_ids: Vec::new(),
+            stored: None,
         })
     }
 
@@ -1163,6 +1628,7 @@ impl ElsaCellBackend {
                     },
                     next_stage_id: Some(stage),
                     watermark_ids: vec![wm],
+                    stored: None,
                 })
             }
             InternalCellDecision::AwaitHuman(wait) => {
@@ -1213,6 +1679,7 @@ impl ElsaCellBackend {
                     assumed,
                     assumption_reason,
                     expires_at_ms: wire_expires_at_ms,
+                    binds: wait.binds,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -1223,6 +1690,7 @@ impl ElsaCellBackend {
                     },
                     next_stage_id: Some(stage),
                     watermark_ids: Vec::new(),
+                    stored: None,
                 })
             }
             InternalCellDecision::Complete(body) => {
@@ -1343,7 +1811,15 @@ impl ElsaCellBackend {
         child_states: Option<Vec<ChildState>>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        if !is_valid_id(&stage_id) || children.is_empty() || children.len() > MAX_PENDING_CHILDREN {
+        if !is_valid_id(&stage_id)
+            || children.len() > MAX_PENDING_CHILDREN
+            || child_states.as_deref().is_some_and(|s| !child_states_ok(s))
+        {
+            return Err(upstream("cell returned an invalid fan-out"));
+        }
+        // No child at a step is Tamma #798's re-ask, and only with an
+        // unfinished child to wait for; any other empty fan-out is broken.
+        if children.is_empty() && child_states.as_deref().map_or(true, <[_]>::is_empty) {
             return Err(upstream("cell returned an invalid fan-out"));
         }
         let depth = parent.depth.saturating_add(1);
@@ -1354,21 +1830,48 @@ impl ElsaCellBackend {
             });
             return self.terminal(parent, FLAG_HALTED, d, now_ms);
         }
-        let mut out = Vec::with_capacity(children.len());
-        let mut ids = Vec::with_capacity(children.len());
-        // `elsa_instance_id` → the child run id the client gets.
-        let mut by_instance = Vec::with_capacity(children.len());
-        let mut watermark_ids = Vec::with_capacity(children.len());
-        for ch in children {
+        for ch in &children {
             if !opaque_ok(&ch.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
                 || !opaque_ok(&ch.bookmark_token, MAX_BOOKMARK_CHARS)
                 || !is_valid_id(&ch.workflow_id)
-                || !valid_sub_flow_fields(&ch)
+                || !valid_sub_flow_fields(ch)
             {
                 return Err(upstream("cell returned an invalid child"));
             }
-            let child_id = Uuid::new_v4();
-            by_instance.push((ch.elsa_instance_id.clone(), child_id));
+        }
+        // Every child the answer names: those at a step, then the others
+        // still running.
+        let mut named: Vec<String> = Vec::new();
+        for inst in children
+            .iter()
+            .map(|c| &c.elsa_instance_id)
+            .chain(child_states.iter().flatten().map(|s| &s.child_run_id))
+        {
+            if !named.contains(inst) {
+                named.push(inst.clone());
+            }
+        }
+        let ids = child_run_ids(&self.engine, &parent, &stage_id, &named);
+        if ids.pending.len() > MAX_PENDING_CHILDREN {
+            return Err(upstream("cell returned an invalid fan-out"));
+        }
+        let id_of = |inst: &str| ids.named.iter().find(|(i, _)| i == inst).map(|(_, id)| *id);
+        // The bookmark each child the parent already waits for was spawned
+        // at (v7 only), and the one each new child is spawned at now.
+        let spawned_at = |id: &Uuid| {
+            let at = parent.pending_children.iter().position(|p| p == id)?;
+            parent.pending_child_spawns.get(at).copied()
+        };
+        let mut new_spawns: Vec<(Uuid, [u8; 16])> = Vec::new();
+        let mut out = Vec::with_capacity(children.len());
+        let mut watermark_ids = Vec::with_capacity(children.len());
+        for ch in children {
+            // A child of an old token the gateway cannot name: the client
+            // keeps the token it holds for it.
+            let Some(child_id) = id_of(&ch.elsa_instance_id) else {
+                continue;
+            };
+            let here = bookmark_tag(&ch.bookmark_token);
             // Parent → child routing: same pool, same pinned cell.
             let mut child = RunClaims {
                 run_id: child_id,
@@ -1388,6 +1891,8 @@ impl ElsaCellBackend {
                 parent_run_id: Some(parent.run_id),
                 depth,
                 pending_children: Vec::new(),
+                pending_child_instances: Vec::new(),
+                pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
                 issued_at_ms: now_ms,
                 expires_at_ms: 0,
@@ -1406,6 +1911,14 @@ impl ElsaCellBackend {
                 ran_stages: 0,
                 tracks_ran: false,
             };
+            // A child the parent already waits for may have gone on since
+            // its first token: its token is minted where it is, or not at
+            // all. A new child is never looked up.
+            if parent.pending_children.contains(&child_id) {
+                self.at_position(&mut child, here, spawned_at(&child_id), now_ms)?;
+            } else {
+                new_spawns.push((child_id, here));
+            }
             child.expires_at_ms = self.expiry(&child, now_ms);
             let directive = self.directive(&child, &ch.step, now_ms)?;
             watermark_ids.push(directive.watermark_id.clone());
@@ -1419,9 +1932,28 @@ impl ElsaCellBackend {
                 inputs: ch.inputs,
                 reads_stages: ch.reads_stages,
             });
-            ids.push(child_id);
         }
-        parent.pending_children = ids;
+        let public_states = child_states.and_then(|s| public_child_states(s, id_of));
+        // Kept for each child, known or new; all zeros where the gateway
+        // never saw it at its first step (it never gets a first token).
+        parent.pending_child_spawns = ids
+            .pending
+            .iter()
+            .map(|(_, id)| {
+                spawned_at(id)
+                    .or_else(|| new_spawns.iter().find(|(n, _)| n == id).map(|(_, t)| *t))
+                    .unwrap_or([0; 16])
+            })
+            .collect();
+        parent.pending_children = ids.pending.iter().map(|(_, id)| *id).collect();
+        // The map only when every child is in it; a token with any child
+        // known by id alone is sealed as before (no v7).
+        parent.pending_child_instances = ids
+            .pending
+            .into_iter()
+            .map(|(inst, _)| inst)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
         parent.flags &= !FLAG_AWAITING_HUMAN;
         parent.cell = Some(CellCursor {
             elsa_instance_id: instance,
@@ -1440,12 +1972,63 @@ impl ElsaCellBackend {
                     stage_id: stage_id.clone(),
                     await_all,
                     children: out,
-                    child_states: public_child_states(child_states, &by_instance)?,
+                    child_states: public_states,
                 }),
             },
             next_stage_id: Some(stage_id),
             watermark_ids,
+            stored: None,
         })
+    }
+
+    /// Puts `child`, a fresh token at the cell's current step (bookmark
+    /// tag `here`), where the child run stands, or refuses with a retryable
+    /// `503`; an answer is never given without the child's token, and never
+    /// with one the child could not use.
+    ///
+    /// * A position kept at this very bookmark: the token goes on from it
+    ///   (the step after it, its receipt chain, its count), if the mark, while
+    ///   it lives, is the step that position followed.
+    /// * Nothing kept at all, and the cell still at the bookmark the child was
+    ///   spawned at (`spawned`, from the parent's token): it never advanced,
+    ///   so it gets its first token again.
+    /// * Anything else is a step in flight, a write not yet made or lost, or
+    ///   records gone with the child advanced: `503`. A missing record never
+    ///   counts as a fresh child.
+    fn at_position(
+        &self,
+        child: &mut RunClaims,
+        here: [u8; 16],
+        spawned: Option<[u8; 16]>,
+        now_ms: u64,
+    ) -> CoreResult<()> {
+        let unavailable = || CoreError::StoreUnavailable {
+            retry_after_ms: STORE_RETRY_MS,
+        };
+        let mark = self
+            .positions
+            .run_mark(child.run_id.as_bytes(), now_ms)
+            .map_err(|_| unavailable())?;
+        match (mark.high_water, mark.position) {
+            (h, Some(p))
+                if p.bookmark == here
+                    && p.step_seq > p.answered
+                    && h.map_or(true, |h| h == p.answered) =>
+            {
+                child.step_seq = p.step_seq;
+                child.prev_receipt_hash = p.prev_receipt_hash;
+                child.total_steps = p.total_steps;
+                child.run_started_ms = p.run_started_ms;
+                Ok(())
+            }
+            (None, None) if spawned.is_some_and(|s| s == here && s != [0; 16]) => Ok(()),
+            _ => {
+                tracing::info!(
+                    "re-ask of a child whose position does not match the cell's bookmark"
+                );
+                Err(unavailable())
+            }
+        }
     }
 
     pub async fn start(
@@ -1470,6 +2053,11 @@ impl ElsaCellBackend {
         };
         let issue = compact_issue(&req.issue)?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
+        // The cell's own bounds (`AreWellFormedInputs`); whether the flow
+        // declares them is the cell's to say (`missing_inputs`, …).
+        if req.inputs.as_ref().is_some_and(|i| !inputs_ok(i)) {
+            return Err(CoreError::BadRequest("invalid_inputs".into()));
+        }
         if needs_run_context(&req.workflow_id) && (!is_v2 || req.run_context.is_none()) {
             return Err(CoreError::BadRequest(
                 "this workflow needs protocol_version v2 and a run_context".into(),
@@ -1501,6 +2089,7 @@ impl ElsaCellBackend {
                 language: issue.language.clone(),
             },
             protocol_version: Some(negotiated.into()),
+            inputs: req.inputs.clone(),
         };
         let resp: InternalCellDirectiveResponse = self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
@@ -1527,6 +2116,8 @@ impl ElsaCellBackend {
             parent_run_id: None,
             depth: 0,
             pending_children: Vec::new(),
+            pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now_ms,
             issued_at_ms: now_ms,
             expires_at_ms: 0,
@@ -1647,13 +2238,18 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await?;
+        // An ending the cell made on its own: the run's one record, never
+        // a proof built on this receipt.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, false);
+        }
         let canonical =
             serde_json::to_vec(&req.receipt).map_err(|e| CoreError::Internal(e.to_string()))?;
         let mut next = claims.clone();
         next.prev_receipt_hash = sha256(&[&claims.prev_receipt_hash, &canonical]);
         next.total_steps = claims.total_steps.saturating_add(1);
         next.step_seq = next_step_seq;
-        next.pending_children.clear();
+        next.clear_pending_children();
         next.issued_at_ms = now_ms;
         self.apply(next, resp, now_ms)
     }
@@ -1709,6 +2305,10 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+        let held = (
+            cursor.elsa_instance_id.clone(),
+            cursor.bookmark_token.clone(),
+        );
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -1737,8 +2337,37 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await?;
+        // A resume the cell answers with the step it was at, under the same
+        // bookmark (`Execute`, or a `sub_flow` parent's spawn), re-emits that
+        // step: the token stays at its step, on its chain, and the route
+        // claims nothing. A receipt for that step can still answer it.
+        let reemitted = req.resume_state.is_some()
+            && (resp.elsa_instance_id.as_str(), resp.bookmark_token.as_str())
+                == (held.0.as_str(), held.1.as_str())
+            && matches!(
+                resp.decision,
+                InternalCellDecision::Execute(_) | InternalCellDecision::SpawnSubWorkflows { .. }
+            );
+        // A resume carries no answer, so it never moves the run's chain on.
+        // The bridge answers one with anything else only when the run has
+        // already moved without it (a replayed ending, after a receipt or
+        // the cell's own timer): that answer belongs to whoever moved it,
+        // so this resume gets nothing built on its old token, and asks again.
+        if req.resume_state.is_some() && !reemitted {
+            return Err(CoreError::Conflict(
+                "the run moved on; ask again with its newest token",
+            ));
+        }
+        // A late answer to a wait the cell's timer ended gets that ending
+        // replayed: it goes through the run's one claim, and never seals
+        // its own proof.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, false);
+        }
         let mut next = claims;
-        next.step_seq = next_step_seq;
+        if !reemitted {
+            next.step_seq = next_step_seq;
+        }
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)
@@ -1896,7 +2525,7 @@ impl ElsaCellBackend {
                     r.runs
                         .into_iter()
                         .take(L::MAX_ACTIVE_RUNS)
-                        .filter_map(public_active_run),
+                        .filter_map(|run| public_active_run(run, &self.engine)),
                 ),
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}
@@ -1923,7 +2552,8 @@ impl ElsaCellBackend {
         // Root and child runs alike: a child's token is pinned to the child's
         // own cell and instance, and the cell checks the owner (Tamma #633).
         let (cell, cursor) = self.pinned_cell(&claims)?;
-        let next_step_seq = claims
+        // Refused before the cell is asked: an ending needs a next step.
+        claims
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
@@ -1960,10 +2590,23 @@ impl ElsaCellBackend {
         ) {
             return Err(upstream("cell cancel must return a terminal directive"));
         }
-        let mut next = claims;
-        next.step_seq = next_step_seq;
-        next.issued_at_ms = now_ms;
-        self.apply_inner(next, resp, now_ms, true)
+        // One terminal record per run. The cell's own endings (this
+        // cancel, an earlier one, the parent's, its timers and sweep) are
+        // sealed once, from the run's kept position, whichever of its
+        // tokens asks. Any other ending came from a receipt or an answer,
+        // which claimed the record with its step: that record, or, while
+        // it has not landed, `409 instance_finished`. Never a second proof.
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims, resp, now_ms, true);
+        }
+        match self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            Some(record) => stored_answer(record),
+            None => Err(CoreError::InstanceFinished),
+        }
     }
 
     pub async fn orc_decide(

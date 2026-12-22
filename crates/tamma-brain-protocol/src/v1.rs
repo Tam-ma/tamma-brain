@@ -426,6 +426,12 @@ pub struct StartRunRequest {
     /// ignores values it does not know. Bounded by [`check_capabilities`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// A value for every input the flow declares (Tamma #800), each name
+    /// and value an id ([`inputs_ok`]). The client works them out from the
+    /// issue's labels; label text never leaves the computer. Passed to the
+    /// cell unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<BTreeMap<String, String>>,
 }
 
 /// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
@@ -438,6 +444,11 @@ pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 /// `StepDirective.reads_stages`: it adds the named stages' output from its own
 /// run history. A workflow that reads stages starts only for such a client.
 pub const CAPABILITY_READS_STAGES: &str = "reads_stages";
+
+/// Client capability declaring that the client runs `for_each` steps and
+/// reports their `items` (Tamma #799). A cell refuses a flow that uses
+/// `for_each` for a client without it (`422 client_update_required`).
+pub const CAPABILITY_FOR_EACH: &str = "for_each";
 
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
@@ -454,8 +465,11 @@ pub fn client_accepts_optional_max_turns(capabilities: Option<&[String]>) -> boo
 /// Only transport-level compatibility capabilities that plain v1 start bodies cannot carry
 /// safely are accepted from the HTTP header; workflow feature capabilities such as `file_issue`
 /// or `acceptance` must come from the JSON start body.
-const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] =
-    &[CAPABILITY_OPTIONAL_MAX_TURNS, CAPABILITY_READS_STAGES];
+const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+    CAPABILITY_FOR_EACH,
+];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
 const MAX_CAPABILITIES_HEADER_BYTES: usize =
@@ -840,6 +854,19 @@ pub struct StepExtras {
     pub retry_policy: Option<StepRetryPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<StepApprovalPolicy>,
+    /// Tamma #799 (engine 7): the client repeats this step once per target
+    /// an earlier stage listed, and sends one receipt with
+    /// [`StepReceipt::items`]. The cell always fills in the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<ForEach>,
+    /// Tamma #800 (engine 8): what the receipt's [`StepReceipt::report`]
+    /// must hold, and caps the client checks on the output it keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Box<StepOutput>>,
+    /// Tamma #800: the hash this step locks or must match
+    /// ([`StepReceipt::hashes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<Box<StepHash>>,
 }
 
 impl StepExtras {
@@ -851,12 +878,311 @@ impl StepExtras {
         poll_interval_ms: None,
         retry_policy: None,
         approval_policy: None,
+        for_each: None,
+        output: None,
+        hash: None,
     };
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
+
+/// Most targets one `for_each` step repeats over (the cell's
+/// `CatalogForEach.MaxTargets`).
+pub const MAX_FOR_EACH_TARGETS: usize = 32;
+
+/// How a step repeats once per target (Tamma #799). The client reads the
+/// targets from its own output of `from_stage`; their names never leave
+/// the computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForEach {
+    /// The earlier stage whose output lists the targets.
+    pub from_stage: String,
+    /// The most targets, 1 to [`MAX_FOR_EACH_TARGETS`].
+    pub max: u32,
+    pub mode: ForEachMode,
+    pub on_error: ForEachOnError,
+}
+
+/// The only mode engine 7 runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachMode {
+    Sequential,
+}
+
+/// The only error handling engine 7 runs: stop at the first target that
+/// fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachOnError {
+    Stop,
+}
+
+/// How one target of a `for_each` step ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepReceiptItem {
+    /// `target-0`, `target-1`, … without a gap.
+    pub id: String,
+    pub status: TargetStatus,
+    /// Left out on `succeeded`, required otherwise (the cell checks it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<TargetReasonCode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetStatus {
+    Succeeded,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+/// Why a target did not succeed: Tamma #799's closed list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetReasonCode {
+    Failed,
+    SkippedAfterFailure,
+    ApprovalDenied,
+    PlanChanged,
+    MissingStageOutput,
+    TruncatedStageOutput,
+    Cancelled,
+    Interrupted,
+    TimedOut,
+    Unreachable,
+    GovernanceDenied,
+    UnknownState,
+    TooManyItems,
+}
+
+/// Most values a step reports ([`StepOutput::report`], [`StepReceipt::report`]).
+pub const MAX_REPORT_FIELDS: usize = 16;
+/// Largest count a report holds.
+pub const MAX_REPORT_COUNT: u32 = 1_000_000;
+/// Most hashes a receipt reports, and a flow names.
+pub const MAX_HASHES: usize = 4;
+/// Most inputs a start gives.
+pub const MAX_START_INPUTS: usize = 16;
+/// Most rules of a step's `output`, and fields of its `local` part.
+pub const MAX_OUTPUT_RULES: usize = 8;
+pub const MAX_OUTPUT_LOCAL_FIELDS: usize = 16;
+
+/// What a step must hand back (Tamma #800). The client checks its whole
+/// output on its own computer and sends only [`StepReceipt::report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<BTreeMap<String, ReportField>>,
+    /// The reported enum that is the step's `result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<OutputRule>>,
+    /// Caps on the output that stays on the computer; only the client
+    /// checks them. Passed on as the cell sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+/// The type of one reported value: exactly one of these is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportField {
+    #[serde(rename = "enum", default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bool: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<bool>,
+}
+
+/// `{"if": {"ne": ["met", "total"]}, "result": "poor"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutputRule {
+    #[serde(rename = "if")]
+    pub condition: BTreeMap<String, serde_json::Value>,
+    pub result: String,
+}
+
+/// The hash a step reports in its receipt's `hashes`: one it locks, or one
+/// it must match (with the locked value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepHash {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "match")]
+    pub matches: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// The locked hash a person's answer is for (Tamma #800).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HashBinding {
+    pub name: String,
+    pub sha256: String,
+}
+
+/// One reported value: a closed id or a SHA-256 (text), a count or a bool.
+/// Never free text, a fraction, a list or an object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ReportValue {
+    Bool(bool),
+    Count(u32),
+    Text(String),
+}
+
+/// Whether `s` is a SHA-256 in lower-case hex.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A receipt's `report` as the cell takes it (`CatalogReport.IsWellFormed`):
+/// at most [`MAX_REPORT_FIELDS`], each name an id, each value an id, a
+/// SHA-256, a count up to [`MAX_REPORT_COUNT`] or a bool.
+pub fn report_ok(report: &BTreeMap<String, ReportValue>) -> bool {
+    report.len() <= MAX_REPORT_FIELDS
+        && report.iter().all(|(k, v)| {
+            receipt_result_ok(k)
+                && match v {
+                    ReportValue::Bool(_) => true,
+                    ReportValue::Count(n) => *n <= MAX_REPORT_COUNT,
+                    ReportValue::Text(t) => receipt_result_ok(t) || is_sha256_hex(t),
+                }
+        })
+}
+
+/// A receipt's `hashes` as the cell takes them: at most [`MAX_HASHES`], each
+/// name an id and each value a SHA-256 in lower-case hex.
+pub fn hashes_ok(hashes: &BTreeMap<String, String>) -> bool {
+    hashes.len() <= MAX_HASHES
+        && hashes
+            .iter()
+            .all(|(k, v)| receipt_result_ok(k) && is_sha256_hex(v))
+}
+
+/// A start's `inputs` as the cell takes them: at most [`MAX_START_INPUTS`],
+/// each name and value an id.
+pub fn inputs_ok(inputs: &BTreeMap<String, String>) -> bool {
+    inputs.len() <= MAX_START_INPUTS
+        && inputs
+            .iter()
+            .all(|(k, v)| receipt_result_ok(k) && receipt_result_ok(v))
+}
+
+/// Cell `400` codes of engine 8 (Tamma #800). The client sees them unchanged.
+pub const ENGINE_8_CELL_ERRORS: [&str; 7] = [
+    "missing_inputs",
+    "invalid_inputs",
+    "unexpected_inputs",
+    "invalid_report",
+    "unexpected_report",
+    "invalid_hashes",
+    "unexpected_hashes",
+];
+
+/// Reasons a `for_each` stage fails with (Tamma #799). They reach the
+/// client as an escalation's or a wait's `reason_code`, unchanged.
+pub const FOR_EACH_FAILURE_REASONS: [&str; 5] = [
+    "targets_failed",
+    "targets_unknown",
+    "items_missing",
+    "no_targets",
+    "plan_changed",
+];
+
+/// Cell `400` codes for a `for_each` receipt: a malformed `items` list, and
+/// `items` on a stage without `for_each`. The client sees them unchanged.
+pub const CELL_ERROR_INVALID_ITEMS: &str = "invalid_items";
+pub const CELL_ERROR_UNEXPECTED_ITEMS: &str = "unexpected_items";
+/// Cell `400` codes for a receipt's `report` and `hashes` out of the cell's
+/// bounds ([`report_ok`], [`hashes_ok`]).
+pub const CELL_ERROR_INVALID_REPORT: &str = "invalid_report";
+pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
+
+/// The cell's code for a client body whose `receipt` the typed parse
+/// refused because of a value the cell would take as JSON and refuse as
+/// out of its closed set: an item that is `null`, an item without its `id`
+/// or `status` (or with `null` there), or with a `status` or `reason_code`
+/// that is not one of them ([`CELL_ERROR_INVALID_ITEMS`]); or a `report`
+/// value that is not an id, a SHA-256, a count from 0 to
+/// [`MAX_REPORT_COUNT`] or a bool ([`CELL_ERROR_INVALID_REPORT`]). `None`
+/// for anything the cell could not read at all (an item that is not an
+/// object, a field of another kind or one it does not know), which keeps the
+/// typed parse's own message, as the cell answers `invalid_body` first.
+/// Read only after the typed parse failed.
+pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
+    use serde_json::Value;
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let receipt = body.get("receipt")?.as_object()?;
+    if let Some(items) = receipt.get("items").and_then(Value::as_array) {
+        const FIELDS: [&str; 3] = ["id", "status", "reason_code"];
+        // What the cell reads: every item `null` or an object of known
+        // fields, each a string or `null`.
+        let readable = items.iter().all(|item| match item {
+            Value::Null => true,
+            Value::Object(m) => m
+                .iter()
+                .all(|(k, v)| FIELDS.contains(&k.as_str()) && (v.is_string() || v.is_null())),
+            _ => false,
+        });
+        if !readable {
+            return None;
+        }
+        let closed = |v: Option<&Value>, ok: fn(Value) -> bool| match v {
+            None | Some(Value::Null) => true,
+            Some(v) => ok(v.clone()),
+        };
+        let bad_item = |item: &Value| {
+            let Some(m) = item.as_object() else {
+                return true;
+            };
+            !m.get("id").is_some_and(Value::is_string)
+                || !m.get("status").is_some_and(Value::is_string)
+                || !closed(m.get("status"), |v| {
+                    serde_json::from_value::<TargetStatus>(v).is_ok()
+                })
+                || !closed(m.get("reason_code"), |v| {
+                    serde_json::from_value::<TargetReasonCode>(v).is_ok()
+                })
+        };
+        if items.iter().any(bad_item) {
+            return Some(CELL_ERROR_INVALID_ITEMS);
+        }
+    }
+    if receipt
+        .get("report")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|report| {
+            report
+                .values()
+                .any(|v| serde_json::from_value::<ReportValue>(v.clone()).is_err())
+        })
+    {
+        return Some(CELL_ERROR_INVALID_REPORT);
+    }
+    None
+}
+
+/// Cell `422` on start: the flow, or a child flow it pins, uses `for_each`
+/// and the client did not declare [`CAPABILITY_FOR_EACH`]. No run is made.
+/// The client sees the code unchanged.
+pub const CELL_ERROR_CLIENT_UPDATE_REQUIRED: &str = "client_update_required";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1131,6 +1457,21 @@ pub struct StepReceipt {
     /// malformed value is refused (see [`receipt_result_ok`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// A `for_each` step's targets, and only there (Tamma #799). An empty
+    /// list is sent and kept as `[]`; left out means "not reported", which
+    /// is never a success. Passed to the cell unchanged; the cell checks
+    /// the list (`400 invalid_items`, `400 unexpected_items`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<StepReceiptItem>>,
+    /// Of a step with `output` (Tamma #800): the values it declares, each an
+    /// id, a count, a bool or a SHA-256. Passed to the cell unchanged within
+    /// [`report_ok`]; the cell checks them against the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<BTreeMap<String, ReportValue>>,
+    /// Of a step with `hash` (Tamma #800): each hash's name and SHA-256 in
+    /// lower-case hex, within [`hashes_ok`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashes: Option<BTreeMap<String, String>>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -1318,6 +1659,9 @@ pub struct AwaitHumanDirective {
     /// back in `respond.answer`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    /// The locked hash this answer is for (Tamma #800).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binds: Option<HashBinding>,
 }
 
 /// One question of a wait, with its suggested answers.
@@ -1510,6 +1854,9 @@ pub struct ActiveWait {
     pub assumption_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// The locked hash this answer is for (Tamma #800).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binds: Option<HashBinding>,
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -2120,6 +2467,9 @@ pub mod internal {
         /// The client's `capabilities`, as sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capabilities: Option<Vec<String>>,
+        /// The start's `inputs` (Tamma #800), as the client sent them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inputs: Option<BTreeMap<String, String>>,
     }
 
     /// Verified completion of a child instance, forwarded at fan-in.
@@ -2211,7 +2561,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 17] = [
+        pub const KEYS: [&'static str; 20] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -2229,6 +2579,9 @@ pub mod internal {
             "poll_interval_ms",
             "retry_policy",
             "approval_policy",
+            "for_each",
+            "output",
+            "hash",
         ];
     }
 
@@ -2311,6 +2664,9 @@ pub mod internal {
         pub expires_at_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub questions: Option<Vec<WaitQuestion>>,
+        /// The locked hash this approval is for (Tamma #800).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub binds: Option<super::HashBinding>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

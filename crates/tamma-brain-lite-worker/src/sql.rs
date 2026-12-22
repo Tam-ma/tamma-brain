@@ -13,7 +13,7 @@ use tamma_brain_core::auth::ERASED_SEAT_MARKER;
 use tamma_brain_lite::{
     retention::{Retention, ERASE_AT_KEY},
     sql_schema::SCHEMA,
-    storage::{IdemRow, SeatStorage, StorageError},
+    storage::{Claim, IdemRow, SeatStorage, StorageError},
 };
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
@@ -160,16 +160,23 @@ impl SeatStorage for SqlSeatStorage {
         }
     }
 
-    fn idem_get(&self, key: &str) -> Option<IdemRow> {
-        let r = self
+    fn idem_get(&self, key: &str) -> Result<Option<IdemRow>, StorageError> {
+        let Some(r) = self
             .first::<IdemSql>("SELECT fp, body, at FROM idem WHERE k = ?", vec![s(key)])
+            .map_err(|()| StorageError)?
+        else {
+            return Ok(None);
+        };
+        // A row that does not decode is unreadable, not missing.
+        let fingerprint = hex::decode(r.fp)
             .ok()
-            .flatten()?;
-        Some(IdemRow {
-            fingerprint: hex::decode(r.fp).ok()?.try_into().ok()?,
+            .and_then(|f| f.try_into().ok())
+            .ok_or(StorageError)?;
+        Ok(Some(IdemRow {
+            fingerprint,
             body: r.body.into_bytes(),
             stored_at_ms: r.at as u64,
-        })
+        }))
     }
     fn idem_put(&self, key: &str, row: IdemRow) -> bool {
         let Ok(body) = String::from_utf8(row.body) else {
@@ -186,11 +193,10 @@ impl SeatStorage for SqlSeatStorage {
             ],
         )
     }
-    fn hwm_get(&self, scope: &str) -> Option<u32> {
-        match self.first::<One<f64>>("SELECT seq AS v FROM hwm WHERE scope = ?", vec![s(scope)]) {
-            Ok(r) => r.map(|r| r.v as u32),
-            Err(()) => Some(u32::MAX),
-        }
+    fn hwm_get(&self, scope: &str) -> Result<Option<u32>, StorageError> {
+        self.first::<One<f64>>("SELECT seq AS v FROM hwm WHERE scope = ?", vec![s(scope)])
+            .map(|r| r.map(|r| r.v as u32))
+            .map_err(|()| StorageError)
     }
     fn hwm_put(&self, scope: &str, step_seq: u32, now_ms: u64) -> bool {
         self.exec(
@@ -206,12 +212,12 @@ impl SeatStorage for SqlSeatStorage {
         scope: &str,
         step_seq: u32,
         target_hwm: u32,
-    ) -> bool {
+    ) -> Claim {
         let Ok(body) = String::from_utf8(row.body) else {
             console_error!("idempotent body is not UTF-8; not cached");
-            return false;
+            return Claim::Failed;
         };
-        self.exec(
+        let claimed = self.exec(
             "INSERT INTO idem_claim (k, fp, body, at, scope, step_seq, target_hwm) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
             vec![
@@ -223,7 +229,17 @@ impl SeatStorage for SqlSeatStorage {
                 num(step_seq.into()),
                 num(target_hwm.into()),
             ],
-        )
+        );
+        if claimed {
+            return Claim::Claimed;
+        }
+        // The insert is refused when the mark is already at or past the
+        // step, and fails when storage does: a mark there now means the
+        // step was taken (marks never go back); anything else is a failure.
+        match self.hwm_get(scope) {
+            Ok(Some(h)) if h >= step_seq => Claim::Conflict,
+            _ => Claim::Failed,
+        }
     }
 
     fn event_append(&self, run_id: &str, event: &RunEvent, now_ms: u64) -> Option<u32> {

@@ -59,6 +59,8 @@ pub struct Options {
     pub replica: Option<ReplicaIdentity>,
     /// Shared Redis stores (replay, idempotency, devices) + `/readyz` probe.
     pub redis: Option<tamma_brain_redis::RedisStores>,
+    /// The idempotency store, when neither Redis nor the in-memory default.
+    pub idempotency: Option<Arc<dyn IdempotencyStore>>,
     /// GitHub App settings (unconfigured by default: its endpoints answer 503).
     pub github: tamma_brain_server::github::GitHubSettings,
     pub holds: Arc<tamma_brain_server::holds::FlowHolds>,
@@ -72,6 +74,9 @@ pub struct Options {
 pub struct ReplicaIdentity {
     pub issuer: SigningKey,
     pub run_token_material: Vec<u8>,
+    /// A rotation: this key (kid 1) still opens earlier tokens and
+    /// `run_token_material` (kid 2) seals.
+    pub previous_run_token_material: Option<Vec<u8>>,
     pub watermark_material: Vec<u8>,
 }
 
@@ -80,6 +85,7 @@ impl ReplicaIdentity {
         Self {
             issuer: SigningKey::generate(&mut OsRng),
             run_token_material: rand::random::<[u8; 32]>().to_vec(),
+            previous_run_token_material: None,
             watermark_material: rand::random::<[u8; 32]>().to_vec(),
         }
     }
@@ -103,6 +109,7 @@ impl Default for Options {
             cells: Arc::new(CellDirectory::default()),
             replica: None,
             redis: None,
+            idempotency: None,
             github: tamma_brain_server::github::GitHubSettings::unconfigured(),
             holds: Arc::new(tamma_brain_server::holds::FlowHolds::off()),
             live_clock: false,
@@ -158,7 +165,14 @@ impl Harness {
             .unwrap_or_else(|| SigningKey::generate(&mut OsRng));
         let (tokens, watermark) = match &opts.replica {
             Some(r) => (
-                TokenCodec::new(vec![(1, r.run_token_material.clone())], 1).expect("tokens"),
+                match &r.previous_run_token_material {
+                    None => TokenCodec::new(vec![(1, r.run_token_material.clone())], 1),
+                    Some(previous) => TokenCodec::new(
+                        vec![(1, previous.clone()), (2, r.run_token_material.clone())],
+                        2,
+                    ),
+                }
+                .expect("tokens"),
                 Watermarker::new(&r.watermark_material).expect("watermark"),
             ),
             None => (TokenCodec::generate(1), Watermarker::generate()),
@@ -178,9 +192,10 @@ impl Harness {
             Some(r) => r.replay.clone(),
             None => Arc::new(ReplayCache::new(100_000)),
         };
-        let idempotency: Arc<dyn IdempotencyStore> = match &opts.redis {
-            Some(r) => r.idempotency.clone(),
-            None => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
+        let idempotency: Arc<dyn IdempotencyStore> = match (&opts.idempotency, &opts.redis) {
+            (Some(i), _) => i.clone(),
+            (None, Some(r)) => r.idempotency.clone(),
+            (None, None) => Arc::new(InMemoryIdempotencyStore::new(15 * 60_000)),
         };
         let (cell_settings, pools) = match opts.cell_settings {
             Some(s) => (s, None),
@@ -486,6 +501,24 @@ impl<'a> Client<'a> {
             .await
     }
 
+    /// POST `body` exactly as written (a body `Value` cannot hold, such as
+    /// a repeated key).
+    pub async fn post_text(&self, path: &str, body: &str) -> Resp {
+        let b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.bearer))
+            .header("content-type", "application/json")
+            .header(DPOP_HEADER, self.proof("POST", path));
+        self.h
+            .send(
+                current_client(b, path)
+                    .body(Body::from(body.to_string()))
+                    .expect("req"),
+            )
+            .await
+    }
+
     pub async fn raw_post(&self, path: &str, body: Value, proof: Option<String>) -> Resp {
         let b = Request::builder()
             .method(Method::POST)
@@ -594,6 +627,7 @@ pub fn failing() -> Value {
 }
 
 /// Cursor of an in-progress run as seen by a client.
+#[derive(Clone)]
 pub struct Cursor {
     pub run_token: Value,
     pub step_seq: u64,

@@ -230,6 +230,19 @@ impl Seen {
         if let Some(a) = &x.approval_policy {
             self.add("approval_mode", &a.mode);
         }
+        if let Some(e) = &x.for_each {
+            self.add("for_each_mode", &e.mode);
+            self.add("for_each_on_error", &e.on_error);
+        }
+    }
+
+    fn receipt(&mut self, r: &tamma_brain_protocol::StepReceipt) {
+        for i in r.items.iter().flatten() {
+            self.add("target_status", &i.status);
+            if let Some(c) = &i.reason_code {
+                self.add("target_reason", c);
+            }
+        }
     }
 
     fn doc(&mut self, d: &Option<tamma_brain_protocol::DocumentSummary>) {
@@ -293,9 +306,9 @@ fn every_decision_and_run_context_round_trips_unchanged() {
 fn every_enum_value_a_cell_sends_has_an_example() {
     use tamma_brain_protocol::{
         internal::{InternalActiveRun, InternalAwaitHuman, InternalCellDecision},
-        CheckSource, ChildRunState, DocumentKind, HaltCode, HumanWaitKind, HygieneOp,
-        ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext, RunOrigin,
-        StepApprovalMode, StepKind,
+        CheckSource, ChildRunState, DocumentKind, ForEachMode, ForEachOnError, HaltCode,
+        HumanWaitKind, HygieneOp, ImportanceLevel, ModelTier, ProjectProbeKind, Role, RunContext,
+        RunOrigin, StepApprovalMode, StepKind, TargetReasonCode, TargetStatus,
     };
     let f = fixture();
     let mut seen = Seen::default();
@@ -315,13 +328,16 @@ fn every_enum_value_a_cell_sends_has_an_example() {
     for c in items(&f, "run_contexts") {
         seen.add("run_origin", &parse::<RunContext>(c).origin);
     }
+    for r in items(&f, "receipts") {
+        seen.receipt(&parse(r));
+    }
     for r in items(&f, "active_runs") {
         let r: InternalActiveRun = parse(r);
         for c in r.child_states.iter().flatten() {
             seen.add("child_state", &c.state);
         }
     }
-    let want: [(&str, BTreeSet<String>); 15] = [
+    let want: [(&str, BTreeSet<String>); 19] = [
         ("role", enum_values::<Role>()),
         ("tier", enum_values::<ModelTier>()),
         ("step_kind", enum_values::<StepKind>()),
@@ -336,6 +352,10 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("run_origin", enum_values::<RunOrigin>()),
         ("decision", enum_values::<InternalCellDecision>()),
         ("child_state", enum_values::<ChildRunState>()),
+        ("for_each_mode", enum_values::<ForEachMode>()),
+        ("for_each_on_error", enum_values::<ForEachOnError>()),
+        ("target_status", enum_values::<TargetStatus>()),
+        ("target_reason", enum_values::<TargetReasonCode>()),
         (
             "call_type",
             ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
@@ -411,4 +431,171 @@ fn lite_answers_round_trip_unchanged() {
     let start = &f["lite"]["start_run_response"];
     round_trips::<StartRunResponse>("lite.start_run_response", start);
     assert!(start["delivers_changes"].is_boolean());
+}
+
+/// Tamma #799: a `for_each` receipt's `items`. An empty list stays `[]` on
+/// the way through (left out means "not reported"); the closed values and
+/// fields refuse anything else, as `child_states` do.
+#[test]
+fn for_each_items_keep_an_empty_list_and_refuse_unknown_values() {
+    use tamma_brain_protocol::StepReceipt;
+    let f = fixture();
+    let receipts = items(&f, "receipts");
+    let empty = receipts
+        .iter()
+        .find(|r| r["items"].as_array().is_some_and(Vec::is_empty))
+        .expect("a receipt with items: []");
+    let back = serde_json::to_value(parse::<StepReceipt>(empty)).expect("ser");
+    assert_eq!(back["items"], Value::Array(vec![]));
+    // Left out: still left out.
+    let none = serde_json::to_value(parse::<StepReceipt>(&receipts[1])).expect("ser");
+    assert!(none.get("items").is_none());
+
+    let listed = receipts
+        .iter()
+        .find(|r| r["items"].as_array().is_some_and(|i| !i.is_empty()))
+        .expect("a receipt with items");
+    for (what, edit) in [
+        ("status", ("status", Value::from("done"))),
+        (
+            "reason_code",
+            ("reason_code", Value::from("the disk was full")),
+        ),
+        ("unknown field", ("note", Value::from("text"))),
+    ] {
+        let mut bad = listed.clone();
+        bad["items"][1][edit.0] = edit.1;
+        assert!(
+            serde_json::from_value::<StepReceipt>(bad).is_err(),
+            "{what}"
+        );
+    }
+}
+
+/// `for_each` on a step: closed `mode` and `on_error`, no unknown fields.
+#[test]
+fn for_each_refuses_unknown_values_and_fields() {
+    let f = fixture();
+    let step = &items(&f, "steps")[0];
+    assert!(step["for_each"].is_object());
+    for (key, value) in [
+        ("mode", Value::from("parallel")),
+        ("on_error", Value::from("continue")),
+        ("sample_future_field", Value::Bool(true)),
+    ] {
+        let mut bad = step.clone();
+        bad["for_each"][key] = value;
+        assert!(
+            serde_json::from_value::<InternalStep>(bad).is_err(),
+            "{key}"
+        );
+    }
+}
+
+/// The cell's `4xx` codes the client must see unchanged.
+#[test]
+fn cell_error_codes_are_listed() {
+    let f = fixture();
+    let codes: BTreeSet<(u64, &str)> = items(&f, "cell_errors")
+        .iter()
+        .map(|e| {
+            (
+                e["status"].as_u64().expect("status"),
+                e["error"].as_str().expect("error"),
+            )
+        })
+        .collect();
+    for want in [
+        (400, "invalid_items"),
+        (400, "unexpected_items"),
+        (422, "client_update_required"),
+        (400, "missing_inputs"),
+        (400, "invalid_inputs"),
+        (400, "unexpected_inputs"),
+        (400, "invalid_report"),
+        (400, "unexpected_report"),
+        (400, "invalid_hashes"),
+        (400, "unexpected_hashes"),
+    ] {
+        assert!(codes.contains(&want), "{want:?}");
+    }
+}
+
+/// Every reason a `for_each` stage fails with has an escalation example.
+#[test]
+fn for_each_failure_reasons_have_examples() {
+    let f = fixture();
+    let codes: BTreeSet<&str> = items(&f, "escalations")
+        .iter()
+        .map(|e| e["reason_code"].as_str().expect("reason_code"))
+        .collect();
+    for want in tamma_brain_protocol::FOR_EACH_FAILURE_REASONS {
+        assert!(codes.contains(want), "{want}");
+    }
+}
+
+/// Tamma #800 (engine 8): a step's `output` and `hash`, a receipt's
+/// `report` and `hashes`, a wait's `binds` and a start's `inputs` round-trip
+/// unchanged, and their closed parts refuse anything else.
+#[test]
+fn engine_8_fields_round_trip_and_refuse_unknown_fields() {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, StartRunRequest, StepReceipt};
+    let f = fixture();
+    let step = &items(&f, "steps")[0];
+    for key in ["output", "hash"] {
+        assert!(step[key].is_object(), "steps[0].{key}");
+    }
+    assert!(items(&f, "steps")
+        .iter()
+        .any(|s| s["hash"]["lock"].is_string()));
+    let receipt = items(&f, "receipts")
+        .iter()
+        .find(|r| r.get("report").is_some() && r.get("hashes").is_some())
+        .expect("a receipt with report and hashes");
+    round_trips::<StepReceipt>("receipt with report", receipt);
+    let wait = items(&f["waits"], "kinds")
+        .iter()
+        .find(|w| w.get("binds").is_some())
+        .expect("a wait with binds");
+    round_trips::<InternalAwaitHuman>("wait with binds", wait);
+    for (i, s) in items(&f, "start_requests").iter().enumerate() {
+        round_trips::<StartRunRequest>(&format!("start_requests[{i}]"), s);
+    }
+    assert!(items(&f, "start_requests")
+        .iter()
+        .any(|s| s["inputs"].is_object()));
+
+    let refused = |what: &str, v: Value, ok: bool| {
+        assert_eq!(
+            serde_json::from_value::<InternalStep>(v).is_ok(),
+            ok,
+            "{what}"
+        );
+    };
+    for (key, field) in [
+        ("output", "sample_future_field"),
+        ("hash", "sample_future_field"),
+    ] {
+        let mut bad = step.clone();
+        bad[key][field] = Value::Bool(true);
+        refused(key, bad, false);
+    }
+    let mut bad = step.clone();
+    bad["output"]["report"]["met"] = serde_json::json!({"count": true, "range": 3});
+    refused("report field", bad, false);
+    let mut bad = wait.clone();
+    bad["binds"]["sample_future_field"] = Value::Bool(true);
+    assert!(serde_json::from_value::<InternalAwaitHuman>(bad).is_err());
+    // A report value is an id, a count, a bool or a sha256: never an
+    // object, a list or a fraction.
+    for v in [
+        serde_json::json!({"a": 1}),
+        serde_json::json!([1]),
+        serde_json::json!(1.5),
+        serde_json::json!(-1),
+    ] {
+        let mut bad = receipt.clone();
+        bad["report"]["met"] = v.clone();
+        assert!(serde_json::from_value::<StepReceipt>(bad).is_err(), "{v}");
+    }
 }

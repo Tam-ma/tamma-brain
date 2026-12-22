@@ -46,9 +46,21 @@ const PLAINTEXT_VERSION_V5: u8 = 5;
 /// v5 plus `ran_stages` (u64). Sealed only for a run whose workflow reads a
 /// stage that comes later in it, so other runs stay readable by v5 gateways.
 const PLAINTEXT_VERSION_V6: u8 = 6;
+/// v5 plus, in order: `ran_stages` (u64) when the v5 flags byte has
+/// [`V5_FLAG_TRACKS_RAN`], and the Elsa instance id of each pending child
+/// (`u8` count, equal to the pending children's, then the ids). Sealed only
+/// only for an Elsa parent waiting for children whose instances it knows
+/// (each child's run id derived from it, or kept from the token before), so
+/// a child keeps the run id it was given whatever key later derives ids.
+/// Every other token is sealed exactly as before v7. Gateways from before
+/// v7 refuse it; no Full flow runs children until every replica reads v7,
+/// so a rolling deploy never meets one on an old pod.
+const PLAINTEXT_VERSION_V7: u8 = 7;
 /// Trailing flags byte in v5 plaintext: bit 0 = `optional_max_turns`, bit 1 = `protocol_v3`.
 const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
+/// v7 only: `ran_stages` follows (v6 always carries it).
+const V5_FLAG_TRACKS_RAN: u8 = 0x04;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -137,6 +149,16 @@ pub struct RunClaims {
     pub depth: u8,
     /// Children awaiting fan-in at the current (fan-out) stage.
     pub pending_children: Vec<Uuid>,
+    /// Elsa cell runs: the `elsa_instance_id` of each of
+    /// [`RunClaims::pending_children`], in the same order. Empty in tokens
+    /// from before v7, whose children are named by run id only.
+    pub pending_child_instances: Vec<String>,
+    /// Elsa cell runs: [`crate::store::bookmark_tag`] of the bookmark each
+    /// of [`RunClaims::pending_children`] was spawned at, in the same order
+    /// (all zeros when the gateway never saw one). A re-ask mints a child's
+    /// first token only while the cell still reports that bookmark. Present
+    /// exactly when `pending_child_instances` is.
+    pub pending_child_spawns: Vec<[u8; 16]>,
     pub run_started_ms: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -201,6 +223,13 @@ impl RunClaims {
 
     pub fn run_id_string(&self) -> String {
         self.run_id.to_string()
+    }
+
+    /// No children pending any more (fan-in, or a new stage).
+    pub fn clear_pending_children(&mut self) {
+        self.pending_children.clear();
+        self.pending_child_instances.clear();
+        self.pending_child_spawns.clear();
     }
 }
 
@@ -477,8 +506,14 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
     }
     // v3/v4/v5 extensions, only when there is something to carry.
     let needs_v4 = c.total_steps > u16::MAX as u32;
-    let needs_v6 = c.tracks_ran;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6;
+    // Only a full, matching list: anything else would pair a child with
+    // another child's instance.
+    let needs_v7 = !c.pending_child_instances.is_empty()
+        && c.pending_child_instances.len() == c.pending_children.len()
+        && c.pending_child_spawns.len() == c.pending_children.len()
+        && c.pending_children.len() <= MAX_PENDING_CHILDREN;
+    let needs_v6 = c.tracks_ran && !needs_v7;
+    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6 || needs_v7;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -516,7 +551,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         w.str(d);
     }
     if needs_v4 || needs_v5 {
-        w.0[0] = if needs_v6 {
+        w.0[0] = if needs_v7 {
+            PLAINTEXT_VERSION_V7
+        } else if needs_v6 {
             PLAINTEXT_VERSION_V6
         } else if needs_v5 {
             PLAINTEXT_VERSION_V5
@@ -532,10 +569,22 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             if c.protocol_v3 {
                 v5 |= V5_FLAG_PROTOCOL_V3;
             }
+            if needs_v7 && c.tracks_ran {
+                v5 |= V5_FLAG_TRACKS_RAN;
+            }
             w.u8(v5);
         }
-        if needs_v6 {
+        if needs_v6 || (needs_v7 && c.tracks_ran) {
             w.u64(c.ran_stages);
+        }
+        if needs_v7 {
+            w.u8(c.pending_child_instances.len() as u8);
+            for i in &c.pending_child_instances {
+                w.str(i);
+            }
+            for t in &c.pending_child_spawns {
+                w.0.extend_from_slice(t);
+            }
         }
     }
     w.0
@@ -546,7 +595,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let version = r.u8()?;
     if !matches!(
         version,
-        PLAINTEXT_VERSION_V6
+        PLAINTEXT_VERSION_V7
+            | PLAINTEXT_VERSION_V6
             | PLAINTEXT_VERSION_V5
             | PLAINTEXT_VERSION_V4
             | PLAINTEXT_VERSION
@@ -674,6 +724,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     };
     let mut optional_max_turns = false;
     let mut protocol_v3 = false;
+    let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
     }
@@ -681,11 +732,27 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         let v5 = r.u8()?;
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
+        if version == PLAINTEXT_VERSION_V7 {
+            tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
+        }
     }
     let mut ran_stages = 0;
-    let tracks_ran = version >= PLAINTEXT_VERSION_V6;
     if tracks_ran {
         ran_stages = r.u64()?;
+    }
+    let mut pending_child_instances = Vec::new();
+    let mut pending_child_spawns = Vec::new();
+    if version == PLAINTEXT_VERSION_V7 {
+        let n = r.u8()? as usize;
+        if n == 0 || n != pending_children.len() {
+            return None;
+        }
+        for _ in 0..n {
+            pending_child_instances.push(r.string()?);
+        }
+        for _ in 0..n {
+            pending_child_spawns.push(r.take(16)?.try_into().ok()?);
+        }
     }
     if !r.0.is_empty() {
         return None;
@@ -708,6 +775,8 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         parent_run_id,
         depth,
         pending_children,
+        pending_child_instances,
+        pending_child_spawns,
         run_started_ms,
         issued_at_ms,
         expires_at_ms,
@@ -752,6 +821,8 @@ mod tests {
             parent_run_id: Some(Uuid::new_v4()),
             depth: 1,
             pending_children: vec![Uuid::new_v4(), Uuid::new_v4()],
+            pending_child_instances: Vec::new(),
+            pending_child_spawns: Vec::new(),
             run_started_ms: now,
             issued_at_ms: now,
             expires_at_ms: now + 60_000,
@@ -873,6 +944,89 @@ mod tests {
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION);
         c.optional_max_turns = true;
         assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);
+    }
+
+    /// A parent waiting for Elsa children keeps which instance each child
+    /// id names (v7). Older tokens decode without the map.
+    #[test]
+    fn v7_keeps_the_instance_of_each_pending_child() {
+        let mut c = claims(1_000);
+        c.pending_child_instances = vec!["elsa-child-a".into(), "elsa-child-b".into()];
+        c.pending_child_spawns = vec![[0xa1; 16], [0xb2; 16]];
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V7);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // With ran_stages and the other v5 flags too.
+        c.tracks_ran = true;
+        c.ran_stages = 1 << 5;
+        c.optional_max_turns = true;
+        c.protocol_v3 = true;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V7);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // A count that does not match the children is refused.
+        let mut bad = bytes.clone();
+        // The count, two ids of 2 + 12 bytes each, then two tags.
+        let n_at = bad.len() - 2 * (2 + 12) - 2 * 16 - 1;
+        assert_eq!(bad[n_at], 2);
+        bad[n_at] = 1;
+        assert!(decode_claims(&bad).is_none());
+        // Cut short in the tags: refused.
+        assert!(decode_claims(&bytes[..bytes.len() - 1]).is_none());
+        // Tags that do not match the children: never sealed as v7.
+        let mut short = c.clone();
+        short.pending_child_spawns.pop();
+        let back = decode_claims(&encode_claims(&short)).expect("decode");
+        assert!(back.pending_child_instances.is_empty() && back.pending_child_spawns.is_empty());
+        // No map: not v7, and an old token decodes with an empty map.
+        c.pending_child_instances.clear();
+        c.pending_child_spawns.clear();
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // A map that does not match the children is never sealed.
+        c.pending_child_instances = vec!["only-one".into()];
+        let back = decode_claims(&encode_claims(&c)).expect("decode");
+        assert!(back.pending_child_instances.is_empty());
+        let mut cleared = c.clone();
+        cleared.clear_pending_children();
+        assert!(cleared.pending_children.is_empty() && cleared.pending_child_instances.is_empty());
+        assert!(cleared.pending_child_spawns.is_empty());
+    }
+
+    /// v7 is sealed only for a parent whose pending children it can name by
+    /// instance. Any other token, with or without children, is sealed as
+    /// before v7, byte for byte, so replicas from before v7 still read it
+    /// during a rolling deploy.
+    #[test]
+    fn only_a_parent_with_mapped_children_is_sealed_as_v7() {
+        let mut c = claims(1_000);
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        // No children at all, with each older extension in turn.
+        c.pending_children.clear();
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V2);
+        c.protocol_v3 = true;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V5);
+        c.tracks_ran = true;
+        c.ran_stages = 3;
+        assert_eq!(encode_claims(&c)[0], PLAINTEXT_VERSION_V6);
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        // Children named by run id only (a pack run, or a token from before
+        // v7): as before too.
+        let mut legacy = claims(1_000);
+        legacy.pending_wait = None;
+        legacy.user_decisions.clear();
+        assert_eq!(legacy.pending_children.len(), 2);
+        assert!(legacy.pending_child_instances.is_empty());
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V2);
+        legacy.tracks_ran = true;
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V6);
+        // Only a full map makes it v7.
+        legacy.pending_child_instances = vec!["elsa-a".into(), "elsa-b".into()];
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V6);
+        legacy.pending_child_spawns = vec![[1; 16], [2; 16]];
+        assert_eq!(encode_claims(&legacy)[0], PLAINTEXT_VERSION_V7);
     }
 
     #[test]

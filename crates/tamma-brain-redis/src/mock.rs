@@ -33,6 +33,7 @@ const MAX_BULK: usize = 1 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptKind {
     IdemStore,
+    TerminalClaim,
     DeviceRegister,
     DeviceRevoke,
     DeviceErase,
@@ -140,6 +141,7 @@ impl MockRedis {
         let addr = listener.local_addr()?;
         let scripts = [
             (scripts::IDEM_STORE, ScriptKind::IdemStore),
+            (scripts::TERMINAL_CLAIM, ScriptKind::TerminalClaim),
             (scripts::DEVICE_REGISTER, ScriptKind::DeviceRegister),
             (scripts::DEVICE_REVOKE, ScriptKind::DeviceRevoke),
             (scripts::DEVICE_ERASE, ScriptKind::DeviceErase),
@@ -530,6 +532,19 @@ impl Db {
                 self.set_str(&a[0], a[1].clone(), px);
                 Ok(Reply::Ok)
             }
+            "MGET" if !a.is_empty() => {
+                let mut out = Vec::with_capacity(a.len());
+                for k in a {
+                    // A key of another type reads as nil, as in Redis.
+                    out.push(
+                        self.get_str(k)
+                            .ok()
+                            .flatten()
+                            .map_or(Reply::Nil, Reply::Bulk),
+                    );
+                }
+                Ok(Reply::Array(out))
+            }
             "DEL" if !a.is_empty() => Ok(Reply::Int(
                 a.iter().filter(|k| self.map.remove(*k).is_some()).count() as i64,
             )),
@@ -584,9 +599,20 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                 if let Some(cur) = db.get_str(k(0)?)? {
                     return Ok(Reply::Array(vec![Reply::Int(1), Reply::Bulk(cur)]));
                 }
+                let ends = a(8)?.as_slice() == b"1";
+                let sets =
+                    a(4)?.as_slice() == b"1" && !a(7)?.is_empty() && a(7)?.as_slice() != b"-";
+                if ends || sets {
+                    if let Some(t) = db.get_str(k(3)?)? {
+                        return Ok(Reply::Array(vec![Reply::Int(3), Reply::Bulk(t)]));
+                    }
+                }
                 if a(4)?.as_slice() == b"1" {
                     let seq = num(3)?;
-                    let cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    let mut cur = db.get_str(k(1)?)?.and_then(|v| int_arg(&v)).unwrap_or(-1);
+                    if let Some(p) = db.get_str(k(2)?)?.filter(|p| p.len() >= 5) {
+                        cur = cur.max(i64::from(u32::from_le_bytes([p[1], p[2], p[3], p[4]])));
+                    }
                     if cur >= seq {
                         return Ok(Reply::Array(vec![Reply::Int(2)]));
                     }
@@ -599,12 +625,29 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                         next_hwm.to_string().into_bytes(),
                         Some(num(5)? as u64),
                     );
+                    let position = a(7)?;
+                    if position.as_slice() == b"-" {
+                        db.map.remove(k(2)?);
+                    } else if !position.is_empty() {
+                        db.set_str(k(2)?, position.clone(), None);
+                    }
+                    if ends {
+                        db.set_str(k(3)?, a(1)?.clone(), None);
+                    }
                     return Ok(Reply::Array(vec![Reply::Int(0)]));
                 }
                 let mut v = a(0)?.clone();
                 v.extend_from_slice(a(1)?);
                 db.set_str(k(0)?, v, Some(num(2)? as u64));
                 Ok(Reply::Array(vec![Reply::Int(0)]))
+            }
+            ScriptKind::TerminalClaim => {
+                if let Some(cur) = db.get_str(k(0)?)? {
+                    return Ok(Reply::Bulk(cur));
+                }
+                db.set_str(k(0)?, a(0)?.clone(), None);
+                db.map.remove(k(1)?);
+                Ok(Reply::Bulk(a(0)?.clone()))
             }
             ScriptKind::DeviceRegister => {
                 let (active, revoked, dev) = (k(0)?, k(1)?, a(0)?);

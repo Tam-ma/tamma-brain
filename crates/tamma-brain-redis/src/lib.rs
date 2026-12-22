@@ -44,7 +44,10 @@ use redis::{RedisError, Script, Value};
 use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, TenantCellStore},
-    store::{IdemKey, IdemOutcome, IdempotencyStore, Op, DEFAULT_HIGH_WATER_TTL_MS},
+    store::{
+        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, RunPosition,
+        StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
+    },
     util::{ct_eq, is_valid_id},
     CoreError, CoreResult,
 };
@@ -73,6 +76,7 @@ pub struct RedisShared {
     pool: RedisPool,
     keys: KeySpace,
     idem_store: Script,
+    terminal_claim: Script,
     dev_register: Script,
     dev_revoke: Script,
     dev_erase: Script,
@@ -98,6 +102,7 @@ impl RedisShared {
             pool: RedisPool::new(cfg)?,
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
+            terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -262,21 +267,34 @@ impl IdempotencyStore for RedisIdempotencyStore {
             Ok(Some(stored)) => Self::classify(&stored, fingerprint),
             Err(e) => {
                 log_err("idempotency.lookup", &e);
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
         }
     }
 
-    fn store(
+    fn store_at(
         &self,
         key: IdemKey,
         fingerprint: [u8; 32],
         body: Arc<[u8]>,
+        position: PositionWrite<'_>,
         _now_ms: u64,
     ) -> IdemOutcome {
         let sh = &self.shared;
         let entry = sh.keys.idem(&key.scope, key.op, key.step_seq);
         let hwm = sh.keys.hwm(&key.scope);
+        let pos = sh.keys.pos(&key.scope);
+        let term = sh.keys.term(&key.scope);
+        let ends = if matches!(position, PositionWrite::End) {
+            "1"
+        } else {
+            "0"
+        };
+        let position = match position {
+            PositionWrite::Keep => Vec::new(),
+            PositionWrite::Clear | PositionWrite::End => b"-".to_vec(),
+            PositionWrite::Set(p) => p.encode(),
+        };
         let next = if matches!(key.op, Op::NextStep | Op::Respond | Op::Cancel) && key.step_seq > 0
         {
             "1"
@@ -292,6 +310,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
             sh.idem_store
                 .key(&entry)
                 .key(&hwm)
+                .key(&pos)
+                .key(&term)
                 .arg(&fingerprint[..])
                 .arg(&body[..])
                 .arg(self.ttl_ms)
@@ -299,6 +319,8 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 .arg(next)
                 .arg(self.hwm_ttl_ms)
                 .arg(target_hwm)
+                .arg(&position[..])
+                .arg(ends)
                 .invoke::<Value>(c)
                 .and_then(|v| status_reply(v).ok_or_else(protocol_error))
         });
@@ -306,37 +328,112 @@ impl IdempotencyStore for RedisIdempotencyStore {
             Ok((0, _)) => IdemOutcome::Miss,
             Ok((1, Some(stored))) => Self::classify(&stored, &fingerprint),
             Ok((2, _)) => IdemOutcome::Conflict,
+            // The run had already ended: its terminal record, as it was.
+            Ok((3, Some(record))) => IdemOutcome::Hit(Arc::from(record)),
+            // Not known to be recorded: the answer is not sent, and the
+            // client may retry (no other receipt claimed the step).
             Ok(_) => {
                 log_err("idempotency.store", &protocol_error());
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
             Err(e) => {
                 log_err("idempotency.store", &e);
-                IdemOutcome::Conflict
+                IdemOutcome::Unavailable
             }
         }
     }
 
-    fn high_water(&self, scope: &[u8; 16]) -> Option<u32> {
-        let rk = self.shared.keys.hwm(scope);
-        match self
-            .shared
-            .pool
-            .with_conn(|c| redis::cmd("GET").arg(&rk).query::<Option<String>>(c))
-        {
-            Ok(None) => None,
-            // An unparsable mark is treated like an outage: everything stale.
-            Ok(Some(s)) => Some(s.parse().unwrap_or(u32::MAX)),
-            Err(e) => {
-                log_err("idempotency.high_water", &e);
-                Some(u32::MAX)
-            }
+    fn high_water(&self, scope: &[u8; 16], now_ms: u64) -> Result<Option<u32>, StoreUnavailable> {
+        // The mark, never below the step a kept position follows (as the
+        // claim script reads it). An unreadable store is not a stale step.
+        let mark = self.run_mark(scope, now_ms)?;
+        Ok(mark
+            .high_water
+            .max(mark.position.as_ref().map(|p| p.answered)))
+    }
+
+    fn run_mark(&self, scope: &[u8; 16], _now_ms: u64) -> Result<RunMark, StoreUnavailable> {
+        let sh = &self.shared;
+        let (hwm, pos) = (sh.keys.hwm(scope), sh.keys.pos(scope));
+        // One command (both keys share a hash slot): the two as one
+        // write left them, never half of a later write.
+        let read = sh.pool.with_conn(|c| {
+            redis::cmd("MGET")
+                .arg(&hwm)
+                .arg(&pos)
+                .query::<(Option<String>, Option<Vec<u8>>)>(c)
+        });
+        let (hwm, pos) = read.map_err(|e| {
+            log_err("idempotency.run_mark", &e);
+            StoreUnavailable
+        })?;
+        // Unreadable values are never guessed at.
+        let high_water = match hwm {
+            None => None,
+            Some(s) => Some(s.parse().map_err(|_| StoreUnavailable)?),
+        };
+        let position = match pos {
+            None => None,
+            Some(b) => Some(RunPosition::decode(&b).ok_or(StoreUnavailable)?),
+        };
+        Ok(RunMark {
+            high_water,
+            position,
+        })
+    }
+
+    fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
+        let sh = &self.shared;
+        // One key per command: the keys are in different hash slots.
+        for scope in scopes {
+            let key = sh.keys.pos(scope);
+            sh.pool
+                .with_conn(|c| redis::cmd("DEL").arg(&key).query::<i64>(c))
+                .map_err(|e| {
+                    log_err("idempotency.clear_positions", &e);
+                    StoreUnavailable
+                })?;
         }
+        Ok(())
     }
 
     /// Entries expire server-side via `PX`; nothing to purge.
     fn purge_expired(&self, _now_ms: u64) -> usize {
         0
+    }
+
+    fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        let key = self.shared.keys.term(scope);
+        self.shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&key).query::<Option<Vec<u8>>>(c))
+            .map(|r| r.map(Arc::from))
+            .map_err(|e| {
+                log_err("idempotency.terminal", &e);
+                StoreUnavailable
+            })
+    }
+
+    fn claim_terminal(
+        &self,
+        scope: &[u8; 16],
+        record: Arc<[u8]>,
+    ) -> Result<Arc<[u8]>, StoreUnavailable> {
+        let sh = &self.shared;
+        let (term, pos) = (sh.keys.term(scope), sh.keys.pos(scope));
+        sh.pool
+            .with_conn(|c| {
+                sh.terminal_claim
+                    .key(&term)
+                    .key(&pos)
+                    .arg(&record[..])
+                    .invoke::<Vec<u8>>(c)
+            })
+            .map(Arc::from)
+            .map_err(|e| {
+                log_err("idempotency.claim_terminal", &e);
+                StoreUnavailable
+            })
     }
 }
 
