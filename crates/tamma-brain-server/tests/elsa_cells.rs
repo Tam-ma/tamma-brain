@@ -6610,6 +6610,10 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
         expires_at_ms: Some(0),
         questions: None,
         binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: None,
+        answer_stays_local: None,
     }));
     let send = || {
         owner.next(
