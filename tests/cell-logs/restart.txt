@@ -1,0 +1,9 @@
+c  | [09:50:00 ERR] HTTP GET /internal/brain/v1/health responded 503 in 1.0 ms
+c  | [09:50:01 ERR] Brain cell cannot start: FAKE
+c  | [09:51:00 INF] Now listening on: http://[::]:8080
+c  | [09:51:00 INF] Application started. Press Ctrl+C to shut down.
+c  | [09:52:00 ERR] HTTP GET /internal/brain/v1/health responded 503 in 1.0 ms
+c  | [09:55:00 ERR] HTTP GET /internal/brain/v1/health responded 503 in 1.0 ms
+c  | [09:56:00 INF] Now listening on: http://[::]:8080
+c  | [09:57:00 ERR] Brain cell start of FAKE failed
+c  | [09:57:01 ERR] Desktop run retention sweep failed: FAKE

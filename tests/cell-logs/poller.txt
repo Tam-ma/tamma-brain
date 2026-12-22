@@ -1,0 +1,13 @@
+c  | [10:02:00 ERR] An exception occurred while iterating over the results of a query for context type 'FAKE'.
+c  | Npgsql.PostgresException (0x80004005): 42P01: relation FAKE does not exist
+c  |    at Npgsql.Internal.NpgsqlConnector.ReadMessageLong(Boolean async)
+c  | POSITION: 15 FROM platform_events WHERE FAKE
+c  | [10:02:30 ERR] Failed executing DbCommand (3ms) [Parameters=[], CommandType='Text']
+c  | SELECT FAKE
+c  | FROM "FAKE"
+c  | WHERE FAKE
+c  | [10:02:31 INF] platform_events is mentioned three lines later
+c  | [10:03:00 ERR] An exception occurred while iterating over the results of a query for context type 'FAKE'.
+c  | System.TimeoutException: FAKE-timeout-message
+c  | [10:03:01 ERR] Failed executing DbCommand (5ms) [Parameters=[@p0='FAKE'], CommandType='Text']
+c  | UPDATE FAKE SET x = 1

@@ -1,0 +1,8 @@
+c  | [10:00:00 ERR] Before the start FAKE
+c  | [10:00:01 INF] Now listening on: http://[::]:8080
+c  | [10:00:02 ERR] After the start FAKE
+c  |   Now listening on: http://FAKE-in-a-continuation-line
+c  | [10:00:04 INF] Message: Application started. FAKE-quoted
+c  | [10:00:05 WRN] Now listening on: FAKE-not-INF
+c  | Application started.
+c  | [10:00:07 ERR] Still after the start FAKE

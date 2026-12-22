@@ -1,0 +1,7 @@
+c  | [10:00:00 ERR] Failed executing DbCommand (3ms) [Parameters=[], CommandType='Text']
+c  | SELECT FAKE
+c  | [10:00:01 INF] Now listening on: http://[::]:8080
+c  | FROM platform_events
+c  | [10:01:00 ERR] Failed executing DbCommand (3ms) [Parameters=[], CommandType='Text']
+c  | [10:01:01 ERR] Something else FAKE
+c  | FROM platform_events

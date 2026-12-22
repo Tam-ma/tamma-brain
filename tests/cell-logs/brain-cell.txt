@@ -1,0 +1,12 @@
+c  | [10:01:00 ERR] Brain cell start of FAKE-flow for FAKE-tenant failed
+c  | [10:01:01 ERR] Brain cell fan-out of instance FAKE-instance failed
+c  | [10:01:02 ERR] Brain cell could not start the sub-flow FAKE-subflow
+c  | [10:01:03 ERR] Brain cell instance FAKE-instance faulted on resume: FAKE-reason
+c  | [10:01:04 ERR] Brain cell instance FAKE-instance stopped
+c  | [10:01:05 FTL] Brain cell cannot start: FAKE-reason
+c  | [10:01:06 ERR] Brain cell parked-run sweep failed for FAKE-pool
+c  | [10:01:07 ERR] Desktop run retention sweep failed: FAKE-reason
+c  | [10:01:08 ERR] Brain flow store check failed: FAKE-url
+c  | [10:01:09 ERR] Workflow seeding failed after 3 attempts: FAKE-reason
+c  | [10:01:10 ERR] Failed to seed JSON workflow from FAKE-path.json
+c  | [10:01:11 ERR] Note: Brain cell start of FAKE is not at the start
