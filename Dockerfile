@@ -53,7 +53,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry,sharin
     target="$(cat /rust-target)"; \
     cargo build --release --locked --target "$target" \
       -p tamma-brain-server --bin tamma-brain-server; \
-    mkdir -p /out /state; \
+    mkdir -p /out; \
     cp "target/$target/release/tamma-brain-server" /out/
 
 FROM ${RUNTIME_IMAGE}
@@ -61,8 +61,6 @@ FROM ${RUNTIME_IMAGE}
 ARG GIT_SHA=
 ENV TAMMA_BRAIN_GIT_SHA=${GIT_SHA}
 COPY --from=build --chown=0:0 --chmod=0555 /out/tamma-brain-server /usr/local/bin/tamma-brain-server
-# The gateway's only writable folder: its last verified flow holds document.
-COPY --from=build --chown=65532:65532 /state /var/lib/tamma-brain
 USER 65532:65532
 ENV TAMMA_BRAIN_ADDR=0.0.0.0:8080
 EXPOSE 8080

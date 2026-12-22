@@ -355,7 +355,10 @@ fn a_stray_holds_document_is_never_read() {
     let status = serde_json::to_value(cache.status().expect("status")).expect("json");
     assert_eq!(status["packs"]["sample"], "1.1.0");
     assert!(status.get("held").is_none(), "{status}");
-    for key in [format!("flow_holds:{CHANNEL}"), format!("flow_holds_copy:{CHANNEL}")] {
+    for key in [
+        format!("flow_holds:{CHANNEL}"),
+        format!("flow_holds_copy:{CHANNEL}"),
+    ] {
         assert_eq!(seen.meta_get(&key).expect("readable"), None, "{key}");
     }
 }

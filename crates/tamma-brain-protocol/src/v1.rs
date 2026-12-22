@@ -52,9 +52,6 @@ pub const LITE_WORKFLOW_CATALOG_PATH: &str = "/v1/lite/workflows/catalog";
 /// `GET`: the flow store index Lite has read and the pack versions new runs
 /// start on. Needs no sign-in and shows no flow content.
 pub const LITE_FLOWS_PATH: &str = "/v1/lite/flows";
-/// `GET`: the channel's signed holds document, byte for byte, for the Full
-/// gateway to verify itself. No auth; 404 when the channel has none.
-pub const LITE_FLOWS_HOLDS_PATH: &str = "/v1/lite/flows/holds";
 /// The brain flow-store relay: `GET {FLOW_RELAY_PREFIX}{channel}/{path}`,
 /// signed (see `tamma_brain_core::flow_relay`). Elsa cells only; never public.
 pub const FLOW_RELAY_PREFIX: &str = "/v1/lite/flow-store/";

@@ -188,10 +188,10 @@ impl Fixture {
             "payload": b64e(payload.as_bytes()),
             "signatures": [{"key_id": KEY_ID, "sig": b64e(&sig.to_bytes())}],
         });
-        self.r2
-            .lock()
-            .expect("lock")
-            .insert(format!("{CHANNEL}/holds.json"), file.to_string().into_bytes());
+        self.r2.lock().expect("lock").insert(
+            format!("{CHANNEL}/holds.json"),
+            file.to_string().into_bytes(),
+        );
     }
 
     /// The settings of an instance made now.

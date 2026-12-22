@@ -353,17 +353,8 @@ pub fn parse_keys(list: &str) -> Result<Vec<(String, VerifyingKey)>, String> {
 /// Sign an index, for tests and for stores made on this computer. The real
 /// stores are signed by the flows repository's CI.
 pub fn sign_index(index: &FlowIndex, key_id: &str, key: &ed25519_dalek::SigningKey) -> Vec<u8> {
-    use ed25519_dalek::Signer;
     let payload = serde_json::to_vec(index).unwrap_or_default();
-    let sig = key.sign(&[SIGNING_DOMAIN, &payload].concat());
-    let b64e = crate::util::b64e;
-    serde_json::json!({
-        "schema": ENVELOPE_SCHEMA,
-        "payload": b64e(&payload),
-        "signatures": [{"key_id": key_id, "sig": b64e(&sig.to_bytes())}],
-    })
-    .to_string()
-    .into_bytes()
+    sign_envelope(&payload, ENVELOPE_SCHEMA, SIGNING_DOMAIN, key_id, key)
 }
 
 /// `(id, version, bytes, requires)` of a version to put in a store.

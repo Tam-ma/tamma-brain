@@ -23,7 +23,6 @@ use serde::Serialize;
 use tamma_brain_core::{
     catalog::ENGINE_VERSION,
     engine::Engine,
-    flow_holds::{verify_holds, Hold, TrustedHolds, HOLDS_FILE, MAX_HOLDS_FILE_BYTES},
     flow_store::{
         verify_index, IndexedVersion, Seen, Trusted, INDEX_FILE, MAX_INDEX_BYTES, MAX_VERSION_BYTES,
     },
@@ -33,11 +32,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{LITE_FLOWS_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH};
 
-use crate::{
-    http::{LiteRequest, LiteResponse},
-    settings::LiteSettings,
-    storage::SeatStorage,
-};
+use crate::{http::LiteRequest, settings::LiteSettings, storage::SeatStorage};
 
 /// This store's `target`.
 pub const TARGET: &str = "lite";
@@ -113,8 +108,6 @@ pub struct LitePacks {
     pub engine: Engine,
     /// A pack could not be read: a workflow that is not here may be in it.
     pub incomplete: bool,
-    /// The last trusted holds document, if one has ever been read.
-    pub holds: Option<Rc<TrustedHolds>>,
     /// `(pack_id, workflow_id)` that the trusted index turns off for new
     /// runs (`workflows.<id>.enabled: false`).
     pub disabled: BTreeSet<(String, String)>,
@@ -165,10 +158,6 @@ pub struct FlowsStatus {
     pub commit: String,
     /// The version each pack's new runs start on.
     pub packs: BTreeMap<String, String>,
-    /// Flow ids new runs may not start on, by tier (`brain`, `lite`), from
-    /// the signed holds document. Omitted when none are held.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub held: BTreeMap<String, BTreeMap<String, Hold>>,
 }
 
 /// One seat object's (or isolate's) view of the store.
@@ -182,8 +171,6 @@ pub struct PackCache {
     failed: RefCell<HashMap<String, u64>>,
     chosen: RefCell<Option<Chosen>>,
     built: RefCell<Option<Rc<LitePacks>>>,
-    holds: RefCell<Option<Rc<TrustedHolds>>>,
-    holds_checked_at: Cell<Option<u64>>,
 }
 
 impl PackCache {
@@ -214,10 +201,7 @@ impl PackCache {
                         self.load(&from, tag, v).await.ok_or(UNAVAILABLE)?;
                     }
                 }
-                _ => {
-                    self.choose(&from, trusted).await?;
-                    self.refresh_holds(&from).await;
-                }
+                _ => self.choose(&from, trusted).await?,
             }
         }
         self.engine(settings, now)
@@ -260,63 +244,6 @@ impl PackCache {
                 self.failed.borrow_mut().insert(path, now + RETRY_MS);
                 current.ok_or(UNAVAILABLE)
             }
-        }
-    }
-
-    /// Read the holds document again, at most once a minute. If it cannot be
-    /// read or trusted, the last trusted one stays; if there never was one,
-    /// nothing is held (the Brain gateway refuses its own starts then).
-    async fn refresh_holds<R: StoreReader>(&self, from: &Source<'_, R>) {
-        let now = from.now;
-        // Before any await: a fresh instance holds what the seat kept, so a
-        // request that overtakes the first read cannot start a held flow.
-        self.keep_holds(from);
-        if self
-            .holds_checked_at
-            .get()
-            .is_some_and(|t| now.saturating_sub(t) < REFRESH_MS)
-        {
-            return;
-        }
-        let path = from.path(HOLDS_FILE);
-        let read = read_holds(from, &path).await;
-        // Only once a read ended: until then each request reads for itself.
-        self.holds_checked_at.set(Some(now));
-        match read {
-            Ok(Some(t)) => {
-                let same = self
-                    .holds
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| c.sha256 == t.sha256);
-                if !same {
-                    (from.log)(&format!("flow holds: seq {}", t.holds.seq));
-                    *self.holds.borrow_mut() = Some(Rc::new(t));
-                    *self.built.borrow_mut() = None;
-                }
-            }
-            // No document is the usual case: nothing held. Gone after one
-            // was trusted, the last stays; lifting takes a newer document.
-            Ok(None) if self.holds.borrow().is_some() => (from.log)(&format!(
-                "flow holds: {path} not found; the last trusted copy stays"
-            )),
-            Ok(None) => self.keep_holds(from),
-            Err(e) => {
-                (from.log)(&format!("flow holds not refreshed: {e}"));
-                self.keep_holds(from);
-            }
-        }
-    }
-
-    /// With nothing trusted in memory, the seat's kept copy.
-    fn keep_holds<R>(&self, from: &Source<'_, R>) {
-        if self.holds.borrow().is_some() {
-            return;
-        }
-        if let Some(t) = kept_holds(from) {
-            (from.log)(&format!("flow holds: kept seq {}", t.holds.seq));
-            *self.holds.borrow_mut() = Some(Rc::new(t));
-            *self.built.borrow_mut() = None;
         }
     }
 
@@ -477,7 +404,6 @@ impl PackCache {
                 settings.watermarker().map_err(CoreError::Internal)?,
             ),
             incomplete: chosen.incomplete,
-            holds: self.holds.borrow().clone(),
             disabled: trusted
                 .as_ref()
                 .map(|t| {
@@ -504,19 +430,6 @@ impl PackCache {
             seq: c.seq,
             commit: c.commit,
             packs: tags.map(|(id, v)| (id.into(), v.into())).collect(),
-            held: self
-                .holds
-                .borrow()
-                .as_ref()
-                .map(|h| {
-                    h.holds
-                        .held
-                        .iter()
-                        .filter(|(_, ids)| !ids.is_empty())
-                        .map(|(t, ids)| (t.clone(), ids.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
         })
     }
 
@@ -566,29 +479,6 @@ impl<R> Source<'_, R> {
     }
 }
 
-/// `GET /v1/lite/flows/holds`: the channel's signed holds document as
-/// stored, for the Full gateway, which verifies it with the same keys.
-/// Unsigned bytes are no use to it, so the relay passes them on unread.
-pub async fn relay_holds<R: StoreReader>(
-    reader: &R,
-    settings: &LiteSettings,
-    log: &dyn Fn(&str),
-) -> LiteResponse {
-    let key = format!("{}/{HOLDS_FILE}", settings.flow_channel);
-    match reader.get(&key, MAX_HOLDS_FILE_BYTES).await {
-        Ok(Some(body)) => {
-            let mut r = LiteResponse::json_bytes(200, body);
-            r.headers.push(("cache-control".into(), "no-store".into()));
-            r
-        }
-        Ok(None) => LiteResponse::from(CoreError::NotFound("no holds document".into())),
-        Err(e) => {
-            log(&format!("flow holds relay: {e}"));
-            LiteResponse::from(UNAVAILABLE)
-        }
-    }
-}
-
 /// Where a seat keeps the newest index it has trusted. Apart from the
 /// `channel_seq` of the signed channel files Lite read before: that counted
 /// something else.
@@ -619,81 +509,6 @@ async fn read_index<R: StoreReader>(from: &Source<'_, R>, path: &str) -> Result<
         return Err("the new seq could not be recorded".into());
     }
     Ok(t)
-}
-
-/// Where a seat keeps the newest holds document it has trusted.
-fn holds_seen_key(channel: &str) -> String {
-    format!("flow_holds:{channel}")
-}
-
-/// The holds document, checked and newer than or the same as the last one
-/// trusted; `None` when the store has none.
-async fn read_holds<R: StoreReader>(
-    from: &Source<'_, R>,
-    path: &str,
-) -> Result<Option<TrustedHolds>, String> {
-    let channel = &from.settings.flow_channel;
-    let Some(bytes) = from.reader.get(path, MAX_HOLDS_FILE_BYTES).await? else {
-        return Ok(None);
-    };
-    let t = verify_holds(&bytes, &from.settings.flow_keys, channel)?;
-    let text = String::from_utf8(bytes).map_err(|_| "the holds document is not text")?;
-    // No await from here on, as for the index.
-    let key = holds_seen_key(channel);
-    let seen = from.store.meta_get(&key);
-    let seen = seen.map_err(|_| "the last holds seq is unreadable")?;
-    let now = t.seen();
-    // The kept copy counts too: it is written before the seq record, so a
-    // record that failed after it must not let an older document in.
-    let copy_key = holds_copy_key(channel);
-    let kept = from.store.meta_get(&copy_key).ok().flatten();
-    if let Some(k) = kept
-        .as_deref()
-        .and_then(|k| verify_holds(k.as_bytes(), &from.settings.flow_keys, channel).ok())
-    {
-        t.check_seen(&k.seen())?;
-    }
-    let mut recorded = false;
-    if let Some(seen) = seen {
-        let seen: Seen =
-            serde_json::from_str(&seen).map_err(|_| "the last holds seq is unreadable")?;
-        t.check_seen(&seen)?;
-        recorded = seen == now;
-    }
-    // The copy first: a seq recorded without it could leave a fresh
-    // instance with neither a newer document nor the last one. The same
-    // payload signed again (a new key) is kept too, so the copy outlives a
-    // retired key.
-    if kept.as_deref() != Some(text.as_str()) && !from.store.meta_put(&copy_key, &text) {
-        return Err("the holds document could not be kept".into());
-    }
-    if recorded {
-        return Ok(Some(t));
-    }
-    let record = serde_json::to_string(&now).map_err(|e| e.to_string())?;
-    if !from.store.meta_put(&key, &record) {
-        return Err("the new holds seq could not be recorded".into());
-    }
-    Ok(Some(t))
-}
-
-/// Where a seat keeps the holds document it last trusted, as signed.
-fn holds_copy_key(channel: &str) -> String {
-    format!("flow_holds_copy:{channel}")
-}
-
-/// The seat's kept copy, checked again with today's keys; for an instance
-/// that cannot trust what the store has now (older, forged, away).
-fn kept_holds<R>(from: &Source<'_, R>) -> Option<TrustedHolds> {
-    let channel = &from.settings.flow_channel;
-    let text = from.store.meta_get(&holds_copy_key(channel)).ok()??;
-    match verify_holds(text.as_bytes(), &from.settings.flow_keys, channel) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            (from.log)(&format!("flow holds: the kept copy is not trusted: {e}"));
-            None
-        }
-    }
 }
 
 /// The bytes of a listed version. A published version never changes, so a

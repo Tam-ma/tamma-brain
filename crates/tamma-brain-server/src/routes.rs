@@ -187,13 +187,6 @@ async fn readyz(State(st): State<AppState>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     };
-    // Informational: a missing copy never makes the gateway unready.
-    if let Some(h) = st.holds.status() {
-        body.insert(
-            "flow_holds".into(),
-            serde_json::to_value(h).unwrap_or_default(),
-        );
-    }
     body.insert("status".into(), label.into());
     (status, Json(serde_json::Value::Object(body))).into_response()
 }
@@ -607,10 +600,6 @@ async fn start_run(
         }
         None => None,
     };
-    // A held flow starts nowhere, known or not: before the cell is asked
-    // and before anything is counted. A replay above answers a start made
-    // before the hold.
-    st.holds.check_start(&req.workflow_id)?;
     // Dummy-run harvesting detection.
     signal(&st, &seat, Signal::RunStarted, now)?;
     let resp = st
