@@ -2198,16 +2198,34 @@ async fn start_declaring(c: &Client<'_>, workflow: &str, capabilities: &str) -> 
     .await
 }
 
+/// The workflow (and flow) ids of the seat's active runs on the Desktop pool.
+async fn active_workflows(c: &Client<'_>) -> Vec<String> {
+    let active = c.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    let runs = active.body["runs"].as_array().expect("runs");
+    runs.iter()
+        .flat_map(|r| [&r["workflow_id"], &r["flow_id"]])
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
 /// The real-cell cases of the made-up flows in tests/cell-contract/flows, which
 /// the cell reads from the run's own signed store. The catalog ids are the cell's
 /// own (only those start as roots); the flows behind them are made up.
 async fn store_flow_cases(c: &Client<'_>) {
     const BASE: &str = "optional_max_turns, for_each";
 
-    // A flow switched off in the index ("enabled": false) cannot be started.
+    // A flow switched off in the index ("enabled": false) cannot be started, and
+    // the refusal starts nothing: no run id, no token, no step, and the seat's
+    // active runs list no `research` run.
     let off = start_declaring(c, "research", BASE).await;
     assert_eq!(off.status, StatusCode::CONFLICT, "{}", off.body);
     assert_eq!(off.body["code"], "WORKFLOW.NOT_AVAILABLE", "{}", off.body);
+    for key in ["run_id", "run_token", "directive", "decision"] {
+        assert!(off.body.get(key).is_none(), "{key} in {}", off.body);
+    }
+    let active = active_workflows(c).await;
+    assert!(!active.contains(&"research".to_string()), "{active:?}");
 
     // Engine 9: a step with two calls after the model's turn, and a receipt
     // that says how each went. Without `calls_and_fill` no run is made.
@@ -2216,6 +2234,12 @@ async fn store_flow_cases(c: &Client<'_>) {
     assert_eq!(old.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", old.body);
     let calls = start_declaring(c, "plan", "optional_max_turns, for_each, calls_and_fill").await;
     assert_eq!(calls.status, StatusCode::OK, "{}", calls.body);
+    // An enabled flow of the same store starts in the same run, and the active
+    // list shows it: the check above would have seen a `research` run.
+    assert!(calls.body["run_token"].is_string(), "{}", calls.body);
+    let active = active_workflows(c).await;
+    assert!(active.contains(&"plan".to_string()), "{active:?}");
+    assert!(!active.contains(&"research".to_string()), "{active:?}");
     let step = &calls.body["directive"];
     assert_eq!(step["stage_id"], "tidy", "{step}");
     assert_eq!(step["after_calls"], 2, "{step}");
