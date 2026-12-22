@@ -165,12 +165,26 @@ fn log(line: &str) {
 }
 
 /// The brain flow-store relay (any method: the relay answers 405 itself).
-/// `FLOW_RELAY_KEYS` is a secret set by the Hetzner deploy alone; without it,
-/// or if it does not parse, nothing is served.
+/// `FLOW_RELAY_KEYS` (the cells' keys) is a secret set by the Hetzner deploy
+/// alone; without it, or if it does not parse, nothing is served.
+/// `FLOW_RELAY_API_KEYS` (the SaaS API's keys, set by Tam-ma/tamma's "Flow
+/// relay API key" workflow alone) adds a reader when set. If it does not
+/// parse, only the API reader is refused (logged); if it shares an id with
+/// the cells' list, nothing is served.
 async fn flow_store(req: &Request, env: &Env) -> Result<Response> {
-    let keys = match env.secret("FLOW_RELAY_KEYS") {
-        Ok(s) => match RelayKeys::parse(&s.to_string()) {
-            Ok(k) => Some(k),
+    let api = env
+        .secret(flow_relay::API_KEYS_SECRET)
+        .ok()
+        .map(|s| s.to_string());
+    let keys = match env.secret(flow_relay::CELL_KEYS_SECRET) {
+        Ok(s) => match RelayKeys::from_secrets(&s.to_string(), api.as_deref()) {
+            Ok((k, refused)) => {
+                if let Some(e) = refused {
+                    // No API reader; the cells' keys are still served.
+                    log(&format!("flow store relay: API reader refused: {e}"));
+                }
+                Some(k)
+            }
             Err(e) => {
                 // The parse error never carries key material.
                 log(&format!("flow store relay: {e}"));

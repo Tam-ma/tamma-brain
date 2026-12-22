@@ -50,7 +50,9 @@ on:
 
 permissions:
   contents: read
-  # The rollback asks whether a Hetzner deploy (FLOW_RELAY_KEYS' writer) runs.
+  # The rollback asks whether a Hetzner deploy (FLOW_RELAY_KEYS' writer) runs,
+  # and whether Tam-ma/tamma's Flow relay API key workflow (FLOW_RELAY_API_KEYS'
+  # writer) runs; that repository is public, so this token can read its runs.
   actions: read
 
 env:
@@ -208,7 +210,8 @@ jobs:
       # through the BRAIN_FLOWS binding. Read only, here and in the Worker. A
       # token or binding that cannot read it fails the deploy before anything
       # changes, naming what is missing. FLOW_RELAY_KEYS belongs to the Hetzner
-      # deploy: this one must keep it.
+      # deploy and FLOW_RELAY_API_KEYS to Tam-ma/tamma's Flow relay API key
+      # workflow: this one must keep both (deploy/lite/relay-secrets.sh).
       - name: Check the brain flow store and the relay keys
         if: env.ROUTE == 'on'
         working-directory: crates/tamma-brain-lite-worker
@@ -218,9 +221,9 @@ jobs:
         run: |
           set -euo pipefail
           brain=tamma-flows-brain
-          if grep -qE '^[[:space:]]*FLOW_RELAY_KEYS[[:space:]]*=' wrangler.toml; then
-            echo "::error::wrangler.toml sets FLOW_RELAY_KEYS: it is a secret the Hetzner deploy sets"; exit 1
-          fi
+          # Neither relay secret may be a key in wrangler.toml (bare, quoted,
+          # dotted or inline; parsed as TOML too).
+          bash ../../deploy/lite/relay-secrets.sh guard wrangler.toml
           j=$(sed -n '/^binding = "BRAIN_FLOWS"/,/^$/s/^jurisdiction = "\(.*\)"/\1/p' wrangler.toml)
           on() { if [ -n "$1" ]; then echo "--jurisdiction $1"; fi; }
           # shellcheck disable=SC2046
@@ -246,9 +249,10 @@ jobs:
             || { echo "::error::$brain/production/index.json is not a signed flow index"; exit 1; }
           rm -f "$RUNNER_TEMP/brain-index.json"
           echo "brain flow store: readable (jurisdiction ${j:-default})"
-          had=$($WRANGLER secret list --format json </dev/null | jq 'any(.[]; .name == "FLOW_RELAY_KEYS")')
-          echo "RELAY_KEYS_BEFORE=$had" >> "$GITHUB_ENV"
-          echo "FLOW_RELAY_KEYS set before this deploy: $had"
+          # shellcheck disable=SC2086 # WRANGLER is a command line
+          had=$(bash ../../deploy/lite/relay-secrets.sh record -- $WRANGLER)
+          echo "$had" >> "$GITHUB_ENV"
+          echo "relay secrets on Lite before this deploy: $(paste -sd' ' <<<"$had")"
 
       # The CI of Tam-ma/flows alone writes this bucket. Here it is only read:
       # the Worker about to be deployed must accept what is in it.
@@ -351,11 +355,10 @@ jobs:
             '{TOKEN_KEYS: $t, WATERMARK_KEY: $w, ADMIN_TOKEN_SHA256: $a}' > "$f"
           $WRANGLER secret bulk "$f"
           echo "SECRETS_SET=1" >> "$GITHUB_ENV"
-          # The relay's keys are not this deploy's to change: still there?
-          if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
-            $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
-              || { echo "::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy to set it again"; exit 1; }
-          fi
+          # The relay's keys (the cells' and the API's) are not this deploy's
+          # to change: still there?
+          # shellcheck disable=SC2086 # WRANGLER is a command line
+          bash ../../deploy/lite/relay-secrets.sh check -- $WRANGLER
 
       - name: Deploy the router
         if: env.ROUTE == 'on'
@@ -483,10 +486,8 @@ jobs:
             $WRANGLER deploy
           fi
           # The last deploy of the run must keep the relay's keys too.
-          if [ "${RELAY_KEYS_BEFORE:-false}" = true ]; then
-            $WRANGLER secret list --format json </dev/null | jq -e 'any(.[]; .name == "FLOW_RELAY_KEYS")' >/dev/null \
-              || { echo "::error::FLOW_RELAY_KEYS was dropped by this deploy; run the Hetzner deploy to set it again"; exit 1; }
-          fi
+          # shellcheck disable=SC2086 # WRANGLER is a command line
+          bash ../../deploy/lite/relay-secrets.sh check -- $WRANGLER
 
       # After "Drop the contract key", so a rollback is the last deploy. The
       # recorded versions never trusted this run's contract key. The job is
@@ -500,6 +501,8 @@ jobs:
           LITE_SECRETS: TOKEN_KEYS WATERMARK_KEY ADMIN_TOKEN_SHA256
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          # The writer of FLOW_RELAY_API_KEYS (.github/workflows/flow-relay-api-key.yml).
+          API_KEY_REPO: Tam-ma/tamma
         run: |
           if bash deploy/lite/rollback.sh; then
             echo "LITE_ROLLED_BACK=1" >> "$GITHUB_ENV"
