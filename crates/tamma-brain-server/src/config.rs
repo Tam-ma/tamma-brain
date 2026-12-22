@@ -22,6 +22,12 @@
 //! | `TAMMA_BRAIN_REDIS_POOL_SIZE` | Max Redis connections per replica (default 16) |
 //! | `TAMMA_BRAIN_REDIS_TIMEOUT_MS` | Redis connect / command timeout (default 500) |
 //! | `TAMMA_BRAIN_CELL_SYNC_MS` | Cell registry poll interval with Redis (default 1000; one `GET` when unchanged) |
+//! | `TAMMA_BRAIN_FLOW_HOLDS_URL` | The Lite relay of the signed holds document (`…/v1/lite/flows/holds`); unset = no holds |
+//! | `TAMMA_BRAIN_FLOW_PUBKEYS` | `kid:base64url,...` the flow store's public signing keys (required with the URL) |
+//! | `TAMMA_BRAIN_FLOW_CHANNEL` | The channel the document is signed for (required with the URL) |
+//! | `TAMMA_BRAIN_FLOW_HOLDS_FILE` | Where the last verified copy is kept (required with the URL) |
+//! | `TAMMA_BRAIN_FLOW_HOLDS_ENFORCE` | `1` refuses held ids, and every Full start until a copy is verified; otherwise only logged |
+//! | `TAMMA_BRAIN_FLOW_HOLDS_EVERY_MS` | How often the relay is read (default 60000) |
 //! | `GH_APP_*` | The Tamma Desktop GitHub App; see [`crate::github`] (each endpoint answers 503 until its secrets are set) |
 //!
 //! With `TAMMA_BRAIN_REDIS_URL` set, the DPoP replay store, idempotency store,
@@ -55,6 +61,7 @@ use tamma_brain_redis::{RedisConfig, RedisStores, StoreSettings};
 
 use crate::{
     backend::{build_cell_http_client, ElsaCellSettings},
+    holds::{FlowHolds, HoldsSettings},
     state::{system_clock, BrainSettings, ReadinessCheck},
 };
 
@@ -216,6 +223,48 @@ fn cells_from_env(dev: bool, cells: &CellDirectory) -> Result<ElsaCellSettings, 
         "elsa cells configured"
     );
     Ok(settings)
+}
+
+/// The flow holds reader, or [`FlowHolds::off`] without
+/// `TAMMA_BRAIN_FLOW_HOLDS_URL`.
+fn holds_from_env() -> Result<FlowHolds, String> {
+    let enforce = var("TAMMA_BRAIN_FLOW_HOLDS_ENFORCE").is_some_and(|v| v == "1");
+    let Some(url) = var("TAMMA_BRAIN_FLOW_HOLDS_URL") else {
+        if enforce {
+            return Err("TAMMA_BRAIN_FLOW_HOLDS_ENFORCE needs TAMMA_BRAIN_FLOW_HOLDS_URL".into());
+        }
+        tracing::info!("flow holds: not configured");
+        return Ok(FlowHolds::off());
+    };
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
+        return Err("TAMMA_BRAIN_FLOW_HOLDS_URL must be https".into());
+    }
+    let mut keys = Vec::new();
+    for (kid, bytes) in parse_kid_list("TAMMA_BRAIN_FLOW_PUBKEYS")? {
+        let raw: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "TAMMA_BRAIN_FLOW_PUBKEYS: keys must be 32 bytes".to_string())?;
+        let key = VerifyingKey::from_bytes(&raw)
+            .map_err(|_| "TAMMA_BRAIN_FLOW_PUBKEYS: invalid key".to_string())?;
+        keys.push((kid, key));
+    }
+    if keys.is_empty() {
+        return Err("TAMMA_BRAIN_FLOW_PUBKEYS is required with TAMMA_BRAIN_FLOW_HOLDS_URL".into());
+    }
+    let channel = var("TAMMA_BRAIN_FLOW_CHANNEL")
+        .ok_or("TAMMA_BRAIN_FLOW_CHANNEL is required with TAMMA_BRAIN_FLOW_HOLDS_URL")?;
+    let file = var("TAMMA_BRAIN_FLOW_HOLDS_FILE")
+        .ok_or("TAMMA_BRAIN_FLOW_HOLDS_FILE is required with TAMMA_BRAIN_FLOW_HOLDS_URL")?;
+    let every = Duration::from_millis(parse_ms("TAMMA_BRAIN_FLOW_HOLDS_EVERY_MS", 60_000)?);
+    tracing::info!(enforce, channel = %channel, "flow holds configured");
+    Ok(FlowHolds::new(HoldsSettings {
+        url,
+        keys,
+        channel,
+        file: file.into(),
+        enforce,
+        every,
+    }))
 }
 
 impl ServerConfig {
@@ -382,6 +431,7 @@ impl ServerConfig {
             None => Arc::new(tamma_brain_core::github::InMemoryGitHubStore::default()),
         };
         let github = crate::github::GitHubSettings::from_env(github_store)?;
+        let holds = Arc::new(holds_from_env()?);
 
         Ok(Self {
             addr,
@@ -404,6 +454,7 @@ impl ServerConfig {
                 clock: system_clock(),
                 readiness,
                 github,
+                holds,
             },
             shared_stores,
             cell_sync_every,

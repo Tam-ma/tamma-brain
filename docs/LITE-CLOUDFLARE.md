@@ -270,6 +270,11 @@ answers `{"channel", "seq", "commit", "packs": {"reference": "1.1.0"}}`: what ne
 start on, and the index it was chosen from. It can lag a publish by about a minute, and
 each seat reads the store by itself.
 
+**Held flows:** with a `holds.json` in the channel, the answer also has `"held"`, and a
+seat refuses those ids at start (`docs/FLOWS.md`, "Holding a flow back").
+`GET https://brain.tamma.dev/v1/lite/flows/holds` relays the signed file unchanged, for the
+Full gateway.
+
 **Check a store folder** with the Worker's own code and keys, before or after
 publishing:
 

@@ -84,6 +84,9 @@ volumes:
   elsa-desktop-pg: {}
   elsa-saas-pg: {}
   redis-data: {}
+  # The gateway's last verified flow holds document. The image owns the
+  # folder (uid 65532), so a new volume starts writable.
+  gateway-state: {}
 
 # Log retention (30 days, docs/HETZNER-DEPLOYMENT.md): Docker rotates each
 # container's json-file log at 10 MB x 3 files; the host's
@@ -206,8 +209,16 @@ services:
       GH_APP_CLIENT_SECRET: ${GH_APP_CLIENT_SECRET:-}
       GH_APP_PRIVATE_KEY: ${GH_APP_PRIVATE_KEY:-}
       GH_APP_SLUG: ${GH_APP_SLUG:-}
+      # Flows held back from new Full runs (deploy/hetzner/flow-holds-env.sh).
+      # Unset URL = nothing held. The last verified copy survives restarts.
+      TAMMA_BRAIN_FLOW_HOLDS_URL: ${TAMMA_BRAIN_FLOW_HOLDS_URL:-}
+      TAMMA_BRAIN_FLOW_CHANNEL: ${TAMMA_BRAIN_FLOW_CHANNEL:-}
+      TAMMA_BRAIN_FLOW_PUBKEYS: ${TAMMA_BRAIN_FLOW_PUBKEYS:-}
+      TAMMA_BRAIN_FLOW_HOLDS_ENFORCE: ${TAMMA_BRAIN_FLOW_HOLDS_ENFORCE:-}
+      TAMMA_BRAIN_FLOW_HOLDS_FILE: /var/lib/tamma-brain/flow-holds.json
     volumes:
       - ${TAMMA_BRAIN_BUILD_INFO_HOST_DIR:-./build-info}:/etc/tamma-brain/build-info:ro
+      - gateway-state:/var/lib/tamma-brain
 
   # -------------------------------------------------------- Cloudflare Tunnel
   # Exposes `http://gateway:8080` to `brain.tamma.dev` with zero open inbound
