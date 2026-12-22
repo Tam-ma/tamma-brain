@@ -23,3 +23,11 @@ tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 rand.workspace = true
 uuid.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }
+# The flow store and relay of the real-cell contract test (examples/cell_contract_store.rs).
+tokio.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+
+[[example]]
+name = "cell_contract_store"
+test = true

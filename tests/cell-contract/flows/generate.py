@@ -1,0 +1,146 @@
+"""Writes the made-up flows of the real-cell contract test into this folder.
+
+    python3 tests/cell-contract/flows/generate.py <Tamma checkout>
+
+The Desktop flows are wired as Tamma's own sample flows are
+(tests/Tamma.FlowRunner.Tests/SampleFlows.cs), from the ports in the checkout's
+apps/tamma-elsa/flows/brain/catalog/activity-catalog.json; the catalog flows as
+CatalogFlowPolicy.BuildFlowDefinitionJson writes one. None is a real flow: the ids
+are ones the cell starts as roots, the content is made up. Check a change with
+Tamma's flow runner: `Tamma.FlowRunner dry-run --definition <file> --flows <this folder>`.
+"""
+import json, os, sys
+
+OUT = os.path.dirname(os.path.abspath(__file__))
+CATALOG_FILE = os.path.join(sys.argv[1], "apps/tamma-elsa/flows/brain/catalog/activity-catalog.json")
+STORAGE = "Elsa.Workflows.WorkflowInstanceStorageDriver, Elsa.Workflows.Core"
+
+def var(i, t): return {"id": i, "name": i, "typeName": t, "storageDriverTypeName": STORAGE}
+def out(t, v): return {"typeName": t, "memoryReference": {"id": v}}
+def invar(t, v): return {"typeName": t, "expression": {"type": "Variable", "value": {"id": v, "name": v, "typeName": t}}}
+def lit(t, v): return {"typeName": t, "expression": {"type": "Literal", "value": v}}
+def conn(a, b, port=None):
+    s = {"activity": a}
+    if port: s["port"] = port
+    return {"source": s, "target": {"activity": b}}
+
+def write(flow, version="1.0.0"):
+    d = os.path.join(OUT, flow["definitionId"]); os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, version + ".json"), "w") as f:
+        f.write(json.dumps(flow, indent=2, ensure_ascii=False) + "\n")
+
+STEP_OUTCOMES = ["Succeeded", "NeedsRevision", "Failed", "Blocked", "NeedsApproval", "Denied", "Expired"]
+
+# --- A Desktop flow, wired as Tamma's SampleFlows.Build wires one, from the catalog's ports --
+CATALOG = {a["type"]: a for a in json.load(open(CATALOG_FILE))["activities"]}
+HUMAN = "Tamma.BrainCell.WaitForHumanResponseActivity"
+STEP = "Tamma.BrainCell.WaitForDesktopStepActivity"
+HUMAN_WAIT_PORTS = {"reasonCode", "question", "optionsJson", "questionsJson", "actionKey", "timeoutSeconds", "assumed", "assumptionReason"}
+
+def variable_of(activity, port):
+    if port.endswith("StateJson") or port == "stateJson": return "state"
+    if port.startswith("approval"): return "wait" + port[len("approval"):]
+    if activity == HUMAN and port in HUMAN_WAIT_PORTS: return "wait" + port[0].upper() + port[1:]
+    return port
+
+def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True):
+    B = "Tamma.BrainCell." + kind
+    acts = [("Init", B + "InitActivity"), ("Prepare", B + "PrepareStepActivity"), ("Step", STEP), ("Human", HUMAN),
+            ("Advance", B + "AdvanceActivity"), ("Finish", B + "FinishActivity")]
+    if has_apply: acts.append(("Apply", B + "ApplyHumanResponseActivity"))
+    variables = {}
+    for _, t in acts:
+        for o in CATALOG[t]["outputs"]:
+            variables.setdefault(variable_of(t, o["name"]), o["type"])
+    literals = {"Init": init_inputs or {}}
+    def activity(name, t):
+        o = {"id": name, "type": t, "version": 1}
+        for p in CATALOG[t]["outputs"]:
+            o[p["name"]] = out(p["type"], variable_of(t, p["name"]))
+        for p in CATALOG[t]["inputs"]:
+            v = variable_of(t, p["name"])
+            if p["name"] in literals.get(name, {}): o[p["name"]] = lit(p["type"], literals[name][p["name"]])
+            elif v in variables: o[p["name"]] = invar(p["type"], v)
+        return o
+    conns = [conn("Init", "Prepare")]
+    for port in CATALOG[B + "PrepareStepActivity"]["outcomes"]:
+        conns.append(conn("Prepare", {"ExecuteStep": "Step", "Terminal": "Finish"}.get(port, "Human"), port))
+    conns += [conn("Step", "Advance", p) for p in CATALOG[STEP]["outcomes"]]
+    conns += [conn("Human", "Apply" if has_apply else "Advance", p) for p in CATALOG[HUMAN]["outcomes"]]
+    conns.append(conn("Advance", "Prepare"))
+    if has_apply: conns.append(conn("Apply", "Prepare"))
+    conns.append(conn("Finish", "Done"))
+    requires = {"engine": ">=1"}
+    if subflows: requires["flows"] = {s: "1.0.0" for s in subflows}
+    return {"definitionId": flow_id, "name": "Contract test " + flow_id, "version": 1, "requires": requires,
+            "customProperties": {"tamma:flowVersion": "1.0.0", "tamma:pools": ["desktop", "saas"]},
+            "variables": [var(k, v) for k, v in variables.items()],
+            "root": {"id": "Flow", "type": "Elsa.Flowchart", "version": 1,
+                     "activities": [activity(n, t) for n, t in acts] + [{"id": "Done", "type": "Elsa.Finish", "version": 1}],
+                     "connections": conns}}
+
+# --- A catalog flow, as CatalogFlowPolicy.BuildFlowDefinitionJson writes one ------------------
+def catalog(flow_id, engine, spec, flows=None, subflow=None):
+    B = "Tamma.BrainCell."
+    requires = {"engine": f">={engine}"}
+    if flows: requires["flows"] = flows
+    props = {"tamma:flowVersion": "1.0.0", "tamma:pools": ["desktop", "saas"], "tamma:catalogSpec": spec}
+    if subflow is not None: props["tamma:subflow"] = subflow
+    acts = [
+        {"id": "Init", "type": B + "InitCatalogFlow", "version": 1, "stateJson": out("String", "state")},
+        {"id": "Prepare", "type": B + "PrepareCatalogStep", "version": 1, "stateJson": invar("String", "state"),
+         "stageId": out("String", "stageId"), "stepJson": out("String", "stepJson"), "waitId": out("String", "waitId"),
+         "waitKind": out("String", "waitKind"), "waitReasonCode": out("String", "waitReasonCode"),
+         "waitQuestion": out("String", "waitQuestion"), "waitOptionsJson": out("String", "waitOptionsJson"),
+         "waitActionKey": out("String", "waitActionKey"), "waitTimeoutSeconds": out("Int32", "waitTimeoutSeconds")},
+        {"id": "Step", "type": B + "WaitForDesktopStepActivity", "version": 1, "stageId": invar("String", "stageId"),
+         "stepJson": invar("String", "stepJson"), "outcome": out("String", "outcome"), "receiptJson": out("String", "receiptJson")},
+        {"id": "Human", "type": B + "WaitForHumanResponseActivity", "version": 1, "stageId": invar("String", "stageId"),
+         "waitId": invar("String", "waitId"), "waitKind": invar("String", "waitKind"), "reasonCode": invar("String", "waitReasonCode"),
+         "question": invar("String", "waitQuestion"), "optionsJson": invar("String", "waitOptionsJson"),
+         "actionKey": invar("String", "waitActionKey"), "timeoutSeconds": invar("Int32", "waitTimeoutSeconds"),
+         "choice": out("String", "choice"), "timedOut": out("Boolean", "timedOut")},
+        {"id": "Advance", "type": B + "AdvanceCatalogFlow", "version": 1, "stateJson": invar("String", "state"),
+         "outcome": invar("String", "outcome"), "receiptJson": invar("String", "receiptJson"), "choice": invar("String", "choice"),
+         "timedOut": invar("Boolean", "timedOut"), "nextStateJson": out("String", "state")},
+        {"id": "Finish", "type": B + "FinishCatalogFlow", "version": 1, "stateJson": invar("String", "state")},
+        {"id": "Done", "type": "Elsa.Finish", "version": 1},
+    ]
+    conns = [conn("Init", "Prepare"), conn("Prepare", "Step", "ExecuteStep"), conn("Prepare", "Human", "AwaitHuman"),
+             conn("Prepare", "Finish", "Terminal")]
+    conns += [conn("Step", "Advance", p) for p in STEP_OUTCOMES]
+    conns += [conn("Human", "Advance", "Responded"), conn("Human", "Advance", "Expired"), conn("Advance", "Prepare"),
+              conn("Finish", "Done")]
+    variables = [var("state", "String"), var("stageId", "String"), var("stepJson", "String"), var("outcome", "String"),
+                 var("receiptJson", "String"), var("waitId", "String"), var("waitKind", "String"), var("waitReasonCode", "String"),
+                 var("waitQuestion", "String"), var("waitOptionsJson", "String"), var("waitActionKey", "String"),
+                 var("waitTimeoutSeconds", "Int32"), var("choice", "String"), var("timedOut", "Boolean")]
+    return {"definitionId": flow_id, "name": "Contract test " + flow_id, "version": 1, "requires": requires,
+            "customProperties": props, "variables": variables,
+            "root": {"id": "CatalogFlowchart", "type": "Elsa.Flowchart", "version": 1, "activities": acts, "connections": conns}}
+
+def stage(stage_id, kind="work", role="developer", **extra):
+    s = {"stage_id": stage_id, "title": stage_id.replace("_", " ").capitalize(), "role": role, "kind": kind}
+    s.update(extra); return s
+
+write(desktop("desktop-issue-cycle", "DesktopCycle", {"isChild": False, "maxSteps": 100}, ["desktop-subtask", "desktop-coding"]))
+write(desktop("desktop-subtask", "DesktopCycle", {"isChild": True, "maxSteps": 100}))
+write(desktop("desktop-coding", "DesktopCoding"))
+# Switched off in the index ("enabled": false): a start is 409 WORKFLOW.NOT_AVAILABLE.
+write(catalog("research", 2, {"stages": [stage("draft")]}))
+# Engine 9: calls after the model's turn (exact_calls, after_calls), then a receipt with `calls`.
+write(catalog("plan", 9, {"stages": [
+    stage("tidy", after=[{"type": "verify_gate", "checks": ["tests", "lint"]}, {"type": "git_action", "key": "commit"}])]}))
+# Engine 10: a panel of three seats that passes by majority.
+write(catalog("spec", 10, {"stages": [
+    stage("draft", role="architect"),
+    stage("vote", kind="review_vote", role="reviewer", seats=["tester", "devops", "sre"], **{"pass": "majority"},
+          routes={"pass": {"end": "completed"}, "revise": {"goto": "draft", "loop": "redo"}})],
+    "loops": {"redo": {"max": 2}}}))
+# Engine 11: one child flow per target the first step lists, in parallel, then fan-in.
+write(catalog("contract-part", 2, {"stages": [stage("part")]}, subflow={"inputs": [], "outputs": [{"name": "status", "meaning": "How the part went", "codes": ["done"]}]}))
+write(catalog("split-work", 11, {"stages": [
+    stage("list", role="architect"),
+    stage("parts", for_each={"from_stage": "list", "max": 2, "mode": "parallel", "on_error": "continue"},
+          sub_flow={"workflow_id": "contract-part", "version": "1.0.0"})]},
+    flows={"contract-part": "1.0.0"}))

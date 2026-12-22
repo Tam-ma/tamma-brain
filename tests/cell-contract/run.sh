@@ -22,14 +22,51 @@ export ELSA_SAAS_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 export DESKTOP_CELL_1_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
 export CELL_CONTRACT_COMPOSE_PROJECT="cell-contract-$$"
-dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT" -f deploy/docker-compose.cells.yml -f tests/cell-contract/compose.yml)
+compose_files=(deploy/docker-compose.cells.yml tests/cell-contract/compose.yml)
+
+# A cell that reads its flows from a signed store (Tamma #809 and later) gets a store
+# of its own: the made-up flows of tests/cell-contract/flows, signed with a key made
+# for this run (its private half never leaves the build step), served by a relay per
+# pool (flow-store.yml) that checks a relay key made for this run. The image trusts
+# that store's key only. Older cells have their flows built in and get none of this.
+BUILD_ARGS=()
+STORE_DIR=""
+if grep -q BRAIN_FLOWS_TEST_STORE_KEY "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile"; then
+  cargo build -p tamma-brain-lite --example cell_contract_store
+  target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+  export CELL_CONTRACT_RELAY_BIN="$target_dir/debug/examples/cell_contract_store"
+  STORE_DIR="$(mktemp -d)"
+  export CELL_CONTRACT_STORE_DIR="$STORE_DIR"
+  export FLOWS_CHANNEL=production
+  # `research` is listed with "enabled": false: a start of it is 409 WORKFLOW.NOT_AVAILABLE.
+  store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
+    --channel "$FLOWS_CHANNEL" --disable research)"
+  BUILD_ARGS=(--build-arg "BRAIN_FLOWS_TEST_STORE_KEY=$store_key")
+  for pool in desktop saas; do
+    upper="$(tr '[:lower:]' '[:upper:]' <<<"$pool")"
+    export "FLOWS_${upper}_RELAY_URL=http://flow-relay-$pool:8080/v1/lite/flow-store"
+    export "FLOWS_${upper}_RELAY_KEY_ID=contract-$pool"
+    export "FLOWS_${upper}_RELAY_KEY=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d =)"
+  done
+  compose_files+=(tests/cell-contract/flow-store.yml)
+  # The store's own cases in real_cell_contract run only then.
+  export CELL_CONTRACT_FLOW_STORE=1
+  # The upgrade check seeds from a baseline image that has no store of its own.
+  SKIP_UPGRADE_CHECK=1
+fi
+# The test restarts cells with the same files.
+export CELL_CONTRACT_COMPOSE_FILES="$(IFS=:; echo "${compose_files[*]}")"
+dc=(docker compose -p "$CELL_CONTRACT_COMPOSE_PROJECT")
+for f in "${compose_files[@]}"; do dc+=(-f "$f"); done
 
 cleanup() {
   local status=$?
   # On failure, every container's log before the containers go. The gateway
   # runs inside the test process: its log is in the test output above.
   if [[ $status -ne 0 ]]; then
-    for svc in desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2 elsa-desktop-db elsa-saas-db dispatch-observer; do
+    services=(desktop-cell-1 desktop-cell-2 saas-cell-1 saas-cell-2 elsa-desktop-db elsa-saas-db dispatch-observer)
+    if [[ -n "$STORE_DIR" ]]; then services+=(flow-relay-desktop flow-relay-saas); fi
+    for svc in "${services[@]}"; do
       echo "===== docker compose logs $svc ====="
       "${dc[@]}" logs --no-color --timestamps "$svc" 2>&1 || true
     done
@@ -39,13 +76,16 @@ cleanup() {
   if [[ -n "$PRE_UPGRADE_IMAGE" ]]; then
     docker image rm "$PRE_UPGRADE_IMAGE" >/dev/null 2>&1 || true
   fi
+  if [[ -n "$STORE_DIR" && -d "$STORE_DIR" ]]; then
+    rm -rf "$STORE_DIR"
+  fi
   if [[ -n "$PRE_UPGRADE_DIR" && -d "$PRE_UPGRADE_DIR" ]]; then
     rm -rf "$PRE_UPGRADE_DIR"
   fi
 }
 trap cleanup EXIT
 
-docker build -t "$TAMMA_ELSA_SERVER_IMAGE" \
+docker build -t "$TAMMA_ELSA_SERVER_IMAGE" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
   -f "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Dockerfile" \
   "$TAMMA_CHECKOUT/apps/tamma-elsa"
 
