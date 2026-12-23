@@ -264,7 +264,7 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
 so a client that sends none of them works as before.
 
-- **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
+- **Start** may carry `capabilities`, a list of strings (at most 64, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
 - **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
   the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
@@ -273,7 +273,7 @@ so a client that sends none of them works as before.
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
   not know it may drop them.
-- **Desktop's full capability set** (15 of the 16): `optional_max_turns`, `reads_stages`,
+- **Desktop's full capability set** (15 of the 64): `optional_max_turns`, `reads_stages`,
   `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls`,
   `release_publish`, `read_only_steps`, `pr_delivery`, `preview_teardown` and `local_flows`, which it may also send in
   `x-tamma-client-capabilities`, and the body-only

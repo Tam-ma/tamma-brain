@@ -6522,7 +6522,9 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     }
     // Too many capabilities: refused at start.
-    let caps: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+    let caps: Vec<String> = (0..=tamma_brain_protocol::limits::MAX_CAPABILITIES)
+        .map(|i| format!("c{i}"))
+        .collect();
     let resp = owner
         .post(
             "/v1/workflows/start",
@@ -6532,6 +6534,65 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         .await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
+/// The gateway takes up to `MAX_CAPABILITIES` (64) capability header
+/// lines and refuses the 65th with `400` before any cell traffic. Made-up
+/// names are dropped, so only the line count refuses them.
+#[tokio::test]
+async fn sixty_four_capability_header_lines_start_and_sixty_five_are_refused() {
+    use tamma_brain_protocol::limits::{MAX_CAPABILITIES, MAX_CAPABILITY_CHARS};
+    assert_eq!(MAX_CAPABILITIES, 64);
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-caplines", "seat-caplines", CellPool::Desktop)
+            .await;
+    let made_up: Vec<String> = (0..MAX_CAPABILITIES)
+        .map(|i| {
+            format!(
+                "made_up_{i:0>w$}",
+                w = MAX_CAPABILITY_CHARS - "made_up_".len()
+            )
+        })
+        .collect();
+    // `optional_max_turns` on a line of its own, then `extra` made-up lines.
+    let start = |extra: usize| {
+        let mut headers = vec![
+            ("x-tamma-protocol-version", "v2"),
+            ("x-tamma-client-capabilities", "optional_max_turns"),
+        ];
+        headers.extend(
+            made_up[..extra]
+                .iter()
+                .map(|c| ("x-tamma-client-capabilities", c.as_str())),
+        );
+        let owner = &owner;
+        async move {
+            owner
+                .post_with_headers(
+                    "/v1/workflows/start",
+                    json!({"workflow_id": "single-issue-cycle", "issue": issue()}),
+                    &headers,
+                )
+                .await
+        }
+    };
+
+    let hits_before = t.desktop[0].hit_count();
+    let over = start(MAX_CAPABILITIES).await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "{}", over.body);
+    assert!(
+        over.body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("too many capability headers"),
+        "{}",
+        over.body
+    );
+    assert_eq!(t.desktop[0].hit_count(), hits_before, "no cell traffic");
+
+    let at = start(MAX_CAPABILITIES - 1).await;
+    assert_eq!(at.status, StatusCode::OK, "{}", at.body);
 }
 
 #[tokio::test]
@@ -6616,9 +6677,11 @@ async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
             );
         }
     }
-    // Repeated headers share one token budget: >16 known tokens across headers still 400.
+    // Repeated headers share one token budget: more known tokens across
+    // headers than `MAX_CAPABILITIES` still 400.
     let hits_before_bad = t.desktop[0].hit_count();
-    let nine_valid = ["optional_max_turns"; 9].join(",");
+    let half_over = tamma_brain_protocol::limits::MAX_CAPABILITIES / 2 + 1;
+    let over_half = vec!["optional_max_turns"; half_over].join(",");
     let repeated_over_cap = owner
         .post_with_headers(
             "/v1/workflows/start",
@@ -6628,8 +6691,8 @@ async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
             }),
             &[
                 ("x-tamma-protocol-version", "v2"),
-                ("x-tamma-client-capabilities", nine_valid.as_str()),
-                ("x-tamma-client-capabilities", nine_valid.as_str()),
+                ("x-tamma-client-capabilities", over_half.as_str()),
+                ("x-tamma-client-capabilities", over_half.as_str()),
             ],
         )
         .await;
