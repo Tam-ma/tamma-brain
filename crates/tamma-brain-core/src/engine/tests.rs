@@ -3884,3 +3884,71 @@ fn a_prompt_step_takes_prompt_template_invalid_on_a_failed_receipt() {
         Ok(_) => panic!("taken"),
     }
 }
+
+/// A resume at a wait (Tamma Desktop after a restart) shows the same wait
+/// again, rebuilt from the token and the pinned stage: same `wait_id`,
+/// `step_seq`, question and options (the deliver stage's fallback included).
+/// Nothing moves, so the answer with the same token still continues the run.
+#[test]
+fn a_resume_at_a_wait_shows_the_same_wait() {
+    let e = engine();
+    let reshown = |run: &Run, wait: &AwaitHumanDirective, at: u64| {
+        let claims = e.open_bound(&auth(), &run.sealed, at).expect("open");
+        let mut req = respond_req(run, None, None);
+        req.resume_state = Some(ResumeState::Interrupted);
+        let out = e.respond(claims.clone(), &req, at).expect("resume");
+        let again = e
+            .tokens()
+            .open_unchecked_expiry(&out.response.run_token)
+            .expect("token");
+        assert_eq!(again.step_seq, claims.step_seq);
+        assert_eq!(again.pending_wait, claims.pending_wait);
+        assert!(out.watermark_ids.is_empty());
+        let got = await_of(out.response.decision);
+        assert_eq!(
+            serde_json::to_value(&got).expect("json"),
+            serde_json::to_value(wait).expect("json")
+        );
+    };
+
+    // An action approval.
+    let mut run = main_at_send(&e);
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(wait.kind, HumanWaitKind::ActionApproval);
+    reshown(&run, &wait, NOW + 5);
+    reshown(&run, &wait, NOW + 6);
+    assert_eq!(
+        kind(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("approve")),
+            &mut run,
+            NOW + 7
+        )),
+        "execute"
+    );
+
+    // A deliver stage out of retries, with its fallback option.
+    let mut run = main_at_send(&e);
+    let wait = (0..10)
+        .find_map(|_| match step(&e, &mut run, ok(&[])) {
+            Decision::AwaitHuman(w) => Some(w),
+            _ => None,
+        })
+        .expect("the stage runs out of retries");
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert!(wait.options.iter().any(|o| o.id == "use_fallback"));
+    reshown(&run, &wait, NOW + 5);
+    assert_eq!(
+        stage_of(&respond(
+            &e,
+            respond_req(&run, Some(&wait.wait_id), Some("retry")),
+            &mut run,
+            NOW + 6
+        )),
+        "send"
+    );
+}

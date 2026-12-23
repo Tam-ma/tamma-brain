@@ -34,7 +34,7 @@
       ],
       "properties": {
         "child_states": {
-          "description": "While a `sub_flow` stage runs its child: where that child stands, until it ends.",
+          "description": "While a stage waits for children (a `sub_flow` or a fan-out, Tamma #846): where each child stands, until it ends.",
           "type": [
             "array",
             "null"
@@ -227,7 +227,7 @@
       }
     },
     "ChildRunState": {
-      "description": "Where a child of a `sub_flow` stage stands.",
+      "description": "Where a child of a stage that waits for children stands.",
       "oneOf": [
         {
           "type": "string",
@@ -252,7 +252,7 @@
       ]
     },
     "ChildState": {
-      "description": "One child of a `sub_flow` stage: unfinished, or with `for_each` any child of the round.",
+      "description": "One child of a stage that waits for children (a `sub_flow` or a fan-out, Tamma #846): unfinished, or with `for_each` any child of the round.",
       "type": "object",
       "required": [
         "child_run_id",

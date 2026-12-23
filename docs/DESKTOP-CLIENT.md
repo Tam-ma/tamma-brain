@@ -128,24 +128,34 @@ All are `POST` with a JSON body.
    action approval: Lite, like the cells, refuses an explicit `auto` one; see `await_human` above.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
-   A resume carries no answer: it gives back the step the run is at, with the same step
-   sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
+   A resume carries no answer. On the cells (Full) it gives back the step the run is at,
+   with the same step sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
    resume, with or without a `client_request_id`, gives the current answer (for a parent,
    each child where it is now). If the run moved on without it (another device answered
    the step, or the run ended on its own), it is `409` with no token: ask again with the
    newest token you hold, or read the run's `events`.
+   On Lite, a resume of a run that is not at a wait re-issues the step it is at, with a
+   higher `step_seq` and a new token, and is cached like an answer (a repeat with the same
+   token replays it). On Lite, a resume of a run stopped at a wait (the Desktop after a restart) gives back
+   that same wait: the same `await_human` with the same `wait_id`, `step_seq`, question and
+   options, and the token you sent. It takes no step, is never cached and records no event,
+   so the person's answer with that token still continues the run. Once the wait is answered,
+   a resume with its token is stale (`409`). The cells still answer such a resume with
+   `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
+   The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
-   replays the original answer and sets `x-tamma-idempotent-replay: true` (a resume
-   excepted, see 3). A replayed answer to a wait is the answer as it was, child tokens
+   replays the original answer and sets `x-tamma-idempotent-replay: true` (except a
+   resume on the cells and a resume at a wait on Lite, see 3). A replayed answer to a wait is the answer as it was, child tokens
    included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the
    receipt are the key); any other call needs a live token.
 
-A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.
+A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit;
+`expires_at_ms: 0` means the wait has no deadline (on next-step and on `/active` alike).
 
 ## Requirements runs (`desktop-requirements`, Tamma #626)
 
@@ -166,8 +176,18 @@ Full Brain only (Desktop pool).
 - **Recovering after a restart.** `POST /v1/workflows/active` lists the seat's unfinished
   root runs, newest first, up to 50. The filters only narrow the list, and another seat's
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
-  you kept for its `run_id`. Child runs are not listed yet (`children` is empty): a run
-  waiting on its children shows `waiting_for: children`.
+  you kept for its `run_id`. A run waiting on its children shows `waiting_for: children`
+  and lists in `children` the child runs the gateway can show (at a step or a wait), each
+  under the `child_run_id` you got for it on the spawn answer, with its own stage and wait
+  (a child's children nest the same way). Any stage that waits for children may carry
+  `child_states` (`{child_run_id, state, target?}`), not only a `sub_flow` stage: that is
+  the full list of the stage's children. A child in `child_states` but missing from
+  `children` is not finished; to go on with it, re-ask the parent with
+  `respond {resume_state}`. A run's `wait` is the
+  wait next-step gave, with the same `expires_at_ms`: `0` means the wait has no deadline,
+  on both. A run (or a child entry) the cell reports in a form this gateway cannot read, or
+  past its bounds, is left out of the list, and the rest are listed; a cell answer that is
+  malformed as a whole still fails the request (`502`).
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or

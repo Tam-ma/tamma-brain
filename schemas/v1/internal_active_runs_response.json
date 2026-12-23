@@ -54,7 +54,7 @@
       "additionalProperties": false
     },
     "ChildRunState": {
-      "description": "Where a child of a `sub_flow` stage stands.",
+      "description": "Where a child of a stage that waits for children stands.",
       "oneOf": [
         {
           "type": "string",
@@ -79,7 +79,7 @@
       ]
     },
     "ChildState": {
-      "description": "One child of a `sub_flow` stage: unfinished, or with `for_each` any child of the round.",
+      "description": "One child of a stage that waits for children (a `sub_flow` or a fan-out, Tamma #846): unfinished, or with `for_each` any child of the round.",
       "type": "object",
       "required": [
         "child_run_id",
@@ -658,7 +658,7 @@
           }
         },
         "child_states": {
-          "description": "While a `sub_flow` stage runs its child: where that child stands, by its `elsa_instance_id`.",
+          "description": "While a stage waits for children (a `sub_flow` or a fan-out, Tamma #846): where each child stands, by its `elsa_instance_id`.",
           "type": [
             "array",
             "null"
@@ -984,7 +984,7 @@
                   "type": "boolean"
                 },
                 "child_states": {
-                  "description": "Of a `sub_flow`: every unfinished child, by its `elsa_instance_id`, and with `for_each` the ended ones of the round too. `children` then holds only those at a step.",
+                  "description": "Of a stage that waits for children (a `sub_flow` or a fan-out, Tamma #846): every unfinished child, by its `elsa_instance_id`, and with `for_each` the ended ones of the round too. `children` then holds only those at a step.",
                   "type": [
                     "array",
                     "null"
