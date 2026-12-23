@@ -188,3 +188,80 @@ fn auto_without_a_choice_is_answered_as_before() {
         json!({"code": "bad_request", "message": "bad request: unexpected_reason_code"})
     );
 }
+
+/// `sample-main` allowing one loop, as a made-up pack.
+fn one_loop() -> InProcess {
+    let f = Fixture::new();
+    let mut v: Value = serde_json::from_str(tamma_brain_core::sample::V1_1_0).expect("json");
+    v["pack_id"] = json!("made-up-loops");
+    for w in v["workflows"].as_array_mut().expect("workflows") {
+        if w["workflow_id"] == "sample-main" {
+            w["limits"]["max_loops"] = json!(1);
+        }
+    }
+    f.publish(2, &[("made-up-loops@1.1.0", v.to_string())]);
+    InProcess::new(f, 1)
+}
+
+/// Steps on to the review and gets its escalation for a missing verdict.
+fn review_wait(s: &Seat<'_>, run: &mut Cursor) -> Value {
+    let all = receipt(&["plan", "patch", "test_report", "review"]);
+    while run.stage != "look" {
+        assert_eq!(run.step(s, all.clone()).0, "execute");
+    }
+    let mut missing = all;
+    missing
+        .as_object_mut()
+        .expect("receipt")
+        .remove("review_approved");
+    let (kind, r) = run.step(s, missing);
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let wait = r.body["decision"]["body"].clone();
+    assert_eq!(wait["reason_code"], "review_approval_unknown", "{wait}");
+    wait
+}
+
+fn event_count(s: &Seat<'_>, run: &Cursor) -> usize {
+    let r = s.events(&run.run_token, 0);
+    assert_eq!(r.status, 200, "{}", r.body);
+    event_kinds(&r.body).len()
+}
+
+/// #125: once the run has used its `max_loops`, an automatic answer that
+/// sends it back is refused and records nothing. The person's same answer,
+/// on the same token, is taken, with one `run.resumed`.
+#[test]
+fn auto_may_not_send_a_run_back_past_max_loops() {
+    let t = one_loop();
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-auto", "seat-loops");
+    assert_eq!(s.register().status, 201);
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
+    let wait = review_wait(&s, &mut run);
+    // A loop left: taken.
+    let r = s.respond(answer(&run, &wait, "request_changes", "auto"));
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(run.stage, "build");
+
+    let wait = review_wait(&s, &mut run);
+    let before = event_count(&s, &run);
+    assert_refused(&s.respond(answer(&run, &wait, "request_changes", "auto")));
+    assert_eq!(
+        event_count(&s, &run),
+        before,
+        "a refused answer records nothing"
+    );
+
+    let r = s.respond(answer(&run, &wait, "request_changes", "user"));
+    let token_before = run.run_token.clone();
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_ne!(run.run_token, token_before);
+    assert_eq!(run.stage, "build");
+    let events = s.events(&run.run_token, before as u64);
+    assert_eq!(events.status, 200, "{}", events.body);
+    let resumed = event_kinds(&events.body)
+        .into_iter()
+        .filter(|k| k == "run.resumed")
+        .count();
+    assert_eq!(resumed, 1, "{}", events.body);
+}

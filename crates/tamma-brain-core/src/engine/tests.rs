@@ -3861,3 +3861,5 @@ mod deliver_revise;
 
 // The automatic-answer floor: `auto` may not abort, decline or approve.
 mod auto_floor;
+// #125: an automatic answer never sends a run back past `max_loops`.
+mod auto_loops;
