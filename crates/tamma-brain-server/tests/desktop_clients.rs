@@ -7,7 +7,8 @@
 //!
 //! - `a`: Tamma Desktop 0.1.69 exactly (tamma-brain-client `capabilities_for`,
 //!   `HEADER_CLIENT_CAPABILITIES`, devruns.rs and requirements.rs at that tag);
-//! - `b`: tamma-desktop main, exactly the six it sends;
+//! - `b`: tamma-desktop main (f1ff047), exactly what it sends: seven
+//!   capabilities since its #1083 added `stage_prompts`;
 //! - `c`: every capability this gateway's main branch knows (the nine it takes
 //!   from the header, and `file_issue`), and none of the four of engines 17 to
 //!   19.
@@ -95,7 +96,9 @@ const VARIANTS: [Variant; 3] = [
             ("desktop-requirements", &["optional_max_turns"]),
         ],
     },
-    // tamma-desktop main: the six it sends.
+    // tamma-desktop main at f1ff047 (with #1083, Engine 13 stage prompts):
+    // protocol.rs `capabilities_for(V2)` and `HEADER_CLIENT_CAPABILITIES`;
+    // devruns.rs:77 and requirements.rs:38.
     Variant {
         name: "b (Desktop main)",
         context_caps: &[
@@ -105,12 +108,22 @@ const VARIANTS: [Variant; 3] = [
             "for_each",
             "calls_and_fill",
             "seats",
+            "stage_prompts",
         ],
-        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats",
+        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts",
         own_lists: &[
-            ("desktop-coding", &["file_issue", "optional_max_turns"]),
-            ("desktop-debug", &["file_issue", "optional_max_turns"]),
-            ("desktop-requirements", &["optional_max_turns"]),
+            (
+                "desktop-coding",
+                &["file_issue", "optional_max_turns", "reads_stages"],
+            ),
+            (
+                "desktop-debug",
+                &["file_issue", "optional_max_turns", "reads_stages"],
+            ),
+            (
+                "desktop-requirements",
+                &["optional_max_turns", "reads_stages"],
+            ),
         ],
     },
     // Every capability before engine 17.
