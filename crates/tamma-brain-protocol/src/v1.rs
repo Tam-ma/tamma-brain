@@ -173,7 +173,7 @@ pub mod limits {
     pub const MAX_REVIEW_ISSUES: usize = 32;
     pub const MAX_REVIEW_ISSUE_CHARS: usize = 32;
     /// `capabilities` on a start request, and the length of each.
-    pub const MAX_CAPABILITIES: usize = 16;
+    pub const MAX_CAPABILITIES: usize = 64;
     pub const MAX_CAPABILITY_CHARS: usize = 32;
     /// A step's `prompt` (Tamma engine 13): 1 to this many parts.
     pub const MAX_PROMPT_PARTS: usize = 8;

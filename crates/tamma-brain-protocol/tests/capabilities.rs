@@ -304,3 +304,77 @@ fn desktops_full_capability_set_fits_max_capabilities() {
     merge_header_capabilities_all(&mut merged, [HEADER]).expect("merge");
     assert_eq!(merged.capabilities, Some(all));
 }
+
+/// `n` made-up names of `MAX_CAPABILITY_CHARS` characters each, distinct.
+fn made_up(n: usize) -> Vec<String> {
+    use tamma_brain_protocol::limits::MAX_CAPABILITY_CHARS;
+    (0..n)
+        .map(|i| {
+            format!(
+                "made_up_{i:0>w$}",
+                w = MAX_CAPABILITY_CHARS - "made_up_".len()
+            )
+        })
+        .collect()
+}
+
+/// 64 capabilities pass in the body and in the header, each at the longest
+/// a name may be, and 65 are refused: the body by its count, the header by
+/// its byte bound (a name this gateway does not know is not counted, so
+/// only the bytes stop it), and a known name repeated by its count.
+#[test]
+fn sixty_four_capabilities_pass_and_sixty_five_are_refused() {
+    use tamma_brain_protocol::limits::MAX_CAPABILITIES;
+    assert_eq!(MAX_CAPABILITIES, 64);
+
+    // Body.
+    let mut at = request(Some(made_up(64)));
+    merge_header_capabilities_all(&mut at, std::iter::empty()).expect("64 in the body");
+    assert_eq!(at.capabilities.as_ref().map(Vec::len), Some(64));
+    let mut over = request(Some(made_up(65)));
+    assert_eq!(
+        merge_header_capabilities_all(&mut over, std::iter::empty()),
+        Err("too many capabilities")
+    );
+
+    // Header, one line or one name a line: unknown names are dropped.
+    let line = |n| made_up(n).join(", ");
+    for headers in [vec![line(64)], made_up(64)] {
+        let mut req = request(None);
+        merge_header_capabilities_all(&mut req, headers.iter().map(String::as_str))
+            .expect("64 in the header");
+        assert_eq!(req.capabilities, None);
+    }
+    let mut req = request(None);
+    assert_eq!(
+        merge_header_capabilities_all(&mut req, [line(65).as_str()]),
+        Err("capability header too long")
+    );
+
+    // A known name named 64 times passes, once; 65 times is refused.
+    let known = |n| vec![CAPABILITY_READS_STAGES; n].join(",");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, [known(64).as_str()]).expect("64 known");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![CAPABILITY_READS_STAGES.to_string()])
+    );
+    let mut req = request(None);
+    assert_eq!(
+        merge_header_capabilities_all(&mut req, [known(65).as_str()]),
+        Err("too many capabilities")
+    );
+
+    // 63 in the body and one more from the header make 64; two more, 65.
+    let mut req = request(Some(made_up(63)));
+    merge_header_capabilities_all(&mut req, [CAPABILITY_READS_STAGES]).expect("63 + 1");
+    assert_eq!(req.capabilities.as_ref().map(Vec::len), Some(64));
+    let mut req = request(Some(made_up(63)));
+    assert_eq!(
+        merge_header_capabilities_all(
+            &mut req,
+            [format!("{CAPABILITY_READS_STAGES},{CAPABILITY_OPTIONAL_MAX_TURNS}").as_str()]
+        ),
+        Err("too many capabilities")
+    );
+}
