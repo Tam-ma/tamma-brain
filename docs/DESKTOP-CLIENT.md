@@ -193,15 +193,16 @@ All are `POST` with a JSON body.
    `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
    **Incomplete history (Tamma engine 20, #869).** When the cell cannot read a run's saved
-   events, it sets that list aside and goes on in a new one. From then on `events` answers
-   with `"history_incomplete": true`, and the new list starts with an event of kind
-   `run.history_incomplete`. Its `seq` goes on from the last event that can still be seen.
-   Show the person that earlier events are missing; the run itself goes on. The gateway
-   passes the flag and the event on unchanged, on v2 and v1. Without the flag (the usual
-   case) the history is complete, and the answer is as before. A cell from before #869
-   answers such a read with `500 events_unreadable`. The client then gets
-   `502 CELL.UPSTREAM_ERROR`, the gateway's answer to an upstream error, never a `200` with
-   no events. Ask again later; the run is not affected.
+   events, `events` answers `200` with `"history_incomplete": true`. Until the cell has
+   replaced the unreadable list, `events` is empty: read the flag, not the empty list, and
+   don't take it as "nothing happened yet". Once the cell has set the list aside and gone on
+   in a new one, the new list starts with an event of kind `run.history_incomplete`, and its
+   `seq` goes on from the last event that can still be seen. Show the person that earlier
+   events are missing; the run itself goes on. The gateway passes the flag and the events on
+   unchanged, on v2 and v1, with an empty list too. Without the flag (the usual case) the
+   history is complete, and the answer is as before. A cell from before #869 answers such a
+   read with `500 events_unreadable`. The client then gets `502 CELL.UPSTREAM_ERROR`, the
+   gateway's answer to an upstream error. Ask again later; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,

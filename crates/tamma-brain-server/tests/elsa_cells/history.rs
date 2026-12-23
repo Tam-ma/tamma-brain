@@ -1,10 +1,11 @@
 //! Tamma engine 20 (#869): a run whose saved events cannot be read. The
-//! cell sets the unreadable list aside and goes on in a new one, which
-//! starts with a `run.history_incomplete` event, and answers
-//! `/workflows/events` with `history_incomplete: true`. The gateway passes
-//! the flag and the event on, on v2 and v1; without the flag the answer is
-//! as before. A cell older than #869 answers `500 events_unreadable`: the
-//! client gets an error, never an empty list. Made-up runs only.
+//! cell answers `/workflows/events` `200` with `history_incomplete: true`:
+//! with no events until it replaces the unreadable list, then with a new
+//! list that starts with a `run.history_incomplete` event. The gateway
+//! passes the flag and the events on, on v2 and v1, with an empty list
+//! too; without the flag the answer is as before. A cell older than #869
+//! answers `500 events_unreadable`: the client gets an error. Made-up runs
+//! only.
 
 use super::*;
 
@@ -81,6 +82,40 @@ async fn history_incomplete_and_its_event_reach_a_v1_client() {
     assert_eq!(kinds, ["run.history_incomplete", "stage.entered"]);
 }
 
+/// Before the cell replaces the unreadable list it answers `200` with no
+/// events and the flag: the client gets both, on v2 and v1, never an error.
+/// On v1 a list of only `run.context` events, filtered to empty, keeps the
+/// flag too.
+#[tokio::test]
+async fn history_incomplete_with_no_events_reaches_the_client() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-he", "seat-he").await;
+    let v2 = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+    let v1 = Cursor::from_start(&owner.start("single-issue-cycle").await);
+    let only_context = [json!({"seq": 3, "at_ms": 1_000, "kind": "run.context.updated"})];
+    for (what, token, version, events_sent) in [
+        ("v2", &v2.run_token, "v2", &[][..]),
+        ("v1", &v1.run_token, "v1", &[][..]),
+        ("v1, context only", &v1.run_token, "v1", &only_context[..]),
+    ] {
+        t.desktop[0].fail_next_with_body(
+            200,
+            json!({"protocol_version": "v1", "run_id": "made-up", "workflow_version": "2.3.0",
+                   "events": events_sent, "history_incomplete": true}),
+        );
+        let r = events(&owner, token).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(r.body["protocol_version"], version, "{what}: {}", r.body);
+        assert_eq!(
+            r.body["history_incomplete"],
+            json!(true),
+            "{what}: {}",
+            r.body
+        );
+        assert_eq!(r.body["events"], json!([]), "{what}: {}", r.body);
+    }
+}
+
 /// A complete history has no `history_incomplete` key at all.
 #[tokio::test]
 async fn a_complete_history_has_no_flag() {
@@ -106,7 +141,7 @@ async fn a_complete_history_has_no_flag() {
 
 /// Before #869 a cell that cannot read the events answers
 /// `500 events_unreadable`: the client gets the gateway's upstream error
-/// (`502 CELL.UPSTREAM_ERROR`), never a `200` with no events.
+/// (`502 CELL.UPSTREAM_ERROR`), not a `200` with no events and no flag.
 #[tokio::test]
 async fn unreadable_events_are_an_error_never_an_empty_list() {
     let t = topology(&["d-1"], &["s-1"]).await;

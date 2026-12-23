@@ -687,12 +687,13 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   inside the cell; the gateway forwards only verified child instance ids at fan-in, as before.
   The author of each answer and requested change is the cell's reading of `respond`'s
   `answered_by`, which the gateway forwards as sent.
-* A run's history that cannot be read (#869): the cell sets the unreadable list aside and
-  goes on in a new one that starts with a `run.history_incomplete` event, and its `events`
-  answers carry `history_incomplete: true` (left out when false). The gateway passes both on
-  unchanged, on v2 and v1. A cell from before #869 answers such a read with
-  `500 events_unreadable`; like any status the gateway has no mapping for, the client gets
-  `502 CELL.UPSTREAM_ERROR`, never an empty list, and only the status and size are logged.
+* A run's history that cannot be read (#869): the cell's `events` answers are `200` with
+  `history_incomplete: true` (left out when false). Until the cell replaces the unreadable
+  list, `events` is empty; then the new list starts with a `run.history_incomplete` event.
+  The gateway passes the flag and the events on unchanged, on v2 and v1, with an empty list
+  too. A cell from before #869 answers such a read with `500 events_unreadable`; like any
+  status the gateway has no mapping for, the client gets `502 CELL.UPSTREAM_ERROR`, and only
+  the status and size are logged.
 * The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
   may be picked with `answered_by: auto`, and `abort` only by the person. The cell enforces
   it from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it.
