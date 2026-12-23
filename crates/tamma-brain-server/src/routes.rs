@@ -755,6 +755,23 @@ fn moved_on() -> CoreError {
     CoreError::Conflict("the run moved on; ask again with its newest token")
 }
 
+/// A cell run's terminal record (its one ending, as the answer that
+/// carried it), once one was claimed. Never for another run: only cell
+/// runs have one.
+fn recorded_ending(
+    st: &AppState,
+    claims: &tamma_brain_core::token::RunClaims,
+) -> Result<Option<Response>, ApiError> {
+    if claims.cell.is_none() {
+        return Ok(None);
+    }
+    Ok(st
+        .idem
+        .terminal(claims.run_id.as_bytes())
+        .map_err(|_| ApiError::from(store_unavailable()))?
+        .map(|record| json_bytes(record, false)))
+}
+
 /// The 503 for a store that cannot answer: nothing is known to be
 /// recorded, and a retry is safe.
 fn store_unavailable() -> CoreError {
@@ -837,7 +854,14 @@ async fn next_step(
         st.metrics.idempotent_replay();
         return Ok(json_bytes(body, true));
     }
-    tamma_brain_core::engine::Engine::check_step_expiry(&claims, now)?;
+    if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(&claims, now) {
+        // A receipt for a run that has ended gets its ending, whatever
+        // the token's age.
+        if let Some(ended) = recorded_ending(&st, &claims)? {
+            return Ok(ended);
+        }
+        return Err(e.into());
+    }
     match cached {
         IdemOutcome::Hit(_) | IdemOutcome::Miss => {}
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
@@ -855,6 +879,11 @@ async fn next_step(
         .map_err(|_| ApiError::from(store_unavailable()))?
         .is_some_and(|h| h >= req.step_seq)
     {
+        // The step was answered. If that, or a later step, ended the run,
+        // this receipt gets the ending; a run still alive moved on.
+        if let Some(ended) = recorded_ending(&st, &claims)? {
+            return Ok(ended);
+        }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
@@ -1022,6 +1051,13 @@ async fn respond(
         .map_err(|_| ApiError::from(store_unavailable()))?
         .is_some_and(|h| h >= step_seq)
     {
+        // A resume of a run that has ended gets its ending; one of a run
+        // still alive past this step moved on.
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::StaleStep.into());
     }
