@@ -307,6 +307,19 @@ fn is_own_ending(d: &InternalCellDecision) -> bool {
     }
 }
 
+/// Whether the cell ended the run on its own: it says so (`ended_by_cell`,
+/// Tamma engine 21), or the decision is one only the cell makes
+/// ([`is_own_ending`], for a cell before engine 21). `ended_by_cell` is
+/// only ever `true`, and only with an ending: anything else is the cell's
+/// fault (`502`).
+fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
+    match r.ended_by_cell {
+        None => Ok(is_own_ending(&r.decision)),
+        Some(true) if is_ending(&r.decision) => Ok(true),
+        Some(_) => Err(upstream("cell returned ended_by_cell out of bounds")),
+    }
+}
+
 /// Whether `d` ends the run (any terminal decision).
 fn is_ending(d: &InternalCellDecision) -> bool {
     matches!(
@@ -866,6 +879,10 @@ impl CellErrorCodeBody {
 /// The code of a cell's `503` when it has no version of a flow to start
 /// (Tamma `BrainCellBridgeService.FlowUnavailable`).
 const CELL_ERROR_FLOW_UNAVAILABLE: &str = "flow_unavailable";
+
+/// The same for a flow the flow runs (Tamma engine 21: with the same
+/// `reason`). Read as [`CELL_ERROR_FLOW_UNAVAILABLE`] is.
+const CELL_ERROR_SUBFLOW_UNAVAILABLE: &str = "subflow_unavailable";
 
 /// The cell's `flow_unavailable` reasons (Tamma `Tamma.FlowStore.BrainFlowReasons`):
 /// the only values the gateway logs. Anything else is logged as `other`.
@@ -1648,9 +1665,18 @@ fn call_in_bounds(c: &ExactCall) -> bool {
                     .iter()
                     .all(|c| line_ok(&c.check_id, L::MAX_ID_CHARS) && wait_ok(c.timeout_ms))
         }),
-        ExactCall::GitAction { base_ref, .. } => base_ref
-            .as_deref()
-            .map_or(true, |r| line_ok(r, MAX_LINE_CHARS)),
+        ExactCall::GitAction {
+            base_ref, params, ..
+        } => {
+            base_ref
+                .as_deref()
+                .map_or(true, |r| line_ok(r, MAX_LINE_CHARS))
+                // Engine 21: as a tracker_action's. The fields of their own
+                // are never a param too.
+                && params.as_ref().map_or(true, |p| {
+                    params_ok(p) && !p.contains_key("base_ref") && !p.contains_key("allow_detached")
+                })
+        }
         ExactCall::McpTool { .. } => true,
         ExactCall::FileIssue {
             kind,
@@ -1677,7 +1703,7 @@ fn call_in_bounds(c: &ExactCall) -> bool {
         ExactCall::ProjectProbe { probes } => probes.len() <= MAX_CALL_LIST,
         ExactCall::HygieneAction { .. } => true,
         ExactCall::DoneFacts { checks } => list_ok(checks, MAX_CALL_LIST, L::MAX_ID_CHARS),
-        ExactCall::TrackerAction { action, params } => {
+        ExactCall::TrackerAction { action, params } | ExactCall::ForgeAction { action, params } => {
             line_ok(action, L::MAX_ID_CHARS) && params.as_ref().map_or(true, params_ok)
         }
     }
@@ -1936,6 +1962,7 @@ fn after_calls_ok(step: &InternalStep, n: u8) -> bool {
                 ExactCall::VerifyGate { .. }
                     | ExactCall::GitAction { .. }
                     | ExactCall::TrackerAction { .. }
+                    | ExactCall::ForgeAction { .. }
                     | ExactCall::HygieneAction { .. }
                     | ExactCall::ProjectProbe { .. }
             )
@@ -1998,6 +2025,7 @@ fn step_part_is_brief(step: &InternalStep) -> bool {
 }
 
 fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
+    cell_ended(r)?;
     if opaque_ok(&r.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
         && opaque_ok(&r.bookmark_token, MAX_BOOKMARK_CHARS)
         && opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
@@ -2229,7 +2257,10 @@ impl ElsaCellBackend {
                 // cancel the run exists and the call may pass on a retry.
                 let reason = read_cell_error_body(&mut resp)
                     .await
-                    .filter(|b| b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .filter(|b| {
+                        b.has_code(CELL_ERROR_FLOW_UNAVAILABLE)
+                            || b.has_code(CELL_ERROR_SUBFLOW_UNAVAILABLE)
+                    })
                     .map(|b| b.flow_reason());
                 if let Some(reason) = reason
                     .filter(|r| path == PATH_START && CELL_FLOW_REASONS_NOT_AVAILABLE.contains(r))
@@ -2698,7 +2729,7 @@ impl ElsaCellBackend {
                 CoreError::Conflict(_) => CoreError::InstanceFinished,
                 e => e,
             })?;
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims.clone(), resp, now_ms, false);
         }
         self.recorded_ending(claims)
@@ -3528,7 +3559,7 @@ impl ElsaCellBackend {
         };
         // An ending the cell made on its own: the run's one record, never
         // a proof built on this receipt.
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, false);
         }
         let canonical =
@@ -3686,7 +3717,7 @@ impl ElsaCellBackend {
         // `409 instance_finished` (Tamma #856). A run still alive at another
         // step moved on: ask again with the newest token.
         if req.resume_state.is_some() && !reemitted {
-            if is_own_ending(&resp.decision) {
+            if cell_ended(&resp)? {
                 return self.own_ending(claims, resp, now_ms, false);
             }
             if is_ending(&resp.decision) {
@@ -3696,10 +3727,10 @@ impl ElsaCellBackend {
                 "the run moved on; ask again with its newest token",
             ));
         }
-        // A late answer to a wait the cell's timer ended gets that ending
-        // replayed: it goes through the run's one claim, and never seals
-        // its own proof.
-        if is_own_ending(&resp.decision) {
+        // A late answer to a wait the cell's timer ended, or to a run it
+        // cancelled, gets that ending replayed: it goes through the run's
+        // one claim, and never seals its own proof.
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, false);
         }
         let mut next = claims;
@@ -3945,7 +3976,7 @@ impl ElsaCellBackend {
         // tokens asks. Any other ending came from a receipt or an answer,
         // which claimed the record with its step: that record, or, while
         // it has not landed, `409 instance_finished`. Never a second proof.
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, true);
         }
         self.recorded_ending(&claims)

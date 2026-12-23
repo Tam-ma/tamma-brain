@@ -623,7 +623,8 @@ fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Respons
         if let Some(lack) = lacking {
             return Err(CoreError::StepNeedsClientUpdate(match lack {
                 tamma_brain_protocol::StepLack::Capability(c) => Some(c),
-                tamma_brain_protocol::StepLack::UnknownParam { .. } => None,
+                tamma_brain_protocol::StepLack::UnknownParam { .. }
+                | tamma_brain_protocol::StepLack::UnknownCall { .. } => None,
             })
             .into());
         }

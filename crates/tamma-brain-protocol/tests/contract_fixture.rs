@@ -1899,3 +1899,58 @@ fn engine_19_local_flow_run_round_trips() {
         .expect("a start with local_flows");
     round_trips::<StartRunRequest>("start with local_flows", start);
 }
+
+/// Tamma engine 21: `git_action` with `params` and the call type
+/// `forge_action` round-trip unchanged; a `red_review` receipt with
+/// `coding.red_change_repeat`, the `red_tests_edited` wait (no option for
+/// the Orchestrator) and `full.cell_ended_response` with `ended_by_cell`
+/// too.
+#[test]
+fn engine_21_examples_round_trip() {
+    use tamma_brain_protocol::{
+        internal::{InternalAwaitHuman, InternalCellDirectiveResponse},
+        StepReceipt,
+    };
+    let f = fixture();
+    let calls = items(&f, "exact_calls");
+    let delete = calls
+        .iter()
+        .find(|c| c["type"] == "git_action" && c["action_key"] == "git.branch.delete.local")
+        .expect("a git.branch.delete.local git_action");
+    assert!(delete["params"]["items"]["from"].is_string());
+    let forge: Vec<&Value> = calls
+        .iter()
+        .filter(|c| c["type"] == "forge_action")
+        .collect();
+    let actions: BTreeSet<&str> = forge
+        .iter()
+        .map(|c| c["action"].as_str().expect("action"))
+        .collect();
+    assert_eq!(
+        actions,
+        BTreeSet::from(["forge.pr.comment", "forge.pr.review.comment"])
+    );
+    for c in forge.into_iter().chain([delete]) {
+        round_trips::<ExactCall>("engine 21 call", c);
+    }
+    let repeat = items(&f, "receipts")
+        .iter()
+        .find(|r| r["coding"]["red_change_repeat"].is_string())
+        .expect("a receipt with red_change_repeat");
+    assert_eq!(repeat["coding"]["red_change_repeat"], "criterion_backed");
+    assert_eq!(repeat["review_approved"], false);
+    round_trips::<StepReceipt>("red_change_repeat receipt", repeat);
+    let wait = f["waits"]["kinds"]
+        .as_array()
+        .expect("waits")
+        .iter()
+        .find(|w| w["reason_code"] == "red_tests_edited")
+        .expect("a red_tests_edited wait");
+    assert!(items(wait, "options")
+        .iter()
+        .all(|o| o.get("orchestrator").is_none()));
+    round_trips::<InternalAwaitHuman>("red_tests_edited wait", wait);
+    let ended = &f["full"]["cell_ended_response"];
+    assert_eq!(ended["ended_by_cell"], true);
+    round_trips::<InternalCellDirectiveResponse>("full.cell_ended_response", ended);
+}

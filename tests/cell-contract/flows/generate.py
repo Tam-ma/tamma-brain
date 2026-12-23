@@ -257,3 +257,24 @@ write(catalog("sample-repositories", 19, {"stages": [
 # one turn). In the SaaS pool only, so the Desktop clients' catalogs are the same on every cell.
 write(catalog("hosted-summary", 20, {"stages": [
     stage("summary", output={"local": {"summary": {"max_chars": 500}}, "repair_turns": 2})]}, pools=["saas"]))
+# Engine 21 (Tamma #871): the keys that got their own call type, on an earlier stage's list as
+# in Tamma's flow README: `git_action git.branch.delete.local` here, the two `forge_action`
+# pull request comments in `answer-reviews`. Each needs its own capability (and
+# calls_and_fill, data_calls), which the run token does not keep: a client declares it on each
+# later call too, or the gateway holds the step back.
+write(catalog("tidy-branches", 21, {"stages": [
+    stage("pick"),
+    stage("remove", kind="bookkeeping", reads_stages=["pick"],
+          call={"type": "git_action", "key": "git.branch.delete.local", "params": {"items": {"from": "pick.branches"}}})]}))
+write(catalog("answer-reviews", 21, {"stages": [
+    stage("draft"),
+    stage("reply", kind="bookkeeping", reads_stages=["draft"],
+          call={"type": "forge_action", "key": "forge.pr.comment", "params": {"items": {"from": "draft.comments"}}}),
+    stage("review", kind="bookkeeping", reads_stages=["draft"],
+          call={"type": "forge_action", "key": "forge.pr.review.comment", "params": {"items": {"from": "draft.reviews"}}})]}))
+# Engine 21 (Tamma #872): a wait the cell's timer ends, which the cell then says it ended
+# (`ended_by_cell`). A blocked step at `hold` waits 60 seconds (the least a stage may ask
+# for). In the SaaS pool only, so the Desktop clients' catalogs are the same on every cell.
+write(catalog("short-hold", 21, {"stages": [
+    stage("hold", timeout_seconds=60, routes={"pass": "next"}),
+    stage("note")]}, pools=["saas"]))

@@ -556,6 +556,7 @@ pub(crate) const CELL_ONLY_CALLS: &[&str] = &[
     "hygiene_action",
     "done_facts",
     "tracker_action",
+    "forge_action",
 ];
 pub(crate) const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
     ("provider_turn", "timeout_ms"),
@@ -563,6 +564,7 @@ pub(crate) const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
     ("verify_gate", "checks"),
     ("git_action", "base_ref"),
     ("git_action", "allow_detached"),
+    ("git_action", "params"),
 ];
 
 /// Each [`ExactCall`] variant a Lite pack may use, with its input schema,

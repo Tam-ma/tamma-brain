@@ -172,6 +172,12 @@ struct Inner {
     /// instance answers as the bridge does: its ending when that is one
     /// the bridge replays, else `409 instance_finished`.
     bridge_conflicts: std::sync::atomic::AtomicBool,
+    /// Tamma engine 21 (#856): a respond to a finished instance answers as
+    /// the bridge then does, and an ending the cell made says
+    /// `ended_by_cell` (see [`MockCell::engine_21_endings`]).
+    engine_21_endings: std::sync::atomic::AtomicBool,
+    /// The instances the cell ended itself (a cancel, a timer, the sweep).
+    ended_by_cell: Mutex<std::collections::HashSet<String>>,
     /// The next `respond` is answered at once and its reply held back this
     /// long (milliseconds): a reply still on its way while others go on.
     respond_reply_delay_ms: AtomicU64,
@@ -266,6 +272,8 @@ impl MockCell {
             delay_ms: AtomicU64::new(0),
             replay_endings: std::sync::atomic::AtomicBool::new(false),
             bridge_conflicts: std::sync::atomic::AtomicBool::new(false),
+            engine_21_endings: std::sync::atomic::AtomicBool::new(false),
+            ended_by_cell: Mutex::new(std::collections::HashSet::new()),
             respond_reply_delay_ms: AtomicU64::new(0),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
@@ -458,11 +466,27 @@ impl MockCell {
     /// parked-run sweep, as the cell ends a run).
     pub fn end_roots_with(&self, decision: InternalCellDecision) {
         let mut m = self.inner.instances.lock().expect("lock");
-        for i in m.values_mut().filter(|i| i.parent.is_none() && !i.finished) {
+        let mut by_cell = self.inner.ended_by_cell.lock().expect("lock");
+        for (id, i) in m
+            .iter_mut()
+            .filter(|(_, i)| i.parent.is_none() && !i.finished)
+        {
             i.finished = true;
             i.pending_wait = None;
             i.outcome = Some(decision.clone());
+            by_cell.insert(id.clone());
         }
+    }
+
+    /// As a Tamma engine 21 bridge (#856): a respond to a finished
+    /// instance answers with its ending, with `ended_by_cell: true` when
+    /// the cell ended it itself (a cancel, [`MockCell::end_roots_with`],
+    /// [`MockCell::end_children_with`]). A resume always gets it; an answer
+    /// only one the cell ended (else `409 instance_finished`, as a
+    /// next-step always is, with [`MockCell::bridge_conflicts`]). A cancel
+    /// says it on the ending it makes or repeats.
+    pub fn engine_21_endings(&self, on: bool) {
+        self.inner.engine_21_endings.store(on, Ordering::Relaxed);
     }
 
     /// The next `respond` is done at once, and its reply reaches the
@@ -486,10 +510,15 @@ impl MockCell {
     /// wait timer or the parked-run sweep, as the cell ends a run).
     pub fn end_children_with(&self, decision: InternalCellDecision) {
         let mut m = self.inner.instances.lock().expect("lock");
-        for i in m.values_mut().filter(|i| i.parent.is_some() && !i.finished) {
+        let mut by_cell = self.inner.ended_by_cell.lock().expect("lock");
+        for (id, i) in m
+            .iter_mut()
+            .filter(|(_, i)| i.parent.is_some() && !i.finished)
+        {
             i.finished = true;
             i.pending_wait = None;
             i.outcome = Some(decision.clone());
+            by_cell.insert(id.clone());
         }
     }
 
@@ -835,7 +864,22 @@ fn directive(
         pack_version: "tamma-elsa@46".into(),
         decision,
         delivers_changes: None,
+        ended_by_cell: None,
     }
+}
+
+/// An ending as an engine 21 cell answers it: `ended_by_cell: true` when
+/// the cell ended the instance itself.
+fn ending(
+    id: String,
+    bookmark: String,
+    decision: InternalCellDecision,
+    by_cell: bool,
+    run_context: Option<RunContext>,
+) -> Response {
+    let mut d = directive(id, bookmark, decision, run_context);
+    d.ended_by_cell = by_cell.then_some(true);
+    Json(d).into_response()
 }
 
 async fn start(
@@ -1836,6 +1880,19 @@ async fn respond_now(
         )
             .into_response();
     };
+    if inst.finished && inner.engine_21_endings.load(Ordering::Relaxed) {
+        let by_cell = inner
+            .ended_by_cell
+            .lock()
+            .expect("lock")
+            .contains(&req.elsa_instance_id);
+        return match inst.outcome.clone() {
+            Some(ended) if by_cell || req.resume_state.is_some() => {
+                ending(req.elsa_instance_id, inst.bookmark, ended, by_cell, None)
+            }
+            _ => bridge_conflict("instance_finished"),
+        };
+    }
     // The bridge replays a replayable ending to any respond (a resume or a
     // late answer to a wait), whatever its bookmark: the instance has
     // finished.
@@ -2183,6 +2240,7 @@ async fn cancel(
                     pack_version: "tamma-elsa@46".into(),
                     decision: d,
                     delivers_changes: None,
+                    ended_by_cell: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;
@@ -2204,7 +2262,18 @@ async fn cancel(
         }
         return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
     }
+    let engine_21 = inner.engine_21_endings.load(Ordering::Relaxed);
     if i.finished {
+        if engine_21 {
+            let by_cell = inner
+                .ended_by_cell
+                .lock()
+                .expect("lock")
+                .contains(&req.elsa_instance_id);
+            if let Some(d) = i.outcome.clone() {
+                return ending(req.elsa_instance_id.clone(), bookmark, d, by_cell, ctx);
+            }
+        }
         return match i.outcome.clone() {
             Some(d) => respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx),
             None => StatusCode::CONFLICT.into_response(),
@@ -2219,7 +2288,11 @@ async fn cancel(
         if let Some(i) = m.get_mut(id).filter(|i| !i.finished) {
             i.finished = true;
             i.outcome = Some(halted.clone());
+            inner.ended_by_cell.lock().expect("lock").insert(id.clone());
         }
+    }
+    if engine_21 {
+        return ending(req.elsa_instance_id.clone(), bookmark, halted, true, ctx);
     }
     respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
 }

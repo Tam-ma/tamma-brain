@@ -629,6 +629,34 @@ pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
 /// the catalog and does not keep it in the run token.
 pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
 
+/// Client capability declaring that the client deletes local branches
+/// through the engine 21 call `git_action` `git.branch.delete.local`
+/// (`params.items`, one branch each). A cell refuses a flow with that call
+/// for a client without it (`422 client_update_required`), and its catalog
+/// leaves the flow out; on next-step and respond the gateway holds such a
+/// step back from a client that does not declare it. The same key as a
+/// `tracker_action` (a flow from before engine 21) needs nothing.
+pub const CAPABILITY_GIT_BRANCH_DELETE_LOCAL: &str = "git_branch_delete_local";
+
+/// As [`CAPABILITY_GIT_BRANCH_DELETE_LOCAL`], for `forge_action`
+/// `forge.pr.comment` (engine 21): comments on a pull request.
+pub const CAPABILITY_FORGE_PR_COMMENT: &str = "forge_pr_comment";
+
+/// As [`CAPABILITY_GIT_BRANCH_DELETE_LOCAL`], for `forge_action`
+/// `forge.pr.review.comment` (engine 21): a review of a pull request.
+pub const CAPABILITY_FORGE_PR_REVIEW_COMMENT: &str = "forge_pr_review_comment";
+
+/// Client capability declaring that the person can answer the
+/// `desktop-coding` question `red_tests_edited` in the client, also about a
+/// change to the red tests that nobody explained (Tamma engine 21, #876). A
+/// client without it is asked `retries_exhausted` or `blocked` there. The
+/// cell reads it at start only, so the gateway forwards it on a start and on
+/// the catalog as the client sent it, never adds it, and does not keep it in
+/// the run token. The wait is the person's alone: the cell answers any
+/// answer not `answered_by: user` with `400 approval_requires_user`, which
+/// the gateway passes on unchanged.
+pub const CAPABILITY_RED_TESTS_EDITED: &str = "red_tests_edited";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -661,6 +689,10 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
     CAPABILITY_MARKED_ANSWERS,
+    CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    CAPABILITY_FORGE_PR_COMMENT,
+    CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    CAPABILITY_RED_TESTS_EDITED,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -693,6 +725,9 @@ pub enum StepFeature {
     GitAction(&'static str),
     /// A `tracker_action` call with this `action`.
     TrackerAction(&'static str),
+    /// A `forge_action` call with this `action` (engine 21). A
+    /// `forge_action` no row names is held back ([`StepLack::UnknownCall`]).
+    ForgeAction(&'static str),
     /// A `tracker_action` call with this `action` whose param `param` is
     /// the text `value` (a shared flow by name, say). With the action in
     /// [`STEP_PARAM_KEYED_ACTIONS`], a value no row names is held back.
@@ -710,7 +745,8 @@ impl StepFeature {
             (StepFeature::GitAction(key), ExactCall::GitAction { action_key, .. }) => {
                 action_key == key
             }
-            (StepFeature::TrackerAction(name), ExactCall::TrackerAction { action, .. }) => {
+            (StepFeature::TrackerAction(name), ExactCall::TrackerAction { action, .. })
+            | (StepFeature::ForgeAction(name), ExactCall::ForgeAction { action, .. }) => {
                 action == name
             }
             (
@@ -784,6 +820,20 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
         },
         CAPABILITY_LOCAL_FLOWS,
     ),
+    // Engine 21: each call its own. The same keys as a `tracker_action`
+    // (a flow from before engine 21) are as they were.
+    (
+        StepFeature::GitAction("git.branch.delete.local"),
+        CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    ),
+    (
+        StepFeature::ForgeAction("forge.pr.comment"),
+        CAPABILITY_FORGE_PR_COMMENT,
+    ),
+    (
+        StepFeature::ForgeAction("forge.pr.review.comment"),
+        CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    ),
 ];
 
 /// `tracker_action`s whose capability depends on one param's value:
@@ -804,6 +854,9 @@ pub enum StepLack {
     /// A call of a [`STEP_PARAM_KEYED_ACTIONS`] action with a param value
     /// no row names.
     UnknownParam { action: &'static str },
+    /// A call of a type whose every action needs a capability (engine 21's
+    /// `forge_action`), with an action no row names.
+    UnknownCall { call_type: &'static str },
 }
 
 /// The capabilities a step needs under `rules`, in table order, once each.
@@ -838,6 +891,15 @@ pub fn step_lacks_in(
     declared: Option<&[String]>,
 ) -> Option<StepLack> {
     for call in calls {
+        if matches!(call, ExactCall::ForgeAction { .. })
+            && !rules
+                .iter()
+                .any(|(f, _)| matches!(f, StepFeature::ForgeAction(_)) && f.in_call(call))
+        {
+            return Some(StepLack::UnknownCall {
+                call_type: "forge_action",
+            });
+        }
         let ExactCall::TrackerAction { action, .. } = call else {
             continue;
         };
@@ -907,6 +969,10 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
     CAPABILITY_MARKED_ANSWERS,
+    CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    CAPABILITY_FORGE_PR_COMMENT,
+    CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    CAPABILITY_RED_TESTS_EDITED,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1185,6 +1251,11 @@ pub enum ExactCall {
         base_ref: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_detached: Option<bool>,
+        /// Tamma engine 21: as a `tracker_action`'s `params`, for a key that
+        /// has some without a field of their own (`git.branch.delete.local`:
+        /// `items`). The cell checked them against the key's params.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<BTreeMap<String, serde_json::Value>>,
     },
     /// Invoke one MCP tool whose arguments must validate against the
     /// referenced schema.
@@ -1225,12 +1296,20 @@ pub enum ExactCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<BTreeMap<String, serde_json::Value>>,
     },
+    /// Tamma engine 21: one action on the code host, by key
+    /// (`forge.pr.comment`, `forge.pr.review.comment`), with `params` as a
+    /// `tracker_action`'s. Each action needs its own capability.
+    ForgeAction {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<BTreeMap<String, serde_json::Value>>,
+    },
 }
 
 impl ExactCall {
     /// Every `type` the gateway reads. A cell that sends another is refused
     /// with `CELL.UNKNOWN_CALL_TYPE`, never dropped.
-    pub const TYPES: [&'static str; 9] = [
+    pub const TYPES: [&'static str; 10] = [
         "provider_turn",
         "verify_gate",
         "git_action",
@@ -1240,6 +1319,7 @@ impl ExactCall {
         "hygiene_action",
         "done_facts",
         "tracker_action",
+        "forge_action",
     ];
 }
 
@@ -2545,7 +2625,8 @@ pub struct StepReceipt {
     pub debug: Option<serde_json::Map<String, serde_json::Value>>,
     /// `desktop-coding` stages only (`checks`, `tests_written`,
     /// `tests_failed`, `fail_reason`, `red_tests_sha256`,
-    /// `red_change_reason`). Passed to the cell as sent; the cell checks
+    /// `red_change_reason`; engine 21: `red_change_repeat`, at `red_review`
+    /// only). Passed to the cell as sent; the cell checks
     /// the values (`400 invalid_receipt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
@@ -4196,6 +4277,13 @@ pub mod internal {
         /// [`super::StartRunResponse::delivers_changes`]; left out, unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delivers_changes: Option<bool>,
+        /// Tamma engine 21 (#856): with an ending only, and only ever
+        /// `true`: the cell ended the run (a cancel of it or its parent, a
+        /// wait or step that ran out of time, the cell's deadline), so no
+        /// receipt or answer with that ending is on its way. Left out, a
+        /// receipt or an answer ended it, or the cell does not know.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended_by_cell: Option<bool>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).

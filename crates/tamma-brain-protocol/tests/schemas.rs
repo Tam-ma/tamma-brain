@@ -173,6 +173,10 @@ fn committed_schemas_take_the_full_fixture() {
             "internal_cell_directive_response.json",
             "cell_start_response",
         ),
+        (
+            "internal_cell_directive_response.json",
+            "cell_ended_response",
+        ),
         ("workflow_catalog_response.json", "workflow_catalog"),
     ] {
         let v = jsonschema::validator_for(&read(schema_dir().join(schema))).expect(schema);
