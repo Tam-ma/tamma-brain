@@ -280,14 +280,34 @@ never leave the gateway.
   mark again before it answers).
 * **A resume never moves the chain.** A `respond` with only `resume_state` (no wait, no
   choice) carries no answer, so the gateway never advances a token on it and never claims a
-  step for it. Any answer from the cell other than a re-emission under the same bookmark
-  means the run moved without this resume (a replayed ending after another receipt, or after
-  the cell's own timer): that answer is `409` ("ask again with its newest token"), with no
-  token, proof or decision. In the bridge (`RespondAsync` with a resume state, the gateway
-  always sending `expired: false`) the only other success is a finished run's replayable
-  ending; a `sub_flow` spawn that was cut off (`SpawnRequest`) does advance on a resume, but
-  its bookmark is never put in an answer, so no gateway token can carry it. A run the cell
-  ended on its own timer is read through `events`.
+  step for it. In the bridge (`RespondAsync` with a resume state, the gateway always sending
+  `expired: false`) the only other success is a finished run's replayable ending (`halt`
+  `wait_expired` or `run_expired`, a flow's marked ending); a finished run with any other
+  ending answers `409 instance_finished`. Either way the run has ended, and the resume gets
+  its one terminal record, never a proof built on its token: the cell's own ending
+  (`is_own_ending`) is sealed from the kept position (as a cancel seals it), and any other
+  ending is the run's record, or `409 instance_finished` with no record. That record is
+  usually the one a receipt or an answer claimed, but a routed flow can also end on the
+  cell's side (`not_delivered` from the sweep or a step's expiry, `undo_failed`, a timed-out
+  wait routed to another ending). Those are not sealed (an answer may still be on its way),
+  so they stay `409 instance_finished` until the cell can say the ending is its own (Tamma
+  #856); the client reads `events` and does not retry. A resume with a wait's token gets the
+  record when there is one, and is otherwise refused as before (a run at a wait learns its
+  ending through its answer). A resume of a step already answered, and a receipt for one,
+  answer with the record too when the run has one. A run still alive at another bookmark
+  means the run moved on without this resume: the gateway's own check answers `409` (a
+  stale step, or "ask again with its newest token" when the cell answered with another
+  step), and the bridge's `stale_bookmark` or `not_resumable` reach the client as a `409`
+  carrying that code, all with no token, proof or decision. A `sub_flow`
+  spawn that was cut off (`SpawnRequest`) does advance on a resume, but its bookmark is never
+  put in an answer, so no gateway token can carry it.
+* **A receipt for a finished run gets its ending.** The bridge answers a receipt for a
+  finished instance `409 instance_finished`. The gateway answers with the run's record; with
+  none, it reads the ending with a resume and seals the cell's own ending once. On a
+  finished instance that resume changes no state; the bridge only resends the run's end
+  events (`ResendEndEventsAsync`). A token past its step expiry gets the record too, if the
+  run has one. A cancelled child the cell ended with its parent has no record and no ending
+  the bridge replays, so it stays `409 instance_finished`.
 * **A resume is never cached.** A `respond` with only `resume_state` is a read with no side
   effect, so it is not stored under its `client_request_id`: every resume, also a repeat or
   two at once, is answered fresh from the cell and the kept positions, and never as a

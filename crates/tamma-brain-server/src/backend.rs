@@ -49,7 +49,7 @@ use tamma_brain_protocol::{
     ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
     ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective, EvaluateRequest,
     EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, RunContext,
+    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, ResumeState, RunContext,
     RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion,
     WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
@@ -305,6 +305,17 @@ fn is_own_ending(d: &InternalCellDecision) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `d` ends the run (any terminal decision).
+fn is_ending(d: &InternalCellDecision) -> bool {
+    matches!(
+        d,
+        InternalCellDecision::Halt(_)
+            | InternalCellDecision::Complete(_)
+            | InternalCellDecision::NotDelivered(_)
+            | InternalCellDecision::Escalate(_)
+    )
 }
 
 /// The retryable `503` for a store that cannot answer.
@@ -2426,6 +2437,74 @@ impl ElsaCellBackend {
         }
     }
 
+    /// The run's recorded ending (its terminal record, claimed once), or,
+    /// while none has landed, `409 instance_finished` with no token.
+    fn recorded_ending(&self, claims: &RunClaims) -> CoreResult<Advanced> {
+        match self
+            .positions
+            .terminal(claims.run_id.as_bytes())
+            .map_err(|_| store_retry())?
+        {
+            Some(record) => stored_answer(record),
+            None => Err(CoreError::InstanceFinished),
+        }
+    }
+
+    /// How a run the cell reports finished (`409 instance_finished` to a
+    /// receipt) ended: its recorded ending, else what a resume reads from
+    /// the cell. A finished instance never runs again, so that resume
+    /// changes no state there (the bridge only resends the run's end
+    /// events): it answers with an ending it replays, or
+    /// `409 instance_finished`. Only an ending the cell made itself
+    /// (`is_own_ending`) is sealed here; any other replayed ending (a routed
+    /// flow's `not_delivered`, `undo_failed`, ...) may still race an answer
+    /// on its way, so with no record it stays `409 instance_finished`
+    /// (Tamma #856).
+    async fn ended(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        match self.recorded_ending(claims) {
+            Err(CoreError::InstanceFinished) => {}
+            r => return r,
+        }
+        let (cell, cursor) = self.pinned_cell(claims)?;
+        let body = InternalCellRespondRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            wait_id: None,
+            choice: None,
+            reason_code: None,
+            answer: None,
+            answered_by: None,
+            resume_state: Some(ResumeState::Interrupted),
+            expired: false,
+        };
+        let resp: InternalCellDirectiveResponse = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_RESPOND,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await
+            .map_err(|e| match e {
+                // Anything but an ending: the run is finished all the same.
+                CoreError::Conflict(_) => CoreError::InstanceFinished,
+                e => e,
+            })?;
+        if is_own_ending(&resp.decision) {
+            return self.own_ending(claims.clone(), resp, now_ms, false);
+        }
+        self.recorded_ending(claims)
+    }
+
     fn pinned_cell(&self, claims: &RunClaims) -> CoreResult<(CellInfo, CellCursor)> {
         let (Some(cell_id), Some(cursor)) = (&claims.cell_id, &claims.cell) else {
             // Pack-engine token presented to the Elsa backend.
@@ -3227,7 +3306,7 @@ impl ElsaCellBackend {
             receipt,
             children,
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
                 claims.pool,
@@ -3236,7 +3315,13 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await?;
+            .await;
+        // The run had already ended (`409 instance_finished`): the receipt
+        // gets that ending, never a proof built on it.
+        let resp = match resp {
+            Err(CoreError::InstanceFinished) => return self.ended(ctx, &claims, now_ms).await,
+            r => r?,
+        };
         // An ending the cell made on its own: the run's one record, never
         // a proof built on this receipt.
         if is_own_ending(&resp.decision) {
@@ -3287,9 +3372,16 @@ impl ElsaCellBackend {
                 ));
             }
             if claims.is_awaiting_human() {
-                return Err(CoreError::Conflict(
-                    "run is awaiting human response; supply wait_id and choice",
-                ));
+                // A run at a wait learns how it ended through its answer (a
+                // late answer gets the cell's replayed ending). A resume
+                // with the wait's token gets the run's recorded ending, if
+                // it has one, and is otherwise refused as before.
+                return match self.recorded_ending(&claims) {
+                    Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
+                        "run is awaiting human response; supply wait_id and choice",
+                    )),
+                    r => r,
+                };
             }
             // Never expire a suspended or interrupted run (e.g. while all
             // client agent accounts are waiting for usage limits to reset):
@@ -3346,7 +3438,7 @@ impl ElsaCellBackend {
             resume_state: req.resume_state,
             expired,
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
                 claims.pool,
@@ -3355,7 +3447,16 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await?;
+            .await;
+        // A resume of a run that has ended, with an ending the bridge does
+        // not replay (`409 instance_finished`: a cancel, or a step's
+        // answer): the run's recorded ending.
+        let resp = match resp {
+            Err(CoreError::InstanceFinished) if req.resume_state.is_some() => {
+                return self.recorded_ending(&claims)
+            }
+            r => r?,
+        };
         // A resume the cell answers with the step it was at, under the same
         // bookmark (`Execute`, or a `sub_flow` parent's spawn), re-emits that
         // step: the token stays at its step, on its chain, and the route
@@ -3369,10 +3470,24 @@ impl ElsaCellBackend {
             );
         // A resume carries no answer, so it never moves the run's chain on.
         // The bridge answers one with anything else only when the run has
-        // already moved without it (a replayed ending, after a receipt or
-        // the cell's own timer): that answer belongs to whoever moved it,
-        // so this resume gets nothing built on its old token, and asks again.
+        // already moved without it. An ending the cell made itself (its
+        // timer, the parked-run sweep: `is_own_ending`) is sealed once, from
+        // the run's kept position. Any other replayed ending gets the run's
+        // recorded ending, never a proof built on this old token. That is
+        // usually the record a receipt or an answer claimed, but not always:
+        // a routed flow can also end on the cell's side (`not_delivered`
+        // from the sweep or a step's expiry, `undo_failed`, a timed-out wait
+        // routed to another ending) and nothing records that here. It is not
+        // sealed, since an answer may still be on its way, so it stays
+        // `409 instance_finished` (Tamma #856). A run still alive at another
+        // step moved on: ask again with the newest token.
         if req.resume_state.is_some() && !reemitted {
+            if is_own_ending(&resp.decision) {
+                return self.own_ending(claims, resp, now_ms, false);
+            }
+            if is_ending(&resp.decision) {
+                return self.recorded_ending(&claims);
+            }
             return Err(CoreError::Conflict(
                 "the run moved on; ask again with its newest token",
             ));
@@ -3607,13 +3722,7 @@ impl ElsaCellBackend {
             })?;
         // The cell answers with how the run ended: `halt (cancelled)` when this
         // call ended it, or its earlier outcome when it had already finished.
-        if !matches!(
-            &resp.decision,
-            InternalCellDecision::Halt(_)
-                | InternalCellDecision::Complete(_)
-                | InternalCellDecision::NotDelivered(_)
-                | InternalCellDecision::Escalate(_)
-        ) {
+        if !is_ending(&resp.decision) {
             return Err(upstream("cell cancel must return a terminal directive"));
         }
         // One terminal record per run. The cell's own endings (this
@@ -3625,14 +3734,7 @@ impl ElsaCellBackend {
         if is_own_ending(&resp.decision) {
             return self.own_ending(claims, resp, now_ms, true);
         }
-        match self
-            .positions
-            .terminal(claims.run_id.as_bytes())
-            .map_err(|_| store_retry())?
-        {
-            Some(record) => stored_answer(record),
-            None => Err(CoreError::InstanceFinished),
-        }
+        self.recorded_ending(&claims)
     }
 
     pub async fn orc_decide(
