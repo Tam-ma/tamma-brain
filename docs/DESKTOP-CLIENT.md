@@ -116,9 +116,24 @@ All are `POST` with a JSON body.
    A resume carries no answer. On the cells (Full) it gives back the step the run is at,
    with the same step sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
    resume, with or without a `client_request_id`, gives the current answer (for a parent,
-   each child where it is now). If the run moved on without it (another device answered
-   the step, or the run ended on its own), it is `409` with no token: ask again with the
-   newest token you hold, or read the run's `events`.
+   each child where it is now). If the run has ended, the resume gets its ending, as
+   `next-step` answers one: `200` with the terminal `decision` (`halt` with `run_expired`,
+   `wait_expired` or `cancelled`, a `complete`, an `escalate`, ...) and the run's
+   `run_token` (its one proof). Any token of the run that is not at a wait gets it; a
+   wait's token gets it only when the gateway has recorded the ending, and is otherwise
+   refused with `409` ("supply wait_id and choice"): a run at a wait learns how it ended
+   through its answer, since a late answer gets the cell's replayed ending. Every request
+   that finds the run ended gets the same bytes; tell the person how it ended.
+   A `409` with `code: "instance_finished"` and no token means the run has ended but no
+   ending is on record here (for example a flow that ended on the cell's side, such as a
+   `not_delivered` after its time ran out). Do not retry it: read the run's `events` to
+   see how it ended. If the run is still going at a later step (another device answered
+   the step), it is `409` with no token: ask again with the newest token you hold, or
+   read the run's `events`.
+   A `next-step` receipt for a run that has ended gets the same ending. Once its token has
+   expired, it gets the ending only if the gateway has one on record; otherwise it is
+   `401`, as before. Another receipt for a step that was already answered is still `409`
+   within the replay window, as before.
    On Lite, a resume of a run that is not at a wait re-issues the step it is at, with a
    higher `step_seq` and a new token, and is cached like an answer (a repeat with the same
    token replays it). On Lite, a resume of a run stopped at a wait (the Desktop after a restart) gives back
