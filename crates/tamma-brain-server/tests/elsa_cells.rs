@@ -11228,7 +11228,8 @@ async fn a_resume_never_takes_the_step_a_delayed_receipt_ended() {
 /// A resume is a read: the same resume sent twice with one
 /// `client_request_id` is answered fresh both times, from the cell (it is
 /// never cached under its request id, and never a replay), and takes no
-/// step. Once a receipt has answered that step, the resume is a conflict.
+/// step. Once a receipt has answered that step and ended the run, the
+/// resume gets that ending.
 #[tokio::test]
 async fn a_repeated_resume_is_answered_fresh_each_time() {
     let store = ScriptedStore::new();
@@ -11263,9 +11264,10 @@ async fn a_repeated_resume_is_answered_fresh_each_time() {
     c.apply(&again);
     let (kind, r) = c.step(&owner, receipt(&["test_report"])).await;
     assert_eq!(kind, "complete", "{}", r.body);
-    let stale = ask().await;
-    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
-    assert!(stale.body.get("run_token").is_none(), "{}", stale.body);
+    // The receipt ended the run: a resume now gets that ending.
+    let ended = ask().await;
+    assert!(ended.raw == r.raw, "{}", ended.body);
+    assert!(!replayed(&ended), "{}", ended.body);
 }
 
 fn replayed(r: &Resp) -> bool {
@@ -11290,6 +11292,9 @@ async fn a_lost_answer_is_replayed_after_its_token_expired_within_the_window() {
             .await
     }
     let send = |o, what| step_of(o, &child, what);
+    // The step keeps the run going (an ended run's ending is served to
+    // any of its tokens, whatever their age).
+    child_stays_at_a_step(&t);
     t.h.advance(59 * 60_000);
     let owner = owner.refreshed();
     let lost = send(&owner, &["test_report"]).await;
@@ -17468,3 +17473,378 @@ async fn every_answer_the_gateway_writes_reads_back() {
 mod gate_parity;
 #[path = "elsa_cells/long_wait.rs"]
 mod long_wait;
+
+// ── A resume or a receipt for a run that has ended gets its ending ──────
+
+/// `raw` names nothing of the cell's: no instance id, no bookmark.
+fn shows_no_internals(t: &Topology, raw: &[u8]) {
+    let text = String::from_utf8_lossy(raw);
+    assert!(!text.contains("elsa_instance_id"), "{text}");
+    for internal in t.desktop.iter().flat_map(MockCell::internals) {
+        assert!(!text.contains(&internal), "{internal} in {text}");
+    }
+}
+
+/// The run's ending as next-step answers one: `200`, the terminal
+/// decision, and the run's one proof.
+fn is_ending(r: &Resp, kind: &str) {
+    assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+    assert_eq!(r.body["decision"]["kind"], kind, "{}", shown(&r.body));
+    assert!(r.body["run_token"].is_string(), "{}", shown(&r.body));
+    assert!(
+        r.headers
+            .get(tamma_brain_protocol::IDEMPOTENT_REPLAY_HEADER)
+            .is_none(),
+        "an ending is no replay"
+    );
+}
+
+fn resume_of(c: &Cursor) -> Value {
+    json!({"run_token": c.run_token, "resume_state": "suspended"})
+}
+
+/// The cell's parked-run sweep ended the run `run_expired`. A resume gets
+/// that ending (the bridge replays it), sealed once: every later resume and
+/// receipt, with any of the run's tokens, gets the same bytes.
+#[tokio::test]
+async fn a_resume_of_a_run_the_cell_expired_gets_its_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rx", "seat-rx", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let first = Cursor::from_start(&start);
+    let mut cur = first.clone();
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    t.desktop[0].end_roots_with(halt(HaltCode::RunExpired));
+
+    let ended = owner.respond(resume_of(&cur)).await;
+    is_ending(&ended, "halt");
+    assert_eq!(ended.body["decision"]["body"]["code"], "run_expired");
+    shows_no_internals(&t, &ended.raw);
+
+    let again = owner.respond(resume_of(&cur)).await;
+    assert!(again.raw == ended.raw, "{}", shown(&again.body));
+    // A token from before a step that was answered: the same ending.
+    let old = owner.respond(resume_of(&first)).await;
+    assert!(old.raw == ended.raw, "{}", shown(&old.body));
+    // A receipt for the step the run was at: the same ending.
+    let step = owner
+        .next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            receipt(&["test_report"]),
+        )
+        .await;
+    assert!(step.raw == ended.raw, "{}", shown(&step.body));
+}
+
+/// A cancelled run: the bridge answers a resume or a receipt
+/// `409 instance_finished` (it replays no cancel), and the gateway answers
+/// with the cancel's record.
+#[tokio::test]
+async fn a_resume_or_a_receipt_for_a_cancelled_run_gets_its_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rc", "seat-rc", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    let cancelled = cancel(&owner, &cur.run_token).await;
+    is_ending(&cancelled, "halt");
+    assert_eq!(cancelled.body["decision"]["body"]["code"], "cancelled");
+
+    let resumes = t.desktop[0].hits_on(PATH_RESPOND).len();
+    let resumed = owner.respond(resume_of(&cur)).await;
+    assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), resumes + 1);
+    assert!(resumed.raw == cancelled.raw, "{}", shown(&resumed.body));
+    shows_no_internals(&t, &resumed.raw);
+
+    let step = owner
+        .next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            receipt(&["test_report"]),
+        )
+        .await;
+    assert!(step.raw == cancelled.raw, "{}", shown(&step.body));
+}
+
+/// A run that completed on a step's answer: a resume with an older token,
+/// and a different receipt for the step that ended it, get that answer.
+#[tokio::test]
+async fn a_resume_or_a_receipt_for_a_completed_run_gets_its_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rd", "seat-rd", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    let last = cur.clone();
+    let (kind, done) = cur.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", shown(&done.body));
+
+    let resumed = owner.respond(resume_of(&last)).await;
+    is_ending(&resumed, "complete");
+    assert!(resumed.raw == done.raw, "{}", shown(&resumed.body));
+    shows_no_internals(&t, &resumed.raw);
+
+    // Another receipt for the step that ended it: within the replay
+    // window that step's answer was another's (`409`); past it, the
+    // receipt gets the run's ending.
+    let other = || {
+        owner.next(
+            &last.run_token,
+            last.step_seq,
+            &last.stage,
+            receipt(&["test_report", "plan"]),
+        )
+    };
+    let r = other().await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", shown(&r.body));
+    // Past the window, and past the token's own expiry (an hour).
+    t.h.advance(61 * 60_000);
+    store.purge_expired(t.h.now());
+    let owner = owner.refreshed();
+    let step = owner
+        .next(
+            &last.run_token,
+            last.step_seq,
+            &last.stage,
+            receipt(&["test_report", "plan"]),
+        )
+        .await;
+    assert!(step.raw == done.raw, "{}", shown(&step.body));
+    // Another seat's request with that expired token learns nothing.
+    let stranger =
+        t.h.client_on("tenant-rd", "seat-other", CellPool::Desktop)
+            .await;
+    let r = stranger
+        .next(
+            &last.run_token,
+            last.step_seq,
+            &last.stage,
+            receipt(&["test_report", "plan"]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", shown(&r.body));
+    assert!(r.body.get("decision").is_none(), "{}", shown(&r.body));
+    let r = stranger.respond(resume_of(&last)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", shown(&r.body));
+}
+
+/// A receipt for a run the sweep ended, before anything asked about it:
+/// the bridge answers the receipt `409 instance_finished`, so the gateway
+/// reads how it ended with a resume (a read on a finished instance) and
+/// seals it once.
+#[tokio::test]
+async fn a_receipt_for_a_run_the_cell_expired_gets_its_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rr", "seat-rr", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].end_roots_with(halt(HaltCode::RunExpired));
+
+    let step = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    is_ending(&step, "halt");
+    assert_eq!(step.body["decision"]["body"]["code"], "run_expired");
+    shows_no_internals(&t, &step.raw);
+    let resumed = owner.respond(resume_of(&cur)).await;
+    assert!(resumed.raw == step.raw, "{}", shown(&resumed.body));
+}
+
+/// A run still alive past the token's step moved on: a resume with that
+/// token is `409` with no token and no decision, whether the gateway
+/// knows the step was answered or only the cell does (`stale_bookmark`).
+#[tokio::test]
+async fn a_resume_of_a_run_that_moved_on_is_still_a_conflict() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rm", "seat-rm", CellPool::Desktop)
+            .await;
+    let moved_on = |r: &Resp| {
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", shown(&r.body));
+        assert!(r.body.get("run_token").is_none(), "{}", shown(&r.body));
+        assert!(r.body.get("decision").is_none(), "{}", shown(&r.body));
+    };
+
+    let start = owner.start_v2("single-issue-cycle").await;
+    let first = Cursor::from_start(&start);
+    let mut cur = first.clone();
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    moved_on(&owner.respond(resume_of(&first)).await);
+    // The newest token still resumes the step it is at.
+    let at = owner.respond(resume_of(&cur)).await;
+    assert_eq!(at.status, StatusCode::OK, "{}", shown(&at.body));
+    assert_eq!(at.body["decision"]["kind"], "execute");
+
+    // The step's answer has not landed here yet: only the cell knows.
+    let start = owner.start_v2("single-issue-cycle").await;
+    let first = Cursor::from_start(&start);
+    let mut cur = first.clone();
+    store.hold_writes.store(true, Relaxed);
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    moved_on(&owner.respond(resume_of(&first)).await);
+    store.release();
+}
+
+/// The run's ending is not on record here: `409 instance_finished`, with
+/// no token and no decision.
+fn not_on_record(r: &Resp) {
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", shown(&r.body));
+    assert_eq!(r.body["code"], "instance_finished", "{}", shown(&r.body));
+    assert!(r.body.get("run_token").is_none(), "{}", shown(&r.body));
+    assert!(r.body.get("decision").is_none(), "{}", shown(&r.body));
+}
+
+/// A routed flow's ending made on the cell's side (here `not_delivered`
+/// from the sweep), which the bridge replays but which is not the cell's
+/// own by `is_own_ending`: it is never sealed (an answer may still be on
+/// its way), so a resume and a receipt get `409 instance_finished` and
+/// read the run's events (Tamma #856).
+#[tokio::test]
+async fn a_routed_cell_ending_with_no_record_stays_instance_finished() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    t.desktop[0].replay_endings(true);
+    let owner =
+        t.h.client_on("tenant-rn", "seat-rn", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].end_roots_with(InternalCellDecision::NotDelivered(None));
+
+    let resumes = t.desktop[0].hits_on(PATH_RESPOND).len();
+    not_on_record(&owner.respond(resume_of(&cur)).await);
+    assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), resumes + 1);
+    not_on_record(
+        &owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await,
+    );
+    // Still nothing sealed: the same answer again.
+    not_on_record(&owner.respond(resume_of(&cur)).await);
+}
+
+/// Puts the next step of a run at a wait for a person (`wait-1`, at `plan`).
+fn wait_next(t: &Topology) {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        wait_id: "wait-1".into(),
+        stage_id: "plan".into(),
+        kind: HumanWaitKind::PlanDecision,
+        reason_code: None,
+        question: "Go on?".into(),
+        options: vec![WaitOption {
+            id: "go".into(),
+            label: "Go on".into(),
+            orchestrator: false,
+        }],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: Some(0),
+        questions: None,
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: None,
+        answer_stays_local: None,
+    }));
+}
+
+/// A run at a wait for a person, as a client holds it: the wait's token.
+async fn at_a_wait(t: &Topology, owner: &Client<'_>) -> Cursor {
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    wait_next(t);
+    let (kind, r) = cur.step(owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", shown(&r.body));
+    cur
+}
+
+/// A resume with a wait's token: refused as before while the run has no
+/// recorded ending, and the ending once it has one (here a cancel's).
+#[tokio::test]
+async fn a_resume_with_a_wait_token_gets_a_recorded_ending_or_the_refusal() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rw", "seat-rw", CellPool::Desktop)
+            .await;
+    let wait = at_a_wait(&t, &owner).await;
+    let refused = owner.respond(resume_of(&wait)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::CONFLICT,
+        "{}",
+        shown(&refused.body)
+    );
+    assert!(
+        refused.body.get("run_token").is_none(),
+        "{}",
+        shown(&refused.body)
+    );
+    assert!(
+        refused.body.get("decision").is_none(),
+        "{}",
+        shown(&refused.body)
+    );
+
+    let cancelled = cancel(&owner, &wait.run_token).await;
+    is_ending(&cancelled, "halt");
+    assert_eq!(cancelled.body["decision"]["body"]["code"], "cancelled");
+    let resumed = owner.respond(resume_of(&wait)).await;
+    assert!(resumed.raw == cancelled.raw, "{}", shown(&resumed.body));
+    shows_no_internals(&t, &resumed.raw);
+}
+
+/// The cell's wait timer ended the run (`wait_expired`): a late answer to
+/// the wait gets that ending (the bridge replays it), sealed once, and a
+/// resume with the wait's token then gets the same bytes.
+#[tokio::test]
+async fn a_late_answer_gets_a_wait_expired_ending() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    t.desktop[0].bridge_conflicts(true);
+    let owner =
+        t.h.client_on("tenant-rl", "seat-rl", CellPool::Desktop)
+            .await;
+    let wait = at_a_wait(&t, &owner).await;
+    t.desktop[0].end_roots_with(halt(HaltCode::WaitExpired));
+
+    let late = owner
+        .respond(json!({"run_token": wait.run_token, "wait_id": "wait-1",
+                        "choice": "go", "answered_by": "user"}))
+        .await;
+    is_ending(&late, "halt");
+    assert_eq!(late.body["decision"]["body"]["code"], "wait_expired");
+    shows_no_internals(&t, &late.raw);
+    let resumed = owner.respond(resume_of(&wait)).await;
+    assert!(resumed.raw == late.raw, "{}", shown(&resumed.body));
+}
