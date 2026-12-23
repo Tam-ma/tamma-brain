@@ -191,44 +191,42 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 5444175 (engine 15, #826: an ask may carry
-          # "answers": "orchestrator", and its wait marks each option the client's
-          # Orchestrator may pick with "orchestrator": true; the cell takes
-          # answered_by auto for a marked option only). With #821 (from 55b7cb1):
-          # a step that edits may name a later stage in reads_stages.
-          # Built here with the test store build arg, so run.sh signs a flow store
-          # (flows and prompts) of its own per run.
-          - name: engine 15, 5444175
-            ref: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
-            # S1 upgrade check: from the cells in production (55b7cb1, below).
-            upgrade_from: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
+          # The next cell: Tamma b36f4da (engine 15, wire unchanged: tdd-cycle as one
+          # agent run and required prompt variables, #827; fixed words and reason
+          # codes in agent-run events, #828; agent instructions from the prompt
+          # store, #831; a pull request is merged only when the platform says so,
+          # #832). Built here with the test store build arg, so run.sh signs a flow
+          # store (flows and prompts) of its own per run.
+          - name: engine 15, b36f4da
+            ref: b36f4da7204d9fe06e3d124deed5f16f932c73d0
+            # S1 upgrade check: from the cells in production (5444175, below).
+            upgrade_from: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
+            rollback_to: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
-            # The stage prompt, pool, data call, Orchestrator ask and later stage
-            # read cases must run: run.sh fails, rather than skips them, if it
-            # does not find them in the source.
+            # Every engine case must run: run.sh fails, rather than skips them,
+            # if it does not find them in the source.
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
             orchestrator_asks: "1"
             later_reads: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-55b7cb1 (Tamma
-          # #821, engine 14). Built here from the same commit, with the test store
-          # build arg as above: production's image trusts production's flow store,
-          # this one the run's own.
-          - name: live sha-55b7cb1
-            ref: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
-            # S1 upgrade check: from the cells before (sha-69db5bf), on whose
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-5444175 on both
+          # pools (Tamma #826, engine 15). Built here from the same commit, with the
+          # test store build arg as above: production's image trusts production's
+          # flow store, this one the run's own.
+          - name: live sha-5444175
+            ref: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
+            # S1 upgrade check: from the cells before (sha-55b7cb1), on whose
             # databases the production cells now run.
-            upgrade_from: 69db5bf9a3cf0404ba009fbbc83a052d38668da4
+            upgrade_from: 55b7cb19391ed827b73863a1bfe4f74fec75d7f6
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
-            # 55b7cb1 has #821: the later stage read case must run here too.
+            orchestrator_asks: "1"
             later_reads: "1"
     steps:
       - uses: actions/checkout@v4
