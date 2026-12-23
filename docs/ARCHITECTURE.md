@@ -136,12 +136,13 @@ Lite is the free tier. It serves the packs of its flow store
   takes no step, is never cached and records no event; once the wait is answered, a
   resume with its token is stale (`409`). A run parked at fan-in still refuses a resume.
   The cells refuse a resume at a wait (`409`). Lite's
-  waits never flag `orchestrator`, and an `answered_by: auto` answer that would
-  approve an action approval (the wait's `kind` is `action_approval` and the choice
-  carries out the action rather than routing or aborting) is refused with the
-  cells' `400 approval_requires_user` (only an explicit `auto`: an answer that
-  leaves `answered_by` out is taken); `auto` may decline one and may answer every
-  other wait (retry, resume, a review escalation). An
+  waits never flag `orchestrator`. As a safety floor for every run and pack (not
+  engine-gated), an `answered_by: auto` answer may not pick `abort` on any wait,
+  nor answer an action approval (`kind: action_approval`) either way (`approve`
+  or `deny`), nor pick `reverify` on a `change_unverified` wait: each is refused
+  with the cells' `400 approval_requires_user` (only an explicit `auto`: an
+  answer that leaves `answered_by` out is taken). `auto` may pick every other
+  option (retry, resume, use_fallback, a review escalation, a question). An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
 * **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.

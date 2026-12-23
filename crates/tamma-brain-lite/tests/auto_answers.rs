@@ -1,7 +1,7 @@
-//! Who may answer a Lite wait. Lite's waits never flag `orchestrator`, so
-//! `answered_by: auto` (the Desktop or the Orchestrator answering on its own)
-//! may decline an action approval or answer any other wait, but never approve
-//! one: that is the person's (`answered_by: user`), as the cells require.
+//! Who may answer a Lite wait. Lite's waits never flag `orchestrator`, and an
+//! `answered_by: auto` answer (the Desktop or the Orchestrator answering on its
+//! own) may not abort a run, nor approve or decline an action approval: those
+//! are the person's (`answered_by: user`). It may answer any other wait.
 
 mod common;
 
@@ -47,28 +47,42 @@ fn auto_may_not_approve_an_action_and_the_run_stays_at_the_wait() {
     assert_eq!(run.action.as_deref(), Some("push"));
 }
 
+fn assert_refused(r: &Resp) {
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(
+        r.body,
+        json!({"code": "bad_request", "message": "bad request: approval_requires_user"})
+    );
+}
+
 #[test]
-fn auto_may_decline_an_action() {
+fn auto_may_not_decline_or_abort_an_action_approval() {
     let t = InProcess::new(Fixture::new(), 1);
     let k = &t.fixture.keys;
     let s = Seat::new(&t, k, "tenant-auto", "seat-deny");
     assert_eq!(s.register().status, 201);
     let (mut run, wait) = wait_at_push(&s, k);
-    let r = s.respond(answer(&run, &wait, "deny", "auto"));
-    // The fallback, not the push again: on to the local merge.
+    assert_refused(&s.respond(answer(&run, &wait, "deny", "auto")));
+    assert_refused(&s.respond(answer(&run, &wait, "abort", "auto")));
+    // The person may decline it: the fallback, not the push again.
+    let r = s.respond(answer(&run, &wait, "deny", "user"));
     assert_eq!(run.apply(&r), "execute", "{}", r.body);
     assert_eq!(run.stage, "fold");
     assert_eq!(run.action.as_deref(), Some("merge"));
 }
 
 #[test]
-fn auto_may_abort_at_an_action_approval() {
+fn auto_may_not_abort_a_wait_that_is_not_an_approval() {
     let t = InProcess::new(Fixture::new(), 1);
     let k = &t.fixture.keys;
     let s = Seat::new(&t, k, "tenant-auto", "seat-abort");
     assert_eq!(s.register().status, 201);
-    let (mut run, wait) = wait_at_push(&s, k);
-    let r = s.respond(answer(&run, &wait, "abort", "auto"));
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
+    let (kind, r) = run.step(&s, json!({"status": "blocked", "documents": []}));
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let wait = r.body["decision"]["body"].clone();
+    assert_refused(&s.respond(answer(&run, &wait, "abort", "auto")));
+    let r = s.respond(answer(&run, &wait, "abort", "user"));
     assert_eq!(run.apply(&r), "escalate", "{}", r.body);
     assert_eq!(
         r.body["decision"]["body"]["reason_code"],

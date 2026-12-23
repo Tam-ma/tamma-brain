@@ -15,7 +15,7 @@
       ]
     },
     "answered_by": {
-      "description": "`\"auto\"` (Desktop answered within the user's automation level) or `\"user\"` (a person answered). Passed to the cell as sent, never filled in. An ask or a named choice needs `\"user\"`: the cell refuses others, with `400 approval_requires_user`. Engine 15: the cell may take `\"auto\"` for an option the wait flags `orchestrator: true`; the cell decides, and the gateway forwards every value unchanged. Lite (whose waits never flag `orchestrator`) refuses `\"auto\"` that would approve an action approval with the same `400 approval_requires_user`; `\"auto\"` may decline one, and may answer every other Lite wait.",
+      "description": "`\"auto\"` (Desktop answered within the user's automation level) or `\"user\"` (a person answered). Passed to the cell as sent, never filled in. An ask or a named choice needs `\"user\"`: the cell refuses others, with `400 approval_requires_user`. Engine 15: the cell may take `\"auto\"` for an option the wait flags `orchestrator: true`; the cell decides, and the gateway forwards every value unchanged. Lite (whose waits never flag `orchestrator`) refuses `\"auto\"` choosing `abort`, answering an action approval either way, or `reverify`, with the same `400 approval_requires_user`; `\"auto\"` may pick every other option.",
       "anyOf": [
         {
           "$ref": "#/definitions/AnsweredBy"

@@ -2856,9 +2856,9 @@ pub struct RespondRequest {
     /// with `400 approval_requires_user`. Engine 15: the cell may take
     /// `"auto"` for an option the wait flags `orchestrator: true`; the cell
     /// decides, and the gateway forwards every value unchanged. Lite (whose
-    /// waits never flag `orchestrator`) refuses `"auto"` that would approve
-    /// an action approval with the same `400 approval_requires_user`; `"auto"`
-    /// may decline one, and may answer every other Lite wait.
+    /// waits never flag `orchestrator`) refuses `"auto"` choosing `abort`,
+    /// answering an action approval either way, or `reverify`, with the same
+    /// `400 approval_requires_user`; `"auto"` may pick every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within

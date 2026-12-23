@@ -15,14 +15,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     catalog::{outcome, outcome_name},
-    engine::classify,
+    engine::{auto_may_choose, classify},
     pack::{CompiledPack, CompiledStage, CompiledWorkflow},
     requires::GATEWAY_VERSION,
     run_events::{halt_code_str, outcome_str},
 };
 use tamma_brain_protocol::{
-    ChildOutcome, Decision, HumanWaitKind, IssueContext, NextStepResponse, RunEventsResponse,
-    SpawnSubWorkflows, StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
+    ChildOutcome, Decision, IssueContext, NextStepResponse, RunEventsResponse, SpawnSubWorkflows,
+    StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
 };
 
 pub mod cli;
@@ -376,13 +376,15 @@ impl Runner<'_> {
                     let next = if a.choice == CANCEL {
                         self.advance(run, "/v1/workflows/cancel", json!({}))?
                     } else {
-                        // The runner plays the person: Lite takes an approval
-                        // only from them (`answered_by: user`), other waits
-                        // as the Desktop answers them on its own.
-                        let by = if w.kind == HumanWaitKind::ActionApproval {
-                            "user"
-                        } else {
+                        // The runner plays the person: Lite takes an abort,
+                        // an approval or a decline only from them
+                        // (`answered_by: user`), other answers as the Desktop
+                        // gives them on its own.
+                        let reason = w.reason_code.as_deref().unwrap_or_default();
+                        let by = if auto_may_choose(w.kind, reason, &a.choice) {
                             "auto"
+                        } else {
+                            "user"
                         };
                         let body = json!({
                             "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
