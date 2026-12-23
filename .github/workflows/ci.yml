@@ -228,6 +228,8 @@ jobs:
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
+            # 55b7cb1 has #821: the later stage read case must run here too.
+            later_reads: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4

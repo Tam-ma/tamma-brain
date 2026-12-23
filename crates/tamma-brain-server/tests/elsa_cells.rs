@@ -3420,44 +3420,15 @@ async fn orchestrator_ask_cases(c: &Client<'_>) {
 
     // `auto` on an option that stays the person's: the cell's 400, passed on.
     for (n, choice) in unmarked.iter().enumerate() {
-        let refused = c
-            .post(
-                "/v1/workflows/respond",
-                json!({
-                    "run_token": cur.run_token,
-                    "wait_id": wait_id,
-                    "choice": choice,
-                    "answered_by": "auto",
-                    "client_request_id": format!("orchestrator-unmarked-{n}")
-                }),
-            )
-            .await;
-        eprintln!(
-            ">>> Orchestrator check: auto on the unmarked '{choice}': HTTP {} {} {}",
-            refused.status.as_u16(),
-            refused.body["code"],
-            refused.body["message"]
-        );
-        assert_eq!(
-            refused.status,
-            StatusCode::BAD_REQUEST,
-            "{}",
-            shown(&refused.body)
-        );
-        assert_eq!(
-            refused.body["code"],
-            "bad_request",
-            "{}",
-            shown(&refused.body)
-        );
-        assert_eq!(
-            refused.body["message"],
-            "bad request: approval_requires_user",
-            "{}",
-            shown(&refused.body)
-        );
-        let run = active_run_of(c, FLOW).await;
-        assert_eq!(run["wait"]["wait_id"], wait_id.as_str(), "{}", shown(&run));
+        auto_refused(
+            c,
+            FLOW,
+            &cur,
+            &wait_id,
+            choice,
+            &format!("orchestrator-unmarked-{n}"),
+        )
+        .await;
     }
 
     // `auto` on the marked retry: taken, and the stage runs again.
@@ -3495,30 +3466,118 @@ async fn orchestrator_ask_cases(c: &Client<'_>) {
     let directive = next.body["decision"]["body"].clone();
     let wait = fail_into_wait(c, FLOW, &mut cur, &directive, &as_before).await;
 
-    // A person ends it.
-    let (stop, _) = plain_choices
+    // Only a person answers it: `auto` is refused on every option, and the
+    // run stays at the wait.
+    let wait_id = wait["wait_id"].as_str().expect("wait_id").to_string();
+    for (n, (choice, _)) in plain_choices.iter().enumerate() {
+        auto_refused(
+            c,
+            FLOW,
+            &cur,
+            &wait_id,
+            choice,
+            &format!("orchestrator-plain-{n}"),
+        )
+        .await;
+    }
+
+    // A person's retry is taken; the stage runs again, passes, and the run completes.
+    let (again, _) = plain_choices
         .iter()
-        .find(|(_, route)| route == "escalate")
-        .expect("an escalate choice");
-    let ended = c
+        .find(|(_, route)| route == "retry")
+        .expect("a retry choice");
+    let retried = c
         .post(
             "/v1/workflows/respond",
             json!({
                 "run_token": cur.run_token,
-                "wait_id": wait["wait_id"],
-                "choice": stop,
+                "wait_id": wait_id,
+                "choice": again,
                 "answered_by": "user",
-                "client_request_id": "orchestrator-plain-stop"
+                "client_request_id": "orchestrator-plain-user"
             }),
         )
         .await;
-    assert_eq!(ended.status, StatusCode::OK, "{}", shown(&ended.body));
-    assert_eq!(
-        ended.body["decision"]["kind"],
-        "escalate",
-        "{}",
-        shown(&ended.body)
+    eprintln!(
+        ">>> Orchestrator check: the person's '{again}' on the plain ask: HTTP {} decision {} at {}",
+        retried.status.as_u16(),
+        retried.body["decision"]["kind"],
+        retried.body["decision"]["body"]["stage_id"]
     );
+    assert_eq!(retried.status, StatusCode::OK, "{}", shown(&retried.body));
+    assert_eq!(cur.apply(&retried), "execute", "{}", shown(&retried.body));
+    assert_eq!(cur.stage, plain["stage_id"].as_str().expect("stage id"));
+    let directive = retried.body["decision"]["body"].clone();
+    let (kind, end) = cur.step(c, as_role(receipt(&[]), &directive)).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// `answered_by: auto` on `choice` of the wait `wait_id`: the cell's `400
+/// approval_requires_user`, passed on unchanged, and the run of `workflow`
+/// still at that wait.
+async fn auto_refused(
+    c: &Client<'_>,
+    workflow: &str,
+    cur: &Cursor,
+    wait_id: &str,
+    choice: &str,
+    request_id: &str,
+) {
+    let refused = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": choice,
+                "answered_by": "auto",
+                "client_request_id": request_id
+            }),
+        )
+        .await;
+    eprintln!(
+        ">>> Orchestrator check: auto on the person's '{choice}' at {}: HTTP {} {} {}",
+        cur.stage,
+        refused.status.as_u16(),
+        refused.body["code"],
+        refused.body["message"]
+    );
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        shown(&refused.body)
+    );
+    assert_eq!(
+        refused.body["code"],
+        "bad_request",
+        "{}",
+        shown(&refused.body)
+    );
+    assert_eq!(
+        refused.body["message"],
+        "bad request: approval_requires_user",
+        "{}",
+        shown(&refused.body)
+    );
+    let run = active_run_of(c, workflow).await;
+    assert_eq!(run["wait"]["wait_id"], wait_id, "{}", shown(&run));
+}
+
+/// The tools of a step's provider turn, sorted.
+fn provider_tools(step: &Value) -> Vec<String> {
+    let turn = step["exact_calls"]
+        .as_array()
+        .and_then(|calls| calls.iter().find(|x| x["type"] == "provider_turn"))
+        .unwrap_or_else(|| panic!("no provider_turn: {}", shown(step)));
+    let mut tools: Vec<String> = turn["allowed_tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no allowed_tools: {}", shown(turn)))
+        .iter()
+        .map(|t| t.as_str().expect("tool").to_string())
+        .collect();
+    tools.sort();
+    tools
 }
 
 /// Tamma #821: the made-up `fix-and-check`. A step that edits (`fix`) names
@@ -3546,6 +3605,14 @@ async fn later_reads_case(c: &Client<'_>) {
         check["routes"]["revise"]["goto"], fix_id,
         "{FLOW}: the later stage does not send the run back"
     );
+    // The step edits: its turn has the file's tools, not only ones that read.
+    let mut tools: Vec<String> = fix["allowed_tools"]
+        .as_array()
+        .expect("allowed_tools")
+        .iter()
+        .map(|t| t.as_str().expect("tool").to_string())
+        .collect();
+    tools.sort();
 
     let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
     let listed = catalog_entries("with a later stage read", &r);
@@ -3562,7 +3629,12 @@ async fn later_reads_case(c: &Client<'_>) {
     );
     // It is the first stage: the first time round nothing it names has run.
     assert_eq!(cur.stage, fix_id);
-    assert!(first["reads_stages"].is_null(), "{}", shown(first));
+    assert!(first.get("reads_stages").is_none(), "{}", shown(first));
+    eprintln!(
+        ">>> Later reads check: {fix_id} the first time round: tools {:?} (file: {tools:?})",
+        provider_tools(first)
+    );
+    assert_eq!(provider_tools(first), tools, "{}", shown(first));
 
     let (kind, next) = cur.step(c, as_role(receipt(&[]), first)).await;
     assert_eq!(kind, "execute", "{}", shown(&next.body));
@@ -3580,6 +3652,11 @@ async fn later_reads_case(c: &Client<'_>) {
     );
     assert_eq!(cur.stage, fix_id);
     assert_eq!(again["reads_stages"], json!(reads), "{}", shown(again));
+    eprintln!(
+        ">>> Later reads check: {fix_id} after it was sent back: tools {:?} (file: {tools:?})",
+        provider_tools(again)
+    );
+    assert_eq!(provider_tools(again), tools, "{}", shown(again));
 
     let (kind, next) = cur.step(c, as_role(receipt(&[]), again)).await;
     assert_eq!(kind, "execute", "{}", shown(&next.body));
