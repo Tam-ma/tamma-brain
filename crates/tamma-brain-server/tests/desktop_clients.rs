@@ -2,7 +2,7 @@
 //! that declares only the capabilities it has always had gets, call by call.
 //!
 //! `real_cell_desktop_clients` (run.sh, on the compose cells, after
-//! real_cell_contract) drives the store's flows as four clients do, each on a
+//! real_cell_contract) drives the store's flows as five clients do, each on a
 //! seat of its own:
 //!
 //! - `a`: Tamma Desktop 0.1.69 exactly (tamma-brain-client `capabilities_for`,
@@ -12,10 +12,13 @@
 //! - `c`: every capability this gateway's main branch knows (the nine it takes
 //!   from the header, and `file_issue`), and none of the four of engines 17 to
 //!   19.
-//! - `d`: tamma-desktop #1099 (d305c7eb), "every start is v2": every start is
-//!   in a run context, with the seven in its body and header (the dev runs and
-//!   requirements with their own lists, as on main). It is never refused a
-//!   listed flow, and drives each to its end.
+//! - `d`: tamma-desktop #1099 (d305c7eb, unchanged at 5870dbb), "every start
+//!   is v2": every start is in a run context, with the seven in its body and
+//!   header (the dev runs and requirements with their own lists, as on main);
+//! - `e`: `d` with the seven on the dev runs and requirements too (the fix
+//!   #1099 is to get).
+//!
+//! `d` and `e` are never refused a listed flow, and drive each to its end.
 //!
 //! A start is sent as Desktop sends it (tamma-brain-client `service.rs`
 //! `run_with_executor`, `client.rs` `post_with_caps`), in one of two shapes:
@@ -91,7 +94,7 @@ const CONTEXT_FLOWS: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-re
 /// The store's Desktop-only flows (their files name the desktop pool alone).
 const DESKTOP_ONLY_FILES: [&str; 1] = ["local-notes"];
 
-const VARIANTS: [Variant; 4] = [
+const VARIANTS: [Variant; 5] = [
     // Tamma Desktop 0.1.69: protocol.rs `capabilities_for(V2)` and
     // `HEADER_CLIENT_CAPABILITIES`; devruns.rs:77 and requirements.rs:38.
     Variant {
@@ -174,6 +177,24 @@ const VARIANTS: [Variant; 4] = [
                 &["optional_max_turns", "reads_stages"],
             ),
         ],
+        every_start_in_context: true,
+    },
+    // (d) with the fix #1099 still lacks (its head 5870dbb leaves devruns.rs
+    // and requirements.rs as they were): the dev runs and requirements send
+    // the seven too. No list of their own, so every start declares the seven.
+    Variant {
+        name: "e (Desktop #1099, the seven on every start)",
+        context_caps: &[
+            "file_issue",
+            "optional_max_turns",
+            "reads_stages",
+            "for_each",
+            "calls_and_fill",
+            "seats",
+            "stage_prompts",
+        ],
+        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts",
+        own_lists: &[],
         every_start_in_context: true,
     },
     // Every capability before engine 17.
