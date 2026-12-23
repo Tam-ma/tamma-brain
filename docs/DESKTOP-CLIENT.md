@@ -150,7 +150,7 @@ All are `POST` with a JSON body.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
-- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `reverify` on a `change_unverified` wait. Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. `auto` may pick any other option of any wait (`retry`, `resume`, `use_fallback`, a review escalation's `approve` or `request_changes`, a question's `answer`, `skip` or `needs-human`). The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them.
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer may not approve, decline, fall back or end a run: it may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `use_fallback`, nor a review escalation's `approve` (`reason_code: review_approval_unknown`). Nor may it pick `reverify` on a `change_unverified` wait. Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. `auto` may pick any other option of any wait (`retry`, `resume`, `repair`, a review escalation's `request_changes`, a question's `answer`, `skip` or `needs-human`). The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them.
 
 ## Pause and resume (protocol v2)
 
@@ -158,7 +158,8 @@ All are `POST` with a JSON body.
    `question` and `options`, or answer automatically within the user's automation level.
 2. Answer with `respond {run_token, wait_id, choice, answered_by}`. The decision that comes
    back continues the run as `next-step` would. Send `answered_by: user` to approve or
-   deny an action approval or to abort: Lite refuses an explicit `auto` one; see `await_human` above.
+   deny an action approval, to sign off a missing review, to fall back, to check a change
+   again (`reverify`) or to abort: Lite refuses an explicit `auto` one; see `await_human` above.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
    A resume carries no answer. On the cells (Full) it gives back the step the run is at,

@@ -390,18 +390,24 @@ pub fn choice_target(
 }
 
 /// Whether an automatic answer (`answered_by: auto`) may pick `choice` at a
-/// Lite wait of `kind` raised for `reason_code`. Never `abort`; never any
-/// answer to an action approval (`approve` runs the action, `deny` declines
-/// it; its only other choice is `abort`); never `reverify` on a
-/// `change_unverified` wait, as each round past the run's budget is the
-/// person's. Every other choice is. The engine refuses the others with
+/// Lite wait of `kind` raised for `reason_code`. `auto` may not approve,
+/// decline, fall back or end a run: never `abort`; never any answer to an
+/// action approval (`approve` runs the action, `deny` declines it; its only
+/// other choice is `abort`); never `use_fallback` (the `on_denied` route, a
+/// decline of the delivery); never a review escalation's `approve`
+/// (`review_approval_unknown`), which signs off a change no review approved.
+/// Nor may it grant the extra round `reverify` gives on a `change_unverified`
+/// wait. `repair`, `retry`, `resume`, `request_changes` and a question's
+/// answers stay automatic for now (#125). The engine refuses the others with
 /// `approval_requires_user`; a runner that plays the person answers those as
 /// `user`.
 pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> bool {
     let aborts = choice == "abort";
     let answers_approval = kind == HumanWaitKind::ActionApproval;
+    let falls_back = choice == USE_FALLBACK;
+    let signs_off_review = reason_code == "review_approval_unknown" && choice == "approve";
     let reverifies = reason_code == CHANGE_UNVERIFIED && choice == REVERIFY;
-    !(aborts || answers_approval || reverifies)
+    !(aborts || answers_approval || falls_back || signs_off_review || reverifies)
 }
 
 /// What answering a pack wait with `choice` does to the run.
@@ -1043,9 +1049,9 @@ impl Engine {
                 return Err(bad("choice is not an option of this wait"));
             }
             let answer = classify_answer(&wf, claims.stage_idx, &pw, choice);
-            // A safety floor for every run and pack: `auto` may not end the
-            // run, nor answer an action approval either way, nor send an
-            // unverified change round again. Those are the person's.
+            // A safety floor for every run and pack: `auto` may not approve,
+            // decline, fall back or end a run, nor grant the extra round
+            // `reverify` gives. Those are the person's ([`auto_may_choose`]).
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
             if req.answered_by == Some(AnsweredBy::Auto)
                 && !auto_may_choose(pw.kind, &pw.reason_code, choice)

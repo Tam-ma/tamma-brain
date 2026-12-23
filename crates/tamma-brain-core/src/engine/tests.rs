@@ -990,24 +990,6 @@ fn delivery_done_completes_as_succeeded() {
 }
 
 #[test]
-fn auto_may_answer_an_escalation_even_with_an_approve_option() {
-    let e = engine();
-    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
-    use DocumentKind::*;
-    step(&e, &mut run, ok(&[Plan]));
-    step(&e, &mut run, ok(&[Patch]));
-    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "look");
-    let mut missing_review = ok(&[Review]);
-    missing_review.review_approved = None;
-    let wait = await_of(step(&e, &mut run, missing_review));
-    assert_eq!(wait.kind, HumanWaitKind::Escalation);
-    assert!(wait.options.iter().any(|o| o.id == "approve"));
-    let mut req = respond_req(&run, Some(&wait.wait_id), Some("approve"));
-    req.answered_by = Some(AnsweredBy::Auto);
-    assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "send");
-}
-
-#[test]
 fn delivery_needs_approval_waits_then_approve_resumes() {
     let e = engine();
     let mut run = main_at_send(&e);

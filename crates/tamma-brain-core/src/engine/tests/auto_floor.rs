@@ -1,5 +1,6 @@
 //! The automatic-answer floor: an `answered_by: auto` answer may not abort a
-//! run, decline an action approval or approve one. Each is refused with the
+//! run, approve or decline an action approval, sign off a missing review,
+//! fall back (`use_fallback`) or grant the extra round `reverify` gives. Each is refused with the
 //! cells' `approval_requires_user`, leaving the run at the wait. Every other
 //! automatic choice is taken, and a person (`user`, or `answered_by` left
 //! out) may pick all three. Made-up packs only.
@@ -136,6 +137,24 @@ fn auto_may_not_abort_any_wait() {
     assert_auto_refused(&e, &run, &wait, "abort");
 }
 
+/// A review escalation's `approve` (`review_approval_unknown`) stands in
+/// for the missing review verdict and routes on to `on_pass`: delivered
+/// unreviewed. It is the person's: `auto` is refused, and the run is still
+/// at the wait; a person (`user`, or `answered_by` left out) may give it.
+#[test]
+fn auto_may_not_sign_off_a_missing_review() {
+    let e = engine();
+    let (run, wait) = review_wait(&e);
+    assert_eq!(wait.kind, HumanWaitKind::Escalation);
+    assert!(wait.options.iter().any(|o| o.id == "approve"));
+    assert_auto_refused(&e, &run, &wait, "approve");
+    for who in [Some(AnsweredBy::User), None] {
+        let (mut run, wait) = review_wait(&e);
+        let req = by(&run, &wait, "approve", who);
+        assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "send");
+    }
+}
+
 #[test]
 fn a_person_may_approve_decline_or_abort() {
     let e = engine();
@@ -171,10 +190,8 @@ fn auto_may_answer_an_escalation() {
         let req = by(&run, &wait, choice, Some(AnsweredBy::Auto));
         assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "outline");
     }
-    // A review escalation's `approve` routes on; it approves no action.
-    let (mut run, wait) = review_wait(&e);
-    let req = by(&run, &wait, "approve", Some(AnsweredBy::Auto));
-    assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "send");
+    // A review escalation's `request_changes` is the safe direction,
+    // bounded by the loop budget.
     let (mut run, wait) = review_wait(&e);
     let req = by(&run, &wait, "request_changes", Some(AnsweredBy::Auto));
     assert!(matches!(

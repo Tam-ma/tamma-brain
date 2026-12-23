@@ -496,8 +496,8 @@ fn a_revising_deliver_stage_must_go_back_to_an_earlier_check() {
     }
 }
 
-/// `answered_by: auto` may not send an unverified change round again; it
-/// may take another choice, and a person may choose it.
+/// `answered_by: auto` may not send an unverified change round again, nor
+/// take the fallback; a person may choose either.
 #[test]
 fn auto_may_not_choose_reverify() {
     let e = ship_engine(&ship_pack(7, true, 0));
@@ -519,10 +519,17 @@ fn auto_may_not_choose_reverify() {
         Some(wait.wait_id.as_str())
     );
 
-    // auto may take the fallback.
+    // Nor may auto fall back: `use_fallback` declines the delivery (the
+    // `on_denied` route). The person's ends it as not delivered.
+    let mut auto = respond_req(&run, Some(&wait.wait_id), Some("use_fallback"));
+    auto.answered_by = Some(AnsweredBy::Auto);
+    assert_eq!(
+        e.respond(claims_of(&e, &run), &auto, NOW + 2).err(),
+        Some(CoreError::BadRequest("approval_requires_user".into()))
+    );
+    assert!(claims_of(&e, &run).is_awaiting_human());
     let mut fallback = run_from(&run);
-    let mut req = respond_req(&fallback, Some(&wait.wait_id), Some("use_fallback"));
-    req.answered_by = Some(AnsweredBy::Auto);
+    let req = respond_req(&fallback, Some(&wait.wait_id), Some("use_fallback"));
     let s = summary_of(respond(&e, req, &mut fallback, NOW + 3));
     assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
 

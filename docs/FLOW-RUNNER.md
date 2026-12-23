@@ -142,7 +142,8 @@ and takes only `cancel` and `abort`.
 `waits` answers the questions a stage asks the person: an option's id, or
 `cancel`. Without an entry the runner picks the option that goes on.
 It answers as the person (`answered_by: user`) where Lite refuses `auto`: an
-action approval (either way), an `abort`, and a `reverify`; it answers every
+action approval (either way), an `abort`, a `use_fallback`, a review escalation's
+`approve`, and a `reverify`; it answers every
 other choice with `answered_by: auto`. A replay answers the same way, so a
 recording made before this answered those with `auto` and replays them with
 `user`. The replay leaves

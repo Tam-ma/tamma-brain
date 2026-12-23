@@ -21,8 +21,8 @@ use tamma_brain_core::{
     run_events::{halt_code_str, outcome_str},
 };
 use tamma_brain_protocol::{
-    ChildOutcome, Decision, IssueContext, NextStepResponse, RunEventsResponse, SpawnSubWorkflows,
-    StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
+    AwaitHumanDirective, ChildOutcome, Decision, IssueContext, NextStepResponse, RunEventsResponse,
+    SpawnSubWorkflows, StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
 };
 
 pub mod cli;
@@ -376,16 +376,7 @@ impl Runner<'_> {
                     let next = if a.choice == CANCEL {
                         self.advance(run, "/v1/workflows/cancel", json!({}))?
                     } else {
-                        // The runner plays the person: Lite takes an abort,
-                        // an approval or a decline only from them
-                        // (`answered_by: user`), other answers as the Desktop
-                        // gives them on its own.
-                        let reason = w.reason_code.as_deref().unwrap_or_default();
-                        let by = if auto_may_choose(w.kind, reason, &a.choice) {
-                            "auto"
-                        } else {
-                            "user"
-                        };
+                        let by = answered_by(&w, &a.choice);
                         let body = json!({
                             "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
                             "answered_by": by,
@@ -654,4 +645,55 @@ fn decision_fields(d: &Decision) -> Value {
         Decision::Halt(_) => ("halt", None),
     };
     json!({"decision": kind, "next_stage": stage})
+}
+
+/// Who the runner answers `choice` at wait `w` as. It plays the person:
+/// where Lite refuses `answered_by: auto` ([`auto_may_choose`]) it answers as
+/// `user`, and every other choice as the Desktop gives it on its own.
+fn answered_by(w: &AwaitHumanDirective, choice: &str) -> &'static str {
+    let reason = w.reason_code.as_deref().unwrap_or_default();
+    if auto_may_choose(w.kind, reason, choice) {
+        "auto"
+    } else {
+        "user"
+    }
+}
+
+#[cfg(test)]
+mod answered_by_tests {
+    use tamma_brain_protocol::HumanWaitKind;
+
+    use super::*;
+
+    fn wait(kind: HumanWaitKind, reason: &str) -> AwaitHumanDirective {
+        serde_json::from_value(json!({
+            "wait_id": "w", "step_seq": 1, "stage_id": "s", "kind": kind,
+            "reason_code": reason, "question": "q?", "options": [], "expires_at_ms": 0,
+        }))
+        .expect("wait")
+    }
+
+    #[test]
+    fn the_person_answers_what_lite_refuses_from_auto() {
+        use HumanWaitKind::*;
+        let unverified = wait(Escalation, "change_unverified");
+        assert_eq!(answered_by(&unverified, "reverify"), "user");
+        assert_eq!(answered_by(&unverified, "use_fallback"), "user");
+        assert_eq!(answered_by(&unverified, "abort"), "user");
+        let review = wait(Escalation, "review_approval_unknown");
+        assert_eq!(answered_by(&review, "approve"), "user");
+        assert_eq!(answered_by(&review, "request_changes"), "auto");
+        let approval = wait(ActionApproval, "action_needs_approval");
+        for c in ["approve", "deny", "abort"] {
+            assert_eq!(answered_by(&approval, c), "user", "{c}");
+        }
+        let blocked = wait(Escalation, "blocked");
+        for c in ["retry", "resume"] {
+            assert_eq!(answered_by(&blocked, c), "auto", "{c}");
+        }
+        assert_eq!(
+            answered_by(&wait(Escalation, "done_checks_failed"), "repair"),
+            "auto"
+        );
+    }
 }
