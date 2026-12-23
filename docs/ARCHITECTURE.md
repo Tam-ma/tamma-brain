@@ -147,7 +147,21 @@ Lite is the free tier. It serves the packs of its flow store
   approval_requires_user` (only an explicit `auto`: an answer that leaves
   `answered_by` out is taken). `auto` may pick every other option (retry
   and resume on a wait not raised because a limit is spent, a review
-  escalation's request_changes, a question). An
+  escalation's request_changes, a question).
+  An automatic `retry` or
+  `resume` at a `blocked`, `review_approval_unknown` or other escalation adds
+  to the stage's retry count, as a failed attempt does, and gets an attempt
+  only while the count is below `max_retries`. Otherwise the run waits for the
+  person (`retries_exhausted`, which on a deliver stage with a fallback also
+  offers `use_fallback`) rather than ending. The count may already be past
+  `max_retries`: a stage with no non-terminal fallback retries failed attempts
+  without that check, so `auto` gets no attempt there once failures ran past
+  it. A failure after `auto` spent the budget follows the stage's own route:
+  an `on_exhausted` goto fallback, else the same wait. The attempt counts like
+  any other: the brief's attempt number goes up and `orc_decide` picks the
+  next tier up. A fan-out stage (`max_retries: 0`) always sends an automatic
+  retry to the person. A person's answer (`user`, or `answered_by` left out)
+  resets the count, as an approval does. An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
 * **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.

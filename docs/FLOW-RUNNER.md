@@ -146,7 +146,11 @@ action approval (either way), an `abort`, a `use_fallback`, a review escalation'
 `approve`, and an answer past a spent limit (`retry` on `retries_exhausted`
 or `loop_budget_exhausted`, `repair` on `done_checks_failed`, `reverify`); it
 answers every
-other choice with `answered_by: auto`. A replay answers the same way, so a
+other choice with `answered_by: auto`. Its automatic `retry` and `resume`
+spend the stage's retry budget, so a stage that blocks again and again reaches
+a `retries_exhausted` wait, which the runner answers as the person
+(`answered_by: user`), or, on a later failure, the stage's `on_exhausted`
+fallback. A replay answers the same way, so a
 recording made before this answered those with `auto` and replays them with
 `user`. The replay leaves
 `answered_by` out of the events it compares (only where the run went counts),
