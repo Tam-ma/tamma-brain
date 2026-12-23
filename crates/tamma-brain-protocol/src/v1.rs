@@ -1698,6 +1698,7 @@ pub struct StepOutput {
     /// client counts them. From engine 20 (Tamma f7aced72); older cells
     /// never send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // The schema's maximum is MAX_REPAIR_TURNS (tests/schemas.rs keeps them equal).
     #[schemars(range(max = 3))]
     pub repair_turns: Option<u8>,
 }
