@@ -581,6 +581,13 @@ pub const CAPABILITY_PR_DELIVERY: &str = "pr_delivery";
 /// create. Apart from [`CAPABILITY_PR_DELIVERY`].
 pub const CAPABILITY_PREVIEW_TEARDOWN: &str = "preview_teardown";
 
+/// Client capability declaring that the client runs the shared local flow
+/// `run.worktrees.prepare` through the engine 19 call `tracker_action`
+/// `local_flow.run` (`params.flow`). Each later shared flow has its own
+/// capability. A cell refuses a flow with such a call for a client without
+/// it (`422 client_update_required`), and its catalog leaves the flow out.
+pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -611,6 +618,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_READ_ONLY_STEPS,
     CAPABILITY_PR_DELIVERY,
     CAPABILITY_PREVIEW_TEARDOWN,
+    CAPABILITY_LOCAL_FLOWS,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -713,6 +721,15 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
         StepFeature::TrackerAction("preview.teardown"),
         CAPABILITY_PREVIEW_TEARDOWN,
     ),
+    // Engine 19: by shared flow ([`STEP_PARAM_KEYED_ACTIONS`]).
+    (
+        StepFeature::TrackerActionParam {
+            action: "local_flow.run",
+            param: "flow",
+            value: "run.worktrees.prepare",
+        },
+        CAPABILITY_LOCAL_FLOWS,
+    ),
 ];
 
 /// `tracker_action`s whose capability depends on one param's value:
@@ -720,7 +737,10 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
 /// is a text that a [`StepFeature::TrackerActionParam`] row of
 /// [`STEP_CAPABILITY_RULES`] names (left out, not a text, or a value no row
 /// names: the gateway cannot say what it needs).
-pub const STEP_PARAM_KEYED_ACTIONS: &[(&str, &str)] = &[];
+pub const STEP_PARAM_KEYED_ACTIONS: &[(&str, &str)] = &[
+    // Engine 19: a shared local flow, by `params.flow`.
+    ("local_flow.run", "flow"),
+];
 
 /// Why a step is held back from a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,6 +851,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_READ_ONLY_STEPS,
     CAPABILITY_PR_DELIVERY,
     CAPABILITY_PREVIEW_TEARDOWN,
+    CAPABILITY_LOCAL_FLOWS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.

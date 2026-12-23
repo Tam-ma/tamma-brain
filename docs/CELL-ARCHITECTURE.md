@@ -593,7 +593,8 @@ left out otherwise, so every other step is byte for byte what it was.
   carry none to it. So the gateway checks each answer it hands out against
   `STEP_CAPABILITY_RULES` (step feature → capability; engine 17: `read_only: true` →
   `read_only_steps`; engine 18: `merge_pull_request` and `forge.pr.checks.wait` →
-  `pr_delivery`, `preview.teardown` → `preview_teardown`; a step needs every capability any
+  `pr_delivery`, `preview.teardown` → `preview_teardown`; engine 19: `local_flow.run` by its
+  `params.flow`, `run.worktrees.prepare` → `local_flows`; a step needs every capability any
   of its calls needs) and the client's `x-tamma-client-capabilities` header on this request.
   A step (or a child's first step in a spawn) that needs one the client lacks gets
   `422 client_update_required`. The answer is stored first, as any answer, and every replay
@@ -619,6 +620,15 @@ unchanged (the gateway checks no action name):
   header-negotiable, reach the cell on a start and on the catalog, and are in
   `STEP_CAPABILITY_RULES`, so a continued run's step with such a call is held back from a
   client that does not declare its capability.
+
+**Shared local flows (Tamma engine 19).** `tracker_action` `local_flow.run` runs a small
+shared flow of the client, with no model turn: `params.flow` is a literal id
+(`run.worktrees.prepare`), next to that flow's own params (`repository`, always a fill). The
+gateway passes it on unchanged; its params need no new rule. Each shared flow has its own
+capability (`local_flows` for `run.worktrees.prepare`). The hold-back table keys this action
+on `params.flow` (`STEP_PARAM_KEYED_ACTIONS`): a flow no row names, a missing `flow` or one
+that is not a text is held back from every client, since the gateway cannot say what it
+needs.
 
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),

@@ -3075,12 +3075,13 @@ async fn catalog_cases(c: &Client<'_>) {
 
 /// Every capability a current client declares, `data_calls`, engine 16's
 /// `release_publish`, engine 17's `read_only_steps` and engine 18's
-/// `pr_delivery` and `preview_teardown` included: the catalog
+/// `pr_delivery` and `preview_teardown`, and engine 19's `local_flows`
+/// included: the catalog
 /// then leaves out no flow for want of one. A cell before engine 16 does not
 /// know `release_publish` (nor one before engine 17 `read_only_steps`), and
 /// reads past it.
 const EVERY_CAPABILITY: &str =
-    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown";
+    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, local_flows";
 
 /// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
 fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
@@ -15428,7 +15429,8 @@ async fn active_lists_a_run_at_a_read_only_step_without_the_step() {
 const ALL_KNOWN: &[(&str, &str)] = &[(
     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
     "optional_max_turns, reads_stages, for_each, calls_and_fill, seats, for_each_flows, \
-     stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown",
+     stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, \
+     local_flows",
 )];
 
 /// The fixture's steps with an engine 18 call: `merge_pull_request`,
@@ -15623,4 +15625,125 @@ async fn a_step_needs_every_capability_its_calls_need() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// Tamma engine 19: a `local_flow.run` step reaches a client that declares
+/// `local_flows` unchanged (its literal `flow` and filled params as the cell
+/// sent them), and is held back with `422 client_update_required` from one
+/// that does not; the same request with it then gets the step. A
+/// `params.flow` the gateway does not know, a missing one or one that is
+/// not a text is held back from every client. The call's receipts reach the
+/// cell unchanged.
+#[tokio::test]
+async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-lf", "seat-lf", CellPool::Desktop)
+            .await;
+    let steps: Vec<Value> = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter(|s| s["exact_calls"][0]["action"] == "local_flow.run")
+        .cloned()
+        .collect();
+    assert_eq!(steps.len(), 2, "with and without a repository");
+    let owner = &owner;
+    let t = &t;
+    let send = |step: Value, header: &'static str| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let req = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                         "stage_id": cur.stage, "receipt": receipt(&["plan"])});
+        t.desktop[0].fail_next_with_body(
+            200,
+            cell_answer(&start.body, json!({"kind": "execute", "body": step})),
+        );
+        let first = owner
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                req.clone(),
+                &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, header)],
+            )
+            .await;
+        (first, req)
+    };
+    for step in &steps {
+        let (held, req) = send(step.clone(), "optional_max_turns, pr_delivery").await;
+        assert_eq!(
+            held.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            held.body
+        );
+        assert!(held.body.to_string().contains("client_update_required"));
+        let r = owner
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                req,
+                &[(
+                    tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                    "optional_max_turns, local_flows",
+                )],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["exact_calls"],
+            step["exact_calls"]
+        );
+    }
+    // A flow the gateway does not know, none, or not a text: held back
+    // from a client that declares every capability the gateway knows.
+    let mut odd: Vec<Value> = [
+        json!({"flow": "sample.flow.later"}),
+        json!({"flow": 7}),
+        json!({}),
+    ]
+    .into_iter()
+    .map(|params| {
+        let mut step = steps[0].clone();
+        step["exact_calls"][0]["params"] = params;
+        step
+    })
+    .collect();
+    let mut bare = steps[0].clone();
+    bare["exact_calls"][0]
+        .as_object_mut()
+        .expect("call")
+        .remove("params");
+    odd.push(bare);
+    for step in odd {
+        let (r, _) = send(step.clone(), ALL_KNOWN[0].1).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}: {}",
+            step["exact_calls"][0],
+            r.body
+        );
+    }
+
+    // Its receipts reach the cell unchanged.
+    for rc in f["receipts"]
+        .as_array()
+        .expect("receipts")
+        .iter()
+        .filter(|r| r["action_key"] == "local_flow.run")
+    {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, rc.clone())
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{rc}: {}", r.body);
+        let fwd = t.desktop[0]
+            .hits_on(PATH_NEXT_STEP)
+            .pop()
+            .expect("forwarded");
+        for key in ["status", "action_outcome", "action_key"] {
+            assert_eq!(fwd.body["receipt"].get(key), rc.get(key), "{key}: {rc}");
+        }
+    }
 }

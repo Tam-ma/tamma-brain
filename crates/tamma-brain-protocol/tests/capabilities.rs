@@ -287,7 +287,8 @@ fn read_only_steps_is_negotiable_in_the_header_and_the_body() {
 
 /// Desktop's full set: every header capability (engine 16's
 /// `release_publish`, engine 17's `read_only_steps` and engine 18's
-/// `pr_delivery` and `preview_teardown` included) and the
+/// `pr_delivery` and `preview_teardown`, and engine 19's `local_flows`
+/// included) and the
 /// body-only `acceptance` and
 /// `file_issue`. Sent in the body and the header at once, it stays within
 /// `MAX_CAPABILITIES` and the header's byte bound, each token at most
@@ -301,11 +302,11 @@ fn desktops_full_capability_set_fits_max_capabilities() {
     // capabilities are described in docs/CELL-ARCHITECTURE.md.
     const HEADER: &str = "optional_max_turns, reads_stages, for_each, calls_and_fill, seats, \
         for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, \
-        pr_delivery, preview_teardown";
+        pr_delivery, preview_teardown, local_flows";
     const BODY_ONLY: [&str; 2] = ["acceptance", "file_issue"];
     let header: Vec<&str> = HEADER.split(',').map(str::trim).collect();
     let total = header.len() + BODY_ONLY.len();
-    assert_eq!(total, 14);
+    assert_eq!(total, 15);
     assert!(
         total <= limits::MAX_CAPABILITIES,
         "{total} > {}",
@@ -364,13 +365,14 @@ fn only_known_capabilities_are_forwarded() {
         "read_only_steps",
         "pr_delivery",
         "preview_teardown",
+        "local_flows",
         "acceptance",
         "file_issue",
         "full_v3",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 15);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 16);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -400,7 +402,7 @@ fn a_step_needs_the_capabilities_its_features_name() {
         step_capabilities, step_lacks, ExactCall, ModelTier, Role, StepExtras, StepFeature,
         StepLack, STEP_CAPABILITY_RULES, STEP_PARAM_KEYED_ACTIONS,
     };
-    assert!(STEP_PARAM_KEYED_ACTIONS.is_empty());
+    assert_eq!(STEP_PARAM_KEYED_ACTIONS, &[("local_flow.run", "flow")]);
     assert_eq!(
         STEP_CAPABILITY_RULES,
         &[
@@ -413,6 +415,14 @@ fn a_step_needs_the_capabilities_its_features_name() {
             (
                 StepFeature::TrackerAction("preview.teardown"),
                 "preview_teardown"
+            ),
+            (
+                StepFeature::TrackerActionParam {
+                    action: "local_flow.run",
+                    param: "flow",
+                    value: "run.worktrees.prepare",
+                },
+                "local_flows"
             ),
         ]
     );
@@ -601,4 +611,58 @@ fn a_param_keyed_rule_holds_back_unknown_values() {
         params: None,
     };
     assert_eq!(lacks(&[other], &[]), None);
+}
+
+/// Tamma engine 19: `local_flows` is negotiable in the header. A
+/// `local_flow.run` call needs the capability of its `params.flow`
+/// (`run.worktrees.prepare`: `local_flows`); a flow the gateway does not
+/// know, a missing `flow` or one that is not a text is held back whatever
+/// the client declares.
+#[test]
+fn engine_19_local_flow_run_needs_the_capability_of_its_flow() {
+    use tamma_brain_protocol::{
+        step_lacks, ExactCall, StepExtras, StepLack, CAPABILITY_LOCAL_FLOWS, KNOWN_CAPABILITIES,
+    };
+    assert_eq!(CAPABILITY_LOCAL_FLOWS, "local_flows");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["local_flows"]).expect("merge");
+    assert_eq!(req.capabilities, Some(vec!["local_flows".to_string()]));
+    let call = |params: Option<serde_json::Value>| ExactCall::TrackerAction {
+        action: "local_flow.run".into(),
+        params: params.map(|p| serde_json::from_value(p).expect("params")),
+    };
+    let none = StepExtras::default();
+    let every: Vec<String> = KNOWN_CAPABILITIES.iter().map(|c| c.to_string()).collect();
+    let prepare = call(Some(serde_json::json!({
+        "flow": "run.worktrees.prepare",
+        "repository": {"fill": "{sample.repository}"}
+    })));
+    assert_eq!(step_lacks(&none, &[prepare.clone()], Some(&every)), None);
+    assert_eq!(
+        step_lacks(
+            &none,
+            &[prepare.clone()],
+            Some(&["pr_delivery".to_string()])
+        ),
+        Some(StepLack::Capability("local_flows"))
+    );
+    assert_eq!(
+        step_lacks(&none, &[prepare], None),
+        Some(StepLack::Capability("local_flows"))
+    );
+    for params in [
+        Some(serde_json::json!({"flow": "sample.flow.later"})),
+        Some(serde_json::json!({"flow": 7})),
+        Some(serde_json::json!({"flow": {"fill": "{sample.flow}"}})),
+        Some(serde_json::json!({"repository": {"fill": "{sample.repository}"}})),
+        None,
+    ] {
+        assert_eq!(
+            step_lacks(&none, &[call(params.clone())], Some(&every)),
+            Some(StepLack::UnknownParam {
+                action: "local_flow.run"
+            }),
+            "{params:?}"
+        );
+    }
 }

@@ -105,7 +105,9 @@ All are `POST` with a JSON body.
   checks capabilities only at start, so the gateway holds back a step that needs a capability
   this request does not declare (`STEP_CAPABILITY_RULES`: `read_only: true` needs
   `read_only_steps`; a `merge_pull_request` or `forge.pr.checks.wait` call needs
-  `pr_delivery`; a `preview.teardown` call needs `preview_teardown`) with `422 client_update_required`. Nothing is lost: the answer is kept,
+  `pr_delivery`; a `preview.teardown` call needs `preview_teardown`; a `local_flow.run` call
+  needs the capability of its `params.flow`, `local_flows` for `run.worktrees.prepare`, and
+  one with another, a missing or a non-text `flow` is held back from every client) with `422 client_update_required`. Nothing is lost: the answer is kept,
   and the same request with the capability gets the same bytes within the replay window
   (15 minutes). These calls have no `capabilities` body field; only the header counts.
   `/v1/workflows/active` carries no step, so it lists every run as before.
@@ -271,9 +273,9 @@ so a client that sends none of them works as before.
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
   not know it may drop them.
-- **Desktop's full capability set** (14 of the 16): `optional_max_turns`, `reads_stages`,
+- **Desktop's full capability set** (15 of the 16): `optional_max_turns`, `reads_stages`,
   `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls`,
-  `release_publish`, `read_only_steps`, `pr_delivery` and `preview_teardown`, which it may also send in
+  `release_publish`, `read_only_steps`, `pr_delivery`, `preview_teardown` and `local_flows`, which it may also send in
   `x-tamma-client-capabilities`, and the body-only
   `acceptance` and `file_issue`. Keep this list and the test
   `desktops_full_capability_set_fits_max_capabilities`

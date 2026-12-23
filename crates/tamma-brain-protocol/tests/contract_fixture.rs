@@ -1858,3 +1858,44 @@ fn engine_18_calls_round_trip() {
         round_trips::<StartRunRequest>(cap, start);
     }
 }
+
+/// Tamma engine 19: `local_flow.run` with a literal `flow` (and a filled
+/// `repository`, or none) round-trips unchanged, as do its receipts and a
+/// start's `local_flows`.
+#[test]
+fn engine_19_local_flow_run_round_trips() {
+    use tamma_brain_protocol::{StartRunRequest, StepReceipt, CAPABILITY_LOCAL_FLOWS};
+    let f = fixture();
+    let steps: Vec<&Value> = items(&f, "steps")
+        .iter()
+        .filter(|s| s["exact_calls"][0]["action"] == "local_flow.run")
+        .collect();
+    assert_eq!(steps.len(), 2);
+    for s in &steps {
+        assert_eq!(
+            s["exact_calls"][0]["params"]["flow"],
+            "run.worktrees.prepare"
+        );
+        round_trips::<InternalStep>("local_flow.run step", s);
+    }
+    assert!(steps
+        .iter()
+        .any(|s| s["exact_calls"][0]["params"]["repository"]["fill"].is_string()));
+    let receipts: Vec<&Value> = items(&f, "receipts")
+        .iter()
+        .filter(|r| r["action_key"] == "local_flow.run")
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    for r in receipts {
+        round_trips::<StepReceipt>("local_flow.run receipt", r);
+    }
+    let start = items(&f, "start_requests")
+        .iter()
+        .find(|s| {
+            s["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == CAPABILITY_LOCAL_FLOWS))
+        })
+        .expect("a start with local_flows");
+    round_trips::<StartRunRequest>("start with local_flows", start);
+}
