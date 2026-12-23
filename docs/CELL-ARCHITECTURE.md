@@ -669,17 +669,18 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   both ways, unchanged by value (key order is not kept). To the cell: on a start's `issue`,
   a next-step's `receipt`, and `evaluate`'s `issue` and `receipt`, as raw JSON of any shape,
   never refused. The cell's reader normalises it, so only the size is capped: serialized, at
-  most `MAX_CLIENT_ASSUMPTIONS_BYTES` (32 KiB). A longer list loses items from the end, and
-  a non-list, or a first item, over the cap drops the field. Only counts and sizes are
-  logged. To the client: on an `await_human` body (at the level of
-  the wait, **never inside a question object**: Desktop 0.1.70 refuses any key there but `id`,
+  most `MAX_CLIENT_ASSUMPTIONS_BYTES` (32 KiB). A longer list first loses the items whose
+  `keeps_existing` is exactly `true`, then the others, each last first, and ends with one
+  item saying how many were left out (`keeps_existing: false`, so the person is asked), all
+  within the cap. A non-list over the cap is dropped. Only counts and sizes are logged.
+  To the client: on an `await_human` body (at the level of the wait, **never inside a question object**: Desktop 0.1.70 refuses any key there but `id`,
   `text` and `options`), its replay and `/v1/workflows/active`, and on a `complete` body.
   Items are `Assumption` (`description`, `about`, `chose`, `keeps_existing`, `why`, `ask_id`,
   `changes`, and unknown keys kept as they are), bounded by `assumptions_bounded`, the cell's
-  `DesktopAssumptions` caps (16 items, `about` 120 characters, other texts 300) plus 8 unknown
-  keys of 2 KiB together. A cell list over them is `502 CELL.UPSTREAM_ERROR`, as an
-  oversized question is. Never logged; not in the run token;
-  absent, every body is byte for byte as before. The cell's child results carry their lists
+  `DesktopAssumptions` caps (16 items, `about` 120 characters, other texts 300). A cell list
+  over them is `502 CELL.UPSTREAM_ERROR`, as an oversized question is. Unknown keys never
+  are: past 8 keys or 2 KiB together the surplus is dropped (`Assumption::trim_extra`).
+  Never logged; not in the run token; absent, every body is byte for byte as before. The cell's child results carry their lists
   inside the cell; the gateway forwards only verified child instance ids at fan-in, as before.
   The author of each answer and requested change is the cell's reading of `respond`'s
   `answered_by`, which the gateway forwards as sent.

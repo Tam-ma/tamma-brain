@@ -192,16 +192,19 @@ pub mod limits {
     pub const MAX_ASSUMPTION_ABOUT_CHARS: usize = 120;
     pub const MAX_ASSUMPTION_TEXT_CHARS: usize = 300;
     /// Keys of one assumption that the gateway does not know, and their
-    /// size serialized. They pass on unchanged within these.
+    /// size serialized. They pass on unchanged within these; past them the
+    /// surplus is dropped ([`Assumption::trim_extra`]), never refused.
     pub const MAX_ASSUMPTION_EXTRA_KEYS: usize = 8;
     pub const MAX_ASSUMPTION_EXTRA_BYTES: usize = 2 * 1024;
     /// A client's `assumptions` (on an issue or a receipt), serialized: the
     /// most the gateway passes on (32 KiB). A full list at the cell's caps
     /// is 16 × (120 + 5 × 300) = 25,920 characters of text, about 28 KB
-    /// with its keys when the text is ASCII, so it fits. A longer one loses
-    /// items from the end until it fits (text in other scripts takes more
-    /// bytes a character); a single item or a non-list over it drops the
-    /// field. Never a refusal: the cell keeps 16 items and cuts each text.
+    /// with its keys when the text is ASCII, so it fits. A longer list
+    /// first loses the items whose `keeps_existing` is exactly `true`, last
+    /// first, then the others, last first, and ends with one item saying how
+    /// many were left out (`keeps_existing: false`), all within the cap. A
+    /// non-list over it is dropped. Never a refusal: the cell keeps 16 items
+    /// and cuts each text.
     pub const MAX_CLIENT_ASSUMPTIONS_BYTES: usize = 32 * 1024;
 }
 
@@ -2860,8 +2863,9 @@ impl WaitQuestion {
 /// issue, the receipt, the wait or the `complete` body: **never inside a
 /// question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The
 /// gateway reads it typed only from the cell (a wait, `/active`, a
-/// `complete` body), and passes each item on unchanged, keys it does not
-/// know included, within [`Assumption::is_bounded`]. From the client it
+/// `complete` body), and passes each item on unchanged within
+/// [`Assumption::is_bounded`], keys it does not know included as far as
+/// [`Assumption::trim_extra`] keeps them. From the client it
 /// passes the field on raw ([`IssueContext::assumptions`]). The text is work
 /// content: never logged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2891,11 +2895,26 @@ pub struct Assumption {
 }
 
 impl Assumption {
+    /// Drop keys this gateway does not know, last first, until at most
+    /// [`limits::MAX_ASSUMPTION_EXTRA_KEYS`] are left, of at most
+    /// [`limits::MAX_ASSUMPTION_EXTRA_BYTES`] together. A newer cell's keys
+    /// never make an item invalid.
+    pub fn trim_extra(&mut self) {
+        let fits = |e: &BTreeMap<String, serde_json::Value>| {
+            e.len() <= limits::MAX_ASSUMPTION_EXTRA_KEYS
+                && (e.is_empty()
+                    || serde_json::to_vec(e)
+                        .is_ok_and(|v| v.len() <= limits::MAX_ASSUMPTION_EXTRA_BYTES))
+        };
+        while !fits(&self.extra) {
+            self.extra.pop_last();
+        }
+    }
+
     /// Within the cell's caps: `about` at most
-    /// [`limits::MAX_ASSUMPTION_ABOUT_CHARS`], every other text at most
-    /// [`limits::MAX_ASSUMPTION_TEXT_CHARS`], and at most
-    /// [`limits::MAX_ASSUMPTION_EXTRA_KEYS`] other keys of at most
-    /// [`limits::MAX_ASSUMPTION_EXTRA_BYTES`] together.
+    /// [`limits::MAX_ASSUMPTION_ABOUT_CHARS`] and every other text at most
+    /// [`limits::MAX_ASSUMPTION_TEXT_CHARS`]. Keys it does not know never
+    /// count against it ([`Assumption::trim_extra`] bounds them).
     pub fn is_bounded(&self) -> bool {
         let fits =
             |t: &Option<String>, max: usize| t.as_ref().map_or(true, |t| t.chars().count() <= max);
@@ -2910,11 +2929,16 @@ impl Assumption {
             ]
             .into_iter()
             .all(|t| fits(t, text))
-            && self.extra.len() <= limits::MAX_ASSUMPTION_EXTRA_KEYS
-            && (self.extra.is_empty()
-                || serde_json::to_vec(&self.extra)
-                    .is_ok_and(|v| v.len() <= limits::MAX_ASSUMPTION_EXTRA_BYTES))
     }
+}
+
+/// A cell's list with each item's unknown keys trimmed
+/// ([`Assumption::trim_extra`]).
+pub fn trim_assumption_extras(list: Option<Vec<Assumption>>) -> Option<Vec<Assumption>> {
+    list.map(|mut l| {
+        l.iter_mut().for_each(Assumption::trim_extra);
+        l
+    })
 }
 
 /// Whether an `assumptions` list is within bounds: at most

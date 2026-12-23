@@ -2,9 +2,11 @@
 //! stated a preference. From the client (a start's or an evaluate's
 //! `issue`, a step's or an evaluate's receipt) it reaches the cell as sent,
 //! whatever its shape: the cell normalises it and never refuses over it, so
-//! neither does the gateway. Only a list over the size cap is trimmed from
-//! the end. From the cell (a wait, `/active`, a `complete` body) it is read
-//! typed and within the cell's caps, else the cell's fault (`502`). It sits
+//! neither does the gateway. Only a list over the size cap is trimmed, the
+//! items that keep existing behaviour first, and ends with a note of how
+//! many were left out. From the cell (a wait, `/active`, a `complete` body)
+//! it is read typed and within the cell's caps, else the cell's fault
+//! (`502`); keys it does not know are trimmed to a bound, never refused. It sits
 //! on the issue, the receipt, the wait and the body, never inside a question
 //! object. Without the field the wire is as before. "Unchanged" is by
 //! value: key order is not kept. And the client capability `marked_answers`
@@ -159,67 +161,146 @@ async fn a_clients_odd_shapes_reach_the_cell_unchanged() {
     }
 }
 
-/// A made-up item of about `bytes` bytes.
-fn big(n: usize, bytes: usize) -> Value {
-    json!({"description": format!("Made-up choice {n}."), "why": "w".repeat(bytes)})
+/// A made-up item of about `bytes` bytes, with `keeps_existing` as given
+/// (left out when `None`).
+fn big(n: usize, bytes: usize, keeps: Option<Value>) -> Value {
+    let mut i = json!({"description": format!("Made-up choice {n}."), "why": "w".repeat(bytes)});
+    if let Some(k) = keeps {
+        i["keeps_existing"] = k;
+    }
+    i
 }
 
 fn size(v: &Value) -> usize {
     serde_json::to_vec(v).expect("json").len()
 }
 
-/// The list as it reached the cell is the longest prefix of `sent` within
-/// the cap.
-fn assert_trimmed(got: &Value, sent: &[Value]) {
-    let got = got.as_array().expect("still a list");
-    assert!(!got.is_empty() && got.len() < sent.len(), "{}", got.len());
-    assert_eq!(got[..], sent[..got.len()]);
-    assert!(size(&Value::Array(got.clone())) <= MAX_CLIENT_ASSUMPTIONS_BYTES);
-    let one_more = Value::Array(sent[..=got.len()].to_vec());
-    assert!(size(&one_more) > MAX_CLIENT_ASSUMPTIONS_BYTES);
+fn note(n: usize) -> Value {
+    json!({
+        "description": format!("{n} more assumptions were left out because the list was too long."),
+        "keeps_existing": false,
+    })
 }
 
-/// Over the size cap a list loses items from the end until it fits; a
-/// first item or a non-list over it drops the field. Never a refusal.
+/// What the gateway sends for `sent` over the cap: the items whose
+/// `keeps_existing` is exactly `true` go first, last first, then the others,
+/// last first, until what is left and the closing note fit.
+fn expected_trim(sent: &[Value]) -> Value {
+    let keeps = |i: &Value| i.get("keeps_existing") == Some(&json!(true));
+    let order: Vec<usize> = (0..sent.len())
+        .rev()
+        .filter(|&i| keeps(&sent[i]))
+        .chain((0..sent.len()).rev().filter(|&i| !keeps(&sent[i])))
+        .collect();
+    for k in 1..=order.len() {
+        let mut out: Vec<Value> = (0..sent.len())
+            .filter(|i| !order[..k].contains(i))
+            .map(|i| sent[i].clone())
+            .collect();
+        out.push(note(k));
+        let out = Value::Array(out);
+        if size(&out) <= MAX_CLIENT_ASSUMPTIONS_BYTES {
+            return out;
+        }
+    }
+    panic!("the note alone always fits")
+}
+
+/// Over the size cap a list first loses the items that keep existing
+/// behaviour (`keeps_existing` exactly `true`), then the others, each last
+/// first, and ends with a note of how many were left out, within the cap.
+/// A non-list over it is dropped. Never a refusal.
 #[tokio::test]
 async fn a_clients_list_over_the_size_cap_is_trimmed_not_refused() {
     let t = topology(&["d-1"], &["s-1"]).await;
     let owner = t.h.client("tenant-at", "seat-at").await;
-    let items: Vec<Value> = (0..16).map(|n| big(n, 3000)).collect();
-    assert!(size(&Value::Array(items.clone())) > MAX_CLIENT_ASSUMPTIONS_BYTES);
-
-    let mut i = issue();
-    i["assumptions"] = Value::Array(items.clone());
-    let r = start_with_issue(&owner, i).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
-    assert_trimmed(&hit.body["issue"]["assumptions"], &items);
-
-    let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
-    let mut r = receipt(&["plan"]);
-    r["assumptions"] = Value::Array(items.clone());
-    let resp = owner
-        .next(&cur.run_token, cur.step_seq, &cur.stage, r)
-        .await;
-    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
-    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("next");
-    assert_trimmed(&hit.body["receipt"]["assumptions"], &items);
-
-    for dropped in [
-        json!([big(0, MAX_CLIENT_ASSUMPTIONS_BYTES), big(1, 10)]),
-        json!("n".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES + 1)),
-    ] {
+    // Half keep existing behaviour; the rest say otherwise, or say it in a
+    // shape the cell reads as "may change it".
+    let mixed: Vec<Value> = (0..16)
+        .map(|n| {
+            let k = match (n % 2, n / 2 % 4) {
+                (0, _) => Some(json!(true)),
+                (_, 0) => Some(json!(false)),
+                (_, 1) => Some(json!("yes")),
+                (_, 2) => Some(json!(1)),
+                _ => None,
+            };
+            big(n, 3000, k)
+        })
+        .collect();
+    // Few keep existing behaviour: those go, then the others from the end.
+    let few: Vec<Value> = (0..16)
+        .map(|n| big(n, 3000, (n == 3 || n == 9).then_some(json!(true))))
+        .collect();
+    for sent in [mixed.clone(), few] {
+        assert!(size(&Value::Array(sent.clone())) > MAX_CLIENT_ASSUMPTIONS_BYTES);
+        let want = expected_trim(&sent);
         let mut i = issue();
-        i["assumptions"] = dropped;
+        i["assumptions"] = Value::Array(sent.clone());
         let r = start_with_issue(&owner, i).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+        let got = &hit.body["issue"]["assumptions"];
+        assert_eq!(*got, want);
+        assert!(size(got) <= MAX_CLIENT_ASSUMPTIONS_BYTES);
+        let got = got.as_array().expect("a list");
+        let left_out = sent.len() - (got.len() - 1);
+        assert!(left_out > 0);
+        assert_eq!(got.last(), Some(&note(left_out)));
+
+        let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+        let mut r = receipt(&["plan"]);
+        r["assumptions"] = Value::Array(sent.clone());
+        let resp = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+        let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("next");
+        assert_eq!(hit.body["receipt"]["assumptions"], want);
+    }
+
+    // `mixed`: only items that keep existing behaviour were left out, the
+    // last of them first.
+    let kept: Vec<String> = expected_trim(&mixed)
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|i| i["description"].as_str().expect("description").to_owned())
+        .collect();
+    for n in (1..16).step_by(2) {
         assert!(
-            hit.body["issue"].get("assumptions").is_none(),
-            "{}",
-            hit.body["issue"]
+            kept.contains(&format!("Made-up choice {n}.")),
+            "{n} may change behaviour: kept"
         );
     }
+    assert!(
+        kept.contains(&"Made-up choice 0.".to_owned()),
+        "the first to keep stays longest"
+    );
+    assert!(
+        !kept.contains(&"Made-up choice 14.".to_owned()),
+        "the last to keep goes first"
+    );
+
+    // A first item alone over the cap goes with the rest; a non-list over
+    // it is dropped.
+    let mut i = issue();
+    i["assumptions"] = json!([big(0, MAX_CLIENT_ASSUMPTIONS_BYTES, None), big(1, 10, None)]);
+    let r = start_with_issue(&owner, i).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert_eq!(hit.body["issue"]["assumptions"], json!([note(2)]));
+
+    let mut i = issue();
+    i["assumptions"] = json!("n".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES + 1));
+    let r = start_with_issue(&owner, i).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    assert!(
+        hit.body["issue"].get("assumptions").is_none(),
+        "{}",
+        hit.body["issue"]
+    );
 }
 
 /// An evaluate's `issue` and `receipt` carry the field to the cell as sent;
@@ -397,6 +478,74 @@ async fn a_cells_wait_list_over_the_caps_is_the_cells_fault() {
     assert!(
         !raw.contains("round corner"),
         "the text is not echoed: {raw}"
+    );
+}
+
+/// Keys a newer cell adds to an item never make it the cell's fault: many
+/// or large ones are trimmed to the bound, and the item reaches the client
+/// with every key the gateway knows.
+#[tokio::test]
+async fn a_cells_unknown_keys_are_trimmed_never_refused() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-ak", "seat-ak").await;
+    let mut many = item(0);
+    for k in 0..20 {
+        many[format!("x_{k:02}")] = json!(k);
+    }
+    let mut large = item(1);
+    large["x_large"] = json!("e".repeat(5000));
+    let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(the_wait(Some(json!([
+        many, large
+    ])))));
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let got = r.body["decision"]["body"]["assumptions"]
+        .as_array()
+        .expect("list")
+        .clone();
+    assert_eq!(got.len(), 2);
+    let known = [
+        "description",
+        "about",
+        "chose",
+        "keeps_existing",
+        "why",
+        "ask_id",
+        "changes",
+    ];
+    for (n, i) in got.iter().enumerate() {
+        let i = i.as_object().expect("item");
+        for k in known {
+            assert_eq!(i[k], item(n)[k], "{k}");
+        }
+        let extra: serde_json::Map<String, Value> = i
+            .iter()
+            .filter(|(k, _)| !known.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert!(extra.len() <= 8, "{extra:?}");
+        assert!(size(&Value::Object(extra)) <= 2048);
+    }
+
+    // On a `complete` body too.
+    let mut many = item(0);
+    for k in 0..20 {
+        many[format!("x_{k:02}")] = json!(k);
+    }
+    let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+    let body: InternalCompleteBody =
+        serde_json::from_value(json!({"stage_id": "done", "assumptions": [many]})).expect("body");
+    t.desktop[0].next_step_with(InternalCellDecision::Complete(Some(body)));
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["decision"]["body"]["assumptions"][0]["description"],
+        item(0)["description"]
     );
 }
 

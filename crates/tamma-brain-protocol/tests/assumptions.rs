@@ -152,16 +152,32 @@ fn bounds_follow_the_cells_caps() {
     wide.about = Some("é".repeat(limits::MAX_ASSUMPTION_ABOUT_CHARS));
     assert!(wide.is_bounded());
 
+    // Unknown keys never make an item invalid: past their bound they are
+    // trimmed, last first.
     let mut many = ok.clone();
     for k in 0..=limits::MAX_ASSUMPTION_EXTRA_KEYS {
         many.extra.insert(format!("x_{k}"), json!(k));
     }
-    assert!(!many.is_bounded());
-    let mut big = ok;
-    big.extra = [(
-        "x".to_string(),
+    assert!(many.is_bounded());
+    many.trim_extra();
+    assert_eq!(many.extra.len(), limits::MAX_ASSUMPTION_EXTRA_KEYS);
+    assert!(!many
+        .extra
+        .contains_key(&format!("x_{}", limits::MAX_ASSUMPTION_EXTRA_KEYS)));
+    let mut big = ok.clone();
+    big.extra.insert(
+        "x_y".to_string(),
         json!("y".repeat(limits::MAX_ASSUMPTION_EXTRA_BYTES)),
-    )]
-    .into();
-    assert!(!big.is_bounded());
+    );
+    assert!(big.is_bounded());
+    big.trim_extra();
+    assert!(!big.extra.contains_key("x_y"));
+    assert!(
+        big.extra.contains_key("x_later"),
+        "the keys within the bound stay"
+    );
+    // Within the bound nothing is trimmed.
+    let mut same = ok.clone();
+    same.trim_extra();
+    assert_eq!(same, ok);
 }

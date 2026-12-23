@@ -337,17 +337,21 @@ refuses either. The reader keeps 16 items, preferring those that change behaviou
 description, drops a field of the wrong type, and takes a non-list as none. The gateway
 checks only the size: serialized, the field may be at most 32 KiB, which a full list at the
 cell's caps fits (16 × (120 + 5 × 300) characters, about 28 KB with its keys when the text
-is ASCII). A longer list loses items from the end until it fits. A non-list over the cap,
-or a list whose first item alone is over it, is dropped. The gateway logs only the counts
-and sizes, never the text.
+is ASCII). A longer list first loses the items whose `keeps_existing` is exactly `true`,
+last first, then the others, last first. It then ends with one more item,
+`{"description": "<N> more assumptions were left out because the list was too long.",
+"keeps_existing": false}`, so the person is asked. The whole list, with that item, fits the
+cap. A non-list over the cap is dropped (the cell takes a non-list as none). The gateway logs
+only the counts and sizes, never the text.
 
 **From the cell, typed and bounded.** On a wait, `/v1/workflows/active` and a `complete` body
 the gateway reads each item typed. The cell always sends `description` and `keeps_existing`,
 and every key is optional for the gateway. Keys the gateway does not know pass on unchanged.
-The cell's limits apply: at most 16 items; `about` at most 120 characters;
-`description`, `chose`, `why`, `ask_id` and `changes` at most 300 each; and at most 8 other
-keys, 2 KiB together. A cell list over them, or with a known key of the wrong type, is the
-cell's fault (`502`). A correct cell never sends one.
+The cell's limits apply: at most 16 items; `about` at most 120 characters; and
+`description`, `chose`, `why`, `ask_id` and `changes` at most 300 each. A cell list over
+them, or with a known key of the wrong type, is the cell's fault (`502`). A correct cell never
+sends one. Unknown keys never are: past 8 keys or 2 KiB together the surplus is dropped,
+last first, so a newer cell does not break an older gateway.
 
 "Unchanged" means unchanged by value: the order of an object's keys is not kept. The text is
 work content: the gateway never logs it, and it is not kept in the run token. Without the

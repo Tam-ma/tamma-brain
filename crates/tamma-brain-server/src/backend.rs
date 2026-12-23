@@ -46,16 +46,16 @@ use tamma_brain_protocol::{
         answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
         is_closed_vocabulary_workflow, needs_run_context,
     },
-    ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, Assumption, AwaitHumanDirective,
-    CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
-    EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
-    NextStepRequest, NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest,
-    ResumeState, RunContext, RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn,
-    WaitOption, WaitQuestion, WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse,
-    WorkflowTier, CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES,
-    MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
-    PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
+    trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
+    Assumption, AwaitHumanDirective, CellPool, ChildRunState, ChildState, Decision,
+    DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall, Finding,
+    HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
+    OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
+    RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
+    WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier, CELL_ERROR_CLIENT_UPDATE_REQUIRED,
+    MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
@@ -936,9 +936,12 @@ fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
 /// A client's `assumptions` (Tamma engine 20) to pass to the cell: as sent,
 /// whatever its shape, since the cell normalises it (#862) and never
 /// refuses over it. Never a refusal here either. Only its size is capped
-/// ([`L::MAX_CLIENT_ASSUMPTIONS_BYTES`]): a longer list loses items from the
-/// end until it fits, and a non-list or a first item over the cap drops the
-/// field. Only counts and sizes are logged, never the text.
+/// ([`L::MAX_CLIENT_ASSUMPTIONS_BYTES`]). A list over the cap first loses
+/// the items whose `keeps_existing` is exactly `true`, last first, then the
+/// others, last first, and ends with one item saying how many were left out
+/// (`keeps_existing: false`, so the person is asked), all within the cap. A
+/// non-list over the cap is dropped: the cell takes a non-list as none.
+/// Only counts and sizes are logged, never the text.
 fn client_assumptions(
     v: Option<&serde_json::Value>,
     on: &'static str,
@@ -950,25 +953,71 @@ fn client_assumptions(
     if sent_bytes <= cap {
         return Some(v.clone());
     }
-    let items = v.as_array().map_or(&[][..], Vec::as_slice);
-    // `[a,b,c]`: the brackets, each item and a comma between two.
+    let Some(items) = v.as_array() else {
+        tracing::warn!(
+            on,
+            sent_bytes,
+            cap,
+            "client assumptions over the size cap, not a list: dropped"
+        );
+        return None;
+    };
+    let keeps =
+        |i: &serde_json::Value| i.get("keeps_existing") == Some(&serde_json::Value::Bool(true));
     let sizes: Vec<usize> = items.iter().map(size).collect();
-    let mut kept = items.len();
-    let mut kept_bytes = sent_bytes;
-    while kept > 0 && kept_bytes > cap {
-        kept -= 1;
-        kept_bytes = kept_bytes.saturating_sub(sizes[kept] + usize::from(kept > 0));
+    // `[a,b,c]`: the brackets, each item and a comma between two, with the
+    // closing note when anything was left out.
+    let fits = |body: usize, kept: usize, left_out: usize| {
+        let (n, note) = if left_out > 0 {
+            (kept + 1, size(&left_out_note(left_out)))
+        } else {
+            (kept, 0)
+        };
+        body.saturating_add(2 + note + n.saturating_sub(1)) <= cap
+    };
+    let order = (0..items.len())
+        .rev()
+        .filter(|&i| keeps(&items[i]))
+        .chain((0..items.len()).rev().filter(|&i| !keeps(&items[i])));
+    let mut kept = vec![true; items.len()];
+    let mut body = sizes.iter().fold(0usize, |a, b| a.saturating_add(*b));
+    let mut left_out = 0;
+    for i in order {
+        if fits(body, items.len() - left_out, left_out) {
+            break;
+        }
+        kept[i] = false;
+        body = body.saturating_sub(sizes[i]);
+        left_out += 1;
     }
+    let mut out: Vec<serde_json::Value> = items
+        .iter()
+        .zip(&kept)
+        .filter(|(_, k)| **k)
+        .map(|(i, _)| i.clone())
+        .collect();
+    out.push(left_out_note(left_out));
+    let out = serde_json::Value::Array(out);
     tracing::warn!(
         on,
         sent_items = items.len(),
-        kept_items = kept,
+        kept_items = items.len() - left_out,
         sent_bytes,
-        kept_bytes = if kept > 0 { kept_bytes } else { 0 },
+        kept_bytes = size(&out),
         cap,
         "client assumptions over the size cap"
     );
-    (kept > 0).then(|| serde_json::Value::Array(items[..kept].to_vec()))
+    Some(out)
+}
+
+/// The item that ends a client's list trimmed to the size cap: how many
+/// were left out, as a choice that may change behaviour, so the person is
+/// asked.
+fn left_out_note(n: usize) -> serde_json::Value {
+    serde_json::json!({
+        "description": format!("{n} more assumptions were left out because the list was too long."),
+        "keeps_existing": false,
+    })
 }
 
 fn valid_wait(w: &InternalAwaitHuman) -> bool {
@@ -1096,7 +1145,7 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
         return Err(upstream("cell returned an invalid complete body"));
     }
     Ok(CompleteParts {
-        assumptions: b.assumptions,
+        assumptions: trim_assumption_extras(b.assumptions),
         stage_id: b.stage_id,
         document: complete_doc(b.document)?,
         assumed: b.assumed,
@@ -1317,7 +1366,7 @@ fn public_run(
             let assumed = w.assumed.filter(|a| *a);
             let assumption_reason = assumed.and(w.assumption_reason);
             Some(ActiveWait {
-                assumptions: w.assumptions,
+                assumptions: trim_assumption_extras(w.assumptions),
                 wait_id: w.wait_id,
                 stage_id: w.stage_id,
                 kind: w.kind,
@@ -2764,7 +2813,7 @@ impl ElsaCellBackend {
                 let assumed = wait.assumed.filter(|a| *a);
                 let assumption_reason = assumed.and(wait.assumption_reason);
                 let directive = AwaitHumanDirective {
-                    assumptions: wait.assumptions,
+                    assumptions: trim_assumption_extras(wait.assumptions),
                     questions: wait_questions(wait.questions),
                     wait_id: wait.wait_id,
                     step_seq: next.step_seq,
