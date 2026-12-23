@@ -17098,8 +17098,6 @@ async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
     }
 }
 
-#[path = "elsa_cells/long_wait.rs"]
-
 /// A start from a client with `caps` in the header (a Desktop sends its
 /// start capabilities there too).
 async fn start_with(owner: &Client<'_>, workflow: &str, caps: &str) -> Resp {
@@ -17466,5 +17464,7 @@ async fn every_answer_the_gateway_writes_reads_back() {
     assert_eq!(child["read_only"], true);
 }
 
+#[path = "elsa_cells/gate_parity.rs"]
 mod gate_parity;
+#[path = "elsa_cells/long_wait.rs"]
 mod long_wait;

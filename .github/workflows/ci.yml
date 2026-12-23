@@ -87,9 +87,10 @@ jobs:
           git worktree add -q --detach "$base" "$GATE_PARITY_BASE"
           d=crates/tamma-brain-server/tests/elsa_cells
           cp "$d/gate_parity.rs" "$d/gate_parity.steps.json" "$base/$d/"
-          sed -i 's/^mod long_wait;$/mod gate_parity;\nmod long_wait;/' \
-            "$base/crates/tamma-brain-server/tests/elsa_cells.rs"
-          grep -q '^mod gate_parity;$' "$base/crates/tamma-brain-server/tests/elsa_cells.rs"
+          # The base exactly as it is, plus the parity module at the end.
+          printf '\n#[path = "elsa_cells/gate_parity.rs"]\nmod gate_parity;\n' \
+            >> "$base/crates/tamma-brain-server/tests/elsa_cells.rs"
+          git -C "$base" status --short
           cd "$base"
           GATE_PARITY_WRITE="$RUNNER_TEMP/base.json" \
             cargo test -p tamma-brain-server --test elsa_cells gate_parity -- --ignored
