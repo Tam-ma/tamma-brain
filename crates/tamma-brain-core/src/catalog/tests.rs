@@ -425,6 +425,7 @@ mod routing {
                         run_context: None,
                         workflow_id: "w".into(),
                         issue: IssueContext {
+                            assumptions: None,
                             title: "Fix the login timeout bug".into(),
                             summary: "Users are logged out after a minute.".into(),
                             labels: vec![],

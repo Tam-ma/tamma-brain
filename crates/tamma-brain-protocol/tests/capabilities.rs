@@ -9,6 +9,7 @@ fn request(capabilities: Option<Vec<String>>) -> StartRunRequest {
     StartRunRequest {
         workflow_id: "w".into(),
         issue: IssueContext {
+            assumptions: None,
             title: "t".into(),
             summary: String::new(),
             labels: vec![],
@@ -344,7 +345,7 @@ fn desktops_full_capability_set_fits_max_capabilities() {
 }
 
 /// The gateway forwards to a cell only the capabilities it knows: the
-/// header ones, `acceptance`, `file_issue` and `full_v3`. Any other token,
+/// header ones (engine 20's `marked_answers` among them), `acceptance`, `file_issue` and `full_v3`. Any other token,
 /// from the body or the header, is left out, so a newer client is treated
 /// as if it had not declared it, and a cell newer than the gateway never
 /// starts a flow whose fields the gateway would drop. Kept in the client's
@@ -366,13 +367,14 @@ fn only_known_capabilities_are_forwarded() {
         "pr_delivery",
         "preview_teardown",
         "local_flows",
+        "marked_answers",
         "acceptance",
         "file_issue",
         "full_v3",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 16);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 17);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -742,5 +744,29 @@ fn sixty_four_capabilities_pass_and_sixty_five_are_refused() {
             [format!("{CAPABILITY_READS_STAGES},{CAPABILITY_OPTIONAL_MAX_TURNS}").as_str()]
         ),
         Err("too many capabilities")
+    );
+}
+
+/// Engine 20 (#861): `marked_answers` is accepted in the body and the
+/// header and forwarded. The cell reads it at start only, so it is not one
+/// of the capabilities a run keeps in its token.
+#[test]
+fn marked_answers_is_negotiable_and_not_sealed() {
+    use tamma_brain_protocol::{
+        check_capabilities, known_capabilities, CAPABILITY_MARKED_ANSWERS, SEALED_STEP_CAPABILITIES,
+    };
+    assert_eq!(CAPABILITY_MARKED_ANSWERS, "marked_answers");
+    assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_MARKED_ANSWERS));
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["optional_max_turns, marked_answers"]).expect("merge");
+    assert_eq!(
+        known_capabilities(req.capabilities.as_deref()),
+        Some(vec!["optional_max_turns".into(), "marked_answers".into()])
+    );
+    let body = request(Some(vec!["marked_answers".into()]));
+    check_capabilities(&body).expect("body");
+    assert_eq!(
+        known_capabilities(body.capabilities.as_deref()),
+        Some(vec!["marked_answers".into()])
     );
 }

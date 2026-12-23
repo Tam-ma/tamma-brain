@@ -783,6 +783,7 @@ impl<S: SeatStorage> SeatService<S> {
         let mut probe = StartRunRequest {
             workflow_id: String::new(),
             issue: IssueContext {
+                assumptions: None,
                 title: String::new(),
                 summary: String::new(),
                 labels: Vec::new(),
@@ -1143,6 +1144,7 @@ impl<S: SeatStorage> SeatService<S> {
         Ok(LiteResponse::json(
             200,
             &RunEventsResponse {
+                history_incomplete: false,
                 run_context: None,
                 protocol_version: claims.protocol_version().into(),
                 events: self.store.events_after(&run_id, body.after_seq),

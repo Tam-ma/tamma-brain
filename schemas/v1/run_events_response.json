@@ -15,6 +15,10 @@
         "$ref": "#/definitions/RunEvent"
       }
     },
+    "history_incomplete": {
+      "description": "Tamma engine 20 (#869): the cell could not read the run's earlier events, so `events` is not its whole history. Until the cell replaces the unreadable list, `events` is empty; once it has, the new list starts with a `run.history_incomplete` event. Sent with an empty list too. Left out when false: absent means the history is complete.",
+      "type": "boolean"
+    },
     "protocol_version": {
       "type": "string"
     },

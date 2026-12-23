@@ -662,6 +662,45 @@ on `params.flow` (`STEP_PARAM_KEYED_ACTIONS`): a flow no row names, a missing `f
 that is not a text is held back from every client, since the gateway cannot say what it
 needs.
 
+**Assumptions and marked answers (Tamma engine 20).** Two additions, neither engine-gated in
+the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does not read):
+
+* `assumptions` (#862), what Tamma chose where nobody stated a preference, passes on
+  both ways, unchanged by value (key order is not kept). To the cell: on a start's `issue`,
+  a next-step's `receipt`, and `evaluate`'s `issue` and `receipt`, as raw JSON of any shape,
+  never refused. The cell's reader normalises it, so only the size is capped: serialized, at
+  most `MAX_CLIENT_ASSUMPTIONS_BYTES` (96 KiB, in bytes, so the cell's character caps fit in
+  any script). A longer list first loses each item too large to fit even alone with the
+  closing note, then the items whose `keeps_existing` is exactly `true`, then the others,
+  each last first, and ends with one item saying how many were left out
+  (`about: "assumptions left out"`, `keeps_existing: false`, so the person is asked), all
+  within the cap. A non-list over the cap is dropped. Only counts and sizes are logged.
+  To the client: on an `await_human` body (at the level of the wait, **never inside a question object**: Desktop 0.1.70 refuses any key there but `id`,
+  `text` and `options`), its replay and `/v1/workflows/active`, and on a `complete` body.
+  Items are `Assumption` (`description`, `about`, `chose`, `keeps_existing`, `why`, `ask_id`,
+  `changes`, and unknown keys kept as they are), bounded by `assumptions_bounded`, the cell's
+  `DesktopAssumptions` caps (16 items, `about` 120 characters, other texts 300). A cell list
+  over them is `502 CELL.UPSTREAM_ERROR`, as an oversized question is. Unknown keys never
+  are: past 8 keys or 2 KiB together the surplus is dropped, last first in key order
+  (`Assumption::trim_extra`).
+  Never logged; not in the run token; absent, every body is byte for byte as before. The cell's child results carry their lists
+  inside the cell; the gateway forwards only verified child instance ids at fan-in, as before.
+  The author of each answer and requested change is the cell's reading of `respond`'s
+  `answered_by`, which the gateway forwards as sent.
+* A run's history that cannot be read (#869): the cell's `events` answers are `200` with
+  `history_incomplete: true` (left out when false). Until the cell replaces the unreadable
+  list, `events` is empty; then the new list starts with a `run.history_incomplete` event.
+  The gateway passes the flag and the events on unchanged, on v2 and v1, with an empty list
+  too. A cell from before #869 answers such a read with `500 events_unreadable`; like any
+  status the gateway has no mapping for, the client gets `502 CELL.UPSTREAM_ERROR`, and only
+  the status and size are logged.
+* The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
+  may be picked with `answered_by: auto`, and `abort` only by the person. The cell enforces
+  it from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it.
+  It is known and header-negotiable, so it reaches the cell on a start and on the
+  catalog. The cell reads it at start only, so it is not one of `SEALED_STEP_CAPABILITIES`:
+  no token bit, no up-front refusal.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than

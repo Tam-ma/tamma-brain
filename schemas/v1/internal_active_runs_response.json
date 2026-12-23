@@ -16,6 +16,59 @@
     }
   },
   "definitions": {
+    "Assumption": {
+      "description": "One thing Tamma chose where nobody stated a preference (Tamma engine 20, #862). Never one of the person's answers. It travels at the level of the issue, the receipt, the wait or the `complete` body: **never inside a question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The gateway reads it typed only from the cell (a wait, `/active`, a `complete` body), and passes each item on unchanged within [`Assumption::is_bounded`], keys it does not know included as far as [`Assumption::trim_extra`] keeps them. From the client it passes the field on raw ([`IssueContext::assumptions`]). The text is work content: never logged.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ask_id": {
+          "description": "The question it stands in for, when one was asked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changes": {
+          "description": "The existing behaviour it changes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chose": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "One plain sentence saying what was chosen. The cell always sends it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keeps_existing": {
+          "description": "False, or left out: the choice changes, or may change, behaviour the project already has. The cell always sends it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "why": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
     "CheckSource": {
       "type": "string",
       "enum": [
@@ -771,6 +824,16 @@
             "null"
           ]
         },
+        "assumptions": {
+          "description": "Tamma engine 20: what Tamma chose where nobody stated a preference ([`Assumption`]). Passed on unchanged; left out when absent.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Assumption"
+          }
+        },
         "binds": {
           "description": "The locked hash this approval is for (Tamma #800).",
           "anyOf": [
@@ -1124,6 +1187,16 @@
         "assumed": {
           "default": false,
           "type": "boolean"
+        },
+        "assumptions": {
+          "description": "Tamma engine 20: what Tamma chose where nobody stated a preference ([`Assumption`]). Passed on unchanged; left out when absent.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/Assumption"
+          }
         },
         "coding": {
           "description": "`desktop-coding`: the coding result.",

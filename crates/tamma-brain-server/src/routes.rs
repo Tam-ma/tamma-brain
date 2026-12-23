@@ -578,6 +578,7 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     let mut probe = StartRunRequest {
         workflow_id: String::new(),
         issue: tamma_brain_protocol::IssueContext {
+            assumptions: None,
             title: String::new(),
             summary: String::new(),
             labels: Vec::new(),
@@ -643,6 +644,7 @@ async fn workflow_catalog(
     let mut probe = StartRunRequest {
         workflow_id: String::new(),
         issue: tamma_brain_protocol::IssueContext {
+            assumptions: None,
             title: String::new(),
             summary: String::new(),
             labels: Vec::new(),

@@ -80,10 +80,10 @@ All are `POST` with a JSON body.
 |---|---|
 | `/v1/devices/register` (or `/v1/lite/devices/register`) | `{device_id, public_key, label?}` → `201 {device_id, key_thumbprint, registered_at_ms}`. The proof must be signed by the key being registered. |
 | `/v1/devices/revoke` | `{device_id}` → `{revoked}`. The router sends it to both engines. |
-| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
+| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?, assumptions?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
-| `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}]}` |
+| `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
 | `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
@@ -145,12 +145,13 @@ All are `POST` with a JSON body.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
   `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds
-  only `assumed` and `next_workflow_id`.
+  only `assumed` and `next_workflow_id`. Any run that assumed something (Elsa engine 20) adds
+  `assumptions` (see [Assumptions](#assumptions-and-marked-answers-tamma-engine-20)).
 - `escalate`.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
-- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer is judged by what it does: it may not approve, decline, fall back, end a run, or reset or go past a limit the run has spent. It may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `use_fallback`, nor a review escalation's `approve` (`reason_code: review_approval_unknown`). Nor may it pick `retry` on a `retries_exhausted` wait (it resets the retry count) or a `loop_budget_exhausted` one (it lowers the loop count), `repair` on a `done_checks_failed` wait or `reverify` on a `change_unverified` one (each a round past `max_loops`). Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. Nor may it send the run round past `max_loops` or try a stage again past `max_retries`. Lite reads the choice's route as it would take it, through a retry's `on_exhausted` fallback and a fan-out's `on_depth_limit`. Once the run has used the loops its flow allows, any choice whose route goes back to the same or an earlier stage is refused the same way, whatever its id. That covers a review escalation's `request_changes`, and a question's `answer`, `skip` or `needs-human` where the flow sends them back. A choice whose route tries the stage again (such as `request_changes` on a review whose `on_fail` is `retry`) adds to the stage's retry count, and once that count has reached `max_retries` it is refused too. Nor may `auto` end the run by a choice's route, as it may not `abort`: a route that halts, or an escalation that ends the run (on Lite an answer's escalation is always a new wait, which `auto` may give). Nor may it finish the work with known open findings: a route to `complete` from a `review_approval_unknown`, `done_checks_failed` or `change_unverified` wait. A route to `complete` from any other wait stays automatic. `auto` may pick any other option of any wait: `retry` and `resume` on a wait not raised because a limit is spent (such as `blocked`), and, within those budgets, a review escalation's `request_changes` and a question's `answer`, `skip` or `needs-human`. A refused answer changes nothing: no decision is recorded, no count moves, and the run stays at the wait. The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them. An automatic `retry` or `resume` at a `blocked`, `review_approval_unknown` or other escalation adds to the stage's retry count, as a failed attempt does, and gets an attempt only while the count is below the stage's `max_retries`. Otherwise Lite answers with the person's `retries_exhausted` wait instead of the attempt (on a deliver stage with a fallback it also offers `use_fallback`). The run waits there and does not end. The count can already be past `max_retries` when a stage with no non-terminal fallback has retried failed attempts, and then `auto` gets no attempt at all. A failure after `auto` spent the budget follows the stage's `on_exhausted`: its `goto` fallback if it has one, else the same wait. An automatic attempt counts like any other: the brief's attempt number goes up and `orc_decide` moves the model one tier up. A fan-out stage allows no retries, so an automatic `retry` there always goes to the person. The same answer from a person (`answered_by: user`, or left out) gives a fresh attempt and resets the count.
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, assumptions?, expires_at_ms}`. `assumptions` (Elsa engine 20) sits on the wait, never inside a question object. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, an explicit `answered_by: auto` answer is judged by what it does: it may not approve, decline, fall back, end a run, or reset or go past a limit the run has spent. It may not pick `abort` on any wait, nor answer an action approval (`kind: action_approval`) either way (`approve` or `deny`), nor pick `use_fallback`, nor a review escalation's `approve` (`reason_code: review_approval_unknown`). Nor may it pick `retry` on a `retries_exhausted` wait (it resets the retry count) or a `loop_budget_exhausted` one (it lowers the loop count), `repair` on a `done_checks_failed` wait or `reverify` on a `change_unverified` one (each a round past `max_loops`). Lite refuses each with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. This is a safety floor for every Lite run and pack, whatever the engine. Nor may it send the run round past `max_loops` or try a stage again past `max_retries`. Lite reads the choice's route as it would take it, through a retry's `on_exhausted` fallback and a fan-out's `on_depth_limit`. Once the run has used the loops its flow allows, any choice whose route goes back to the same or an earlier stage is refused the same way, whatever its id. That covers a review escalation's `request_changes`, and a question's `answer`, `skip` or `needs-human` where the flow sends them back. A choice whose route tries the stage again (such as `request_changes` on a review whose `on_fail` is `retry`) adds to the stage's retry count, and once that count has reached `max_retries` it is refused too. Nor may `auto` end the run by a choice's route, as it may not `abort`: a route that halts, or an escalation that ends the run (on Lite an answer's escalation is always a new wait, which `auto` may give). Nor may it finish the work with known open findings: a route to `complete` from a `review_approval_unknown`, `done_checks_failed` or `change_unverified` wait. A route to `complete` from any other wait stays automatic. `auto` may pick any other option of any wait: `retry` and `resume` on a wait not raised because a limit is spent (such as `blocked`), and, within those budgets, a review escalation's `request_changes` and a question's `answer`, `skip` or `needs-human`. A refused answer changes nothing: no decision is recorded, no count moves, and the run stays at the wait. The same answers with `answered_by: user`, or with `answered_by` left out, are taken, as the cells take them. An automatic `retry` or `resume` at a `blocked`, `review_approval_unknown` or other escalation adds to the stage's retry count, as a failed attempt does, and gets an attempt only while the count is below the stage's `max_retries`. Otherwise Lite answers with the person's `retries_exhausted` wait instead of the attempt (on a deliver stage with a fallback it also offers `use_fallback`). The run waits there and does not end. The count can already be past `max_retries` when a stage with no non-terminal fallback has retried failed attempts, and then `auto` gets no attempt at all. A failure after `auto` spent the budget follows the stage's `on_exhausted`: its `goto` fallback if it has one, else the same wait. An automatic attempt counts like any other: the brief's attempt number goes up and `orc_decide` moves the model one tier up. A fan-out stage allows no retries, so an automatic `retry` there always goes to the person. The same answer from a person (`answered_by: user`, or left out) gives a fresh attempt and resets the count.
 
 ## Pause and resume (protocol v2)
 
@@ -194,6 +195,17 @@ All are `POST` with a JSON body.
    a resume with its token is stale (`409`). The cells still answer such a resume with
    `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
+   **Incomplete history (Tamma engine 20, #869).** When the cell cannot read a run's saved
+   events, `events` answers `200` with `"history_incomplete": true`. Until the cell has
+   replaced the unreadable list, `events` is empty: read the flag, not the empty list, and
+   don't take it as "nothing happened yet". Once the cell has set the list aside and gone on
+   in a new one, the new list starts with an event of kind `run.history_incomplete`, and its
+   `seq` goes on from the last event that can still be seen. Show the person that earlier
+   events are missing; the run itself goes on. The gateway passes the flag and the events on
+   unchanged, on v2 and v1, with an empty list too. Without the flag (the usual case) the
+   history is complete, and the answer is as before. A cell from before #869 answers such a
+   read with `500 events_unreadable`. The client then gets `502 CELL.UPSTREAM_ERROR`, the
+   gateway's answer to an upstream error. Ask again later; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,
@@ -316,6 +328,67 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
   `{stage_id, id, status}` and the document hashes. Evidence travels to the cell in receipts
   but never comes back: the gateway drops any `evidence` from the result.
 
+## Assumptions and marked answers (Tamma engine 20)
+
+**`assumptions`** (Tamma #862) is what Tamma chose where nobody stated a preference. It is
+never one of the person's answers. The Full gateway passes it on unchanged, in both
+directions, at these places only:
+
+| Where | Direction | Meaning |
+|---|---|---|
+| `start` → `issue.assumptions` | client → cell | What was assumed before this run (from an earlier run's `complete`). |
+| `next-step` → `receipt.assumptions` | client → cell | What this step assumed. |
+| `await_human` body → `assumptions` | cell → client | At the level of the wait, beside `question` and `questions`. **Never inside a question object**, which stays `id`, `text`, `options`. Also on its replay and on the wait of `/v1/workflows/active`. |
+| `complete` body → `assumptions` | cell → client | The run's list, to hand to the next workflow's `issue`. |
+
+`evaluate`'s `issue` and `receipt` carry it to the cell the same way. Each item is
+`{description, about, chose, keeps_existing, why, ask_id?, changes?}`.
+
+**From the client, any shape.** The gateway passes the client's field to the cell as raw JSON,
+as sent, and never refuses a request over it: the cell's reader normalises it and never
+refuses either. The reader keeps 16 items, preferring those that change behaviour, and cuts
+`about` to 120 characters and the other texts to 300 with `…`. It reads a string item as a
+description, drops a field of the wrong type, and takes a non-list as none. The gateway
+checks only the size: serialized, the field may be at most 96 KiB. The cell's caps are in
+characters and this one is in bytes, so a full list at the cell's caps fits in any script
+(16 × (120 + 5 × 300) characters, at most about 78 KB with its keys when every character
+takes three bytes, as CJK does). A longer list first loses any item too large to fit even
+alone with the closing item, then the items whose `keeps_existing` is exactly `true`, last
+first, then the others, last first. It then ends with one more item, `{"about": "assumptions
+left out", "description": "<N> more assumptions were left out because the list was too
+long.", "keeps_existing": false}` (for one: "1 more assumption was left out…"), so the person
+is asked. N counts every item left out. The whole list, with that item, fits the cap. A
+non-list over the cap is dropped (the cell takes a non-list as none). The gateway logs only
+the counts and sizes, never the text. The rules for the whole request body still apply to
+the field as to any other: a key named twice in one object (`duplicate_key`), nesting deeper
+than 64 (`nesting_too_deep`) or a number out of range (`invalid_json`) makes the request a
+`400`.
+
+**From the cell, typed and bounded.** On a wait, `/v1/workflows/active` and a `complete` body
+the gateway reads each item typed. The cell always sends `description` and `keeps_existing`,
+and every key is optional for the gateway. Keys the gateway does not know pass on unchanged.
+The cell's limits apply: at most 16 items; `about` at most 120 characters; and
+`description`, `chose`, `why`, `ask_id` and `changes` at most 300 each. A cell list over
+them, or with a known key of the wrong type, is the cell's fault (`502`). A correct cell never
+sends one. Unknown keys never are: past 8 keys or 2 KiB together the surplus is dropped,
+last first in key order (sorted by name), so a newer cell does not break an older gateway.
+
+"Unchanged" means unchanged by value: the order of an object's keys is not kept. The text is
+work content: the gateway never logs it, and it is not kept in the run token. Without the
+field every body is byte for byte as before. Lite reads the field and drops it.
+
+**Who said it.** Every answer and requested change keeps its author (the person, or the
+Orchestrator). The cell reads the author from `respond`'s `answered_by`, which the gateway
+forwards exactly as sent and never fills in. Send it on every answer.
+
+**`marked_answers`** (Tamma #861) is a client capability: the client lets its own automation,
+or the Orchestrator, pick only an option the wait marks `orchestrator: true`. `abort` is the
+person's, marked or not, and a deadline never widens who may answer. The cell enforces the
+rule from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it. Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
+forwards it to the cell on the start and on the catalog. The cell reads it only at start, so
+the gateway does not keep it in the run token, and next-step and respond need not repeat it
+(sending it there does no harm).
+
 ## Acceptance and review issues (Tamma #732, #737, #739)
 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
@@ -325,8 +398,8 @@ so a client that sends none of them works as before.
   characters). `acceptance` means the client runs the `accept` stage itself.
 - **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
   the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
-  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, `acceptance`, `file_issue`
-  and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
+  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
+  `marked_answers` (header or body), `acceptance`, `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
   not know it may drop them.

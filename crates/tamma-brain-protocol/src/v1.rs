@@ -185,6 +185,30 @@ pub mod limits {
     pub const MAX_PROMPT_TEXT_BYTES: usize = 128 * 1024;
     /// Longest `role` or `action` of a prompt part.
     pub const MAX_PROMPT_NAME_CHARS: usize = 64;
+    /// `assumptions` on one issue, receipt, wait or `complete` body (Tamma
+    /// engine 20), and each item's text lengths: the cell's own caps
+    /// (`DesktopAssumptions.MaxCount`, `MaxAboutChars`, `MaxTextChars`).
+    pub const MAX_ASSUMPTIONS: usize = 16;
+    pub const MAX_ASSUMPTION_ABOUT_CHARS: usize = 120;
+    pub const MAX_ASSUMPTION_TEXT_CHARS: usize = 300;
+    /// Keys of one assumption that the gateway does not know, and their
+    /// size serialized. They pass on unchanged within these; past them the
+    /// surplus is dropped ([`Assumption::trim_extra`]), never refused.
+    pub const MAX_ASSUMPTION_EXTRA_KEYS: usize = 8;
+    pub const MAX_ASSUMPTION_EXTRA_BYTES: usize = 2 * 1024;
+    /// A client's `assumptions` (on an issue or a receipt), serialized: the
+    /// most the gateway passes on (96 KiB, in bytes). The cell's caps are in
+    /// characters: a full list at them is 16 × (120 + 5 × 300) = 25,920
+    /// characters of text, which is at most 77,760 bytes in UTF-8 when each
+    /// character takes three (CJK; Arabic takes two), so with its keys it
+    /// fits, well under the 256 KiB body cap. A longer list first loses
+    /// each item too large to fit even alone with the closing note, then
+    /// the items whose `keeps_existing` is exactly `true`, last first, then
+    /// the others, last first, and ends with one item saying how many were
+    /// left out (`keeps_existing: false`), all within the cap. A non-list
+    /// over it is dropped. Never a refusal: the cell keeps 16 items and cuts
+    /// each text.
+    pub const MAX_CLIENT_ASSUMPTIONS_BYTES: usize = 96 * 1024;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -385,6 +409,13 @@ pub struct IssueContext {
     /// Primary language of the repository, e.g. `rust`, `typescript`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference,
+    /// as the client sent it, whatever its shape: the cell normalises it
+    /// (#862) and never refuses over it, so the gateway passes it on as
+    /// raw JSON and refuses nothing over it. Only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +619,16 @@ pub const CAPABILITY_PREVIEW_TEARDOWN: &str = "preview_teardown";
 /// it (`422 client_update_required`), and its catalog leaves the flow out.
 pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
 
+/// Client capability declaring that the client lets the Orchestrator, or
+/// its own automation, pick only an option the wait marks
+/// `orchestrator: true` (Tamma engine 20, #861): an `answered_by: auto`
+/// answer to any other option, or to `abort`, is the person's, with or
+/// without a deadline. The cell enforces the rule from engine 20
+/// (Tam-ma/tamma#867), reading it at start only; an older cell gets it
+/// forwarded and ignores it. So the gateway forwards it on a start and on
+/// the catalog and does not keep it in the run token.
+pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -619,6 +660,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_PR_DELIVERY,
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
+    CAPABILITY_MARKED_ANSWERS,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -864,6 +906,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_PR_DELIVERY,
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
+    CAPABILITY_MARKED_ANSWERS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -2559,6 +2602,13 @@ pub struct StepReceipt {
     /// flow for each takes, fails that stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<i32>,
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference,
+    /// as the client sent it, whatever its shape: the cell normalises it
+    /// (#862) and never refuses over it, so the gateway passes it on as
+    /// raw JSON and refuses nothing over it. Only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<serde_json::Value>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -2779,6 +2829,10 @@ pub struct AwaitHumanDirective {
     /// left out when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_stays_local: Option<bool>,
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference
+    /// ([`Assumption`]). Passed on unchanged; left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<Vec<Assumption>>,
 }
 
 /// One question of a wait, with its suggested answers.
@@ -2805,6 +2859,99 @@ impl WaitQuestion {
                 .iter()
                 .all(|o| o.chars().count() <= limits::MAX_WAIT_QUESTION_OPTION_CHARS)
     }
+}
+
+/// One thing Tamma chose where nobody stated a preference (Tamma engine 20,
+/// #862). Never one of the person's answers. It travels at the level of the
+/// issue, the receipt, the wait or the `complete` body: **never inside a
+/// question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The
+/// gateway reads it typed only from the cell (a wait, `/active`, a
+/// `complete` body), and passes each item on unchanged within
+/// [`Assumption::is_bounded`], keys it does not know included as far as
+/// [`Assumption::trim_extra`] keeps them. From the client it
+/// passes the field on raw ([`IssueContext::assumptions`]). The text is work
+/// content: never logged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Assumption {
+    /// One plain sentence saying what was chosen. The cell always sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chose: Option<String>,
+    /// False, or left out: the choice changes, or may change, behaviour the
+    /// project already has. The cell always sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_existing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The question it stands in for, when one was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// The existing behaviour it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+    /// Keys this gateway does not know, passed on unchanged.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Assumption {
+    /// Drop keys this gateway does not know, last first in key order (the
+    /// keys are sorted), until at most
+    /// [`limits::MAX_ASSUMPTION_EXTRA_KEYS`] are left, of at most
+    /// [`limits::MAX_ASSUMPTION_EXTRA_BYTES`] together. A newer cell's keys
+    /// never make an item invalid.
+    pub fn trim_extra(&mut self) {
+        let fits = |e: &BTreeMap<String, serde_json::Value>| {
+            e.len() <= limits::MAX_ASSUMPTION_EXTRA_KEYS
+                && (e.is_empty()
+                    || serde_json::to_vec(e)
+                        .is_ok_and(|v| v.len() <= limits::MAX_ASSUMPTION_EXTRA_BYTES))
+        };
+        while !fits(&self.extra) {
+            self.extra.pop_last();
+        }
+    }
+
+    /// Within the cell's caps: `about` at most
+    /// [`limits::MAX_ASSUMPTION_ABOUT_CHARS`] and every other text at most
+    /// [`limits::MAX_ASSUMPTION_TEXT_CHARS`]. Keys it does not know never
+    /// count against it ([`Assumption::trim_extra`] bounds them).
+    pub fn is_bounded(&self) -> bool {
+        let fits =
+            |t: &Option<String>, max: usize| t.as_ref().map_or(true, |t| t.chars().count() <= max);
+        let text = limits::MAX_ASSUMPTION_TEXT_CHARS;
+        fits(&self.about, limits::MAX_ASSUMPTION_ABOUT_CHARS)
+            && [
+                &self.description,
+                &self.chose,
+                &self.why,
+                &self.ask_id,
+                &self.changes,
+            ]
+            .into_iter()
+            .all(|t| fits(t, text))
+    }
+}
+
+/// A cell's list with each item's unknown keys trimmed
+/// ([`Assumption::trim_extra`]).
+pub fn trim_assumption_extras(list: Option<Vec<Assumption>>) -> Option<Vec<Assumption>> {
+    list.map(|mut l| {
+        l.iter_mut().for_each(Assumption::trim_extra);
+        l
+    })
+}
+
+/// Whether an `assumptions` list is within bounds: at most
+/// [`limits::MAX_ASSUMPTIONS`] items, each [`Assumption::is_bounded`].
+/// `None` always is.
+pub fn assumptions_bounded(list: Option<&[Assumption]>) -> bool {
+    list.map_or(true, |l| {
+        l.len() <= limits::MAX_ASSUMPTIONS && l.iter().all(Assumption::is_bounded)
+    })
 }
 
 /// Who answered a paused decision/approval request. The gateway passes it
@@ -2944,6 +3091,13 @@ pub struct RunEventsResponse {
     pub run_id: String,
     pub workflow_version: String,
     pub events: Vec<RunEvent>,
+    /// Tamma engine 20 (#869): the cell could not read the run's earlier
+    /// events, so `events` is not its whole history. Until the cell replaces
+    /// the unreadable list, `events` is empty; once it has, the new list
+    /// starts with a `run.history_incomplete` event. Sent with an empty list
+    /// too. Left out when false: absent means the history is complete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_incomplete: bool,
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
@@ -3014,6 +3168,10 @@ pub struct ActiveWait {
     /// left out when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_stays_local: Option<bool>,
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference
+    /// ([`Assumption`]). Passed on unchanged; left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<Vec<Assumption>>,
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -3171,6 +3329,10 @@ pub struct RunSummary {
     /// statuses, document hashes; never evidence text), as the cell sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference
+    /// ([`Assumption`]). Passed on unchanged; left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumptions: Option<Vec<Assumption>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3599,10 +3761,10 @@ pub mod internal {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        AnsweredBy, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ChildState, DocumentSummary,
-        EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind, IssueContext,
-        ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier, StepReceipt, WaitOption,
-        WaitQuestion,
+        AnsweredBy, Assumption, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ChildState,
+        DocumentSummary, EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind,
+        IssueContext, ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier,
+        StepReceipt, WaitOption, WaitQuestion,
     };
 
     /// Path prefix served by every Elsa cell.
@@ -3925,6 +4087,10 @@ pub mod internal {
         /// left out when not set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub answer_stays_local: Option<bool>,
+        /// Tamma engine 20: what Tamma chose where nobody stated a preference
+        /// ([`Assumption`]). Passed on unchanged; left out when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assumptions: Option<Vec<Assumption>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4046,6 +4212,10 @@ pub mod internal {
         /// run of a catalog flow that completed has one).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub next_flow: Option<super::NextFlow>,
+        /// Tamma engine 20: what Tamma chose where nobody stated a preference
+        /// ([`Assumption`]). Passed on unchanged; left out when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assumptions: Option<Vec<Assumption>>,
     }
 
     /// The caller's unfinished root runs on this cell.

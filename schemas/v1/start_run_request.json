@@ -69,6 +69,9 @@
         "title"
       ],
       "properties": {
+        "assumptions": {
+          "description": "Tamma engine 20: what Tamma chose where nobody stated a preference, as the client sent it, whatever its shape: the cell normalises it (#862) and never refuses over it, so the gateway passes it on as raw JSON and refuses nothing over it. Only its size is capped ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent."
+        },
         "labels": {
           "default": [],
           "type": "array",
