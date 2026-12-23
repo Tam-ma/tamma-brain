@@ -2,7 +2,7 @@
 //! that declares only the capabilities it has always had gets, call by call.
 //!
 //! `real_cell_desktop_clients` (run.sh, on the compose cells, after
-//! real_cell_contract) drives the store's flows as three clients do, each on a
+//! real_cell_contract) drives the store's flows as four clients do, each on a
 //! seat of its own:
 //!
 //! - `a`: Tamma Desktop 0.1.69 exactly (tamma-brain-client `capabilities_for`,
@@ -12,6 +12,10 @@
 //! - `c`: every capability this gateway's main branch knows (the nine it takes
 //!   from the header, and `file_issue`), and none of the four of engines 17 to
 //!   19.
+//! - `d`: tamma-desktop #1099 (d305c7eb), "every start is v2": every start is
+//!   in a run context, with the seven in its body and header (the dev runs and
+//!   requirements with their own lists, as on main). It is never refused a
+//!   listed flow, and drives each to its end.
 //!
 //! A start is sent as Desktop sends it (tamma-brain-client `service.rs`
 //! `run_with_executor`, `client.rs` `post_with_caps`), in one of two shapes:
@@ -77,6 +81,8 @@ struct Variant {
     header: &'static str,
     /// (workflow, capabilities): starts whose body has a list of its own.
     own_lists: &'static [(&'static str, &'static [&'static str])],
+    /// Every start is in a run context (no ordinary start at all).
+    every_start_in_context: bool,
 }
 
 /// The flows a Desktop client starts in a run context only.
@@ -85,7 +91,7 @@ const CONTEXT_FLOWS: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-re
 /// The store's Desktop-only flows (their files name the desktop pool alone).
 const DESKTOP_ONLY_FILES: [&str; 1] = ["local-notes"];
 
-const VARIANTS: [Variant; 3] = [
+const VARIANTS: [Variant; 4] = [
     // Tamma Desktop 0.1.69: protocol.rs `capabilities_for(V2)` and
     // `HEADER_CLIENT_CAPABILITIES`; devruns.rs:77 and requirements.rs:38.
     Variant {
@@ -102,6 +108,7 @@ const VARIANTS: [Variant; 3] = [
             ("desktop-debug", &["file_issue", "optional_max_turns"]),
             ("desktop-requirements", &["optional_max_turns"]),
         ],
+        every_start_in_context: false,
     },
     // tamma-desktop main at f1ff047 (with #1083, Engine 13 stage prompts):
     // protocol.rs `capabilities_for(V2)` and `HEADER_CLIENT_CAPABILITIES`;
@@ -132,6 +139,42 @@ const VARIANTS: [Variant; 3] = [
                 &["optional_max_turns", "reads_stages"],
             ),
         ],
+        every_start_in_context: false,
+    },
+    // tamma-desktop #1099 at d305c7eb ("every start is v2"): every start,
+    // plain ones too, is v2 with a run context and protocol.rs
+    // `START_CAPABILITIES` (the seven) in its body and, joined, in its
+    // header (client.rs `start_run_on`). The dev runs and requirements keep
+    // their own lists, which #1099 does not change (devruns.rs:77,
+    // requirements.rs:38 at d305c7eb). The catalog sends
+    // `HEADER_CLIENT_CAPABILITIES`, as on main.
+    Variant {
+        name: "d (Desktop #1099)",
+        context_caps: &[
+            "file_issue",
+            "optional_max_turns",
+            "reads_stages",
+            "for_each",
+            "calls_and_fill",
+            "seats",
+            "stage_prompts",
+        ],
+        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts",
+        own_lists: &[
+            (
+                "desktop-coding",
+                &["file_issue", "optional_max_turns", "reads_stages"],
+            ),
+            (
+                "desktop-debug",
+                &["file_issue", "optional_max_turns", "reads_stages"],
+            ),
+            (
+                "desktop-requirements",
+                &["optional_max_turns", "reads_stages"],
+            ),
+        ],
+        every_start_in_context: true,
     },
     // Every capability before engine 17.
     Variant {
@@ -155,6 +198,7 @@ const VARIANTS: [Variant; 3] = [
             ("desktop-debug", &["file_issue", "optional_max_turns"]),
             ("desktop-requirements", &["optional_max_turns"]),
         ],
+        every_start_in_context: false,
     },
 ];
 
@@ -1235,8 +1279,9 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
         } else {
             issue()
         };
-        let start = d.start(w, w, first_issue, CONTEXT_FLOWS.contains(&w)).await;
-        if in_catalog && DESKTOP_ONLY_FILES.contains(&w) {
+        let in_context = d.v.every_start_in_context || CONTEXT_FLOWS.contains(&w);
+        let start = d.start(w, w, first_issue, in_context).await;
+        if in_catalog && DESKTOP_ONLY_FILES.contains(&w) && !in_context {
             eprintln!(
                 ">>> Desktop clients: {}: {w} (Desktop-only file flow) started without a run context: HTTP {} {}",
                 d.v.name,
@@ -1301,6 +1346,13 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             // are driven to their ends: a refusal of either is a failure,
             // not an answer both gateways may share.
             assert!(
+                !d.v.every_start_in_context,
+                "{}: {w} is listed but its start in a run context is HTTP {}: {}",
+                d.v.name,
+                start.status.as_u16(),
+                shown(&start.body)
+            );
+            assert!(
                 CODED.contains(&w) && !STORE_CODED.contains(&w),
                 "{}: {w} is listed but its start is HTTP {}: {}",
                 d.v.name,
@@ -1340,7 +1392,14 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             "desktop-debug" => desktop_debug(d, &start).await,
             "desktop-requirements" => desktop_requirements(d, &start).await,
             // Started and taken back: the test does not know their receipts.
+            // A client that declares only these seven is listed none of them
+            // (ship-release needs data_calls and release_publish).
             _ => {
+                assert!(
+                    !d.v.every_start_in_context,
+                    "{}: {w} is listed, and the test cannot drive it to its end",
+                    d.v.name
+                );
                 d.active(w).await;
                 let r = d.cancel(w, &start.body["run_token"]).await;
                 ok(w, &r);
