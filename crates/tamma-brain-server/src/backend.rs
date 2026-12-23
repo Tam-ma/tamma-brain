@@ -886,10 +886,11 @@ const CELL_FLOW_REASONS: [&str; 15] = [
     "no_valid_version",
 ];
 
-/// The `flow_unavailable` reasons a retry will not change: the cell's good
-/// index has no valid version of the flow. The client sees
-/// `WORKFLOW.NOT_AVAILABLE` with no retry-after; every other reason may
-/// pass later and stays `CELL.UNAVAILABLE`.
+/// The `flow_unavailable` reasons of a start that won't pass until the flow
+/// store changes or the cell next checks it: the cell's index has no valid
+/// version of the flow. On a start only, the client sees
+/// `WORKFLOW.NOT_AVAILABLE` with no retry-after; every other reason, and
+/// these on any other call, stay `CELL.UNAVAILABLE`.
 const CELL_FLOW_REASONS_NOT_AVAILABLE: [&str; 2] = ["not_in_store", "no_valid_version"];
 
 fn workflow_not_available() -> CoreError {
@@ -2089,25 +2090,25 @@ impl ElsaCellBackend {
             }
             410 => return Err(CoreError::VersionRetired),
             503 => {
-                let body = read_cell_error_body(&mut resp).await;
-                match body.filter(|b| b.has_code(CELL_ERROR_FLOW_UNAVAILABLE)) {
-                    Some(b) => {
-                        let reason = b.flow_reason();
-                        tracing::warn!(
-                            cell_id = %cell.cell_id,
-                            endpoint = path,
-                            status,
-                            reason,
-                            "elsa cell has no version of the flow"
-                        );
-                        if CELL_FLOW_REASONS_NOT_AVAILABLE.contains(&reason) {
-                            return Err(workflow_not_available());
-                        }
-                    }
-                    None => {
-                        tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
-                    }
+                // Only a start maps a refusal: on a step, an answer or a
+                // cancel the run exists and the call may pass on a retry.
+                let reason = read_cell_error_body(&mut resp)
+                    .await
+                    .filter(|b| b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .map(|b| b.flow_reason());
+                if let Some(reason) = reason
+                    .filter(|r| path == PATH_START && CELL_FLOW_REASONS_NOT_AVAILABLE.contains(r))
+                {
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        endpoint = path,
+                        status,
+                        reason,
+                        "elsa cell has no version of the flow"
+                    );
+                    return Err(workflow_not_available());
                 }
+                tracing::warn!(cell_id = %cell.cell_id, status, reason, "elsa cell unavailable");
                 return Err(unavailable());
             }
             502 | 504 => {

@@ -779,14 +779,17 @@ A `Tamma.ElsaServer` cell **must**:
 
 | Cell outcome | Client sees |
 |---|---|
-| `503 {"error":"flow_unavailable","reason":"not_in_store"\|"no_valid_version"}` (the start of a flow the cell's store has no valid version of) | `409 WORKFLOW.NOT_AVAILABLE`, no `Retry-After` |
-| connect failure / timeout / `502`–`504` (any other `flow_unavailable` reason, a missing or unknown one, `subflow_unavailable` included) | `503 CELL.UNAVAILABLE` + `Retry-After` |
+| `503 {"error":"flow_unavailable","reason":"not_in_store"\|"no_valid_version"}` on a **start** (the cell's store has no valid version of the flow: it won't pass until the flow store changes or the cell next checks it) | `409 WORKFLOW.NOT_AVAILABLE`, no `Retry-After` |
+| connect failure / timeout / `502`–`504` (any other `flow_unavailable` reason, a missing or unknown one, those two reasons on any call but a start, `subflow_unavailable` included) | `503 CELL.UNAVAILABLE` + `Retry-After` |
 | `400` / `404` / `409` / `410` | `400` / `404` / `409` / `410 WORKFLOW.VERSION_RETIRED` |
 | other status, oversized body, contract violation | `502 CELL.UPSTREAM_ERROR` (detail goes to server logs only) |
 
 The `flow_unavailable` reason never reaches the client. The gateway logs it (`warn`) only
 as one of the cell's known reasons (`Tamma.FlowStore.BrainFlowReasons`), or as `other`;
-it reads at most 4 KiB of the cell's error body. A flow that needs a newer engine is the
+it reads at most 4 KiB of the cell's error body (a body over that, or one that does not
+parse, is the plain `503`). A mapped start is logged as "elsa cell has no version of the
+flow"; every other `503` keeps "elsa cell unavailable", with the reason. A mapped start
+is not counted as a cell failure (`tamma_brain_cell_failures_total`). A flow that needs a newer engine is the
 cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`.
 
 ## Gateway HTTP client

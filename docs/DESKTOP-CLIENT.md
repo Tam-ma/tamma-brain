@@ -56,10 +56,12 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   (`docs/FLOWS.md`).
 - **A flow the cell has no version of.** On the full Brain, a `start` the Elsa cell refuses
   because its flow store has no valid version of the flow answers the same `409
-  WORKFLOW.NOT_AVAILABLE` with no `retry_after_ms`. Don't retry it. A start the cell
+  WORKFLOW.NOT_AVAILABLE` with no `retry_after_ms`. It won't pass until the flow store
+  changes or the cell next checks it, so don't retry it in a loop. A start the cell
   refuses for a reason that may pass (its store not read yet, the store unreachable, the
-  cell's own error) is `503 CELL.UNAVAILABLE`: retry after `retry_after_ms`. The cell's
-  reason is never in the answer.
+  cell's own error) is `503 CELL.UNAVAILABLE`: retry after `retry_after_ms`. Later calls
+  of a run (`next-step`, `respond`, `cancel`) that the cell refuses this way are always
+  `503 CELL.UNAVAILABLE`. The cell's reason is never in the answer.
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.
