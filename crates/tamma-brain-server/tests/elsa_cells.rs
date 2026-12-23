@@ -2703,7 +2703,7 @@ fn disabled_flows() -> Vec<String> {
 
 /// Coded roots that only the Desktop pool runs, whatever their file says
 /// (Tamma `DesktopOnlyRoots`).
-const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
+const CODED_DESKTOP_ONLY: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
 /// Coded flows only a fan-out starts (Tamma `ChildWorkflows` that are no root).
 const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
 /// Made-up catalog flows whose ids the cells before Tamma #817 have no entry
@@ -3049,14 +3049,14 @@ async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
 }
 
 /// A v2 start of a listed root as a client declaring `capabilities`: the
-/// Desktop cycle for a made-up `docs` task, `desktop-coding` and `local-notes`
-/// (Desktop-only by its file) with the `run_context` a Desktop-only root
+/// Desktop cycle for a made-up `docs` task, the coded Desktop-only roots and
+/// `local-notes` (Desktop-only by its file) with the `run_context` a Desktop-only root
 /// needs, any other with a plain issue.
 async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp {
     let id = entry["id"].as_str().expect("id");
     let body = match id {
         "desktop-issue-cycle" => made_up_cycle("Catalog check: a listed flow starts", &[]),
-        "desktop-coding" | "local-notes" => json!({
+        "desktop-coding" | "desktop-debug" | "desktop-requirements" | "local-notes" => json!({
             "workflow_id": id,
             "issue": issue(),
             "protocol_version": "v2",

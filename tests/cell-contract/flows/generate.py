@@ -129,6 +129,13 @@ def stage(stage_id, kind="work", role="developer", **extra):
 write(desktop("desktop-issue-cycle", "DesktopCycle", {"isChild": False, "maxSteps": 100}, ["desktop-subtask", "desktop-coding"]))
 write(desktop("desktop-subtask", "DesktopCycle", {"isChild": True, "maxSteps": 100}))
 write(desktop("desktop-coding", "DesktopCoding"))
+# The Desktop dev run and the requirements flow, made up in the shape of Tamma's: coded
+# Desktop-only roots (BrainCellBridgeService DesktopOnlyRoots), so a start needs a run_context
+# and the SaaS pool never runs them, whatever the file's pools; their stages are the cell's
+# (DesktopDebug, DesktopRequirements). A store's cells have no version of a flow without a
+# file and refuse its start (503 flow_unavailable).
+write(desktop("desktop-debug", "DesktopDebug"))
+write(desktop("desktop-requirements", "DesktopRequirements"))
 # Switched off in the index ("enabled": false): a start is 409 WORKFLOW.NOT_AVAILABLE.
 write(catalog("research", 2, {"stages": [stage("draft")]}))
 # Engine 9: calls after the model's turn (exact_calls, after_calls), then a receipt with `calls`.
