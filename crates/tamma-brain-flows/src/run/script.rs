@@ -293,7 +293,13 @@ mod tests {
             for o in stage_outcomes(s.kind) {
                 let want = match o {
                     outcome::EXHAUSTED => continue,
-                    outcome::REVISE if s.on_revise.is_none() => outcome::FAIL,
+                    // A deliver stage follows on_revise only on engine 7.
+                    outcome::REVISE
+                        if s.on_revise.is_none()
+                            || (s.kind == StageKind::Deliver && !s.revises_delivery) =>
+                    {
+                        outcome::FAIL
+                    }
                     o => o,
                 };
                 assert!(applies(s, o));

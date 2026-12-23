@@ -381,8 +381,14 @@ mod routing {
             s[k] = v.clone();
         }
         stages.insert(0, s);
+        // This engine, so every route the catalog lists is followed.
+        let requires = json!({
+            "engine": format!(">={}", crate::catalog::ENGINE_VERSION),
+            "gateway": format!(">={}", crate::requires::GATEWAY_VERSION),
+        });
         json!({"pack_id": "t", "version": "1.0.0", "workflows": [{
             "workflow_id": "w", "version": "1.0.0", "title": "w", "entry": "s", "min_protocol": 2,
+            "requires": requires,
             "limits": {"max_total_steps": 0, "max_loops": 2, "run_ttl_ms": 0, "step_ttl_ms": 60000},
             "gates": gates(), "stages": stages}]})
         .to_string()

@@ -384,6 +384,7 @@ impl<'a> Inference<'a> {
                 "done_checks_failed" => vec![outcome::CHECKS_FAILED],
                 "retries_exhausted" => vec![outcome::EXHAUSTED],
                 "revision_requested" => vec![outcome::REVISE],
+                "change_unverified" => vec![outcome::REVISE],
                 "stage_failed" => vec![outcome::FAIL],
                 "stage_passed" => vec![outcome::PASS],
                 "blocked" => vec![outcome::BLOCKED],
@@ -437,7 +438,12 @@ fn outcomes_to(wf: &CompiledWorkflow, i: u16, goes: impl Fn(Target) -> bool) -> 
     let checks = checks_failed_target(wf, i).filter(|_| deliver);
     [
         (outcome::PASS, Some(stage.on_pass)),
-        (outcome::REVISE, stage.on_revise.filter(|_| !deliver)),
+        (
+            outcome::REVISE,
+            stage
+                .on_revise
+                .filter(|_| !deliver || stage.revises_delivery),
+        ),
         (outcome::FAIL, Some(stage.on_fail)),
         (outcome::DENIED, deliver.then_some(stage.on_denied)),
         (outcome::CHECKS_FAILED, checks),

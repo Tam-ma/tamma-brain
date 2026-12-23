@@ -30,7 +30,12 @@ pub const CATALOG_FORMAT: u32 = 1;
 /// stage kind, a call, a route, a template variable or an event shape is added
 /// or changed. Every feature in [`ENGINE_FEATURES`] names the version that
 /// introduced it.
-pub const ENGINE_VERSION: u32 = 6;
+pub const ENGINE_VERSION: u32 = 7;
+
+/// Engine that follows a deliver stage's `on_revise` for a `needs_revision`
+/// receipt (feature `route:deliver.on_revise`). A playbook declaring an older
+/// engine keeps such a receipt a failed attempt, even with `on_revise` set.
+pub const DELIVER_REVISE_ENGINE: u32 = 7;
 
 /// Oldest engine version the catalog describes.
 pub const ENGINE_BASELINE: u32 = 1;
@@ -193,6 +198,11 @@ fn stage_kind_info(k: StageKind) -> (&'static str, &'static str, Vec<OutcomeRout
             vec![
                 via(PASS, "on_pass", "The action ran (outcome done)."),
                 via(FAIL, "on_fail", "The step failed."),
+                via(
+                    REVISE,
+                    "on_revise",
+                    "Engine 7: the action was not taken because the change must be checked again (receipt needs_revision, e.g. notes git_action.unverified_change when the change is no longer verified). Followed only when on_revise is set and the playbook declares requires.engine >=7; otherwise it counts as fail. A route back counts as a loop: while the run's loop count is below limits.max_loops it goes there and through the stages that follow, else the run asks the person (change_unverified).",
+                ),
                 fixed(
                     BLOCKED,
                     "escalate",
@@ -325,7 +335,7 @@ pub const LIMITS: &[(&str, bool, &str)] = &[
     (
         "max_loops",
         true,
-        "Repair rounds after a deliver stage's done checks fail; 0 allows none.",
+        "Repair rounds after a deliver stage's done checks fail, and (engine 7) rounds back from a deliver stage's on_revise; 0 allows none.",
     ),
     (
         "run_ttl_ms",
@@ -411,7 +421,8 @@ fn call_info(type_id: &str) -> (&'static str, bool, &'static str) {
 
 /// The engine version that introduced each feature a pack can use. Feature
 /// keys: `stage_kind:<id>`, `target:<id>`, `call:<type>`,
-/// `delivery_action:<key>`, `template_var:<name>`, `field:<Type>.<field>`.
+/// `delivery_action:<key>`, `template_var:<name>`, `field:<Type>.<field>`,
+/// `route:<stage kind>.<field>` (a route a stage kind newly follows).
 pub fn engine_features() -> Vec<(String, u32)> {
     let mut f: Vec<(String, u32)> = Vec::new();
     for k in STAGE_KINDS {
@@ -436,6 +447,8 @@ pub fn engine_features() -> Vec<(String, u32)> {
     for field in ["flow_id", "flow_version", "pack_version"] {
         f.push((format!("event_field:{field}"), 2));
     }
+    // Routing a field already had, newly followed for a stage kind.
+    f.push(("route:deliver.on_revise".to_string(), DELIVER_REVISE_ENGINE));
     for (ty, field, ver) in FIELD_VERSIONS {
         f.push((format!("field:{ty}.{field}"), *ver));
     }

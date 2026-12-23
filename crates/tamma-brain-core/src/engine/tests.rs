@@ -3952,3 +3952,6 @@ fn a_resume_at_a_wait_shows_the_same_wait() {
         "send"
     );
 }
+
+// Engine 7: a deliver stage that sends an unverified change back (on_revise).
+mod deliver_revise;

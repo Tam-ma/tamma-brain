@@ -111,6 +111,19 @@ Lite is the free tier. It serves the packs of its flow store
     `done_checks_failed`, options repair / use_fallback / abort). Which checks failed
     never leaves the Desktop; it adds them to the repair turn and to the question it
     shows the person.
+  * `needs_revision` (engine 7; Desktop sends it with `notes`
+    `git_action.unverified_change` when the change is no longer verified, e.g. its
+    checkout was deleted or changed across a restart) follows the stage's `on_revise`
+    when the stage has one and the playbook declares `requires.engine` `>=7`. The run
+    then goes through the flow's own stages from there (typically verify, sync, review,
+    accept) and delivers again. Any approval the person gave a deliver stage of the run
+    is dropped first, so the next delivery asks again. A round back counts as a loop:
+    once the loop count reaches `max_loops` the person gets an `await_human` wait
+    (reason `change_unverified`, options reverify / use_fallback / abort; reverify gives
+    one more round through `on_revise`). On protocol v1, which never runs deliver
+    stages, the same escalation would end the run `escalated`. Without `on_revise`, or
+    on an older engine, `needs_revision` stays a failed attempt (retried, then
+    `retries_exhausted`).
 * **Waits and resume** use the same `POST /v1/workflows/respond` contract as Elsa
   cells: `wait_id` + `choice` (+ `answer`, `answered_by`) for a pending wait, or
   `resume_state` (`suspended` / `interrupted`) for a run the client stopped. On Lite,

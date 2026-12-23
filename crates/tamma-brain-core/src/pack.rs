@@ -393,6 +393,11 @@ pub struct CompiledStage {
     pub reads_stages: Vec<String>,
     /// The stage's prompt, by name (engine 6).
     pub prompt: Option<StagePromptDef>,
+    /// Deliver only (engine 7): a `needs_revision` receipt follows `on_revise`.
+    /// Set when the stage has `on_revise` and its workflow declares
+    /// `requires.engine` 7 or later; otherwise such a receipt is a failed
+    /// attempt, as before.
+    pub revises_delivery: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -605,6 +610,12 @@ fn compile_workflow(
     if wf.requires.as_ref().is_some_and(|r| r.parse().is_none()) {
         return Err("requires must be {\"engine\": \">=N\", \"gateway\": \">=X.Y.Z\"}".into());
     }
+    // The engine the playbook declares: what its stages may rely on.
+    let declared_engine = wf
+        .requires
+        .as_ref()
+        .and_then(RequiresDef::parse)
+        .map_or(0, |(e, _)| e);
     if wf.stages.len() < F::MIN_STAGES || wf.stages.len() > F::MAX_STAGES {
         return Err(format!(
             "workflow must have {}..={} stages",
@@ -891,6 +902,9 @@ fn compile_workflow(
             on_denied,
             reads_stages: s.reads_stages.clone(),
             prompt: s.prompt.clone(),
+            revises_delivery: s.kind == StageKind::Deliver
+                && s.on_revise.is_some()
+                && declared_engine >= crate::catalog::DELIVER_REVISE_ENGINE,
         });
     }
 
