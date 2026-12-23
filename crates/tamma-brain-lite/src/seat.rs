@@ -981,14 +981,22 @@ impl<S: SeatStorage> SeatService<S> {
             step_seq,
             op: Op::Respond,
         };
+        // A resume at an open wait (the Desktop after a restart) is a read:
+        // the engine shows the same wait again and nothing moves. It is never
+        // cached, so the person's answer at this step is not taken for "a
+        // different response". The high-water check below still applies: a
+        // resume of a wait that was already answered is stale.
+        let reshow = body.resume_state.is_some() && claims.is_awaiting_human();
         let mut wait_conflict = false;
-        match self.idem.lookup(&key, &fp, now) {
-            IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
-            IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
-            IdemOutcome::Conflict => {
-                wait_conflict = true;
+        if !reshow {
+            match self.idem.lookup(&key, &fp, now) {
+                IdemOutcome::Hit(b) => return Ok(LiteResponse::replay(b.to_vec())),
+                IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
+                IdemOutcome::Conflict => {
+                    wait_conflict = true;
+                }
+                IdemOutcome::Miss => {}
             }
-            IdemOutcome::Miss => {}
         }
         // Anything that was not a cached replay must still pass the token expiry check.
         tamma_brain_core::engine::Engine::check_resume_expiry(&claims, now, RETENTION_MS)?;
@@ -1017,7 +1025,7 @@ impl<S: SeatStorage> SeatService<S> {
         let from = packs.engine.stage_id_of(&claims);
         let flow = run_events::FlowRef::of(&claims);
         let wait_id = claims.pending_wait.as_ref().map(|w| w.wait_id.clone());
-        let advanced = match packs.engine.respond(claims, &body, now) {
+        let mut advanced = match packs.engine.respond(claims, &body, now) {
             Ok(a) => a,
             Err(e) => {
                 if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
@@ -1026,6 +1034,12 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(e);
             }
         };
+        if reshow {
+            // The same wait, under the client's own token: no step, no
+            // cache entry and no event (the wait was recorded when it opened).
+            advanced.response.run_token = body.run_token.clone();
+            return Ok(LiteResponse::json_bytes(200, encode(&advanced.response)?));
+        }
         self.pin_children(&run_id, &advanced, now)?;
         let out = encode(&advanced.response)?;
         let shared: Arc<[u8]> = Arc::from(out.clone());

@@ -119,6 +119,12 @@ All are `POST` with a JSON body.
    each child where it is now). If the run moved on without it (another device answered
    the step, or the run ended on its own), it is `409` with no token: ask again with the
    newest token you hold, or read the run's `events`.
+   On Lite, a resume of a run stopped at a wait (the Desktop after a restart) gives back
+   that same wait: the same `await_human` with the same `wait_id`, `step_seq`, question and
+   options, and the token you sent. It takes no step, is never cached and records no event,
+   so the person's answer with that token still continues the run. Once the wait is answered,
+   a resume with its token is stale (`409`). The cells still answer such a resume with
+   `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    `events` returns none, so keep the current token. Repeating one of those three calls,
