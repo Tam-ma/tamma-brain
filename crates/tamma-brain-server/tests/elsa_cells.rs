@@ -2767,7 +2767,9 @@ async fn catalog_declaring(c: &Client<'_>, capabilities: &str, extra: &[(&str, &
 /// pass: protocol v2, `tier: "full"`, sorted by id, each id once and one of
 /// the store's, and `unavailable_reason` (the neutral text) exactly on the
 /// entries listed unavailable. Each entry is printed (id, availability,
-/// `delivers_changes`, version): the catalog holds nothing else of a flow.
+/// `delivers_changes`, version): the catalog holds nothing else of a flow. A
+/// catalog flow's `delivers_changes` must be what its files say
+/// (reaches_outside).
 fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
     assert_eq!(r.status, StatusCode::OK, "{what}: {}", shown(&r.body));
     assert_eq!(r.body["protocol_version"], "v2", "{}", shown(&r.body));
@@ -2808,6 +2810,15 @@ fn catalog_entries(what: &str, r: &Resp) -> Vec<Value> {
             ">>> Catalog check: {what}: {id} available={} delivers_changes={} version={}",
             w["available"], w["delivers_changes"], w["workflow_version"]
         );
+        // A catalog flow's `delivers_changes` is what its files say.
+        if store_spec_of(id).is_some() {
+            assert_eq!(
+                w["delivers_changes"],
+                reaches_outside(id),
+                "{what}: {id}'s delivers_changes is not what its files say: {}",
+                shown(w)
+            );
+        }
     }
     workflows
 }
@@ -3222,26 +3233,44 @@ async fn data_call_cases(c: &Client<'_>) {
 /// The call that publishes a release (Tamma #840).
 const RELEASE_PUBLISH_KEY: &str = "git.release.publish";
 
-/// The call keys of the made-up flows whose entry in Tamma's activity catalog
-/// has `changes_something: true` (`tracker.issue.create`, Tamma #815;
-/// `git.release.publish`, Tamma #840). A key the store's flows use that is in
-/// neither list fails the test, so that a new one is looked up.
-const CALLS_THAT_CHANGE: [&str; 2] = ["tracker.issue.create", RELEASE_PUBLISH_KEY];
-const CALLS_THAT_CHANGE_NOTHING: [&str; 0] = [];
+/// Whether a call of the made-up flows changes something: its entry's
+/// `changes_something` in Tamma's activity catalog at f64987a
+/// (flows/brain/catalog/activity-catalog.json), by type and key. A
+/// `verify_gate` has no key and changes nothing (Tamma `CatalogCalls.Verify`).
+/// A call the store's flows use that is not listed here fails the test, so
+/// that a new one is looked up rather than guessed (the cell counts a key it
+/// does not know as one that changes something).
+fn call_changes(id: &str, call: &Value) -> bool {
+    match (
+        call["type"].as_str().unwrap_or_default(),
+        call["key"].as_str().unwrap_or_default(),
+    ) {
+        ("verify_gate", _) => false,
+        ("git_action", "commit") => true,
+        ("tracker_action", "tracker.issue.create" | RELEASE_PUBLISH_KEY) => true,
+        _ => panic!(
+            "{id}: look up the call {call} in Tamma's activity catalog (changes_something) and add it here"
+        ),
+    }
+}
 
 /// The tools a step may have without reaching outside the run's worktree.
 const WORKTREE_TOOLS: [&str; 5] = ["read", "grep", "glob", "edit", "write"];
 
-/// A flow's `delivers_changes`, from the store's files, by the rule of Tamma's
-/// flows/brain/README.md (the workflow catalog): true when a stage of the
-/// flow, or of a flow it starts, can change something outside the run's own
-/// worktree: a call with `changes_something`, or (not on a gate) an
-/// `action_key`, a `human_approval_action`, the proof `action_done`, or a
-/// tool other than WORKTREE_TOOLS (Tamma `CatalogFlowPolicy.ReachesOutside`). Not to be confused with a call's own
-/// `delivers` in the activity catalog, which says the call delivers the
-/// run's code (a push, a pull request, a merge): `git.release.publish`
-/// changes something and delivers nothing, and its flow still has
-/// `delivers_changes: true`, because publishing reaches outside the worktree.
+/// A catalog flow's `delivers_changes`, from the store's files, by the rule of
+/// Tamma's flows/brain/README.md (the workflow catalog) and
+/// `CatalogFlowPolicy.ReachesOutside`: true when a stage of the flow, or of a
+/// flow it starts, can change something outside the run's own worktree: one
+/// of its calls changes something (call_changes), or, on a stage that is not
+/// a gate, an `action_key`, a `human_approval_action`, the proof
+/// `action_done`, or a tool other than WORKTREE_TOOLS. A stage's calls are
+/// its `call`, or when it has none its `after` (Tamma `CallsOf`), gate or not.
+///
+/// Not to be confused with a call's own `delivers` in the activity catalog,
+/// which says the call delivers the run's code (a push, a pull request, a
+/// merge). The flow's `delivers_changes` says it reaches outside the
+/// worktree: `git.release.publish` delivers nothing, and its flow still has
+/// `delivers_changes: true`.
 fn reaches_outside(id: &str) -> bool {
     let spec = store_spec(id);
     spec["stages"]
@@ -3249,22 +3278,13 @@ fn reaches_outside(id: &str) -> bool {
         .expect("stages")
         .iter()
         .any(|stage| {
-            let calls = stage["call"]
-                .is_object()
-                .then(|| stage["call"].clone())
-                .into_iter()
-                .chain(stage["after"].as_array().cloned().unwrap_or_default());
-            let call_changes = calls.into_iter().any(|call| {
-                let key = call["key"].as_str().unwrap_or_default();
-                if CALLS_THAT_CHANGE.contains(&key) {
-                    true
-                } else if CALLS_THAT_CHANGE_NOTHING.contains(&key) {
-                    false
-                } else {
-                    panic!("{id}: look up whether the call {call} changes something")
-                }
-            });
-            // A gate's own approval, proof and tools stay in the run.
+            let calls: Vec<Value> = if stage["call"].is_object() {
+                vec![stage["call"].clone()]
+            } else {
+                stage["after"].as_array().cloned().unwrap_or_default()
+            };
+            let calls_change = calls.iter().any(|call| call_changes(id, call));
+            // A gate only asks: its own approval, proof and tools stay in the run.
             let outside = stage["kind"] != "gate"
                 && (stage.get("action_key").is_some()
                     || stage.get("human_approval_action").is_some()
@@ -3274,7 +3294,7 @@ fn reaches_outside(id: &str) -> bool {
                             .iter()
                             .any(|t| !WORKTREE_TOOLS.contains(&t.as_str().expect("tool")))
                     }));
-            call_changes
+            calls_change
                 || outside
                 || stage["sub_flow"]["workflow_id"]
                     .as_str()
@@ -3293,16 +3313,78 @@ fn stages_calling(id: &str, key: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The stage of the store flow `id` that calls `git.release.publish`, by its
+/// file: its stage id, its `reads_stages`, and the call as it must reach the
+/// client (`{"type", "action", "params"}`). The file gives the stage retries,
+/// so that `max_retries` 0 on the wire is the call's own rule.
+fn release_stage_of(id: &str) -> (String, Value, Value) {
+    let stages = stages_calling(id, RELEASE_PUBLISH_KEY);
+    assert_eq!(
+        stages.len(),
+        1,
+        "{id}: one stage calls {RELEASE_PUBLISH_KEY}"
+    );
+    let stage = &stages[0];
+    let call = &stage["call"];
+    assert_eq!(call["type"], "tracker_action", "{}", shown(stage));
+    assert!(
+        call["params"]["items"]["from"].is_string(),
+        "{id}: the call does not take its items from a stage: {}",
+        shown(stage)
+    );
+    assert!(
+        stage["max_retries"].as_u64().is_some_and(|n| n > 0),
+        "{id}: give the stage retries in the file, so that 0 on the wire is the call's rule"
+    );
+    (
+        stage["stage_id"].as_str().expect("stage id").to_string(),
+        stage["reads_stages"].clone(),
+        json!({"type": call["type"], "action": call["key"], "params": call["params"]}),
+    )
+}
+
+/// Steps `cur` (whose step is `step`) on with plain receipts until it is at
+/// `stage`; returns that step.
+async fn step_to(c: &Client<'_>, cur: &mut Cursor, mut step: Value, stage: &str) -> Value {
+    while cur.stage != stage {
+        let (kind, next) = cur.step(c, as_role(receipt(&[]), &step)).await;
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        step = next.body["decision"]["body"].clone();
+    }
+    step
+}
+
+/// The step at the `git.release.publish` stage of the store flow `id`, as the
+/// client got it: exactly the file's call, the file's `reads_stages`, and
+/// `max_retries` 0.
+fn check_release_step(what: &str, id: &str, step: &Value) {
+    let (stage_id, reads, want_call) = release_stage_of(id);
+    let calls = step["exact_calls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: no exact_calls: {}", shown(step)));
+    eprintln!(
+        ">>> Release check: {what}: the {stage_id} step's calls {}, reads_stages {}, max_retries {}",
+        json!(calls),
+        step["reads_stages"],
+        step["max_retries"]
+    );
+    assert_eq!(step["stage_id"], stage_id.as_str(), "{}", shown(step));
+    assert_eq!(calls, &vec![want_call], "{what}: {}", shown(step));
+    assert_eq!(step["reads_stages"], reads, "{what}: {}", shown(step));
+    assert_eq!(step["max_retries"], 0, "{what}: {}", shown(step));
+}
+
 /// Engine 16 (Tamma #840): the made-up `publish-release` has a bookkeeping
 /// stage whose `git.release.publish` call takes its `items` from an earlier
 /// stage's reply (`{"from": "<stage>.<field>"}`); `ship-release` has the same
 /// call only in the child flow it starts. A client must declare both
 /// `data_calls` and `release_publish` for either: without one of them the
-/// catalog leaves both out and their start is `422 PROTOCOL.UPDATE_REQUIRED`,
-/// with no run. With both they are listed with the `delivers_changes` their
-/// files give them (reaches_outside), and the call reaches the client as the
-/// file has it, on a step that is never run twice by itself
-/// (`max_retries` 0 whatever the file gives the stage). What the client then
+/// catalog of either pool leaves both out and their start there is `422
+/// PROTOCOL.UPDATE_REQUIRED`, with no run. With both they are listed with the
+/// `delivers_changes` their files give them (reaches_outside), as their starts
+/// say too, and the call reaches the client as the file has it, on a step
+/// that is never run twice by itself (`max_retries` 0 whatever the file gives
+/// the stage), in the root flow and in the child alike. What the client then
 /// reports decides: `done` takes the stage on (here the run ends: every later
 /// stage is `only_on_fail`), a "no" (`denied`) takes the stage's `denied` route.
 async fn release_publish_cases(c: &Client<'_>) {
@@ -3311,88 +3393,73 @@ async fn release_publish_cases(c: &Client<'_>) {
     // What the files say.
     let spec = store_spec(FLOW);
     let stages = spec["stages"].as_array().expect("stages");
+    let (publish_id, _, _) = release_stage_of(FLOW);
     let at = stages
         .iter()
-        .position(|s| s["call"]["key"] == RELEASE_PUBLISH_KEY)
-        .unwrap_or_else(|| panic!("{FLOW}: no stage calls {RELEASE_PUBLISH_KEY}"));
-    let publish = &stages[at];
-    let publish_id = publish["stage_id"].as_str().expect("stage id");
-    let file_call = &publish["call"];
-    assert_eq!(file_call["type"], "tracker_action", "{}", shown(publish));
-    assert!(
-        file_call["params"]["items"]["from"].is_string(),
-        "{FLOW}: the call does not take its items from a stage: {}",
-        shown(publish)
-    );
-    let want_call = json!({
-        "type": file_call["type"],
-        "action": file_call["key"],
-        "params": file_call["params"],
-    });
-    assert!(
-        publish["max_retries"].as_u64().is_some_and(|n| n > 0),
-        "{FLOW}: give {publish_id} retries in the file, so that 0 on the wire is the call's rule"
-    );
+        .position(|s| s["stage_id"] == publish_id.as_str())
+        .expect("the stage");
     assert!(
         stages[at + 1..].iter().all(|s| s["only_on_fail"] == true),
         "{FLOW}: a stage after {publish_id} runs after a done call"
     );
-    let denied_to = publish["routes"]["denied"]["goto"]
+    let denied_to = stages[at]["routes"]["denied"]["goto"]
         .as_str()
         .unwrap_or_else(|| panic!("{FLOW}: {publish_id} has no denied route"));
     let parent = store_spec(PARENT);
-    let children: Vec<&str> = parent["stages"]
+    let (ship_id, child_id) = parent["stages"]
         .as_array()
         .expect("stages")
         .iter()
-        .filter_map(|s| s["sub_flow"]["workflow_id"].as_str())
-        .collect();
+        .find_map(|s| {
+            Some((
+                s["stage_id"].as_str()?.to_string(),
+                s["sub_flow"]["workflow_id"].as_str()?.to_string(),
+            ))
+        })
+        .unwrap_or_else(|| panic!("{PARENT}: no stage starts a child flow"));
     assert!(
         stages_calling(PARENT, RELEASE_PUBLISH_KEY).is_empty(),
         "{PARENT}: the call must be in its child only"
     );
-    assert!(
-        children
-            .iter()
-            .any(|child| !stages_calling(child, RELEASE_PUBLISH_KEY).is_empty()),
-        "{PARENT}: no child flow ({children:?}) calls {RELEASE_PUBLISH_KEY}"
-    );
+    let (child_publish_id, _, _) = release_stage_of(&child_id);
 
-    // Without one of the two capabilities: neither flow is listed, and
-    // neither starts.
-    for missing in ["release_publish", "data_calls"] {
-        let caps: Vec<&str> = EVERY_CAPABILITY
-            .split(',')
-            .map(str::trim)
-            .filter(|c| *c != missing)
-            .collect();
-        let caps = caps.join(", ");
-        let r = catalog_declaring(c, &caps, &[]).await;
-        let listed = catalog_entries(&format!("without {missing}"), &r);
-        for id in [FLOW, PARENT] {
-            eprintln!(
-                ">>> Release check: without {missing}: {id} listed: {}",
-                catalog_entry(&listed, id).is_some()
-            );
-            assert!(
-                catalog_entry(&listed, id).is_none(),
-                "{id} without {missing}: {}",
-                shown(&r.body)
-            );
-            refused_without_a_run(
-                c,
-                &format!("Release check: without {missing} (not in the catalog)"),
-                id,
-                &caps,
-                (StatusCode::UNPROCESSABLE_ENTITY, "PROTOCOL.UPDATE_REQUIRED"),
-            )
-            .await;
+    // Without one of the two capabilities, on either pool: neither flow is
+    // listed, and neither starts.
+    for pool in ["desktop", "saas"] {
+        let client = on_pool(c, pool);
+        for missing in ["release_publish", "data_calls"] {
+            let caps: Vec<&str> = EVERY_CAPABILITY
+                .split(',')
+                .map(str::trim)
+                .filter(|c| *c != missing)
+                .collect();
+            let caps = caps.join(", ");
+            let r = catalog_declaring(&client, &caps, &[]).await;
+            let listed = catalog_entries(&format!("{pool} pool, without {missing}"), &r);
+            for id in [FLOW, PARENT] {
+                eprintln!(
+                    ">>> Release check: {pool} pool, without {missing}: {id} listed: {}",
+                    catalog_entry(&listed, id).is_some()
+                );
+                assert!(
+                    catalog_entry(&listed, id).is_none(),
+                    "{pool}: {id} without {missing}: {}",
+                    shown(&r.body)
+                );
+                refused_without_a_run(
+                    &client,
+                    &format!("Release check: {pool} pool, without {missing} (not in the catalog)"),
+                    id,
+                    &caps,
+                    (StatusCode::UNPROCESSABLE_ENTITY, "PROTOCOL.UPDATE_REQUIRED"),
+                )
+                .await;
+            }
         }
     }
 
     // With both: listed, available, with the `delivers_changes` the files
-    // give each (the parent's through its child); the parent's start agrees
-    // with its entry.
+    // give each (the parent's through its child).
     let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
     let listed = catalog_entries("with release_publish", &r);
     for id in [FLOW, PARENT] {
@@ -3406,17 +3473,72 @@ async fn release_publish_cases(c: &Client<'_>) {
         assert_eq!(entry["available"], true, "{}", shown(entry));
         assert_eq!(entry["delivers_changes"], want, "{}", shown(entry));
     }
+
+    // The parent, to its child's call: the child's step is as the child's
+    // file has it.
     let parent_entry = catalog_entry(&listed, PARENT).expect("listed").clone();
     let started = start_declaring(c, PARENT, EVERY_CAPABILITY).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", shown(&started.body));
+    eprintln!(
+        ">>> Release check: start of {PARENT}: delivers_changes={} (catalog: {}, files: {})",
+        started.body["delivers_changes"],
+        parent_entry["delivers_changes"],
+        reaches_outside(PARENT)
+    );
     assert_eq!(
         started.body["delivers_changes"],
         reaches_outside(PARENT),
         "{}",
         shown(&started.body)
     );
-    start_matches_catalog(c, &parent_entry, &started).await;
+    assert_eq!(
+        started.body["delivers_changes"],
+        parent_entry["delivers_changes"],
+        "{}",
+        shown(&started.body)
+    );
+    let mut root = Cursor::from_start(&started);
+    let mut step = started.body["directive"].clone();
+    let spawn = loop {
+        let (kind, next) = root.step(c, as_role(receipt(&[]), &step)).await;
+        if kind == "spawn_sub_workflows" {
+            break next;
+        }
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        step = next.body["decision"]["body"].clone();
+    };
+    let body = &spawn.body["decision"]["body"];
+    assert_eq!(body["stage_id"], ship_id.as_str(), "{}", shown(body));
+    assert_eq!(
+        body["children"][0]["workflow_id"],
+        child_id.as_str(),
+        "{}",
+        shown(body)
+    );
+    let mut children = children_of(&spawn);
+    assert_eq!(children.len(), 1, "{}", shown(body));
+    let (_, _, mut child) = children.remove(0);
+    let child_step = step_to(
+        c,
+        &mut child,
+        body["children"][0]["directive"].clone(),
+        &child_publish_id,
+    )
+    .await;
+    check_release_step(
+        &format!("{PARENT}'s child {child_id}"),
+        &child_id,
+        &child_step,
+    );
+    let cancelled = cancel(c, &root.run_token).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
 
-    // One run to the call for each answer the client may give.
+    // One run of the root flow to the call for each answer the client may give.
     for outcome in ["done", "denied"] {
         let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
         assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
@@ -3433,29 +3555,8 @@ async fn release_publish_cases(c: &Client<'_>) {
         );
         let mut cur = Cursor::from_start(&start);
         assert_eq!(cur.stage, stages[0]["stage_id"].as_str().expect("stage id"));
-        let mut step = start.body["directive"].clone();
-        while cur.stage != publish_id {
-            let (kind, next) = cur.step(c, as_role(receipt(&[]), &step)).await;
-            assert_eq!(kind, "execute", "{}", shown(&next.body));
-            step = next.body["decision"]["body"].clone();
-        }
-        let calls = step["exact_calls"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no exact_calls: {}", shown(&step)));
-        eprintln!(
-            ">>> Release check: with release_publish: the {publish_id} step's calls {}, reads_stages {}, max_retries {}",
-            json!(calls),
-            step["reads_stages"],
-            step["max_retries"]
-        );
-        assert_eq!(calls, &vec![want_call.clone()], "{}", shown(&step));
-        assert_eq!(
-            step["reads_stages"],
-            publish["reads_stages"],
-            "{}",
-            shown(&step)
-        );
-        assert_eq!(step["max_retries"], 0, "{}", shown(&step));
+        let step = step_to(c, &mut cur, start.body["directive"].clone(), &publish_id).await;
+        check_release_step(&format!("{FLOW} ({outcome} run)"), FLOW, &step);
         let mut reply = receipt(&[]);
         reply["action_outcome"] = json!(outcome);
         let (kind, after) = cur.step(c, reply).await;
@@ -3480,8 +3581,9 @@ async fn release_publish_cases(c: &Client<'_>) {
 }
 
 /// The catalog spec (`customProperties.tamma:catalogSpec`) of the store flow
-/// `id`, from its newest file in tests/cell-contract/flows.
-fn store_spec(id: &str) -> Value {
+/// `id`, from its newest file in tests/cell-contract/flows; None for a flow
+/// without one (a coded flow).
+fn store_spec_of(id: &str) -> Option<Value> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/cell-contract/flows")
         .join(id);
@@ -3497,8 +3599,12 @@ fn store_spec(id: &str) -> Value {
     let def: Value =
         serde_json::from_slice(&std::fs::read(newest).expect("flow file")).expect("flow JSON");
     let spec = def["customProperties"]["tamma:catalogSpec"].clone();
-    assert!(spec["stages"].is_array(), "{id}: no catalog spec");
-    spec
+    spec["stages"].is_array().then_some(spec)
+}
+
+/// The catalog spec of the store flow `id` (store_spec_of), which it must have.
+fn store_spec(id: &str) -> Value {
+    store_spec_of(id).unwrap_or_else(|| panic!("{id}: no catalog spec"))
 }
 
 /// Whether the cell marks a choice of an ask with `"answers": "orchestrator"`
@@ -4590,6 +4696,32 @@ fn plan_tidy_done(directive: &Value) -> Value {
 /// The engine the store's `plan` needs (tests/cell-contract/flows/generate.py).
 const PLAN_ENGINE: u32 = 9;
 
+/// The store's flow with the call that publishes a release (Tamma #840).
+const RELEASE_FLOW: &str = "publish-release";
+
+/// The engine the store's flow `id` needs: its file's `requires.engine`
+/// (`>=N`).
+fn store_engine(id: &str) -> u32 {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cell-contract/flows")
+        .join(id)
+        .join("1.0.0.json");
+    let def: Value =
+        serde_json::from_slice(&std::fs::read(&dir).expect("flow file")).expect("flow JSON");
+    def["requires"]["engine"]
+        .as_str()
+        .and_then(|e| e.strip_prefix(">="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{id}: requires.engine is not >=N"))
+}
+
+/// The client's report that the release was published.
+fn release_done() -> Value {
+    let mut done = receipt(&[]);
+    done["action_outcome"] = json!("done");
+    done
+}
+
 /// The way back (run.sh, after real_cell_contract passed): the cells in
 /// production (ROLLBACK image) start on the databases the new cells have used,
 /// with the run's flow store when they read one (CELL_CONTRACT_ROLLBACK_STORE=1),
@@ -4598,9 +4730,12 @@ const PLAN_ENGINE: u32 = 9;
 /// engine-9 `plan`. Rollback cells of engine CELL_CONTRACT_ROLLBACK_ENGINE ≥ 9
 /// (Tamma's BrainEngine.ApiVersion, read by run.sh from their source) carry all
 /// three on; older ones answer the first without a 5xx and refuse the engine-9
-/// run with the cell's `409 needs_newer_cell`, leaving it as it is. The new
-/// cells then take every run that is still open on again, to its next step or
-/// its end.
+/// run with the cell's `409 needs_newer_cell`, leaving it as it is. On new
+/// cells with the release call (CELL_CONTRACT_RELEASE_PUBLISH=1) also a run of
+/// the store's engine-16 `publish-release`, left at its call: rollback cells
+/// of engine 16 or later carry it to its end, older ones refuse it the same
+/// way. The new cells then take every run that is still open on again, to its
+/// next step or its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -4684,6 +4819,28 @@ async fn real_cell_rollback() {
         .expect("wait_id")
         .to_string();
     eprintln!(">>> Rollback check: a run left on the new cells at a human wait ({wait_id})");
+
+    // 1d. On the new cells (Tamma #840): a run of the store's `publish-release`
+    //     left at its call.
+    let release_engine = store_engine(RELEASE_FLOW);
+    let mut release = None;
+    if release_publish() {
+        let start = start_declaring(&c, RELEASE_FLOW, EVERY_CAPABILITY).await;
+        assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+        let mut cur = Cursor::from_start(&start);
+        let (publish_id, _, _) = release_stage_of(RELEASE_FLOW);
+        let step = step_to(&c, &mut cur, start.body["directive"].clone(), &publish_id).await;
+        check_release_step(
+            "Rollback check: a run left at its call",
+            RELEASE_FLOW,
+            &step,
+        );
+        eprintln!(
+            ">>> Rollback check: an engine-{release_engine} run (store flow '{RELEASE_FLOW}') left on the new cells at stage '{}', step {}",
+            cur.stage, cur.step_seq
+        );
+        release = Some(cur);
+    }
 
     // 2. Back: the old cells on the same databases, as production runs them.
     swap_cells(
@@ -4861,6 +5018,49 @@ async fn real_cell_rollback() {
         );
     }
 
+    // The engine-16 run: rollback cells of engine 16 or later carry it to its
+    // end; older ones refuse it as the engine-9 run above, and leave it as it
+    // is for the new cells.
+    let mut release_left = None;
+    if let Some(mut cur) = release.take() {
+        let stepped = after_swap(RB, "the engine-16 run on the rollback cells", || {
+            c.next(&cur.run_token, cur.step_seq, &cur.stage, release_done())
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{release_engine} run, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
+            stepped.status.as_u16(),
+            stepped.body["code"],
+            stepped.body["message"],
+            stepped.body["decision"]["kind"]
+        );
+        if rollback_engine >= release_engine {
+            assert_eq!(
+                stepped.status,
+                StatusCode::OK,
+                "the rollback cells (engine {rollback_engine}) did not take the engine-{release_engine} run on: {}",
+                shown(&stepped.body)
+            );
+            let kind = cur.apply(&stepped);
+            assert_eq!(kind, "complete", "{}", shown(&stepped.body));
+        } else {
+            assert_eq!(
+                stepped.status,
+                StatusCode::CONFLICT,
+                "the rollback cells did not refuse the engine-{release_engine} run: {}",
+                shown(&stepped.body)
+            );
+            assert_eq!(stepped.body["code"], "conflict", "{}", shown(&stepped.body));
+            assert_eq!(
+                stepped.body["message"],
+                "conflict: needs_newer_cell",
+                "{}",
+                shown(&stepped.body)
+            );
+            release_left = Some(cur);
+        }
+    }
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -4935,6 +5135,30 @@ async fn real_cell_rollback() {
         ">>> Rollback check: the new cells took the run that waited on: {kind} at stage '{}'",
         waiting.stage
     );
+
+    // ...and carry the engine-16 run the rollback cells left to its end, from
+    // the step it was left at.
+    if let Some(mut cur) = release_left {
+        let finished = after_swap(RB, "the engine-16 run on the new cells", || {
+            c.next(&cur.run_token, cur.step_seq, &cur.stage, release_done())
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{release_engine} run on the new cells, at stage '{}': HTTP {}, code {}, decision {}",
+            cur.stage,
+            finished.status.as_u16(),
+            finished.body["code"],
+            finished.body["decision"]["kind"]
+        );
+        assert_eq!(
+            finished.status,
+            StatusCode::OK,
+            "the new cells did not take the engine-{release_engine} run on: {}",
+            shown(&finished.body)
+        );
+        let kind = cur.apply(&finished);
+        assert_eq!(kind, "complete", "{}", shown(&finished.body));
+    }
 
     if carries_on {
         return;
