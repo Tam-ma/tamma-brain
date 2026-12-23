@@ -638,9 +638,15 @@ impl<'a> Client<'a> {
         (!kept.is_empty()).then(|| format!("{CAPABILITY_OPTIONAL_MAX_TURNS}, {}", kept.join(", ")))
     }
 
-    /// POST to a later call of the run `token` names, declaring what its
-    /// start declared ([`Client::run_capabilities`]). `post` sends no
-    /// header, for the cases that leave it out.
+    /// POST a later call (next-step, respond) of the run `body["run_token"]`
+    /// names, declaring what its start declared, as [`Client::next`] and
+    /// [`Client::respond`] do. `post` sends no header, for the cases that
+    /// leave it out.
+    pub async fn post_run(&self, path: &str, body: Value) -> Resp {
+        let token = body["run_token"].clone();
+        self.post_for_run(path, &token, body).await
+    }
+
     async fn post_for_run(&self, path: &str, token: &Value, body: Value) -> Resp {
         match self.run_capabilities(token) {
             Some(caps) => {
