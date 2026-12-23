@@ -173,12 +173,13 @@ async fn transcript(client: (&[&str], &str)) -> Value {
     let owner =
         t.h.client_on("tenant-parity", "seat-parity", CellPool::Desktop)
             .await;
+    let start_header = [(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, header)];
     let start = |workflow: &'static str| {
         owner.post_with_headers(
             "/v1/workflows/start",
             json!({"workflow_id": workflow, "issue": issue(), "protocol_version": "v2",
                    "capabilities": body_caps}),
-            &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, header)],
+            &start_header,
         )
     };
     let data = steps();
