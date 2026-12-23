@@ -350,37 +350,28 @@ async fn an_evaluates_assumptions_reach_the_cell_unchanged() {
     );
 }
 
-/// A wait the cell gives in answer to a `respond`, an answer or a resume,
-/// reaches the client with its list.
+/// A wait the cell gives in answer to a `respond` reaches the client with
+/// its list, and so does the replay of that answer. (On Full a resume never
+/// gets a new wait: it re-emits the step or answers `409`.)
 #[tokio::test]
-async fn a_respond_or_resume_wait_carries_assumptions() {
+async fn a_respond_wait_and_its_replay_carry_assumptions() {
     let t = topology(&["d-1"], &["s-1"]).await;
     let owner = t.h.client("tenant-ar2", "seat-ar2").await;
-
-    // A resume of a suspended run that the cell answers with a wait.
     let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
-    t.desktop[0].respond_with(InternalCellDecision::AwaitHuman(the_wait(Some(list(2)))));
-    let resumed = owner
-        .respond(json!({"run_token": cur.run_token, "resume_state": "suspended"}))
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(the_wait(Some(list(2)))));
+    let first = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
         .await;
-    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
-    assert_eq!(
-        resumed.body["decision"]["kind"], "await_human",
-        "{}",
-        resumed.body
-    );
-    assert_eq!(resumed.body["decision"]["body"]["assumptions"], list(2));
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["decision"]["body"]["assumptions"], list(2));
 
-    // An answer to a wait that the cell answers with another wait.
+    // An answer to the wait that the cell answers with another wait.
     let mut next = the_wait(Some(list(3)));
     next.wait_id = "wait-made-up-2".into();
     t.desktop[0].respond_with(InternalCellDecision::AwaitHuman(next));
-    let answered = owner
-        .respond(
-            json!({"run_token": resumed.body["run_token"], "wait_id": "wait-made-up",
-                        "choice": "approve", "answered_by": "user"}),
-        )
-        .await;
+    let answer = json!({"run_token": first.body["run_token"], "wait_id": "wait-made-up",
+        "choice": "approve", "answered_by": "user", "client_request_id": "answer-ar2-1"});
+    let answered = owner.respond(answer.clone()).await;
     assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
     assert_eq!(
         answered.body["decision"]["kind"], "await_human",
@@ -388,6 +379,12 @@ async fn a_respond_or_resume_wait_carries_assumptions() {
         answered.body
     );
     assert_eq!(answered.body["decision"]["body"]["assumptions"], list(3));
+
+    // The same answer again is its replay, as it was.
+    let again = owner.respond(answer).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["decision"]["body"]["assumptions"], list(3));
+    assert_eq!(again.body["decision"], answered.body["decision"]);
 }
 
 /// On a wait the list reaches the client as the cell sent it, at the level
