@@ -105,6 +105,10 @@ fn claims_of(t: &Topology, token: &str) -> Value {
     })
 }
 
+/// The heading of the watermark a brief ends with (tamma-brain-core's
+/// watermark.rs): from it to the end of the text is chosen per step.
+const MARK_HEADING: &str = "## Working agreements";
+
 /// Names for what varies, numbered in the order first seen.
 #[derive(Default)]
 struct Names(BTreeMap<String, String>);
@@ -121,8 +125,8 @@ impl Names {
 
 /// `raw` with every varying value replaced by its name, and each run token's
 /// claims beside it. Replaced in the raw text, so the rest stays the bytes
-/// the client got. The watermark a brief carries (its last line, made from
-/// the step id) is named too.
+/// the client got. The watermark a brief ends with (its "Working
+/// agreements" block, chosen per step) is named too.
 fn normalise(t: &Topology, names: &mut Names, raw: &[u8]) -> Value {
     let mut text = String::from_utf8(raw.to_vec()).expect("utf-8");
     let body: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
@@ -137,10 +141,9 @@ fn normalise(t: &Topology, names: &mut Names, raw: &[u8]) -> Value {
                             found.push(("token".into(), s.clone()));
                         } else if VARYING.contains(&k.as_str()) {
                             found.push((k.clone(), s.clone()));
-                        } else if k == "compiled_brief" || k == "text" {
-                            if let Some((_, mark)) = s.rsplit_once('\n') {
-                                found.push(("mark".into(), mark.to_string()));
-                            }
+                        } else if let Some(at) = s.find(MARK_HEADING) {
+                            // The watermark: its lines are chosen per step.
+                            found.push(("mark".into(), s[at..].to_string()));
                         }
                     }
                     walk(v, found);
@@ -158,7 +161,12 @@ fn normalise(t: &Topology, names: &mut Names, raw: &[u8]) -> Value {
         if kind == "token" {
             claims.push(json!([names.name("token", value), claims_of(t, value)]));
         }
-        let name = names.name(kind, value);
+        // Watermarks may repeat by chance: one name for them all.
+        let name = if kind == "mark" {
+            "<mark>".to_string()
+        } else {
+            names.name(kind, value)
+        };
         let quoted = serde_json::to_string(value).expect("text");
         let inner = &quoted[1..quoted.len() - 1];
         text = text.replace(inner, &name);
