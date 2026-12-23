@@ -1468,6 +1468,7 @@ impl Engine {
         let stage_id = wf.stages[next.stage_idx as usize].stage_id.clone();
         let decision = match outcome_flag {
             FLAG_COMPLETED => Decision::Complete(RunSummary {
+                assumptions: None,
                 coding: None,
                 fix: None,
                 regression_test: None,
@@ -2595,6 +2596,7 @@ fn wait_directive(
     expires_at_ms: u64,
 ) -> AwaitHumanDirective {
     AwaitHumanDirective {
+        assumptions: None,
         questions: Vec::new(),
         wait_id,
         step_seq,

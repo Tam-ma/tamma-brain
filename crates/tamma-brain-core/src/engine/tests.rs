@@ -29,6 +29,7 @@ fn auth() -> AuthContext {
 
 fn issue() -> IssueContext {
     IssueContext {
+        assumptions: None,
         title: "Login fails with emoji passwords".into(),
         summary: "Users with emoji in passwords get a 500 from `POST /login`.\nExpected: login succeeds.\n- reproducible on staging".into(),
         labels: vec!["bug".into()],
@@ -47,6 +48,7 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        assumptions: None,
         acceptance: None,
         review_issues: None,
         coding: None,
@@ -90,6 +92,7 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        assumptions: None,
         acceptance: None,
         review_issues: None,
         coding: None,
@@ -682,6 +685,7 @@ fn evaluate_scores_and_autonomy_dial() {
         kind: EvaluateKind::Ambiguity,
         autonomy: AutonomyLevel::Autonomous,
         issue: Some(IssueContext {
+            assumptions: None,
             title: "Fix it".into(),
             summary: "maybe something is broken somehow?".into(),
             labels: vec![],
@@ -695,6 +699,7 @@ fn evaluate_scores_and_autonomy_dial() {
     assert!(vague.findings.iter().any(|f| f.code == "vague_language"));
 
     req.issue = Some(IssueContext {
+        assumptions: None,
         title: "Login fails for passwords containing emoji".into(),
         summary: "When a user's password contains an emoji, `POST /login` in src/auth/login.rs returns 500 with error `InvalidUtf8`.\n\nSteps to reproduce:\n1. Create a user with password 'pa😀ss'\n2. Log in\n\nExpected: login succeeds and a session cookie is set. The fix must keep the existing bcrypt cost and should add a regression test covering multi-byte characters in both username and password fields.".into(),
         labels: vec!["bug".into(), "auth".into()],
@@ -2181,6 +2186,7 @@ fn clients_without_optional_max_turns_are_told_to_update() {
     let request = |protocol: Option<&str>, capabilities: Option<Vec<String>>| StartRunRequest {
         workflow_id: "sample-main".into(),
         issue: IssueContext {
+            assumptions: None,
             title: "Fix the login timeout bug".into(),
             summary: String::new(),
             labels: vec![],
@@ -2503,6 +2509,7 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
     );
 
     let triage_receipt = |role: Option<Role>, triage: Option<TriageReceipt>| StepReceipt {
+        assumptions: None,
         status: ReceiptStatus::Succeeded,
         documents: vec![],
         tests_passed: None,
