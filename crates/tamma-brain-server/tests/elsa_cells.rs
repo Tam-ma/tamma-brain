@@ -14638,3 +14638,6 @@ async fn auto_answer_goes_to_the_cell_and_its_approval_requires_user_passes_thro
     assert_eq!(fwd.body["choice"], answer["choice"], "{}", fwd.body);
     assert_eq!(fwd.body["answered_by"], "auto", "{}", fwd.body);
 }
+
+#[path = "elsa_cells/long_wait.rs"]
+mod long_wait;

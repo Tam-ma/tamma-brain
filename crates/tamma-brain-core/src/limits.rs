@@ -60,7 +60,10 @@ impl RateLimiter {
         });
         let elapsed = now_ms.saturating_sub(b.last_ms) as f64;
         b.tokens = (b.tokens + elapsed * self.refill_per_ms).min(self.capacity);
-        b.last_ms = now_ms.max(b.last_ms);
+        // A clock stepped back refills nothing, and the bucket refills from
+        // the new time on: kept at the old (later) time, it would not refill
+        // at all until the clock caught up with it, hours or days later.
+        b.last_ms = now_ms;
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
             Ok(())
@@ -180,6 +183,14 @@ impl AnomalyDetector {
     }
 
     fn roll(w: &mut SeatWindow, window: u64, now: u64) {
+        // A clock stepped back starts the history again: a window kept in
+        // the future would not roll until the clock caught up, and every
+        // signal of that time would count against it.
+        if now < w.window_start {
+            w.prev = [0; SIGNALS];
+            w.curr = [0; SIGNALS];
+            w.window_start = now;
+        }
         let elapsed = now.saturating_sub(w.window_start);
         if elapsed >= 2 * window {
             w.prev = [0; SIGNALS];
@@ -194,10 +205,22 @@ impl AnomalyDetector {
 
     /// Fails with retry-after if the seat is currently blocked.
     pub fn check(&self, seat: &str, now_ms: u64) -> Result<(), u64> {
-        match self.seats.get(seat) {
-            Some(w) if w.blocked_until > now_ms => Err(w.blocked_until - now_ms),
+        match self.seats.get_mut(seat) {
+            Some(mut w) if w.blocked_until > now_ms => {
+                Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms))
+            }
             _ => Ok(()),
         }
+    }
+
+    /// The milliseconds left of a block, never more than one block: a
+    /// clock stepped back would otherwise stretch it by the step.
+    fn clamp_block(w: &mut SeatWindow, now_ms: u64, block_ms: u64) -> u64 {
+        let cap = now_ms.saturating_add(block_ms);
+        if w.blocked_until > cap {
+            w.blocked_until = cap;
+        }
+        w.blocked_until - now_ms
     }
 
     /// Record a signal; blocks the seat once its sliding-window rate exceeds
@@ -209,7 +232,7 @@ impl AnomalyDetector {
             ..Default::default()
         });
         if w.blocked_until > now_ms {
-            return Err(w.blocked_until - now_ms);
+            return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms));
         }
         Self::roll(&mut w, window, now_ms);
         let i = signal.idx();
@@ -282,5 +305,77 @@ mod tests {
         }
         // Two windows later the history is gone.
         assert!(ad.record("s", Signal::InvalidToken, 130_000).is_ok());
+    }
+
+    const DAY_MS: u64 = 24 * 3_600_000;
+
+    /// The gateway's clock jumps a day ahead and is then set back: the
+    /// bucket refills from the corrected time on, not only once the clock
+    /// has caught up with the day it saw.
+    #[test]
+    fn a_clock_set_back_still_refills_the_bucket() {
+        let rl = RateLimiter::new(RateConfig {
+            burst: 2,
+            per_second: 1.0,
+        });
+        let now = 10 * DAY_MS;
+        assert!(rl.check("s", now + DAY_MS).is_ok());
+        assert!(rl.check("s", now + DAY_MS).is_ok());
+        assert!(rl.check("s", now).is_err(), "no refill for a step back");
+        assert!(rl.check("s", now + 1_000).is_ok(), "refilled a second on");
+        assert!(rl.check("s", now + 1_000).is_err());
+        assert!(rl.check("s", now + 3_000).is_ok());
+    }
+
+    /// A block set before the clock is set back lasts one block, and the
+    /// window starts again at the corrected time.
+    #[test]
+    fn a_clock_set_back_never_stretches_a_block_or_freezes_the_window() {
+        let cfg = AnomalyConfig {
+            max_run_starts: 2,
+            ..Default::default()
+        };
+        let ad = AnomalyDetector::new(cfg);
+        let ahead = 11 * DAY_MS;
+        for _ in 0..2 {
+            assert!(ad.record("s", Signal::RunStarted, ahead).is_ok());
+        }
+        assert!(ad.record("s", Signal::RunStarted, ahead).is_err());
+        let back = ahead - DAY_MS;
+        let left = ad.check("s", back).expect_err("still blocked");
+        assert!(left <= cfg.block_ms, "{left}");
+        assert!(ad.check("s", back + cfg.block_ms).is_ok(), "one block");
+        // The history starts again at the corrected time: two more starts
+        // are allowed, and a third is not.
+        let later = back + cfg.block_ms;
+        for _ in 0..2 {
+            assert!(ad.record("s", Signal::RunStarted, later).is_ok());
+        }
+        assert!(ad.record("s", Signal::RunStarted, later).is_err());
+
+        // Without a block: the window rolls from the corrected time, so its
+        // signals decay a window on, not a day on.
+        let ad = AnomalyDetector::new(cfg);
+        let back = ahead - DAY_MS;
+        assert!(ad.record("t", Signal::RunStarted, ahead).is_ok());
+        assert!(ad.record("t", Signal::RunStarted, back).is_ok());
+        assert!(ad.record("t", Signal::RunStarted, back).is_ok());
+        let on = back + 2 * cfg.window_ms;
+        assert!(ad.record("t", Signal::RunStarted, on).is_ok());
+        assert!(ad.record("t", Signal::RunStarted, on).is_ok());
+    }
+
+    /// `purge_idle` forgets a bucket once it is full again, at the corrected
+    /// time too.
+    #[test]
+    fn a_clock_set_back_still_purges_idle_buckets() {
+        let rl = RateLimiter::new(RateConfig {
+            burst: 1,
+            per_second: 1.0,
+        });
+        assert!(rl.check("s", 2 * DAY_MS).is_ok());
+        assert!(rl.check("s", DAY_MS).is_err());
+        rl.purge_idle(DAY_MS + 2_000);
+        assert!(rl.is_empty());
     }
 }
