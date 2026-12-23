@@ -229,6 +229,12 @@ so a client that sends none of them works as before.
 
 - **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
+- **Desktop's full capability set** (11 of the 16): `optional_max_turns`, `reads_stages`,
+  `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls` and
+  `release_publish`, which it may also send in `x-tamma-client-capabilities`, and the body-only
+  `acceptance` and `file_issue`. Keep this list and the test
+  `desktops_full_capability_set_fits_max_capabilities`
+  (`crates/tamma-brain-protocol/tests/capabilities.rs`) in step when Desktop adds one.
 - **`optional_max_turns` is required** (Tamma Desktop 0.1.67 and later), in `capabilities`
   or the `x-tamma-client-capabilities` header: the client reads a provider turn with no
   `max_turns`. Turn limits come only from the flow. Without it, start gets

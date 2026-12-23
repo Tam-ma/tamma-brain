@@ -2995,11 +2995,12 @@ async fn catalog_cases(c: &Client<'_>) {
     eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
 }
 
-/// Every capability a current client declares, `data_calls` and
+/// Every capability a current client declares, `data_calls` and engine 16's
 /// `release_publish` included: the catalog then leaves out no flow for want
 /// of one. A cell before engine 16 does not know `release_publish`, and reads
 /// past it.
-const EVERY_CAPABILITY: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish";
+const EVERY_CAPABILITY: &str =
+    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish";
 
 /// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
 fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
@@ -11148,6 +11149,138 @@ async fn a_start_declaring_data_calls_passes_it_to_the_cell() {
     assert_eq!(
         hit.body["capabilities"],
         json!(["optional_max_turns", "data_calls"]),
+        "{}",
+        hit.body
+    );
+}
+
+/// Tamma engine 16: a `git.release.publish` tracker_action with an engine 14
+/// `{"from": "stage.field"}` param reaches the client unchanged, as any
+/// other action does: the gateway bounds the action name and the params,
+/// never checks the name against a list.
+#[tokio::test]
+async fn a_release_publish_call_reaches_the_client_unchanged() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rp", "seat-rp", CellPool::Desktop)
+            .await;
+    let good = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["exact_calls"][1]["action"] == "git.release.publish")
+        .expect("a step with a release publish call")
+        .clone();
+    assert_eq!(
+        good["exact_calls"][1]["params"],
+        json!({"items": {"from": "draft_release.releases"}})
+    );
+    let (owner, t) = (&owner, &t);
+    let send = |step: Value| async move {
+        let step: tamma_brain_protocol::internal::InternalStep =
+            serde_json::from_value(step).expect("step");
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await
+    };
+    let r = send(good.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body = &r.body["decision"]["body"];
+    assert_eq!(body["exact_calls"], good["exact_calls"]);
+    assert_eq!(body["reads_stages"], good["reads_stages"]);
+
+    // The same params under a made-up action name pass too: nothing in the
+    // gateway knows `git.release.publish`.
+    let mut other = good.clone();
+    other["exact_calls"][1]["action"] = json!("sample.made_up.action");
+    let r = send(other.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["decision"]["body"]["exact_calls"],
+        other["exact_calls"]
+    );
+
+    // The engine 14 bounds still hold for this action.
+    let mut bad = good.clone();
+    bad["exact_calls"][1]["params"] = json!({"items": {"from": "draft_release"}});
+    let r = send(bad).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
+}
+
+/// Tamma engine 16: a release publish flow needs `release_publish` and
+/// `data_calls` together, so a client sends both. Both reach the cell on a
+/// start from the header, on a start from the body, and on the catalog
+/// request, which has no body and negotiates through the header only.
+#[tokio::test]
+async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rk", "seat-rk", CellPool::Desktop)
+            .await;
+    let caps_of = |hit: &Hit| -> Vec<String> {
+        serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities")
+    };
+    let both = |what: &str, caps: &[String]| {
+        for want in ["data_calls", "release_publish"] {
+            assert!(caps.iter().any(|c| c == want), "{what}: {want} in {caps:?}");
+        }
+    };
+
+    // Start, both in the header.
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2"}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    both("start, header", &caps_of(&hit));
+
+    // Start, both in the body.
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "single-issue-cycle", "issue": issue(), "protocol_version": "v2",
+                   "capabilities": ["data_calls", "release_publish"]}),
+            &[(
+                tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                "optional_max_turns",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
+    both("start, body", &caps_of(&hit));
+
+    // Catalog, both in the header, in the gateway's fixed order.
+    t.desktop[0].catalog_reply(Some((
+        200,
+        json!({"pack_version": "tamma-elsa@1.0.0", "workflows": []}),
+    )));
+    let r = owner
+        .catalog_with(&[(
+            tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+            "release_publish, data_calls, optional_max_turns",
+        )])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hit = t.desktop[0]
+        .hits_on(tamma_brain_protocol::internal::PATH_WORKFLOW_CATALOG)
+        .pop()
+        .expect("catalog");
+    both("catalog", &caps_of(&hit));
+    assert_eq!(
+        hit.body["capabilities"],
+        json!(["optional_max_turns", "data_calls", "release_publish"]),
         "{}",
         hit.body
     );

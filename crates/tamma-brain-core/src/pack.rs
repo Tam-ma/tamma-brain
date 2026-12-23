@@ -1772,6 +1772,9 @@ mod tests {
             // refused with the call, as any tracker_action is.
             serde_json::json!({"type": "tracker_action", "action": "tracker.issue.create",
                 "params": {"items": {"from": "draft_issues.issues"}}}),
+            // Tamma engine 16: nor the release publish call.
+            serde_json::json!({"type": "tracker_action", "action": "git.release.publish",
+                "params": {"items": {"from": "draft_release.releases"}}}),
             serde_json::json!({"type": "done_facts", "checks": ["tests"]}),
             serde_json::json!({"type": "provider_turn", "role": "implementer", "tier": "balanced",
                 "allowed_tools": [], "skill": "sample-skill"}),
