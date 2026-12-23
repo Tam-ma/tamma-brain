@@ -289,6 +289,14 @@ pub const PREMERGE_FAILED: &str = "git_action.premerge_failed";
 /// Reason (and human-wait reason code) for a change that failed its done checks at delivery.
 const DONE_CHECKS_FAILED: &str = "done_checks_failed";
 
+/// Human-wait reason code (engine 7) for a delivery whose change must be
+/// checked again (`needs_revision`, e.g. `git_action.unverified_change`)
+/// once the run's loop budget is spent.
+pub const CHANGE_UNVERIFIED: &str = "change_unverified";
+
+/// The wait choice that sends an unverified change round once more.
+const REVERIFY: &str = "reverify";
+
 /// Where a deliver stage sends a change that failed its done checks: where the workflow's
 /// last verify stage before it sends a failed verification. `None` when no earlier verify stage routes a failure back by `goto`.
 /// Whether a client declaring `capabilities` may start a new run of `wf`,
@@ -355,6 +363,11 @@ pub fn choice_target(
         (DONE_CHECKS_FAILED, "repair") => {
             checks_failed_target(wf, stage_idx).map(|t| (t, DONE_CHECKS_FAILED))
         }
+        // One more round through the stage's own `on_revise` (engine 7).
+        (CHANGE_UNVERIFIED, REVERIFY) => stage
+            .on_revise
+            .filter(|_| stage.revises_delivery)
+            .map(|t| (t, "revision_requested")),
         ("review_approval_unknown", "approve") => Some((stage.on_pass, "approved_by_human")),
         ("review_approval_unknown", "request_changes") => Some((
             stage.on_revise.unwrap_or(stage.on_fail),
@@ -418,9 +431,14 @@ fn classify_answer(
 /// `done` → `Pass`, `needs_approval` → `ActionNeedsApproval` (human wait),
 /// `denied` → `DeliveryDenied` (the stage's `on_denied` fallback). A missing
 /// outcome, a different `action_key`, or a failed step is a failed attempt.
+/// `needs_revision` is `Revise` on a stage that follows `on_revise` for it
+/// (engine 7, [`CompiledStage::revises_delivery`]), a failed attempt on any other.
 fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
     if r.status == ReceiptStatus::Failed && r.notes.as_deref() == Some(PREMERGE_FAILED) {
         return Outcome::ChecksFailed;
+    }
+    if r.status == ReceiptStatus::NeedsRevision && stage.revises_delivery {
+        return Outcome::Revise;
     }
     if matches!(
         r.status,
@@ -448,6 +466,24 @@ fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
         ActionOutcome::NeedsApproval => Outcome::ActionNeedsApproval,
         ActionOutcome::Denied => Outcome::DeliveryDenied,
     }
+}
+
+/// Drop every approval the person gave a deliver stage of `wf` (ledger
+/// entries `<stage_id>:approve`, with or without an answer): it was given for
+/// content that is no longer the change, so a later delivery asks again.
+fn forget_delivery_approvals(wf: &CompiledWorkflow, c: &mut RunClaims) {
+    let approval = |entry: &str| {
+        wf.stages
+            .iter()
+            .filter(|s| s.kind == StageKind::Deliver)
+            .any(|s| {
+                entry
+                    .strip_prefix(s.stage_id.as_str())
+                    .and_then(|rest| rest.strip_prefix(":approve"))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+            })
+    };
+    c.user_decisions.retain(|e| !approval(e));
 }
 
 /// Replace the outcome/pause flags while keeping the negotiated protocol bit.
@@ -860,6 +896,25 @@ impl Engine {
             }
             Outcome::Pass => (stage.on_pass, "stage_passed"),
             Outcome::Fail => (stage.on_fail, "stage_failed"),
+            // A delivery whose change must be checked again (engine 7): back
+            // through the flow's own stages, never with an approval given for
+            // the earlier content, while the run's loop budget lasts.
+            Outcome::Revise if stage.kind == StageKind::Deliver => {
+                forget_delivery_approvals(&wf, &mut next);
+                // The compiler allows only a goto back to an earlier,
+                // non-deliver stage here, so every round is a loop.
+                match stage.on_revise {
+                    Some(t @ Target::Goto(_)) if claims.loop_count < wf.limits.max_loops => {
+                        (t, "revision_requested")
+                    }
+                    Some(Target::Goto(_)) => (Target::Escalate, CHANGE_UNVERIFIED),
+                    _ => {
+                        return Err(CoreError::Internal(
+                            "deliver stage revises without a goto".into(),
+                        ))
+                    }
+                }
+            }
             Outcome::Revise => (
                 stage.on_revise.unwrap_or(stage.on_fail),
                 "revision_requested",
@@ -976,7 +1031,12 @@ impl Engine {
             // An approval is the person's: `auto` may decline it or answer any
             // other wait, never approve one (as the cells do for older flows).
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
-            if answer == WaitAnswer::RunAction && req.answered_by == Some(AnsweredBy::Auto) {
+            // Nor may it send an unverified change round again: each round
+            // past the run's budget is the person's to give.
+            let auto_reverify = pw.reason_code == CHANGE_UNVERIFIED && choice == REVERIFY;
+            if (answer == WaitAnswer::RunAction || auto_reverify)
+                && req.answered_by == Some(AnsweredBy::Auto)
+            {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }
             let entry = if answers_stay_local(&claims.workflow_id) {
@@ -1374,6 +1434,7 @@ impl Engine {
                     "retries_exhausted" => "The stage did not succeed within its retry budget.",
                     "loop_budget_exhausted" => "The run exceeded its repair/review loop budget.",
                     DONE_CHECKS_FAILED => "The change still fails its done checks after the repair rounds the run allows.",
+                    CHANGE_UNVERIFIED => "The change is no longer verified, and the run has used the rounds it allows to check it again.",
                     "blocked" => "The step reported it is blocked and needs human input.",
                     "review_approval_unknown" => "Review approval is unknown (missing review_approved); explicit approval is required.",
                     "aborted_by_human" => "The request was cancelled by the user.",
@@ -2545,6 +2606,16 @@ fn human_wait_prompt(
             ),
             vec![
                 option("repair", "Allow one more repair round"),
+                option("abort", "Cancel request"),
+            ],
+        ),
+        CHANGE_UNVERIFIED => (
+            HumanWaitKind::Escalation,
+            format!(
+                "The change at stage '{stage_id}' is no longer verified (its checkout was removed or changed since it was checked), and this run has used the rounds it allows to check it again, so nothing was delivered. Check the change again and go through the stages before delivery once more?"
+            ),
+            vec![
+                option(REVERIFY, "Check the change again"),
                 option("abort", "Cancel request"),
             ],
         ),

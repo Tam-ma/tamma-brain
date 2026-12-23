@@ -21,7 +21,7 @@ either is stale (`export --check`, and a unit test).
 
 | Key | Contents |
 |---|---|
-| `engine` | `baseline`, `current` and `features`: the engine version (a whole number) that introduced each stage kind, route target, call, delivery action, template variable and authoring field. |
+| `engine` | `baseline`, `current` and `features`: the engine version (a whole number) that introduced each stage kind, route target, call, delivery action, template variable and authoring field, and each route a stage kind newly follows (`route:<kind>.<field>`). |
 | `stage_kinds[]` | `id`, `title`, `description`, `min_protocol`, and `outcomes[]`: each outcome the engine can classify a step as, with the stage field it routes through (`route`) or the code decision (`fixed`: `escalate`, `await_human`, `repair`). |
 | `targets[]` | Route targets: `goto`, `complete`, `retry`, `escalate`, `halt`. |
 | `actions[]` | The calls the client executes (`provider_turn`, `verify_gate`, `git_action`, `mcp_tool`), with `mutating`, typed `inputs` (JSON Schema) and `roles`. |
@@ -253,6 +253,39 @@ fails; any other prompt that is not right is a note.
 
 The field is engine 6 (`field:StageDef.prompt`), so a playbook that uses it
 needs `"requires": {"engine": ">=6", "gateway": ">=0.6.0"}`.
+
+## A delivery that must be checked again
+
+A deliver stage may send a change that must be checked again back through the
+flow, with its `on_revise`:
+
+```json
+{"stage_id": "push", "kind": "deliver", "on_revise": {"goto": "verify"}, ...}
+```
+
+A `needs_revision` receipt at that stage (Desktop sends it with `notes`
+`git_action.unverified_change` when the change is no longer verified, e.g. its
+checkout was deleted or changed across a restart) then goes to `on_revise`, and
+the run goes on through the stages after it as for any `goto` (sync, review,
+accept, …) before it delivers again. An approval the person gave any deliver
+stage of the run is dropped, so the next delivery asks again if it needs to. A
+route back counts against `limits.max_loops`; once the run's loop count reaches
+it, the run waits for the person (`await_human`, reason `change_unverified`,
+options `reverify`: one more round through `on_revise`, which only a person may
+choose (`answered_by: auto` is refused with `approval_requires_user`),
+`use_fallback` when the stage has a fallback (an `on_denied` that does not
+escalate), and `abort`). The run does not end.
+
+On such a playbook the compiler takes a deliver stage's `on_revise` only as a
+`goto` to an earlier stage that is not a deliver stage: `complete`, `escalate`,
+`retry`, `halt`, a forward `goto`, the stage itself or another deliver stage is
+refused.
+
+This is engine 7 (`route:deliver.on_revise`), so such a playbook needs
+`"requires": {"engine": ">=7", "gateway": ">=0.7.0"}`. A playbook that declares
+an older engine, and every run pinned to one, keeps `needs_revision` on a
+deliver stage a failed attempt (the stage is retried, then `retries_exhausted`),
+with or without `on_revise`.
 
 ## Running a playbook locally
 

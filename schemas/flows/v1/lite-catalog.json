@@ -258,7 +258,7 @@
   ],
   "engine": {
     "baseline": 1,
-    "current": 6,
+    "current": 7,
     "features": {
       "call:git_action": 1,
       "call:mcp_tool": 1,
@@ -362,6 +362,7 @@
       "role:tech_writer": 4,
       "role:tester": 1,
       "role:ux_designer": 4,
+      "route:deliver.on_revise": 7,
       "stage_kind:deliver": 1,
       "stage_kind:fanout": 1,
       "stage_kind:review": 1,
@@ -556,7 +557,7 @@
       "field": "max_total_steps"
     },
     {
-      "effect": "Repair rounds after a deliver stage's done checks fail; 0 allows none.",
+      "effect": "Repair rounds after a deliver stage's done checks fail, and (engine 7) rounds back from a deliver stage's on_revise; 0 allows none.",
       "enforced": true,
       "field": "max_loops"
     },
@@ -889,6 +890,11 @@
           "meaning": "The step failed.",
           "outcome": "fail",
           "route": "on_fail"
+        },
+        {
+          "meaning": "Engine 7: the action was not taken because the change must be checked again (receipt needs_revision, e.g. notes git_action.unverified_change when the change is no longer verified). Followed only when on_revise is set and the playbook declares requires.engine >=7; otherwise it counts as fail. A route back counts as a loop: while the run's loop count is below limits.max_loops it goes there and through the stages that follow, else the run asks the person (change_unverified).",
+          "outcome": "revise",
+          "route": "on_revise"
         },
         {
           "fixed": "escalate",

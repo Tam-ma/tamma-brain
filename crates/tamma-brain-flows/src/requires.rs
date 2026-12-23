@@ -95,6 +95,10 @@ pub fn features(wf: &Value) -> BTreeSet<String> {
                 .or_else(|| t.as_object()?.keys().next().map(String::as_str));
             out.extend(name.map(|n| format!("target:{n}")));
         }
+        // Engine 7 follows a deliver stage's `on_revise`.
+        if st["kind"] == "deliver" && st.get("on_revise").is_some_and(|t| !t.is_null()) {
+            out.insert("route:deliver.on_revise".into());
+        }
         for c in st["exact_calls"].as_array().into_iter().flatten() {
             out.extend(c["type"].as_str().map(|t| format!("call:{t}")));
             if let Some(r) = c["role"].as_str() {
@@ -266,7 +270,8 @@ mod tests {
         let all: BTreeSet<String> = known
             .keys()
             .filter_map(|k| k.split(':').next())
-            .filter(|k| *k != "event_field")
+            // No reference pack has these.
+            .filter(|k| !matches!(*k, "event_field" | "route"))
             .map(String::from)
             .collect();
         assert_eq!(kinds, all);
@@ -284,6 +289,31 @@ mod tests {
         assert_eq!(minimum(&w, &rel), (6, Version::new(0, 6, 0)));
         let plain = json!({"stages": [{"stage_id": "a", "kind": "work"}]});
         assert!(min_engine(&plain) < 6);
+    }
+
+    #[test]
+    fn a_deliver_stage_that_revises_needs_engine_7() {
+        let rel: Vec<Release> = [("0.6.0", 6), ("0.7.0", 7)]
+            .map(|(g, e)| Release::empty(g, e))
+            .into();
+        let stage = |on_revise: Value| {
+            let mut s = json!({"stage_id": "d", "kind": "deliver",
+                "exact_calls": [{"type": "git_action", "action_key": "push"}]});
+            if !on_revise.is_null() {
+                s["on_revise"] = on_revise;
+            }
+            json!({"stages": [s]})
+        };
+        let w = stage(json!({"goto": "v"}));
+        assert!(features(&w).contains("route:deliver.on_revise"));
+        assert_eq!(min_engine(&w), 7);
+        assert_eq!(minimum(&w, &rel), (7, Version::new(0, 7, 0)));
+        assert!(min_engine(&stage(Value::Null)) < 7);
+        // on_revise on another kind needs no new engine.
+        let work =
+            json!({"stages": [{"stage_id": "a", "kind": "work", "on_revise": {"goto": "a"}}]});
+        assert!(!features(&work).contains("route:deliver.on_revise"));
+        assert!(min_engine(&work) < 7);
     }
 
     #[test]

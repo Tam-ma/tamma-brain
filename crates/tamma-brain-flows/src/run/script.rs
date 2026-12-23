@@ -184,6 +184,8 @@ fn applies(stage: &CompiledStage, o: &str) -> bool {
         // Its children decide.
         _ if stage.kind == StageKind::Fanout => false,
         outcome::EXHAUSTED => exhausts(stage),
+        // A deliver stage revises only when it follows on_revise (engine 7).
+        outcome::REVISE if stage.kind == StageKind::Deliver => stage.revises_delivery,
         _ => stage_outcomes(stage.kind).contains(&o),
     }
 }
@@ -258,7 +260,7 @@ pub fn receipt_for(stage: &CompiledStage, name: &str) -> StepReceipt {
 /// The answer to a wait nothing is scripted for: go on, if that is offered.
 pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
     let has = |id: &&str| w.options.iter().any(|o| o.id == **id);
-    let choice = ["approve", "resume", "repair", "retry"]
+    let choice = ["approve", "resume", "repair", "reverify", "retry"]
         .iter()
         .find(|id| has(id))
         .map(|s| s.to_string())
@@ -268,6 +270,38 @@ pub fn default_answer(w: &AwaitHumanDirective) -> WaitAnswer {
         choice,
         answer: None,
     }
+}
+
+/// A made-up engine 7 pack: check → push, whose on_revise goes back to check.
+#[cfg(test)]
+pub(crate) fn revising_pack() -> CompiledPack {
+    let stage = |id: &str, kind: &str, extra: Value| {
+        let mut s = json!({"stage_id": id, "title": id, "role": "implementer",
+            "tier": "fast", "kind": kind, "template": "x", "max_retries": 1});
+        for (k, v) in extra.as_object().expect("object") {
+            s[k] = v.clone();
+        }
+        s
+    };
+    let pack = json!({"pack_id": "made-up", "version": "1.0.0", "workflows": [{
+    "workflow_id": "ship", "version": "1.0.0", "title": "Ship", "entry": "check",
+    "min_protocol": 2,
+    "requires": {"engine": ">=7", "gateway": ">=0.7.0"},
+    "limits": {"max_total_steps": 0, "max_loops": 1, "run_ttl_ms": 0,
+               "step_ttl_ms": 60000},
+    "gates": {"ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+              "plan": {"pass_at": 0.7, "revise_at": 0.4},
+              "gate": {"pass_at": 0.7, "revise_at": 0.4},
+              "autonomy": {"guided": 0.5, "autonomous": 0.8}},
+    "stages": [
+        stage("check", "verify", json!({"requires": {"tests_pass": true},
+            "on_pass": {"goto": "push"}, "on_fail": "retry"})),
+        stage("push", "deliver", json!({
+            "exact_calls": [{"type": "git_action", "action_key": "merge"}],
+            "on_pass": "complete", "on_fail": "retry",
+            "on_revise": {"goto": "check"}})),
+    ]}]});
+    CompiledPack::compile(&pack.to_string(), &|_| None).expect("pack")
 }
 
 #[cfg(test)]
@@ -293,6 +327,10 @@ mod tests {
             for o in stage_outcomes(s.kind) {
                 let want = match o {
                     outcome::EXHAUSTED => continue,
+                    // A deliver stage that does not revise cannot be given it.
+                    outcome::REVISE if s.kind == StageKind::Deliver && !s.revises_delivery => {
+                        continue
+                    }
                     outcome::REVISE if s.on_revise.is_none() => outcome::FAIL,
                     o => o,
                 };
@@ -352,7 +390,13 @@ mod tests {
                 "cannot have",
             ),
             (json!({"probe": [{"outcome": "exhausted"}]}), "cannot have"),
+            // `send` does not revise (no on_revise, engine below 7).
             (json!({"send": [{"outcome": "revise"}]}), "cannot have"),
+            // A deliver stage never reports a review verdict.
+            (
+                json!({"send": [{"outcome": "review_approval_unknown"}]}),
+                "cannot have",
+            ),
             (
                 json!({"probe": [{"receipt": {"status": "succeeded", "test_passed": true}}]}),
                 "unknown field test_passed",
@@ -377,6 +421,17 @@ mod tests {
         ] {
             Script::parse(&f.to_string(), &pack()).expect_err("refused");
         }
+        // A deliver stage that revises (engine 7) can be given it, and the
+        // engine reads it as revise.
+        let p = revising_pack();
+        let f = json!({"schema": RECEIPTS_SCHEMA, "stages": {"push": [{"outcome": "revise"}]}});
+        Script::parse(&f.to_string(), &p).expect("deliver revise");
+        let push = named(&p, "push");
+        assert!(push.revises_delivery);
+        assert_eq!(
+            outcome_name(&classify(push, &receipt_for(push, outcome::REVISE), true)),
+            outcome::REVISE
+        );
         let ok = json!({"probe": [{"receipt": {
             "status": "succeeded", "documents": [], "tests_passed": true,
             "notes": null, "child_summaries": []
