@@ -1750,13 +1750,20 @@ async fn real_cell_contract() {
         // client cannot start a sub-flow or an unknown id. Before #817 (the
         // live cells' job) only the refusals, which must be the same.
         // A matrix entry that requires a feature (REQUIRE_FILE_POOLS,
-        // REQUIRE_DATA_CALLS, REQUIRE_RELEASE_PUBLISH) fails here when run.sh
-        // did not find it, instead of skipping its cases (run.sh fails first;
-        // this is the second lock).
+        // REQUIRE_DATA_CALLS, REQUIRE_RELEASE_PUBLISH, REQUIRE_READ_ONLY_STEPS,
+        // REQUIRE_PR_DELIVERY, REQUIRE_PREVIEW_TEARDOWN, REQUIRE_LOCAL_FLOWS,
+        // REQUIRE_OPEN_APPROVAL_WAITS) fails here when run.sh did not find it,
+        // instead of skipping its cases (run.sh fails first; this is the
+        // second lock).
         for (feature, found) in [
             ("FILE_POOLS", file_pools()),
             ("DATA_CALLS", data_calls()),
             ("RELEASE_PUBLISH", release_publish()),
+            ("READ_ONLY_STEPS", read_only_steps()),
+            ("PR_DELIVERY", pr_delivery()),
+            ("PREVIEW_TEARDOWN", preview_teardown()),
+            ("LOCAL_FLOWS", local_flows()),
+            ("OPEN_APPROVAL_WAITS", open_approval_waits()),
         ] {
             let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
             assert!(
@@ -1775,6 +1782,56 @@ async fn real_cell_contract() {
         // Engine 16 (Tamma #840): the call that publishes a release.
         if release_publish() {
             release_publish_cases(&catalog_seat).await;
+        }
+        // Tamma #848: a blocked step its stage has no route for, on every
+        // cell (open_wait_cases). `local-notes` is a flow of #817's cells.
+        if file_pools() {
+            let seat = h
+                .client_on("contract", "open-wait-seat", CellPool::Desktop)
+                .await;
+            open_wait_cases(&seat).await;
+        }
+        // Engine 17 (Tamma #849): a stage that may only read. Engine 18
+        // (#853): the pull request calls and the preview teardown. Each on a
+        // seat of its own. What needs the gateway to take the capability (the
+        // catalog with it, and every step of a run started with it: a gateway
+        // before #119 drops a step's read_only and refuses a call param that
+        // is a whole number, such as forge.pr.checks.wait's deadline_minutes)
+        // runs only on a gateway that takes it from the header
+        // (REQUIRE_GATEWAY_<feature>=1, set in CI since #119, requires it); the
+        // rest, the flow left out and refused without it, on every gateway.
+        if read_only_steps() {
+            let gateway = gateway_check("Read-only check", "READ_ONLY_STEPS", READ_ONLY_STEPS);
+            let seat = h
+                .client_on("contract", "read-only-seat", CellPool::Desktop)
+                .await;
+            read_only_cases(&seat, gateway).await;
+        }
+        if pr_delivery() {
+            let gateway = gateway_check("PR delivery check", "PR_DELIVERY", PR_DELIVERY);
+            let seat = h
+                .client_on("contract", "pr-delivery-seat", CellPool::Desktop)
+                .await;
+            pr_delivery_cases(&seat, gateway).await;
+        }
+        if preview_teardown() {
+            let gateway = gateway_check(
+                "Preview teardown check",
+                "PREVIEW_TEARDOWN",
+                PREVIEW_TEARDOWN,
+            );
+            let seat = h
+                .client_on("contract", "preview-seat", CellPool::Desktop)
+                .await;
+            preview_teardown_cases(&seat, gateway).await;
+        }
+        // Engine 19 (Tamma #854): a shared flow of the client.
+        if local_flows() {
+            let gateway = gateway_check("Local flow check", "LOCAL_FLOWS", LOCAL_FLOWS);
+            let seat = h
+                .client_on("contract", "local-flow-seat", CellPool::Desktop)
+                .await;
+            local_flow_cases(&seat, gateway).await;
         }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
@@ -2233,14 +2290,30 @@ fn as_role(mut receipt: Value, directive: &Value) -> Value {
     receipt
 }
 
+/// The `run.resumed` events of the run `token` names, as its ledger
+/// (`/v1/workflows/events`) lists them.
+async fn resumed_events(c: &Client<'_>, token: &Value, with: &[(&str, &str)]) -> usize {
+    let ev = c
+        .post_with_headers("/v1/workflows/events", json!({"run_token": token}), with)
+        .await;
+    assert_eq!(ev.status, StatusCode::OK, "events: {}", shown(&ev.body));
+    ev.body["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events: {}", shown(&ev.body)))
+        .iter()
+        .filter(|e| e["kind"] == "run.resumed")
+        .count()
+}
+
 /// Tamma engine 17-19 (#119), on real cells: for each capability the gateway
 /// keeps from a start (`SEALED_STEP_CAPABILITIES`), a run whose start
 /// declared it:
 /// - without it in the header, gets exactly `422 PROTOCOL.UPDATE_REQUIRED`,
 ///   `step_needs_client_update: …`, `missing_capability` naming it, on
 ///   next-step, on an answer and on a resume, and nothing reaches the cell:
-///   the run's high-water mark is unchanged, the answer is not the cell's
-///   `409` (the run is at no wait), and the very receipt then moves it on;
+///   the run's high-water mark is unchanged, its ledger has no new
+///   `run.resumed`, the answer is not the cell's `409` (the run is at no
+///   wait), and the very receipt then moves it on;
 /// - with it, resumes where it was and moves on.
 async fn sealed_capability_cases(c: &Client<'_>) {
     let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
@@ -2284,6 +2357,7 @@ async fn sealed_capability_cases(c: &Client<'_>) {
         let resume = json!({"run_token": cur.run_token, "resume_state": "suspended"});
         let answer = json!({"run_token": cur.run_token, "wait_id": "wait-sealed",
                             "choice": "go", "client_request_id": format!("sealed-{cap}")});
+        let resumes_before = resumed_events(c, &cur.run_token, with).await;
         for (path, body) in [
             ("/v1/workflows/next-step", &next),
             ("/v1/workflows/respond", &resume),
@@ -2307,6 +2381,11 @@ async fn sealed_capability_cases(c: &Client<'_>) {
             assert_eq!(r.body["missing_capability"], *cap, "{cap} {path}");
         }
         assert_eq!(mark(), before, "{cap}: the run did not move");
+        assert_eq!(
+            resumed_events(c, &cur.run_token, with).await,
+            resumes_before,
+            "{cap}: the refused resume records no run.resumed"
+        );
 
         let resumed = c
             .post_with_headers("/v1/workflows/respond", resume, with)
@@ -2763,7 +2842,7 @@ fn disabled_flows() -> Vec<String> {
 
 /// Coded roots that only the Desktop pool runs, whatever their file says
 /// (Tamma `DesktopOnlyRoots`).
-const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
+const CODED_DESKTOP_ONLY: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
 /// Coded flows only a fan-out starts (Tamma `ChildWorkflows` that are no root).
 const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
 /// Made-up catalog flows whose ids the cells before Tamma #817 have no entry
@@ -2782,7 +2861,8 @@ const LATER_READS_FLOW: &str = "fix-and-check";
 /// for_each`, before a cell lists or starts it: the made-up flows' features
 /// (tests/cell-contract/flows/generate.py), from engine 9 on.
 /// A flow with more than one gate is listed once per gate; `ship-release` has
-/// its gates from its child flow `release-part`.
+/// its gates from its child flow `release-part`. The gates a flow's file
+/// shows by itself (file_gates) are added to these (gates_of).
 const GATES: [(&str, &str); 9] = [
     ("file-issues", "data_calls"),
     ("plan", "calls_and_fill"),
@@ -2815,17 +2895,84 @@ fn store_roots_in(pool: &str) -> Vec<String> {
         .collect()
 }
 
-/// The roots of `pool` a client declaring `capabilities` sees in the catalog:
-/// those whose gate (GATES), if any, it declares.
+/// The capabilities the file of the store flow `id` (and of each flow it
+/// starts) needs a client to declare, by Tamma's rules
+/// (BrainCellBridgeService's start needs): `calls_and_fill` for a stage with
+/// a `call` or `after` (CatalogFlowPolicy.NeedsCallsAndFill),
+/// `read_only_steps` for one that says `read_only` (engine 17),
+/// `pr_delivery` for a call of `merge_pull_request` or
+/// `forge.pr.checks.wait`, `preview_teardown` for one of `preview.teardown`
+/// (engine 18), `local_flows` for one of `local_flow.run` (engine 19), and
+/// `for_each_flows` for a stage with `for_each` and `sub_flow`. None for a
+/// coded flow.
+fn file_gates(id: &str) -> Vec<&'static str> {
+    let Some(spec) = store_spec_of(id) else {
+        return Vec::new();
+    };
+    let mut gates = Vec::new();
+    let mut add = |gate: &'static str| {
+        if !gates.contains(&gate) {
+            gates.push(gate);
+        }
+    };
+    for stage in spec["stages"].as_array().expect("stages") {
+        let calls: Vec<Value> = if stage["call"].is_object() {
+            vec![stage["call"].clone()]
+        } else {
+            stage["after"].as_array().cloned().unwrap_or_default()
+        };
+        if stage.get("call").is_some() || stage.get("after").is_some() {
+            add("calls_and_fill");
+        }
+        if stage["read_only"] == true {
+            add(READ_ONLY_STEPS);
+        }
+        for call in &calls {
+            match call["key"].as_str().unwrap_or_default() {
+                MERGE_PR_KEY | CHECKS_WAIT_KEY => add(PR_DELIVERY),
+                PREVIEW_TEARDOWN_KEY => add(PREVIEW_TEARDOWN),
+                LOCAL_FLOW_KEY => add(LOCAL_FLOWS),
+                _ => {}
+            }
+        }
+        if stage.get("for_each").is_some() && stage.get("sub_flow").is_some() {
+            add("for_each_flows");
+        }
+        if let Some(child) = stage["sub_flow"]["workflow_id"].as_str() {
+            for gate in file_gates(child) {
+                add(gate);
+            }
+        }
+    }
+    gates
+}
+
+/// Every gate of the store flow `id`: GATES's and its file's (file_gates).
+fn gates_of(id: &str) -> Vec<&'static str> {
+    let mut gates: Vec<&'static str> = GATES
+        .iter()
+        .filter(|(flow, _)| *flow == id)
+        .map(|(_, cap)| *cap)
+        .collect();
+    for gate in file_gates(id) {
+        if !gates.contains(&gate) {
+            gates.push(gate);
+        }
+    }
+    gates
+}
+
+/// The roots of `pool` a client declaring `capabilities` in the header sees
+/// in the catalog: those whose every gate (gates_of) it declares and this
+/// gateway takes from the header (header_takes).
 fn catalog_ids_for(pool: &str, capabilities: &str) -> Vec<String> {
     let declared: Vec<&str> = capabilities.split(',').map(str::trim).collect();
     store_roots_in(pool)
         .into_iter()
         .filter(|id| {
-            GATES
+            gates_of(id)
                 .iter()
-                .filter(|(flow, _)| flow == id)
-                .all(|(_, cap)| declared.contains(cap))
+                .all(|cap| declared.contains(cap) && header_takes(cap))
         })
         .collect()
 }
@@ -3041,14 +3188,14 @@ async fn start_matches_catalog(c: &Client<'_>, entry: &Value, start: &Resp) {
 }
 
 /// A v2 start of a listed root as a client declaring `capabilities`: the
-/// Desktop cycle for a made-up `docs` task, `desktop-coding` and `local-notes`
-/// (Desktop-only by its file) with the `run_context` a Desktop-only root
+/// Desktop cycle for a made-up `docs` task, the coded Desktop-only roots and
+/// `local-notes` (Desktop-only by its file) with the `run_context` a Desktop-only root
 /// needs, any other with a plain issue.
 async fn start_listed(c: &Client<'_>, entry: &Value, capabilities: &str) -> Resp {
     let id = entry["id"].as_str().expect("id");
     let body = match id {
         "desktop-issue-cycle" => made_up_cycle("Catalog check: a listed flow starts", &[]),
-        "desktop-coding" | "local-notes" => json!({
+        "desktop-coding" | "desktop-debug" | "desktop-requirements" | "local-notes" => json!({
             "workflow_id": id,
             "issue": issue(),
             "protocol_version": "v2",
@@ -3075,9 +3222,13 @@ async fn catalog_cases(c: &Client<'_>) {
     const ALL: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows";
     // The Desktop roots of the store that need a capability beyond BASE.
     let roots = store_roots_in("desktop");
-    let gated: Vec<(&str, &str)> = GATES
-        .into_iter()
-        .filter(|(flow, _)| roots.iter().any(|r| r == flow))
+    let gated: Vec<(&str, &str)> = roots
+        .iter()
+        .flat_map(|flow| {
+            gates_of(flow)
+                .into_iter()
+                .map(move |cap| (flow.as_str(), cap))
+        })
         .collect();
 
     let base = catalog_declaring(c, BASE, &[]).await;
@@ -3191,14 +3342,13 @@ async fn catalog_cases(c: &Client<'_>) {
 }
 
 /// Every capability a current client declares, `data_calls`, engine 16's
-/// `release_publish`, engine 17's `read_only_steps` and engine 18's
+/// `release_publish`, engine 17's `read_only_steps`, engine 18's
 /// `pr_delivery` and `preview_teardown`, and engine 19's `local_flows`
-/// included: the catalog
-/// then leaves out no flow for want of one. A cell before engine 16 does not
-/// know `release_publish` (nor one before engine 17 `read_only_steps`), and
-/// reads past it.
-const EVERY_CAPABILITY: &str =
-    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, local_flows";
+/// included: the catalog then leaves
+/// out no flow for want of one. A cell before an engine does not know its
+/// capabilities, and reads past them; so does this gateway in the header
+/// (gateway_negotiates).
+const EVERY_CAPABILITY: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, local_flows";
 
 /// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
 fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
@@ -3230,8 +3380,25 @@ async fn refused_without_a_run(
     capabilities: &str,
     want: (StatusCode, &str),
 ) {
+    refused_without_a_run_as(c, what, workflow, capabilities, want, false).await;
+}
+
+/// refused_without_a_run, with the capabilities in the start's body when
+/// `in_body`, else in its header.
+async fn refused_without_a_run_as(
+    c: &Client<'_>,
+    what: &str,
+    workflow: &str,
+    capabilities: &str,
+    want: (StatusCode, &str),
+    in_body: bool,
+) {
     let before = active_run_ids(c).await;
-    let r = start_declaring(c, workflow, capabilities).await;
+    let r = if in_body {
+        start_declaring_in_body(c, workflow, capabilities).await
+    } else {
+        start_declaring(c, workflow, capabilities).await
+    };
     let after = active_run_ids(c).await;
     eprintln!(
         ">>> {what}: start of {workflow}: HTTP {} {}; active runs {} before, {} after, same: {}",
@@ -3278,8 +3445,29 @@ async fn catalog_pool_cases(c: &Client<'_>) {
             .iter()
             .map(|w| w["id"].as_str().expect("id"))
             .collect();
-        let want = store_roots_in(pool);
-        eprintln!(">>> Pool check: {pool} catalog {ids:?}, the files' roots for {pool} {want:?}");
+        // The files' roots, but those with a gate this gateway does not take
+        // from the header: the catalog negotiates through the header only.
+        let roots = store_roots_in(pool);
+        let want = catalog_ids_for(pool, EVERY_CAPABILITY);
+        let held: Vec<(&String, Vec<&str>)> = roots
+            .iter()
+            .filter(|id| !want.contains(id))
+            .map(|id| {
+                let caps = gates_of(id)
+                    .into_iter()
+                    .filter(|c| !header_takes(c))
+                    .collect();
+                (id, caps)
+            })
+            .collect();
+        eprintln!(
+            ">>> Pool check: {pool} catalog {ids:?}, the files' roots for {pool} {roots:?}, \
+             left out for capabilities this gateway does not take from the header: {held:?}"
+        );
+        assert!(
+            held.iter().all(|(_, caps)| !caps.is_empty()),
+            "{pool}: a root left out for no gate: {held:?}"
+        );
         assert_eq!(ids, want, "{pool}: {}", shown(&r.body));
         for f in store_flows() {
             if f.subflow || CODED_CHILD_ONLY.contains(&f.id.as_str()) {
@@ -3421,7 +3609,8 @@ async fn data_call_cases(c: &Client<'_>) {
 const RELEASE_PUBLISH_KEY: &str = "git.release.publish";
 
 /// Whether a call of the made-up flows changes something: its entry's
-/// `changes_something` in Tamma's activity catalog at f64987a
+/// `changes_something` in Tamma's activity catalog at f64987a, and for the
+/// engine 18 calls at 74cb1fb
 /// (flows/brain/catalog/activity-catalog.json), by type and key. A
 /// `verify_gate` has no key and changes nothing (Tamma `CatalogCalls.Verify`).
 /// A call the store's flows use that is not listed here fails the test, so
@@ -3433,8 +3622,9 @@ fn call_changes(id: &str, call: &Value) -> bool {
         call["key"].as_str().unwrap_or_default(),
     ) {
         ("verify_gate", _) => false,
-        ("git_action", "commit") => true,
-        ("tracker_action", "tracker.issue.create" | RELEASE_PUBLISH_KEY) => true,
+        ("git_action", "commit" | MERGE_PR_KEY) => true,
+        ("tracker_action", "tracker.issue.create" | RELEASE_PUBLISH_KEY | PREVIEW_TEARDOWN_KEY) => true,
+        ("tracker_action", CHECKS_WAIT_KEY | LOCAL_FLOW_KEY) => false,
         _ => panic!(
             "{id}: look up the call {call} in Tamma's activity catalog (changes_something) and add it here"
         ),
@@ -3450,8 +3640,9 @@ const WORKTREE_TOOLS: [&str; 5] = ["read", "grep", "glob", "edit", "write"];
 /// flow it starts, can change something outside the run's own worktree: one
 /// of its calls changes something (call_changes), or, on a stage that is not
 /// a gate, an `action_key`, a `human_approval_action`, the proof
-/// `action_done`, or a tool other than WORKTREE_TOOLS. A stage's calls are
-/// its `call`, or when it has none its `after` (Tamma `CallsOf`), gate or not.
+/// `action_done`, or a tool other than WORKTREE_TOOLS; the tools of a stage
+/// that says `read_only` do not count (Tamma #849). A stage's calls are its
+/// `call`, or when it has none its `after` (Tamma `CallsOf`), gate or not.
 ///
 /// Not to be confused with a call's own `delivers` in the activity catalog,
 /// which says the call delivers the run's code (a push, a pull request, a
@@ -3476,11 +3667,12 @@ fn reaches_outside(id: &str) -> bool {
                 && (stage.get("action_key").is_some()
                     || stage.get("human_approval_action").is_some()
                     || stage["proof_kind"] == "action_done"
-                    || stage["allowed_tools"].as_array().is_some_and(|tools| {
-                        tools
-                            .iter()
-                            .any(|t| !WORKTREE_TOOLS.contains(&t.as_str().expect("tool")))
-                    }));
+                    || (stage["read_only"] != true
+                        && stage["allowed_tools"].as_array().is_some_and(|tools| {
+                            tools
+                                .iter()
+                                .any(|t| !WORKTREE_TOOLS.contains(&t.as_str().expect("tool")))
+                        })));
             calls_change
                 || outside
                 || stage["sub_flow"]["workflow_id"]
@@ -3757,6 +3949,855 @@ async fn release_publish_cases(c: &Client<'_>) {
             assert_eq!(kind, "execute", "{}", shown(&after.body));
             assert_eq!(cur.stage, denied_to, "{}", shown(&after.body));
             let cancelled = cancel(c, &after.body["run_token"]).await;
+            assert_eq!(
+                cancelled.status,
+                StatusCode::OK,
+                "{}",
+                shown(&cancelled.body)
+            );
+        }
+    }
+}
+
+/// Tamma engine 17 (#849): the capability of a client that keeps a step
+/// that says `read_only` to reads.
+const READ_ONLY_STEPS: &str = "read_only_steps";
+/// Tamma engine 18 (#853): the capability of a client that makes the calls
+/// `merge_pull_request` and `forge.pr.checks.wait`.
+const PR_DELIVERY: &str = "pr_delivery";
+/// Tamma engine 18 (#853): the capability of a client that makes the call
+/// `preview.teardown`.
+const PREVIEW_TEARDOWN: &str = "preview_teardown";
+/// The made-up flow with a stage that may only read.
+const READ_ONLY_FLOW: &str = "look-first";
+/// The made-up flow that waits for its pull request's checks and merges it.
+const PR_FLOW: &str = "merge-when-green";
+/// The made-up flow that takes down a preview an earlier stage handed back.
+const PREVIEW_FLOW: &str = "drop-preview";
+/// Tamma engine 19 (#854): the capability of a client that runs its shared
+/// flow `run.worktrees.prepare` for the call `local_flow.run`.
+const LOCAL_FLOWS: &str = "local_flows";
+/// The made-up flow that runs `sample-repository` for each repository it lists.
+const LOCAL_FLOW_PARENT: &str = "sample-repositories";
+/// Its child, whose first stage calls `local_flow.run`.
+const LOCAL_FLOW_CHILD: &str = "sample-repository";
+const LOCAL_FLOW_KEY: &str = "local_flow.run";
+const CHECKS_WAIT_KEY: &str = "forge.pr.checks.wait";
+const MERGE_PR_KEY: &str = "merge_pull_request";
+const PREVIEW_TEARDOWN_KEY: &str = "preview.teardown";
+/// The tools a `read_only` step may have (Tamma #849, and #853's three
+/// that read git, the code host and the tracker without a shell).
+const READ_ONLY_TOOLS: [&str; 7] = [
+    "read",
+    "grep",
+    "glob",
+    "bash",
+    "git_read",
+    "forge_read",
+    "tracker_read",
+];
+
+/// Cells with stages that may only read (Tamma #849, engine 17): run.sh
+/// reads it from their source.
+fn read_only_steps() -> bool {
+    std::env::var("CELL_CONTRACT_READ_ONLY_STEPS").is_ok_and(|v| v == "1")
+}
+
+/// Cells with the pull request calls (Tamma #853, engine 18): run.sh reads
+/// it from their source.
+fn pr_delivery() -> bool {
+    std::env::var("CELL_CONTRACT_PR_DELIVERY").is_ok_and(|v| v == "1")
+}
+
+/// Cells with the preview teardown call (Tamma #853, engine 18): run.sh
+/// reads it from their source.
+fn preview_teardown() -> bool {
+    std::env::var("CELL_CONTRACT_PREVIEW_TEARDOWN").is_ok_and(|v| v == "1")
+}
+
+/// Cells with the call that runs a shared flow of the client (Tamma #854,
+/// engine 19): run.sh reads it from their source.
+fn local_flows() -> bool {
+    std::env::var("CELL_CONTRACT_LOCAL_FLOWS").is_ok_and(|v| v == "1")
+}
+
+/// Cells whose catalog flows wait for the person, with no deadline, at a
+/// `needs_approval` or `blocked` the stage has no route for and no
+/// `timeout_seconds` (Tamma #848). Older cells end such a wait after an
+/// hour. run.sh reads it from their source.
+fn open_approval_waits() -> bool {
+    std::env::var("CELL_CONTRACT_OPEN_APPROVAL_WAITS").is_ok_and(|v| v == "1")
+}
+
+/// Whether this gateway takes `capability` from the client capability
+/// header. It ignores a token it does not know, so a catalog request (which
+/// negotiates through the header only) never carries it to the cell; a
+/// start's body carries every capability as it is.
+fn gateway_negotiates(capability: &str) -> bool {
+    let mut req: tamma_brain_protocol::StartRunRequest =
+        serde_json::from_value(json!({"workflow_id": "probe", "issue": issue()}))
+            .expect("a start request");
+    tamma_brain_protocol::merge_header_capabilities_all(&mut req, [capability])
+        .expect("one capability");
+    tamma_brain_protocol::client_declares(req.capabilities.as_deref(), capability)
+}
+
+/// gateway_negotiates, and a gateway that must take `capability` from the
+/// header (REQUIRE_GATEWAY_<CAPABILITY>=1, its matrix entry) fails the run
+/// if it does not.
+fn header_takes(capability: &str) -> bool {
+    let passes = gateway_negotiates(capability);
+    let required = std::env::var(format!("REQUIRE_GATEWAY_{}", capability.to_uppercase()))
+        .is_ok_and(|v| v == "1");
+    assert!(
+        passes || !required,
+        "this cell version requires a gateway that takes {capability} from the header"
+    );
+    passes
+}
+
+/// Whether the gateway the test runs takes `capability` from the header:
+/// printed, and required when REQUIRE_GATEWAY_<feature>=1 (its matrix
+/// entry), which fails the run if it does not.
+fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
+    let passes = gateway_negotiates(capability);
+    let required = std::env::var(format!("REQUIRE_GATEWAY_{feature}")).is_ok_and(|v| v == "1");
+    eprintln!(
+        ">>> {check}: this gateway takes {capability} from the header: {passes} (required: {})",
+        u8::from(required)
+    );
+    assert!(
+        passes || !required,
+        "this cell version requires a gateway that passes {capability}"
+    );
+    passes
+}
+
+/// Says that the run cases of `flow`, started with `capability`, did not
+/// run: this gateway does not take the capability (one before #119, the
+/// gateway change for engines 17 to 19). With REQUIRE_GATEWAY_<feature>=1,
+/// as CI sets it, gateway_check fails instead.
+fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
+    eprintln!(
+        ">>> {check}: the runs of {flow} with {capability} NOT CHECKED: this gateway does not take {capability} (the gateway PR for engines 17 to 19)"
+    );
+}
+
+/// EVERY_CAPABILITY without `capability`.
+fn every_capability_but(capability: &str) -> String {
+    EVERY_CAPABILITY
+        .split(',')
+        .map(str::trim)
+        .filter(|c| *c != capability)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A v2 start of `workflow` that declares `capabilities` in its body. The
+/// gateway passes a body's capabilities on to the cell as they are, ones it
+/// does not know too.
+async fn start_declaring_in_body(c: &Client<'_>, workflow: &str, capabilities: &str) -> Resp {
+    let caps: Vec<&str> = capabilities
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    c.post(
+        "/v1/workflows/start",
+        json!({"workflow_id": workflow, "issue": issue(), "protocol_version": "v2", "capabilities": caps}),
+    )
+    .await
+}
+
+/// Without `capability` (every other one declared), on either pool: the
+/// catalog leaves `flow` out, and a start of it, with the capabilities in the
+/// header or in the body, is `422 PROTOCOL.UPDATE_REQUIRED`, with no run and
+/// the seat's active runs as they were.
+async fn left_out_without(c: &Client<'_>, check: &str, flow: &str, capability: &str) {
+    let caps = every_capability_but(capability);
+    for pool in ["desktop", "saas"] {
+        let client = on_pool(c, pool);
+        let r = catalog_declaring(&client, &caps, &[]).await;
+        let listed = catalog_entries(&format!("{pool} pool, without {capability}"), &r);
+        eprintln!(
+            ">>> {check}: {pool} pool, without {capability}: {flow} listed: {}",
+            catalog_entry(&listed, flow).is_some()
+        );
+        assert!(
+            catalog_entry(&listed, flow).is_none(),
+            "{pool}: {flow} without {capability}: {}",
+            shown(&r.body)
+        );
+        for in_body in [false, true] {
+            refused_without_a_run_as(
+                &client,
+                &format!(
+                    "{check}: {pool} pool, without {capability}, in the {}",
+                    if in_body { "body" } else { "header" }
+                ),
+                flow,
+                &caps,
+                (StatusCode::UNPROCESSABLE_ENTITY, "PROTOCOL.UPDATE_REQUIRED"),
+                in_body,
+            )
+            .await;
+        }
+    }
+}
+
+/// With every capability, through a gateway that takes `capability` from
+/// the header: the catalog lists `flow`, available, with the
+/// `delivers_changes` its files give it; a start of it from the header
+/// agrees.
+async fn listed_with(c: &Client<'_>, check: &str, flow: &str) {
+    let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
+    let listed = catalog_entries(&format!("{check}: every capability"), &r);
+    let entry = catalog_entry(&listed, flow)
+        .unwrap_or_else(|| panic!("{flow} is not listed: {}", shown(&r.body)))
+        .clone();
+    let want = reaches_outside(flow);
+    eprintln!(
+        ">>> {check}: every capability: {flow} available={} delivers_changes={} (files: {want})",
+        entry["available"], entry["delivers_changes"]
+    );
+    assert_eq!(entry["available"], true, "{}", shown(&entry));
+    assert_eq!(entry["delivers_changes"], want, "{}", shown(&entry));
+    let started = start_declaring(c, flow, EVERY_CAPABILITY).await;
+    start_matches_catalog(c, &entry, &started).await;
+}
+
+/// A start of `flow` declaring every capability in its body: 200, with the
+/// `delivers_changes` the files give the flow, at the file's first stage.
+async fn started_in_body(c: &Client<'_>, check: &str, flow: &str) -> (Cursor, Value) {
+    let start = start_declaring_in_body(c, flow, EVERY_CAPABILITY).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    eprintln!(
+        ">>> {check}: start of {flow}, capabilities in the body: delivers_changes={} (files: {})",
+        start.body["delivers_changes"],
+        reaches_outside(flow)
+    );
+    assert_eq!(
+        start.body["delivers_changes"],
+        reaches_outside(flow),
+        "{}",
+        shown(&start.body)
+    );
+    let cur = Cursor::from_start(&start);
+    let first = store_spec(flow)["stages"][0]["stage_id"].clone();
+    assert_eq!(cur.stage, first.as_str().expect("stage id"));
+    (cur, start.body["directive"].clone())
+}
+
+/// The one stage of the store flow `id` whose `call` has `key`, and the call
+/// as it must reach the client: a `tracker_action`'s `action` and `params`,
+/// a `git_action`'s `action_key` and nothing else.
+fn call_stage_of(id: &str, key: &str) -> (Value, Value) {
+    let stages = stages_calling(id, key);
+    assert_eq!(stages.len(), 1, "{id}: one stage calls {key}");
+    let stage = stages[0].clone();
+    let call = &stage["call"];
+    let wire = match call["type"].as_str().expect("call type") {
+        "tracker_action" if call.get("params").is_some() => {
+            json!({"type": "tracker_action", "action": key, "params": call["params"]})
+        }
+        "tracker_action" => json!({"type": "tracker_action", "action": key}),
+        "git_action" => json!({"type": "git_action", "action_key": key}),
+        other => panic!("{id}: a {other} call"),
+    };
+    (stage, wire)
+}
+
+/// The step at a stage with a call, as the client got it: exactly that call
+/// and no model turn, the file's `reads_stages`, and `max_retries` 0 when
+/// the call changes something (nothing then runs it twice by itself).
+fn check_call_step(check: &str, id: &str, step: &Value, stage: &Value, wire: &Value) {
+    eprintln!(
+        ">>> {check}: the {} step's calls {}, reads_stages {}, max_retries {}",
+        stage["stage_id"], step["exact_calls"], step["reads_stages"], step["max_retries"]
+    );
+    assert_eq!(step["stage_id"], stage["stage_id"], "{}", shown(step));
+    assert_eq!(
+        step["exact_calls"],
+        json!([wire]),
+        "{check}: {}",
+        shown(step)
+    );
+    assert_eq!(
+        step["reads_stages"],
+        stage["reads_stages"],
+        "{check}: {}",
+        shown(step)
+    );
+    if call_changes(id, &stage["call"]) {
+        assert_eq!(step["max_retries"], 0, "{check}: {}", shown(step));
+    }
+}
+
+/// The client's receipt of a call with no model turn, as Tamma's contract
+/// fixture has it.
+fn call_receipt(key: &str, outcome: &str) -> Value {
+    json!({"status": "succeeded", "documents": [], "action_outcome": outcome, "action_key": key})
+}
+
+/// Engine 17 (Tamma #849, and #853's read tools): the made-up `look-first`
+/// has a stage that says `read_only: true`, with a shell and the three
+/// tools that read git, the code host and the tracker. Without
+/// `read_only_steps` it is left out of the catalog and does not start
+/// (left_out_without). With it, it starts with `delivers_changes` false (a
+/// shell in such a stage is no change), and its step has exactly the
+/// file's tools, each one a read-only stage may have; the next stage's
+/// step does not say `read_only`. The catalog lists the flow too, and the
+/// step says `"read_only": true`. All but the flow left out need a gateway
+/// that knows the capability (gateway_negotiates): one before #119 drops the
+/// field.
+async fn read_only_cases(c: &Client<'_>, gateway: bool) {
+    const CHECK: &str = "Read-only check";
+    let spec = store_spec(READ_ONLY_FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    let at = stages
+        .iter()
+        .position(|s| s["read_only"] == true)
+        .unwrap_or_else(|| panic!("{READ_ONLY_FLOW}: no read_only stage"));
+    assert_eq!(at, 0, "{READ_ONLY_FLOW}: the read_only stage comes first");
+    let mut want_tools: Vec<String> = stages[at]["allowed_tools"]
+        .as_array()
+        .expect("allowed_tools")
+        .iter()
+        .map(|t| t.as_str().expect("tool").to_string())
+        .collect();
+    want_tools.sort();
+    for t in ["git_read", "forge_read", "tracker_read"] {
+        assert!(
+            want_tools.iter().any(|w| w == t),
+            "{READ_ONLY_FLOW}: give the read_only stage {t}"
+        );
+    }
+    assert!(
+        !reaches_outside(READ_ONLY_FLOW),
+        "{READ_ONLY_FLOW}: only the read_only stage may have a shell"
+    );
+
+    left_out_without(c, CHECK, READ_ONLY_FLOW, READ_ONLY_STEPS).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, READ_ONLY_FLOW, READ_ONLY_STEPS);
+        return;
+    }
+    listed_with(c, CHECK, READ_ONLY_FLOW).await;
+
+    let (mut cur, step) = started_in_body(c, CHECK, READ_ONLY_FLOW).await;
+    let tools = provider_tools(&step);
+    eprintln!(
+        ">>> {CHECK}: the {} step: tools {tools:?}, read_only {}",
+        cur.stage,
+        step.get("read_only").unwrap_or(&Value::Null)
+    );
+    assert_eq!(tools, want_tools, "{}", shown(&step));
+    assert!(
+        tools.iter().all(|t| READ_ONLY_TOOLS.contains(&t.as_str())),
+        "{}",
+        shown(&step)
+    );
+    assert_eq!(step["read_only"], true, "{}", shown(&step));
+    let (kind, next) = cur.step(c, as_role(receipt(&[]), &step)).await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    let next_step = &next.body["decision"]["body"];
+    assert_eq!(cur.stage, stages[at + 1]["stage_id"].as_str().expect("id"));
+    assert!(next_step.get("read_only").is_none(), "{}", shown(next_step));
+    let (kind, done) = cur.step(c, as_role(receipt(&[]), next_step)).await;
+    eprintln!(">>> {CHECK}: {READ_ONLY_FLOW} after its last stage: {kind}");
+    assert_eq!(kind, "complete", "{}", shown(&done.body));
+}
+
+/// What the stage's route for `result` must lead to: `next`, the next
+/// stage's step; `escalate`, the run's escalation; `ask`, a wait for the
+/// person at the same stage.
+fn result_leads_to(stages: &[Value], at: usize, result: &str) -> (&'static str, Option<String>) {
+    let route = &stages[at]["routes"][result];
+    match route.as_str() {
+        Some("next") => (
+            "execute",
+            Some(
+                stages[at + 1]["stage_id"]
+                    .as_str()
+                    .expect("stage id")
+                    .to_string(),
+            ),
+        ),
+        Some("escalate") => ("escalate", None),
+        Some("ask") => (
+            "await_human",
+            Some(stages[at]["stage_id"].as_str().expect("id").to_string()),
+        ),
+        _ => panic!("result {result}: route {route}: say here what it leads to"),
+    }
+}
+
+/// The test's clock, in milliseconds since the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+}
+
+/// A wait the cell made at a `needs_approval` or `blocked` that `stage` (of
+/// a flow with routes, Tamma `UsesRoutes`) has no route for, on the wait
+/// itself and on the seat's active runs. With the stage's
+/// `timeout_seconds` (60 to 86400) it ends that long after it was made, on
+/// every cell. Without it, cells with Tamma #848 give it no deadline
+/// (`expires_at_ms` 0); older ones the default hour
+/// (`WaitForHumanResponseActivity.DefaultTimeoutSeconds`).
+async fn check_open_wait(
+    c: &Client<'_>,
+    check: &str,
+    workflow: &str,
+    stage: &Value,
+    wait: &Value,
+    made_at: u64,
+) {
+    let run = active_run_of(c, workflow).await;
+    let expires = wait["expires_at_ms"].as_u64().expect("expires_at_ms");
+    let want_secs = match stage["timeout_seconds"].as_u64() {
+        Some(t) => Some(t.clamp(60, 86_400)),
+        None if open_approval_waits() => None,
+        None => Some(3_600),
+    };
+    eprintln!(
+        ">>> {check}: {workflow} waits at {} ({} {}): expires_at_ms {} ({}), on /active {}; the stage's timeout_seconds {}, so want {}",
+        wait["stage_id"],
+        wait["kind"],
+        wait["reason_code"],
+        expires,
+        if expires == 0 {
+            "no deadline".to_string()
+        } else {
+            format!("{}s after the step", expires.saturating_sub(made_at) / 1000)
+        },
+        run["wait"]["expires_at_ms"],
+        stage["timeout_seconds"],
+        want_secs.map_or("no deadline".to_string(), |s| format!("{s}s"))
+    );
+    assert_eq!(run["wait"]["wait_id"], wait["wait_id"], "{}", shown(&run));
+    assert_eq!(
+        run["wait"]["expires_at_ms"],
+        wait["expires_at_ms"],
+        "{}",
+        shown(&run)
+    );
+    match want_secs {
+        None => assert_eq!(expires, 0, "{check}: {}", shown(wait)),
+        Some(secs) => assert!(
+            expires >= made_at + secs * 1000 - 30_000 && expires <= now_ms() + secs * 1000 + 30_000,
+            "{check}: not {secs}s: {}",
+            shown(wait)
+        ),
+    }
+}
+
+/// Engine 18 (Tamma #853): the made-up `merge-when-green` waits for the
+/// checks of the run's own pull request (`forge.pr.checks.wait`, no `pr`,
+/// with `deadline_minutes`), then merges it (`git_action
+/// merge_pull_request`). Without `pr_delivery` it is left out and does not
+/// start (left_out_without). With it, each call reaches the client as the
+/// file has it, and each `result` the client reports takes the wait stage's
+/// route for it: `passed` the merge, `checks_failed` and `still_running`
+/// theirs. A done merge ends the run. A merge the client reports as
+/// `needs_approval`, which the stage has no route for, waits for the
+/// person (Tamma #848: no deadline). Through a gateway that knows the
+/// capability the catalog lists the flow too.
+async fn pr_delivery_cases(c: &Client<'_>, gateway: bool) {
+    const CHECK: &str = "PR delivery check";
+    let spec = store_spec(PR_FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    let (wait_stage, wait_call) = call_stage_of(PR_FLOW, CHECKS_WAIT_KEY);
+    let (merge_stage, merge_call) = call_stage_of(PR_FLOW, MERGE_PR_KEY);
+    let at = stages
+        .iter()
+        .position(|s| s["stage_id"] == wait_stage["stage_id"])
+        .expect("the wait stage");
+    assert!(
+        wait_stage["call"]["params"].get("pr").is_none(),
+        "{PR_FLOW}: the wait is for the run's own pull request"
+    );
+    assert!(
+        wait_stage["call"]["params"]["deadline_minutes"].is_u64(),
+        "{PR_FLOW}: the wait has a deadline (so still_running is a result)"
+    );
+    assert_eq!(
+        wait_stage["result"],
+        json!(["passed", "checks_failed", "still_running"]),
+        "{PR_FLOW}: every result of a wait with a deadline"
+    );
+    assert_eq!(
+        result_leads_to(stages, at, "passed").1.as_deref(),
+        merge_stage["stage_id"].as_str(),
+        "{PR_FLOW}: passed checks lead to the merge"
+    );
+    assert!(
+        stages[at + 2..].is_empty() && stages[at + 1]["stage_id"] == merge_stage["stage_id"],
+        "{PR_FLOW}: the merge is the last stage"
+    );
+    assert!(
+        reaches_outside(PR_FLOW),
+        "{PR_FLOW}: a merge changes something"
+    );
+
+    left_out_without(c, CHECK, PR_FLOW, PR_DELIVERY).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, PR_FLOW, PR_DELIVERY);
+        return;
+    }
+    listed_with(c, CHECK, PR_FLOW).await;
+
+    let results = wait_stage["result"].as_array().expect("result").clone();
+    for result in results.iter().map(|r| r.as_str().expect("result")) {
+        let (mut cur, first) =
+            started_in_body(c, &format!("{CHECK} ({result} run)"), PR_FLOW).await;
+        let wait_id = wait_stage["stage_id"].as_str().expect("id");
+        let step = step_to(c, &mut cur, first, wait_id).await;
+        check_call_step(
+            &format!("{CHECK} ({result} run)"),
+            PR_FLOW,
+            &step,
+            &wait_stage,
+            &wait_call,
+        );
+        let mut reply = call_receipt(CHECKS_WAIT_KEY, "done");
+        reply["result"] = json!(result);
+        let (kind, after) = cur.step(c, reply).await;
+        let body = &after.body["decision"]["body"];
+        eprintln!(
+            ">>> {CHECK}: {wait_id} reported {result}: {kind}, stage {}, body {}",
+            body["stage_id"],
+            shown(body)
+        );
+        let (want_kind, want_stage) = result_leads_to(stages, at, result);
+        assert_eq!(kind, want_kind, "{result}: {}", shown(&after.body));
+        if let Some(stage) = &want_stage {
+            assert_eq!(body["stage_id"], stage.as_str(), "{}", shown(body));
+        }
+        match kind.as_str() {
+            "execute" => {
+                check_call_step(
+                    &format!("{CHECK} ({result} run)"),
+                    PR_FLOW,
+                    body,
+                    &merge_stage,
+                    &merge_call,
+                );
+                let (kind, done) = cur.step(c, call_receipt(MERGE_PR_KEY, "done")).await;
+                eprintln!(
+                    ">>> {CHECK}: the merge reported done: {kind} {}",
+                    shown(&done.body["decision"]["body"])
+                );
+                assert_eq!(kind, "complete", "{}", shown(&done.body));
+            }
+            "await_human" => {
+                let cancelled = cancel(c, &after.body["run_token"]).await;
+                assert_eq!(
+                    cancelled.status,
+                    StatusCode::OK,
+                    "{}",
+                    shown(&cancelled.body)
+                );
+            }
+            // An escalation ends the run; a cancel then finds nothing to do,
+            // and the seat keeps no run of the flow either way.
+            _ => {
+                let cancelled = cancel(c, &after.body["run_token"]).await;
+                eprintln!(
+                    ">>> {CHECK}: cancel after {kind}: HTTP {} {}",
+                    cancelled.status.as_u16(),
+                    cancelled.body["code"]
+                );
+                assert!(
+                    cancelled.status.as_u16() < 500,
+                    "{}",
+                    shown(&cancelled.body)
+                );
+            }
+        }
+    }
+
+    // A merge the client must ask the person about, which its stage has no
+    // route for.
+    let (mut cur, first) =
+        started_in_body(c, &format!("{CHECK} (merge needs approval)"), PR_FLOW).await;
+    step_to(
+        c,
+        &mut cur,
+        first,
+        wait_stage["stage_id"].as_str().expect("id"),
+    )
+    .await;
+    let mut passed = call_receipt(CHECKS_WAIT_KEY, "done");
+    passed["result"] = json!("passed");
+    let (kind, at_merge) = cur.step(c, passed).await;
+    assert_eq!(kind, "execute", "{}", shown(&at_merge.body));
+    let made_at = now_ms();
+    let (kind, waits) = cur
+        .step(c, call_receipt(MERGE_PR_KEY, "needs_approval"))
+        .await;
+    assert_eq!(kind, "await_human", "{}", shown(&waits.body));
+    let wait = &waits.body["decision"]["body"];
+    assert_eq!(wait["stage_id"], merge_stage["stage_id"], "{}", shown(wait));
+    check_open_wait(
+        c,
+        &format!("{CHECK}, #848"),
+        PR_FLOW,
+        &merge_stage,
+        wait,
+        made_at,
+    )
+    .await;
+    let cancelled = cancel(c, &waits.body["run_token"]).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
+}
+
+/// Engine 18 (Tamma #853): the made-up `drop-preview` has a stage that hands
+/// back a preview's id in its `output.local` (only the client has it) and a
+/// later one whose `preview.teardown` takes it as its `environment_id`, a
+/// fill of that field. Without `preview_teardown` it is left out and does
+/// not start (left_out_without). With it, the first step carries the file's
+/// `output`, the teardown step exactly the file's call, its `reads_stages`
+/// and `max_retries` 0, and a done teardown ends the run. Through a gateway
+/// that knows the capability the catalog lists the flow too.
+async fn preview_teardown_cases(c: &Client<'_>, gateway: bool) {
+    const CHECK: &str = "Preview teardown check";
+    let spec = store_spec(PREVIEW_FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    let (remove_stage, remove_call) = call_stage_of(PREVIEW_FLOW, PREVIEW_TEARDOWN_KEY);
+    assert!(
+        remove_stage["call"]["params"]["environment_id"]["fill"].is_string(),
+        "{PREVIEW_FLOW}: environment_id is a fill"
+    );
+    assert_eq!(
+        stages.len(),
+        2,
+        "{PREVIEW_FLOW}: the preview, then its teardown"
+    );
+    assert!(
+        reaches_outside(PREVIEW_FLOW),
+        "{PREVIEW_FLOW}: a teardown changes something"
+    );
+
+    left_out_without(c, CHECK, PREVIEW_FLOW, PREVIEW_TEARDOWN).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, PREVIEW_FLOW, PREVIEW_TEARDOWN);
+        return;
+    }
+    listed_with(c, CHECK, PREVIEW_FLOW).await;
+
+    let (mut cur, first) = started_in_body(c, CHECK, PREVIEW_FLOW).await;
+    eprintln!(
+        ">>> {CHECK}: the {} step's output {}",
+        cur.stage, first["output"]
+    );
+    assert_eq!(first["output"], stages[0]["output"], "{}", shown(&first));
+    let (kind, next) = cur.step(c, as_role(receipt(&[]), &first)).await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    check_call_step(
+        CHECK,
+        PREVIEW_FLOW,
+        &next.body["decision"]["body"],
+        &remove_stage,
+        &remove_call,
+    );
+    let (kind, done) = cur
+        .step(c, call_receipt(PREVIEW_TEARDOWN_KEY, "done"))
+        .await;
+    eprintln!(
+        ">>> {CHECK}: the teardown reported done: {kind} {}",
+        shown(&done.body["decision"]["body"])
+    );
+    assert_eq!(kind, "complete", "{}", shown(&done.body));
+}
+
+/// The made-up `sample-repositories` started with every capability in the
+/// body and its list step reporting one target: its one child,
+/// `sample-repository`, at its first step. Returns the root's cursor, the
+/// child's, and the child's step.
+async fn local_flow_child(c: &Client<'_>, check: &str) -> (Cursor, Cursor, Value) {
+    let (mut root, list) = started_in_body(c, check, LOCAL_FLOW_PARENT).await;
+    let mut listed = as_role(receipt(&[]), &list);
+    listed["targets"] = json!(1);
+    let (kind, spawn) = root.step(c, listed).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
+    let body = &spawn.body["decision"]["body"];
+    assert_eq!(
+        body["children"][0]["workflow_id"],
+        LOCAL_FLOW_CHILD,
+        "{}",
+        shown(body)
+    );
+    let mut children = children_of(&spawn);
+    assert_eq!(children.len(), 1, "{}", shown(body));
+    let (_, _, child) = children.remove(0);
+    (root, child, body["children"][0]["directive"].clone())
+}
+
+/// Engine 19 (Tamma #854): the made-up `sample-repositories` (Tamma's flow
+/// README example) runs `sample-repository` for each repository it lists,
+/// and the child's first stage is a `local_flow.run` call of the client's
+/// shared flow `run.worktrees.prepare`, which hands back the checkout's
+/// `branch` in its `output.local`. Without `local_flows` the parent is left
+/// out and does not start (left_out_without), though only its child has
+/// the call. With it, the child's step is exactly the file's call (`flow`
+/// and nothing else: `repository` is the target's), its `output` the
+/// file's; a done call takes the child to its next stage. Through a gateway
+/// that knows the capability the catalog lists the parent too.
+async fn local_flow_cases(c: &Client<'_>, gateway: bool) {
+    const CHECK: &str = "Local flow check";
+    let (prepare, wire) = call_stage_of(LOCAL_FLOW_CHILD, LOCAL_FLOW_KEY);
+    assert_eq!(
+        prepare["call"]["params"],
+        json!({"flow": "run.worktrees.prepare"}),
+        "{LOCAL_FLOW_CHILD}: the README's call"
+    );
+    assert!(
+        stages_calling(LOCAL_FLOW_PARENT, LOCAL_FLOW_KEY).is_empty(),
+        "{LOCAL_FLOW_PARENT}: the call must be in its child only"
+    );
+    let child_spec = store_spec(LOCAL_FLOW_CHILD);
+    let next_stage = child_spec["stages"][1]["stage_id"].clone();
+
+    left_out_without(c, CHECK, LOCAL_FLOW_PARENT, LOCAL_FLOWS).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, LOCAL_FLOW_PARENT, LOCAL_FLOWS);
+        return;
+    }
+    listed_with(c, CHECK, LOCAL_FLOW_PARENT).await;
+
+    let (root, mut child, step) = local_flow_child(c, CHECK).await;
+    check_call_step(CHECK, LOCAL_FLOW_CHILD, &step, &prepare, &wire);
+    eprintln!(
+        ">>> {CHECK}: the {} step's output {}",
+        child.stage, step["output"]
+    );
+    assert_eq!(step["output"], prepare["output"], "{}", shown(&step));
+    let (kind, next) = child.step(c, call_receipt(LOCAL_FLOW_KEY, "done")).await;
+    eprintln!(
+        ">>> {CHECK}: the call reported done: {kind}, stage {}",
+        next.body["decision"]["body"]["stage_id"]
+    );
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    assert_eq!(child.stage, next_stage.as_str().expect("id"));
+    let cancelled = cancel(c, &root.run_token).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
+}
+
+/// Tamma #848 on every cell under test, as Tamma's BrainCellOpenWaitTests
+/// (`A_missing_approval_or_a_blocked_step_waits_for_the_person_unless_the_stage_sets_a_deadline`).
+/// A step reported `blocked`, alone or with `action_outcome:
+/// needs_approval`, that its stage has no route for:
+///
+/// - in a flow without routes (Tamma `UsesRoutes` false: the made-up
+///   `local-notes`), the run escalates, reason `blocked`, on every engine;
+/// - in a flow with routes (the made-up `hold-notes`, `"routes": {"pass":
+///   "next"}`), the cell asks the person, reason `blocked` (wait kind
+///   `escalation`), or `approval_missing` (`action_approval`) with
+///   needs_approval, with the deadline check_open_wait wants: on `open`
+///   (no `timeout_seconds`) an hour before #848 and none from it on, on
+///   `timed` (`timeout_seconds` 120) 120 seconds on every cell.
+async fn open_wait_cases(c: &Client<'_>) {
+    const CHECK: &str = "Open wait check";
+    const PLAIN: &str = "local-notes";
+    const ROUTED: &str = "hold-notes";
+    let blocked = |directive: &Value, approval: bool| {
+        let mut r = as_role(json!({"status": "blocked", "documents": []}), directive);
+        if approval {
+            r["action_outcome"] = json!("needs_approval");
+        }
+        r
+    };
+
+    // Without routes: an escalation.
+    let plain = store_spec(PLAIN);
+    assert!(
+        plain["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .all(|s| s.get("routes").is_none()),
+        "{PLAIN}: a flow without routes"
+    );
+    let start = start_listed(c, &json!({"id": PLAIN}), "optional_max_turns, for_each").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut cur = Cursor::from_start(&start);
+    let (kind, ended) = cur.step(c, blocked(&start.body["directive"], false)).await;
+    let body = &ended.body["decision"]["body"];
+    eprintln!(
+        ">>> {CHECK}: {PLAIN} (no routes) reported blocked: {kind} {}",
+        shown(body)
+    );
+    assert_eq!(kind, "escalate", "{}", shown(&ended.body));
+    assert_eq!(body["reason_code"], "blocked", "{}", shown(body));
+    assert_eq!(
+        body["stage_id"],
+        plain["stages"][0]["stage_id"],
+        "{}",
+        shown(body)
+    );
+
+    // With routes: a wait for the person.
+    let spec = store_spec(ROUTED);
+    let stages = spec["stages"].as_array().expect("stages").clone();
+    assert!(
+        stages
+            .iter()
+            .all(|s| s["routes"] == json!({"pass": "next"})),
+        "{ROUTED}: every stage routes only pass"
+    );
+    for (at, stage) in stages.iter().enumerate() {
+        for approval in [false, true] {
+            let (want_reason, want_kind) = if approval {
+                ("approval_missing", "action_approval")
+            } else {
+                ("blocked", "escalation")
+            };
+            let start = c
+                .post_with_headers(
+                    "/v1/workflows/start",
+                    json!({"workflow_id": ROUTED, "issue": issue(), "protocol_version": "v2"}),
+                    &[(
+                        tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                        "optional_max_turns, for_each",
+                    )],
+                )
+                .await;
+            assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+            let mut cur = Cursor::from_start(&start);
+            let mut directive = start.body["directive"].clone();
+            for _ in 0..at {
+                let (kind, next) = cur.step(c, as_role(receipt(&[]), &directive)).await;
+                assert_eq!(kind, "execute", "{}", shown(&next.body));
+                directive = next.body["decision"]["body"].clone();
+            }
+            assert_eq!(cur.stage, stage["stage_id"].as_str().expect("id"));
+            let made_at = now_ms();
+            let (kind, waits) = cur.step(c, blocked(&directive, approval)).await;
+            let wait = &waits.body["decision"]["body"];
+            eprintln!(
+                ">>> {CHECK}: {ROUTED} at {} reported blocked{}: {kind}",
+                cur.stage,
+                if approval { " with needs_approval" } else { "" }
+            );
+            assert_eq!(kind, "await_human", "{}", shown(&waits.body));
+            assert_eq!(wait["stage_id"], stage["stage_id"], "{}", shown(wait));
+            assert_eq!(wait["reason_code"], want_reason, "{}", shown(wait));
+            assert_eq!(wait["kind"], want_kind, "{}", shown(wait));
+            check_open_wait(c, CHECK, ROUTED, stage, wait, made_at).await;
+            let cancelled = cancel(c, &waits.body["run_token"]).await;
             assert_eq!(
                 cancelled.status,
                 StatusCode::OK,
@@ -4921,8 +5962,12 @@ fn release_done() -> Value {
 /// cells with the release call (CELL_CONTRACT_RELEASE_PUBLISH=1) also a run of
 /// the store's engine-16 `publish-release`, left at its call: rollback cells
 /// of engine 16 or later carry it to its end, older ones refuse it the same
-/// way. The new cells then take every run that is still open on again, to its
-/// next step or its end.
+/// way. On new cells with the pull request calls (CELL_CONTRACT_PR_DELIVERY=1)
+/// also a run of the store's engine-18 `merge-when-green`, left at its wait
+/// for the checks, the same way again, and on cells with the shared flow call
+/// (CELL_CONTRACT_LOCAL_FLOWS=1) a run of the engine-19 `sample-repositories`
+/// whose child is left at its `local_flow.run`. The new cells then take every run that
+/// is still open on again, to its next step or its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -5027,6 +6072,65 @@ async fn real_cell_rollback() {
             cur.stage, cur.step_seq
         );
         release = Some(cur);
+    }
+
+    // 1e. On the new cells (Tamma #853): a run of the store's
+    //     `merge-when-green` left at its wait for the checks, a step only
+    //     cells of its engine know.
+    let pr_engine = store_engine(PR_FLOW);
+    let mut pr_run = None;
+    let pr_gateway = pr_delivery() && gateway_check("Rollback check", "PR_DELIVERY", PR_DELIVERY);
+    if pr_delivery() && !pr_gateway {
+        step_cases_not_checked(RB, PR_FLOW, PR_DELIVERY);
+    }
+    if pr_gateway {
+        let (mut cur, first) = started_in_body(&c, RB, PR_FLOW).await;
+        let (wait_stage, wait_call) = call_stage_of(PR_FLOW, CHECKS_WAIT_KEY);
+        let step = step_to(
+            &c,
+            &mut cur,
+            first,
+            wait_stage["stage_id"].as_str().expect("id"),
+        )
+        .await;
+        check_call_step(
+            "Rollback check: a run left at its wait",
+            PR_FLOW,
+            &step,
+            &wait_stage,
+            &wait_call,
+        );
+        eprintln!(
+            ">>> Rollback check: an engine-{pr_engine} run (store flow '{PR_FLOW}') left on the new cells at stage '{}', step {}",
+            cur.stage, cur.step_seq
+        );
+        pr_run = Some(cur);
+    }
+
+    // 1f. On the new cells (Tamma #854): a run of the store's
+    //     `sample-repositories` whose child is left at its `local_flow.run`.
+    let local_engine = store_engine(LOCAL_FLOW_CHILD);
+    let mut local_run = None;
+    let local_gateway =
+        local_flows() && gateway_check("Rollback check", "LOCAL_FLOWS", LOCAL_FLOWS);
+    if local_flows() && !local_gateway {
+        step_cases_not_checked(RB, LOCAL_FLOW_PARENT, LOCAL_FLOWS);
+    }
+    if local_gateway {
+        let (root, child, step) = local_flow_child(&c, RB).await;
+        let (prepare, wire) = call_stage_of(LOCAL_FLOW_CHILD, LOCAL_FLOW_KEY);
+        check_call_step(
+            "Rollback check: a child left at its call",
+            LOCAL_FLOW_CHILD,
+            &step,
+            &prepare,
+            &wire,
+        );
+        eprintln!(
+            ">>> Rollback check: an engine-{local_engine} child (store flow '{LOCAL_FLOW_CHILD}') left on the new cells at stage '{}', step {}",
+            child.stage, child.step_seq
+        );
+        local_run = Some((root, child));
     }
 
     // 2. Back: the old cells on the same databases, as production runs them.
@@ -5248,6 +6352,101 @@ async fn real_cell_rollback() {
         }
     }
 
+    // The engine-18 run, the same way: its checks passed.
+    let checks_passed = || {
+        let mut passed = call_receipt(CHECKS_WAIT_KEY, "done");
+        passed["result"] = json!("passed");
+        passed
+    };
+    let mut pr_left = None;
+    if let Some(mut cur) = pr_run.take() {
+        let stepped = after_swap(RB, "the engine-18 run on the rollback cells", || {
+            c.next(&cur.run_token, cur.step_seq, &cur.stage, checks_passed())
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{pr_engine} run, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
+            stepped.status.as_u16(),
+            stepped.body["code"],
+            stepped.body["message"],
+            stepped.body["decision"]["kind"]
+        );
+        if rollback_engine >= pr_engine {
+            assert_eq!(
+                stepped.status,
+                StatusCode::OK,
+                "the rollback cells (engine {rollback_engine}) did not take the engine-{pr_engine} run on: {}",
+                shown(&stepped.body)
+            );
+            let kind = cur.apply(&stepped);
+            assert_eq!(kind, "execute", "{}", shown(&stepped.body));
+            let (kind, done) = cur.step(&c, call_receipt(MERGE_PR_KEY, "done")).await;
+            assert_eq!(kind, "complete", "{}", shown(&done.body));
+        } else {
+            assert_eq!(
+                stepped.status,
+                StatusCode::CONFLICT,
+                "the rollback cells did not refuse the engine-{pr_engine} run: {}",
+                shown(&stepped.body)
+            );
+            assert_eq!(stepped.body["code"], "conflict", "{}", shown(&stepped.body));
+            assert_eq!(
+                stepped.body["message"],
+                "conflict: needs_newer_cell",
+                "{}",
+                shown(&stepped.body)
+            );
+            pr_left = Some(cur);
+        }
+    }
+
+    // The engine-19 child, the same way: its call done.
+    let mut local_left = None;
+    if let Some((root, mut child)) = local_run.take() {
+        let stepped = after_swap(RB, "the engine-19 child on the rollback cells", || {
+            c.next(
+                &child.run_token,
+                child.step_seq,
+                &child.stage,
+                call_receipt(LOCAL_FLOW_KEY, "done"),
+            )
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{local_engine} child, stepped on the rollback cells: HTTP {}, code {}, message {}, decision {}",
+            stepped.status.as_u16(),
+            stepped.body["code"],
+            stepped.body["message"],
+            stepped.body["decision"]["kind"]
+        );
+        if rollback_engine >= local_engine {
+            assert_eq!(stepped.status, StatusCode::OK, "{}", shown(&stepped.body));
+            assert_eq!(child.apply(&stepped), "execute", "{}", shown(&stepped.body));
+            let cancelled = cancel(&c, &root.run_token).await;
+            assert_eq!(
+                cancelled.status,
+                StatusCode::OK,
+                "{}",
+                shown(&cancelled.body)
+            );
+        } else {
+            assert_eq!(
+                stepped.status,
+                StatusCode::CONFLICT,
+                "the rollback cells did not refuse the engine-{local_engine} child: {}",
+                shown(&stepped.body)
+            );
+            assert_eq!(stepped.body["code"], "conflict", "{}", shown(&stepped.body));
+            assert_eq!(
+                stepped.body["message"],
+                "conflict: needs_newer_cell",
+                "{}",
+                shown(&stepped.body)
+            );
+            local_left = Some((root, child));
+        }
+    }
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -5345,6 +6544,85 @@ async fn real_cell_rollback() {
         );
         let kind = cur.apply(&finished);
         assert_eq!(kind, "complete", "{}", shown(&finished.body));
+    }
+
+    // ...and the engine-18 run, from the wait it was left at: its checks
+    // passed, the merge, its end.
+    if let Some(mut cur) = pr_left {
+        let (merge_stage, merge_call) = call_stage_of(PR_FLOW, MERGE_PR_KEY);
+        let at_merge = after_swap(RB, "the engine-18 run on the new cells", || {
+            c.next(&cur.run_token, cur.step_seq, &cur.stage, checks_passed())
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{pr_engine} run on the new cells, at stage '{}': HTTP {}, code {}, decision {}",
+            cur.stage,
+            at_merge.status.as_u16(),
+            at_merge.body["code"],
+            at_merge.body["decision"]["kind"]
+        );
+        assert_eq!(
+            at_merge.status,
+            StatusCode::OK,
+            "the new cells did not take the engine-{pr_engine} run on: {}",
+            shown(&at_merge.body)
+        );
+        let kind = cur.apply(&at_merge);
+        assert_eq!(kind, "execute", "{}", shown(&at_merge.body));
+        check_call_step(
+            "Rollback check: the run on the new cells again",
+            PR_FLOW,
+            &at_merge.body["decision"]["body"],
+            &merge_stage,
+            &merge_call,
+        );
+        let (kind, done) = cur.step(&c, call_receipt(MERGE_PR_KEY, "done")).await;
+        eprintln!(
+            ">>> Rollback check: the new cells carried the engine-{pr_engine} run to its {kind}"
+        );
+        assert_eq!(kind, "complete", "{}", shown(&done.body));
+    }
+
+    // ...and the engine-19 child, from the call it was left at, to its next
+    // stage; then the run is cancelled.
+    if let Some((root, mut child)) = local_left {
+        let next_stage = store_spec(LOCAL_FLOW_CHILD)["stages"][1]["stage_id"].clone();
+        let stepped = after_swap(RB, "the engine-19 child on the new cells", || {
+            c.next(
+                &child.run_token,
+                child.step_seq,
+                &child.stage,
+                call_receipt(LOCAL_FLOW_KEY, "done"),
+            )
+        })
+        .await;
+        eprintln!(
+            ">>> Rollback check: the engine-{local_engine} child on the new cells, at stage '{}': HTTP {}, code {}, decision {}",
+            child.stage,
+            stepped.status.as_u16(),
+            stepped.body["code"],
+            stepped.body["decision"]["kind"]
+        );
+        assert_eq!(
+            stepped.status,
+            StatusCode::OK,
+            "the new cells did not take the engine-{local_engine} child on: {}",
+            shown(&stepped.body)
+        );
+        assert_eq!(child.apply(&stepped), "execute", "{}", shown(&stepped.body));
+        assert_eq!(
+            child.stage,
+            next_stage.as_str().expect("id"),
+            "{}",
+            shown(&stepped.body)
+        );
+        let cancelled = cancel(&c, &root.run_token).await;
+        assert_eq!(
+            cancelled.status,
+            StatusCode::OK,
+            "{}",
+            shown(&cancelled.body)
+        );
     }
 
     if carries_on {
