@@ -251,3 +251,9 @@ write(catalog("sample-repositories", 19, {"stages": [
           sub_flow={"workflow_id": "sample-repository", "version": "1.0.0"},
           routes={"completed": "next", "escalated": "escalate", "halted": "halt"})]},
     flows={"sample-repository": "1.0.0"}))
+# Engine 20 (Tamma #869): how often the client may ask the model to correct an output that does
+# not fit (`output.repair_turns`, 0 to 3; left out means 1). The cell passes it on in the step's
+# `output`, and only the client counts the turns; no capability gates it (an older client does
+# one turn). In the SaaS pool only, so the Desktop clients' catalogs are the same on every cell.
+write(catalog("hosted-summary", 20, {"stages": [
+    stage("summary", output={"local": {"summary": {"max_chars": 500}}, "repair_turns": 2})]}, pools=["saas"]))

@@ -1673,6 +1673,9 @@ pub const MAX_START_INPUTS: usize = 16;
 /// Most rules of a step's `output`, and fields of its `local` part.
 pub const MAX_OUTPUT_RULES: usize = 8;
 pub const MAX_OUTPUT_LOCAL_FIELDS: usize = 16;
+/// Most turns a client may spend correcting a step's output
+/// ([`StepOutput::repair_turns`], the cell's `MaxRepairTurns`).
+pub const MAX_REPAIR_TURNS: u8 = 3;
 
 /// What a step must hand back (Tamma #800). The client checks its whole
 /// output on its own computer and sends only [`StepReceipt::report`].
@@ -1690,6 +1693,13 @@ pub struct StepOutput {
     /// checks them. Passed on as the cell sent them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<BTreeMap<String, serde_json::Value>>,
+    /// How often the client may ask the model to correct an output that
+    /// does not fit, 0 to [`MAX_REPAIR_TURNS`]; left out means 1. Only the
+    /// client counts them. From engine 20 (Tamma f7aced72); older cells
+    /// never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 3))]
+    pub repair_turns: Option<u8>,
 }
 
 /// The type of one reported value: exactly one of these is set.
