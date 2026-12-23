@@ -6519,7 +6519,9 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     }
     // Too many capabilities: refused at start.
-    let caps: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+    let caps: Vec<String> = (0..=tamma_brain_protocol::limits::MAX_CAPABILITIES)
+        .map(|i| format!("c{i}"))
+        .collect();
     let resp = owner
         .post(
             "/v1/workflows/start",
@@ -6529,6 +6531,65 @@ async fn desktop_fields_pass_through_to_the_cell_and_back() {
         .await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.body);
     assert_eq!(t.desktop[0].hit_count(), hits);
+}
+
+/// The gateway takes up to `MAX_CAPABILITIES` (64) capability header
+/// lines and refuses the 65th with `400` before any cell traffic. Made-up
+/// names are dropped, so only the line count refuses them.
+#[tokio::test]
+async fn sixty_four_capability_header_lines_start_and_sixty_five_are_refused() {
+    use tamma_brain_protocol::limits::{MAX_CAPABILITIES, MAX_CAPABILITY_CHARS};
+    assert_eq!(MAX_CAPABILITIES, 64);
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-caplines", "seat-caplines", CellPool::Desktop)
+            .await;
+    let made_up: Vec<String> = (0..MAX_CAPABILITIES)
+        .map(|i| {
+            format!(
+                "made_up_{i:0>w$}",
+                w = MAX_CAPABILITY_CHARS - "made_up_".len()
+            )
+        })
+        .collect();
+    // `optional_max_turns` on a line of its own, then `extra` made-up lines.
+    let start = |extra: usize| {
+        let mut headers = vec![
+            ("x-tamma-protocol-version", "v2"),
+            ("x-tamma-client-capabilities", "optional_max_turns"),
+        ];
+        headers.extend(
+            made_up[..extra]
+                .iter()
+                .map(|c| ("x-tamma-client-capabilities", c.as_str())),
+        );
+        let owner = &owner;
+        async move {
+            owner
+                .post_with_headers(
+                    "/v1/workflows/start",
+                    json!({"workflow_id": "single-issue-cycle", "issue": issue()}),
+                    &headers,
+                )
+                .await
+        }
+    };
+
+    let hits_before = t.desktop[0].hit_count();
+    let over = start(MAX_CAPABILITIES).await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "{}", over.body);
+    assert!(
+        over.body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("too many capability headers"),
+        "{}",
+        over.body
+    );
+    assert_eq!(t.desktop[0].hit_count(), hits_before, "no cell traffic");
+
+    let at = start(MAX_CAPABILITIES - 1).await;
+    assert_eq!(at.status, StatusCode::OK, "{}", at.body);
 }
 
 #[tokio::test]
@@ -6613,9 +6674,11 @@ async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
             );
         }
     }
-    // Repeated headers share one token budget: >16 known tokens across headers still 400.
+    // Repeated headers share one token budget: more known tokens across
+    // headers than `MAX_CAPABILITIES` still 400.
     let hits_before_bad = t.desktop[0].hit_count();
-    let nine_valid = ["optional_max_turns"; 9].join(",");
+    let half_over = tamma_brain_protocol::limits::MAX_CAPABILITIES / 2 + 1;
+    let over_half = vec!["optional_max_turns"; half_over].join(",");
     let repeated_over_cap = owner
         .post_with_headers(
             "/v1/workflows/start",
@@ -6625,8 +6688,8 @@ async fn elsa_clients_without_optional_max_turns_are_told_to_update() {
             }),
             &[
                 ("x-tamma-protocol-version", "v2"),
-                ("x-tamma-client-capabilities", nine_valid.as_str()),
-                ("x-tamma-client-capabilities", nine_valid.as_str()),
+                ("x-tamma-client-capabilities", over_half.as_str()),
+                ("x-tamma-client-capabilities", over_half.as_str()),
             ],
         )
         .await;
@@ -14642,6 +14705,241 @@ async fn auto_answer_goes_to_the_cell_and_its_approval_requires_user_passes_thro
     assert_eq!(fwd.body["choice"], answer["choice"], "{}", fwd.body);
     assert_eq!(fwd.body["answered_by"], "auto", "{}", fwd.body);
 }
+
+/// A cell's active run as JSON, at a step, made up for a test.
+fn active_entry(run_id: &str, stage: &str, updated_at_ms: u64) -> Value {
+    json!({
+        "run_id": run_id,
+        "elsa_instance_id": format!("inst-{stage}"),
+        "workflow_id": "desktop-coding",
+        "workflow_version": "2.3.0",
+        "stage_id": stage,
+        "stage_label": "A stage",
+        "waiting_for": "step",
+        "round": 0,
+        "bookmark_token": "bm",
+        "started_at_ms": 1,
+        "updated_at_ms": updated_at_ms,
+    })
+}
+
+/// A run of a cell's active list that does not decode (a decision `kind`,
+/// a strict type's key or a child state this gateway does not know) drops
+/// only that run, and a bad child only that child; each is counted. The
+/// rest of the list is listed as before.
+#[tokio::test]
+async fn an_active_run_that_does_not_decode_is_dropped_alone() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ad", "seat-ad", CellPool::Desktop)
+            .await;
+    let good = uuid::Uuid::new_v4().to_string();
+    let mut bad_kind = active_entry(&uuid::Uuid::new_v4().to_string(), "review", 4);
+    bad_kind["waiting_for"] = json!("human");
+    bad_kind["decision"] = json!({"kind": "made_up_kind", "body": {}});
+    let mut wait = f["waits"]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|w| w.get("binds").is_some())
+        .expect("binds")
+        .clone();
+    wait["binds"]["made_up_key"] = json!("x");
+    let mut bad_binds = active_entry(&uuid::Uuid::new_v4().to_string(), "approve", 3);
+    bad_binds["waiting_for"] = json!("human");
+    bad_binds["decision"] = json!({"kind": "await_human", "body": wait});
+    let mut parent = active_entry(&good, "red", 2);
+    let mut bad_child = active_entry(&good, "green", 1);
+    bad_child["child_states"] = json!([{"child_run_id": "inst-x", "state": "made_up_state"}]);
+    parent["children"] = json!([active_entry(&good, "blue", 1), bad_child]);
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({"protocol_version": "v2", "runs": [bad_kind, parent, bad_binds]}),
+    );
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let runs = r.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", r.body);
+    assert_eq!(runs[0]["run_id"], json!(good));
+    let children = runs[0]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 1, "{}", r.body);
+    assert_eq!(children[0]["stage_id"], "blue");
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(
+        metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
+        "{}",
+        String::from_utf8_lossy(&m)
+    );
+}
+
+/// The checks on a cell's whole active answer stay: a key named twice, an
+/// answer that is not an object or a `runs` that is not a list refuses it.
+#[tokio::test]
+async fn a_malformed_active_answer_is_still_refused_whole() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-am", "seat-am", CellPool::Desktop)
+            .await;
+    let run = active_entry(&uuid::Uuid::new_v4().to_string(), "red", 1).to_string();
+    // Refused before any run decodes, so the second run need not be whole.
+    let twice = format!(r#"{{"runs": [{run}, {{"stage_id": "a", "stage_id": "b"}}]}}"#);
+    for text in [
+        twice,
+        r#"{"runs": {}}"#.to_string(),
+        r#"{"runs": "x"}"#.to_string(),
+        format!("[{run}]"),
+        "[]".to_string(),
+    ] {
+        t.desktop[0].fail_next_with_text(200, text.clone());
+        let r = owner.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{text}: {}", r.body);
+    }
+}
+
+/// `child_states` on a stage that is not a `sub_flow` (any stage that waits
+/// for children) decode and reach the client, on `/active` and on a
+/// next-step spawn.
+#[tokio::test]
+async fn child_states_on_any_stage_reach_the_client() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-cs", "seat-cs", CellPool::Desktop)
+            .await;
+    let run_id = uuid::Uuid::new_v4();
+    let mut run = active_entry(&run_id.to_string(), "review_all", 1);
+    run["waiting_for"] = json!("children");
+    run["child_states"] = json!([{"child_run_id": "inst-c1", "state": "running"}]);
+    t.desktop[0].fail_next_with_body(200, json!({"runs": [run]}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let engine = &t.h.state.engine;
+    assert_eq!(
+        r.body["runs"][0]["child_states"],
+        json!([{"child_run_id": engine.child_run_id(&run_id, "inst-c1").to_string(),
+                "state": "running"}]),
+        "{}",
+        r.body
+    );
+
+    // A spawn of plain children (no `inputs`, no `reads_stages`) with
+    // `child_states`, from a stage that runs no flow.
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let cur = Cursor::from_start(&start);
+    let mut plain = sub_flow_spawn(&f, &start.body, f_states(&f));
+    plain["decision"]["body"]["stage_id"] = json!("review_all");
+    let c = &mut plain["decision"]["body"]["children"][0];
+    c.as_object_mut().expect("child").remove("inputs");
+    c.as_object_mut().expect("child").remove("reads_stages");
+    t.desktop[0].fail_next_with_body(200, plain);
+    let next = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let states = next.body["decision"]["body"]["child_states"]
+        .as_array()
+        .expect("child_states");
+    assert_eq!(states.len(), 2, "{}", next.body);
+}
+
+/// A wait with no deadline (`expires_at_ms` `0` or left out by the cell)
+/// shows `expires_at_ms: 0` on `/v1/workflows/active`, as next-step sends
+/// it; a wait with a deadline shows it.
+#[tokio::test]
+async fn an_active_wait_with_no_deadline_shows_expires_at_ms_zero() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ex", "seat-ex", CellPool::Desktop)
+            .await;
+    let wait = |expires: Option<u64>| {
+        let mut w = json!({
+            "wait_id": "wait-1",
+            "stage_id": "approve",
+            "kind": "question",
+            "question": "Go on?",
+            "options": [{"id": "yes", "label": "Yes"}],
+        });
+        if let Some(e) = expires {
+            w["expires_at_ms"] = json!(e);
+        }
+        w
+    };
+    let mut runs = Vec::new();
+    for (i, expires) in [Some(0), None, Some(1_900_000_000_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut run = active_entry(&uuid::Uuid::new_v4().to_string(), "approve", 10 - i as u64);
+        run["waiting_for"] = json!("human");
+        run["decision"] = json!({"kind": "await_human", "body": wait(expires)});
+        runs.push(run);
+    }
+    t.desktop[0].fail_next_with_body(200, json!({"runs": runs}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let got: Vec<&Value> = r.body["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .map(|run| &run["wait"]["expires_at_ms"])
+        .collect();
+    assert_eq!(
+        got,
+        [&json!(0), &json!(0), &json!(1_900_000_000_000u64)],
+        "{}",
+        r.body
+    );
+}
+
+/// A run or child past the bounds is left out and counted like one that
+/// does not decode: a `waiting_for` the gateway does not know drops its
+/// run; a child with a bad instance id, or past the 8-child cap, drops
+/// alone.
+#[tokio::test]
+async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ab", "seat-ab", CellPool::Desktop)
+            .await;
+    let good = uuid::Uuid::new_v4().to_string();
+    let mut trigger = active_entry(&uuid::Uuid::new_v4().to_string(), "wake", 3);
+    trigger["waiting_for"] = json!("trigger");
+    let mut parent = active_entry(&good, "red", 2);
+    parent["waiting_for"] = json!("children");
+    let mut children: Vec<Value> = (0..9)
+        .map(|i| {
+            let mut c = active_entry(&good, "blue", 1);
+            c["elsa_instance_id"] = json!(format!("inst-child-{i}"));
+            c
+        })
+        .collect();
+    children[0]["elsa_instance_id"] = json!("inst bad");
+    parent["children"] = json!(children);
+    t.desktop[0].fail_next_with_body(200, json!({"runs": [trigger, parent]}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let runs = r.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", r.body);
+    assert_eq!(runs[0]["run_id"], json!(good));
+    // Of 9 children: the first has a bad instance id, the 9th is past the cap.
+    assert_eq!(
+        runs[0]["children"].as_array().map(Vec::len),
+        Some(7),
+        "{}",
+        r.body
+    );
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(
+        metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
+        "{}",
+        String::from_utf8_lossy(&m)
+    );
+}
+
+#[path = "elsa_cells/long_wait.rs"]
+mod long_wait;
 
 // ── A resume or a receipt for a run that has ended gets its ending ──────
 

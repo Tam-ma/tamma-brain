@@ -148,7 +148,8 @@ All are `POST` with a JSON body.
    even if its token has expired since (`next-step` has no request id: the step and the
    receipt are the key); any other call needs a live token.
 
-A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit.
+A wait lasts until its `expires_at_ms`, which is capped at the run's own time limit;
+`expires_at_ms: 0` means the wait has no deadline (on next-step and on `/active` alike).
 
 ## Requirements runs (`desktop-requirements`, Tamma #626)
 
@@ -169,8 +170,18 @@ Full Brain only (Desktop pool).
 - **Recovering after a restart.** `POST /v1/workflows/active` lists the seat's unfinished
   root runs, newest first, up to 50. The filters only narrow the list, and another seat's
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
-  you kept for its `run_id`. Child runs are not listed yet (`children` is empty): a run
-  waiting on its children shows `waiting_for: children`.
+  you kept for its `run_id`. A run waiting on its children shows `waiting_for: children`
+  and lists in `children` the child runs the gateway can show (at a step or a wait), each
+  under the `child_run_id` you got for it on the spawn answer, with its own stage and wait
+  (a child's children nest the same way). Any stage that waits for children may carry
+  `child_states` (`{child_run_id, state, target?}`), not only a `sub_flow` stage: that is
+  the full list of the stage's children. A child in `child_states` but missing from
+  `children` is not finished; to go on with it, re-ask the parent with
+  `respond {resume_state}`. A run's `wait` is the
+  wait next-step gave, with the same `expires_at_ms`: `0` means the wait has no deadline,
+  on both. A run (or a child entry) the cell reports in a form this gateway cannot read, or
+  past its bounds, is left out of the list, and the rest are listed; a cell answer that is
+  malformed as a whole still fails the request (`502`).
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
@@ -245,9 +256,9 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
 so a client that sends none of them works as before.
 
-- **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
+- **Start** may carry `capabilities`, a list of strings (at most 64, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
-- **Desktop's full capability set** (11 of the 16): `optional_max_turns`, `reads_stages`,
+- **Desktop's full capability set** (11 of the 64): `optional_max_turns`, `reads_stages`,
   `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls` and
   `release_publish`, which it may also send in `x-tamma-client-capabilities`, and the body-only
   `acceptance` and `file_issue`. Keep this list and the test

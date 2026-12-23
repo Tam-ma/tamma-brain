@@ -1210,7 +1210,7 @@ async fn active_runs(
     let now = st.now();
     let resp = st
         .backend
-        .active(&ctx, &req, now)
+        .active(&ctx, &req, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())
