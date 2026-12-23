@@ -260,11 +260,28 @@ fn write_sorted(v: &Value, out: &mut String) {
     }
 }
 
-/// `body` as the transcript keeps it: no key ending in `token` (its value is
-/// `<token>`: whether it was there is kept, never what it was); ids, hashes,
-/// times and the tenant replaced; the brief's per-seat working agreements
-/// (the watermark) left out.
+/// `body` as the transcript keeps it. Each rule replaces exactly the value
+/// that differs from run to run, and nothing next to it:
+///
+/// - the value of a key ending in `token`: `<token>` (whether it was there
+///   is kept, never what it was);
+/// - a clock time in milliseconds (a key ending in `at_ms`, `elapsed_ms`
+///   or `duration_ms`, when not 0: 0 is "no deadline"): `<ms>`;
+/// - `watermark_id`, `directive_hash` and `etag` (per seat): `<key>`;
+/// - in every string: the tenant, `<tenant>`; an ISO-8601 time, `<time>`;
+///   a UUID, `<id>`;
+/// - in the value of an id key (`id`, `*_id`, `*_ids`), also each `-`/`_`
+///   separated part that is a random id (scrub_word): `w_<id>`;
+/// - in `compiled_brief`, the watermark block (without_watermark).
 fn normalised(body: &Value, tenant: &str) -> Value {
+    normalised_in(body, tenant, false)
+}
+
+fn id_key(k: &str) -> bool {
+    k == "id" || k.ends_with("_id") || k.ends_with("_ids")
+}
+
+fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
     match body {
         Value::Object(m) => Value::Object(
             m.iter()
@@ -281,8 +298,6 @@ fn normalised(body: &Value, tenant: &str) -> Value {
                         || lk.ends_with("duration_ms"))
                         && v.as_u64().is_some_and(|x| x > 0)
                     {
-                        // A time of the clock, not of the flow: whether it
-                        // is there (and 0, no deadline) is kept.
                         json!("<ms>")
                     } else if lk == "watermark_id" || lk == "directive_hash" || lk == "etag" {
                         if v.is_null() {
@@ -292,52 +307,59 @@ fn normalised(body: &Value, tenant: &str) -> Value {
                         }
                     } else if lk == "compiled_brief" {
                         match v.as_str() {
-                            Some(s) => json!(scrub(&without_watermark(s), tenant)),
-                            None => normalised(v, tenant),
+                            Some(s) => json!(scrub(&without_watermark(s), tenant, false)),
+                            None => normalised_in(v, tenant, false),
                         }
                     } else {
-                        normalised(v, tenant)
+                        normalised_in(v, tenant, id_key(&lk))
                     };
                     (k.clone(), v)
                 })
                 .collect(),
         ),
-        Value::Array(a) => Value::Array(a.iter().map(|x| normalised(x, tenant)).collect()),
-        Value::String(s) => json!(scrub(s, tenant)),
-        Value::Number(n) => match n.as_u64() {
-            Some(x) if x >= 1_000_000_000_000 => json!("<ms>"),
-            _ => body.clone(),
-        },
+        Value::Array(a) => Value::Array(a.iter().map(|x| normalised_in(x, tenant, ids)).collect()),
+        Value::String(s) => json!(scrub(s, tenant, ids)),
         other => other.clone(),
     }
 }
 
-/// The brief without its "Working agreements" section (per tenant, seat and
-/// step): from that heading to the next heading or the end.
+/// The brief with its watermark block (tamma-brain-core `watermark::render`:
+/// the line `## Working agreements`, the blank line after it, and its
+/// bullet lines) replaced by the line `<working agreements>`. The block
+/// ends at its last bullet; everything after it is kept as it is.
 fn without_watermark(brief: &str) -> String {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in brief.lines() {
-        let heading = line.trim_start().starts_with('#')
-            || line.trim_end().ends_with(':') && !line.starts_with(' ') && !line.starts_with('-');
-        if line.contains("Working agreements") {
-            skipping = true;
-            out.push("<working agreements>");
+    let mut out = String::with_capacity(brief.len());
+    let mut lines = brief.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let title = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_end_matches(':');
+        if title != "Working agreements" {
+            out.push_str(line);
             continue;
         }
-        if skipping && heading {
-            skipping = false;
+        out.push_str("<working agreements>");
+        if line.ends_with('\n') {
+            out.push('\n');
         }
-        if !skipping {
-            out.push(line);
+        if lines.peek().is_some_and(|l| l.trim().is_empty()) {
+            lines.next();
+        }
+        while lines.peek().is_some_and(|l| {
+            let t = l.trim_start();
+            t.starts_with("- ") || t.starts_with("* ")
+        }) {
+            lines.next();
         }
     }
-    out.join("\n")
+    out
 }
 
-/// `s` with the tenant, UUIDs, long hex or base64url runs and ISO times
-/// replaced.
-fn scrub(s: &str, tenant: &str) -> String {
+/// `s` with the tenant, ISO times and UUIDs replaced, and with `ids` (the
+/// value of an id key) also each part of a word that is a random id.
+fn scrub(s: &str, tenant: &str, ids: bool) -> String {
     let s = if tenant.is_empty() {
         s.to_string()
     } else {
@@ -358,8 +380,7 @@ fn scrub(s: &str, tenant: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b'_')
             .count();
         if run > 0 {
-            let word = &s[i..i + run];
-            out.push_str(&scrub_word(word));
+            out.push_str(&scrub_word(&s[i..i + run], ids));
             i += run;
             continue;
         }
@@ -370,39 +391,44 @@ fn scrub(s: &str, tenant: &str) -> String {
     out
 }
 
-/// A word (letters, digits, '-' and '_') with its id-like parts replaced:
-/// each '-'/'_'-separated part that is 16 or more hex digits, or 20 or more
-/// characters with letters and digits mixed (a random id), or a UUID.
-fn scrub_word(word: &str) -> String {
-    let uuid = |p: &str| {
-        let parts: Vec<&str> = p.split('-').collect();
-        parts.len() == 5
-            && [8, 4, 4, 4, 12]
-                .iter()
-                .zip(&parts)
-                .all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
-    };
-    if uuid(word) {
-        return "<id>".into();
-    }
-    // A UUID inside a longer word (run-<uuid>, say).
-    if word.len() > 36 {
-        for start in 0..=word.len() - 36 {
-            if word.is_char_boundary(start) && uuid(&word[start..start + 36]) {
+fn is_uuid(p: &str) -> bool {
+    let parts: Vec<&str> = p.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&parts)
+            .all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A word (letters, digits, '-' and '_') with each UUID in it replaced and,
+/// with `ids`, each '-'/'_'-separated part that is a random id: 16 or more
+/// hex digits, 10 or more digits, or 20 or more characters with letters and
+/// digits mixed. The separators and the other parts are kept.
+fn scrub_word(word: &str, ids: bool) -> String {
+    let b = word.as_bytes();
+    if b.len() >= 36 {
+        for start in 0..=b.len() - 36 {
+            let at_edge = start == 0 || !b[start - 1].is_ascii_hexdigit();
+            let end = start + 36;
+            let ends = end == b.len() || !b[end].is_ascii_hexdigit();
+            if at_edge && ends && is_uuid(&word[start..end]) {
                 return format!(
                     "{}<id>{}",
-                    scrub_word(&word[..start]),
-                    scrub_word(&word[start + 36..])
+                    scrub_word(&word[..start], ids),
+                    scrub_word(&word[end..], ids)
                 );
             }
         }
     }
+    if !ids {
+        return word.to_string();
+    }
     let idlike = |p: &str| {
         (p.len() >= 16 && p.chars().all(|c| c.is_ascii_hexdigit()))
+            || (p.len() >= 10 && p.chars().all(|c| c.is_ascii_digit()))
             || (p.len() >= 20
                 && p.chars().any(|c| c.is_ascii_digit())
                 && p.chars().any(|c| c.is_ascii_alphabetic()))
-            || (p.len() >= 10 && p.chars().all(|c| c.is_ascii_digit()))
     };
     let mut out = String::new();
     let mut part = String::new();
@@ -1123,5 +1149,112 @@ fn normalising_keeps_what_the_answer_says() {
     assert_eq!(
         canonical(&json!({"b": 1, "a": {"d": 2, "c": [3]}})),
         r#"{"a":{"c":[3],"d":2},"b":1}"#
+    );
+}
+
+/// The watermark block as the gateway renders it, with text on both sides:
+/// only the heading, its blank line and its bullets go.
+#[test]
+fn the_watermark_block_alone_is_replaced() {
+    let block = "## Working agreements\n\n- **Scope**: Keep to the task.\n\
+                 * __Tests__: Run them.\n- **Logs**: No secrets.\n";
+    let brief = format!(
+        "# Work order\n\nDo it.\n\n{block}\nDone when: the note names it.\n- a later bullet\n"
+    );
+    assert_eq!(
+        without_watermark(&brief),
+        "# Work order\n\nDo it.\n\n<working agreements>\n\nDone when: the note names it.\n- a later bullet\n"
+    );
+    // Text right after the last bullet, and a block at the very end.
+    assert_eq!(
+        without_watermark("Do it.\n## Working agreements\n\n- **A**: b\nDone when: x"),
+        "Do it.\n<working agreements>\nDone when: x"
+    );
+    assert_eq!(
+        without_watermark("Do it.\n\n## Working agreements\n\n- **A**: b\n"),
+        "Do it.\n\n<working agreements>\n"
+    );
+    // A brief without the block is kept as it is, its own bullets too.
+    let plain = "Do it.\n- one\n- two\nWorking agreements are below.\n";
+    assert_eq!(without_watermark(plain), plain);
+}
+
+/// Each rule replaces exactly its value, with the text on both sides kept.
+#[test]
+fn each_placeholder_replaces_only_its_value() {
+    let t = "desktop-clients-head";
+    // Tokens: the value only; the keys next to it, and keys that only start
+    // with or hold "token", are kept.
+    let n = normalised(
+        &json!({"run_token": "a.b", "token_budget": 5, "tokens": 7, "next": "keep"}),
+        t,
+    );
+    assert_eq!(
+        canonical(&n),
+        r#"{"next":"keep","run_token":"<token>","token_budget":5,"tokens":7}"#
+    );
+    // Tenant: inside a string, the text around it kept.
+    assert_eq!(
+        normalised(&json!("seat of desktop-clients-head, now"), t),
+        "seat of <tenant>, now"
+    );
+    // Times: the time only, in text.
+    assert_eq!(
+        normalised(&json!("made at 2026-12-23T10:11:12.123+00:00, then"), t),
+        "made at <time>, then"
+    );
+    assert_eq!(
+        normalised(&json!("made at 2026-12-23T10:11:12Z."), t),
+        "made at <time>."
+    );
+    // Clock milliseconds: only those keys, and 0 (no deadline) kept.
+    let n = normalised(
+        &json!({"expires_at_ms": 0, "made_at_ms": 1_798_017_789_667u64, "timeout_seconds": 120,
+                "max_turns": 2_000_000_000_000u64}),
+        t,
+    );
+    assert_eq!(
+        canonical(&n),
+        r#"{"expires_at_ms":0,"made_at_ms":"<ms>","max_turns":2000000000000,"timeout_seconds":120}"#
+    );
+    // UUIDs: in any string, the 36 characters only.
+    assert_eq!(
+        normalised(&json!("run 1b4e28ba-2fa1-11d2-883f-0016d3cca427 done"), t),
+        "run <id> done"
+    );
+    assert_eq!(
+        normalised(&json!("x-1b4e28ba-2fa1-11d2-883f-0016d3cca427-y"), t),
+        "x-<id>-y"
+    );
+    // Random ids: only in an id key's value, only the random part; hashes
+    // and names elsewhere, and short or wordy parts, are kept.
+    let n = normalised(
+        &json!({
+            "wait_id": "w_9f86d081884c7d659a2feaa0c55ad015_open",
+            "child_run_ids": ["cr-AbC123dEf456GhI789jK", "target-0"],
+            "stage_id": "open_pull_request",
+            "client_request_id": "desktop-clients-push",
+            "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "summary": "plan 9f86d081884c7d659a2feaa0c55ad015 done",
+        }),
+        t,
+    );
+    assert_eq!(n["wait_id"], "w_<id>_open");
+    assert_eq!(n["child_run_ids"], json!(["cr-<id>", "target-0"]));
+    assert_eq!(n["stage_id"], "open_pull_request");
+    assert_eq!(n["client_request_id"], "desktop-clients-push");
+    assert_eq!(
+        n["sha256"],
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    );
+    assert_eq!(n["summary"], "plan 9f86d081884c7d659a2feaa0c55ad015 done");
+    // The per-seat values: the value only, the keys next to it kept.
+    let n = normalised(
+        &json!({"watermark_id": "wm_x", "directive_hash": "ab", "role": "developer"}),
+        t,
+    );
+    assert_eq!(
+        canonical(&n),
+        r#"{"directive_hash":"<directive_hash>","role":"developer","watermark_id":"<watermark_id>"}"#
     );
 }
