@@ -113,7 +113,13 @@ Lite is the free tier. It serves the packs of its flow store
     shows the person.
 * **Waits and resume** use the same `POST /v1/workflows/respond` contract as Elsa
   cells: `wait_id` + `choice` (+ `answer`, `answered_by`) for a pending wait, or
-  `resume_state` (`suspended` / `interrupted`) for a run the client stopped. Lite's
+  `resume_state` (`suspended` / `interrupted`) for a run the client stopped. On Lite,
+  a resume of a run stopped at a wait returns that same wait (same `wait_id`, `step_seq`,
+  question and options, and the client's own token), rebuilt from the sealed token and
+  the pinned stage: Lite keeps no run state at rest for it. Like a resume on Full, it
+  takes no step, is never cached and records no event; once the wait is answered, a
+  resume with its token is stale (`409`). A run parked at fan-in still refuses a resume.
+  The cells refuse a resume at a wait (`409`). Lite's
   waits never flag `orchestrator`, and an `answered_by: auto` answer that would
   approve an action approval (the wait's `kind` is `action_approval` and the choice
   carries out the action rather than routing or aborting) is refused with the
