@@ -191,16 +191,19 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 74cb1fb (engine 18, #853: the calls merge_pull_request,
-          # forge.pr.checks.wait and preview.teardown, for clients that declare
-          # pr_delivery or preview_teardown; with engine 17, #849: a stage that says
-          # read_only, for clients that declare read_only_steps; and #848: a catalog
-          # flow's unrouted needs_approval or blocked waits with no deadline). The
-          # Tamma pin is `ref` alone: run.sh and the test read the engine and every
-          # feature from that commit's source. Built here with the test store build
-          # arg, so run.sh signs a flow store (flows and prompts) of its own per run.
-          - name: engine 18, 74cb1fb
-            ref: 74cb1fb9b6d08987ae929936bbbb640f9c5cabce
+          # The next cell: Tamma 2b7ab19 (engine 19, #854: the call local_flow.run of the
+          # client's shared flow run.worktrees.prepare, for clients that declare
+          # local_flows; with engine 18, #853: merge_pull_request, forge.pr.checks.wait
+          # and preview.teardown, for clients that declare pr_delivery or
+          # preview_teardown; engine 17, #849: a stage that says read_only, for clients
+          # that declare read_only_steps; and #848: in a flow with routes, an unrouted
+          # needs_approval or blocked waits with no deadline). The Tamma pin is `ref`
+          # alone: run.sh and the test read the engine and every feature from that
+          # commit's source (the name and this comment are labels). Built here with
+          # the test store build arg, so run.sh signs a flow store (flows and prompts)
+          # of its own per run.
+          - name: engine 19, 2b7ab19
+            ref: 2b7ab196b0f9f9eac58674c3bec5cbace2354e0a
             # S1 upgrade check: from the cells in production (bb8d481, below).
             upgrade_from: bb8d481e5946790b64e170b0e479a75145fe9fc2
             # Rollback check: back to the cells in production on these databases,
@@ -222,13 +225,15 @@ jobs:
             read_only_steps: "1"
             pr_delivery: "1"
             preview_teardown: "1"
-            # The cases that need the gateway to take read_only_steps, pr_delivery
-            # and preview_teardown from the header (the catalog with them, and a
-            # step's read_only) run whenever the gateway does; "1" once the gateway
-            # PR for engines 17 and 18 is in makes them required.
+            local_flows: "1"
+            # The cases that need the gateway to take read_only_steps, pr_delivery,
+            # preview_teardown and local_flows from the header (the catalog with
+            # them, and a step's read_only) run whenever the gateway does; "1" once
+            # the gateway PR for engines 17 to 19 is in makes them required.
             gateway_read_only_steps: "0"
             gateway_pr_delivery: "0"
             gateway_preview_teardown: "0"
+            gateway_local_flows: "0"
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bb8d481 on all
           # four cells (Tamma #846, engine 16). Built here from the same commit, with
           # the test store build arg as above: production's image trusts
@@ -272,9 +277,11 @@ jobs:
           REQUIRE_READ_ONLY_STEPS: ${{ matrix.cell.read_only_steps }}
           REQUIRE_PR_DELIVERY: ${{ matrix.cell.pr_delivery }}
           REQUIRE_PREVIEW_TEARDOWN: ${{ matrix.cell.preview_teardown }}
+          REQUIRE_LOCAL_FLOWS: ${{ matrix.cell.local_flows }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}
+          REQUIRE_GATEWAY_LOCAL_FLOWS: ${{ matrix.cell.gateway_local_flows }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.

@@ -195,6 +195,13 @@ write(catalog("ship-release", 16, {"stages": [
     stage("prepare"),
     stage("ship", sub_flow={"workflow_id": "release-part", "version": "1.0.0", "inputs": {}})]},
     flows={"release-part": "1.0.0"}))
+# Tamma #848, as its BrainCellOpenWaitTests: a flow with routes, whose stages have no route for
+# `blocked`. A blocked step (with action_outcome needs_approval: approval_missing) asks the person:
+# on `open` (no timeout_seconds) for an hour before #848 and with no deadline from #848 on, on
+# `timed` for its 120 seconds on both. A flow without routes (local-notes) escalates instead.
+write(catalog("hold-notes", 5, {"stages": [
+    stage("open", routes={"pass": "next"}),
+    stage("timed", timeout_seconds=120, routes={"pass": "next"})]}))
 # Engine 17 (Tamma #849, and #853's read tools): a stage that may only read. The step says
 # "read_only": true, and only a client that declares read_only_steps starts the flow. Its
 # shell does not count as a change, so the flow does not deliver changes.
@@ -220,3 +227,20 @@ write(catalog("drop-preview", 18, {"stages": [
     stage("remove", kind="bookkeeping", role="devops", reads_stages=["preview"],
           call={"type": "tracker_action", "key": "preview.teardown",
                 "params": {"environment_id": {"fill": "{preview.environment}"}}})]}))
+# Engine 19 (Tamma #854): a stage that runs a small shared flow of the client
+# (`local_flow.run`, flow `run.worktrees.prepare`), as Tamma's flow README has it: the parent lists
+# the repositories and runs `sample-repository` for each; the child prepares its checkout (its
+# `repository` is the target's) and works on its branch. Only a client that declares local_flows
+# (and calls_and_fill, for_each_flows) starts the parent.
+write(catalog("sample-repository", 19, {"stages": [
+    stage("prepare", kind="bookkeeping", role="devops",
+          call={"type": "tracker_action", "key": "local_flow.run", "params": {"flow": "run.worktrees.prepare"}},
+          output={"local": {"branch": {"max_chars": 200}}}),
+    stage("change", reads_stages=["prepare"], brief={"fill": "Make the change on {prepare.branch}."})]},
+    subflow={"inputs": [], "outputs": [{"name": "status", "meaning": "How the change went", "codes": ["done"]}]}))
+write(catalog("sample-repositories", 19, {"stages": [
+    stage("list", role="architect"),
+    stage("each", for_each={"from_stage": "list", "max": 8},
+          sub_flow={"workflow_id": "sample-repository", "version": "1.0.0"},
+          routes={"completed": "next", "escalated": "escalate", "halted": "halt"})]},
+    flows={"sample-repository": "1.0.0"}))
