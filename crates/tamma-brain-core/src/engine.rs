@@ -950,10 +950,12 @@ impl Engine {
             .clone()
             .filter(|_| claims.is_awaiting_human())
         {
+            // A resume at a wait (the Desktop after a restart) is a read: it
+            // takes no step and moves nothing. It gets the same wait again,
+            // under the same `wait_id` and `step_seq`, rebuilt from the token
+            // and the pinned stage, so Lite keeps no run state at rest.
             if req.resume_state.is_some() {
-                return Err(CoreError::Conflict(
-                    "run is awaiting a human answer; send wait_id and choice",
-                ));
+                return self.reshow_wait(&claims, &wf, &pw);
             }
             let wait_id = req
                 .wait_id
@@ -1229,23 +1231,7 @@ impl Engine {
         } else {
             None
         };
-        let (kind, question, mut options) =
-            human_wait_prompt(&stage_id, reason, action_key.as_deref());
-        // A deliver action that cannot succeed (e.g. a push with no remote) must
-        // not dead-end in `escalated`: offer the stage's denied route, which ends
-        // in a local merge or a clear `not_delivered`.
-        // Not offered when the denied route itself escalates: it would only
-        // re-open the same wait.
-        if stage.kind == StageKind::Deliver
-            && reason != "action_needs_approval"
-            && stage.on_denied != Target::Escalate
-        {
-            let at = options.len().saturating_sub(1); // keep "abort" last
-            options.insert(
-                at,
-                option(USE_FALLBACK, "Skip this action (use the fallback)"),
-            );
-        }
+        let (kind, question, options) = wait_prompt(stage, reason, action_key.as_deref());
         set_flags(&mut next, FLAG_AWAITING_HUMAN);
         next.expires_at_ms = wait_expires_at_ms;
         next.pending_wait = Some(PendingWait {
@@ -1256,25 +1242,17 @@ impl Engine {
             wait_expires_at_ms,
             options: options.iter().map(|o| o.id.clone()).collect(),
         });
-        let directive = AwaitHumanDirective {
-            questions: Vec::new(),
+        let directive = wait_directive(
             wait_id,
-            step_seq: next.step_seq,
-            stage_id: stage_id.clone(),
+            next.step_seq,
+            stage_id.clone(),
             kind,
-            reason_code: Some(reason.into()),
+            reason.into(),
             question,
             options,
             action_key,
-            assumed: None,
-            assumption_reason: None,
-            expires_at_ms: wait_expires_at_ms,
-            binds: None,
-            question_fill: None,
-            questions_from: None,
-            reads_stages: None,
-            answer_stays_local: None,
-        };
+            wait_expires_at_ms,
+        );
         Ok(Advanced {
             response: NextStepResponse {
                 run_context: None,
@@ -1283,6 +1261,49 @@ impl Engine {
                 decision: Decision::AwaitHuman(directive),
             },
             next_stage_id: Some(stage_id),
+            watermark_ids: Vec::new(),
+            stored: None,
+        })
+    }
+
+    /// The open wait of `claims`, as `await_human` showed it: same `wait_id`,
+    /// `step_seq`, question and options. Nothing is advanced, so the token
+    /// sealed here carries the same claims; the caller may answer with the
+    /// client's own token instead.
+    fn reshow_wait(
+        &self,
+        claims: &RunClaims,
+        wf: &CompiledWorkflow,
+        pw: &PendingWait,
+    ) -> CoreResult<Advanced> {
+        let stage = wf
+            .stages
+            .get(claims.stage_idx as usize)
+            .ok_or(CoreError::InvalidRunToken)?;
+        let (_, question, mut options) =
+            wait_prompt(stage, &pw.reason_code, pw.action_key.as_deref());
+        // The token's options are the ones an answer is checked against, so
+        // only those are shown (the same list, from the same pinned stage).
+        options.retain(|o| pw.options.contains(&o.id));
+        let directive = wait_directive(
+            pw.wait_id.clone(),
+            claims.step_seq,
+            stage.stage_id.clone(),
+            pw.kind,
+            pw.reason_code.clone(),
+            question,
+            options,
+            pw.action_key.clone(),
+            pw.wait_expires_at_ms,
+        );
+        Ok(Advanced {
+            response: NextStepResponse {
+                run_context: None,
+                protocol_version: claims.protocol_version().into(),
+                run_token: self.tokens.seal(claims)?,
+                decision: Decision::AwaitHuman(directive),
+            },
+            next_stage_id: Some(stage.stage_id.clone()),
             watermark_ids: Vec::new(),
             stored: None,
         })
@@ -2393,6 +2414,66 @@ fn option(id: &str, label: &str) -> WaitOption {
         id: id.into(),
         label: label.into(),
         orchestrator: false,
+    }
+}
+
+/// Kind, question and options of the wait `stage` raises for `reason`:
+/// the same for the same pinned stage, so a resume shows the same wait.
+fn wait_prompt(
+    stage: &CompiledStage,
+    reason: &str,
+    action_key: Option<&str>,
+) -> (HumanWaitKind, String, Vec<WaitOption>) {
+    let (kind, question, mut options) = human_wait_prompt(&stage.stage_id, reason, action_key);
+    // A deliver action that cannot succeed (e.g. a push with no remote) must
+    // not dead-end in `escalated`: offer the stage's denied route, which ends
+    // in a local merge or a clear `not_delivered`.
+    // Not offered when the denied route itself escalates: it would only
+    // re-open the same wait.
+    if stage.kind == StageKind::Deliver
+        && reason != "action_needs_approval"
+        && stage.on_denied != Target::Escalate
+    {
+        let at = options.len().saturating_sub(1); // keep "abort" last
+        options.insert(
+            at,
+            option(USE_FALLBACK, "Skip this action (use the fallback)"),
+        );
+    }
+    (kind, question, options)
+}
+
+/// A pack wait as the Desktop is shown it.
+#[allow(clippy::too_many_arguments)]
+fn wait_directive(
+    wait_id: String,
+    step_seq: u32,
+    stage_id: String,
+    kind: HumanWaitKind,
+    reason_code: String,
+    question: String,
+    options: Vec<WaitOption>,
+    action_key: Option<String>,
+    expires_at_ms: u64,
+) -> AwaitHumanDirective {
+    AwaitHumanDirective {
+        questions: Vec::new(),
+        wait_id,
+        step_seq,
+        stage_id,
+        kind,
+        reason_code: Some(reason_code),
+        question,
+        options,
+        action_key,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms,
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: None,
+        answer_stays_local: None,
     }
 }
 

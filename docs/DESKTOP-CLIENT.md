@@ -113,18 +113,27 @@ All are `POST` with a JSON body.
    action approval: Lite, like the cells, refuses an explicit `auto` one; see `await_human` above.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
-   A resume carries no answer: it gives back the step the run is at, with the same step
-   sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
+   A resume carries no answer. On the cells (Full) it gives back the step the run is at,
+   with the same step sequence, and takes nothing. It is safe to repeat, and it is never a replay: every
    resume, with or without a `client_request_id`, gives the current answer (for a parent,
    each child where it is now). If the run moved on without it (another device answered
    the step, or the run ended on its own), it is `409` with no token: ask again with the
    newest token you hold, or read the run's `events`.
+   On Lite, a resume of a run that is not at a wait re-issues the step it is at, with a
+   higher `step_seq` and a new token, and is cached like an answer (a repeat with the same
+   token replays it). On Lite, a resume of a run stopped at a wait (the Desktop after a restart) gives back
+   that same wait: the same `await_human` with the same `wait_id`, `step_seq`, question and
+   options, and the token you sent. It takes no step, is never cached and records no event,
+   so the person's answer with that token still continues the run. Once the wait is answered,
+   a resume with its token is stale (`409`). The cells still answer such a resume with
+   `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
+   The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,
    with a fresh proof and the same `client_request_id` or the same `next-step` receipt,
-   replays the original answer and sets `x-tamma-idempotent-replay: true` (a resume
-   excepted, see 3). A replayed answer to a wait is the answer as it was, child tokens
+   replays the original answer and sets `x-tamma-idempotent-replay: true` (except a
+   resume on the cells and a resume at a wait on Lite, see 3). A replayed answer to a wait is the answer as it was, child tokens
    included; keep any newer tokens you have. The same
    receipt for the same step, sent again within the replay window (15 min), is answered
    even if its token has expired since (`next-step` has no request id: the step and the
