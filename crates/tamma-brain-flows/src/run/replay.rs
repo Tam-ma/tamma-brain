@@ -586,6 +586,60 @@ mod tests {
         assert_eq!((d[0].only_in, d[0].seq), ("recorded", 2));
     }
 
+    /// A revising deliver stage (engine 7): its route back reads as revise,
+    /// and so does a `change_unverified` wait.
+    #[test]
+    fn a_delivery_sent_back_or_waiting_unverified_was_a_revise() {
+        use tamma_brain_protocol::ReceiptStatus;
+
+        use super::super::script::{revising_pack, Answer};
+
+        let pack = revising_pack();
+        let ev = |seq: u32, kind: &str, extra: Value| {
+            let mut v = json!({"seq": seq, "at_ms": seq, "kind": kind, "flow_id": "ship"});
+            for (k, x) in extra.as_object().expect("object") {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let moved = |seq, from: &str, to: &str| {
+            ev(
+                seq,
+                "stage.changed",
+                json!({"stage_id": to, "from_stage": from, "to_stage": to}),
+            )
+        };
+        let events = json!([
+            ev(1, "run.started", json!({"stage_id": "check"})),
+            moved(2, "check", "push"),
+            moved(3, "push", "check"),
+            moved(4, "check", "push"),
+            ev(
+                5,
+                "run.awaiting_human",
+                json!({"stage_id": "push", "reason_code": "change_unverified"})
+            ),
+        ]);
+        let rec = Recording::parse(&events.to_string()).expect("recording");
+        let mut a = rec.answers(&pack);
+        assert_eq!(a.unsure, []);
+        let wf = &pack.workflows["ship"];
+        let push = &wf.stages[1];
+        assert!(push.revises_delivery);
+        // The route back from push to check: only revise goes there.
+        assert_eq!(
+            outcomes_to(wf, 1, |t| t == Target::Goto(0)),
+            [outcome::REVISE]
+        );
+        for _ in 0..2 {
+            match a.script.step("ship", push) {
+                Some(Answer::Receipt(r)) => assert_eq!(r.status, ReceiptStatus::NeedsRevision),
+                _ => panic!("expected a revise receipt at push"),
+            }
+        }
+        assert!(a.script.step("ship", push).is_none());
+    }
+
     #[test]
     fn what_is_not_one_runs_whole_history_is_refused() {
         for bad in ["", "{}", "[]", "not json", r#"{"schema":"other.v1"}"#] {

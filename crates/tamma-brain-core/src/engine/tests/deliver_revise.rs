@@ -459,3 +459,135 @@ fn other_delivery_receipts_are_unchanged_on_a_revising_stage() {
     let w = await_of(step(&e, &mut run, blocked));
     assert_eq!(w.reason_code.as_deref(), Some("blocked"));
 }
+
+/// A revising deliver stage's `on_revise` must go back to an earlier stage
+/// that is not a delivery. Packs on an older engine are not checked.
+#[test]
+fn a_revising_deliver_stage_must_go_back_to_an_earlier_check() {
+    let with = |engine: u32, on_revise: Value| {
+        let mut v: Value = serde_json::from_str(&ship_pack(engine, true, 2)).expect("json");
+        v["workflows"][0]["stages"][6]["on_revise"] = on_revise;
+        CompiledPack::compile(&v.to_string(), &|_| None)
+    };
+    for (to, why) in [
+        (json!("complete"), "must be a goto to an earlier stage"),
+        (json!("escalate"), "must be a goto to an earlier stage"),
+        (json!("retry"), "must be a goto to an earlier stage"),
+        (json!({"goto": "merge"}), "must go back to an earlier stage"),
+        (json!({"goto": "pr"}), "cannot go to the stage itself"),
+        (
+            json!({"goto": "push"}),
+            "cannot go to another deliver stage",
+        ),
+    ] {
+        let e = with(7, to.clone()).expect_err("refused");
+        let text = e.to_string();
+        assert!(
+            text.contains("stage 'pr'") && text.contains(why),
+            "{to}: {text}"
+        );
+        // Below engine 7 the field is not followed, so not checked.
+        with(6, to).expect("older engine");
+    }
+    for to in ["build", "verify", "accept"] {
+        let p = with(7, json!({"goto": to})).expect("accepted");
+        let pr = &p.workflows["ship"].stages[6];
+        assert!(pr.revises_delivery, "{to}");
+    }
+}
+
+/// `answered_by: auto` may not send an unverified change round again; it
+/// may take another choice, and a person may choose it.
+#[test]
+fn auto_may_not_choose_reverify() {
+    let e = ship_engine(&ship_pack(7, true, 0));
+    let mut run = start_ship(&e);
+    walk_to(&e, &mut run, "push");
+    let wait = await_of(step(&e, &mut run, unverified()));
+    assert_eq!(wait.reason_code.as_deref(), Some(CHANGE_UNVERIFIED));
+
+    let mut auto = respond_req(&run, Some(&wait.wait_id), Some(REVERIFY));
+    auto.answered_by = Some(AnsweredBy::Auto);
+    assert_eq!(
+        e.respond(claims_of(&e, &run), &auto, NOW + 2).err(),
+        Some(CoreError::BadRequest("approval_requires_user".into()))
+    );
+    let c = claims_of(&e, &run);
+    assert!(c.is_awaiting_human());
+    assert_eq!(
+        c.pending_wait.as_ref().map(|w| w.wait_id.as_str()),
+        Some(wait.wait_id.as_str())
+    );
+
+    // auto may take the fallback.
+    let mut fallback = run_from(&run);
+    let mut req = respond_req(&fallback, Some(&wait.wait_id), Some("use_fallback"));
+    req.answered_by = Some(AnsweredBy::Auto);
+    let s = summary_of(respond(&e, req, &mut fallback, NOW + 3));
+    assert_eq!(s.outcome, Some(RunOutcome::NotDelivered));
+
+    // A person may check it again.
+    let mut person = run_from(&run);
+    let d = respond(
+        &e,
+        respond_req(&person, Some(&wait.wait_id), Some(REVERIFY)),
+        &mut person,
+        NOW + 3,
+    );
+    assert_eq!(stage_of(&d), "verify");
+}
+
+/// An approval given at one deliver stage is dropped by a revise at
+/// another: push approved and done, then `pr` comes back unverified, and the
+/// next push asks again.
+#[test]
+fn a_revise_at_one_delivery_drops_an_approval_given_at_another() {
+    let e = ship_engine(&ship_pack(7, true, 2));
+    let mut run = start_ship(&e);
+    walk_to(&e, &mut run, "push");
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    let d = respond(
+        &e,
+        respond_req(&run, Some(&wait.wait_id), Some("approve")),
+        &mut run,
+        NOW + 1,
+    );
+    assert!(brief_of(&d).contains("push:approve"));
+    assert_eq!(stage_of(&step(&e, &mut run, pass("push"))), "pr");
+    assert_eq!(stage_of(&step(&e, &mut run, unverified())), "verify");
+    assert!(!claims_of(&e, &run)
+        .user_decisions
+        .iter()
+        .any(|u| u.starts_with("push:approve")));
+
+    walk_to(&e, &mut run, "accept");
+    let d = step(&e, &mut run, pass("accept"));
+    assert_eq!(stage_of(&d), "push");
+    assert!(!brief_of(&d).contains("push:approve"));
+    let again = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(again.kind, HumanWaitKind::ActionApproval);
+}
+
+/// The loop budget is the run's, shared with failed done checks: with
+/// `max_loops` 1, a repair round after `premerge_failed` leaves none for an
+/// unverified change.
+#[test]
+fn the_loop_budget_is_shared_with_failed_done_checks() {
+    let e = ship_engine(&ship_pack(7, true, 1));
+    let mut run = start_ship(&e);
+    walk_to(&e, &mut run, "push");
+    assert_eq!(stage_of(&step(&e, &mut run, premerge_failed())), "build");
+    assert_eq!(claims_of(&e, &run).loop_count, 1);
+    walk_to(&e, &mut run, "push");
+    let wait = await_of(step(&e, &mut run, unverified()));
+    assert_eq!(wait.reason_code.as_deref(), Some(CHANGE_UNVERIFIED));
+    assert_eq!(wait.stage_id, "push");
+}

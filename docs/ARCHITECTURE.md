@@ -120,7 +120,10 @@ Lite is the free tier. It serves the packs of its flow store
     is dropped first, so the next delivery asks again. A round back counts as a loop:
     once the loop count reaches `max_loops` the person gets an `await_human` wait
     (reason `change_unverified`, options reverify / use_fallback / abort; reverify gives
-    one more round through `on_revise`). On protocol v1, which never runs deliver
+    one more round through `on_revise`, and only a person may choose it; use_fallback
+    is offered only when the stage has a fallback, an `on_denied` that does not
+    escalate). On engine 7 the compiler takes such an `on_revise` only as a `goto` to
+    an earlier stage that is not a deliver stage. On protocol v1, which never runs deliver
     stages, the same escalation would end the run `escalated`. Without `on_revise`, or
     on an older engine, `needs_revision` stays a failed attempt (retried, then
     `retries_exhausted`).

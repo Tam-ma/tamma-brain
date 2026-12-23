@@ -381,6 +381,15 @@ mod routing {
             s[k] = v.clone();
         }
         stages.insert(0, s);
+        // A deliver stage's on_revise goes back (engine 7): its marker comes first.
+        let revise_marker = stages
+            .iter()
+            .position(|m| m["stage_id"] == "m_on_revise")
+            .filter(|_| kind == "deliver");
+        if let Some(i) = revise_marker {
+            let m = stages.remove(i);
+            stages.insert(0, m);
+        }
         // This engine, so every route the catalog lists is followed.
         let requires = json!({
             "engine": format!(">={}", crate::catalog::ENGINE_VERSION),

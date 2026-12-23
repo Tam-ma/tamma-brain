@@ -271,8 +271,15 @@ accept, …) before it delivers again. An approval the person gave any deliver
 stage of the run is dropped, so the next delivery asks again if it needs to. A
 route back counts against `limits.max_loops`; once the run's loop count reaches
 it, the run waits for the person (`await_human`, reason `change_unverified`,
-options `reverify`: one more round through `on_revise`, `use_fallback` when the
-stage has a fallback, and `abort`). The run does not end.
+options `reverify`: one more round through `on_revise`, which only a person may
+choose (`answered_by: auto` is refused with `approval_requires_user`),
+`use_fallback` when the stage has a fallback (an `on_denied` that does not
+escalate), and `abort`). The run does not end.
+
+On such a playbook the compiler takes a deliver stage's `on_revise` only as a
+`goto` to an earlier stage that is not a deliver stage: `complete`, `escalate`,
+`retry`, `halt`, a forward `goto`, the stage itself or another deliver stage is
+refused.
 
 This is engine 7 (`route:deliver.on_revise`), so such a playbook needs
 `"requires": {"engine": ">=7", "gateway": ">=0.7.0"}`. A playbook that declares

@@ -901,13 +901,18 @@ impl Engine {
             // the earlier content, while the run's loop budget lasts.
             Outcome::Revise if stage.kind == StageKind::Deliver => {
                 forget_delivery_approvals(&wf, &mut next);
-                match stage.on_revise.unwrap_or(stage.on_fail) {
-                    Target::Goto(j)
-                        if j <= claims.stage_idx && claims.loop_count >= wf.limits.max_loops =>
-                    {
-                        (Target::Escalate, CHANGE_UNVERIFIED)
+                // The compiler allows only a goto back to an earlier,
+                // non-deliver stage here, so every round is a loop.
+                match stage.on_revise {
+                    Some(t @ Target::Goto(_)) if claims.loop_count < wf.limits.max_loops => {
+                        (t, "revision_requested")
                     }
-                    t => (t, "revision_requested"),
+                    Some(Target::Goto(_)) => (Target::Escalate, CHANGE_UNVERIFIED),
+                    _ => {
+                        return Err(CoreError::Internal(
+                            "deliver stage revises without a goto".into(),
+                        ))
+                    }
                 }
             }
             Outcome::Revise => (
@@ -1026,7 +1031,12 @@ impl Engine {
             // An approval is the person's: `auto` may decline it or answer any
             // other wait, never approve one (as the cells do for older flows).
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
-            if answer == WaitAnswer::RunAction && req.answered_by == Some(AnsweredBy::Auto) {
+            // Nor may it send an unverified change round again: each round
+            // past the run's budget is the person's to give.
+            let auto_reverify = pw.reason_code == CHANGE_UNVERIFIED && choice == REVERIFY;
+            if (answer == WaitAnswer::RunAction || auto_reverify)
+                && req.answered_by == Some(AnsweredBy::Auto)
+            {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }
             let entry = if answers_stay_local(&claims.workflow_id) {
