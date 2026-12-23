@@ -428,60 +428,61 @@ export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
 RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
   cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
 
-# The Desktop clients case (tests/desktop_clients.rs): Tamma Desktop 0.1.69's
-# capabilities, Desktop main's, and every capability before engine 17, each on a
-# seat of its own, through two gateways in front of these cells: this branch's
-# (DESKTOP_CLIENTS_HEAD_BIN) and main's (DESKTOP_CLIENTS_MAIN_BIN), both built by CI
-# with the same test file. Each keeps a transcript of every answer (ids, times,
-# tokens and the brief's watermark replaced; a tenant of its own), and the two must
-# be the same. Without both binaries (a local run) this branch's runs alone.
+# The Desktop clients case (tests/desktop_clients.rs), with fixed answers: Tamma
+# Desktop 0.1.69's capabilities, Desktop main's, and Desktop #1099's (as it is, and
+# with the seven on every start), each on a seat of its own; every capability
+# before engine 17 runs as well, with no fixed answers. The test keeps a transcript
+# of every answer (ids, times, tokens and the brief's watermark replaced). It runs
+# twice, on tenants of its own: the two transcripts must be the same (the noise
+# check: nothing the normalising keeps may vary from run to run), and the same as
+# the answers checked in for this cell build,
+# tests/cell-contract/desktop-clients/<the cell commit, 7 digits>.txt. The
+# transcript is left in DESKTOP_CLIENTS_TRANSCRIPTS (CI uploads it), so a new cell
+# build's answers can be checked in from its first run.
 desktop_clients() {
-  local run="$1" bin="$2"
+  local run="$1"
   echo ">>> Desktop clients: run '$run'"
-  chmod +x "$bin"
-  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    CELL_CONTRACT_TENANT="desktop-clients-$run" \
-    CELL_CONTRACT_TRANSCRIPT="$transcripts/$run.txt" \
-    "$bin" real_cell_desktop_clients --ignored --exact --nocapture
+  CELL_CONTRACT_TENANT="desktop-clients-$run" CELL_CONTRACT_TRANSCRIPT="$transcripts/$run.txt" \
+    RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    cargo test -p tamma-brain-server --test desktop_clients real_cell_desktop_clients -- --ignored --exact --nocapture
 }
 # The lines two transcripts differ on, per variant (the first field of a line).
 differing_per_variant() {
   diff "$1" "$2" | sed -n 's/^[<>] \([^|]*\) |.*/\1/p' | sort | uniq -c | sed 's/^/>>>   /' || true
   echo ">>>   total: $(diff "$1" "$2" | grep -c '^[<>]' || true) lines"
 }
-transcripts="$(mktemp -d)"
-if [[ -n "${DESKTOP_CLIENTS_HEAD_BIN:-}" && -n "${DESKTOP_CLIENTS_MAIN_BIN:-}" ]]; then
-  desktop_clients head "$DESKTOP_CLIENTS_HEAD_BIN"
-  desktop_clients main "$DESKTOP_CLIENTS_MAIN_BIN"
-  # The noise check: main's gateway twice. Whatever differs between these two
-  # runs is not the gateway's; it must be nothing.
-  desktop_clients main-again "$DESKTOP_CLIENTS_MAIN_BIN"
-  echo ">>> Desktop clients: main's gateway against itself (noise check), differing lines per variant:"
-  differing_per_variant "$transcripts/main.txt" "$transcripts/main-again.txt"
-  echo ">>> Desktop clients: this branch's gateway against main's, differing lines per variant:"
-  differing_per_variant "$transcripts/main.txt" "$transcripts/head.txt"
-  failed=0
-  if ! diff -u "$transcripts/main.txt" "$transcripts/main-again.txt" >"$transcripts/noise.diff"; then
-    echo "::error::Desktop clients: main's gateway answers differently on two runs (the transcript keeps noise)" >&2
-    echo ">>> Desktop clients: main against main (first run, then the second):"
-    cat "$transcripts/noise.diff"
-    failed=1
-  fi
-  if diff -u "$transcripts/main.txt" "$transcripts/head.txt" >"$transcripts/diff"; then
-    echo ">>> Desktop clients: the two gateways' transcripts are the same ($(wc -l <"$transcripts/head.txt") answers)"
-  else
-    echo "::error::Desktop clients: this branch's gateway answers differently from main's" >&2
-    echo ">>> Desktop clients: transcripts differ (main's, then this branch's):"
-    cat "$transcripts/diff"
-    failed=1
-  fi
-  [[ "$failed" == 0 ]] || exit 1
-else
-  CELL_CONTRACT_TENANT=desktop-clients-head CELL_CONTRACT_TRANSCRIPT="$transcripts/head.txt" \
-    RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    cargo test -p tamma-brain-server --test desktop_clients real_cell_desktop_clients -- --ignored --exact --nocapture
-  echo ">>> Desktop clients: comparison with main's gateway NOT RUN: no DESKTOP_CLIENTS_HEAD_BIN and DESKTOP_CLIENTS_MAIN_BIN"
+transcripts="${DESKTOP_CLIENTS_TRANSCRIPTS:-$(mktemp -d)}"
+mkdir -p "$transcripts"
+desktop_clients first
+desktop_clients second
+cell_commit="$(git -C "$TAMMA_CHECKOUT" rev-parse --short=7 HEAD)"
+fixed="tests/cell-contract/desktop-clients/$cell_commit.txt"
+cp "$transcripts/first.txt" "$transcripts/$cell_commit.txt"
+echo ">>> Desktop clients: the two runs, differing lines per variant (noise check):"
+differing_per_variant "$transcripts/first.txt" "$transcripts/second.txt"
+failed=0
+if ! diff -u "$transcripts/first.txt" "$transcripts/second.txt" >"$transcripts/noise.diff"; then
+  echo "::error::Desktop clients: the gateway answers differently on two runs (the transcript keeps noise)" >&2
+  echo ">>> Desktop clients: the first run against the second:"
+  cat "$transcripts/noise.diff"
+  failed=1
 fi
+if [[ ! -f "$fixed" ]]; then
+  echo "::error::Desktop clients: no fixed answers for cell build $cell_commit ($fixed): check in this run's transcript (artifact desktop-clients-transcript-$(git -C "$TAMMA_CHECKOUT" rev-parse HEAD), $cell_commit.txt) after reading it" >&2
+  failed=1
+else
+  echo ">>> Desktop clients: the fixed answers ($fixed) against this run, differing lines per variant:"
+  differing_per_variant "$fixed" "$transcripts/first.txt"
+  if diff -u "$fixed" "$transcripts/first.txt" >"$transcripts/fixed.diff"; then
+    echo ">>> Desktop clients: the answers are the fixed answers ($(wc -l <"$fixed") answers)"
+  else
+    echo "::error::Desktop clients: the gateway's answers differ from the fixed answers for cell build $cell_commit" >&2
+    echo ">>> Desktop clients: the fixed answers, then this run's:"
+    cat "$transcripts/fixed.diff"
+    failed=1
+  fi
+fi
+[[ "$failed" == 0 ]] || exit 1
 
 # Rollback check (ROLLBACK_REF, the cells in production): the cells of that commit
 # start on the databases the cells above have just used, answer a new run and the

@@ -50,13 +50,17 @@
 //! variant's own list and driven to its end with the receipts the flow
 //! runner's dry run of that file reports (requirements' approval answered
 //! `approve` by the user). A refusal of any of the three fails the test,
-//! rather than standing as an answer both gateways share. Each flow the catalog leaves out is started
-//! once, and its refusal kept. Every answer goes to a transcript
+//! rather than standing as an answer. Each flow the catalog leaves out is
+//! started once, and its refusal kept.
+//!
+//! Every answer of `a`, `b`, `d` and `e` goes to a transcript
 //! (`CELL_CONTRACT_TRANSCRIPT`), with ids, times, tokens and the brief's
-//! per-seat watermark replaced by placeholders, so that run.sh can run the same
-//! sequence through two gateways (this branch's and main's) in front of the same
-//! cells and diff the two. The tenant (`CELL_CONTRACT_TENANT`) keeps the two
-//! runs apart on the cells.
+//! per-seat watermark replaced by placeholders: fixed answers. run.sh runs the
+//! test twice, on tenants of its own (`CELL_CONTRACT_TENANT`); the two
+//! transcripts must be the same (nothing the normalising keeps may vary), and
+//! the same as the answers checked in for the cell build
+//! (tests/cell-contract/desktop-clients/<cell commit>.txt). `c` runs with no
+//! fixed answers: its flows are driven and its answers asserted as above.
 //!
 //! Call types no store flow emits are left to the mock-cell tests.
 
@@ -86,6 +90,9 @@ struct Variant {
     own_lists: &'static [(&'static str, &'static [&'static str])],
     /// Every start is in a run context (no ordinary start at all).
     every_start_in_context: bool,
+    /// Its answers go to the transcript, which run.sh compares with the
+    /// answers checked in for the cell build.
+    fixed_answers: bool,
 }
 
 /// The flows a Desktop client starts in a run context only.
@@ -112,6 +119,7 @@ const VARIANTS: [Variant; 5] = [
             ("desktop-requirements", &["optional_max_turns"]),
         ],
         every_start_in_context: false,
+        fixed_answers: true,
     },
     // tamma-desktop main at f1ff047 (with #1083, Engine 13 stage prompts):
     // protocol.rs `capabilities_for(V2)` and `HEADER_CLIENT_CAPABILITIES`;
@@ -143,6 +151,7 @@ const VARIANTS: [Variant; 5] = [
             ),
         ],
         every_start_in_context: false,
+        fixed_answers: true,
     },
     // tamma-desktop #1099 at d305c7eb ("every start is v2"): every start,
     // plain ones too, is v2 with a run context and protocol.rs
@@ -178,6 +187,7 @@ const VARIANTS: [Variant; 5] = [
             ),
         ],
         every_start_in_context: true,
+        fixed_answers: true,
     },
     // (d) with the fix #1099 still lacks (its head 5870dbb leaves devruns.rs
     // and requirements.rs as they were): the dev runs and requirements send
@@ -196,6 +206,7 @@ const VARIANTS: [Variant; 5] = [
         header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts",
         own_lists: &[],
         every_start_in_context: true,
+        fixed_answers: true,
     },
     // Every capability before engine 17.
     Variant {
@@ -220,6 +231,7 @@ const VARIANTS: [Variant; 5] = [
             ("desktop-requirements", &["optional_max_turns"]),
         ],
         every_start_in_context: false,
+        fixed_answers: false,
     },
 ];
 
@@ -1457,7 +1469,9 @@ async fn real_cell_desktop_clients() {
             },
         };
         one_variant(&mut d, engine).await;
-        all.push_str(&d.t.out);
+        if v.fixed_answers {
+            all.push_str(&d.t.out);
+        }
     }
     let lines = all.lines().count();
     eprintln!(">>> Desktop clients: {lines} answers kept");
