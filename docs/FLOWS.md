@@ -164,9 +164,17 @@ rollback on a real SQLite and checks that existing rows are unchanged.
 A pack's entry in Lite's signed index may carry
 `"workflows": {"<workflow_id>": {"enabled": false}}`. Lite then refuses new runs of that
 workflow where they would pin that pack (`409 WORKFLOW.NOT_AVAILABLE`, "This workflow is
-not available right now."), and its catalog lists it as unavailable. Missing means
-enabled; anything but a JSON boolean refuses the index. Runs already going carry on
-(`docs/LITE-CLOUDFLARE.md`).
+not available right now."), and its catalog lists it as unavailable. So does every workflow
+whose spawn tree reaches it: a start of a workflow that spawns, at any depth through its
+fan-out stages' `spawn` entries, a workflow turned off in the pack the start would pin is
+refused in the same words, before the run starts or counts, and the catalog lists it as
+unavailable too. Children run from their parent's pack, so only that pack's flags count.
+Lite offers no workflow at the end of a run, so nothing else counts. Each such workflow a
+client could start (on, and not child-only) is logged by id only (the pack, the workflow and
+the off one it spawns), once per seat object each time that list changes: each seat has its
+own pack cache, so every seat object logs it once. Missing means enabled; anything but a
+JSON boolean refuses the index. Runs already going carry on, and still spawn the child that is off (`docs/LITE-CLOUDFLARE.md`).
+Tamma's cells are to do the same (Tam-ma/tamma#864).
 
 A `holds.json` beside the index, from the holds list this flag replaced, is ignored:
 Lite never reads it, and nothing relays it.

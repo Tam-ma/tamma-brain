@@ -49,8 +49,8 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   `issue-to-pr`, `bugfix-fast`). The full Brain serves the Elsa cell workflows
   (`desktop-issue-cycle`, `desktop-subtask`, `git-commit-push`, `repo-hygiene`,
   `desktop-triage`, and so on).
-- **Workflows turned off.** A Lite workflow the flow index turns off (`enabled: false`)
-  answers `start` with `409 WORKFLOW.NOT_AVAILABLE` and the neutral message "This workflow
+- **Workflows turned off.** A Lite workflow the flow index turns off (`enabled: false`),
+  or one that spawns such a workflow at any depth, answers `start` with `409 WORKFLOW.NOT_AVAILABLE` and the neutral message "This workflow
   is not available right now.", and the catalog lists it with `available: false`. Don't
   retry it and don't start another flow in its place. Runs already going are not affected
   (`docs/FLOWS.md`).
