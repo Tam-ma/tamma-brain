@@ -320,18 +320,19 @@ fn auto_gets_no_attempt_once_failures_ran_past_the_budget() {
         Some(AnsweredBy::Auto),
     ));
     assert_eq!(spent.reason_code.as_deref(), Some("retries_exhausted"));
-    // A person's `resume` still gets the attempt.
-    let wait = blocked_wait(&e, &mut run);
+    // The run now waits for the person on that wait; a step is refused until
+    // it is answered. The person's `retry` there gets the attempt.
     assert_eq!(
         stage_of(&answer(
             &e,
             &mut run,
-            &wait,
-            "resume",
+            &spent,
+            "retry",
             Some(AnsweredBy::User)
         )),
         "grind"
     );
+    assert_eq!(retry_count(&e, &run), 0);
 }
 
 /// Once `auto` has spent a deliver stage's retries, a failure follows the
