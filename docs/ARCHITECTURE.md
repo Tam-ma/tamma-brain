@@ -117,7 +117,8 @@ Lite is the free tier. It serves the packs of its flow store
   waits never flag `orchestrator`, and an `answered_by: auto` answer that would
   approve an action approval (the wait's `kind` is `action_approval` and the choice
   carries out the action rather than routing or aborting) is refused with the
-  cells' `400 approval_requires_user`; `auto` may decline one and may answer every
+  cells' `400 approval_requires_user` (only an explicit `auto`: an answer that
+  leaves `answered_by` out is taken); `auto` may decline one and may answer every
   other wait (retry, resume, a review escalation). An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.

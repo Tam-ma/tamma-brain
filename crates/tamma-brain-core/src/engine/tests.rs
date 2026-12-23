@@ -1026,10 +1026,43 @@ fn auto_may_decline_an_action_approval_but_not_approve_it() {
     ));
     let mut deny = respond_req(&declined, Some(&dwait.wait_id), Some("deny"));
     deny.answered_by = Some(AnsweredBy::Auto);
-    assert!(!matches!(
-        respond(&e, deny, &mut declined, NOW + 10),
-        Decision::AwaitHuman(_)
+    // The fallback, not the push again: on to the local merge.
+    match respond(&e, deny, &mut declined, NOW + 10) {
+        Decision::Execute(x) => {
+            assert_eq!(x.stage_id, "fold");
+            assert!(matches!(
+                x.exact_calls.as_slice(),
+                [ExactCall::GitAction { action_key, .. }] if action_key == "merge"
+            ));
+        }
+        other => panic!("expected the fallback, got {}", kind(&other)),
+    }
+
+    // Aborting is not approving either: the run ends as escalated.
+    let mut aborted = main_at_send(&e);
+    let awaits = await_of(step(
+        &e,
+        &mut aborted,
+        act("push", ActionOutcome::NeedsApproval),
     ));
+    let mut abort = respond_req(&aborted, Some(&awaits.wait_id), Some("abort"));
+    abort.answered_by = Some(AnsweredBy::Auto);
+    match respond(&e, abort, &mut aborted, NOW + 10) {
+        Decision::Escalate(x) => assert_eq!(x.reason_code, "aborted_by_human"),
+        other => panic!("expected escalate, got {}", kind(&other)),
+    }
+
+    // Only an explicit `auto` is refused: an answer without `answered_by`
+    // still approves, as the cells allow.
+    let mut unnamed = main_at_send(&e);
+    let uwait = await_of(step(
+        &e,
+        &mut unnamed,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    let mut req = respond_req(&unnamed, Some(&uwait.wait_id), Some("approve"));
+    req.answered_by = None;
+    assert_eq!(stage_of(&respond(&e, req, &mut unnamed, NOW + 10)), "send");
 
     // The person's approval runs the action.
     let d = respond(

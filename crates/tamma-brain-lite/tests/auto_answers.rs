@@ -55,8 +55,41 @@ fn auto_may_decline_an_action() {
     assert_eq!(s.register().status, 201);
     let (mut run, wait) = wait_at_push(&s, k);
     let r = s.respond(answer(&run, &wait, "deny", "auto"));
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_ne!(run.apply(&r), "await_human", "{}", r.body);
+    // The fallback, not the push again: on to the local merge.
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(run.stage, "fold");
+    assert_eq!(run.action.as_deref(), Some("merge"));
+}
+
+#[test]
+fn auto_may_abort_at_an_action_approval() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-auto", "seat-abort");
+    assert_eq!(s.register().status, 201);
+    let (mut run, wait) = wait_at_push(&s, k);
+    let r = s.respond(answer(&run, &wait, "abort", "auto"));
+    assert_eq!(run.apply(&r), "escalate", "{}", r.body);
+    assert_eq!(
+        r.body["decision"]["body"]["reason_code"],
+        "aborted_by_human"
+    );
+}
+
+/// Only an explicit `auto` is refused: an approval without `answered_by`
+/// still runs the action, as the cells allow.
+#[test]
+fn an_approval_without_answered_by_still_runs_the_action() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-auto", "seat-unnamed");
+    assert_eq!(s.register().status, 201);
+    let (mut run, wait) = wait_at_push(&s, k);
+    let r = s.respond(
+        json!({"run_token": run.run_token, "wait_id": wait["wait_id"], "choice": "approve"}),
+    );
+    assert_eq!(run.apply(&r), "execute", "{}", r.body);
+    assert_eq!(run.action.as_deref(), Some("push"));
 }
 
 #[test]

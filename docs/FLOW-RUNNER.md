@@ -142,7 +142,11 @@ and takes only `cancel` and `abort`.
 `waits` answers the questions a stage asks the person: an option's id, or
 `cancel`. Without an entry the runner picks the option that goes on.
 It answers an action approval as the person (`answered_by: user`), since Lite
-takes an approval from no one else, and every other wait with `answered_by: auto`.
+refuses an `auto` approval, and every other wait with `answered_by: auto`. A
+replay answers the same way, so a recording made before this answered its
+approvals with `auto` and replays them with `user`. The replay leaves
+`answered_by` out of the events it compares (only where the run went counts),
+so such a recording still replays without a difference.
 
 A stage or outcome that cannot apply is an error, and so is a field a receipt
 does not have. Entries nothing asked for are listed in `run.finished`.
