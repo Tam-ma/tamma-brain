@@ -1559,10 +1559,7 @@ fn normalising_keeps_what_the_answer_says() {
     assert_eq!(n["wait_id"], "w_<id>");
     assert_eq!(n["tenant"], "<tenant>");
     assert_eq!(n["stage_id"], "open_pull_request");
-    assert_eq!(
-        n["brief"],
-        "Do it.\n<working agreements>\nDone when: x"
-    );
+    assert_eq!(n["brief"], "Do it.\n<working agreements>\nDone when: x");
     assert_eq!(
         canonical(&json!({"b": 1, "a": {"d": 2, "c": [3]}})),
         r#"{"a":{"c":[3],"d":2},"b":1}"#
