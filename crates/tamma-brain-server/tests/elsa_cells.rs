@@ -15762,3 +15762,6 @@ async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
         }
     }
 }
+
+#[path = "elsa_cells/long_wait.rs"]
+mod long_wait;
