@@ -549,6 +549,14 @@ pub const CAPABILITY_STAGE_PROMPTS: &str = "stage_prompts";
 /// (`422 client_update_required`), and its catalog leaves the flow out.
 pub const CAPABILITY_DATA_CALLS: &str = "data_calls";
 
+/// Client capability declaring that the client publishes a release when a
+/// step makes the `git.release.publish` call (Tamma engine 16). The call is a
+/// `tracker_action` with engine 14 params (`{"items": {"from":
+/// "<stage_id>.<field>"}}`), so its wire shape is unchanged. A cell refuses
+/// a flow with such a call for a client without it
+/// (`422 client_update_required`), and its catalog leaves the flow out.
+pub const CAPABILITY_RELEASE_PUBLISH: &str = "release_publish";
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -573,6 +581,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_FOR_EACH_FLOWS,
     CAPABILITY_STAGE_PROMPTS,
     CAPABILITY_DATA_CALLS,
+    CAPABILITY_RELEASE_PUBLISH,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
