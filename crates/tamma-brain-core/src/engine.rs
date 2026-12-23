@@ -408,9 +408,10 @@ pub fn choice_target(
 ///
 /// Everything else stays automatic: `request_changes`, a question's answers,
 /// and `retry` and `resume` at a wait not raised because a limit is spent
-/// (`blocked`, `review_approval_unknown`, the default escalation). The engine
-/// refuses the others with `approval_requires_user`; a runner that plays the
-/// person answers those as `user`.
+/// (`blocked`, `review_approval_unknown`, the default escalation), within
+/// the run's loop budget ([`auto_may_answer`]). The engine refuses the
+/// others with `approval_requires_user`; a runner that plays the person
+/// answers those as `user`.
 pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> bool {
     let ends_run = choice == "abort";
     let answers_approval = kind == HumanWaitKind::ActionApproval;
@@ -424,6 +425,30 @@ pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> 
             | (CHANGE_UNVERIFIED, REVERIFY)
     );
     !(ends_run || answers_approval || declines_delivery || signs_off_review || passes_a_spent_limit)
+}
+
+/// Whether an automatic answer may pick `choice` at a Lite wait of `kind`,
+/// raised for `reason_code` at stage `stage_idx` of `wf`, with the run's
+/// `loop_count`: [`auto_may_choose`], and never a round past `max_loops`.
+/// A choice the flow routes back to the same or an earlier stage (a goto,
+/// whatever the choice: `request_changes`, a question's `answer`, `skip` or
+/// `needs-human`) starts another round, so once `loop_count` has reached
+/// the flow's `max_loops` it is the person's (#125). [`Engine::respond`]
+/// checks this before it records anything; the flow runner asks it too.
+pub fn auto_may_answer(
+    wf: &CompiledWorkflow,
+    stage_idx: u16,
+    loop_count: u8,
+    kind: HumanWaitKind,
+    reason_code: &str,
+    choice: &str,
+) -> bool {
+    let goes_back = matches!(
+        choice_target(wf, stage_idx, reason_code, choice),
+        Some((Target::Goto(j), _)) if j <= stage_idx
+    );
+    let past_max_loops = goes_back && loop_count >= wf.limits.max_loops;
+    auto_may_choose(kind, reason_code, choice) && !past_max_loops
 }
 
 /// What answering a pack wait with `choice` does to the run.
@@ -1067,10 +1092,19 @@ impl Engine {
             let answer = classify_answer(&wf, claims.stage_idx, &pw, choice);
             // A safety floor for every run and pack: `auto` may not approve,
             // decline, fall back or end a run, nor grant the extra round
-            // `reverify` gives. Those are the person's ([`auto_may_choose`]).
+            // `reverify` gives, nor send the run back past `max_loops`. Those
+            // are the person's ([`auto_may_answer`]). Checked before anything
+            // is recorded: a refused answer changes nothing.
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
             if req.answered_by == Some(AnsweredBy::Auto)
-                && !auto_may_choose(pw.kind, &pw.reason_code, choice)
+                && !auto_may_answer(
+                    &wf,
+                    claims.stage_idx,
+                    claims.loop_count,
+                    pw.kind,
+                    &pw.reason_code,
+                    choice,
+                )
             {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }

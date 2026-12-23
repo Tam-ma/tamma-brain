@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     catalog::{outcome, outcome_name},
-    engine::{auto_may_choose, classify},
+    engine::{auto_may_answer, auto_may_choose, classify},
     pack::{CompiledPack, CompiledStage, CompiledWorkflow},
     requires::GATEWAY_VERSION,
     run_events::{halt_code_str, outcome_str},
@@ -376,12 +376,32 @@ impl Runner<'_> {
                     let next = if a.choice == CANCEL {
                         self.advance(run, "/v1/workflows/cancel", json!({}))?
                     } else {
-                        let by = answered_by(&w, &a.choice);
-                        let body = json!({
+                        let by = answered_by(Some(&*run.flow), &w, &a.choice);
+                        let mut body = json!({
                             "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
                             "answered_by": by,
                         });
-                        self.advance(run, "/v1/workflows/respond", body)?
+                        match self.advance(run, "/v1/workflows/respond", body.clone()) {
+                            // Lite judged it the person's (the runner cannot see
+                            // the run's loop count): the script stands for the
+                            // person, so it answers once more as them. Only for
+                            // that refusal, and only once.
+                            Err(e) if by == "auto" && asks_for_a_person(&e) => {
+                                let message = format!(
+                                    "Lite asked for a person's answer at {}; answered as user",
+                                    w.stage_id
+                                );
+                                self.line(
+                                    run,
+                                    "wait.answered_as_user",
+                                    json!({"stage_id": w.stage_id, "choice": a.choice,
+                                           "message": message}),
+                                )?;
+                                body["answered_by"] = "user".into();
+                                self.advance(run, "/v1/workflows/respond", body)?
+                            }
+                            r => r?,
+                        }
                     };
                     let mut line = json!({
                         "stage_id": w.stage_id, "choice": a.choice, "answer": a.answer,
@@ -648,15 +668,38 @@ fn decision_fields(d: &Decision) -> Value {
 }
 
 /// Who the runner answers `choice` at wait `w` as. It plays the person:
-/// where Lite refuses `answered_by: auto` ([`auto_may_choose`]) it answers as
-/// `user`, and every other choice as the Desktop gives it on its own.
-fn answered_by(w: &AwaitHumanDirective, choice: &str) -> &'static str {
+/// where Lite refuses `answered_by: auto` ([`auto_may_answer`]) it answers as
+/// `user`, and every other choice as the Desktop gives it on its own. The
+/// run's loop count is in its sealed token, out of the runner's sight, so
+/// it is taken as `0`: a back-route past `max_loops` is found by Lite's
+/// refusal instead ([`asks_for_a_person`]).
+fn answered_by(
+    flow: Option<&CompiledWorkflow>,
+    w: &AwaitHumanDirective,
+    choice: &str,
+) -> &'static str {
     let reason = w.reason_code.as_deref().unwrap_or_default();
-    if auto_may_choose(w.kind, reason, choice) {
+    let at = flow.and_then(|f| {
+        let i = f.stages.iter().position(|s| s.stage_id == w.stage_id)?;
+        Some((f, u16::try_from(i).ok()?))
+    });
+    let may = match at {
+        Some((f, i)) => auto_may_answer(f, i, 0, w.kind, reason, choice),
+        None => auto_may_choose(w.kind, reason, choice),
+    };
+    if may {
         "auto"
     } else {
         "user"
     }
+}
+
+/// Whether Lite refused an answer as the person's (`approval_requires_user`).
+fn asks_for_a_person(e: &Stop) -> bool {
+    matches!(e, Stop::Failed { code, message }
+        if code == "bad_request"
+            && message.strip_prefix("bad request: ")
+                == Some(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER))
 }
 
 #[cfg(test)]
@@ -677,19 +720,19 @@ mod answered_by_tests {
     fn the_person_answers_what_lite_refuses_from_auto() {
         use HumanWaitKind::*;
         let unverified = wait(Escalation, "change_unverified");
-        assert_eq!(answered_by(&unverified, "reverify"), "user");
-        assert_eq!(answered_by(&unverified, "use_fallback"), "user");
-        assert_eq!(answered_by(&unverified, "abort"), "user");
+        assert_eq!(answered_by(None, &unverified, "reverify"), "user");
+        assert_eq!(answered_by(None, &unverified, "use_fallback"), "user");
+        assert_eq!(answered_by(None, &unverified, "abort"), "user");
         let review = wait(Escalation, "review_approval_unknown");
-        assert_eq!(answered_by(&review, "approve"), "user");
-        assert_eq!(answered_by(&review, "request_changes"), "auto");
+        assert_eq!(answered_by(None, &review, "approve"), "user");
+        assert_eq!(answered_by(None, &review, "request_changes"), "auto");
         let approval = wait(ActionApproval, "action_needs_approval");
         for c in ["approve", "deny", "abort"] {
-            assert_eq!(answered_by(&approval, c), "user", "{c}");
+            assert_eq!(answered_by(None, &approval, c), "user", "{c}");
         }
         let blocked = wait(Escalation, "blocked");
         for c in ["retry", "resume"] {
-            assert_eq!(answered_by(&blocked, c), "auto", "{c}");
+            assert_eq!(answered_by(None, &blocked, c), "auto", "{c}");
         }
         // An answer that resets or goes past a spent limit.
         for (reason, c) in [
@@ -698,7 +741,7 @@ mod answered_by_tests {
             ("done_checks_failed", "repair"),
         ] {
             assert_eq!(
-                answered_by(&wait(Escalation, reason), c),
+                answered_by(None, &wait(Escalation, reason), c),
                 "user",
                 "{reason}"
             );

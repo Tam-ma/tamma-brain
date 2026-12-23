@@ -150,7 +150,20 @@ other choice with `answered_by: auto`. Its automatic `retry` and `resume`
 spend the stage's retry budget, so a stage that blocks again and again reaches
 a `retries_exhausted` wait, which the runner answers as the person
 (`answered_by: user`), or, on a later failure, the stage's `on_exhausted`
-fallback. A replay answers the same way, so a
+fallback.
+
+The run's loop count is in its sealed token, which the runner cannot read, so it
+cannot tell beforehand that a choice sending the run back would go past
+`max_loops` (Lite refuses that from `auto`). It sends such a choice as `auto`.
+If Lite refuses it with `approval_requires_user`, the runner sends the same
+answer once more as `user` and writes a `wait.answered_as_user` line ("Lite
+asked for a person's answer at <stage>; answered as user"). The runner's
+scripted answers stand for the person running it, so that is their answer. It
+does this only for that refusal and only once: any other error, or a second
+refusal, ends the run with it. A refused answer leaves no event, so the run's
+events are the same as if it had been sent as `user` first.
+
+A replay answers the same way, so a
 recording made before this answered those with `auto` and replays them with
 `user`. The replay leaves
 `answered_by` out of the events it compares (only where the run went counts),
@@ -175,6 +188,7 @@ what you do not know. Run tokens are never written.
 | `stage.finished` | `stage_id`, `visit`, `outcome` (as above, with `cancel` and `abort`), `source` (`stub`, `scripted`, `recorded`, `children`, `control` for an order, `limit` for `--max-steps`), `receipt` or `children`, `decision`, `next_stage` |
 | `wait.started` | `stage_id`, `wait`: the gateway's question, with its `options` |
 | `wait.answered` | `stage_id`, `choice`, `answer`, `source`, `decision`, `next_stage` |
+| `wait.answered_as_user` | `stage_id`, `choice`, `message`: Lite refused the answer from `auto`, so the runner sent it again as `user` |
 | `engine.event` | `event`: the gateway's own run event, unchanged |
 | `control.rejected` | `line`: a control line it did not understand |
 | `run.finished` | `outcome`, `reason_code`, `steps`; for the root run `unused_receipts` |
