@@ -16104,3 +16104,6 @@ async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
         String::from_utf8_lossy(&m)
     );
 }
+
+#[path = "elsa_cells/long_wait.rs"]
+mod long_wait;
