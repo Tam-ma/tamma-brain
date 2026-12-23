@@ -36,7 +36,14 @@
 //!
 //! Each flow the catalog lists is driven to its end where the test knows its
 //! receipts (and its end is asserted); a listed flow it does not know how to
-//! drive is started and cancelled. Each flow the catalog leaves out is started
+//! drive is started and cancelled (only `ship-release`). The coded
+//! Desktop-only roots `desktop-coding`, `desktop-debug` and
+//! `desktop-requirements` have made-up files in the store (generate.py), so
+//! the cells have a version of each: each is started in a run context with the
+//! variant's own list and driven to its end with the receipts the flow
+//! runner's dry run of that file reports (requirements' approval answered
+//! `approve` by the user). A refusal of any of the three fails the test,
+//! rather than standing as an answer both gateways share. Each flow the catalog leaves out is started
 //! once, and its refusal kept. Every answer goes to a transcript
 //! (`CELL_CONTRACT_TRANSCRIPT`), with ids, times, tokens and the brief's
 //! per-seat watermark replaced by placeholders, so that run.sh can run the same
@@ -193,6 +200,11 @@ const CODED: [&str; 4] = [
     "desktop-debug",
     "desktop-requirements",
 ];
+
+/// The coded flows the contract store also has a file for
+/// (tests/cell-contract/flows/generate.py): a cell with the store resolves
+/// them from it, and without one refuses their start (503 flow_unavailable).
+const STORE_CODED: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
 
 fn contract_gateway() -> Harness {
     use std::env::var;
@@ -1046,6 +1058,144 @@ async fn desktop_coding(d: &mut Desktop<'_>, start: &Resp) {
     }
 }
 
+/// Made-up documents of `kinds`, as a stage reports them.
+fn documents(kinds: &[&str]) -> Value {
+    json!(kinds
+        .iter()
+        .map(|k| json!({"kind": k, "sha256": digest(k), "byte_len": 10, "summary": format!("{k} done")}))
+        .collect::<Vec<_>>())
+}
+
+/// Every check of `checks` done, with one command, as `debug.checks`.
+fn debug_checks(checks: &[&str]) -> Value {
+    json!(checks
+        .iter()
+        .map(|c| json!({"check": c, "status": "done", "commands": 1}))
+        .collect::<Vec<_>>())
+}
+
+/// `desktop-requirements` in a run context: assess (`proceed`), write, the
+/// approval answered `approve` by the user, and the hand-off it ends with.
+/// The receipts have the shape the flow runner's dry run reports.
+async fn desktop_requirements(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "desktop-requirements";
+    let mut cur = Cursor::from_start(start);
+    assert_eq!(cur.stage, "assess", "{W}: {}", shown(&start.body));
+    let assessed = json!({"status": "succeeded", "documents": [],
+                          "requirements": {"verdict": "proceed", "cause_unknown": false}});
+    let (kind, r) = d.step(W, &mut cur, assessed).await;
+    assert_eq!(kind, "execute", "{W} after assess: {}", shown(&r.body));
+    assert_eq!(cur.stage, "write", "{W}");
+    let written = json!({"status": "succeeded", "documents": documents(&["plan"])});
+    let (kind, wait) = d.step(W, &mut cur, written).await;
+    assert_eq!(
+        kind,
+        "await_human",
+        "{W} after write: {}",
+        shown(&wait.body)
+    );
+    let body = &wait.body["decision"]["body"];
+    assert_eq!(body["stage_id"], "approve", "{}", shown(&wait.body));
+    let r = d
+        .respond(
+            &format!("{W} approval"),
+            json!({"run_token": cur.run_token, "wait_id": body["wait_id"], "choice": "approve",
+                   "answered_by": "user"}),
+        )
+        .await;
+    ok(W, &r);
+    assert_eq!(cur.apply(&r), "complete", "{W}: {}", shown(&r.body));
+    assert_eq!(
+        r.body["decision"]["body"]["next_workflow_id"],
+        "desktop-issue-cycle",
+        "{W}: {}",
+        shown(&r.body)
+    );
+}
+
+/// A `desktop-debug` receipt for `stage`, the shape the flow runner's dry
+/// run reports: the bug reproduced, its first hypothesis confirmed, the fix
+/// reviewed.
+fn debug_receipt(stage: &str) -> Value {
+    let (docs, extra): (&[&str], Value) = match stage {
+        "intake" => (
+            &["summary"],
+            json!({"debug": {"verdict": "ready", "environment": "local"}}),
+        ),
+        "gather" => (
+            &["summary"],
+            json!({"debug": {"checks": debug_checks(&["logs", "data", "config", "changes", "traces"]),
+                             "evidence": "enough"}}),
+        ),
+        "reproduce" => (
+            &["test_report"],
+            json!({"debug": {"reproduced": true, "checks": debug_checks(&["repro"])}}),
+        ),
+        "hypothesize" => (
+            &["summary"],
+            json!({"debug": {"hypotheses": [{"id": "h1", "rank": 1}]}}),
+        ),
+        "experiment" => (
+            &["summary"],
+            json!({"debug": {"results": [{"id": "h1", "result": "confirmed", "predicted": true, "variables": 1}],
+                             "instrumentation_added": false}}),
+        ),
+        "root_cause" => (
+            &["summary"],
+            json!({"debug": {"sections": ["cause", "evidence", "ruled_out", "blast_radius",
+                                          "instrumentation", "observability_followups"]}}),
+        ),
+        "root_cause_review" | "review" => (&[], json!({"review_approved": true})),
+        "fix" => (
+            &["patch", "test_report"],
+            json!({"tests_passed": true,
+                   "debug": {"repro_passed": true, "instrumentation": "removed",
+                             "checks": debug_checks(&["error_handling", "logging", "tracing",
+                                                      "regression_test", "failure_path_tests"])}}),
+        ),
+        "verify" => (
+            &["summary"],
+            json!({"tests_passed": true, "lint_passed": true,
+                   "debug": {"repro_passed": true, "masking": [], "matches_root_cause": true,
+                             "checks": debug_checks(&["repro", "logs", "data", "traces"])}}),
+        ),
+        other => panic!("no desktop-debug stage {other}"),
+    };
+    let mut r = json!({"status": "succeeded", "documents": documents(docs)});
+    for (k, v) in extra.as_object().expect("receipt fields") {
+        r[k] = v.clone();
+    }
+    r
+}
+
+/// A dev run of `desktop-debug`, stage by stage, to its end.
+async fn desktop_debug(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "desktop-debug";
+    let mut cur = Cursor::from_start(start);
+    let stages = [
+        "intake",
+        "gather",
+        "reproduce",
+        "hypothesize",
+        "experiment",
+        "root_cause",
+        "root_cause_review",
+        "fix",
+        "verify",
+        "review",
+    ];
+    for (i, stage) in stages.iter().enumerate() {
+        assert_eq!(cur.stage, *stage, "{W}");
+        let (kind, r) = d.step(W, &mut cur, debug_receipt(stage)).await;
+        let want = if i + 1 == stages.len() {
+            "complete"
+        } else {
+            "execute"
+        };
+        assert_eq!(kind, want, "{W} after {stage}: {}", shown(&r.body));
+    }
+}
+
 /// The ids a catalog answer lists.
 fn listed(r: &Resp) -> Vec<String> {
     let entries = r.body["workflows"]
@@ -1147,8 +1297,11 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
                 start.status.as_u16(),
                 start.body["code"]
             );
+            // desktop-debug and desktop-requirements have a store file and
+            // are driven to their ends: a refusal of either is a failure,
+            // not an answer both gateways may share.
             assert!(
-                CODED.contains(&w),
+                CODED.contains(&w) && !STORE_CODED.contains(&w),
                 "{}: {w} is listed but its start is HTTP {}: {}",
                 d.v.name,
                 start.status.as_u16(),
@@ -1184,6 +1337,8 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             "file-issues" => data_call(d, w, "create", &start).await,
             "publish-release" => data_call(d, w, "publish", &start).await,
             "desktop-coding" => desktop_coding(d, &start).await,
+            "desktop-debug" => desktop_debug(d, &start).await,
+            "desktop-requirements" => desktop_requirements(d, &start).await,
             // Started and taken back: the test does not know their receipts.
             _ => {
                 d.active(w).await;
