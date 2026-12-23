@@ -5,26 +5,47 @@
 //! (`retries_exhausted`) and does not end. Only a person's answer resets the
 //! count. Made-up packs only.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::*;
 
 /// The made-up flow's work stage allows this many retries.
 const DRAFT_RETRIES: u8 = 2;
 
-/// `draft` (work, fails to an escalation) → `check` (review) → complete.
+fn flow(id: &str, min_protocol: u32, entry: &str, stages: Value) -> Value {
+    json!({
+        "workflow_id": id, "version": "1.0.0", "title": "t",
+        "min_protocol": min_protocol, "entry": entry,
+        "limits": {"max_total_steps": 0, "max_loops": 2, "run_ttl_ms": 0, "step_ttl_ms": 60000},
+        "gates": {"ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
+            "plan": {"pass_at": 0.7, "revise_at": 0.4}, "gate": {"pass_at": 0.7, "revise_at": 0.4},
+            "autonomy": {"guided": 0.5, "autonomous": 0.8}},
+        "stages": stages,
+    })
+}
+
+fn engine_of(workflows: Vec<Value>) -> Engine {
+    let pack =
+        json!({"pack_id": "made-up", "version": "1.0.0", "workflows": workflows}).to_string();
+    let pack = CompiledPack::compile(&pack, &|_| None).expect("compiles");
+    Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    )
+}
+
+/// `made-up-flow`: `draft` (work, fails to an escalation) → `check`
+/// (review) → complete. `made-up-grind`: one work stage that retries a
+/// failure with no non-terminal fallback, so its count runs past
+/// `max_retries`.
 fn engine_with(min_protocol: u32) -> Engine {
-    let gates = json!({"ambiguity": {"pass_at": 0.7, "revise_at": 0.4},
-        "plan": {"pass_at": 0.7, "revise_at": 0.4}, "gate": {"pass_at": 0.7, "revise_at": 0.4},
-        "autonomy": {"guided": 0.5, "autonomous": 0.8}});
-    let pack = json!({
-        "pack_id": "made-up", "version": "1.0.0",
-        "workflows": [{
-            "workflow_id": "made-up-flow", "version": "1.0.0", "title": "t",
-            "min_protocol": min_protocol, "entry": "draft",
-            "limits": {"max_total_steps": 0, "max_loops": 2, "run_ttl_ms": 0, "step_ttl_ms": 60000},
-            "gates": gates,
-            "stages": [
+    engine_of(vec![
+        flow(
+            "made-up-flow",
+            min_protocol,
+            "draft",
+            json!([
                 {"stage_id": "draft", "title": "draft", "role": "implementer", "tier": "fast",
                  "kind": "work", "template": "x", "max_retries": DRAFT_RETRIES,
                  "on_pass": {"goto": "check"}, "on_fail": "escalate", "on_exhausted": "escalate"},
@@ -32,16 +53,56 @@ fn engine_with(min_protocol: u32) -> Engine {
                  "kind": "review", "template": "x", "max_retries": 1,
                  "on_pass": "complete", "on_fail": "escalate", "on_revise": {"goto": "draft"},
                  "on_exhausted": "escalate"}
-            ]
-        }]
-    })
-    .to_string();
-    let pack = CompiledPack::compile(&pack, &|_| None).expect("compiles");
-    Engine::new(
-        Arc::new(PlaybookRegistry::new(pack, NOW)),
-        TokenCodec::generate(1),
-        Watermarker::generate(),
-    )
+            ]),
+        ),
+        flow(
+            "made-up-grind",
+            min_protocol,
+            "grind",
+            json!([
+                {"stage_id": "grind", "title": "grind", "role": "implementer", "tier": "fast",
+                 "kind": "work", "template": "x", "max_retries": 1,
+                 "on_pass": "complete", "on_fail": "retry", "on_exhausted": "escalate"}
+            ]),
+        ),
+    ])
+}
+
+/// `prep` → `ship` (deliver a merge, one retry) → complete. With
+/// `goto_fallback`, `ship`'s `on_exhausted` goes to `fold`; without, it
+/// escalates (the person's `retries_exhausted` wait, which offers
+/// `use_fallback`, the `on_denied` route to `fold`).
+fn ship_engine(goto_fallback: bool) -> Engine {
+    let on_exhausted = if goto_fallback {
+        json!({"goto": "fold"})
+    } else {
+        json!("escalate")
+    };
+    engine_of(vec![flow(
+        "made-up-ship",
+        2,
+        "prep",
+        json!([
+            {"stage_id": "prep", "title": "prep", "role": "implementer", "tier": "fast",
+             "kind": "work", "template": "x", "max_retries": 1,
+             "on_pass": {"goto": "ship"}, "on_fail": "retry", "on_exhausted": "escalate"},
+            {"stage_id": "ship", "title": "ship", "role": "implementer", "tier": "fast",
+             "kind": "deliver", "template": "x", "max_retries": 1,
+             "exact_calls": [{"type": "git_action", "action_key": "merge"}],
+             "on_pass": "complete", "on_fail": "retry", "on_exhausted": on_exhausted,
+             "on_denied": {"goto": "fold"}},
+            {"stage_id": "fold", "title": "fold", "role": "implementer", "tier": "fast",
+             "kind": "work", "template": "x", "max_retries": 1,
+             "on_pass": "complete", "on_fail": "retry", "on_exhausted": "escalate"}
+        ]),
+    )])
+}
+
+fn brief_of(d: &Decision) -> &str {
+    match d {
+        Decision::Execute(x) => &x.compiled_brief,
+        other => panic!("expected execute, got {}", kind(other)),
+    }
 }
 
 fn blocked() -> StepReceipt {
@@ -235,4 +296,168 @@ fn a_v1_run_ends_at_a_blocked_stage_as_before() {
         Decision::Escalate(x) => assert_eq!(x.reason_code, "blocked"),
         other => panic!("expected escalate, got {}", kind(&other)),
     }
+}
+
+/// On a stage with no non-terminal fallback, failed attempts retry past
+/// `max_retries`. An automatic `resume` of a later block then gets no
+/// attempt: the count is not below `max_retries`, so the person decides.
+#[test]
+fn auto_gets_no_attempt_once_failures_ran_past_the_budget() {
+    let e = engine_with(2);
+    let (mut run, _) = start_with(&e, "made-up-grind", Some("v2"));
+    let mut failed = ok(&[]);
+    failed.status = ReceiptStatus::Failed;
+    for _ in 0..3 {
+        assert_eq!(stage_of(&step(&e, &mut run, failed.clone())), "grind");
+    }
+    assert_eq!(retry_count(&e, &run), 3);
+    let wait = blocked_wait(&e, &mut run);
+    let spent = await_of(answer(
+        &e,
+        &mut run,
+        &wait,
+        "resume",
+        Some(AnsweredBy::Auto),
+    ));
+    assert_eq!(spent.reason_code.as_deref(), Some("retries_exhausted"));
+    // A person's `resume` still gets the attempt.
+    let wait = blocked_wait(&e, &mut run);
+    assert_eq!(
+        stage_of(&answer(
+            &e,
+            &mut run,
+            &wait,
+            "resume",
+            Some(AnsweredBy::User)
+        )),
+        "grind"
+    );
+}
+
+/// Once `auto` has spent a deliver stage's retries, a failure follows the
+/// stage's own `on_exhausted`: a `goto` fallback goes there.
+#[test]
+fn a_failure_after_auto_spent_the_budget_takes_the_goto_fallback() {
+    let e = ship_engine(true);
+    let (mut run, _) = start_with(&e, "made-up-ship", Some("v2"));
+    assert_eq!(
+        stage_of(&step(&e, &mut run, ok(&[DocumentKind::Patch]))),
+        "ship"
+    );
+    let wait = blocked_wait(&e, &mut run);
+    assert_eq!(
+        stage_of(&answer(
+            &e,
+            &mut run,
+            &wait,
+            "retry",
+            Some(AnsweredBy::Auto)
+        )),
+        "ship"
+    );
+    assert_eq!(retry_count(&e, &run), 1);
+    let mut failed = ok(&[]);
+    failed.status = ReceiptStatus::Failed;
+    assert_eq!(stage_of(&step(&e, &mut run, failed)), "fold");
+}
+
+/// Without a `goto` fallback the same failure reaches the person's
+/// `retries_exhausted` wait.
+#[test]
+fn a_failure_after_auto_spent_the_budget_waits_for_the_person() {
+    let e = ship_engine(false);
+    let (mut run, _) = start_with(&e, "made-up-ship", Some("v2"));
+    assert_eq!(
+        stage_of(&step(&e, &mut run, ok(&[DocumentKind::Patch]))),
+        "ship"
+    );
+    let wait = blocked_wait(&e, &mut run);
+    answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto));
+    let mut failed = ok(&[]);
+    failed.status = ReceiptStatus::Failed;
+    let spent = await_of(step(&e, &mut run, failed));
+    assert_eq!(spent.reason_code.as_deref(), Some("retries_exhausted"));
+    assert_eq!(spent.stage_id, "ship");
+}
+
+/// The `retries_exhausted` wait this answer raises on a deliver stage offers
+/// the stage's fallback (`use_fallback`), as the one a failure raises does.
+#[test]
+fn the_spent_budget_wait_on_a_deliver_stage_offers_the_fallback() {
+    let e = ship_engine(false);
+    let (mut run, _) = start_with(&e, "made-up-ship", Some("v2"));
+    assert_eq!(
+        stage_of(&step(&e, &mut run, ok(&[DocumentKind::Patch]))),
+        "ship"
+    );
+    let wait = blocked_wait(&e, &mut run);
+    answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto));
+    let wait = blocked_wait(&e, &mut run);
+    let spent = await_of(answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto)));
+    assert_eq!(spent.reason_code.as_deref(), Some("retries_exhausted"));
+    let ids: Vec<&str> = spent.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["retry", "use_fallback", "abort"]);
+    // The person takes it: the `on_denied` route.
+    assert_eq!(
+        stage_of(&answer(
+            &e,
+            &mut run,
+            &spent,
+            "use_fallback",
+            Some(AnsweredBy::User)
+        )),
+        "fold"
+    );
+}
+
+/// An automatic retry counts as an attempt: the brief's attempt number goes
+/// up with it (as it does after a failure), and a person's answer starts it
+/// again at 1.
+#[test]
+fn an_auto_retry_counts_in_the_briefs_attempt() {
+    let e = engine_with(2);
+    let (mut run, _) = start_with(&e, "made-up-flow", Some("v2"));
+    let wait = blocked_wait(&e, &mut run);
+    let d = answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto));
+    assert!(brief_of(&d).contains("Attempt 2\n"), "{}", brief_of(&d));
+    let wait = blocked_wait(&e, &mut run);
+    let d = answer(&e, &mut run, &wait, "resume", Some(AnsweredBy::Auto));
+    assert!(brief_of(&d).contains("Attempt 3\n"), "{}", brief_of(&d));
+    let wait = blocked_wait(&e, &mut run);
+    let d = answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::User));
+    assert!(brief_of(&d).contains("Attempt 1\n"), "{}", brief_of(&d));
+
+    // On a stage with a fallback the brief says the budget too.
+    let e = ship_engine(true);
+    let (mut run, _) = start_with(&e, "made-up-ship", Some("v2"));
+    step(&e, &mut run, ok(&[DocumentKind::Patch]));
+    let wait = blocked_wait(&e, &mut run);
+    let d = answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto));
+    assert!(
+        brief_of(&d).contains("Attempt 2 of 2\n"),
+        "{}",
+        brief_of(&d)
+    );
+}
+
+/// An automatic answer that grants nothing (the budget is spent) is not
+/// recorded among the run's decisions; one that grants an attempt is.
+#[test]
+fn only_a_granted_auto_answer_is_recorded() {
+    let e = engine_with(2);
+    let (mut run, _) = start_with(&e, "made-up-flow", Some("v2"));
+    let decisions = |run: &Run| {
+        e.open_bound_for_resume(&auth(), &run.sealed, NOW + 50, 86_400_000)
+            .expect("open")
+            .user_decisions
+            .len()
+    };
+    for n in 1..=usize::from(DRAFT_RETRIES) {
+        let wait = blocked_wait(&e, &mut run);
+        answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto));
+        assert_eq!(decisions(&run), n);
+    }
+    let wait = blocked_wait(&e, &mut run);
+    await_of(answer(&e, &mut run, &wait, "retry", Some(AnsweredBy::Auto)));
+    assert_eq!(decisions(&run), usize::from(DRAFT_RETRIES));
 }

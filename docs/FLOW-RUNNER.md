@@ -144,7 +144,8 @@ and takes only `cancel` and `abort`.
 It answers an action approval as the person (`answered_by: user`), since Lite
 refuses an `auto` approval, and every other wait with `answered_by: auto`. Its
 automatic `retry` and `resume` spend the stage's retry budget, so a stage that
-blocks again and again reaches a `retries_exhausted` wait. A
+blocks again and again reaches a `retries_exhausted` wait (or, on a later
+failure, the stage's `on_exhausted` fallback). A
 replay answers the same way, so a recording made before this answered its
 approvals with `auto` and replays them with `user`. The replay leaves
 `answered_by` out of the events it compares (only where the run went counts),

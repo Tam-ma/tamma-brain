@@ -1039,6 +1039,19 @@ impl Engine {
             {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }
+            // An automatic retry / resume at a wait not raised because a
+            // limit is spent keeps the stage's retry count (#125): it adds to
+            // it as a failed attempt does, and gets an attempt only while the
+            // count is below `max_retries`. Past it (as a stage with no
+            // non-terminal fallback can be, after failed attempts) it grants
+            // nothing and the person decides (`retries_exhausted`).
+            let auto_reissue = answer == WaitAnswer::Reissue
+                && req.answered_by == Some(AnsweredBy::Auto)
+                && !matches!(
+                    pw.reason_code.as_str(),
+                    "retries_exhausted" | "loop_budget_exhausted"
+                );
+            let auto_spent = auto_reissue && claims.retry_count >= stage.max_retries;
             let entry = if answers_stay_local(&claims.workflow_id) {
                 format!("{}:{choice}", stage.stage_id)
             } else {
@@ -1047,7 +1060,10 @@ impl Engine {
                     _ => format!("{}:{choice}", stage.stage_id),
                 }
             };
-            push_bounded(&mut next.user_decisions, entry);
+            // Only an answer that is carried out goes into the brief.
+            if !auto_spent {
+                push_bounded(&mut next.user_decisions, entry);
+            }
             set_flags(&mut next, 0);
             next.pending_wait = None;
 
@@ -1064,21 +1080,13 @@ impl Engine {
                     next.retry_count = 0;
                     self.execute(&pack, &wf, next, None, None, now_ms)
                 }
-                // retry / resume answered automatically at a wait not raised
-                // because a limit is spent: another attempt within the stage's
-                // retry budget, counted as a failed attempt is. Once the budget
-                // is spent the person decides (`retries_exhausted`); the run
+                // The budget is spent: the person decides. The run waits; it
                 // does not end.
-                WaitAnswer::Reissue
-                    if req.answered_by == Some(AnsweredBy::Auto)
-                        && !matches!(
-                            pw.reason_code.as_str(),
-                            "retries_exhausted" | "loop_budget_exhausted"
-                        ) =>
-                {
-                    if next.retry_count >= stage.max_retries {
-                        return self.await_human(next, &wf, "retries_exhausted", now_ms);
-                    }
+                WaitAnswer::Reissue if auto_spent => {
+                    self.await_human(next, &wf, "retries_exhausted", now_ms)
+                }
+                // Another attempt within the budget, counted.
+                WaitAnswer::Reissue if auto_reissue => {
                     next.retry_count = next.retry_count.saturating_add(1);
                     self.reissue(&pack, &wf, stage, next, now_ms)
                 }

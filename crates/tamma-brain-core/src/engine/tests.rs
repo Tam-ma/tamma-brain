@@ -3953,6 +3953,7 @@ fn a_resume_at_a_wait_shows_the_same_wait() {
     );
 }
 
-// Engine 7: a deliver stage that sends an unverified change back (on_revise).
+// #125: an automatic retry or resume keeps the stage's retry count.
 mod auto_retry;
+// Engine 7: a deliver stage that sends an unverified change back (on_revise).
 mod deliver_revise;

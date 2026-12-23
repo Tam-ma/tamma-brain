@@ -121,6 +121,40 @@ fn auto_may_answer_a_wait_that_is_not_an_approval() {
     assert_eq!(run.stage, stage);
 }
 
+/// An automatic `retry` keeps the stage's retry count (#125): once the
+/// stage's retries are spent, it gets the person's `retries_exhausted` wait,
+/// and the run waits there.
+#[test]
+fn auto_retries_at_a_blocked_stage_spend_its_retry_budget() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-auto", "seat-budget");
+    assert_eq!(s.register().status, 201);
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
+    let stage = run.stage.clone();
+    // sample-main's first stage allows two retries.
+    for _ in 0..2 {
+        let (kind, r) = run.step(&s, json!({"status": "blocked", "documents": []}));
+        assert_eq!(kind, "await_human", "{}", r.body);
+        let wait = r.body["decision"]["body"].clone();
+        let r = s.respond(answer(&run, &wait, "retry", "auto"));
+        assert_eq!(run.apply(&r), "execute", "{}", r.body);
+        assert_eq!(run.stage, stage);
+    }
+    let (kind, r) = run.step(&s, json!({"status": "blocked", "documents": []}));
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let wait = r.body["decision"]["body"].clone();
+    let r = s.respond(answer(&run, &wait, "retry", "auto"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["decision"]["kind"], "await_human", "{}", r.body);
+    assert_eq!(
+        r.body["decision"]["body"]["reason_code"], "retries_exhausted",
+        "{}",
+        r.body
+    );
+    assert_ne!(r.body["decision"]["body"]["wait_id"], wait["wait_id"]);
+}
+
 #[test]
 fn auto_without_a_choice_is_answered_as_before() {
     let t = InProcess::new(Fixture::new(), 1);
