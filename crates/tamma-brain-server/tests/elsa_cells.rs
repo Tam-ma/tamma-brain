@@ -15221,7 +15221,12 @@ async fn next_step_holds_back_a_read_only_step_from_a_client_without_the_capabil
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), sent + 1);
     // Again: held back again, from what was kept; the cell is not asked.
     let again = owner.post("/v1/workflows/next-step", req.clone()).await;
-    assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", again.body);
+    assert_eq!(
+        again.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        again.body
+    );
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), sent + 1);
     // An updated client, same request: the step, byte for byte the same
     // each time, and still not from the cell.
@@ -15229,7 +15234,11 @@ async fn next_step_holds_back_a_read_only_step_from_a_client_without_the_capabil
         .post_with_headers("/v1/workflows/next-step", req.clone(), READ_ONLY_CLIENT)
         .await;
     assert_eq!(new.status, StatusCode::OK, "{}", new.body);
-    assert_eq!(new.body["decision"]["body"]["read_only"], true, "{}", new.body);
+    assert_eq!(
+        new.body["decision"]["body"]["read_only"], true,
+        "{}",
+        new.body
+    );
     assert_eq!(
         new.body["decision"]["body"]["exact_calls"],
         step["exact_calls"]
@@ -15323,7 +15332,12 @@ async fn respond_holds_back_a_read_only_step_from_a_client_without_the_capabilit
         assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
         assert!(old.body.to_string().contains("client_update_required"));
         let again = owner.respond(answer.clone()).await;
-        assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", again.body);
+        assert_eq!(
+            again.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            again.body
+        );
         let new = owner
             .post_with_headers("/v1/workflows/respond", answer.clone(), READ_ONLY_CLIENT)
             .await;
@@ -15338,15 +15352,14 @@ async fn respond_holds_back_a_read_only_step_from_a_client_without_the_capabilit
 
     // A resume at a read-only step.
     let start = owner.start_v2("single-issue-cycle").await;
-    let p = t
-        .h
-        .state
-        .engine
-        .tokens()
-        .open_unchecked_expiry(start.body["run_token"].as_str().expect("token"))
-        .expect("token")
-        .cell
-        .expect("cursor");
+    let p =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(start.body["run_token"].as_str().expect("token"))
+            .expect("token")
+            .cell
+            .expect("cursor");
     let at_step = json!({
         "elsa_instance_id": p.elsa_instance_id,
         "bookmark_token": p.bookmark_token,
@@ -15410,7 +15423,6 @@ async fn active_lists_a_run_at_a_read_only_step_without_the_step() {
     assert_eq!(seen[0], seen[1]);
 }
 
-
 /// Every capability this gateway knows, in the header: such a client is
 /// handed every step.
 const ALL_KNOWN: &[(&str, &str)] = &[(
@@ -15433,7 +15445,8 @@ fn engine_18_steps(f: &Value) -> Vec<(Value, &'static str)> {
         .expect("steps")
         .iter()
         .filter_map(|s| {
-            if has(s, "action_key", "merge_pull_request") || has(s, "action", "forge.pr.checks.wait")
+            if has(s, "action_key", "merge_pull_request")
+                || has(s, "action", "forge.pr.checks.wait")
             {
                 Some((s.clone(), "pr_delivery"))
             } else if has(s, "action", "preview.teardown") {
@@ -15467,8 +15480,7 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
         .find(|s| s["exact_calls"][0]["params"]["deadline_minutes"].is_u64())
         .expect("a checks wait with a deadline");
     assert_eq!(
-        checks["exact_calls"][0]["action"],
-        "forge.pr.checks.wait",
+        checks["exact_calls"][0]["action"], "forge.pr.checks.wait",
         "{checks}"
     );
     for (step, cap) in engine_18_steps(&f) {
@@ -15493,7 +15505,12 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
             )
             .await;
         let what = &step["stage_id"];
-        assert_eq!(held.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {}", held.body);
+        assert_eq!(
+            held.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{what}: {}",
+            held.body
+        );
         assert!(held.body.to_string().contains("client_update_required"));
         let none = owner.post("/v1/workflows/next-step", req.clone()).await;
         assert_eq!(none.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
@@ -15506,7 +15523,10 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
-        assert_eq!(r.body["decision"]["body"]["exact_calls"], step["exact_calls"], "{what}");
+        assert_eq!(
+            r.body["decision"]["body"]["exact_calls"], step["exact_calls"],
+            "{what}"
+        );
     }
 
     // The receipts of the engine 18 calls reach the cell unchanged.
@@ -15515,9 +15535,13 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
         .expect("receipts")
         .iter()
         .filter(|r| {
-            ["merge_pull_request", "forge.pr.checks.wait", "preview.teardown"]
-                .iter()
-                .any(|k| r["action_key"] == *k)
+            [
+                "merge_pull_request",
+                "forge.pr.checks.wait",
+                "preview.teardown",
+            ]
+            .iter()
+            .any(|k| r["action_key"] == *k)
                 || ["passed", "checks_failed", "still_running"]
                     .iter()
                     .any(|k| r["result"] == *k)
@@ -15532,7 +15556,10 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
             .next(&cur.run_token, cur.step_seq, &cur.stage, rc.clone())
             .await;
         assert_eq!(r.status, StatusCode::OK, "{rc}: {}", r.body);
-        let fwd = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("forwarded");
+        let fwd = t.desktop[0]
+            .hits_on(PATH_NEXT_STEP)
+            .pop()
+            .expect("forwarded");
         for key in ["status", "action_outcome", "action_key", "result", "notes"] {
             assert_eq!(fwd.body["receipt"].get(key), rc.get(key), "{key}: {rc}");
         }

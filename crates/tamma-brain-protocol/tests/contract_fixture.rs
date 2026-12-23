@@ -1829,7 +1829,9 @@ fn engine_18_calls_round_trip() {
     assert!(waits
         .iter()
         .any(|s| s["exact_calls"][0]["params"]["deadline_minutes"].is_u64()));
-    assert!(waits.iter().any(|s| s["exact_calls"][0].get("params").is_none()));
+    assert!(waits
+        .iter()
+        .any(|s| s["exact_calls"][0].get("params").is_none()));
     assert!(teardowns[0]["exact_calls"][0]["params"]["environment_id"]["fill"].is_string());
     for s in merges.iter().chain(&waits).chain(&teardowns) {
         round_trips::<InternalStep>("engine 18 step", s);

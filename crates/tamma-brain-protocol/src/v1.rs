@@ -643,19 +643,50 @@ pub enum StepFeature {
     GitAction(&'static str),
     /// A `tracker_action` call with this `action`.
     TrackerAction(&'static str),
+    /// A `tracker_action` call with this `action` whose param `param` is
+    /// the text `value` (a shared flow by name, say). With the action in
+    /// [`STEP_PARAM_KEYED_ACTIONS`], a value no row names is held back.
+    TrackerActionParam {
+        action: &'static str,
+        param: &'static str,
+        value: &'static str,
+    },
 }
 
 impl StepFeature {
+    /// Whether this call has the feature.
+    pub fn in_call(self, call: &ExactCall) -> bool {
+        match (self, call) {
+            (StepFeature::GitAction(key), ExactCall::GitAction { action_key, .. }) => {
+                action_key == key
+            }
+            (StepFeature::TrackerAction(name), ExactCall::TrackerAction { action, .. }) => {
+                action == name
+            }
+            (
+                StepFeature::TrackerActionParam {
+                    action: name,
+                    param,
+                    value,
+                },
+                ExactCall::TrackerAction { action, params },
+            ) => {
+                action == name
+                    && params
+                        .as_ref()
+                        .and_then(|p| p.get(param))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(value)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a step with these `extras` and `calls` has the feature.
     pub fn in_step(self, extras: &StepExtras, calls: &[ExactCall]) -> bool {
         match self {
             StepFeature::ReadOnly => extras.read_only == Some(true),
-            StepFeature::GitAction(key) => calls.iter().any(
-                |c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == key),
-            ),
-            StepFeature::TrackerAction(name) => calls
-                .iter()
-                .any(|c| matches!(c, ExactCall::TrackerAction { action, .. } if action == name)),
+            _ => calls.iter().any(|c| self.in_call(c)),
         }
     }
 }
@@ -684,11 +715,31 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
     ),
 ];
 
-/// The capabilities a step needs ([`STEP_CAPABILITY_RULES`]), in table
-/// order, once each.
-pub fn step_capabilities(extras: &StepExtras, calls: &[ExactCall]) -> Vec<&'static str> {
+/// `tracker_action`s whose capability depends on one param's value:
+/// (action, param). A call of such an action is held back unless the param
+/// is a text that a [`StepFeature::TrackerActionParam`] row of
+/// [`STEP_CAPABILITY_RULES`] names (left out, not a text, or a value no row
+/// names: the gateway cannot say what it needs).
+pub const STEP_PARAM_KEYED_ACTIONS: &[(&str, &str)] = &[];
+
+/// Why a step is held back from a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepLack {
+    /// The client did not declare this capability.
+    Capability(&'static str),
+    /// A call of a [`STEP_PARAM_KEYED_ACTIONS`] action with a param value
+    /// no row names.
+    UnknownParam { action: &'static str },
+}
+
+/// The capabilities a step needs under `rules`, in table order, once each.
+pub fn step_capabilities_in(
+    rules: &[(StepFeature, &'static str)],
+    extras: &StepExtras,
+    calls: &[ExactCall],
+) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    for (feature, cap) in STEP_CAPABILITY_RULES {
+    for (feature, cap) in rules {
         if feature.in_step(extras, calls) && !out.contains(cap) {
             out.push(cap);
         }
@@ -696,15 +747,60 @@ pub fn step_capabilities(extras: &StepExtras, calls: &[ExactCall]) -> Vec<&'stat
     out
 }
 
-/// The first capability a step needs that `declared` lacks, if any.
+/// The capabilities a step needs ([`STEP_CAPABILITY_RULES`]), in table
+/// order, once each.
+pub fn step_capabilities(extras: &StepExtras, calls: &[ExactCall]) -> Vec<&'static str> {
+    step_capabilities_in(STEP_CAPABILITY_RULES, extras, calls)
+}
+
+/// Why a step is held back from a client that declares `declared`, under
+/// `rules` and `keyed`: a call of a keyed action whose param value no row
+/// names, else the first capability the step needs that the client lacks.
+pub fn step_lacks_in(
+    rules: &[(StepFeature, &'static str)],
+    keyed: &[(&'static str, &'static str)],
+    extras: &StepExtras,
+    calls: &[ExactCall],
+    declared: Option<&[String]>,
+) -> Option<StepLack> {
+    for call in calls {
+        let ExactCall::TrackerAction { action, .. } = call else {
+            continue;
+        };
+        for (name, param) in keyed {
+            if action != name {
+                continue;
+            }
+            let named = rules.iter().any(|(f, _)| {
+                matches!(f, StepFeature::TrackerActionParam { action: a, param: p, .. }
+                    if a == name && p == param)
+                    && f.in_call(call)
+            });
+            if !named {
+                return Some(StepLack::UnknownParam { action: name });
+            }
+        }
+    }
+    step_capabilities_in(rules, extras, calls)
+        .into_iter()
+        .find(|c| !client_declares(declared, c))
+        .map(StepLack::Capability)
+}
+
+/// [`step_lacks_in`] under [`STEP_CAPABILITY_RULES`] and
+/// [`STEP_PARAM_KEYED_ACTIONS`].
 pub fn step_lacks(
     extras: &StepExtras,
     calls: &[ExactCall],
     declared: Option<&[String]>,
-) -> Option<&'static str> {
-    step_capabilities(extras, calls)
-        .into_iter()
-        .find(|c| !client_declares(declared, c))
+) -> Option<StepLack> {
+    step_lacks_in(
+        STEP_CAPABILITY_RULES,
+        STEP_PARAM_KEYED_ACTIONS,
+        extras,
+        calls,
+        declared,
+    )
 }
 
 /// Whether `capabilities` advertises `capability`.

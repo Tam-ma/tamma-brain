@@ -398,15 +398,22 @@ fn only_known_capabilities_are_forwarded() {
 fn a_step_needs_the_capabilities_its_features_name() {
     use tamma_brain_protocol::{
         step_capabilities, step_lacks, ExactCall, ModelTier, Role, StepExtras, StepFeature,
-        STEP_CAPABILITY_RULES,
+        StepLack, STEP_CAPABILITY_RULES, STEP_PARAM_KEYED_ACTIONS,
     };
+    assert!(STEP_PARAM_KEYED_ACTIONS.is_empty());
     assert_eq!(
         STEP_CAPABILITY_RULES,
         &[
             (StepFeature::ReadOnly, "read_only_steps"),
             (StepFeature::GitAction("merge_pull_request"), "pr_delivery"),
-            (StepFeature::TrackerAction("forge.pr.checks.wait"), "pr_delivery"),
-            (StepFeature::TrackerAction("preview.teardown"), "preview_teardown"),
+            (
+                StepFeature::TrackerAction("forge.pr.checks.wait"),
+                "pr_delivery"
+            ),
+            (
+                StepFeature::TrackerAction("preview.teardown"),
+                "preview_teardown"
+            ),
         ]
     );
     let turn = ExactCall::ProviderTurn {
@@ -430,8 +437,14 @@ fn a_step_needs_the_capabilities_its_features_name() {
     let calls = vec![turn, sample_git];
     assert!(step_capabilities(&plain, &calls).is_empty());
     assert_eq!(step_lacks(&plain, &calls, None), None);
-    assert_eq!(step_capabilities(&read_only, &calls), vec!["read_only_steps"]);
-    assert_eq!(step_lacks(&read_only, &calls, None), Some("read_only_steps"));
+    assert_eq!(
+        step_capabilities(&read_only, &calls),
+        vec!["read_only_steps"]
+    );
+    assert_eq!(
+        step_lacks(&read_only, &calls, None),
+        Some("read_only_steps")
+    );
     let some = vec!["seats".to_string()];
     assert_eq!(
         step_lacks(&read_only, &calls, Some(&some)),
@@ -489,7 +502,10 @@ fn engine_18_capabilities_are_negotiable_and_each_call_needs_its_own() {
         params: None,
     };
     let none = StepExtras::default();
-    assert_eq!(step_capabilities(&none, &[merge.clone()]), vec!["pr_delivery"]);
+    assert_eq!(
+        step_capabilities(&none, &[merge.clone()]),
+        vec!["pr_delivery"]
+    );
     assert_eq!(
         step_capabilities(&none, &[tracker("forge.pr.checks.wait")]),
         vec!["pr_delivery"]
@@ -516,4 +532,73 @@ fn engine_18_capabilities_are_negotiable_and_each_call_needs_its_own() {
     );
     // Other action names need nothing.
     assert!(step_capabilities(&none, &[tracker("git.release.publish")]).is_empty());
+}
+
+/// A param-keyed rule, on a made-up table: a `tracker_action` whose
+/// capability depends on one param's text. A value a row names needs that
+/// row's capability; a value no row names, a missing param or one that is
+/// not a text is held back whatever the client declares. Other actions are
+/// not keyed.
+#[test]
+fn a_param_keyed_rule_holds_back_unknown_values() {
+    use tamma_brain_protocol::{step_lacks_in, ExactCall, StepExtras, StepFeature, StepLack};
+    const RULES: &[(StepFeature, &str)] = &[
+        (
+            StepFeature::TrackerActionParam {
+                action: "sample.flow.run",
+                param: "flow",
+                value: "sample.flow.one",
+            },
+            "sample_one",
+        ),
+        (
+            StepFeature::TrackerActionParam {
+                action: "sample.flow.run",
+                param: "flow",
+                value: "sample.flow.two",
+            },
+            "sample_two",
+        ),
+    ];
+    const KEYED: &[(&str, &str)] = &[("sample.flow.run", "flow")];
+    let call = |params: Option<serde_json::Value>| ExactCall::TrackerAction {
+        action: "sample.flow.run".into(),
+        params: params.map(|p| serde_json::from_value(p).expect("params")),
+    };
+    let none = StepExtras::default();
+    let all: Vec<String> = vec!["sample_one".into(), "sample_two".into()];
+    let one: Vec<String> = vec!["sample_one".into()];
+    let lacks = |calls: &[ExactCall], declared: &[String]| {
+        step_lacks_in(RULES, KEYED, &none, calls, Some(declared))
+    };
+    let flow_one = call(Some(serde_json::json!({"flow": "sample.flow.one"})));
+    let flow_two = call(Some(serde_json::json!({"flow": "sample.flow.two"})));
+    assert_eq!(lacks(&[flow_one.clone()], &one), None);
+    assert_eq!(
+        lacks(&[flow_one.clone()], &[]),
+        Some(StepLack::Capability("sample_one"))
+    );
+    assert_eq!(
+        lacks(&[flow_one.clone(), flow_two.clone()], &one),
+        Some(StepLack::Capability("sample_two"))
+    );
+    assert_eq!(lacks(&[flow_one, flow_two], &all), None);
+    let unknown = Some(StepLack::UnknownParam {
+        action: "sample.flow.run",
+    });
+    for params in [
+        Some(serde_json::json!({"flow": "sample.flow.later"})),
+        Some(serde_json::json!({"flow": 3})),
+        Some(serde_json::json!({"flow": {"fill": "{a.b}"}})),
+        Some(serde_json::json!({"other": "sample.flow.one"})),
+        None,
+    ] {
+        assert_eq!(lacks(&[call(params.clone())], &all), unknown, "{params:?}");
+    }
+    // Another action is not keyed.
+    let other = ExactCall::TrackerAction {
+        action: "sample.other".into(),
+        params: None,
+    };
+    assert_eq!(lacks(&[other], &[]), None);
 }

@@ -552,7 +552,10 @@ fn negotiate(headers: &HeaderMap, req: &mut StartRunRequest) -> Result<(), ApiEr
 /// Every `x-tamma-client-capabilities` header into `req.capabilities`
 /// ([`tamma_brain_protocol::merge_header_capabilities_all`]: known tokens
 /// only, in a fixed order, within the bounds).
-fn merge_capability_headers(headers: &HeaderMap, req: &mut StartRunRequest) -> Result<(), ApiError> {
+fn merge_capability_headers(
+    headers: &HeaderMap,
+    req: &mut StartRunRequest,
+) -> Result<(), ApiError> {
     let mut cap_hdrs = Vec::new();
     for v in headers.get_all(CLIENT_CAPABILITIES_HEADER) {
         if cap_hdrs.len() >= tamma_brain_protocol::limits::MAX_CAPABILITIES {
