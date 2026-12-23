@@ -2865,7 +2865,10 @@ pub struct RespondRequest {
     /// on `done_checks_failed`, `reverify` on `change_unverified`), or
     /// whose route, once the run has used its `max_loops`, goes back to the
     /// same or an earlier stage, or tries the stage again once its
-    /// `max_retries` are spent, with the same `400 approval_requires_user`;
+    /// `max_retries` are spent, or ends the run (`halt`, or an escalation
+    /// that ends it), or completes it from a wait that stands for open
+    /// findings (`review_approval_unknown`, `done_checks_failed`,
+    /// `change_unverified`), with the same `400 approval_requires_user`;
     /// `"auto"` may pick every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,

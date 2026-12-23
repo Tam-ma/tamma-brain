@@ -561,7 +561,14 @@ pub fn resolve_route(
 ///   once the stage's retry count has reached its budget. Within it, the
 ///   attempt adds to the count, as #129's automatic retry does.
 ///
-/// Within those budgets the choice stays automatic (#125).
+/// - **an end of the run**: a route that halts, or an escalation that ends
+///   the run (v1, where `escalate` is terminal; on v2 it is a wait), as
+///   `abort` is;
+/// - **finishing with known open findings**: a route to `complete` from a
+///   wait that stands for them ([`has_open_findings`]).
+///
+/// Within those budgets the choice stays automatic (#125), and so does a
+/// route to `complete` from any other wait.
 /// [`Engine::respond`] checks this before it records anything; the flow
 /// runner asks it too, with what it can see of the run.
 pub fn auto_may_answer(
@@ -587,7 +594,28 @@ pub fn auto_may_answer(
             .stages
             .get(r.stage_idx as usize)
             .is_some_and(|s| r.retry_count.saturating_sub(1) >= s.max_retries);
-    !(past_loops || past_retries)
+    // Ending the run is the person's, as `abort` is: a route that halts, or
+    // an escalation that ends the run (v1; on v2 it is a wait).
+    let ends_run = match r.end {
+        RouteEnd::Halt { .. } => true,
+        RouteEnd::Escalate => !at.is_v2,
+        _ => false,
+    };
+    let completes_with_open_findings =
+        r.end == RouteEnd::Complete && has_open_findings(reason_code);
+    !(past_loops || past_retries || ends_run || completes_with_open_findings)
+}
+
+/// Whether a wait raised for `reason_code` stands for known open findings, so
+/// that finishing the work from it (a route to `complete`) is the person's:
+/// a review with no approval (`review_approval_unknown`), a change that
+/// still fails its done checks (`done_checks_failed`), or one no longer
+/// verified (`change_unverified`).
+fn has_open_findings(reason_code: &str) -> bool {
+    matches!(
+        reason_code,
+        "review_approval_unknown" | DONE_CHECKS_FAILED | CHANGE_UNVERIFIED
+    )
 }
 
 /// What answering a pack wait with `choice` does to the run.

@@ -82,6 +82,21 @@ fn pack() -> CompiledPack {
             json!({"on_fail": "retry", "max_retries": 1, "on_exhausted": to_draft}),
         ),
         review_flow(
+            "made-up-halt",
+            json!({"on_fail": "retry", "max_retries": 1, "on_revise": "halt",
+                   "on_exhausted": "escalate"}),
+        ),
+        review_flow(
+            "made-up-escalate",
+            json!({"on_fail": "retry", "max_retries": 1, "on_revise": "escalate",
+                   "on_exhausted": "escalate"}),
+        ),
+        review_flow(
+            "made-up-done",
+            json!({"on_fail": "retry", "max_retries": 1, "on_revise": "complete",
+                   "on_exhausted": "escalate"}),
+        ),
+        review_flow(
             "made-up-no-exit",
             json!({"on_fail": "retry", "max_retries": 1, "on_exhausted": "escalate"}),
         ),
@@ -471,4 +486,117 @@ fn auto_may_answer_judges_where_the_choice_goes() {
             "{retries}"
         );
     }
+}
+
+/// A choice whose route ends the run is the person's, as `abort` is: here
+/// the review's changes `halt` it.
+#[test]
+fn auto_may_not_halt_a_run() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "made-up-halt", Some("v2"));
+    let wait = review_wait(&e, &mut run);
+    assert_auto_refused(&e, &run, &wait, "request_changes");
+    let d = respond(
+        &e,
+        by(&run, &wait, "request_changes", AnsweredBy::User),
+        &mut run,
+        NOW + 10,
+    );
+    assert_eq!(kind(&d), "halt");
+}
+
+/// An escalation ends the run on v1 and is a wait on v2: only the one that
+/// ends it is the person's. Lite raises waits on v2 only, so on Lite an
+/// answer's escalation is always the wait, which `auto` may give.
+#[test]
+fn auto_may_not_give_an_escalation_that_ends_the_run() {
+    use HumanWaitKind::Escalation;
+    let pack = pack();
+    let wf = &pack.workflows["made-up-escalate"];
+    let (check, reason) = (1, "review_approval_unknown");
+    let v1 = WaitPlace {
+        is_v2: false,
+        ..place(check, 0, 0, 0)
+    };
+    assert!(!auto_may_answer(
+        wf,
+        v1,
+        Escalation,
+        reason,
+        "request_changes"
+    ));
+    assert!(auto_may_answer(
+        wf,
+        place(check, 0, 0, 0),
+        Escalation,
+        reason,
+        "request_changes"
+    ));
+
+    let e = engine();
+    let (mut run, _) = start_with(&e, "made-up-escalate", Some("v2"));
+    let wait = review_wait(&e, &mut run);
+    let d = auto(&e, &mut run, &wait, "request_changes");
+    assert_ne!(await_of(d).wait_id, wait.wait_id);
+}
+
+/// Finishing the work past a review that gave no approval is the person's:
+/// the review's changes `complete` the run here.
+#[test]
+fn auto_may_not_complete_past_an_unapproved_review() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "made-up-done", Some("v2"));
+    let wait = review_wait(&e, &mut run);
+    assert_auto_refused(&e, &run, &wait, "request_changes");
+    let d = respond(
+        &e,
+        by(&run, &wait, "request_changes", AnsweredBy::User),
+        &mut run,
+        NOW + 10,
+    );
+    assert_eq!(kind(&d), "complete");
+    for reason in [
+        "review_approval_unknown",
+        "done_checks_failed",
+        "change_unverified",
+    ] {
+        assert!(has_open_findings(reason), "{reason}");
+    }
+    for reason in ["blocked", "clarifying_questions", "retries_exhausted"] {
+        assert!(!has_open_findings(reason), "{reason}");
+    }
+}
+
+/// A made-up triage flow whose question, answered, completes the run.
+fn ask_done_engine() -> Engine {
+    let pack = json!({"pack_id": "made-up-ask", "version": "1.0.0", "workflows": [flow(
+        LITE_TRIAGE_WORKFLOW_ID,
+        2,
+        "ambiguity.ask",
+        json!([{"stage_id": "ambiguity.ask", "title": "ask", "role": "product_owner",
+            "tier": "fast", "kind": "work", "template": "x", "max_retries": 1,
+            "on_pass": "complete", "on_revise": "complete", "on_fail": "retry",
+            "on_exhausted": "escalate"}]),
+    )]})
+    .to_string();
+    let pack = CompiledPack::compile(&pack, &|_| None).expect("compiles");
+    Engine::new(
+        Arc::new(PlaybookRegistry::new(pack, NOW)),
+        TokenCodec::generate(1),
+        Watermarker::generate(),
+    )
+}
+
+/// A route to `complete` with nothing open stays automatic.
+#[test]
+fn auto_may_still_complete_a_run() {
+    let e = ask_done_engine();
+    let (mut run, _) = start_with(&e, LITE_TRIAGE_WORKFLOW_ID, Some("v3"));
+    let mut r = ok(&[]);
+    r.executed_role = Some(Role::ProductOwner);
+    r.triage = Some(TriageReceipt::default());
+    let wait = await_of(step(&e, &mut run, r));
+    assert_eq!(wait.reason_code.as_deref(), Some("clarifying_questions"));
+    let d = auto(&e, &mut run, &wait, "answer");
+    assert_eq!(kind(&d), "complete");
 }
