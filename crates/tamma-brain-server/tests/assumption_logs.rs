@@ -60,7 +60,7 @@ fn assumption_text_never_reaches_the_log() {
 
         // A client's list over the size cap: trimmed, never refused.
         let items: Vec<Value> = (0..16)
-            .map(|n| json!({"description": format!("{CANARY} {n}"), "why": "w".repeat(3000)}))
+            .map(|n| json!({"description": format!("{CANARY} {n}"), "why": "w".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES / 12)}))
             .collect();
         let mut i = issue();
         i["assumptions"] = Value::Array(items);
@@ -71,6 +71,17 @@ fn assumption_text_never_reaches_the_log() {
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+        // A non-list over the size cap: dropped, and logged with sizes only.
+        let mut i = issue();
+        i["assumptions"] = json!(format!("{CANARY} {}", "n".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES)));
+        let dropped = c
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": "single-issue-cycle", "issue": i, "protocol_version": "v2"}),
+            )
+            .await;
+        assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
 
         // A cell's list over the caps on a wait: the cell's fault.
         let cur = Cursor::from_start(&r);
@@ -107,4 +118,20 @@ fn assumption_text_never_reaches_the_log() {
     assert!(kept > 0 && kept < 16, "{f}");
     assert_eq!(f["cap"], MAX_CLIENT_ASSUMPTIONS_BYTES, "{f}");
     assert!(f["kept_bytes"].as_u64().expect("kept_bytes") <= MAX_CLIENT_ASSUMPTIONS_BYTES as u64);
+    assert_eq!(f["too_large_items"], 0, "{f}");
+
+    let line: Value = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("json log line"))
+        .find(|l| {
+            l["fields"]["message"] == "client assumptions over the size cap, not a list: dropped"
+        })
+        .unwrap_or_else(|| panic!("no drop line in {raw}"));
+    let f = &line["fields"];
+    assert_eq!(f["on"], "start", "{f}");
+    assert!(
+        f["sent_bytes"].as_u64().expect("sent_bytes") > MAX_CLIENT_ASSUMPTIONS_BYTES as u64,
+        "{f}"
+    );
+    assert_eq!(f["cap"], MAX_CLIENT_ASSUMPTIONS_BYTES, "{f}");
 }

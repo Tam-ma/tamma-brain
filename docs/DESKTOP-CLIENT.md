@@ -345,14 +345,20 @@ as sent, and never refuses a request over it: the cell's reader normalises it an
 refuses either. The reader keeps 16 items, preferring those that change behaviour, and cuts
 `about` to 120 characters and the other texts to 300 with `…`. It reads a string item as a
 description, drops a field of the wrong type, and takes a non-list as none. The gateway
-checks only the size: serialized, the field may be at most 32 KiB, which a full list at the
-cell's caps fits (16 × (120 + 5 × 300) characters, about 28 KB with its keys when the text
-is ASCII). A longer list first loses the items whose `keeps_existing` is exactly `true`,
-last first, then the others, last first. It then ends with one more item,
-`{"description": "<N> more assumptions were left out because the list was too long.",
-"keeps_existing": false}`, so the person is asked. The whole list, with that item, fits the
-cap. A non-list over the cap is dropped (the cell takes a non-list as none). The gateway logs
-only the counts and sizes, never the text.
+checks only the size: serialized, the field may be at most 96 KiB. The cell's caps are in
+characters and this one is in bytes, so a full list at the cell's caps fits in any script
+(16 × (120 + 5 × 300) characters, at most about 78 KB with its keys when every character
+takes three bytes, as CJK does). A longer list first loses any item too large to fit even
+alone with the closing item, then the items whose `keeps_existing` is exactly `true`, last
+first, then the others, last first. It then ends with one more item, `{"about": "assumptions
+left out", "description": "<N> more assumptions were left out because the list was too
+long.", "keeps_existing": false}` (for one: "1 more assumption was left out…"), so the person
+is asked. N counts every item left out. The whole list, with that item, fits the cap. A
+non-list over the cap is dropped (the cell takes a non-list as none). The gateway logs only
+the counts and sizes, never the text. The rules for the whole request body still apply to
+the field as to any other: a key named twice in one object (`duplicate_key`), nesting deeper
+than 64 (`nesting_too_deep`) or a number out of range (`invalid_json`) makes the request a
+`400`.
 
 **From the cell, typed and bounded.** On a wait, `/v1/workflows/active` and a `complete` body
 the gateway reads each item typed. The cell always sends `description` and `keeps_existing`,
@@ -361,7 +367,7 @@ The cell's limits apply: at most 16 items; `about` at most 120 characters; and
 `description`, `chose`, `why`, `ask_id` and `changes` at most 300 each. A cell list over
 them, or with a known key of the wrong type, is the cell's fault (`502`). A correct cell never
 sends one. Unknown keys never are: past 8 keys or 2 KiB together the surplus is dropped,
-last first, so a newer cell does not break an older gateway.
+last first in key order (sorted by name), so a newer cell does not break an older gateway.
 
 "Unchanged" means unchanged by value: the order of an object's keys is not kept. The text is
 work content: the gateway never logs it, and it is not kept in the run token. Without the

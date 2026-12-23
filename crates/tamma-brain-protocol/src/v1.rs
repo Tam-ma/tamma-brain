@@ -197,15 +197,18 @@ pub mod limits {
     pub const MAX_ASSUMPTION_EXTRA_KEYS: usize = 8;
     pub const MAX_ASSUMPTION_EXTRA_BYTES: usize = 2 * 1024;
     /// A client's `assumptions` (on an issue or a receipt), serialized: the
-    /// most the gateway passes on (32 KiB). A full list at the cell's caps
-    /// is 16 × (120 + 5 × 300) = 25,920 characters of text, about 28 KB
-    /// with its keys when the text is ASCII, so it fits. A longer list
-    /// first loses the items whose `keeps_existing` is exactly `true`, last
-    /// first, then the others, last first, and ends with one item saying how
-    /// many were left out (`keeps_existing: false`), all within the cap. A
-    /// non-list over it is dropped. Never a refusal: the cell keeps 16 items
-    /// and cuts each text.
-    pub const MAX_CLIENT_ASSUMPTIONS_BYTES: usize = 32 * 1024;
+    /// most the gateway passes on (96 KiB, in bytes). The cell's caps are in
+    /// characters: a full list at them is 16 × (120 + 5 × 300) = 25,920
+    /// characters of text, which is at most 77,760 bytes in UTF-8 when each
+    /// character takes three (CJK; Arabic takes two), so with its keys it
+    /// fits, well under the 256 KiB body cap. A longer list first loses
+    /// each item too large to fit even alone with the closing note, then
+    /// the items whose `keeps_existing` is exactly `true`, last first, then
+    /// the others, last first, and ends with one item saying how many were
+    /// left out (`keeps_existing: false`), all within the cap. A non-list
+    /// over it is dropped. Never a refusal: the cell keeps 16 items and cuts
+    /// each text.
+    pub const MAX_CLIENT_ASSUMPTIONS_BYTES: usize = 96 * 1024;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -2895,7 +2898,8 @@ pub struct Assumption {
 }
 
 impl Assumption {
-    /// Drop keys this gateway does not know, last first, until at most
+    /// Drop keys this gateway does not know, last first in key order (the
+    /// keys are sorted), until at most
     /// [`limits::MAX_ASSUMPTION_EXTRA_KEYS`] are left, of at most
     /// [`limits::MAX_ASSUMPTION_EXTRA_BYTES`] together. A newer cell's keys
     /// never make an item invalid.

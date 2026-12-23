@@ -176,34 +176,94 @@ fn size(v: &Value) -> usize {
 }
 
 fn note(n: usize) -> Value {
-    json!({
-        "description": format!("{n} more assumptions were left out because the list was too long."),
-        "keeps_existing": false,
-    })
+    let description = if n == 1 {
+        "1 more assumption was left out because the list was too long.".to_owned()
+    } else {
+        format!("{n} more assumptions were left out because the list was too long.")
+    };
+    json!({"about": "assumptions left out", "description": description, "keeps_existing": false})
 }
 
-/// What the gateway sends for `sent` over the cap: the items whose
-/// `keeps_existing` is exactly `true` go first, last first, then the others,
-/// last first, until what is left and the closing note fit.
+/// What the gateway sends for `sent` over the cap: each item that cannot
+/// fit alone with the largest closing note goes first; then the items whose
+/// `keeps_existing` is exactly `true`, last first, then the others, last
+/// first, until what is left and the closing note fit.
 fn expected_trim(sent: &[Value]) -> Value {
+    let cap = MAX_CLIENT_ASSUMPTIONS_BYTES;
     let keeps = |i: &Value| i.get("keeps_existing") == Some(&json!(true));
+    let alone = |i: &Value| size(&json!([i, note(sent.len())])) <= cap;
+    let too_large: Vec<usize> = (0..sent.len()).filter(|&i| !alone(&sent[i])).collect();
     let order: Vec<usize> = (0..sent.len())
         .rev()
-        .filter(|&i| keeps(&sent[i]))
-        .chain((0..sent.len()).rev().filter(|&i| !keeps(&sent[i])))
+        .filter(|&i| alone(&sent[i]) && keeps(&sent[i]))
+        .chain(
+            (0..sent.len())
+                .rev()
+                .filter(|&i| alone(&sent[i]) && !keeps(&sent[i])),
+        )
         .collect();
-    for k in 1..=order.len() {
+    for k in 0..=order.len() {
+        let gone: Vec<usize> = too_large.iter().chain(&order[..k]).copied().collect();
+        if gone.is_empty() {
+            continue;
+        }
         let mut out: Vec<Value> = (0..sent.len())
-            .filter(|i| !order[..k].contains(i))
+            .filter(|i| !gone.contains(i))
             .map(|i| sent[i].clone())
             .collect();
-        out.push(note(k));
+        out.push(note(gone.len()));
         let out = Value::Array(out);
-        if size(&out) <= MAX_CLIENT_ASSUMPTIONS_BYTES {
+        if size(&out) <= cap {
             return out;
         }
     }
     panic!("the note alone always fits")
+}
+
+/// How many items the closing note of a trimmed list says were left out.
+fn left_out_of(trimmed: &Value) -> usize {
+    let items = trimmed.as_array().expect("a list");
+    let last = items.last().expect("the note");
+    (1..=4096)
+        .find(|&n| *last == note(n))
+        .unwrap_or_else(|| panic!("not a closing note: {last}"))
+}
+
+/// Sends `sent` on a start's issue and on a step's receipt, and returns what
+/// the cell got on each.
+async fn sent_to_cell(t: &Topology, owner: &Client<'_>, sent: &Value) -> (Value, Value) {
+    let mut i = issue();
+    i["assumptions"] = sent.clone();
+    let r = start_with_issue(owner, i).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let on_start =
+        t.desktop[0].hits_on(PATH_START).pop().expect("start").body["issue"]["assumptions"].clone();
+    let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+    let mut r = receipt(&["plan"]);
+    r["assumptions"] = sent.clone();
+    let resp = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, r)
+        .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    let on_step = t.desktop[0]
+        .hits_on(PATH_NEXT_STEP)
+        .pop()
+        .expect("next")
+        .body["receipt"]["assumptions"]
+        .clone();
+    (on_start, on_step)
+}
+
+/// Each list reaches the cell as the reference trim says, on a start and on
+/// a step, within the cap.
+async fn trims_as_expected(t: &Topology, owner: &Client<'_>, sent: &[Value], what: &str) {
+    let sent_list = Value::Array(sent.to_vec());
+    assert!(size(&sent_list) > MAX_CLIENT_ASSUMPTIONS_BYTES, "{what}");
+    let want = expected_trim(sent);
+    assert!(size(&want) <= MAX_CLIENT_ASSUMPTIONS_BYTES, "{what}");
+    let (on_start, on_step) = sent_to_cell(t, owner, &sent_list).await;
+    assert_eq!(on_start, want, "{what}: start");
+    assert_eq!(on_step, want, "{what}: step");
 }
 
 /// Over the size cap a list first loses the items that keep existing
@@ -225,12 +285,18 @@ async fn a_clients_list_over_the_size_cap_is_trimmed_not_refused() {
                 (_, 2) => Some(json!(1)),
                 _ => None,
             };
-            big(n, 3000, k)
+            big(n, MAX_CLIENT_ASSUMPTIONS_BYTES / 12, k)
         })
         .collect();
     // Few keep existing behaviour: those go, then the others from the end.
     let few: Vec<Value> = (0..16)
-        .map(|n| big(n, 3000, (n == 3 || n == 9).then_some(json!(true))))
+        .map(|n| {
+            big(
+                n,
+                MAX_CLIENT_ASSUMPTIONS_BYTES / 12,
+                (n == 3 || n == 9).then_some(json!(true)),
+            )
+        })
         .collect();
     for sent in [mixed.clone(), few] {
         assert!(size(&Value::Array(sent.clone())) > MAX_CLIENT_ASSUMPTIONS_BYTES);
@@ -282,15 +348,7 @@ async fn a_clients_list_over_the_size_cap_is_trimmed_not_refused() {
         "the last to keep goes first"
     );
 
-    // A first item alone over the cap goes with the rest; a non-list over
-    // it is dropped.
-    let mut i = issue();
-    i["assumptions"] = json!([big(0, MAX_CLIENT_ASSUMPTIONS_BYTES, None), big(1, 10, None)]);
-    let r = start_with_issue(&owner, i).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
-    assert_eq!(hit.body["issue"]["assumptions"], json!([note(2)]));
-
+    // A non-list over the cap is dropped.
     let mut i = issue();
     i["assumptions"] = json!("n".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES + 1));
     let r = start_with_issue(&owner, i).await;
@@ -301,6 +359,195 @@ async fn a_clients_list_over_the_size_cap_is_trimmed_not_refused() {
         "{}",
         hit.body["issue"]
     );
+}
+
+/// An item too large to fit even alone goes first, and counts in the note;
+/// the small items, even one that keeps existing behaviour, stay.
+#[tokio::test]
+async fn an_item_too_large_for_the_cap_goes_and_the_small_ones_stay() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-at2", "seat-at2").await;
+    let sent = vec![
+        big(0, 10, None),
+        big(1, MAX_CLIENT_ASSUMPTIONS_BYTES, None),
+        big(2, 10, Some(json!(true))),
+        big(3, 10, Some(json!(false))),
+    ];
+    let want = Value::Array(vec![
+        sent[0].clone(),
+        sent[2].clone(),
+        sent[3].clone(),
+        note(1),
+    ]);
+    assert_eq!(expected_trim(&sent), want);
+    trims_as_expected(&t, &owner, &sent, "one too large").await;
+}
+
+/// Exactly at the cap a list passes untouched; one byte over, it is trimmed.
+#[tokio::test]
+async fn a_list_at_the_cap_passes_and_one_byte_over_is_trimmed() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-ab", "seat-ab").await;
+    let cap = MAX_CLIENT_ASSUMPTIONS_BYTES;
+    let mut sent: Vec<Value> = (0..4).map(|n| big(n, cap / 8, None)).collect();
+    let base = size(&Value::Array(sent.clone()));
+    sent[3] = big(3, cap / 8 + (cap - base), None);
+    let at_cap = Value::Array(sent.clone());
+    assert_eq!(size(&at_cap), cap);
+    let (on_start, on_step) = sent_to_cell(&t, &owner, &at_cap).await;
+    assert_eq!(on_start, at_cap, "at the cap: start");
+    assert_eq!(on_step, at_cap, "at the cap: step");
+
+    sent[3] = big(3, cap / 8 + (cap - base) + 1, None);
+    assert_eq!(size(&Value::Array(sent.clone())), cap + 1);
+    let want = expected_trim(&sent);
+    assert_eq!(
+        want,
+        Value::Array(vec![
+            sent[0].clone(),
+            sent[1].clone(),
+            sent[2].clone(),
+            note(1)
+        ])
+    );
+    trims_as_expected(&t, &owner, &sent, "one byte over").await;
+}
+
+/// Many small items: the count in the note goes from one digit to two
+/// (9 left out, then 10), and the list still fits.
+#[tokio::test]
+async fn the_notes_count_may_grow_a_digit() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-ad", "seat-ad").await;
+    let small = |n: usize| big(n, MAX_CLIENT_ASSUMPTIONS_BYTES / 100, None);
+    let of = |len: usize| (0..len).map(small).collect::<Vec<Value>>();
+    let ten = (1..400)
+        .find(|&len| {
+            size(&Value::Array(of(len))) > MAX_CLIENT_ASSUMPTIONS_BYTES
+                && left_out_of(&expected_trim(&of(len))) == 10
+        })
+        .expect("a length that leaves ten out");
+    let nine = (1..ten)
+        .rev()
+        .find(|&len| left_out_of(&expected_trim(&of(len))) == 9)
+        .expect("a length that leaves nine out");
+    for len in [nine, ten] {
+        let sent = of(len);
+        trims_as_expected(&t, &owner, &sent, &format!("{len} items")).await;
+    }
+    assert_eq!(left_out_of(&expected_trim(&of(ten))), 10);
+    let got = expected_trim(&of(ten));
+    assert_eq!(
+        got.as_array().expect("list").last().expect("note")["description"],
+        "10 more assumptions were left out because the list was too long."
+    );
+}
+
+/// Text in other scripts counts in bytes: a full list at the cell's
+/// character caps in CJK (three bytes a character) passes untouched, and a
+/// longer one, in CJK or Arabic, is trimmed within the cap.
+#[tokio::test]
+async fn non_ascii_text_counts_in_bytes() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-an", "seat-an").await;
+    let full: Vec<Value> = (0..16)
+        .map(|n| {
+            json!({
+                "description": "字".repeat(300),
+                "about": "字".repeat(120),
+                "chose": "字".repeat(300),
+                "keeps_existing": n % 2 == 0,
+                "why": "字".repeat(300),
+                "ask_id": "字".repeat(300),
+                "changes": "字".repeat(300),
+            })
+        })
+        .collect();
+    let full = Value::Array(full);
+    assert!(
+        size(&full) <= MAX_CLIENT_ASSUMPTIONS_BYTES,
+        "{}",
+        size(&full)
+    );
+    let (on_start, on_step) = sent_to_cell(&t, &owner, &full).await;
+    assert_eq!(on_start, full);
+    assert_eq!(on_step, full);
+
+    for (what, ch, width) in [("CJK", "字", 3), ("Arabic", "ب", 2)] {
+        let sent: Vec<Value> = (0..16)
+            .map(|n| {
+                let mut i = big(n, 0, Some(json!(n % 3 == 0)));
+                i["why"] = json!(ch.repeat(MAX_CLIENT_ASSUMPTIONS_BYTES / 12 / width));
+                i
+            })
+            .collect();
+        trims_as_expected(&t, &owner, &sent, what).await;
+    }
+}
+
+/// Strings, nulls, numbers and lists in an over-cap list are items like any
+/// other: none keeps existing behaviour, so they go last first.
+#[tokio::test]
+async fn non_object_items_in_an_over_cap_list_are_trimmed_too() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-ax", "seat-ax").await;
+    let mut sent: Vec<Value> = (0..12)
+        .map(|n| {
+            json!(format!(
+                "A made-up choice {n}: {}",
+                "s".repeat(MAX_CLIENT_ASSUMPTIONS_BYTES / 10)
+            ))
+        })
+        .collect();
+    sent.insert(3, Value::Null);
+    sent.insert(5, json!(3));
+    sent.insert(7, json!(["A made-up choice in a list."]));
+    sent.push(big(99, 10, Some(json!(true))));
+    let want = expected_trim(&sent);
+    let kept = want.as_array().expect("list");
+    assert!(
+        !kept.contains(&sent[sent.len() - 1]),
+        "the one that keeps goes first"
+    );
+    assert!(kept.contains(&Value::Null) && kept.contains(&json!(3)));
+    trims_as_expected(&t, &owner, &sent, "non-objects").await;
+}
+
+/// An evaluate's `issue` and `receipt` over the cap are trimmed the same
+/// way, never refused.
+#[tokio::test]
+async fn an_evaluates_lists_over_the_cap_are_trimmed() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-aev", "seat-aev").await;
+    let started = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let token = &started.body["run_token"];
+    let sent: Vec<Value> = (0..16)
+        .map(|n| {
+            big(
+                n,
+                MAX_CLIENT_ASSUMPTIONS_BYTES / 15,
+                Some(json!(n % 2 == 0)),
+            )
+        })
+        .collect();
+    assert!(size(&Value::Array(sent.clone())) > MAX_CLIENT_ASSUMPTIONS_BYTES);
+    let want = expected_trim(&sent);
+    let mut i = issue();
+    i["assumptions"] = Value::Array(sent.clone());
+    let mut r = receipt(&["plan"]);
+    r["assumptions"] = Value::Array(sent);
+    let ev = owner
+        .post(
+            "/v1/workflows/evaluate",
+            json!({"run_token": token, "kind": "ambiguity", "autonomy": "guided",
+                   "issue": i, "receipt": r}),
+        )
+        .await;
+    assert_eq!(ev.status, StatusCode::OK, "{}", ev.body);
+    let hit = t.desktop[0].hits_on(PATH_EVALUATE).pop().expect("evaluate");
+    assert_eq!(hit.body["issue"]["assumptions"], want);
+    assert_eq!(hit.body["receipt"]["assumptions"], want);
 }
 
 /// An evaluate's `issue` and `receipt` carry the field to the cell as sent;

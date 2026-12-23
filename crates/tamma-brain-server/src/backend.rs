@@ -937,7 +937,8 @@ fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
 /// whatever its shape, since the cell normalises it (#862) and never
 /// refuses over it. Never a refusal here either. Only its size is capped
 /// ([`L::MAX_CLIENT_ASSUMPTIONS_BYTES`]). A list over the cap first loses
-/// the items whose `keeps_existing` is exactly `true`, last first, then the
+/// each item too large to fit even alone with the closing note, then the
+/// items whose `keeps_existing` is exactly `true`, last first, then the
 /// others, last first, and ends with one item saying how many were left out
 /// (`keeps_existing: false`, so the person is asked), all within the cap. A
 /// non-list over the cap is dropped: the cell takes a non-list as none.
@@ -965,25 +966,43 @@ fn client_assumptions(
     let keeps =
         |i: &serde_json::Value| i.get("keeps_existing") == Some(&serde_json::Value::Bool(true));
     let sizes: Vec<usize> = items.iter().map(size).collect();
+    // The closing note's size: its fixed part and the count's digits. A
+    // count of one has its own wording.
+    let note_one = size(&left_out_note(1));
+    let note_many = size(&left_out_note(10)).saturating_sub(2);
+    let note_size = |n: usize| match n {
+        0 => 0,
+        1 => note_one,
+        n => note_many + n.checked_ilog10().map_or(1, |d| d as usize + 1),
+    };
     // `[a,b,c]`: the brackets, each item and a comma between two, with the
     // closing note when anything was left out.
     let fits = |body: usize, kept: usize, left_out: usize| {
-        let (n, note) = if left_out > 0 {
-            (kept + 1, size(&left_out_note(left_out)))
-        } else {
-            (kept, 0)
-        };
-        body.saturating_add(2 + note + n.saturating_sub(1)) <= cap
+        let n = kept + usize::from(left_out > 0);
+        body.saturating_add(2 + note_size(left_out) + n.saturating_sub(1)) <= cap
     };
+    // An item that cannot fit even alone with the closing note (at its
+    // largest count) goes first: kept, it would take every later item
+    // with it.
+    let alone = |s: usize| fits(s, 1, items.len());
     let order = (0..items.len())
-        .rev()
-        .filter(|&i| keeps(&items[i]))
-        .chain((0..items.len()).rev().filter(|&i| !keeps(&items[i])));
+        .filter(|&i| !alone(sizes[i]))
+        .chain(
+            (0..items.len())
+                .rev()
+                .filter(|&i| alone(sizes[i]) && keeps(&items[i])),
+        )
+        .chain(
+            (0..items.len())
+                .rev()
+                .filter(|&i| alone(sizes[i]) && !keeps(&items[i])),
+        );
+    let too_large_items = sizes.iter().filter(|&&s| !alone(s)).count();
     let mut kept = vec![true; items.len()];
     let mut body = sizes.iter().fold(0usize, |a, b| a.saturating_add(*b));
     let mut left_out = 0;
     for i in order {
-        if fits(body, items.len() - left_out, left_out) {
+        if left_out >= too_large_items && fits(body, items.len() - left_out, left_out) {
             break;
         }
         kept[i] = false;
@@ -1002,6 +1021,7 @@ fn client_assumptions(
         on,
         sent_items = items.len(),
         kept_items = items.len() - left_out,
+        too_large_items,
         sent_bytes,
         kept_bytes = size(&out),
         cap,
@@ -1012,10 +1032,17 @@ fn client_assumptions(
 
 /// The item that ends a client's list trimmed to the size cap: how many
 /// were left out, as a choice that may change behaviour, so the person is
-/// asked.
+/// asked. Its fixed `about` lets the cell's merge keep one such note, not
+/// pile them up.
 fn left_out_note(n: usize) -> serde_json::Value {
+    let description = if n == 1 {
+        "1 more assumption was left out because the list was too long.".to_owned()
+    } else {
+        format!("{n} more assumptions were left out because the list was too long.")
+    };
     serde_json::json!({
-        "description": format!("{n} more assumptions were left out because the list was too long."),
+        "about": "assumptions left out",
+        "description": description,
         "keeps_existing": false,
     })
 }
