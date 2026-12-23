@@ -428,6 +428,41 @@ export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
 RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
   cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
 
+# The Desktop clients case (tests/desktop_clients.rs): Tamma Desktop 0.1.69's
+# capabilities, Desktop main's, and every capability before engine 17, each on a
+# seat of its own, through two gateways in front of these cells: this branch's
+# (DESKTOP_CLIENTS_HEAD_BIN) and main's (DESKTOP_CLIENTS_MAIN_BIN), both built by CI
+# with the same test file. Each keeps a transcript of every answer (ids, times,
+# tokens and the brief's watermark replaced; a tenant of its own), and the two must
+# be the same. Without both binaries (a local run) this branch's runs alone.
+desktop_clients() {
+  local gateway="$1" bin="$2"
+  echo ">>> Desktop clients: through the $gateway gateway"
+  chmod +x "$bin"
+  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    CELL_CONTRACT_TENANT="desktop-clients-$gateway" \
+    CELL_CONTRACT_TRANSCRIPT="$transcripts/$gateway.txt" \
+    "$bin" real_cell_desktop_clients --ignored --exact --nocapture
+}
+transcripts="$(mktemp -d)"
+if [[ -n "${DESKTOP_CLIENTS_HEAD_BIN:-}" && -n "${DESKTOP_CLIENTS_MAIN_BIN:-}" ]]; then
+  desktop_clients head "$DESKTOP_CLIENTS_HEAD_BIN"
+  desktop_clients main "$DESKTOP_CLIENTS_MAIN_BIN"
+  if diff -u "$transcripts/main.txt" "$transcripts/head.txt" >"$transcripts/diff"; then
+    echo ">>> Desktop clients: the two gateways' transcripts are the same ($(wc -l <"$transcripts/head.txt") answers)"
+  else
+    echo "::error::Desktop clients: this branch's gateway answers differently from main's" >&2
+    echo ">>> Desktop clients: transcripts differ (main's, then this branch's):"
+    cat "$transcripts/diff"
+    exit 1
+  fi
+else
+  CELL_CONTRACT_TENANT=desktop-clients-head CELL_CONTRACT_TRANSCRIPT="$transcripts/head.txt" \
+    RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    cargo test -p tamma-brain-server --test desktop_clients real_cell_desktop_clients -- --ignored --exact --nocapture
+  echo ">>> Desktop clients: comparison with main's gateway NOT RUN: no DESKTOP_CLIENTS_HEAD_BIN and DESKTOP_CLIENTS_MAIN_BIN"
+fi
+
 # Rollback check (ROLLBACK_REF, the cells in production): the cells of that commit
 # start on the databases the cells above have just used, answer a new run and the
 # runs the cells above left, and then the cells above take those runs on again

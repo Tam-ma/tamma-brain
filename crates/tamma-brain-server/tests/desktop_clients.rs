@@ -1,0 +1,1127 @@
+//! Tamma Desktop clients on the real cells, through this gateway: what a client
+//! that declares only the capabilities it has always had gets, call by call.
+//!
+//! `real_cell_desktop_clients` (run.sh, on the compose cells, after
+//! real_cell_contract) drives the store's flows as three clients do, each on a
+//! seat of its own:
+//!
+//! - `a`: Tamma Desktop 0.1.69 exactly (tamma-brain-client `capabilities_for`,
+//!   `HEADER_CLIENT_CAPABILITIES`, devruns.rs and requirements.rs at that tag);
+//! - `b`: tamma-desktop main, exactly the six it sends;
+//! - `c`: every capability this gateway's main branch knows (the nine it takes
+//!   from the header, and `file_issue`), and none of the four of engines 17 to
+//!   19.
+//!
+//! A start sends the client's capabilities in the body and the same list,
+//! joined with ",", in the header (Desktop's `post_with_caps`). The catalog
+//! sends Desktop's own header. next-step, respond (an answer, and a resume of
+//! an interrupted client) and cancel send no capability header at all, as
+//! Desktop does.
+//!
+//! Each flow the catalog lists is driven to its end where the test knows its
+//! receipts (and its end is asserted); a listed flow it does not know how to
+//! drive is started and cancelled. Each flow the catalog leaves out is started
+//! once, and its refusal kept. Every answer goes to a transcript
+//! (`CELL_CONTRACT_TRANSCRIPT`), with ids, times, tokens and the brief's
+//! per-seat watermark replaced by placeholders, so that run.sh can run the same
+//! sequence through two gateways (this branch's and main's) in front of the same
+//! cells and diff the two. The tenant (`CELL_CONTRACT_TENANT`) keeps the two
+//! runs apart on the cells.
+//!
+//! Call types no store flow emits are left to the mock-cell tests.
+
+mod common;
+
+use std::{collections::BTreeMap, fmt::Write as _, sync::Arc, time::Duration};
+
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Value};
+use tamma_brain_core::cells::{CellDirectory, CellServiceKey};
+use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
+use tamma_brain_server::backend::{build_cell_http_client, ElsaCellSettings};
+
+const CAPS_HEADER: &str = "x-tamma-client-capabilities";
+const VERSION_HEADER: &str = "x-tamma-protocol-version";
+
+/// One client: the capabilities its ordinary starts declare, the header its
+/// catalog fetch sends, and the lists of the starts with lists of their own.
+struct Variant {
+    name: &'static str,
+    start: &'static [&'static str],
+    catalog_header: &'static str,
+    /// (workflow, capabilities): starts whose body has a list of its own.
+    own_lists: &'static [(&'static str, &'static [&'static str])],
+}
+
+const VARIANTS: [Variant; 3] = [
+    // Tamma Desktop 0.1.69: protocol.rs `capabilities_for(V2)` and
+    // `HEADER_CLIENT_CAPABILITIES`; devruns.rs:77 and requirements.rs:38.
+    Variant {
+        name: "a (Desktop 0.1.69)",
+        start: &[
+            "file_issue",
+            "optional_max_turns",
+            "reads_stages",
+            "for_each",
+        ],
+        catalog_header: "optional_max_turns,reads_stages,for_each",
+        own_lists: &[
+            ("desktop-coding", &["file_issue", "optional_max_turns"]),
+            ("desktop-debug", &["file_issue", "optional_max_turns"]),
+            ("desktop-requirements", &["optional_max_turns"]),
+        ],
+    },
+    // tamma-desktop main: the six it sends.
+    Variant {
+        name: "b (Desktop main)",
+        start: &[
+            "file_issue",
+            "optional_max_turns",
+            "reads_stages",
+            "for_each",
+            "calls_and_fill",
+            "seats",
+        ],
+        catalog_header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats",
+        own_lists: &[
+            ("desktop-coding", &["file_issue", "optional_max_turns"]),
+            ("desktop-debug", &["file_issue", "optional_max_turns"]),
+            ("desktop-requirements", &["optional_max_turns"]),
+        ],
+    },
+    // Every capability before engine 17.
+    Variant {
+        name: "c (every capability before engine 17)",
+        start: &[
+            "file_issue",
+            "optional_max_turns",
+            "reads_stages",
+            "for_each",
+            "calls_and_fill",
+            "seats",
+            "for_each_flows",
+            "stage_prompts",
+            "data_calls",
+            "release_publish",
+        ],
+        catalog_header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,\
+                         for_each_flows,stage_prompts,data_calls,release_publish",
+        own_lists: &[],
+    },
+];
+
+/// The Desktop pool's roots of the store (tests/cell-contract/flows) and the
+/// coded flows a Desktop client starts, in the order the test takes them.
+/// Each is driven, started and cancelled, or refused, as its catalog says.
+const FLOWS: [&str; 19] = [
+    "desktop-issue-cycle",
+    "local-notes",
+    "hold-notes",
+    "fix-and-check",
+    "sort-out",
+    "plan",
+    "spec",
+    "split-work",
+    "spike",
+    "file-issues",
+    "publish-release",
+    "ship-release",
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-requirements",
+    // Engines 17 to 19: no variant declares their capabilities.
+    "look-first",
+    "merge-when-green",
+    "drop-preview",
+    "sample-repositories",
+];
+
+/// The flows of engines 17 to 19 (CELL_CONTRACT_CELL_ENGINE says which the
+/// cells have).
+const NEWER: [(&str, u32); 4] = [
+    ("look-first", 17),
+    ("merge-when-green", 18),
+    ("drop-preview", 18),
+    ("sample-repositories", 19),
+];
+
+/// The coded flows: on every cell, outside the store's catalog.
+const CODED: [&str; 4] = [
+    "desktop-issue-cycle",
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-requirements",
+];
+
+fn contract_gateway() -> Harness {
+    use std::env::var;
+    use tamma_brain_core::util::b64d;
+    let directory = Arc::new(CellDirectory::default());
+    let http = build_cell_http_client(Duration::from_secs(2), Duration::from_secs(15), true)
+        .expect("cell HTTP/2 client");
+    let mut settings = ElsaCellSettings::new(http);
+    for (pool, url_env, key_env) in [
+        (CellPool::Desktop, "DESKTOP_CELL_URL", "CELL_KEY_DESKTOP"),
+        (CellPool::Saas, "SAAS_CELL_URL", "CELL_KEY_SAAS"),
+    ] {
+        directory
+            .register_cell(&AdminRegisterCellRequest {
+                pool,
+                cell_id: format!("{}-cell-1", pool.as_str()),
+                base_url: var(url_env).expect("cell URL"),
+                region: "local".into(),
+                weight: 100,
+                max_tenants: 0,
+            })
+            .expect("register cell");
+        let key = CellServiceKey::new(
+            &b64d(&var(key_env).expect("pool key environment")).expect("base64url pool key"),
+        )
+        .expect("valid pool key");
+        match pool {
+            CellPool::Desktop => settings.desktop_key = Some(key),
+            CellPool::Saas => settings.saas_key = Some(key),
+        }
+    }
+    Harness::with(Options {
+        live_clock: true,
+        cell_settings: Some(settings),
+        cells: directory,
+        ..Options::default()
+    })
+}
+
+/// The answers so far, normalised, one line each.
+struct Transcript {
+    out: String,
+    tenant: String,
+}
+
+impl Transcript {
+    fn keep(&mut self, label: &str, r: &Resp) {
+        let body = normalised(&r.body, &self.tenant);
+        writeln!(
+            self.out,
+            "{label} | {} | {}",
+            r.status.as_u16(),
+            canonical(&body)
+        )
+        .expect("write");
+    }
+}
+
+/// `v` with every map's keys in order, on one line.
+fn canonical(v: &Value) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => {
+                let s: BTreeMap<&String, Value> = m.iter().map(|(k, v)| (k, sorted(v))).collect();
+                Value::Object(s.into_iter().map(|(k, v)| (k.clone(), v)).collect())
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut s = String::new();
+    write_sorted(&sorted(v), &mut s);
+    s
+}
+
+/// serde_json keeps a map's order only with `preserve_order`; write the keys in
+/// order whatever the features.
+fn write_sorted(v: &Value, out: &mut String) {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (n, k) in keys.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String((*k).clone()).to_string());
+                out.push(':');
+                write_sorted(&m[*k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(a) => {
+            out.push('[');
+            for (n, x) in a.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                write_sorted(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// `body` as the transcript keeps it: no key ending in `token` (its value is
+/// `<token>`: whether it was there is kept, never what it was); ids, hashes,
+/// times and the tenant replaced; the brief's per-seat working agreements
+/// (the watermark) left out.
+fn normalised(body: &Value, tenant: &str) -> Value {
+    match body {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| {
+                    let lk = k.to_ascii_lowercase();
+                    let v = if lk.ends_with("token") {
+                        if v.is_null() {
+                            Value::Null
+                        } else {
+                            json!("<token>")
+                        }
+                    } else if (lk.ends_with("at_ms")
+                        || lk.ends_with("elapsed_ms")
+                        || lk.ends_with("duration_ms"))
+                        && v.as_u64().is_some_and(|x| x > 0)
+                    {
+                        // A time of the clock, not of the flow: whether it
+                        // is there (and 0, no deadline) is kept.
+                        json!("<ms>")
+                    } else if lk == "watermark_id" || lk == "directive_hash" || lk == "etag" {
+                        if v.is_null() {
+                            Value::Null
+                        } else {
+                            json!(format!("<{lk}>"))
+                        }
+                    } else if lk == "compiled_brief" {
+                        match v.as_str() {
+                            Some(s) => json!(scrub(&without_watermark(s), tenant)),
+                            None => normalised(v, tenant),
+                        }
+                    } else {
+                        normalised(v, tenant)
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(|x| normalised(x, tenant)).collect()),
+        Value::String(s) => json!(scrub(s, tenant)),
+        Value::Number(n) => match n.as_u64() {
+            Some(x) if x >= 1_000_000_000_000 => json!("<ms>"),
+            _ => body.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// The brief without its "Working agreements" section (per tenant, seat and
+/// step): from that heading to the next heading or the end.
+fn without_watermark(brief: &str) -> String {
+    let mut out = Vec::new();
+    let mut skipping = false;
+    for line in brief.lines() {
+        let heading = line.trim_start().starts_with('#')
+            || line.trim_end().ends_with(':') && !line.starts_with(' ') && !line.starts_with('-');
+        if line.contains("Working agreements") {
+            skipping = true;
+            out.push("<working agreements>");
+            continue;
+        }
+        if skipping && heading {
+            skipping = false;
+        }
+        if !skipping {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+/// `s` with the tenant, UUIDs, long hex or base64url runs and ISO times
+/// replaced.
+fn scrub(s: &str, tenant: &str) -> String {
+    let s = if tenant.is_empty() {
+        s.to_string()
+    } else {
+        s.replace(tenant, "<tenant>")
+    };
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // ISO-8601 time: 2026-12-23T10:11:12(.123)(Z|+00:00)
+        if let Some(n) = iso_time_len(&b[i..]) {
+            out.push_str("<time>");
+            i += n;
+            continue;
+        }
+        let run = b[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b'_')
+            .count();
+        if run > 0 {
+            let word = &s[i..i + run];
+            out.push_str(&scrub_word(word));
+            i += run;
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// A word (letters, digits, '-' and '_') with its id-like parts replaced:
+/// each '-'/'_'-separated part that is 16 or more hex digits, or 20 or more
+/// characters with letters and digits mixed (a random id), or a UUID.
+fn scrub_word(word: &str) -> String {
+    let uuid = |p: &str| {
+        let parts: Vec<&str> = p.split('-').collect();
+        parts.len() == 5
+            && [8, 4, 4, 4, 12]
+                .iter()
+                .zip(&parts)
+                .all(|(n, x)| x.len() == *n && x.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    if uuid(word) {
+        return "<id>".into();
+    }
+    // A UUID inside a longer word (run-<uuid>, say).
+    if word.len() > 36 {
+        for start in 0..=word.len() - 36 {
+            if word.is_char_boundary(start) && uuid(&word[start..start + 36]) {
+                return format!(
+                    "{}<id>{}",
+                    scrub_word(&word[..start]),
+                    scrub_word(&word[start + 36..])
+                );
+            }
+        }
+    }
+    let idlike = |p: &str| {
+        (p.len() >= 16 && p.chars().all(|c| c.is_ascii_hexdigit()))
+            || (p.len() >= 20
+                && p.chars().any(|c| c.is_ascii_digit())
+                && p.chars().any(|c| c.is_ascii_alphabetic()))
+            || (p.len() >= 10 && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    let mut out = String::new();
+    let mut part = String::new();
+    for c in word.chars() {
+        if c == '-' || c == '_' {
+            out.push_str(if idlike(&part) { "<id>" } else { &part });
+            out.push(c);
+            part.clear();
+        } else {
+            part.push(c);
+        }
+    }
+    out.push_str(if idlike(&part) { "<id>" } else { &part });
+    out
+}
+
+fn iso_time_len(b: &[u8]) -> Option<usize> {
+    let d = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !((0..4).all(d)
+        && at(4, b'-')
+        && d(5)
+        && d(6)
+        && at(7, b'-')
+        && d(8)
+        && d(9)
+        && at(10, b'T')
+        && d(11)
+        && d(12)
+        && at(13, b':')
+        && d(14)
+        && d(15))
+    {
+        return None;
+    }
+    let mut n = 16;
+    if at(n, b':') && d(n + 1) && d(n + 2) {
+        n += 3;
+    }
+    if at(n, b'.') {
+        n += 1;
+        while d(n) {
+            n += 1;
+        }
+    }
+    if at(n, b'Z') {
+        n += 1;
+    } else if (at(n, b'+') || at(n, b'-')) && d(n + 1) && d(n + 2) && at(n + 3, b':') {
+        n += 6;
+    }
+    Some(n)
+}
+
+/// A client of one variant: its seat, and the transcript it adds to.
+struct Desktop<'a> {
+    c: Client<'a>,
+    v: &'a Variant,
+    t: Transcript,
+}
+
+impl Desktop<'_> {
+    fn label(&self, what: &str) -> String {
+        format!("{} | {what}", self.v.name)
+    }
+
+    fn keep(&mut self, what: &str, r: &Resp) {
+        let l = self.label(what);
+        self.t.keep(&l, r);
+    }
+
+    fn caps_for(&self, workflow: &str) -> &'static [&'static str] {
+        self.v
+            .own_lists
+            .iter()
+            .find(|(w, _)| *w == workflow)
+            .map(|(_, caps)| *caps)
+            .unwrap_or(self.v.start)
+    }
+
+    /// `GET /v1/workflows/catalog` with Desktop's headers.
+    async fn catalog(&mut self) -> Resp {
+        let path = tamma_brain_protocol::WORKFLOW_CATALOG_PATH;
+        let r = self
+            .c
+            .get_with(
+                path,
+                Some(self.c.proof("GET", path)),
+                &[
+                    ("accept", "application/json"),
+                    (VERSION_HEADER, "v2"),
+                    (CAPS_HEADER, self.v.catalog_header),
+                ],
+            )
+            .await;
+        self.keep("catalog", &r);
+        r
+    }
+
+    /// A start as Desktop's `start_run_on`: the capabilities in the body, and
+    /// the same list joined with "," in the header.
+    async fn start(&mut self, workflow: &str, issue: Value) -> Resp {
+        let caps = self.caps_for(workflow);
+        let header = caps.join(",");
+        let r = self
+            .c
+            .post_with_headers(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": workflow,
+                    "issue": issue,
+                    "protocol_version": "v2",
+                    "capabilities": caps,
+                }),
+                &[(VERSION_HEADER, "v2"), (CAPS_HEADER, &header)],
+            )
+            .await;
+        self.keep(&format!("start {workflow}"), &r);
+        r
+    }
+
+    /// next-step with no capability header (`Client::post` adds one on start
+    /// only).
+    async fn step(&mut self, what: &str, cur: &mut Cursor, receipt: Value) -> (String, Resp) {
+        let r = self
+            .c
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+            .await;
+        self.keep(&format!("{what}: next-step at {}", cur.stage), &r);
+        let kind = cur.apply(&r);
+        (kind, r)
+    }
+
+    /// respond with no capability header.
+    async fn respond(&mut self, what: &str, body: Value) -> Resp {
+        let r = self.c.post("/v1/workflows/respond", body).await;
+        self.keep(&format!("{what}: respond"), &r);
+        r
+    }
+
+    async fn active(&mut self, what: &str) -> Resp {
+        let r = self.c.post("/v1/workflows/active", json!({})).await;
+        self.keep(&format!("{what}: active"), &r);
+        r
+    }
+
+    async fn cancel(&mut self, what: &str, token: &Value) -> Resp {
+        let r = self
+            .c
+            .post("/v1/workflows/cancel", json!({"run_token": token}))
+            .await;
+        self.keep(&format!("{what}: cancel"), &r);
+        r
+    }
+}
+
+fn as_role(mut receipt: Value, directive: &Value) -> Value {
+    let role = &directive["role"];
+    assert!(role.is_string(), "no role in {}", shown(directive));
+    receipt["executed_role"] = role.clone();
+    receipt
+}
+
+fn docs_task(labels: &[&str]) -> Value {
+    let mut i = issue();
+    let mut l: Vec<&str> = labels.to_vec();
+    l.push("docs");
+    i["labels"] = json!(l);
+    i
+}
+
+fn child_cursor(child: &Value) -> Cursor {
+    Cursor {
+        run_token: child["child_run_token"].clone(),
+        step_seq: child["directive"]["step_seq"]
+            .as_u64()
+            .expect("child sequence"),
+        stage: child["directive"]["stage_id"]
+            .as_str()
+            .expect("child stage")
+            .into(),
+    }
+}
+
+fn ok(what: &str, r: &Resp) {
+    assert_eq!(r.status, StatusCode::OK, "{what}: {}", shown(&r.body));
+}
+
+/// Steps on, each stage with a plain receipt in its role, until `stage`.
+async fn ai_steps_to(
+    d: &mut Desktop<'_>,
+    what: &str,
+    cur: &mut Cursor,
+    mut step: Value,
+    stage: &str,
+) -> Value {
+    while cur.stage != stage {
+        let (kind, next) = d.step(what, cur, as_role(receipt(&[]), &step)).await;
+        assert_eq!(kind, "execute", "{what}: {}", shown(&next.body));
+        step = next.body["decision"]["body"].clone();
+    }
+    step
+}
+
+/// Every AI stage passes with a plain receipt in its role, to the end.
+async fn ai_to_the_end(d: &mut Desktop<'_>, what: &str, start: &Resp) {
+    let mut cur = Cursor::from_start(start);
+    let mut step = start.body["directive"].clone();
+    loop {
+        let (kind, next) = d.step(what, &mut cur, as_role(receipt(&[]), &step)).await;
+        match kind.as_str() {
+            "execute" => step = next.body["decision"]["body"].clone(),
+            "complete" => return,
+            other => panic!("{what}: {other}: {}", shown(&next.body)),
+        }
+    }
+}
+
+/// The Desktop cycle with a fan-out of two, an interrupted client's resume,
+/// an approval answered `auto` with a 4000-character answer, and a skip
+/// answered by the user (as real_cell_contract's step 3).
+async fn desktop_cycle(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "desktop-issue-cycle";
+    let mut root = Cursor::from_start(start);
+    assert_eq!(root.stage, "plan", "{}", shown(&start.body));
+    let resumed = d
+        .respond(
+            &format!("{W} interrupted"),
+            json!({"run_token": root.run_token, "resume_state": "interrupted",
+                   "client_request_id": "desktop-clients-interrupt"}),
+        )
+        .await;
+    ok(W, &resumed);
+    assert_eq!(root.apply(&resumed), "execute");
+    let (kind, spawn) = d.step(W, &mut root, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
+    let children = spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children")
+        .clone();
+    assert_eq!(children.len(), 2, "{}", shown(&spawn.body));
+    d.active(W).await;
+    let mut summaries = Vec::new();
+    for (n, child) in children.iter().enumerate() {
+        let what = format!("{W} child {n}");
+        let mut cur = child_cursor(child);
+        assert_eq!(
+            d.step(&what, &mut cur, receipt(&["patch"])).await.0,
+            "execute"
+        );
+        assert_eq!(
+            d.step(&what, &mut cur, receipt(&["test_report"])).await.0,
+            "complete"
+        );
+        summaries.push(
+            json!({"child_run_id": child["child_run_id"], "outcome": "completed",
+                              "completion_proof": cur.run_token}),
+        );
+    }
+    let mut join = receipt(&[]);
+    join["child_summaries"] = json!(summaries);
+    assert_eq!(d.step(W, &mut root, join).await.0, "execute");
+    assert_eq!(root.stage, "verify");
+    assert_eq!(
+        d.step(W, &mut root, receipt(&["test_report"])).await.0,
+        "execute"
+    );
+    assert_eq!(root.stage, "sync");
+    let synced =
+        json!({"status": "succeeded", "documents": [], "action_outcome": "done", "changed": false});
+    assert_eq!(d.step(W, &mut root, synced).await.0, "execute");
+    assert_eq!(root.stage, "review");
+    assert_eq!(
+        d.step(W, &mut root, receipt(&["review"])).await.0,
+        "execute"
+    );
+    assert_eq!(root.stage, "push");
+    let mut push = receipt(&[]);
+    push["action_key"] = json!("push");
+    push["action_outcome"] = json!("needs_approval");
+    let (kind, wait) = d.step(W, &mut root, push).await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"].clone();
+    let r = d
+        .respond(
+            &format!("{W} push approval"),
+            json!({"run_token": root.run_token, "wait_id": wait_id, "choice": "approve",
+                   "answered_by": "auto", "answer": "a".repeat(4000),
+                   "client_request_id": "desktop-clients-push"}),
+        )
+        .await;
+    ok(W, &r);
+    assert_eq!(root.apply(&r), "execute");
+    let mut done = receipt(&[]);
+    done["action_key"] = json!("push");
+    done["action_outcome"] = json!("done");
+    assert_eq!(d.step(W, &mut root, done).await.0, "execute");
+    assert_eq!(root.stage, "open_pull_request");
+    let mut pr = receipt(&[]);
+    pr["action_key"] = json!("open_pull_request");
+    pr["action_outcome"] = json!("needs_approval");
+    let (kind, wait) = d.step(W, &mut root, pr).await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"].clone();
+    let r = d
+        .respond(
+            &format!("{W} pull request"),
+            json!({"run_token": root.run_token, "wait_id": wait_id, "choice": "skip",
+                   "answered_by": "user", "answer": "merge locally instead"}),
+        )
+        .await;
+    ok(W, &r);
+    assert_eq!(root.apply(&r), "execute");
+    assert_eq!(root.stage, "merge");
+    let mut merged = receipt(&[]);
+    merged["action_key"] = json!("merge");
+    merged["action_outcome"] = json!("done");
+    let (kind, end) = d.step(W, &mut root, merged).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+    assert_eq!(end.body["decision"]["body"]["outcome"], "succeeded");
+    let events =
+        d.c.post("/v1/workflows/events", json!({"run_token": root.run_token}))
+            .await;
+    d.keep(&format!("{W}: events"), &events);
+    ok(W, &events);
+}
+
+/// `sort-out`: `try` fails into the ask the Orchestrator may answer; `auto`
+/// on `stop` (the person's) is refused, `auto` on `again` taken; then both
+/// stages pass.
+async fn sort_out(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "sort-out";
+    let mut cur = Cursor::from_start(start);
+    let failed = as_role(
+        json!({"status": "failed", "documents": []}),
+        &start.body["directive"],
+    );
+    let (kind, wait) = d.step(W, &mut cur, failed).await;
+    assert_eq!(kind, "await_human", "{}", shown(&wait.body));
+    let wait_id = wait.body["decision"]["body"]["wait_id"].clone();
+    let refused = d
+        .respond(
+            &format!("{W} auto stop"),
+            json!({"run_token": cur.run_token, "wait_id": wait_id, "choice": "stop",
+                   "answered_by": "auto", "client_request_id": "desktop-clients-stop"}),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        shown(&refused.body)
+    );
+    let taken = d
+        .respond(
+            &format!("{W} auto again"),
+            json!({"run_token": cur.run_token, "wait_id": wait_id, "choice": "again",
+                   "answered_by": "auto", "client_request_id": "desktop-clients-again"}),
+        )
+        .await;
+    ok(W, &taken);
+    assert_eq!(cur.apply(&taken), "execute", "{}", shown(&taken.body));
+    let mut step = taken.body["decision"]["body"].clone();
+    loop {
+        let (kind, next) = d.step(W, &mut cur, as_role(receipt(&[]), &step)).await;
+        match kind.as_str() {
+            "execute" => step = next.body["decision"]["body"].clone(),
+            "complete" => return,
+            other => panic!("{W}: {other}: {}", shown(&next.body)),
+        }
+    }
+}
+
+/// `plan`: one step with two calls after the model's turn, both done.
+async fn plan(d: &mut Desktop<'_>, start: &Resp) {
+    let mut cur = Cursor::from_start(start);
+    let mut done = as_role(receipt(&[]), &start.body["directive"]);
+    done["calls"] = json!([{"id": "call-0", "status": "done"}, {"id": "call-1", "status": "done"}]);
+    let (kind, end) = d.step("plan", &mut cur, done).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// `spec`: a draft, then a panel of three that approves by majority.
+async fn spec(d: &mut Desktop<'_>, start: &Resp) {
+    let mut cur = Cursor::from_start(start);
+    let (kind, vote) = d
+        .step(
+            "spec",
+            &mut cur,
+            as_role(receipt(&[]), &start.body["directive"]),
+        )
+        .await;
+    assert_eq!(kind, "execute", "{}", shown(&vote.body));
+    let mut voted = as_role(receipt(&[]), &vote.body["decision"]["body"]);
+    voted["result"] = json!("approved");
+    voted["votes"] = json!({"approved": 2, "rejected": 1, "undecided": 0});
+    let (kind, end) = d.step("spec", &mut cur, voted).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// `split-work`: two targets, a child flow for each, then the fan-in.
+async fn split_work(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "split-work";
+    let mut parent = Cursor::from_start(start);
+    let mut listed = as_role(receipt(&[]), &start.body["directive"]);
+    listed["targets"] = json!(2);
+    let (kind, spawn) = d.step(W, &mut parent, listed).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", shown(&spawn.body));
+    let children = spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children")
+        .clone();
+    assert_eq!(children.len(), 2, "{}", shown(&spawn.body));
+    d.active(W).await;
+    let mut summaries = Vec::new();
+    let mut items = Vec::new();
+    for (n, child) in children.iter().enumerate() {
+        let mut cur = child_cursor(child);
+        let (kind, end) = d
+            .step(
+                &format!("{W} child {n}"),
+                &mut cur,
+                as_role(receipt(&[]), &child["directive"]),
+            )
+            .await;
+        assert_eq!(kind, "complete", "{}", shown(&end.body));
+        summaries.push(
+            json!({"child_run_id": child["child_run_id"], "outcome": "completed",
+                              "completion_proof": end.body["run_token"]}),
+        );
+        items.push(json!({"id": child["target"], "status": "succeeded"}));
+    }
+    let mut fan_in = receipt(&[]);
+    fan_in["child_summaries"] = json!(summaries);
+    fan_in["items"] = json!(items);
+    let (kind, end) = d.step(W, &mut parent, fan_in).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// `file-issues` and `publish-release`: the AI stages pass, and the call on
+/// the earlier stage's list is reported done.
+async fn data_call(d: &mut Desktop<'_>, workflow: &str, call_stage: &str, start: &Resp) {
+    let mut cur = Cursor::from_start(start);
+    ai_steps_to(
+        d,
+        workflow,
+        &mut cur,
+        start.body["directive"].clone(),
+        call_stage,
+    )
+    .await;
+    let mut done = receipt(&[]);
+    done["action_outcome"] = json!("done");
+    let (kind, end) = d.step(workflow, &mut cur, done).await;
+    assert_eq!(kind, "complete", "{workflow}: {}", shown(&end.body));
+}
+
+/// A `desktop-coding` receipt for `stage` (elsa_cells.rs `coding_receipt`).
+fn coding_receipt(stage: &str) -> Value {
+    const RED_TESTS: &str = "7e57000000000000000000000000000000000000000000000000000000000001";
+    let checks: &[&str] = match stage {
+        "design" => &[
+            "conventions",
+            "error_handling",
+            "logging",
+            "observability",
+            "data",
+        ],
+        "red" => &[
+            "acceptance",
+            "edge_cases",
+            "invalid_input",
+            "failure_paths",
+            "logs_traces",
+        ],
+        "green" => &["red_tests_pass", "design_followed"],
+        "refactor" => &["behaviour_kept"],
+        "verify" => &["build", "tests", "lint", "run", "logs", "traces", "data"],
+        "self_review" => &[
+            "error_handling",
+            "logging",
+            "traces",
+            "data",
+            "tests",
+            "docs",
+            "config",
+        ],
+        other => panic!("no desktop-coding stage {other}"),
+    };
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": format!("ran the project's command for {id}: ok")}))
+        .collect();
+    let mut r = receipt(match stage {
+        "design" => &["plan"],
+        "red" => &["test_report"],
+        "self_review" => &["summary", "test_report"],
+        _ => &[],
+    });
+    let obj = r.as_object_mut().expect("receipt object");
+    for key in ["tests_passed", "lint_passed", "review_approved"] {
+        obj.remove(key);
+    }
+    let mut coding = json!({"checks": checks});
+    match stage {
+        "red" => {
+            obj.insert("tests_passed".into(), json!(false));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["tests_written"] = json!(3);
+            coding["tests_failed"] = json!(3);
+            coding["fail_reason"] = json!("assertion");
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "green" | "refactor" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("action_outcome".into(), json!("done"));
+            coding["red_tests_sha256"] = json!(RED_TESTS);
+        }
+        "verify" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("lint_passed".into(), json!(true));
+        }
+        "self_review" => {
+            obj.insert("tests_passed".into(), json!(true));
+            obj.insert("review_approved".into(), json!(true));
+        }
+        _ => {}
+    }
+    obj.insert("coding".into(), coding);
+    r
+}
+
+/// A dev run of `desktop-coding`, stage by stage, to its end.
+async fn desktop_coding(d: &mut Desktop<'_>, start: &Resp) {
+    const W: &str = "desktop-coding";
+    let mut cur = Cursor::from_start(start);
+    let stages = [
+        "design",
+        "red",
+        "green",
+        "refactor",
+        "verify",
+        "self_review",
+    ];
+    for (i, stage) in stages.iter().enumerate() {
+        assert_eq!(cur.stage, *stage, "{W}");
+        let (kind, r) = d.step(W, &mut cur, coding_receipt(stage)).await;
+        let want = if i + 1 == stages.len() {
+            "complete"
+        } else {
+            "execute"
+        };
+        assert_eq!(kind, want, "{W} after {stage}: {}", shown(&r.body));
+    }
+}
+
+/// The ids a catalog answer lists.
+fn listed(r: &Resp) -> Vec<String> {
+    let entries = r.body["workflows"]
+        .as_array()
+        .or_else(|| r.body["flows"].as_array())
+        .unwrap_or_else(|| panic!("no catalog list: {}", shown(&r.body)));
+    entries
+        .iter()
+        .filter(|e| e["available"] != false)
+        .filter_map(|e| e["workflow_id"].as_str().or_else(|| e["id"].as_str()))
+        .map(str::to_string)
+        .collect()
+}
+
+async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
+    let catalog = d.catalog().await;
+    ok("catalog", &catalog);
+    let ids = listed(&catalog);
+    eprintln!(
+        ">>> Desktop clients: {}: the catalog lists {ids:?}",
+        d.v.name
+    );
+    for w in FLOWS {
+        if let Some((_, since)) = NEWER.iter().find(|(id, _)| *id == w) {
+            if engine < *since {
+                continue;
+            }
+            assert!(
+                !ids.iter().any(|i| i == w),
+                "{}: {w} is listed for a client without its capability",
+                d.v.name
+            );
+        }
+        let in_catalog = CODED.contains(&w) || ids.iter().any(|i| i == w);
+        let issue = if w == "desktop-issue-cycle" {
+            docs_task(&["fanout:2"])
+        } else {
+            issue()
+        };
+        let start = d.start(w, issue).await;
+        if !in_catalog {
+            eprintln!(
+                ">>> Desktop clients: {}: {w} not listed; start HTTP {} {}",
+                d.v.name,
+                start.status.as_u16(),
+                start.body["code"]
+            );
+            assert!(
+                start.status.is_client_error(),
+                "{}: {w} is not listed but started: {}",
+                d.v.name,
+                shown(&start.body)
+            );
+            assert!(
+                start.body.get("run_token").is_none(),
+                "{}",
+                shown(&start.body)
+            );
+            continue;
+        }
+        if start.status != StatusCode::OK {
+            // A coded flow this client's list does not reach.
+            eprintln!(
+                ">>> Desktop clients: {}: {w} start HTTP {} {}",
+                d.v.name,
+                start.status.as_u16(),
+                start.body["code"]
+            );
+            assert!(
+                CODED.contains(&w),
+                "{}: {w} is listed but its start is HTTP {}: {}",
+                d.v.name,
+                start.status.as_u16(),
+                shown(&start.body)
+            );
+            continue;
+        }
+        match w {
+            "desktop-issue-cycle" => desktop_cycle(d, &start).await,
+            "local-notes" | "hold-notes" | "fix-and-check" | "spike" => {
+                ai_to_the_end(d, w, &start).await
+            }
+            "sort-out" => sort_out(d, &start).await,
+            "plan" => plan(d, &start).await,
+            "spec" => spec(d, &start).await,
+            "split-work" => split_work(d, &start).await,
+            "file-issues" => data_call(d, w, "create", &start).await,
+            "publish-release" => data_call(d, w, "publish", &start).await,
+            "desktop-coding" => desktop_coding(d, &start).await,
+            // Started and taken back: the test does not know their receipts.
+            _ => {
+                d.active(w).await;
+                let r = d.cancel(w, &start.body["run_token"]).await;
+                ok(w, &r);
+                eprintln!(
+                    ">>> Desktop clients: {}: {w} started and cancelled",
+                    d.v.name
+                );
+                continue;
+            }
+        }
+        eprintln!(">>> Desktop clients: {}: {w} driven to its end", d.v.name);
+    }
+    d.active("end").await;
+}
+
+#[tokio::test]
+#[ignore = "requires the compose cells with the contract store (run.sh)"]
+async fn real_cell_desktop_clients() {
+    let tenant = std::env::var("CELL_CONTRACT_TENANT").unwrap_or_else(|_| "desktop-clients".into());
+    let engine: u32 = std::env::var("CELL_CONTRACT_CELL_ENGINE")
+        .ok()
+        .and_then(|e| e.parse().ok())
+        .unwrap_or(0);
+    let h = contract_gateway();
+    let mut all = String::new();
+    for (n, v) in VARIANTS.iter().enumerate() {
+        let c = h.client(&tenant, &format!("desktop-client-{n}")).await;
+        let mut d = Desktop {
+            c,
+            v,
+            t: Transcript {
+                out: String::new(),
+                tenant: tenant.clone(),
+            },
+        };
+        one_variant(&mut d, engine).await;
+        all.push_str(&d.t.out);
+    }
+    let lines = all.lines().count();
+    eprintln!(">>> Desktop clients: {lines} answers kept");
+    if let Ok(path) = std::env::var("CELL_CONTRACT_TRANSCRIPT") {
+        std::fs::write(&path, all).expect("write the transcript");
+    }
+}
+
+#[test]
+fn normalising_keeps_what_the_answer_says() {
+    let body = json!({
+        "run_token": "abc.def",
+        "child_run_id": "run-1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+        "expires_at_ms": 1_766_000_000_000u64,
+        "step_seq": 3,
+        "at": "2026-12-23T10:11:12.123Z",
+        "wait_id": "w_9f86d081884c7d659a2feaa0c55ad015",
+        "tenant": "dc-head",
+        "stage_id": "open_pull_request",
+        "compiled_brief": "Do it.\nWorking agreements:\n- one\n- two\nDone when: x",
+    });
+    let n = normalised(&body, "dc-head");
+    assert_eq!(n["run_token"], "<token>");
+    assert_eq!(n["child_run_id"], "run-<id>");
+    assert_eq!(n["expires_at_ms"], "<ms>");
+    assert_eq!(n["step_seq"], 3);
+    assert_eq!(n["at"], "<time>");
+    assert_eq!(n["wait_id"], "w_<id>");
+    assert_eq!(n["tenant"], "<tenant>");
+    assert_eq!(n["stage_id"], "open_pull_request");
+    assert_eq!(
+        n["compiled_brief"],
+        "Do it.\n<working agreements>\nDone when: x"
+    );
+    assert_eq!(
+        canonical(&json!({"b": 1, "a": {"d": 2, "c": [3]}})),
+        r#"{"a":{"c":[3],"d":2},"b":1}"#
+    );
+}

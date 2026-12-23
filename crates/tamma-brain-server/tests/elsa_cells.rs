@@ -1786,9 +1786,12 @@ async fn real_cell_contract() {
         // Engine 17 (Tamma #849): a stage that may only read. Engine 18
         // (#853): the pull request calls and the preview teardown. Each on a
         // seat of its own. What needs this gateway to take the capability
-        // from the header (the catalog with it, and the step's read_only)
-        // runs only on a gateway that does (REQUIRE_GATEWAY_<feature>=1
-        // requires it).
+        // (the catalog with it, and every step of a run started with it: main's
+        // gateway drops a step's read_only and refuses a call param that is a
+        // whole number, such as forge.pr.checks.wait's deadline_minutes) runs
+        // only on a gateway that takes it from the header
+        // (REQUIRE_GATEWAY_<feature>=1 requires it); the rest, the flow left
+        // out and refused without it, on every gateway.
         if read_only_steps() {
             let gateway = gateway_check("Read-only check", "READ_ONLY_STEPS", READ_ONLY_STEPS);
             let seat = h
@@ -3931,6 +3934,15 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
     passes
 }
 
+/// Says that the run cases of `flow`, started with `capability`, did not
+/// run: this gateway does not take the capability (the gateway PR for
+/// engines 17 to 19, Tam-ma/tamma-brain#119).
+fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
+    eprintln!(
+        ">>> {check}: the runs of {flow} with {capability} NOT CHECKED: this gateway does not take {capability} (the gateway PR for engines 17 to 19)"
+    );
+}
+
 /// EVERY_CAPABILITY without `capability`.
 fn every_capability_but(capability: &str) -> String {
     EVERY_CAPABILITY
@@ -4094,9 +4106,9 @@ fn call_receipt(key: &str, outcome: &str) -> Value {
 /// (left_out_without). With it, it starts with `delivers_changes` false (a
 /// shell in such a stage is no change), and its step has exactly the
 /// file's tools, each one a read-only stage may have; the next stage's
-/// step does not say `read_only`. Through a gateway that knows the
-/// capability (gateway_negotiates) the catalog lists the flow too, and the
-/// step says `"read_only": true`; this gateway drops the field otherwise.
+/// step does not say `read_only`. The catalog lists the flow too, and the
+/// step says `"read_only": true`. All but the flow left out need a gateway
+/// that knows the capability (gateway_negotiates): main's drops the field.
 async fn read_only_cases(c: &Client<'_>, gateway: bool) {
     const CHECK: &str = "Read-only check";
     let spec = store_spec(READ_ONLY_FLOW);
@@ -4125,9 +4137,11 @@ async fn read_only_cases(c: &Client<'_>, gateway: bool) {
     );
 
     left_out_without(c, CHECK, READ_ONLY_FLOW, READ_ONLY_STEPS).await;
-    if gateway {
-        listed_with(c, CHECK, READ_ONLY_FLOW).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, READ_ONLY_FLOW, READ_ONLY_STEPS);
+        return;
     }
+    listed_with(c, CHECK, READ_ONLY_FLOW).await;
 
     let (mut cur, step) = started_in_body(c, CHECK, READ_ONLY_FLOW).await;
     let tools = provider_tools(&step);
@@ -4142,13 +4156,7 @@ async fn read_only_cases(c: &Client<'_>, gateway: bool) {
         "{}",
         shown(&step)
     );
-    if gateway {
-        assert_eq!(step["read_only"], true, "{}", shown(&step));
-    } else {
-        eprintln!(
-            ">>> {CHECK}: read_only on the step NOT CHECKED: this gateway does not take {READ_ONLY_STEPS} (the gateway PR for engine 17 and 18)"
-        );
-    }
+    assert_eq!(step["read_only"], true, "{}", shown(&step));
     let (kind, next) = cur.step(c, as_role(receipt(&[]), &step)).await;
     assert_eq!(kind, "execute", "{}", shown(&next.body));
     let next_step = &next.body["decision"]["body"];
@@ -4294,9 +4302,11 @@ async fn pr_delivery_cases(c: &Client<'_>, gateway: bool) {
     );
 
     left_out_without(c, CHECK, PR_FLOW, PR_DELIVERY).await;
-    if gateway {
-        listed_with(c, CHECK, PR_FLOW).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, PR_FLOW, PR_DELIVERY);
+        return;
     }
+    listed_with(c, CHECK, PR_FLOW).await;
 
     let results = wait_stage["result"].as_array().expect("result").clone();
     for result in results.iter().map(|r| r.as_str().expect("result")) {
@@ -4436,9 +4446,11 @@ async fn preview_teardown_cases(c: &Client<'_>, gateway: bool) {
     );
 
     left_out_without(c, CHECK, PREVIEW_FLOW, PREVIEW_TEARDOWN).await;
-    if gateway {
-        listed_with(c, CHECK, PREVIEW_FLOW).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, PREVIEW_FLOW, PREVIEW_TEARDOWN);
+        return;
     }
+    listed_with(c, CHECK, PREVIEW_FLOW).await;
 
     let (mut cur, first) = started_in_body(c, CHECK, PREVIEW_FLOW).await;
     eprintln!(
@@ -4514,9 +4526,11 @@ async fn local_flow_cases(c: &Client<'_>, gateway: bool) {
     let next_stage = child_spec["stages"][1]["stage_id"].clone();
 
     left_out_without(c, CHECK, LOCAL_FLOW_PARENT, LOCAL_FLOWS).await;
-    if gateway {
-        listed_with(c, CHECK, LOCAL_FLOW_PARENT).await;
+    if !gateway {
+        step_cases_not_checked(CHECK, LOCAL_FLOW_PARENT, LOCAL_FLOWS);
+        return;
     }
+    listed_with(c, CHECK, LOCAL_FLOW_PARENT).await;
 
     let (root, mut child, step) = local_flow_child(c, CHECK).await;
     check_call_step(CHECK, LOCAL_FLOW_CHILD, &step, &prepare, &wire);
@@ -5924,7 +5938,11 @@ async fn real_cell_rollback() {
     //     cells of its engine know.
     let pr_engine = store_engine(PR_FLOW);
     let mut pr_run = None;
-    if pr_delivery() {
+    let pr_gateway = pr_delivery() && gateway_check("Rollback check", "PR_DELIVERY", PR_DELIVERY);
+    if pr_delivery() && !pr_gateway {
+        step_cases_not_checked(RB, PR_FLOW, PR_DELIVERY);
+    }
+    if pr_gateway {
         let (mut cur, first) = started_in_body(&c, RB, PR_FLOW).await;
         let (wait_stage, wait_call) = call_stage_of(PR_FLOW, CHECKS_WAIT_KEY);
         let step = step_to(
@@ -5952,7 +5970,12 @@ async fn real_cell_rollback() {
     //     `sample-repositories` whose child is left at its `local_flow.run`.
     let local_engine = store_engine(LOCAL_FLOW_CHILD);
     let mut local_run = None;
-    if local_flows() {
+    let local_gateway =
+        local_flows() && gateway_check("Rollback check", "LOCAL_FLOWS", LOCAL_FLOWS);
+    if local_flows() && !local_gateway {
+        step_cases_not_checked(RB, LOCAL_FLOW_PARENT, LOCAL_FLOWS);
+    }
+    if local_gateway {
         let (root, child, step) = local_flow_child(&c, RB).await;
         let (prepare, wire) = call_stage_of(LOCAL_FLOW_CHILD, LOCAL_FLOW_KEY);
         check_call_step(

@@ -183,8 +183,66 @@ jobs:
       - name: scan history
         run: ./gitleaks detect --source . --redact --no-banner
 
+  # The Desktop clients case (tests/desktop_clients.rs): the same calls through this
+  # branch's gateway and through main's, in front of the same cells, and the two
+  # transcripts diffed (run.sh). Each gateway's test binary is built here, in
+  # parallel; main's is cached under main's commit and the test file, so it is built
+  # once for both cell versions and again only when either changes.
+  desktop-client-gateways:
+    name: Desktop clients gateway (${{ matrix.gateway }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        gateway: [head, main]
+    steps:
+      - uses: actions/checkout@v4
+      # main's gateway, with this branch's test file (and only it) on top.
+      - name: main's gateway
+        id: main
+        if: matrix.gateway == 'main'
+        run: |
+          cp crates/tamma-brain-server/tests/desktop_clients.rs "$RUNNER_TEMP/desktop_clients.rs"
+          git fetch --quiet --depth=1 origin main
+          git checkout --quiet --detach FETCH_HEAD
+          cp "$RUNNER_TEMP/desktop_clients.rs" crates/tamma-brain-server/tests/desktop_clients.rs
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "test=$(sha256sum crates/tamma-brain-server/tests/desktop_clients.rs | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo ">>> Desktop clients: main's gateway at $(git rev-parse HEAD)"
+      - name: cached main gateway
+        id: cache
+        if: matrix.gateway == 'main'
+        uses: actions/cache@v4
+        with:
+          path: out/desktop_clients-main
+          key: desktop-clients-main-${{ steps.main.outputs.sha }}-${{ steps.main.outputs.test }}-${{ hashFiles('Cargo.lock') }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.cache.outputs.cache-hit != 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          key: desktop-clients-${{ matrix.gateway }}
+      - name: Build the test binary
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out
+          bin="$(cargo test -p tamma-brain-server --test desktop_clients --no-run --message-format=json \
+            | python3 -c 'import json, sys
+          for l in sys.stdin:
+              m = json.loads(l)
+              if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "desktop_clients":
+                  print(m["executable"])')"
+          cp "$bin" "out/desktop_clients-${{ matrix.gateway }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-clients-${{ matrix.gateway }}
+          path: out/desktop_clients-${{ matrix.gateway }}
+          retention-days: 3
+
   cell-contract-run:
     name: Cell contract (${{ matrix.cell.name }})
+    needs: desktop-client-gateways
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -260,8 +318,15 @@ jobs:
           sparse-checkout: apps/tamma-elsa
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-clients-*
+          path: desktop-clients
+          merge-multiple: true
       - name: Exercise the gateway with both PostgreSQL-backed pools
         env:
+          DESKTOP_CLIENTS_HEAD_BIN: desktop-clients/desktop_clients-head
+          DESKTOP_CLIENTS_MAIN_BIN: desktop-clients/desktop_clients-main
           TAMMA_CHECKOUT: elsa-source
           UPGRADE_BASE_REF: ${{ matrix.cell.upgrade_from }}
           ROLLBACK_REF: ${{ matrix.cell.rollback_to }}
