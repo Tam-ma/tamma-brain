@@ -151,7 +151,11 @@ fn pack() -> CompiledPack {
             json!([
                 triage_stage(
                     "ambiguity.score",
-                    json!({"on_pass": {"goto": "ambiguity.ask"}, "on_fail": "retry"})
+                    // Its spent retries complete the run: the flow's one
+                    // route to `complete`, which every pack needs. The
+                    // tests never fail this stage.
+                    json!({"on_pass": {"goto": "ambiguity.ask"}, "on_fail": "retry",
+                           "on_exhausted": "complete"})
                 ),
                 triage_stage(
                     "ambiguity.ask",
