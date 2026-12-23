@@ -21,8 +21,8 @@ use tamma_brain_core::{
     run_events::{halt_code_str, outcome_str},
 };
 use tamma_brain_protocol::{
-    ChildOutcome, Decision, IssueContext, NextStepResponse, RunEventsResponse, SpawnSubWorkflows,
-    StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
+    ChildOutcome, Decision, HumanWaitKind, IssueContext, NextStepResponse, RunEventsResponse,
+    SpawnSubWorkflows, StartRunResponse, StepDirective, StepReceipt, CAPABILITY_OPTIONAL_MAX_TURNS,
 };
 
 pub mod cli;
@@ -376,9 +376,17 @@ impl Runner<'_> {
                     let next = if a.choice == CANCEL {
                         self.advance(run, "/v1/workflows/cancel", json!({}))?
                     } else {
+                        // The runner plays the person: Lite takes an approval
+                        // only from them (`answered_by: user`), other waits
+                        // as the Desktop answers them on its own.
+                        let by = if w.kind == HumanWaitKind::ActionApproval {
+                            "user"
+                        } else {
+                            "auto"
+                        };
                         let body = json!({
                             "wait_id": w.wait_id, "choice": a.choice, "answer": a.answer,
-                            "answered_by": "auto",
+                            "answered_by": by,
                         });
                         self.advance(run, "/v1/workflows/respond", body)?
                     };

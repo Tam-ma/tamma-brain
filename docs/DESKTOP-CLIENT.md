@@ -102,14 +102,15 @@ All are `POST` with a JSON body.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
-- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`.
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, `auto` may answer any wait except to approve an action approval (`kind: action_approval`): that answer must be `answered_by: user`, and Lite refuses `auto` with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. `auto` may still decline it (`deny`, `abort`).
 
 ## Pause and resume (protocol v2)
 
 1. A `next-step` answer of `await_human` pauses the run. Keep the returned `run_token`. Show
    `question` and `options`, or answer automatically within the user's automation level.
 2. Answer with `respond {run_token, wait_id, choice, answered_by}`. The decision that comes
-   back continues the run as `next-step` would.
+   back continues the run as `next-step` would. Approving an action approval takes
+   `answered_by: user` on Lite as on the cells; see `await_human` above.
 3. To resume a run the client suspended or lost, with no active wait, send
    `respond {run_token, resume_state}` while the run is still within its time limit.
    A resume carries no answer: it gives back the step the run is at, with the same step

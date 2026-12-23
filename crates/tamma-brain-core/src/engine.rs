@@ -15,9 +15,9 @@ use tamma_brain_protocol::{
         answers_stay_local, check_receipt_fields, is_closed_vocabulary_workflow,
         labels_for_decision, TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
     },
-    ActionOutcome, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome, Decision,
-    EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding, GateVerdict,
-    HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
+    ActionOutcome, AnsweredBy, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
+    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
+    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
     NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
     RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
@@ -373,6 +373,43 @@ pub fn choice_target(
             Some((target, "user_asked_for_human"))
         }
         _ => None,
+    }
+}
+
+/// What answering a pack wait with `choice` does to the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitAnswer {
+    /// Move to another stage (the flow's route for this choice).
+    Route(Target, &'static str),
+    /// End the run.
+    Abort,
+    /// Carry out the action the wait asked approval for.
+    RunAction,
+    /// Give the same stage a fresh attempt.
+    Reissue,
+}
+
+/// The one place a wait answer is read: [`Engine::respond`] both checks who
+/// may give it and carries it out from this. An answer approves an action
+/// when the wait is an action approval (its stored `kind`) and the choice is
+/// neither routed by the flow (`choice_target`, e.g. `deny` to `on_denied`)
+/// nor `abort`: it is the answer that lets the Desktop perform the action.
+fn classify_answer(
+    wf: &CompiledWorkflow,
+    stage_idx: u16,
+    pw: &PendingWait,
+    choice: &str,
+) -> WaitAnswer {
+    if choice == "abort" {
+        return WaitAnswer::Abort;
+    }
+    if let Some((target, why)) = choice_target(wf, stage_idx, &pw.reason_code, choice) {
+        return WaitAnswer::Route(target, why);
+    }
+    if pw.kind == HumanWaitKind::ActionApproval {
+        WaitAnswer::RunAction
+    } else {
+        WaitAnswer::Reissue
     }
 }
 
@@ -932,6 +969,13 @@ impl Engine {
             if !pw.options.iter().any(|o| o == choice) {
                 return Err(bad("choice is not an option of this wait"));
             }
+            let answer = classify_answer(&wf, claims.stage_idx, &pw, choice);
+            // An approval is the person's: `auto` may decline it or answer any
+            // other wait, never approve one (as the cells do for older flows).
+            // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
+            if answer == WaitAnswer::RunAction && req.answered_by == Some(AnsweredBy::Auto) {
+                return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
+            }
             let entry = if answers_stay_local(&claims.workflow_id) {
                 format!("{}:{choice}", stage.stage_id)
             } else {
@@ -944,21 +988,20 @@ impl Engine {
             set_flags(&mut next, 0);
             next.pending_wait = None;
 
-            let moves = choice_target(&wf, claims.stage_idx, &pw.reason_code, choice);
-            if let (Some((target, why)), true) = (moves, choice != "abort") {
-                return self.route(&pack, &wf, next, target, why, None, now_ms);
-            }
-            return match (pw.reason_code.as_str(), choice) {
-                (_, "abort") => {
+            return match answer {
+                WaitAnswer::Route(target, why) => {
+                    self.route(&pack, &wf, next, target, why, None, now_ms)
+                }
+                WaitAnswer::Abort => {
                     self.terminal(next, &wf, FLAG_ESCALATED, "aborted_by_human", now_ms)
                 }
                 // Approved: re-issue the deliver step. The approval is recorded in
                 // the brief's human guidance; the Desktop now performs the action.
-                ("action_needs_approval", "approve") => {
+                WaitAnswer::RunAction => {
                     next.retry_count = 0;
                     self.execute(&pack, &wf, next, None, None, now_ms)
                 }
-                _ => {
+                WaitAnswer::Reissue => {
                     // retry / resume: grant a fresh attempt at the same stage.
                     next.retry_count = 0;
                     if pw.reason_code == "loop_budget_exhausted" {

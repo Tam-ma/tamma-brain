@@ -113,7 +113,12 @@ Lite is the free tier. It serves the packs of its flow store
     shows the person.
 * **Waits and resume** use the same `POST /v1/workflows/respond` contract as Elsa
   cells: `wait_id` + `choice` (+ `answer`, `answered_by`) for a pending wait, or
-  `resume_state` (`suspended` / `interrupted`) for a run the client stopped. An
+  `resume_state` (`suspended` / `interrupted`) for a run the client stopped. Lite's
+  waits never flag `orchestrator`, and an `answered_by: auto` answer that would
+  approve an action approval (the wait's `kind` is `action_approval` and the choice
+  carries out the action rather than routing or aborting) is refused with the
+  cells' `400 approval_requires_user`; `auto` may decline one and may answer every
+  other wait (retry, resume, a review escalation). An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
 * **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.

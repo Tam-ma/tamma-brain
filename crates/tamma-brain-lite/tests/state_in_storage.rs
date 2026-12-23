@@ -26,8 +26,9 @@ fn a_run_survives_restarts_and_instance_changes() {
     let wait = r.body["decision"]["body"]["wait_id"].clone();
     t.restart();
 
-    // The device and its tombstone-free record survived; the wait is answered.
-    let r = s.respond(json!({"run_token": run.run_token, "wait_id": wait, "choice": "approve", "answered_by": "auto"}));
+    // The device and its tombstone-free record survived; the wait is answered
+    // (by the person: Lite takes an approval only with `answered_by: user`).
+    let r = s.respond(json!({"run_token": run.run_token, "wait_id": wait, "choice": "approve", "answered_by": "user"}));
     assert_eq!(run.apply(&r), "execute", "{}", r.body);
     t.restart();
 

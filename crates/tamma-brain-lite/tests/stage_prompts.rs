@@ -267,7 +267,7 @@ fn a_run_keeps_the_prompts_it_started_with() {
     publish_both(&t.fixture, 4, "You are {{role}}, v3.", "Patch it, v3.");
     t.advance(2 * MINUTE);
     t.restart();
-    let r = s.respond(json!({"run_token": run.run_token, "wait_id": wait, "choice": "approve", "answered_by": "auto"}));
+    let r = s.respond(json!({"run_token": run.run_token, "wait_id": wait, "choice": "approve", "answered_by": "user"}));
     assert_eq!(run.apply(&r), "execute", "{}", r.body);
     assert_eq!(run.stage, "send");
     assert_eq!(texts_of(&r), v1);

@@ -989,6 +989,79 @@ fn delivery_done_completes_as_succeeded() {
     assert_eq!(s.outcome, Some(RunOutcome::Succeeded));
 }
 
+/// `answered_by: auto` may not approve an action approval: the refusal is
+/// the cells' `approval_requires_user`, and the run is still at the wait.
+/// It may decline one, and a person may approve it.
+#[test]
+fn auto_may_decline_an_action_approval_but_not_approve_it() {
+    let e = engine();
+    let mut run = main_at_send(&e);
+    let wait = await_of(step(
+        &e,
+        &mut run,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    assert_eq!(wait.kind, HumanWaitKind::ActionApproval);
+    assert!(wait.options.iter().all(|o| !o.orchestrator));
+
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+    let mut auto = respond_req(&run, Some(&wait.wait_id), Some("approve"));
+    auto.answered_by = Some(AnsweredBy::Auto);
+    assert_eq!(
+        e.respond(claims, &auto, NOW + 5).err(),
+        Some(CoreError::BadRequest("approval_requires_user".into()))
+    );
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 6).expect("open");
+    assert_eq!(
+        claims.pending_wait.as_ref().map(|w| w.wait_id.as_str()),
+        Some(wait.wait_id.as_str())
+    );
+
+    // Declining is not approving.
+    let mut declined = main_at_send(&e);
+    let dwait = await_of(step(
+        &e,
+        &mut declined,
+        act("push", ActionOutcome::NeedsApproval),
+    ));
+    let mut deny = respond_req(&declined, Some(&dwait.wait_id), Some("deny"));
+    deny.answered_by = Some(AnsweredBy::Auto);
+    assert!(!matches!(
+        respond(&e, deny, &mut declined, NOW + 10),
+        Decision::AwaitHuman(_)
+    ));
+
+    // The person's approval runs the action.
+    let d = respond(
+        &e,
+        respond_req(&run, Some(&wait.wait_id), Some("approve")),
+        &mut run,
+        NOW + 10,
+    );
+    assert_eq!(stage_of(&d), "send");
+}
+
+/// What counts is the wait's kind, not the option's id: a review escalation
+/// also offers `approve`, and `auto` may answer it, as it may any wait that
+/// is not an action approval.
+#[test]
+fn auto_may_answer_an_escalation_even_with_an_approve_option() {
+    let e = engine();
+    let (mut run, _) = start_with(&e, "sample-main", Some("v2"));
+    use DocumentKind::*;
+    step(&e, &mut run, ok(&[Plan]));
+    step(&e, &mut run, ok(&[Patch]));
+    assert_eq!(stage_of(&step(&e, &mut run, ok(&[TestReport]))), "look");
+    let mut missing_review = ok(&[Review]);
+    missing_review.review_approved = None;
+    let wait = await_of(step(&e, &mut run, missing_review));
+    assert_eq!(wait.kind, HumanWaitKind::Escalation);
+    assert!(wait.options.iter().any(|o| o.id == "approve"));
+    let mut req = respond_req(&run, Some(&wait.wait_id), Some("approve"));
+    req.answered_by = Some(AnsweredBy::Auto);
+    assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "send");
+}
+
 #[test]
 fn delivery_needs_approval_waits_then_approve_resumes() {
     let e = engine();
