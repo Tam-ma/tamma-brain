@@ -55,7 +55,9 @@
 //!
 //! Every answer of `a`, `b`, `d` and `e` goes to a transcript
 //! (`CELL_CONTRACT_TRANSCRIPT`), with ids, times, tokens and the brief's
-//! per-seat watermark replaced by placeholders: fixed answers. run.sh runs the
+//! per-seat watermark replaced by placeholders, and each compiled brief and
+//! acceptance check (a coded flow's text names real pack prompts) kept as its
+//! sha256 only: fixed answers. run.sh runs the
 //! test twice, on tenants of its own (`CELL_CONTRACT_TENANT`); the two
 //! transcripts must be the same (nothing the normalising keeps may vary), and
 //! the same as the answers checked in for the cell build
@@ -445,6 +447,8 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                             "receipt_chain_hash is not 64 lowercase hex digits: {v}"
                         );
                         json!("<receipt_chain_hash>")
+                    } else if HASHED_TEXT.contains(&lk.as_str()) {
+                        hashed(&normalised_in(v, tenant, false))
                     } else {
                         normalised_in(v, tenant, id_key(&lk))
                     };
@@ -454,6 +458,24 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
         ),
         Value::Array(a) => Value::Array(a.iter().map(|x| normalised_in(x, tenant, ids)).collect()),
         Value::String(s) => json!(scrub(&without_watermark(s), tenant, ids)),
+        other => other.clone(),
+    }
+}
+
+/// The fields that carry a stage's text as the cell compiles it: for a coded
+/// flow, the cell's own built-in text, which names real pack prompts. The
+/// transcript keeps each string's hash (after the normalising above, so the
+/// per-seat watermark and the tenant do not enter it), never the text: any
+/// change still shows. The store's made-up prompt texts (`prompt.parts[].text`)
+/// stay as they are.
+const HASHED_TEXT: [&str; 2] = ["compiled_brief", "acceptance_checks"];
+
+/// `v` with each string in it replaced by `sha256:<hex>` of its bytes.
+fn hashed(v: &Value) -> Value {
+    match v {
+        Value::String(s) => json!(format!("sha256:{}", digest(s))),
+        Value::Array(a) => Value::Array(a.iter().map(hashed).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), hashed(x))).collect()),
         other => other.clone(),
     }
 }
@@ -1487,6 +1509,35 @@ fn a_receipt_chain_hash_that_is_not_64_hex_digits_fails() {
 }
 
 #[test]
+fn the_compiled_text_is_kept_as_its_hash() {
+    let brief = "# Debug: intake\n\nUse the made-up `some-prompt` prompt.\n\n## Working agreements\n\n- seat one\n\nAfter.";
+    let body = json!({"directive": {"compiled_brief": brief,
+        "acceptance_checks": ["one check", "two checks"],
+        "prompt": {"parts": [{"text": "a made-up prompt"}]}}});
+    let n = normalised(&body, "tenant-x");
+    let d = &n["directive"];
+    let want = format!(
+        "sha256:{}",
+        digest("# Debug: intake\n\nUse the made-up `some-prompt` prompt.\n\n<working agreements>\n\nAfter.")
+    );
+    assert_eq!(d["compiled_brief"], json!(want));
+    assert_eq!(
+        d["acceptance_checks"],
+        json!([
+            format!("sha256:{}", digest("one check")),
+            format!("sha256:{}", digest("two checks"))
+        ])
+    );
+    assert_eq!(d["prompt"]["parts"][0]["text"], "a made-up prompt");
+    // Another seat's watermark gives the same hash.
+    let other = json!({"directive": {"compiled_brief": brief.replace("seat one", "seat two")}});
+    assert_eq!(
+        normalised(&other, "tenant-x")["directive"]["compiled_brief"],
+        json!(want)
+    );
+}
+
+#[test]
 fn normalising_keeps_what_the_answer_says() {
     let body = json!({
         "run_token": "abc.def",
@@ -1497,7 +1548,7 @@ fn normalising_keeps_what_the_answer_says() {
         "wait_id": "w_9f86d081884c7d659a2feaa0c55ad015",
         "tenant": "dc-head",
         "stage_id": "open_pull_request",
-        "compiled_brief": "Do it.\nWorking agreements:\n- one\n- two\nDone when: x",
+        "brief": "Do it.\nWorking agreements:\n- one\n- two\nDone when: x",
     });
     let n = normalised(&body, "dc-head");
     assert_eq!(n["run_token"], "<token>");
@@ -1509,7 +1560,7 @@ fn normalising_keeps_what_the_answer_says() {
     assert_eq!(n["tenant"], "<tenant>");
     assert_eq!(n["stage_id"], "open_pull_request");
     assert_eq!(
-        n["compiled_brief"],
+        n["brief"],
         "Do it.\n<working agreements>\nDone when: x"
     );
     assert_eq!(
