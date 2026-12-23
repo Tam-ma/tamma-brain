@@ -777,6 +777,7 @@ impl<S: SeatStorage> SeatService<S> {
         let mut probe = StartRunRequest {
             workflow_id: String::new(),
             issue: IssueContext {
+                assumptions: None,
                 title: String::new(),
                 summary: String::new(),
                 labels: Vec::new(),

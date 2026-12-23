@@ -7308,6 +7308,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         "needs_debug",
     ] {
         cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            assumptions: None,
             wait_id: format!("wait-{reason}"),
             stage_id: "plan".into(),
             kind: HumanWaitKind::Escalation,
@@ -8402,6 +8403,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
 
     // Cell sends approve wait carrying action_key, assumed, and assumption_reason.
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-approve-1".into(),
         stage_id: "approve".into(),
         kind: HumanWaitKind::PlanDecision,
@@ -8472,6 +8474,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
     assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
     let mut cur2 = Cursor::from_start(&started2);
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-ask-1".into(),
         stage_id: "ask".into(),
         kind: HumanWaitKind::Question,
@@ -8526,6 +8529,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
 
     let approve_wait = || {
         InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            assumptions: None,
             wait_id: "wait-approve-1".into(),
             stage_id: "approve".into(),
             kind: HumanWaitKind::PlanDecision,
@@ -8676,6 +8680,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
     let mut cur = Cursor::from_start(&started);
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-ask-1".into(),
         stage_id: "ask".into(),
         kind: HumanWaitKind::Question,
@@ -11647,6 +11652,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut parent = Cursor::from_start(&start);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-plan-1".into(),
         stage_id: parent.stage.clone(),
         kind: HumanWaitKind::PlanDecision,
@@ -11772,6 +11778,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
     let (_, spawn) = parent.step(owner, receipt(&["plan"])).await;
     let (child_id, child) = child_of(&spawn);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-child-1".into(),
         stage_id: child.stage.clone(),
         kind: HumanWaitKind::PlanDecision,
@@ -12096,6 +12103,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
     let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
     let (child_id, child) = child_of(&spawn);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-child-1".into(),
         stage_id: child.stage.clone(),
         kind: HumanWaitKind::PlanDecision,
@@ -17884,6 +17892,7 @@ async fn a_routed_cell_ending_with_no_record_stays_instance_finished() {
 fn wait_next(t: &Topology) {
     use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        assumptions: None,
         wait_id: "wait-1".into(),
         stage_id: "plan".into(),
         kind: HumanWaitKind::PlanDecision,
@@ -17981,3 +17990,7 @@ async fn a_late_answer_gets_a_wait_expired_ending() {
 
 #[path = "elsa_cells/flow_unavailable.rs"]
 mod flow_unavailable;
+
+// Tamma engine 20: assumptions pass through; marked_answers reaches the cell.
+#[path = "elsa_cells/assumptions.rs"]
+mod assumptions;

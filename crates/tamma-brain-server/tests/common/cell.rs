@@ -1220,6 +1220,7 @@ async fn next(
             id,
             bm,
             InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+                assumptions: None,
                 questions: None,
                 wait_id,
                 stage_id: inst.stage,
@@ -1274,6 +1275,7 @@ async fn next(
             if clarify {
                 let bm = advance_bookmark(inner, &id, "requirements.ask");
                 let wait = InternalAwaitHuman {
+                    assumptions: None,
                     wait_id: "wait-requirements.ask-1".into(),
                     stage_id: "requirements.ask".into(),
                     kind: HumanWaitKind::Question,
@@ -1309,6 +1311,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    assumptions: None,
                     next_flow: None,
                     coding: None,
                     fix: None,
@@ -1337,6 +1340,7 @@ async fn next(
             if reproduced == Some(false) {
                 let bm = advance_bookmark(inner, &id, "reproduce");
                 let wait = InternalAwaitHuman {
+                    assumptions: None,
                     wait_id: "wait-reproduce-1".into(),
                     stage_id: "reproduce".into(),
                     kind: HumanWaitKind::Question,
@@ -1382,6 +1386,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    assumptions: None,
                     next_flow: None,
                     coding: None,
                     stage_id: Some("complete".into()),
@@ -1400,6 +1405,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    assumptions: None,
                     next_flow: None,
                     coding: None,
                     stage_id: None,
@@ -1422,6 +1428,7 @@ async fn next(
             if failed == Some(0) {
                 let bm = advance_bookmark(inner, &id, "green");
                 let wait = InternalAwaitHuman {
+                    assumptions: None,
                     wait_id: "wait-green-1".into(),
                     stage_id: "green".into(),
                     kind: HumanWaitKind::Escalation,
@@ -1465,6 +1472,7 @@ async fn next(
                 id,
                 bm,
                 InternalCellDecision::Complete(Some(InternalCompleteBody {
+                    assumptions: None,
                     next_flow: None,
                     stage_id: Some("complete".into()),
                     document: None,

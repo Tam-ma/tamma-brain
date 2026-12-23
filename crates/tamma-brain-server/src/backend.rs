@@ -29,7 +29,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
-    check_capabilities, inputs_ok,
+    assumptions_bounded, check_capabilities, inputs_ok,
     internal::{
         InternalActiveRun, InternalAwaitHuman, InternalCaller, InternalCatalogWorkflow,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
@@ -46,16 +46,16 @@ use tamma_brain_protocol::{
         answers_stay_local, check_receipt_fields, is_allowed_tamma_label,
         is_closed_vocabulary_workflow, needs_run_context,
     },
-    ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, AwaitHumanDirective, CellPool,
-    ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective, EvaluateRequest,
-    EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, ResumeState, RunContext,
-    RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows,
-    StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion,
-    WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS,
-    MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    WORKFLOW_UNAVAILABLE_REASON,
+    ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait, Assumption, AwaitHumanDirective,
+    CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
+    EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
+    NextStepRequest, NextStepResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest,
+    ResumeState, RunContext, RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn,
+    WaitOption, WaitQuestion, WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse,
+    WorkflowTier, CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES,
+    MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
@@ -933,6 +933,19 @@ fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
     c.filter(RunContext::is_bounded)
 }
 
+/// A client's `assumptions` (Tamma engine 20) within the cell's caps, or
+/// `400`, as an oversized issue or receipt field is. Passed on unchanged;
+/// the text is never logged.
+fn client_assumptions(list: Option<&Vec<Assumption>>) -> CoreResult<()> {
+    if assumptions_bounded(list.map(Vec::as_slice)) {
+        Ok(())
+    } else {
+        Err(CoreError::BadRequest(
+            "too many or too long assumptions".into(),
+        ))
+    }
+}
+
 fn valid_wait(w: &InternalAwaitHuman) -> bool {
     is_valid_id(&w.wait_id)
         && is_valid_id(&w.stage_id)
@@ -947,6 +960,8 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
         && w.action_key.as_deref().map_or(true, is_valid_id)
         && w.assumption_reason.as_deref().map_or(true, is_valid_id)
         && w.reason_code.as_deref().map_or(true, is_valid_id)
+        // Tamma engine 20: on the wait, never in a question object.
+        && assumptions_bounded(w.assumptions.as_deref())
         && w.questions.as_ref().map_or(true, |qs| {
             qs.len() <= L::MAX_WAIT_QUESTIONS && qs.iter().all(WaitQuestion::is_bounded)
         })
@@ -1004,6 +1019,7 @@ struct CompleteParts {
     fix: Option<DocumentSummary>,
     regression_test: Option<DocumentSummary>,
     coding: Option<serde_json::Map<String, serde_json::Value>>,
+    assumptions: Option<Vec<Assumption>>,
 }
 
 fn complete_doc(d: Option<DocumentSummary>) -> CoreResult<Option<DocumentSummary>> {
@@ -1046,10 +1062,16 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
         .next_flow
         .as_ref()
         .map_or(true, tamma_brain_protocol::next_flow_ok);
-    if !id_ok(&b.stage_id) || !id_ok(&b.next_workflow_id) || !coding_ok || !next_flow_ok {
+    if !id_ok(&b.stage_id)
+        || !id_ok(&b.next_workflow_id)
+        || !coding_ok
+        || !next_flow_ok
+        || !assumptions_bounded(b.assumptions.as_deref())
+    {
         return Err(upstream("cell returned an invalid complete body"));
     }
     Ok(CompleteParts {
+        assumptions: b.assumptions,
         stage_id: b.stage_id,
         document: complete_doc(b.document)?,
         assumed: b.assumed,
@@ -1270,6 +1292,7 @@ fn public_run(
             let assumed = w.assumed.filter(|a| *a);
             let assumption_reason = assumed.and(w.assumption_reason);
             Some(ActiveWait {
+                assumptions: w.assumptions,
                 wait_id: w.wait_id,
                 stage_id: w.stage_id,
                 kind: w.kind,
@@ -2716,6 +2739,7 @@ impl ElsaCellBackend {
                 let assumed = wait.assumed.filter(|a| *a);
                 let assumption_reason = assumed.and(wait.assumption_reason);
                 let directive = AwaitHumanDirective {
+                    assumptions: wait.assumptions,
                     questions: wait_questions(wait.questions),
                     wait_id: wait.wait_id,
                     step_seq: next.step_seq,
@@ -2762,6 +2786,7 @@ impl ElsaCellBackend {
                     _ => None,
                 };
                 let summary = RunSummary {
+                    assumptions: parts.as_ref().and_then(|p| p.assumptions.clone()),
                     assumed: parts.as_ref().map(|p| p.assumed),
                     stage_id: parts.as_ref().and_then(|p| p.stage_id.clone()),
                     next_workflow_id: parts.as_ref().and_then(|p| p.next_workflow_id.clone()),
@@ -2789,6 +2814,7 @@ impl ElsaCellBackend {
                     return Err(upstream("cell returned not_delivered for a v1 run"));
                 }
                 let summary = RunSummary {
+                    assumptions: None,
                     coding: None,
                     fix: None,
                     regression_test: None,
@@ -3143,6 +3169,7 @@ impl ElsaCellBackend {
             }
         };
         let issue = compact_issue(&req.issue)?;
+        client_assumptions(req.issue.assumptions.as_ref())?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
         // The cell's own bounds (`AreWellFormedInputs`); whether the flow
         // declares them is the cell's to say (`missing_inputs`, …).
@@ -3176,6 +3203,7 @@ impl ElsaCellBackend {
             caller: caller(ctx),
             workflow_id: req.workflow_id.clone(),
             issue: IssueContext {
+                assumptions: req.issue.assumptions.clone(),
                 title: issue.title.clone(),
                 summary: issue.summary.clone(),
                 labels: issue.labels.clone(),
@@ -3330,6 +3358,7 @@ impl ElsaCellBackend {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         validate_receipt(&req.receipt)?;
+        client_assumptions(req.receipt.assumptions.as_ref())?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
         // Fan-in: the gateway authenticates completion proofs itself and
@@ -3632,13 +3661,16 @@ impl ElsaCellBackend {
         let (cell, cursor) = self.pinned_cell(claims)?;
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
+            client_assumptions(r.assumptions.as_ref())?;
             check_receipt_fields(&claims.workflow_id, &cursor.stage_id, r)
                 .map_err(|m| CoreError::BadRequest(m.into()))?;
         }
         let issue = match &req.issue {
             Some(i) => {
                 let c = compact_issue(i)?;
+                client_assumptions(i.assumptions.as_ref())?;
                 Some(IssueContext {
+                    assumptions: i.assumptions.clone(),
                     title: c.title,
                     summary: c.summary,
                     labels: c.labels,

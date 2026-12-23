@@ -80,7 +80,7 @@ All are `POST` with a JSON body.
 |---|---|
 | `/v1/devices/register` (or `/v1/lite/devices/register`) | `{device_id, public_key, label?}` → `201 {device_id, key_thumbprint, registered_at_ms}`. The proof must be signed by the key being registered. |
 | `/v1/devices/revoke` | `{device_id}` → `{revoked}`. The router sends it to both engines. |
-| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
+| `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?, assumptions?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}]}` |
@@ -145,12 +145,13 @@ All are `POST` with a JSON body.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
   `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds
-  only `assumed` and `next_workflow_id`.
+  only `assumed` and `next_workflow_id`. Any run that assumed something (Elsa engine 20) adds
+  `assumptions` (see [Assumptions](#assumptions-and-marked-answers-tamma-engine-20)).
 - `escalate`.
 - `halt`: `{code, message}`; `code` is `step_budget_exhausted`, `run_expired`,
   `policy_violation`, `wait_expired` or `cancelled`.
 - `spawn_sub_workflows`.
-- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, expires_at_ms}`. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, `auto` may answer any wait except to approve an action approval (`kind: action_approval`): Lite refuses an explicit `answered_by: auto` approval with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. An approval with `answered_by: user`, or with `answered_by` left out, is taken, as the cells take it. `auto` may still decline it (`deny`, `abort`).
+- `await_human`, with body `{wait_id, step_seq, stage_id, kind: question|plan_decision|action_approval|escalation, reason_code?, question, options:[{id, label, orchestrator?: true}], questions?:[{id?, text, options:[string]}], action_key?, assumptions?, expires_at_ms}`. `assumptions` (Elsa engine 20) sits on the wait, never inside a question object. An option with `orchestrator: true` (Elsa engine 15) may be picked automatically with `answered_by: auto`; one without it is the person's, and the cell refuses an `auto` answer to it with `400 approval_requires_user`. Lite's waits never flag `orchestrator`. On Lite, `auto` may answer any wait except to approve an action approval (`kind: action_approval`): Lite refuses an explicit `answered_by: auto` approval with the same `400` (`{"code": "bad_request", "message": "bad request: approval_requires_user"}`), leaving the run at the wait. An approval with `answered_by: user`, or with `answered_by` left out, is taken, as the cells take it. `auto` may still decline it (`deny`, `abort`).
 
 ## Pause and resume (protocol v2)
 
@@ -313,6 +314,44 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
   `{stage_id, id, status}` and the document hashes. Evidence travels to the cell in receipts
   but never comes back: the gateway drops any `evidence` from the result.
 
+## Assumptions and marked answers (Tamma engine 20)
+
+**`assumptions`** (Tamma #862) is what Tamma chose where nobody stated a preference. It is
+never one of the person's answers. The Full gateway passes it on unchanged, in both
+directions, at these places only:
+
+| Where | Direction | Meaning |
+|---|---|---|
+| `start` → `issue.assumptions` | client → cell | What was assumed before this run (from an earlier run's `complete`). |
+| `next-step` → `receipt.assumptions` | client → cell | What this step assumed. |
+| `await_human` body → `assumptions` | cell → client | At the level of the wait, beside `question` and `questions`. **Never inside a question object**, which stays `id`, `text`, `options`. Also on its replay and on the wait of `/v1/workflows/active`. |
+| `complete` body → `assumptions` | cell → client | The run's list, to hand to the next workflow's `issue`. |
+
+`evaluate`'s `issue` and `receipt` carry it to the cell the same way. Each item is
+`{description, about, chose, keeps_existing, why, ask_id?, changes?}`. The cell
+always sends `description` and `keeps_existing`; every key is optional for the gateway. Keys
+the gateway does not know pass on unchanged. Limits are the cell's: at most 16 items;
+`about` at most 120 characters; `description`, `chose`, `why`, `ask_id` and `changes` at most
+300 each; at most 8 other keys, 2 KiB together. A client list over them is refused with
+`400 bad_request` (`too many or too long assumptions`) before the cell is asked, as an
+oversized issue or receipt field is. A cell list over them is the cell's fault (`502`). A
+known key of the wrong type (`keeps_existing` that is not a boolean) does not decode, as for
+any typed field. The text is work content: the gateway never logs it, and it is not kept in
+the run token. Without the field every body is byte for byte as before. Lite reads the field
+and drops it.
+
+**Who said it.** Every answer and requested change keeps its author (the person, or the
+Orchestrator). The cell reads the author from `respond`'s `answered_by`, which the gateway
+forwards exactly as sent and never fills in. Send it on every answer.
+
+**`marked_answers`** (Tamma #861) is a client capability: the client lets its own automation,
+or the Orchestrator, pick only an option the wait marks `orchestrator: true`. `abort` is the
+person's, marked or not, and a deadline never widens who may answer. The cell enforces the
+rule. Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
+forwards it to the cell on the start and on the catalog. The cell reads it only at start, so
+the gateway does not keep it in the run token, and next-step and respond need not repeat it
+(sending it there does no harm).
+
 ## Acceptance and review issues (Tamma #732, #737, #739)
 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
@@ -322,8 +361,8 @@ so a client that sends none of them works as before.
   characters). `acceptance` means the client runs the `accept` stage itself.
 - **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
   the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
-  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, `acceptance`, `file_issue`
-  and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
+  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
+  `marked_answers` (header or body), `acceptance`, `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
   not know it may drop them.

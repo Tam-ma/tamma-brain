@@ -332,6 +332,7 @@ mod flow_ref_tests {
             run_context: None,
             workflow_id: "sample-main".into(),
             issue: IssueContext {
+                assumptions: None,
                 title: "Fix the login timeout bug".into(),
                 summary: String::new(),
                 labels: vec![],
