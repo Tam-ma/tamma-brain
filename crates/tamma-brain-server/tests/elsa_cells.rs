@@ -14825,3 +14825,48 @@ async fn an_active_wait_with_no_deadline_shows_expires_at_ms_zero() {
         r.body
     );
 }
+
+/// A run or child past the bounds is left out and counted like one that
+/// does not decode: a `waiting_for` the gateway does not know drops its
+/// run; a child with a bad instance id, or past the 8-child cap, drops
+/// alone.
+#[tokio::test]
+async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ab", "seat-ab", CellPool::Desktop)
+            .await;
+    let good = uuid::Uuid::new_v4().to_string();
+    let mut trigger = active_entry(&uuid::Uuid::new_v4().to_string(), "wake", 3);
+    trigger["waiting_for"] = json!("trigger");
+    let mut parent = active_entry(&good, "red", 2);
+    parent["waiting_for"] = json!("children");
+    let mut children: Vec<Value> = (0..9)
+        .map(|i| {
+            let mut c = active_entry(&good, "blue", 1);
+            c["elsa_instance_id"] = json!(format!("inst-child-{i}"));
+            c
+        })
+        .collect();
+    children[0]["elsa_instance_id"] = json!("inst bad");
+    parent["children"] = json!(children);
+    t.desktop[0].fail_next_with_body(200, json!({"runs": [trigger, parent]}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let runs = r.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{}", r.body);
+    assert_eq!(runs[0]["run_id"], json!(good));
+    // Of 9 children: the first has a bad instance id, the 9th is past the cap.
+    assert_eq!(
+        runs[0]["children"].as_array().map(Vec::len),
+        Some(7),
+        "{}",
+        r.body
+    );
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(
+        metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
+        "{}",
+        String::from_utf8_lossy(&m)
+    );
+}

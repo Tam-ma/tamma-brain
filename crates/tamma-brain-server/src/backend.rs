@@ -1022,16 +1022,78 @@ struct ActiveRunsWire {
     runs: Vec<serde_json::Value>,
 }
 
+/// Most drop lines logged for one cell answer; past them one summary line
+/// gives the count, so a faulty cell cannot flood the log.
+const MAX_ACTIVE_DROP_LOGS: u64 = 4;
+
+/// The entries of one cell's `/workflows/active` answer left out: a run or
+/// a child that did not decode (`reason = "decode"`) or broke the bounds
+/// (`reason = "bounds"`). Each is counted in the gateway's metric as it is
+/// dropped, and logged with the cell, the entry (`run` or `child`), the
+/// reason, its `kind` (a fixed label) and the run id when it is a UUID:
+/// never a value of the body.
+struct ActiveDrops<'a> {
+    cell: &'a CellInfo,
+    metrics: &'a crate::metrics::Metrics,
+    dropped: u64,
+}
+
+impl<'a> ActiveDrops<'a> {
+    fn new(cell: &'a CellInfo, metrics: &'a crate::metrics::Metrics) -> Self {
+        Self {
+            cell,
+            metrics,
+            dropped: 0,
+        }
+    }
+
+    fn drop_entry(
+        &mut self,
+        entry: &'static str,
+        reason: &'static str,
+        kind: &'static str,
+        run_id: Option<Uuid>,
+    ) {
+        self.metrics.active_runs_dropped(1);
+        self.dropped += 1;
+        if self.dropped <= MAX_ACTIVE_DROP_LOGS {
+            tracing::warn!(
+                cell_id = %self.cell.cell_id,
+                endpoint = PATH_ACTIVE,
+                entry,
+                reason,
+                kind,
+                run_id = run_id.map(|id| id.to_string()),
+                "elsa cell active run dropped"
+            );
+        }
+    }
+
+    /// The summary line, when more were dropped than were logged.
+    fn finish(self) {
+        if self.dropped > MAX_ACTIVE_DROP_LOGS {
+            tracing::warn!(
+                cell_id = %self.cell.cell_id,
+                endpoint = PATH_ACTIVE,
+                dropped = self.dropped,
+                unlogged = self.dropped - MAX_ACTIVE_DROP_LOGS,
+                "elsa cell active runs dropped"
+            );
+        }
+    }
+}
+
 /// The runs of a cell's `/workflows/active` answer (the first
-/// [`L::MAX_ACTIVE_RUNS`]), each decoded on its own, and how many entries
-/// were dropped. A run that does not decode (a decision `kind`, a child
-/// state or a strict type's key this gateway does not know) is dropped and
-/// logged; so is a child entry, alone: its run is kept without it.
+/// [`L::MAX_ACTIVE_RUNS`]), each decoded on its own. A run that does not
+/// decode (a decision `kind`, a child state or a strict type's key this
+/// gateway does not know) is dropped ([`ActiveDrops`]); so is a child
+/// entry, alone: its run is kept without it.
 fn decode_active_runs(
     cell: &CellInfo,
     status: u16,
     buf: &[u8],
-) -> CoreResult<(Vec<InternalActiveRun>, u64)> {
+    drops: &mut ActiveDrops<'_>,
+) -> CoreResult<Vec<InternalActiveRun>> {
     // Serde reads a struct from a JSON list too (`[]` as an empty answer):
     // only an object is an answer here.
     if buf.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -1046,24 +1108,20 @@ fn decode_active_runs(
         return Err(upstream("cell response did not match contract"));
     }
     let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
-    let mut dropped = 0;
-    let runs = wire
+    Ok(wire
         .runs
         .into_iter()
         .take(L::MAX_ACTIVE_RUNS)
-        .filter_map(|v| decode_active_run(cell, v, "run", &mut dropped))
-        .collect();
-    Ok((runs, dropped))
+        .filter_map(|v| decode_active_run(v, "run", drops))
+        .collect())
 }
 
 /// One entry of an active list ([`decode_active_runs`]); `entry` is `run` or
-/// `child`, for the log. The log line names the cell, the entry, the decode
-/// error kind and the run id when it is a UUID: never a value of the body.
+/// `child`, for the log.
 fn decode_active_run(
-    cell: &CellInfo,
     mut v: serde_json::Value,
     entry: &'static str,
-    dropped: &mut u64,
+    drops: &mut ActiveDrops<'_>,
 ) -> Option<InternalActiveRun> {
     use serde_json::Value;
     let run_id = v
@@ -1082,23 +1140,14 @@ fn decode_active_run(
     let mut run = match serde_json::from_value::<InternalActiveRun>(v) {
         Ok(run) => run,
         Err(e) => {
-            *dropped += 1;
-            tracing::warn!(
-                cell_id = %cell.cell_id,
-                endpoint = PATH_ACTIVE,
-                entry,
-                reason = "decode",
-                decode_kind = decode_kind(&e),
-                run_id = run_id.map(|id| id.to_string()),
-                "elsa cell active run dropped"
-            );
+            drops.drop_entry(entry, "decode", decode_kind(&e), run_id);
             return None;
         }
     };
     if let Some(cs) = children {
         run.children = Some(
             cs.into_iter()
-                .filter_map(|c| decode_active_run(cell, c, "child", dropped))
+                .filter_map(|c| decode_active_run(c, "child", drops))
                 .collect(),
         );
     }
@@ -1106,11 +1155,17 @@ fn decode_active_run(
 }
 
 /// One cell-reported run as a client sees it: no instance ids, no
-/// bookmarks. `None` drops a run that breaks the bounds.
-fn public_active_run(r: InternalActiveRun, engine: &Engine) -> Option<ActiveRun> {
+/// bookmarks. `None` drops a run that breaks the bounds, counted and logged
+/// in `drops` (`reason = "bounds"`); a child that breaks them is dropped
+/// alone.
+fn public_active_run(
+    r: InternalActiveRun,
+    engine: &Engine,
+    drops: &mut ActiveDrops<'_>,
+) -> Option<ActiveRun> {
     // A client's run id is a UUID; only then can its children be named.
     let me = Uuid::parse_str(&r.run_id).ok();
-    public_run(r, me, engine, 0)
+    public_run(r, me, engine, 0, drops)
 }
 
 /// [`public_active_run`] of a run whose client run id is `me`, `depth`
@@ -1128,19 +1183,29 @@ fn public_run(
     me: Option<Uuid>,
     engine: &Engine,
     depth: u8,
+    drops: &mut ActiveDrops<'_>,
 ) -> Option<ActiveRun> {
-    let waiting_for: WaitingFor = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
+    let entry = if depth == 0 { "run" } else { "child" };
+    let run_id = Uuid::parse_str(&r.run_id).ok();
+    let mut out_of_bounds = |kind| {
+        drops.drop_entry(entry, "bounds", kind, run_id);
+        None
+    };
+    let Ok(waiting_for) = serde_json::from_value::<WaitingFor>(r.waiting_for.as_str().into())
+    else {
+        return out_of_bounds("waiting_for");
+    };
     if !is_valid_id(&r.run_id)
         || !is_valid_id(&r.workflow_id)
         || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
         || !is_valid_id(&r.stage_id)
     {
-        return None;
+        return out_of_bounds("ids");
     }
     let wait = match r.decision {
         Some(InternalCellDecision::AwaitHuman(w)) if waiting_for == WaitingFor::Human => {
             if !valid_wait(&w) {
-                return None;
+                return out_of_bounds("wait");
             }
             let assumed = w.assumed.filter(|a| *a);
             let assumption_reason = assumed.and(w.assumption_reason);
@@ -1170,25 +1235,28 @@ fn public_run(
         .as_deref()
         .is_some_and(|s| !child_states_ok(s))
     {
-        return None;
+        return out_of_bounds("child_states");
     }
     // Cells report child entries under the root's run id: each is renamed
     // to the id the client holds for it, from its own instance.
     let (children, child_states) = match me {
         Some(me) => {
-            let children = r
-                .children
-                .into_iter()
-                .flatten()
-                .take(MAX_PENDING_CHILDREN)
-                .filter(|_| depth < L::MAX_WORKFLOW_DEPTH)
-                .filter(|c| opaque_ok(&c.elsa_instance_id, MAX_INSTANCE_ID_CHARS))
-                .filter_map(|mut c| {
+            let mut children = Vec::new();
+            for (i, mut c) in r.children.into_iter().flatten().enumerate() {
+                let kind = if i >= MAX_PENDING_CHILDREN {
+                    "children_cap"
+                } else if depth >= L::MAX_WORKFLOW_DEPTH {
+                    "depth"
+                } else if !opaque_ok(&c.elsa_instance_id, MAX_INSTANCE_ID_CHARS) {
+                    "instance_id"
+                } else {
                     let id = engine.child_run_id(&me, &c.elsa_instance_id);
                     c.run_id = id.to_string();
-                    public_run(c, Some(id), engine, depth + 1)
-                })
-                .collect();
+                    children.extend(public_run(c, Some(id), engine, depth + 1, drops));
+                    continue;
+                };
+                drops.drop_entry("child", "bounds", kind, None);
+            }
             let states = r
                 .child_states
                 .and_then(|s| public_child_states(s, |inst| Some(engine.child_run_id(&me, inst))));
@@ -3414,15 +3482,16 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
-    /// The seat's unfinished runs on every reachable cell of its pool, and
-    /// how many run or child entries were dropped because they did not
-    /// decode (for the gateway's counter).
+    /// The seat's unfinished runs on every reachable cell of its pool. A
+    /// run or child that does not decode or breaks the bounds is left out
+    /// and counted in `metrics` as it is dropped ([`ActiveDrops`]).
     pub async fn active(
         &self,
         ctx: &AuthContext,
         req: &ActiveRunsRequest,
         now_ms: u64,
-    ) -> CoreResult<(ActiveRunsResponse, u64)> {
+        metrics: &crate::metrics::Metrics,
+    ) -> CoreResult<ActiveRunsResponse> {
         let ok = |v: &Option<String>| {
             v.as_deref().map_or(true, |s| {
                 !s.is_empty() && s.len() <= L::MAX_RUN_CONTEXT_FIELD_CHARS
@@ -3449,24 +3518,26 @@ impl ElsaCellBackend {
         // answer's size and repeated keys are checked whole, as for any
         // call; then each run decodes on its own ([`decode_active_runs`]).
         let body = &body;
+        // Each answer's drops are counted in its own call, so the count
+        // holds when another cell's call fails the request.
         let answers = futures_util::future::join_all(cells.iter().map(|cell| async move {
             let (buf, status) = self
                 .call_body(cell, ctx.pool, PATH_ACTIVE, &ctx.tenant_id, body, now_ms)
                 .await?;
-            decode_active_runs(cell, status, &buf)
+            let mut drops = ActiveDrops::new(cell, metrics);
+            let runs = decode_active_runs(cell, status, &buf, &mut drops).map(|runs| {
+                runs.into_iter()
+                    .filter_map(|run| public_active_run(run, &self.engine, &mut drops))
+                    .collect::<Vec<_>>()
+            });
+            drops.finish();
+            runs
         }))
         .await;
         let mut runs = Vec::new();
-        let mut dropped = 0;
         for answer in answers {
             match answer {
-                Ok((r, n)) => {
-                    dropped += n;
-                    runs.extend(
-                        r.into_iter()
-                            .filter_map(|run| public_active_run(run, &self.engine)),
-                    );
-                }
+                Ok(r) => runs.extend(r),
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -3474,13 +3545,10 @@ impl ElsaCellBackend {
         }
         runs.sort_by_key(|r| std::cmp::Reverse(r.updated_at_ms));
         runs.truncate(L::MAX_ACTIVE_RUNS);
-        Ok((
-            ActiveRunsResponse {
-                protocol_version: PROTOCOL_VERSION_V2.into(),
-                runs,
-            },
-            dropped,
-        ))
+        Ok(ActiveRunsResponse {
+            protocol_version: PROTOCOL_VERSION_V2.into(),
+            runs,
+        })
     }
 
     pub async fn cancel(
@@ -3656,11 +3724,12 @@ mod active_decode_tests {
     use serde_json::{json, Value};
     use tamma_brain_protocol::{
         admin::{CellInfo, CellStatus},
-        internal::InternalActiveRunsResponse,
+        internal::{InternalActiveRun, InternalActiveRunsResponse},
         CellPool,
     };
 
-    use super::decode_active_runs;
+    use super::{decode_active_runs, ActiveDrops, MAX_ACTIVE_DROP_LOGS};
+    use crate::metrics::Metrics;
 
     fn cell() -> CellInfo {
         CellInfo {
@@ -3682,10 +3751,18 @@ mod active_decode_tests {
         serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture")).expect("parse")
     }
 
-    /// A list where every run decodes comes out exactly as the whole-answer
-    /// decode made it: the same runs, serialized to the same bytes.
+    /// Decode `body` per run; the runs and how many were dropped.
+    fn decode(body: &[u8]) -> Result<(Vec<InternalActiveRun>, u64), String> {
+        let (cell, metrics) = (cell(), Metrics::new());
+        let mut drops = ActiveDrops::new(&cell, &metrics);
+        let runs = decode_active_runs(&cell, 200, body, &mut drops).map_err(|e| e.to_string())?;
+        Ok((runs, drops.dropped))
+    }
+
+    /// A list where every run is valid decodes as before: the same runs as
+    /// the whole-answer decode, serialized to the same bytes.
     #[test]
-    fn a_list_of_valid_runs_decodes_as_the_whole_answer_did() {
+    fn a_list_of_valid_runs_decodes_as_before() {
         let f = fixture();
         let mut runs = f["active_runs"].as_array().expect("active_runs").clone();
         let wait = f["waits"]["kinds"]
@@ -3705,11 +3782,26 @@ mod active_decode_tests {
         let mut null_children = runs[0].clone();
         null_children["children"] = Value::Null;
         runs.push(null_children);
+        // At a step, with a run context: each `execute` of the fixture.
+        for (i, d) in f["decisions"]
+            .as_array()
+            .expect("decisions")
+            .iter()
+            .filter(|d| d["kind"] == "execute")
+            .enumerate()
+        {
+            let mut step = runs[0].clone();
+            step["waiting_for"] = json!("step");
+            step["decision"] = d.clone();
+            step["run_context"] = f["run_contexts"][i % 3].clone();
+            runs.push(step);
+        }
         let body =
             serde_json::to_vec(&json!({"protocol_version": "v2", "runs": runs})).expect("body");
 
         let whole: InternalActiveRunsResponse = serde_json::from_slice(&body).expect("whole");
-        let (each, dropped) = decode_active_runs(&cell(), 200, &body).expect("each");
+        assert!(whole.runs.iter().any(|r| r.run_context.is_some()));
+        let (each, dropped) = decode(&body).expect("each");
         assert_eq!(dropped, 0);
         assert_eq!(each, whole.runs);
         assert_eq!(
@@ -3729,7 +3821,7 @@ mod active_decode_tests {
             json!({"protocol_version": 2, "runs": []}),
         ] {
             let bytes = serde_json::to_vec(&body).expect("body");
-            assert!(decode_active_runs(&cell(), 200, &bytes).is_err(), "{body}");
+            assert!(decode(&bytes).is_err(), "{body}");
         }
     }
 
@@ -3749,9 +3841,25 @@ mod active_decode_tests {
         bad_children["children"] = json!({});
         let runs = json!([good, bad_kind, parent, bad_state, bad_children]);
         let body = serde_json::to_vec(&json!({"runs": runs})).expect("body");
-        let (each, dropped) = decode_active_runs(&cell(), 200, &body).expect("each");
+        let (each, dropped) = decode(&body).expect("each");
         assert_eq!(dropped, 4);
         assert_eq!(each.len(), 2);
         assert_eq!(each[1].children.as_ref().map(Vec::len), Some(1));
+    }
+
+    /// Each drop is counted in the gateway's metric as it happens.
+    #[test]
+    fn each_drop_is_counted_as_it_happens() {
+        let (cell, metrics) = (cell(), Metrics::new());
+        let mut drops = ActiveDrops::new(&cell, &metrics);
+        for _ in 0..MAX_ACTIVE_DROP_LOGS + 3 {
+            drops.drop_entry("run", "bounds", "waiting_for", None);
+        }
+        drops.finish();
+        assert!(metrics.render(0, 0).lines().any(|l| l
+            == format!(
+                "tamma_brain_active_runs_dropped_total {}",
+                MAX_ACTIVE_DROP_LOGS + 3
+            )));
     }
 }

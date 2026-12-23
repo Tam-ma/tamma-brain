@@ -130,9 +130,38 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
             "{}",
             r.body
         );
-        (size, bad_id)
+
+        // A run past the bounds (a `waiting_for` the gateway does not know,
+        // the canary in its label) is dropped, counted and logged too.
+        let trigger_id = uuid::Uuid::new_v4().to_string();
+        let mut trigger = run(&trigger_id);
+        trigger["waiting_for"] = json!("trigger");
+        trigger["stage_label"] = json!(CANARY);
+        cell.fail_next_with_body(200, json!({"runs": [trigger]}));
+        let r = c.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["runs"], json!([]), "{}", r.body);
+
+        // A faulty cell's many bad entries: a few lines, then one summary.
+        let flood: Vec<Value> = (0..10)
+            .map(|_| {
+                let mut b = run(&uuid::Uuid::new_v4().to_string());
+                b["waiting_for"] = json!("trigger");
+                b
+            })
+            .collect();
+        cell.fail_next_with_body(200, json!({"runs": flood}));
+        let r = c.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let m = String::from_utf8(h.get("/v1/metrics").await.raw).expect("utf8");
+        assert!(
+            m.lines()
+                .any(|l| l == "tamma_brain_active_runs_dropped_total 12"),
+            "{m}"
+        );
+        (size, bad_id, trigger_id)
     });
-    let (contract, bad_id) = contract;
+    let (contract, bad_id, trigger_id) = contract;
 
     let lines = sink.lines();
     let raw = String::from_utf8(sink.0.lock().expect("lock").clone()).expect("utf8");
@@ -165,22 +194,31 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
     assert_eq!(dropped["endpoint"], PATH_ACTIVE, "{dropped}");
     assert_eq!(dropped["entry"], "run", "{dropped}");
     assert_eq!(dropped["reason"], "decode", "{dropped}");
-    assert_eq!(dropped["decode_kind"], "data", "{dropped}");
+    assert_eq!(dropped["kind"], "data", "{dropped}");
     assert_eq!(dropped["run_id"], json!(bad_id), "{dropped}");
     let keys: Vec<&String> = dropped.as_object().expect("fields").keys().collect();
     assert_eq!(
         keys,
-        [
-            "cell_id",
-            "decode_kind",
-            "endpoint",
-            "entry",
-            "message",
-            "reason",
-            "run_id"
-        ],
+        ["cell_id", "endpoint", "entry", "kind", "message", "reason", "run_id"],
         "{dropped}"
     );
+    let drops: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l["fields"]["message"] == "elsa cell active run dropped")
+        .map(|l| &l["fields"])
+        .collect();
+    let bounds = drops
+        .iter()
+        .find(|d| d["run_id"] == json!(trigger_id))
+        .expect("the bounds drop");
+    assert_eq!(bounds["reason"], "bounds", "{bounds}");
+    assert_eq!(bounds["kind"], "waiting_for", "{bounds}");
+    assert_eq!(bounds["entry"], "run", "{bounds}");
+    // 1 decode, 1 bounds, then 4 of the flood of 10; one summary for it.
+    assert_eq!(drops.len(), 6, "{drops:?}");
+    let summary = &find(&lines, "elsa cell active runs dropped")["fields"];
+    assert_eq!(summary["dropped"], 10, "{summary}");
+    assert_eq!(summary["unlogged"], 6, "{summary}");
 
     let status = &find(&lines, "elsa cell error status")["fields"];
     assert_eq!(status["cell_id"], "stand-in-desktop", "{status}");

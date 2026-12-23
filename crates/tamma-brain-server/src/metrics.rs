@@ -157,8 +157,8 @@ impl Metrics {
     pub fn cell_failure(&self) {
         self.cell_failures.fetch_add(1, Relaxed);
     }
-    /// Run or child entries of a cell's active list that did not decode and
-    /// were left out of `/v1/workflows/active`.
+    /// Run or child entries of a cell's active list left out of
+    /// `/v1/workflows/active`: they did not decode, or broke the bounds.
     pub fn active_runs_dropped(&self, n: u64) {
         self.active_runs_dropped.fetch_add(n, Relaxed);
     }
@@ -287,7 +287,7 @@ impl Metrics {
             (
                 "tamma_brain_active_runs_dropped_total",
                 &self.active_runs_dropped,
-                "Entries of a cell's active list left out because they did not decode.",
+                "Entries of a cell's active list left out (did not decode, or broke the bounds).",
             ),
             (
                 "tamma_brain_test_seat_runs_started_total",
