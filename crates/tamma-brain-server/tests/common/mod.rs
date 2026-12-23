@@ -717,16 +717,40 @@ pub fn failing() -> Value {
 
 /// Cursor of an in-progress run as seen by a client.
 /// `body` without its tokens (any key ending in `token`, at any depth), for an
-/// assertion message: a failing run prints the body, never a token in it.
+/// assertion message: a failing run prints the body, never a token in it. A
+/// stage's compiled text (`compiled_brief`, `acceptance_checks`) is printed as
+/// the sha256 of each string: a real cell's built-in text names real pack
+/// prompts, which stay out of test logs.
 pub fn shown(body: &Value) -> Value {
     match body {
         Value::Object(map) => Value::Object(
             map.iter()
                 .filter(|(k, _)| !k.to_ascii_lowercase().ends_with("token"))
-                .map(|(k, v)| (k.clone(), shown(v)))
+                .map(|(k, v)| {
+                    let v = if k == "compiled_brief" || k == "acceptance_checks" {
+                        strings_hashed(v)
+                    } else {
+                        shown(v)
+                    };
+                    (k.clone(), v)
+                })
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(shown).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `v` with each string in it replaced by `sha256:<hex>` of its bytes.
+pub fn strings_hashed(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(format!("sha256:{}", digest(s))),
+        Value::Array(a) => Value::Array(a.iter().map(strings_hashed).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), strings_hashed(x)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }

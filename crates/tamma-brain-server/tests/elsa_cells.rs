@@ -1793,13 +1793,13 @@ async fn real_cell_contract() {
         }
         // Engine 17 (Tamma #849): a stage that may only read. Engine 18
         // (#853): the pull request calls and the preview teardown. Each on a
-        // seat of its own. What needs this gateway to take the capability
-        // (the catalog with it, and every step of a run started with it: main's
-        // gateway drops a step's read_only and refuses a call param that is a
-        // whole number, such as forge.pr.checks.wait's deadline_minutes) runs
-        // only on a gateway that takes it from the header
-        // (REQUIRE_GATEWAY_<feature>=1 requires it); the rest, the flow left
-        // out and refused without it, on every gateway.
+        // seat of its own. What needs the gateway to take the capability (the
+        // catalog with it, and every step of a run started with it: a gateway
+        // before #119 drops a step's read_only and refuses a call param that
+        // is a whole number, such as forge.pr.checks.wait's deadline_minutes)
+        // runs only on a gateway that takes it from the header
+        // (REQUIRE_GATEWAY_<feature>=1, set in CI since #119, requires it); the
+        // rest, the flow left out and refused without it, on every gateway.
         if read_only_steps() {
             let gateway = gateway_check("Read-only check", "READ_ONLY_STEPS", READ_ONLY_STEPS);
             let seat = h
@@ -2290,14 +2290,30 @@ fn as_role(mut receipt: Value, directive: &Value) -> Value {
     receipt
 }
 
+/// The `run.resumed` events of the run `token` names, as its ledger
+/// (`/v1/workflows/events`) lists them.
+async fn resumed_events(c: &Client<'_>, token: &Value, with: &[(&str, &str)]) -> usize {
+    let ev = c
+        .post_with_headers("/v1/workflows/events", json!({"run_token": token}), with)
+        .await;
+    assert_eq!(ev.status, StatusCode::OK, "events: {}", shown(&ev.body));
+    ev.body["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events: {}", shown(&ev.body)))
+        .iter()
+        .filter(|e| e["kind"] == "run.resumed")
+        .count()
+}
+
 /// Tamma engine 17-19 (#119), on real cells: for each capability the gateway
 /// keeps from a start (`SEALED_STEP_CAPABILITIES`), a run whose start
 /// declared it:
 /// - without it in the header, gets exactly `422 PROTOCOL.UPDATE_REQUIRED`,
 ///   `step_needs_client_update: …`, `missing_capability` naming it, on
 ///   next-step, on an answer and on a resume, and nothing reaches the cell:
-///   the run's high-water mark is unchanged, the answer is not the cell's
-///   `409` (the run is at no wait), and the very receipt then moves it on;
+///   the run's high-water mark is unchanged, its ledger has no new
+///   `run.resumed`, the answer is not the cell's `409` (the run is at no
+///   wait), and the very receipt then moves it on;
 /// - with it, resumes where it was and moves on.
 async fn sealed_capability_cases(c: &Client<'_>) {
     let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
@@ -2341,6 +2357,7 @@ async fn sealed_capability_cases(c: &Client<'_>) {
         let resume = json!({"run_token": cur.run_token, "resume_state": "suspended"});
         let answer = json!({"run_token": cur.run_token, "wait_id": "wait-sealed",
                             "choice": "go", "client_request_id": format!("sealed-{cap}")});
+        let resumes_before = resumed_events(c, &cur.run_token, with).await;
         for (path, body) in [
             ("/v1/workflows/next-step", &next),
             ("/v1/workflows/respond", &resume),
@@ -2364,6 +2381,11 @@ async fn sealed_capability_cases(c: &Client<'_>) {
             assert_eq!(r.body["missing_capability"], *cap, "{cap} {path}");
         }
         assert_eq!(mark(), before, "{cap}: the run did not move");
+        assert_eq!(
+            resumed_events(c, &cur.run_token, with).await,
+            resumes_before,
+            "{cap}: the refused resume records no run.resumed"
+        );
 
         let resumed = c
             .post_with_headers("/v1/workflows/respond", resume, with)
@@ -4052,8 +4074,9 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 }
 
 /// Says that the run cases of `flow`, started with `capability`, did not
-/// run: this gateway does not take the capability (the gateway PR for
-/// engines 17 to 19, Tam-ma/tamma-brain#119).
+/// run: this gateway does not take the capability (one before #119, the
+/// gateway change for engines 17 to 19). With REQUIRE_GATEWAY_<feature>=1,
+/// as CI sets it, gateway_check fails instead.
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
     eprintln!(
         ">>> {check}: the runs of {flow} with {capability} NOT CHECKED: this gateway does not take {capability} (the gateway PR for engines 17 to 19)"
@@ -4225,7 +4248,8 @@ fn call_receipt(key: &str, outcome: &str) -> Value {
 /// file's tools, each one a read-only stage may have; the next stage's
 /// step does not say `read_only`. The catalog lists the flow too, and the
 /// step says `"read_only": true`. All but the flow left out need a gateway
-/// that knows the capability (gateway_negotiates): main's drops the field.
+/// that knows the capability (gateway_negotiates): one before #119 drops the
+/// field.
 async fn read_only_cases(c: &Client<'_>, gateway: bool) {
     const CHECK: &str = "Read-only check";
     let spec = store_spec(READ_ONLY_FLOW);

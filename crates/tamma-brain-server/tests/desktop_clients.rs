@@ -9,9 +9,9 @@
 //!   `HEADER_CLIENT_CAPABILITIES`, devruns.rs and requirements.rs at that tag);
 //! - `b`: tamma-desktop main (f1ff047), exactly what it sends: seven
 //!   capabilities since its #1083 added `stage_prompts`;
-//! - `c`: every capability this gateway's main branch knows (the nine it takes
-//!   from the header, and `file_issue`), and none of the four of engines 17 to
-//!   19.
+//! - `c`: every capability before engine 17 (the nine the gateway took from
+//!   the header before #119, and `file_issue`), and none of the four of
+//!   engines 17 to 19.
 //! - `d`: tamma-desktop #1099 (d305c7eb, unchanged at 5870dbb), "every start
 //!   is v2": every start is in a run context, with the seven in its body and
 //!   header (the dev runs and requirements with their own lists, as on main);
@@ -73,7 +73,10 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_core::cells::{CellDirectory, CellServiceKey};
+use tamma_brain_core::{
+    cells::{CellDirectory, CellServiceKey},
+    watermark,
+};
 use tamma_brain_protocol::{admin::AdminRegisterCellRequest, CellPool};
 use tamma_brain_server::backend::{build_cell_http_client, ElsaCellSettings};
 
@@ -95,7 +98,57 @@ struct Variant {
     /// Its answers go to the transcript, which run.sh compares with the
     /// answers checked in for the cell build.
     fixed_answers: bool,
+    /// What the catalog lists for it (available entries, in the catalog's
+    /// order), on every cell build: the store's Desktop roots its
+    /// capabilities reach, and the coded ones.
+    catalog: &'static [&'static str],
 }
+
+/// The catalog of a client with Desktop 0.1.69's header.
+const LISTED_A: &[&str] = &[
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-issue-cycle",
+    "desktop-requirements",
+    "fix-and-check",
+    "hold-notes",
+    "local-notes",
+    "sort-out",
+];
+/// With `calls_and_fill`, `seats` and `stage_prompts` too: plan, spec and
+/// spike.
+const LISTED_B: &[&str] = &[
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-issue-cycle",
+    "desktop-requirements",
+    "fix-and-check",
+    "hold-notes",
+    "local-notes",
+    "plan",
+    "sort-out",
+    "spec",
+    "spike",
+];
+/// With every capability before engine 17: every Desktop root of the store
+/// but the four of engines 17 to 19 (and `research`, switched off).
+const LISTED_C: &[&str] = &[
+    "desktop-coding",
+    "desktop-debug",
+    "desktop-issue-cycle",
+    "desktop-requirements",
+    "file-issues",
+    "fix-and-check",
+    "hold-notes",
+    "local-notes",
+    "plan",
+    "publish-release",
+    "ship-release",
+    "sort-out",
+    "spec",
+    "spike",
+    "split-work",
+];
 
 /// The flows a Desktop client starts in a run context only.
 const CONTEXT_FLOWS: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
@@ -122,6 +175,7 @@ const VARIANTS: [Variant; 5] = [
         ],
         every_start_in_context: false,
         fixed_answers: true,
+        catalog: LISTED_A,
     },
     // tamma-desktop main at f1ff047 (with #1083, Engine 13 stage prompts):
     // protocol.rs `capabilities_for(V2)` and `HEADER_CLIENT_CAPABILITIES`;
@@ -154,6 +208,7 @@ const VARIANTS: [Variant; 5] = [
         ],
         every_start_in_context: false,
         fixed_answers: true,
+        catalog: LISTED_B,
     },
     // tamma-desktop #1099 at d305c7eb ("every start is v2"): every start,
     // plain ones too, is v2 with a run context and protocol.rs
@@ -190,6 +245,7 @@ const VARIANTS: [Variant; 5] = [
         ],
         every_start_in_context: true,
         fixed_answers: true,
+        catalog: LISTED_B,
     },
     // (d) with the fix #1099 still lacks (its head 5870dbb leaves devruns.rs
     // and requirements.rs as they were): the dev runs and requirements send
@@ -209,6 +265,7 @@ const VARIANTS: [Variant; 5] = [
         own_lists: &[],
         every_start_in_context: true,
         fixed_answers: true,
+        catalog: LISTED_B,
     },
     // Every capability before engine 17.
     Variant {
@@ -234,6 +291,7 @@ const VARIANTS: [Variant; 5] = [
         ],
         every_start_in_context: false,
         fixed_answers: false,
+        catalog: LISTED_C,
     },
 ];
 
@@ -272,18 +330,14 @@ const NEWER: [(&str, u32); 4] = [
     ("sample-repositories", 19),
 ];
 
-/// The coded flows: on every cell, outside the store's catalog.
+/// The coded flows: the cell's own rules, each with a made-up file in the
+/// store (generate.py); every variant's catalog lists them.
 const CODED: [&str; 4] = [
     "desktop-issue-cycle",
     "desktop-coding",
     "desktop-debug",
     "desktop-requirements",
 ];
-
-/// The coded flows the contract store also has a file for
-/// (tests/cell-contract/flows/generate.py): a cell with the store resolves
-/// them from it, and without one refuses their start (503 flow_unavailable).
-const STORE_CODED: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
 
 fn contract_gateway() -> Harness {
     use std::env::var;
@@ -396,8 +450,9 @@ fn write_sorted(v: &Value, out: &mut String) {
 ///
 /// - the value of a key ending in `token`: `<token>` (whether it was there
 ///   is kept, never what it was);
-/// - a clock time in milliseconds (a key ending in `at_ms`, `elapsed_ms`
-///   or `duration_ms`, when not 0: 0 is "no deadline"): `<ms>`;
+/// - a clock time in milliseconds (a key `at_ms`, `elapsed_ms` or
+///   `duration_ms`, or one ending in `_` and one of them, when not 0: 0 is
+///   "no deadline"): `<ms>`;
 /// - `watermark_id`, `directive_hash` and `etag` (per seat): `<key>`;
 /// - `receipt_chain_hash` (a hash of the run's ids and receipts), checked to
 ///   be 64 lowercase hex digits: `<receipt_chain_hash>`;
@@ -406,7 +461,7 @@ fn write_sorted(v: &Value, out: &mut String) {
 /// - in the value of an id key (`id`, `*_id`, `*_ids`), also each `-`/`_`
 ///   separated part that is a random id (scrub_word): `w_<id>`;
 /// - in every string (a `compiled_brief`, a stage prompt's part), the
-///   watermark block (without_watermark).
+///   watermark block (without_watermark); a `compiled_brief` has exactly one.
 fn normalised(body: &Value, tenant: &str) -> Value {
     normalised_in(body, tenant, false)
 }
@@ -427,9 +482,9 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                         } else {
                             json!("<token>")
                         }
-                    } else if (lk.ends_with("at_ms")
-                        || lk.ends_with("elapsed_ms")
-                        || lk.ends_with("duration_ms"))
+                    } else if ["at_ms", "elapsed_ms", "duration_ms"]
+                        .iter()
+                        .any(|c| lk == *c || lk.ends_with(&format!("_{c}")))
                         && v.as_u64().is_some_and(|x| x > 0)
                     {
                         json!("<ms>")
@@ -448,7 +503,16 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                         );
                         json!("<receipt_chain_hash>")
                     } else if HASHED_TEXT.contains(&lk.as_str()) {
-                        hashed(&normalised_in(v, tenant, false))
+                        if lk == "compiled_brief" {
+                            if let Some(brief) = v.as_str() {
+                                assert_eq!(
+                                    without_watermark(brief).1,
+                                    1,
+                                    "a compiled brief without exactly one watermark block"
+                                );
+                            }
+                        }
+                        strings_hashed(&normalised_in(v, tenant, false))
                     } else {
                         normalised_in(v, tenant, id_key(&lk))
                     };
@@ -457,7 +521,7 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                 .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(|x| normalised_in(x, tenant, ids)).collect()),
-        Value::String(s) => json!(scrub(&without_watermark(s), tenant, ids)),
+        Value::String(s) => json!(scrub(&without_watermark(s).0, tenant, ids)),
         other => other.clone(),
     }
 }
@@ -470,48 +534,48 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
 /// stay as they are.
 const HASHED_TEXT: [&str; 2] = ["compiled_brief", "acceptance_checks"];
 
-/// `v` with each string in it replaced by `sha256:<hex>` of its bytes.
-fn hashed(v: &Value) -> Value {
-    match v {
-        Value::String(s) => json!(format!("sha256:{}", digest(s))),
-        Value::Array(a) => Value::Array(a.iter().map(hashed).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), hashed(x))).collect()),
-        other => other.clone(),
-    }
-}
-
-/// The brief with its watermark block (tamma-brain-core `watermark::render`:
-/// the line `## Working agreements`, the blank line after it, and its
-/// bullet lines) replaced by the line `<working agreements>`. The block
-/// ends at its last bullet; everything after it is kept as it is.
-fn without_watermark(brief: &str) -> String {
-    let mut out = String::with_capacity(brief.len());
-    let mut lines = brief.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        let title = line
+/// The text with each watermark block replaced by the line
+/// `<working agreements>`. A block is exactly what tamma-brain-core
+/// `watermark::render` writes for some tag: the line `## Working
+/// agreements`, a blank line, and its eight bullet lines (checked with
+/// `watermark::extract` and `render`). Any other line titled "Working
+/// agreements" (another heading, a block with lines missing, changed or
+/// added) fails the test. Also returns how many blocks it replaced.
+fn without_watermark(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut blocks) = (0, 0);
+    while i < lines.len() {
+        let title = lines[i]
             .trim()
             .trim_start_matches('#')
             .trim()
             .trim_end_matches(':');
-        if title != "Working agreements" {
-            out.push_str(line);
+        if !title.eq_ignore_ascii_case("working agreements") {
+            out.push_str(lines[i]);
+            i += 1;
             continue;
         }
-        out.push_str("<working agreements>");
-        if line.ends_with('\n') {
-            out.push('\n');
-        }
-        if lines.peek().is_some_and(|l| l.trim().is_empty()) {
-            lines.next();
-        }
-        while lines.peek().is_some_and(|l| {
-            let t = l.trim_start();
-            t.starts_with("- ") || t.starts_with("* ")
-        }) {
-            lines.next();
-        }
+        let end = (i + 10).min(lines.len());
+        let block: String = lines[i..end].concat();
+        let tag = watermark::extract(&block).unwrap_or_else(|| {
+            panic!("a Working agreements line that starts no watermark block: {block:?}")
+        });
+        assert_eq!(
+            block,
+            watermark::render(tag),
+            "not the watermark block as render writes it"
+        );
+        let next = lines.get(end).map(|l| l.trim_start());
+        assert!(
+            !next.is_some_and(|l| l.starts_with("- ") || l.starts_with("* ")),
+            "a bullet after the watermark block's eight: {next:?}"
+        );
+        out.push_str("<working agreements>\n");
+        blocks += 1;
+        i = end;
     }
-    out
+    (out, blocks)
 }
 
 /// `s` with the tenant, ISO times and UUIDs replaced, and with `ids` (the
@@ -722,12 +786,17 @@ impl Desktop<'_> {
         r
     }
 
-    /// next-step with no capability header (`Client::post` adds one on start
-    /// only).
+    /// next-step with no capability header, as Desktop sends it (`Client::post`
+    /// adds one on a start only; `Client::next` would repeat a start's sealed
+    /// capabilities, which no variant declares).
     async fn step(&mut self, what: &str, cur: &mut Cursor, receipt: Value) -> (String, Resp) {
         let r = self
             .c
-            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+            .post(
+                "/v1/workflows/next-step",
+                json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                       "stage_id": cur.stage, "receipt": receipt}),
+            )
             .await;
         self.keep(&format!("{what}: next-step at {}", cur.stage), &r);
         let kind = cur.apply(&r);
@@ -1317,6 +1386,16 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
         ">>> Desktop clients: {}: the catalog lists {ids:?}",
         d.v.name
     );
+    // Exactly the variant's listing (the catalog's order), and each id one
+    // the test drives (FLOWS): a newly listed flow cannot go undriven.
+    assert_eq!(ids, d.v.catalog, "{}: {}", d.v.name, shown(&catalog.body));
+    for id in &ids {
+        assert!(
+            FLOWS.contains(&id.as_str()),
+            "{}: {id} is listed and the test does not drive it",
+            d.v.name
+        );
+    }
     for w in FLOWS {
         if let Some((_, since)) = NEWER.iter().find(|(id, _)| *id == w) {
             if engine < *since {
@@ -1389,33 +1468,15 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             );
             continue;
         }
-        if start.status != StatusCode::OK {
-            // A coded flow this client's list does not reach.
-            eprintln!(
-                ">>> Desktop clients: {}: {w} start HTTP {} {}",
-                d.v.name,
-                start.status.as_u16(),
-                start.body["code"]
-            );
-            // desktop-debug and desktop-requirements have a store file and
-            // are driven to their ends: a refusal of either is a failure,
-            // not an answer both gateways may share.
-            assert!(
-                !d.v.every_start_in_context,
-                "{}: {w} is listed but its start in a run context is HTTP {}: {}",
-                d.v.name,
-                start.status.as_u16(),
-                shown(&start.body)
-            );
-            assert!(
-                CODED.contains(&w) && !STORE_CODED.contains(&w),
-                "{}: {w} is listed but its start is HTTP {}: {}",
-                d.v.name,
-                start.status.as_u16(),
-                shown(&start.body)
-            );
-            continue;
-        }
+        // Every listed flow starts, in every variant.
+        assert_eq!(
+            start.status,
+            StatusCode::OK,
+            "{}: {w} is listed but its start is HTTP {}: {}",
+            d.v.name,
+            start.status.as_u16(),
+            shown(&start.body)
+        );
         match w {
             "desktop-issue-cycle" => {
                 desktop_cycle(d, &start).await;
@@ -1446,15 +1507,9 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             "desktop-coding" => desktop_coding(d, &start).await,
             "desktop-debug" => desktop_debug(d, &start).await,
             "desktop-requirements" => desktop_requirements(d, &start).await,
-            // Started and taken back: the test does not know their receipts.
-            // A client that declares only these seven is listed none of them
-            // (ship-release needs data_calls and release_publish).
-            _ => {
-                assert!(
-                    !d.v.every_start_in_context,
-                    "{}: {w} is listed, and the test cannot drive it to its end",
-                    d.v.name
-                );
+            // Started and taken back: the test does not know its receipts.
+            // Only (c) lists it (it needs data_calls and release_publish).
+            "ship-release" => {
                 d.active(w).await;
                 let r = d.cancel(w, &start.body["run_token"]).await;
                 ok(w, &r);
@@ -1464,6 +1519,7 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
                 );
                 continue;
             }
+            other => panic!("{}: {other} is listed and has no driver", d.v.name),
         }
         eprintln!(">>> Desktop clients: {}: {w} driven to its end", d.v.name);
     }
@@ -1475,9 +1531,9 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
 async fn real_cell_desktop_clients() {
     let tenant = std::env::var("CELL_CONTRACT_TENANT").unwrap_or_else(|_| "desktop-clients".into());
     let engine: u32 = std::env::var("CELL_CONTRACT_CELL_ENGINE")
-        .ok()
-        .and_then(|e| e.parse().ok())
-        .unwrap_or(0);
+        .expect("CELL_CONTRACT_CELL_ENGINE (run.sh sets it)")
+        .parse()
+        .expect("CELL_CONTRACT_CELL_ENGINE is a number");
     let h = contract_gateway();
     let mut all = String::new();
     for (n, v) in VARIANTS.iter().enumerate() {
@@ -1510,7 +1566,10 @@ fn a_receipt_chain_hash_that_is_not_64_hex_digits_fails() {
 
 #[test]
 fn the_compiled_text_is_kept_as_its_hash() {
-    let brief = "# Debug: intake\n\nUse the made-up `some-prompt` prompt.\n\n## Working agreements\n\n- seat one\n\nAfter.";
+    let brief = format!(
+        "# Debug: intake\n\nUse the made-up `some-prompt` prompt.\n\n{}\nAfter.",
+        watermark::render(0x1234_5678)
+    );
     let body = json!({"directive": {"compiled_brief": brief,
         "acceptance_checks": ["one check", "two checks"],
         "prompt": {"parts": [{"text": "a made-up prompt"}]}}});
@@ -1530,7 +1589,10 @@ fn the_compiled_text_is_kept_as_its_hash() {
     );
     assert_eq!(d["prompt"]["parts"][0]["text"], "a made-up prompt");
     // Another seat's watermark gives the same hash.
-    let other = json!({"directive": {"compiled_brief": brief.replace("seat one", "seat two")}});
+    let other = json!({"directive": {"compiled_brief": brief.replace(
+        &watermark::render(0x1234_5678),
+        &watermark::render(0x8765_4321),
+    )}});
     assert_eq!(
         normalised(&other, "tenant-x")["directive"]["compiled_brief"],
         json!(want)
@@ -1548,7 +1610,7 @@ fn normalising_keeps_what_the_answer_says() {
         "wait_id": "w_9f86d081884c7d659a2feaa0c55ad015",
         "tenant": "dc-head",
         "stage_id": "open_pull_request",
-        "brief": "Do it.\nWorking agreements:\n- one\n- two\nDone when: x",
+        "brief": format!("Do it.\n{}Done when: x", watermark::render(7)),
     });
     let n = normalised(&body, "dc-head");
     assert_eq!(n["run_token"], "<token>");
@@ -1567,30 +1629,64 @@ fn normalising_keeps_what_the_answer_says() {
 }
 
 /// The watermark block as the gateway renders it, with text on both sides:
-/// only the heading, its blank line and its bullets go.
+/// only the block goes.
 #[test]
 fn the_watermark_block_alone_is_replaced() {
-    let block = "## Working agreements\n\n- **Scope**: Keep to the task.\n\
-                 * __Tests__: Run them.\n- **Logs**: No secrets.\n";
+    let block = watermark::render(0xA5A5_5A5A);
     let brief = format!(
         "# Work order\n\nDo it.\n\n{block}\nDone when: the note names it.\n- a later bullet\n"
     );
     assert_eq!(
         without_watermark(&brief),
-        "# Work order\n\nDo it.\n\n<working agreements>\n\nDone when: the note names it.\n- a later bullet\n"
+        (
+            "# Work order\n\nDo it.\n\n<working agreements>\n\nDone when: the note names it.\n- a later bullet\n"
+                .to_string(),
+            1
+        )
     );
     // Text right after the last bullet, and a block at the very end.
     assert_eq!(
-        without_watermark("Do it.\n## Working agreements\n\n- **A**: b\nDone when: x"),
+        without_watermark(&format!("Do it.\n{block}Done when: x")).0,
         "Do it.\n<working agreements>\nDone when: x"
     );
     assert_eq!(
-        without_watermark("Do it.\n\n## Working agreements\n\n- **A**: b\n"),
+        without_watermark(&format!("Do it.\n\n{block}")).0,
         "Do it.\n\n<working agreements>\n"
     );
-    // A brief without the block is kept as it is, its own bullets too.
+    // A text without the block is kept as it is, its own bullets and a
+    // sentence about working agreements too.
     let plain = "Do it.\n- one\n- two\nWorking agreements are below.\n";
-    assert_eq!(without_watermark(plain), plain);
+    assert_eq!(without_watermark(plain), (plain.to_string(), 0));
+}
+
+/// A block of any other shape than render's fails the test.
+#[test]
+fn a_watermark_block_of_another_shape_fails() {
+    let block = watermark::render(0xA5A5_5A5A);
+    let mut lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let fails = |text: String| std::panic::catch_unwind(|| without_watermark(&text)).is_err();
+    // A bullet missing.
+    let short: String = lines[..9].concat();
+    assert!(fails(format!("Do it.\n{short}Done.")));
+    // A bullet added after the eight.
+    assert!(fails(format!("Do it.\n{block}- **Extra**: one more.\n")));
+    // No blank line after the heading.
+    let tight: String = [&lines[..1], &lines[2..]].concat().concat();
+    assert!(fails(format!("Do it.\n{tight}")));
+    // A changed bullet.
+    lines[2] = "- **Scope**: anything at all.\n";
+    assert!(fails(format!("Do it.\n{}", lines.concat())));
+    // A stray heading with no block.
+    assert!(fails(
+        "Do it.\n## Working agreements\n\nNothing here.\n".to_string()
+    ));
+    assert!(fails("Do it.\nWorking agreements:\n- one\n".to_string()));
+}
+
+#[test]
+#[should_panic(expected = "a compiled brief without exactly one watermark block")]
+fn a_compiled_brief_without_the_block_fails() {
+    normalised(&json!({"compiled_brief": "Do it."}), "");
 }
 
 /// Each rule replaces exactly its value, with the text on both sides kept.
@@ -1678,7 +1774,7 @@ fn each_placeholder_replaces_only_its_value() {
     let n = normalised(
         &json!({"prompt": {"parts": [
             {"text": "Probe it.\nKeep the note short."},
-            {"text": "Done when the note names it.\n## Working agreements\n\n- __Scope__: Stay in scope.\n* **Tests**: Run them.\nAfter."}
+            {"text": format!("Done when the note names it.\n{}After.", watermark::render(42))}
         ]}}),
         t,
     );
