@@ -233,19 +233,23 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 2b7ab19 (engine 19, #854: the call local_flow.run of the
-          # client's shared flow run.worktrees.prepare, for clients that declare
-          # local_flows; with engine 18, #853: merge_pull_request, forge.pr.checks.wait
-          # and preview.teardown, for clients that declare pr_delivery or
-          # preview_teardown; engine 17, #849: a stage that says read_only, for clients
-          # that declare read_only_steps; and #848: in a flow with routes, an unrouted
-          # needs_approval or blocked waits with no deadline). The Tamma pin is `ref`
-          # alone: run.sh and the test read the engine and every feature from that
-          # commit's source (the name and this comment are labels). Built here with
-          # the test store build arg, so run.sh signs a flow store (flows and prompts)
-          # of its own per run.
-          - name: engine 19, 2b7ab19
-            ref: 2b7ab196b0f9f9eac58674c3bec5cbace2354e0a
+          # The next cell: Tamma f7aced72 (engine 20: #862, what Tamma assumed in the coded
+          # Desktop flows, beside the person's answers; #867, for a client that declares
+          # marked_answers, an automatic answer only to an option the wait marks for the
+          # Orchestrator; #869, a run whose stored events cannot be read answered as an
+          # incomplete history, and a step output's repair_turns; with engine 19, #854:
+          # the call local_flow.run of the client's shared flow run.worktrees.prepare, for
+          # clients that declare local_flows; engine 18, #853: merge_pull_request,
+          # forge.pr.checks.wait and preview.teardown, for clients that declare
+          # pr_delivery or preview_teardown; engine 17, #849: a stage that says
+          # read_only, for clients that declare read_only_steps; and #848: in a flow
+          # with routes, an unrouted needs_approval or blocked waits with no deadline).
+          # The Tamma pin is `ref` alone: run.sh and the test read the engine and every
+          # feature from that commit's source (the name and this comment are labels).
+          # Built here with the test store build arg, so run.sh signs a flow store
+          # (flows and prompts) of its own per run.
+          - name: engine 20, f7aced72
+            ref: f7aced72938783ac2b9826079d9153ef82cc7425
             # S1 upgrade check: from the cells in production (bb8d481, below).
             upgrade_from: bb8d481e5946790b64e170b0e479a75145fe9fc2
             # Rollback check: back to the cells in production on these databases,
@@ -268,14 +272,20 @@ jobs:
             pr_delivery: "1"
             preview_teardown: "1"
             local_flows: "1"
+            assumptions: "1"
+            marked_answers: "1"
+            history_incomplete: "1"
+            repair_turns: "1"
             # The cases that need the gateway to take read_only_steps, pr_delivery,
             # preview_teardown and local_flows from the header (the catalog with
             # them, and a step's read_only): the gateway takes them (#119), so
-            # they must run and pass.
+            # they must run and pass. marked_answers too: the gateway forwards it
+            # from the header since #127.
             gateway_read_only_steps: "1"
             gateway_pr_delivery: "1"
             gateway_preview_teardown: "1"
             gateway_local_flows: "1"
+            gateway_marked_answers: "1"
           # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bb8d481 on all
           # four cells (Tamma #846, engine 16). Built here from the same commit, with
           # the test store build arg as above: production's image trusts
@@ -321,10 +331,15 @@ jobs:
           REQUIRE_PR_DELIVERY: ${{ matrix.cell.pr_delivery }}
           REQUIRE_PREVIEW_TEARDOWN: ${{ matrix.cell.preview_teardown }}
           REQUIRE_LOCAL_FLOWS: ${{ matrix.cell.local_flows }}
+          REQUIRE_ASSUMPTIONS: ${{ matrix.cell.assumptions }}
+          REQUIRE_MARKED_ANSWERS: ${{ matrix.cell.marked_answers }}
+          REQUIRE_HISTORY_INCOMPLETE: ${{ matrix.cell.history_incomplete }}
+          REQUIRE_REPAIR_TURNS: ${{ matrix.cell.repair_turns }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}
           REQUIRE_GATEWAY_LOCAL_FLOWS: ${{ matrix.cell.gateway_local_flows }}
+          REQUIRE_GATEWAY_MARKED_ANSWERS: ${{ matrix.cell.gateway_marked_answers }}
         run: tests/cell-contract/run.sh
       # The Desktop clients transcripts (made-up flows only): a new cell build's
       # fixed answers are checked in from here.

@@ -1752,7 +1752,9 @@ async fn real_cell_contract() {
         // A matrix entry that requires a feature (REQUIRE_FILE_POOLS,
         // REQUIRE_DATA_CALLS, REQUIRE_RELEASE_PUBLISH, REQUIRE_READ_ONLY_STEPS,
         // REQUIRE_PR_DELIVERY, REQUIRE_PREVIEW_TEARDOWN, REQUIRE_LOCAL_FLOWS,
-        // REQUIRE_OPEN_APPROVAL_WAITS) fails here when run.sh did not find it,
+        // REQUIRE_OPEN_APPROVAL_WAITS, and engine 20's REQUIRE_ASSUMPTIONS,
+        // REQUIRE_MARKED_ANSWERS, REQUIRE_HISTORY_INCOMPLETE and
+        // REQUIRE_REPAIR_TURNS) fails here when run.sh did not find it,
         // instead of skipping its cases (run.sh fails first; this is the
         // second lock).
         for (feature, found) in [
@@ -1764,6 +1766,10 @@ async fn real_cell_contract() {
             ("PREVIEW_TEARDOWN", preview_teardown()),
             ("LOCAL_FLOWS", local_flows()),
             ("OPEN_APPROVAL_WAITS", open_approval_waits()),
+            ("ASSUMPTIONS", assumptions_found()),
+            ("MARKED_ANSWERS", marked_answers_found()),
+            ("HISTORY_INCOMPLETE", history_incomplete_found()),
+            ("REPAIR_TURNS", repair_turns_found()),
         ] {
             let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
             assert!(
@@ -1832,6 +1838,42 @@ async fn real_cell_contract() {
                 .client_on("contract", "local-flow-seat", CellPool::Desktop)
                 .await;
             local_flow_cases(&seat, gateway).await;
+        }
+        // Engine 20 (Tamma #862, #867, #869): what Tamma assumed, the
+        // answers only the person gives, a history that cannot be read
+        // whole, and a step's repair turns. Each on a seat of its own.
+        if assumptions_found() {
+            let seat = h
+                .client_on("contract", "assumption-seat", CellPool::Desktop)
+                .await;
+            assumption_cases(&seat).await;
+        }
+        if marked_answers_found() {
+            let gateway = gateway_check("Marked answer check", "MARKED_ANSWERS", MARKED_ANSWERS);
+            if gateway {
+                let seat = h
+                    .client_on("contract", "marked-answer-seat", CellPool::Desktop)
+                    .await;
+                marked_answer_cases(&seat).await;
+            } else {
+                step_cases_not_checked(
+                    "Marked answer check",
+                    "desktop-requirements",
+                    MARKED_ANSWERS,
+                );
+            }
+        }
+        if history_incomplete_found() {
+            let seat = h
+                .client_on("contract", "history-seat", CellPool::Desktop)
+                .await;
+            history_incomplete_case(&seat).await;
+        }
+        if repair_turns_found() {
+            let seat = h
+                .client_on("contract", "repair-seat", CellPool::Desktop)
+                .await;
+            repair_turn_case(&seat).await;
         }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
@@ -4074,12 +4116,18 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 }
 
 /// Says that the run cases of `flow`, started with `capability`, did not
-/// run: this gateway does not take the capability (one before #119, the
-/// gateway change for engines 17 to 19). With REQUIRE_GATEWAY_<feature>=1,
-/// as CI sets it, gateway_check fails instead.
+/// run: this gateway does not take the capability (one before the gateway
+/// PR that added it: #119 for engines 17 to 19, #127 for engine 20's
+/// `marked_answers`). With REQUIRE_GATEWAY_<feature>=1, as CI sets it,
+/// gateway_check fails instead.
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
+    let pr = if capability == MARKED_ANSWERS {
+        "#127, the gateway PR for engine 20"
+    } else {
+        "#119, the gateway PR for engines 17 to 19"
+    };
     eprintln!(
-        ">>> {check}: the runs of {flow} with {capability} NOT CHECKED: this gateway does not take {capability} (the gateway PR for engines 17 to 19)"
+        ">>> {check}: the runs of {flow} with {capability} NOT CHECKED: this gateway does not take {capability} ({pr})"
     );
 }
 
@@ -4694,6 +4742,479 @@ async fn local_flow_cases(c: &Client<'_>, gateway: bool) {
         "{}",
         shown(&cancelled.body)
     );
+}
+
+/// Tamma engine 20 (#867): the capability of a client whose Orchestrator
+/// answers only options a wait marks `orchestrator: true`, in the coded
+/// Desktop flows too.
+const MARKED_ANSWERS: &str = "marked_answers";
+/// The made-up engine 20 flow whose step's `output` has `repair_turns`.
+const REPAIR_FLOW: &str = "hosted-summary";
+/// Where a cell keeps a run's events (Tamma `DesktopStepMailbox.EventsProperty`).
+const EVENTS_PROPERTY: &str = "Tamma:BrainCell:Events";
+
+/// Cells that carry what Tamma assumed in the coded Desktop flows (Tamma
+/// #862, engine 20): run.sh reads it from their source.
+fn assumptions_found() -> bool {
+    std::env::var("CELL_CONTRACT_ASSUMPTIONS").is_ok_and(|v| v == "1")
+}
+
+/// Cells that keep an automatic answer to the options marked for the
+/// Orchestrator (Tamma #867, engine 20): run.sh reads it from their source.
+fn marked_answers_found() -> bool {
+    std::env::var("CELL_CONTRACT_MARKED_ANSWERS").is_ok_and(|v| v == "1")
+}
+
+/// Cells that answer a run whose stored events cannot be read with
+/// `history_incomplete` (Tamma #869, engine 20): run.sh reads it from their
+/// source.
+fn history_incomplete_found() -> bool {
+    std::env::var("CELL_CONTRACT_HISTORY_INCOMPLETE").is_ok_and(|v| v == "1")
+}
+
+/// Cells with a step `output`'s `repair_turns` (Tamma #869, engine 20):
+/// run.sh reads it from their source.
+fn repair_turns_found() -> bool {
+    std::env::var("CELL_CONTRACT_REPAIR_TURNS").is_ok_and(|v| v == "1")
+}
+
+/// One query in the Desktop pool's database (the compose project run.sh
+/// started), its rows unaligned, one per line, without the command tag.
+fn desktop_db(sql: &str) -> String {
+    let files = std::env::var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
+    let out = compose(&files)
+        .args([
+            "exec",
+            "-T",
+            "elsa-desktop-db",
+            "psql",
+            "-U",
+            "elsa",
+            "-d",
+            "elsa",
+            "-qtA",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            sql,
+        ])
+        .output()
+        .expect("docker compose exec elsa-desktop-db psql");
+    assert!(
+        out.status.success(),
+        "psql failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("psql output")
+}
+
+/// The cell instance of a run, from its token.
+fn elsa_instance_of(c: &Client<'_>, token: &Value) -> String {
+    let claims =
+        c.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(token.as_str().expect("token"))
+            .expect("token");
+    claims.cell.expect("a cell run").elsa_instance_id
+}
+
+/// The run's events, as `/v1/workflows/events` answers them.
+async fn run_events(c: &Client<'_>, check: &str, token: &Value) -> Value {
+    let ev = c
+        .post("/v1/workflows/events", json!({"run_token": token}))
+        .await;
+    assert_eq!(ev.status, StatusCode::OK, "{check}: {}", shown(&ev.body));
+    ev.body
+}
+
+/// Replaces the stored event list of the run of `token` in the Desktop
+/// pool's database by text that is no list, in exactly that run's instance.
+fn garble_events(c: &Client<'_>, check: &str, token: &Value) {
+    let instance = elsa_instance_of(c, token);
+    let schema = desktop_db(
+        "SELECT table_schema FROM information_schema.tables WHERE table_name = 'WorkflowInstances' \
+         ORDER BY table_schema LIMIT 1",
+    );
+    let schema = schema.trim();
+    assert!(!schema.is_empty(), "{check}: no WorkflowInstances table");
+    let table = format!("\"{schema}\".\"WorkflowInstances\"");
+    let key = format!("\"{EVENTS_PROPERTY}\":\"");
+    // The property's JSON string, whatever it holds, becomes `not json`.
+    let updated = desktop_db(&format!(
+        "UPDATE {table} SET \"Data\" = regexp_replace(\"Data\", '\"{EVENTS_PROPERTY}\":\"(\\\\.|[^\"\\\\])*\"', \
+         '\"{EVENTS_PROPERTY}\":\"not json\"') WHERE \"Id\" = '{instance}' AND strpos(\"Data\", '{key}') > 0 \
+         RETURNING \"Id\""
+    ));
+    // The returned ids only (`-q` leaves out the command tag `UPDATE n`).
+    let rows = updated.lines().filter(|l| l.trim() == instance).count();
+    eprintln!(">>> {check}: the stored event list replaced in {rows} instance");
+    if rows != 1 {
+        let shape = desktop_db(&format!(
+            "SELECT strpos(\"Data\", '{EVENTS_PROPERTY}'), length(\"Data\") FROM {table} WHERE \"Id\" = '{instance}'"
+        ));
+        panic!("{check}: the run's stored events are not a JSON string in \"Data\" (position, length: {shape})");
+    }
+}
+
+/// Engine 20 (Tamma #869), as Tamma's BrainCellRunLoadTests: a run whose
+/// stored event list cannot be read. The list is replaced in the Desktop
+/// pool's database by text that is no list (the run is a made-up
+/// `hold-notes` run). Then `/v1/workflows/events` is `200` with no events
+/// and `history_incomplete: true`, not an error; the run itself goes on;
+/// and from its next event on the cell keeps a new list, which starts with
+/// `run.history_incomplete`, and the answer still says the history is not
+/// whole. Before that, a run's answer has no `history_incomplete`.
+async fn history_incomplete_case(c: &Client<'_>) {
+    const CHECK: &str = "History check";
+    const FLOW: &str = "hold-notes";
+    let start = c
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": FLOW, "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut cur = Cursor::from_start(&start);
+    let whole = run_events(c, CHECK, &cur.run_token).await;
+    let before = whole["events"].as_array().expect("events").len();
+    eprintln!(
+        ">>> {CHECK}: {FLOW} at {}: {before} events, history_incomplete {}",
+        cur.stage, whole["history_incomplete"]
+    );
+    assert!(before > 0, "{}", shown(&whole));
+    assert!(
+        whole.get("history_incomplete").is_none(),
+        "{}",
+        shown(&whole)
+    );
+
+    garble_events(c, CHECK, &cur.run_token);
+
+    let unreadable = run_events(c, CHECK, &cur.run_token).await;
+    eprintln!(
+        ">>> {CHECK}: unreadable list: {} events, history_incomplete {}",
+        unreadable["events"].as_array().map_or(0, Vec::len),
+        unreadable["history_incomplete"]
+    );
+    assert_eq!(unreadable["events"], json!([]), "{}", shown(&unreadable));
+    assert_eq!(
+        unreadable["history_incomplete"],
+        true,
+        "{}",
+        shown(&unreadable)
+    );
+
+    let (kind, next) = cur
+        .step(c, as_role(receipt(&[]), &start.body["directive"]))
+        .await;
+    assert_eq!(kind, "execute", "the run goes on: {}", shown(&next.body));
+    let after = run_events(c, CHECK, &cur.run_token).await;
+    let kinds: Vec<&str> = after["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|e| e["kind"].as_str().expect("kind"))
+        .collect();
+    eprintln!(
+        ">>> {CHECK}: after the next step: {kinds:?}, history_incomplete {}",
+        after["history_incomplete"]
+    );
+    assert_eq!(after["history_incomplete"], true, "{}", shown(&after));
+    assert_eq!(
+        kinds.first(),
+        Some(&"run.history_incomplete"),
+        "{}",
+        shown(&after)
+    );
+    assert!(kinds.len() > 1, "{}", shown(&after));
+    let cancelled = cancel(c, &cur.run_token).await;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::OK,
+        "{}",
+        shown(&cancelled.body)
+    );
+}
+
+/// Two made-up assumptions, one that keeps what the project has and one
+/// that changes it.
+fn made_up_assumptions() -> Value {
+    json!([
+        {"description": "Made-up check: the sample note keeps its sample heading.",
+         "about": "sample heading", "chose": "keep", "keeps_existing": true},
+        {"description": "Made-up check: the sample list is sorted by its sample name.",
+         "about": "sample order", "chose": "by name", "keeps_existing": false,
+         "changes": "the sample list's order"}
+    ])
+}
+
+/// What each of `list`'s assumptions says and whether it keeps what exists.
+fn said(list: &Value) -> Vec<(Value, Value)> {
+    list.as_array()
+        .unwrap_or_else(|| panic!("no assumptions: {list}"))
+        .iter()
+        .map(|a| (a["description"].clone(), a["keeps_existing"].clone()))
+        .collect()
+}
+
+/// A made-up `desktop-requirements` run in a run context, through a client
+/// declaring `capabilities` in the header, to its approval: assess
+/// (`proceed`), then a `write` that reports `assumptions` when given.
+/// Returns the run and the wait.
+async fn requirements_to_approval(
+    c: &Client<'_>,
+    check: &str,
+    capabilities: &str,
+    assumptions: Option<Value>,
+) -> (Cursor, Value) {
+    let start = c
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-requirements", "issue": issue(), "protocol_version": "v2",
+                   "run_context": {"device_id": "dev-1", "thread_id": "engine-20-thread", "origin": "chat"}}),
+            &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, capabilities)],
+        )
+        .await;
+    assert_eq!(
+        start.status,
+        StatusCode::OK,
+        "{check}: {}",
+        shown(&start.body)
+    );
+    let mut cur = Cursor::from_start(&start);
+    assert_eq!(cur.stage, "assess", "{check}: {}", shown(&start.body));
+    let assessed = json!({"status": "succeeded", "documents": [],
+                          "requirements": {"verdict": "proceed", "cause_unknown": false}});
+    let (kind, r) = cur.step(c, assessed).await;
+    assert_eq!(kind, "execute", "{check}: {}", shown(&r.body));
+    assert_eq!(cur.stage, "write", "{check}");
+    let mut written = json!({"status": "succeeded", "documents": [
+        {"kind": "plan", "sha256": digest("plan"), "byte_len": 10, "summary": "plan done"}]});
+    if let Some(a) = assumptions {
+        written["assumptions"] = a;
+    }
+    let (kind, wait) = cur.step(c, written).await;
+    assert_eq!(kind, "await_human", "{check}: {}", shown(&wait.body));
+    let body = wait.body["decision"]["body"].clone();
+    assert_eq!(
+        body["stage_id"],
+        "approve",
+        "{check}: {}",
+        shown(&wait.body)
+    );
+    eprintln!(
+        ">>> {check}: the approval ({}): options {}, assumptions {}",
+        body["reason_code"],
+        shown(&body["options"]),
+        body.get("assumptions")
+            .map_or(0, |a| a.as_array().map_or(0, Vec::len))
+    );
+    (cur, body)
+}
+
+/// `choice` on the wait, answered by `by` (left out when `None`).
+async fn answer_wait(
+    c: &Client<'_>,
+    cur: &Cursor,
+    wait: &Value,
+    choice: &str,
+    by: Option<&str>,
+    request_id: &str,
+) -> Resp {
+    let mut body = json!({"run_token": cur.run_token, "wait_id": wait["wait_id"],
+                          "choice": choice, "client_request_id": request_id});
+    if let Some(by) = by {
+        body["answered_by"] = json!(by);
+    }
+    c.post_run("/v1/workflows/respond", body).await
+}
+
+/// The option `id` of a wait.
+fn option_of<'a>(wait: &'a Value, id: &str) -> &'a Value {
+    wait["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .find(|o| o["id"] == id)
+        .unwrap_or_else(|| panic!("no option {id}: {}", shown(wait)))
+}
+
+/// Engine 20 (Tamma #862): what Tamma assumed where nobody stated a
+/// preference, in a made-up `desktop-requirements` run of a client without
+/// `marked_answers`: the `write` step's `assumptions` reach the approval's
+/// wait beside the person's answers, and the completed run hands them on
+/// (`complete`'s `assumptions`, for the next flow). Without
+/// `marked_answers` the coded wait marks no option for the Orchestrator.
+async fn assumption_cases(c: &Client<'_>) {
+    const CHECK: &str = "Assumption check";
+    let sent = made_up_assumptions();
+    let (cur, wait) = requirements_to_approval(
+        c,
+        CHECK,
+        "optional_max_turns,reads_stages",
+        Some(sent.clone()),
+    )
+    .await;
+    assert_eq!(said(&wait["assumptions"]), said(&sent), "{}", shown(&wait));
+    for option in wait["options"].as_array().expect("options") {
+        assert!(option.get("orchestrator").is_none(), "{}", shown(&wait));
+    }
+    let done = answer_wait(c, &cur, &wait, "approve", Some("user"), "assumed-approve").await;
+    assert_eq!(done.status, StatusCode::OK, "{}", shown(&done.body));
+    let body = &done.body["decision"]["body"];
+    eprintln!(
+        ">>> {CHECK}: approved: {}, next {}, assumptions {}",
+        done.body["decision"]["kind"],
+        body["next_workflow_id"],
+        body.get("assumptions")
+            .map_or(0, |a| a.as_array().map_or(0, Vec::len))
+    );
+    assert_eq!(
+        done.body["decision"]["kind"],
+        "complete",
+        "{}",
+        shown(&done.body)
+    );
+    assert_eq!(
+        said(&body["assumptions"]),
+        said(&sent),
+        "{}",
+        shown(&done.body)
+    );
+}
+
+/// Engine 20 (Tamma #867), on made-up `desktop-requirements` runs of a
+/// client that declares `marked_answers` in the header: the approval marks
+/// `approve` for the Orchestrator when nothing assumed changes what exists,
+/// and an automatic `approve` then completes the run; with an assumption
+/// that changes what exists it is the person's: an automatic answer, and one
+/// that does not say who answered, are the cell's `400
+/// approval_requires_user` (the run stays at the wait), and the person's
+/// completes it. `abort` is never the Orchestrator's.
+async fn marked_answer_cases(c: &Client<'_>) {
+    const CHECK: &str = "Marked answer check";
+    const CAPS: &str = "optional_max_turns,reads_stages,marked_answers";
+    let (cur, wait) = requirements_to_approval(c, CHECK, CAPS, None).await;
+    assert_eq!(
+        option_of(&wait, "approve")["orchestrator"],
+        true,
+        "{}",
+        shown(&wait)
+    );
+    if let Some(abort) = wait["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .find(|o| o["id"] == "abort")
+    {
+        assert!(abort.get("orchestrator").is_none(), "{}", shown(&wait));
+    }
+    let done = answer_wait(
+        c,
+        &cur,
+        &wait,
+        "approve",
+        Some("auto"),
+        "marked-approve-auto",
+    )
+    .await;
+    eprintln!(
+        ">>> {CHECK}: auto on the marked approve: HTTP {} {}",
+        done.status.as_u16(),
+        done.body["decision"]["kind"]
+    );
+    assert_eq!(done.status, StatusCode::OK, "{}", shown(&done.body));
+    assert_eq!(
+        done.body["decision"]["kind"],
+        "complete",
+        "{}",
+        shown(&done.body)
+    );
+
+    let (cur, wait) = requirements_to_approval(c, CHECK, CAPS, Some(made_up_assumptions())).await;
+    assert!(
+        option_of(&wait, "approve").get("orchestrator").is_none(),
+        "{}",
+        shown(&wait)
+    );
+    let wait_id = wait["wait_id"].as_str().expect("wait id");
+    auto_refused(
+        c,
+        "desktop-requirements",
+        &cur,
+        wait_id,
+        "approve",
+        "unmarked-approve-auto",
+    )
+    .await;
+    let unsaid = answer_wait(c, &cur, &wait, "approve", None, "unmarked-approve-unsaid").await;
+    eprintln!(
+        ">>> {CHECK}: no answered_by on approve: HTTP {} {}",
+        unsaid.status.as_u16(),
+        unsaid.body["message"]
+    );
+    assert_eq!(
+        unsaid.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        shown(&unsaid.body)
+    );
+    assert_eq!(
+        unsaid.body["message"],
+        "bad request: approval_requires_user",
+        "{}",
+        shown(&unsaid.body)
+    );
+    let run = active_run_of(c, "desktop-requirements").await;
+    assert_eq!(run["wait"]["wait_id"], wait_id, "{}", shown(&run));
+    let done = answer_wait(
+        c,
+        &cur,
+        &wait,
+        "approve",
+        Some("user"),
+        "unmarked-approve-user",
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", shown(&done.body));
+    assert_eq!(
+        done.body["decision"]["kind"],
+        "complete",
+        "{}",
+        shown(&done.body)
+    );
+}
+
+/// Engine 20 (Tamma #869): the made-up SaaS flow `hosted-summary`, whose
+/// step's `output` says how often the client may ask the model to correct
+/// it (`repair_turns: 2`). No capability gates it. The step reaches the
+/// client with the file's `output` exactly, `repair_turns` in it, and the
+/// run completes on the receipt.
+async fn repair_turn_case(c: &Client<'_>) {
+    const CHECK: &str = "Repair turn check";
+    let stage = store_spec(REPAIR_FLOW)["stages"][0].clone();
+    assert_eq!(
+        stage["output"]["repair_turns"], 2,
+        "{REPAIR_FLOW}: the file's"
+    );
+    let saas = on_pool(c, "saas");
+    let start = saas
+        .post(
+            "/v1/workflows/start",
+            json!({"workflow_id": REPAIR_FLOW, "issue": issue(), "protocol_version": "v2"}),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let directive = &start.body["directive"];
+    eprintln!(
+        ">>> {CHECK}: the {} step's output {}",
+        directive["stage_id"], directive["output"]
+    );
+    assert_eq!(directive["output"], stage["output"], "{}", shown(directive));
+    let mut cur = Cursor::from_start(&start);
+    let (kind, done) = cur.step(&saas, as_role(receipt(&[]), directive)).await;
+    assert_eq!(kind, "complete", "{}", shown(&done.body));
 }
 
 /// Tamma #848 on every cell under test, as Tamma's BrainCellOpenWaitTests
@@ -5950,6 +6471,32 @@ fn release_done() -> Value {
     done
 }
 
+/// The engine the store's `hosted-summary` needs.
+const REPAIR_ENGINE: u32 = 20;
+
+/// The ids of a wait's options marked `orchestrator: true`.
+fn marked_options(wait: &Value) -> Vec<String> {
+    wait["options"]
+        .as_array()
+        .map(|o| {
+            o.iter()
+                .filter(|o| o["orchestrator"] == true)
+                .map(|o| o["id"].as_str().expect("option id").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The kinds of an events answer's events, in order.
+fn event_kinds(events: &Value) -> Vec<String> {
+    events["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events: {}", shown(events)))
+        .iter()
+        .map(|e| e["kind"].as_str().expect("kind").to_string())
+        .collect()
+}
+
 /// The way back (run.sh, after real_cell_contract passed): the cells in
 /// production (ROLLBACK image) start on the databases the new cells have used,
 /// with the run's flow store when they read one (CELL_CONTRACT_ROLLBACK_STORE=1),
@@ -5966,8 +6513,14 @@ fn release_done() -> Value {
 /// also a run of the store's engine-18 `merge-when-green`, left at its wait
 /// for the checks, the same way again, and on cells with the shared flow call
 /// (CELL_CONTRACT_LOCAL_FLOWS=1) a run of the engine-19 `sample-repositories`
-/// whose child is left at its `local_flow.run`. The new cells then take every run that
-/// is still open on again, to its next step or its end.
+/// whose child is left at its `local_flow.run`. On engine 20 cells, for rollback
+/// cells before it: a `desktop-requirements` run with `marked_answers` and
+/// assumptions, left at its approval, whose marks the rollback cells drop and
+/// whose person's answer they take; a `hold-notes` run that went on after its
+/// event list was made unreadable, whose new list they read, and one whose
+/// list is still unreadable, which they answer `502`; and a run of the
+/// engine-20 `hosted-summary`, which they refuse as above. The new cells then
+/// take every run that is still open on again, to its next step or its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -6131,6 +6684,93 @@ async fn real_cell_rollback() {
             child.stage, child.step_seq
         );
         local_run = Some((root, child));
+    }
+
+    // 1g. On the new cells, engine 20 (Tamma #862, #867, #869), for rollback
+    //     cells before it: (a) a `desktop-requirements` run of a client
+    //     declaring marked_answers, with assumptions, left at its approval;
+    //     (b) a `hold-notes` run whose event list was made unreadable and
+    //     that went on one step (its new list starts with
+    //     `run.history_incomplete`), and (b') and (b'') two whose lists are
+    //     still unreadable: (b') is only read on the rollback cells, (b'')
+    //     is stepped there; (c) a run of the store's engine-20
+    //     `hosted-summary`, left at its step.
+    let before_20 = rollback_engine < REPAIR_ENGINE;
+    let mut marked_run = None;
+    if before_20 && marked_answers_found() && assumptions_found() {
+        if gateway_check(RB, "MARKED_ANSWERS", MARKED_ANSWERS) {
+            let (cur, wait) = requirements_to_approval(
+                &c,
+                RB,
+                "optional_max_turns,reads_stages,marked_answers",
+                Some(made_up_assumptions()),
+            )
+            .await;
+            assert_eq!(said(&wait["assumptions"]), said(&made_up_assumptions()));
+            let marked = marked_options(&wait);
+            eprintln!(
+                ">>> {RB}: (a) left at its approval, marked for the Orchestrator: {marked:?}"
+            );
+            assert!(!marked.is_empty(), "{}", shown(&wait));
+            assert!(!marked.contains(&"approve".to_string()), "{}", shown(&wait));
+            marked_run = Some((cur, wait));
+        } else {
+            step_cases_not_checked(RB, "desktop-requirements", MARKED_ANSWERS);
+        }
+    }
+    let mut history_runs = None;
+    if before_20 && history_incomplete_found() && rollback_store {
+        let hold = |title: &'static str| {
+            let c = &c;
+            async move {
+                let start = c
+                    .post(
+                        "/v1/workflows/start",
+                        json!({"workflow_id": "hold-notes", "issue": issue(), "protocol_version": "v2"}),
+                    )
+                    .await;
+                assert_eq!(
+                    start.status,
+                    StatusCode::OK,
+                    "{title}: {}",
+                    shown(&start.body)
+                );
+                garble_events(c, &format!("{RB}: {title}"), &start.body["run_token"]);
+                start
+            }
+        };
+        let went_on = hold("(b)").await;
+        let mut went = Cursor::from_start(&went_on);
+        let (kind, next) = went
+            .step(&c, as_role(receipt(&[]), &went_on.body["directive"]))
+            .await;
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        let kinds = event_kinds(&run_events(&c, RB, &went.run_token).await);
+        assert_eq!(
+            kinds.first().map(String::as_str),
+            Some("run.history_incomplete")
+        );
+        let still = hold("(b')").await;
+        let later = hold("(b'')").await;
+        eprintln!(
+            ">>> {RB}: (b) left at '{}' with a new list {kinds:?}; (b') and (b'') left with their lists unreadable",
+            went.stage
+        );
+        history_runs = Some((went, next.body["decision"]["body"].clone(), still, later));
+    }
+    let mut repair_run = None;
+    let saas = on_pool(&c, "saas");
+    if before_20 && repair_turns_found() {
+        let start = saas
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": REPAIR_FLOW, "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+        assert_eq!(start.body["directive"]["output"]["repair_turns"], 2);
+        eprintln!(">>> {RB}: (c) an engine-{REPAIR_ENGINE} run ({REPAIR_FLOW}) left at its step");
+        repair_run = Some((Cursor::from_start(&start), start.body["directive"].clone()));
     }
 
     // 2. Back: the old cells on the same databases, as production runs them.
@@ -6447,6 +7087,185 @@ async fn real_cell_rollback() {
         }
     }
 
+    // Engine 20 on the rollback cells. (a): the wait's options carry no
+    // marks, and the person's answer is taken.
+    if let Some((cur, wait)) = marked_run.take() {
+        let run = after_swap(RB, "(a) in the active runs", || {
+            c.post("/v1/workflows/active", json!({}))
+        })
+        .await;
+        assert_eq!(run.status, StatusCode::OK, "{}", shown(&run.body));
+        let run = active_run_of(&c, "desktop-requirements").await;
+        eprintln!(
+            ">>> {RB}: (a) on the rollback cells: wait {}, options {}",
+            run["wait"]["wait_id"],
+            shown(&run["wait"]["options"])
+        );
+        assert_eq!(run["wait"]["wait_id"], wait["wait_id"], "{}", shown(&run));
+        assert!(
+            marked_options(&run["wait"]).is_empty(),
+            "the rollback cells mark options: {}",
+            shown(&run)
+        );
+        // The options marked before the swap are all still offered.
+        let offered: Vec<&str> = run["wait"]["options"]
+            .as_array()
+            .map(|o| o.iter().filter_map(|o| o["id"].as_str()).collect())
+            .unwrap_or_default();
+        for id in marked_options(&wait) {
+            assert!(
+                offered.contains(&id.as_str()),
+                "the rollback cells left out '{id}': {}",
+                shown(&run)
+            );
+        }
+        let done = answer_wait(&c, &cur, &wait, "approve", Some("user"), "rollback-approve").await;
+        eprintln!(
+            ">>> {RB}: (a) the person's approve on the rollback cells: HTTP {}, code {}, decision {}",
+            done.status.as_u16(),
+            done.body["code"],
+            done.body["decision"]["kind"]
+        );
+        assert_eq!(done.status, StatusCode::OK, "{}", shown(&done.body));
+        assert_eq!(
+            done.body["decision"]["kind"],
+            "complete",
+            "{}",
+            shown(&done.body)
+        );
+    }
+    // (b): the new list is read, and the run goes on. (b'): the rollback
+    // cells read a list they cannot read as none: `200`, no events and no
+    // `history_incomplete` (`ReadFromProperty` before Tamma #869). That is
+    // the old cell's known behaviour, not the behaviour we want; engine 20
+    // and later set the flag, as the forward leg checks. (b''): stepped
+    // there, the run carries on to its end, one stage at a time. What its
+    // events then hold is only logged.
+    let mut history_left = None;
+    if let Some((mut went, at, still, later)) = history_runs.take() {
+        // The stage after the first, where (b) went on the new cells.
+        let second = went.stage.clone();
+        let ev = after_swap(RB, "(b)'s events", || {
+            c.post("/v1/workflows/events", json!({"run_token": went.run_token}))
+        })
+        .await;
+        assert_eq!(ev.status, StatusCode::OK, "{}", shown(&ev.body));
+        let kinds = event_kinds(&ev.body);
+        eprintln!(
+            ">>> {RB}: (b) on the rollback cells: {kinds:?}, history_incomplete {}",
+            ev.body["history_incomplete"]
+        );
+        assert_eq!(
+            kinds.first().map(String::as_str),
+            Some("run.history_incomplete")
+        );
+        let (kind, done) = went.step(&c, as_role(receipt(&[]), &at)).await;
+        assert_eq!(kind, "complete", "{}", shown(&done.body));
+        let unread = c
+            .post(
+                "/v1/workflows/events",
+                json!({"run_token": still.body["run_token"]}),
+            )
+            .await;
+        eprintln!(
+            ">>> {RB}: (b') on the rollback cells: HTTP {}, code {}, {} events, history_incomplete {}",
+            unread.status.as_u16(),
+            unread.body["code"],
+            unread.body["events"].as_array().map_or(0, Vec::len),
+            unread.body["history_incomplete"]
+        );
+        // The old cell's known behaviour, not the behaviour we want.
+        assert_eq!(unread.status, StatusCode::OK, "{}", shown(&unread.body));
+        assert_eq!(unread.body["events"], json!([]), "{}", shown(&unread.body));
+        assert!(
+            unread.body.get("history_incomplete").is_none(),
+            "{}",
+            shown(&unread.body)
+        );
+        let mut on = Cursor::from_start(&later);
+        let (kind, next) = on
+            .step(&c, as_role(receipt(&[]), &later.body["directive"]))
+            .await;
+        eprintln!(
+            ">>> {RB}: (b'') stepped on the rollback cells: {kind}, now at '{}' (step {})",
+            on.stage, on.step_seq
+        );
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        // Its place kept: the next stage, not the one it just did again.
+        assert_eq!(on.stage, second, "{}", shown(&next.body));
+        let renewed = c
+            .post("/v1/workflows/events", json!({"run_token": on.run_token}))
+            .await;
+        eprintln!(
+            ">>> {RB}: (b'') events on the rollback cells: HTTP {}, kinds {:?}, history_incomplete {}",
+            renewed.status.as_u16(),
+            event_kinds(&renewed.body),
+            renewed.body["history_incomplete"]
+        );
+        let (kind, done) = on
+            .step(&c, as_role(receipt(&[]), &next.body["decision"]["body"]))
+            .await;
+        eprintln!(">>> {RB}: (b'') on the rollback cells: {kind}");
+        assert_eq!(kind, "complete", "{}", shown(&done.body));
+        history_left = Some(still);
+    }
+    // (c): refused as a run the rollback cells are too old for, and left.
+    if let Some((cur, step)) = &repair_run {
+        let stepped = after_swap(RB, "the engine-20 run on the rollback cells", || {
+            saas.next(
+                &cur.run_token,
+                cur.step_seq,
+                &cur.stage,
+                as_role(receipt(&[]), step),
+            )
+        })
+        .await;
+        eprintln!(
+            ">>> {RB}: (c) on the rollback cells: HTTP {}, code {}, message {}",
+            stepped.status.as_u16(),
+            stepped.body["code"],
+            stepped.body["message"]
+        );
+        assert_eq!(
+            stepped.status,
+            StatusCode::CONFLICT,
+            "{}",
+            shown(&stepped.body)
+        );
+        assert_eq!(stepped.body["code"], "conflict", "{}", shown(&stepped.body));
+        assert_eq!(
+            stepped.body["message"],
+            "conflict: needs_newer_cell",
+            "{}",
+            shown(&stepped.body)
+        );
+        // A new run of it is refused there in the same way.
+        let started = saas
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": REPAIR_FLOW, "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        eprintln!(
+            ">>> {RB}: a new {REPAIR_FLOW} run on the rollback cells: HTTP {}, code {}, message {}",
+            started.status.as_u16(),
+            started.body["code"],
+            started.body["message"]
+        );
+        assert_eq!(
+            started.status,
+            StatusCode::CONFLICT,
+            "{}",
+            shown(&started.body)
+        );
+        assert_eq!(
+            started.body["message"],
+            "conflict: needs_newer_cell",
+            "{}",
+            shown(&started.body)
+        );
+    }
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -6623,6 +7442,53 @@ async fn real_cell_rollback() {
             "{}",
             shown(&cancelled.body)
         );
+    }
+
+    // ...and engine 20's: (b') reads as an incomplete history again and
+    // goes on; (c) completes.
+    if let Some(still) = history_left {
+        let ev = after_swap(RB, "(b')'s events on the new cells", || {
+            c.post(
+                "/v1/workflows/events",
+                json!({"run_token": still.body["run_token"]}),
+            )
+        })
+        .await;
+        assert_eq!(ev.status, StatusCode::OK, "{}", shown(&ev.body));
+        assert_eq!(ev.body["events"], json!([]), "{}", shown(&ev.body));
+        assert_eq!(ev.body["history_incomplete"], true, "{}", shown(&ev.body));
+        let mut cur = Cursor::from_start(&still);
+        let (kind, next) = cur
+            .step(&c, as_role(receipt(&[]), &still.body["directive"]))
+            .await;
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        let kinds = event_kinds(&run_events(&c, RB, &cur.run_token).await);
+        eprintln!(">>> {RB}: (b') on the new cells again: {kinds:?}");
+        assert_eq!(
+            kinds.first().map(String::as_str),
+            Some("run.history_incomplete")
+        );
+        let cancelled = cancel(&c, &cur.run_token).await;
+        assert_eq!(
+            cancelled.status,
+            StatusCode::OK,
+            "{}",
+            shown(&cancelled.body)
+        );
+    }
+    if let Some((mut cur, step)) = repair_run {
+        let done = after_swap(RB, "(c) on the new cells again", || {
+            saas.next(
+                &cur.run_token,
+                cur.step_seq,
+                &cur.stage,
+                as_role(receipt(&[]), &step),
+            )
+        })
+        .await;
+        let kind = cur.apply(&done);
+        eprintln!(">>> {RB}: (c) on the new cells again: {kind}");
+        assert_eq!(kind, "complete", "{}", shown(&done.body));
     }
 
     if carries_on {
@@ -10451,6 +11317,8 @@ async fn output_and_hash_reach_the_client_within_bounds() {
         // A rule's result is the step's: one of `result_from`'s enum, or
         // `failed`.
         output(&|o| o["rules"][0]["result"] = json!("other")),
+        // Engine 20's `repair_turns` is 0 to 3 (`MaxRepairTurns`).
+        output(&|o| o["repair_turns"] = json!(4)),
         ("hash", json!({"match": "draft"})),
         ("hash", json!({"lock": "draft", "match": "draft"})),
         ("hash", json!({})),
@@ -10471,6 +11339,63 @@ async fn output_and_hash_reach_the_client_within_bounds() {
             "{field}={bad}: {}",
             r.body
         );
+    }
+}
+
+/// Engine 20's `repair_turns` (0 to 3) reaches the client as the cell sent
+/// it, and an answer without it stays without it; one the cell would never
+/// write, even one no count holds, is the cell's fault (`502`).
+#[tokio::test]
+async fn repair_turns_reach_the_client_within_bounds() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rt", "seat-rt", CellPool::Desktop)
+            .await;
+    let send = |turns: Option<Value>| {
+        let (f, t, owner) = (&f, &t, &owner);
+        async move {
+            let start = owner.start_v2("single-issue-cycle").await;
+            let cur = Cursor::from_start(&start);
+            let mut step = f["steps"][1].clone();
+            step["output"] = f["steps"][0]["output"].clone();
+            let o = step["output"].as_object_mut().expect("output");
+            match turns {
+                Some(n) => o.insert("repair_turns".into(), n),
+                None => o.remove("repair_turns"),
+            };
+            t.desktop[0].fail_next_with_body(
+                200,
+                json!({
+                    "elsa_instance_id": "inst-parent",
+                    "bookmark_token": "bm-parent",
+                    "workflow_version": start.body["workflow_version"],
+                    "pack_version": start.body["pack_version"],
+                    "decision": {"kind": "execute", "body": step},
+                }),
+            );
+            owner
+                .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+                .await
+        }
+    };
+    assert_eq!(f["steps"][0]["output"]["repair_turns"], json!(2), "fixture");
+    for n in [0, 1, 3] {
+        let r = send(Some(json!(n))).await;
+        assert_eq!(r.status, StatusCode::OK, "{n}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["output"]["repair_turns"],
+            json!(n)
+        );
+    }
+    let r = send(None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let output = &r.body["decision"]["body"]["output"];
+    assert!(output.is_object(), "{}", r.body);
+    assert!(output.get("repair_turns").is_none(), "{}", r.body);
+    for bad in [json!(4), json!(-1), json!(256), json!("1"), json!(1.5)] {
+        let r = send(Some(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{bad}: {}", r.body);
     }
 }
 
@@ -14251,6 +15176,13 @@ async fn a_flow_per_target_out_of_the_cells_bounds_is_refused() {
             "output empty",
             &parallel,
             Box::new(|b| b["output"] = json!({})),
+        ),
+        (
+            // The cell's `CatalogFlowPolicy.SubFlows`: a fan-out's output
+            // is `local` only.
+            "output with repair_turns",
+            &parallel,
+            Box::new(|b| b["output"]["repair_turns"] = json!(1)),
         ),
         (
             "a child without a target",

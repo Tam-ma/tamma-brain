@@ -1841,6 +1841,16 @@
           ],
           "additionalProperties": true
         },
+        "repair_turns": {
+          "description": "How often the client may ask the model to correct an output that does not fit, 0 to [`MAX_REPAIR_TURNS`]; left out means 1. Only the client counts them. From engine 20 (Tamma f7aced72); older cells never send it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 3.0,
+          "minimum": 0.0
+        },
         "report": {
           "type": [
             "object",

@@ -273,3 +273,16 @@ fn schemas_take_complete_with_and_without_next_flow() {
     bad["decision"]["body"]["next_flow"] = json!("sample-release");
     assert!(!public.is_valid(&bad));
 }
+
+/// The schema's bound on a step output's `repair_turns` is the constant the
+/// gateway checks (the cell's `MaxRepairTurns`).
+#[test]
+fn repair_turns_schema_maximum_is_the_constant() {
+    let s = serde_json::to_value(schemars::schema_for!(StepOutput)).expect("schema");
+    let field = &s["properties"]["repair_turns"];
+    assert_eq!(
+        field["maximum"],
+        serde_json::json!(f64::from(MAX_REPAIR_TURNS))
+    );
+    assert_eq!(field["minimum"], serde_json::json!(0.0));
+}

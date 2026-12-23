@@ -370,7 +370,7 @@ answer outside them is the cell's fault (`502`); a request outside them is refus
 before the cell sees it:
 
 * On a step: `for_each {from_stage, max ≤ 32, mode: sequential, on_error: stop}`,
-  `output {report, result_from, rules, local}` and `hash {lock | match, sha256}`.
+  `output {report, result_from, rules, local, repair_turns}` and `hash {lock | match, sha256}`.
 * On a receipt: `items[] {id, status, reason_code?}` with closed values, at most 32 (an
   empty list stays `[]`); `report {name: enum | count | bool | sha256}`, at most 16; and
   `hashes {name: sha256}`, at most 4.
@@ -392,6 +392,12 @@ before the cell sees it:
   SHA-256 in lower-case hex), with `lock` none. With `result_from`, each rule's result is one of
   that enum's values or `failed` (the cell keeps that enum equal to the stage's result set, which
   is not on the step, so the gateway checks against the enum).
+* Engine 20 (Tamma f7aced72) adds `output.repair_turns`: how often the client may ask the
+  model to correct an output that does not fit, 0 to 3 (left out means 1, and only the client
+  counts them). The gateway passes it on as the cell sent it and leaves it out when the cell
+  does; older cells never send it. A value past 3, or one that is not a whole count, is the
+  cell's fault (`502`), and so is `repair_turns` on a fan-out's `output`, which stays `local`
+  only.
 * The cell's codes reach the client as they are: `400 invalid_items`, `unexpected_items`,
   `missing_inputs`, `invalid_inputs`, `unexpected_inputs`, `invalid_report`,
   `unexpected_report`, `invalid_hashes` and `unexpected_hashes`. A cell's `422
@@ -691,9 +697,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   `history_incomplete: true` (left out when false). Until the cell replaces the unreadable
   list, `events` is empty; then the new list starts with a `run.history_incomplete` event.
   The gateway passes the flag and the events on unchanged, on v2 and v1, with an empty list
-  too. A cell from before #869 answers such a read with `500 events_unreadable`; like any
-  status the gateway has no mapping for, the client gets `502 CELL.UPSTREAM_ERROR`, and only
-  the status and size are logged.
+  too. A cell from before #869 answers such a read with `200`, an empty list and no flag,
+  until the run's next event (checked on `bb8d481` by `real_cell_rollback`).
 * The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
   may be picked with `answered_by: auto`, and `abort` only by the person. The cell enforces
   it from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it.

@@ -423,6 +423,7 @@ impl PerTarget {
             o.report.is_none()
                 && o.result_from.is_none()
                 && o.rules.is_none()
+                && o.repair_turns.is_none()
                 && output_in_bounds(o)
         });
         // Each child named once per target and each target for one child,
@@ -1819,7 +1820,10 @@ fn output_in_bounds(o: &tamma_brain_protocol::StepOutput) -> bool {
             && l.iter()
                 .all(|(k, v)| receipt_result_ok(k) && local_field_ok(k, v))
     });
-    report_ok && result_from_ok && rules_ok && local_ok
+    let repair_ok = o
+        .repair_turns
+        .map_or(true, |n| n <= tamma_brain_protocol::MAX_REPAIR_TURNS);
+    report_ok && result_from_ok && rules_ok && local_ok && repair_ok
 }
 
 /// A count as the cell reads one (`CatalogReport.CountOf`).
@@ -3740,8 +3744,7 @@ impl ElsaCellBackend {
         // replaces the unreadable list, then starts with a
         // `run.history_incomplete` event. No kind is filtered but v1's
         // `run.context` events. A cell before #869 answers an unreadable list
-        // `500 events_unreadable`: `call_body` makes that the client's
-        // `502 CELL.UPSTREAM_ERROR`.
+        // as an empty one with no flag.
         resp.run_context = bounded_context(resp.run_context.take()).filter(|_| claims.is_v2());
         if !claims.is_v2() {
             // v1 event shape: no origin, no context events.

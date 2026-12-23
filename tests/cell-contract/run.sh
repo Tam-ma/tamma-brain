@@ -152,15 +152,37 @@ fi
 if grep -q 'LocalFlows = "local_flows"' "$dtos"; then
   export CELL_CONTRACT_LOCAL_FLOWS=1
 fi
+# Engine 20 cells: what Tamma assumed in the coded Desktop flows (Tamma #862), automatic
+# answers only to options marked for the Orchestrator, for a client that declares
+# marked_answers (#867), a run whose stored events cannot be read answered as an incomplete
+# history (#869), and a step output's repair_turns (#869). real_cell_contract runs a made-up
+# desktop-requirements run with assumptions, two with marked_answers, a hold-notes run whose
+# event list it makes unreadable in the Desktop database, and the store's made-up
+# `hosted-summary`.
+engine_cs="$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainFlows/BrainEngine.cs"
+if grep -q 'RuleAssumptions = "desktop cycles assumptions"' "$engine_cs"; then
+  export CELL_CONTRACT_ASSUMPTIONS=1
+fi
+if grep -q 'MarkedAnswers = "marked_answers"' "$dtos"; then
+  export CELL_CONTRACT_MARKED_ANSWERS=1
+fi
+if grep -q '\[JsonPropertyName("history_incomplete")\]' "$dtos"; then
+  export CELL_CONTRACT_HISTORY_INCOMPLETE=1
+fi
+if grep -q 'SpecRepairTurns = "stages.output.repair_turns"' "$engine_cs"; then
+  export CELL_CONTRACT_REPAIR_TURNS=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
 # REQUIRE_READ_ONLY_STEPS=1, REQUIRE_PR_DELIVERY=1, REQUIRE_PREVIEW_TEARDOWN=1,
-# REQUIRE_LOCAL_FLOWS=1) fails
+# REQUIRE_LOCAL_FLOWS=1, REQUIRE_ASSUMPTIONS=1, REQUIRE_MARKED_ANSWERS=1,
+# REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1) fails
 # here when the source check above misses one, instead of skipping its cases or
 # checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
-  OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS; do
+  OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
+  ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -173,6 +195,7 @@ echo ">>> Release publish cases: ${CELL_CONTRACT_RELEASE_PUBLISH:-0} (required: 
 echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${REQUIRE_FAN_OUT_STATES:-0}); open approval waits (#848): ${CELL_CONTRACT_OPEN_APPROVAL_WAITS:-0} (required: ${REQUIRE_OPEN_APPROVAL_WAITS:-0})"
 echo ">>> Read-only steps: ${CELL_CONTRACT_READ_ONLY_STEPS:-0} (required: ${REQUIRE_READ_ONLY_STEPS:-0}, gateway required: ${REQUIRE_GATEWAY_READ_ONLY_STEPS:-0}); PR delivery: ${CELL_CONTRACT_PR_DELIVERY:-0} (required: ${REQUIRE_PR_DELIVERY:-0}, gateway required: ${REQUIRE_GATEWAY_PR_DELIVERY:-0}); preview teardown: ${CELL_CONTRACT_PREVIEW_TEARDOWN:-0} (required: ${REQUIRE_PREVIEW_TEARDOWN:-0}, gateway required: ${REQUIRE_GATEWAY_PREVIEW_TEARDOWN:-0})"
 echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_LOCAL_FLOWS:-0})"
+echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

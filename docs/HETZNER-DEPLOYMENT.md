@@ -97,6 +97,42 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
+#### Moving the cells to engine 20 (`sha-f7aced7`)
+
+The cells in production run `sha-bb8d481` (Tamma #846, engine 16) in both pools. The next image is `sha-f7aced7` (Tamma f7aced72, engine 20), so engines 17, 18 and 19 go live in the same step. CI's cell contract job "engine 20, f7aced72" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases. These are documented steps only: nobody has run them yet.
+
+The gateway side is already deployed: it passes on `assumptions` and `history_incomplete` and forwards `marked_answers` (#127). It also needs the change that accepts a step output's `repair_turns`, from the PR that added this section. Deploy that gateway before the cells: an older gateway answers a step with `repair_turns` with `502 CELL.UPSTREAM_ERROR`. No production flow has `repair_turns` yet, because a flow needs engine 20 to use it.
+
+0. **The gateway first.** A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production runs `sha-bb8d481` only because both pool variables say so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
+1. **SaaS first.** Set `TAMMA_ELSA_TAG_SAAS=sha-f7aced7` and run the deploy. Then check:
+   - `GET /version`: `commit` and `brain_image` as before, `elsa_image` still the Desktop pool's digest;
+   - `GET /healthz` and `GET /readyz`: `200`, `/readyz` with `{"redis_ok":true,"status":"ready"}`;
+   - the deploy log: each SaaS cell's line shows the new image and its `digest=sha256:…`, each cell names the index of the store it runs on, and the `paused runs` / `running runs` counts printed before the rollout look as expected.
+2. **Then Desktop.** Set `TAMMA_ELSA_TAG_DESKTOP=sha-f7aced7`, deploy, and check the same, with `elsa_image` now the new digest.
+3. **Publish flows that need an engine newer than 16 only after both pools have moved.** A flow file whose `requires.engine` is above 16 (`">=20"` for one with `repair_turns`, for example) is skipped by a `bb8d481` cell. While one pool is still on `bb8d481`, that pool has no version of it.
+
+**What to watch** after each step:
+
+- `400 approval_requires_user` on `/v1/workflows/respond`. From engine 20, a client that declares `marked_answers` may answer automatically only the options a coded Desktop wait marks `orchestrator: true`. An answer that does not say who answered counts as automatic. A client without the capability sees no marks and no change.
+- `history_incomplete: true` on `/v1/workflows/events`. The cell found a run whose stored event list it cannot read. It keeps that list under `Tamma:BrainCell:EventsUnreadable`, and the run goes on: from the run's next event it starts a new list with `run.history_incomplete`. The cell's error log line names the run, never what was stored. Before engine 20, a cell answered such a run's events with an empty list and no flag.
+- `502 CELL.UPSTREAM_ERROR` on next-step, in the gateway's warnings: a cell answer the gateway does not accept, such as a step output whose `repair_turns` is past 3.
+- `desktop-issue-cycle` runs that go back to `verify`: from engine 20 (Tamma #860), a push, pull request or merge reported `needs_revision` after its change is no longer verified goes back to verify.
+- In the Desktop flows, `assumptions` beside the person's answers, on the requirements approval and on what the run hands on. Only their sizes reach the gateway's logs.
+- Engines 17 to 19, live in the same step:
+  - Tamma #848, for every client: in a catalog flow with routes, a step reported `needs_approval` or `blocked` that its stage has no route for now waits for the person with no deadline. Before, the wait ended after an hour. Expect such waits to stay open in `/v1/workflows/active` and in the `paused runs` count.
+  - Tamma #849 (`read_only_steps`, a stage that may only read), #853 (`pr_delivery`: `merge_pull_request` and `forge.pr.checks.wait`; `preview_teardown`: `preview.teardown`) and #854 (`local_flows`: `local_flow.run`), only for clients that declare them. A flow that needs one is left out of the catalog for any other client, and its start is `422 PROTOCOL.UPDATE_REQUIRED`.
+
+**Rollback.** Set the pool's variable back to `sha-bb8d481` and deploy again, Desktop first if both pools moved. The `bb8d481` cells carry on the runs the engine 20 cells left. After a rollback, CI's rollback check (`real_cell_rollback`) checks these points:
+- coded Desktop waits lose their `orchestrator` marks but keep their options, so a `marked_answers` client asks the person instead, and the person's answer is taken;
+- a run whose stored history became unreadable on the engine 20 cells, and that has had no event since, answers its events with an empty list and no `history_incomplete` flag, until its next event. Clients may show it an empty history. The run itself is not damaged;
+- such a run that a client steps on the `bb8d481` cells carries on to its end;
+- a run that had an event on the engine 20 cells has a new list, which starts with `run.history_incomplete`; the `bb8d481` cells read it and carry the run on;
+- a flow that needs an engine newer than 16 has no version on those cells. A run of one is refused with `409` (`conflict: needs_newer_cell`) and left as it is, for the newer cells to carry on, and a new run of one is refused in the same way.
+
+Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
+
+Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the engine 20 cells stays open after a rollback.
+
 Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>` and `running runs: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. If a database cannot be read, the count is `unknown` and the deploy goes on. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
 
 The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
