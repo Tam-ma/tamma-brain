@@ -12,11 +12,25 @@
 //!   from the header, and `file_issue`), and none of the four of engines 17 to
 //!   19.
 //!
-//! A start sends the client's capabilities in the body and the same list,
-//! joined with ",", in the header (Desktop's `post_with_caps`). The catalog
-//! sends Desktop's own header. next-step, respond (an answer, and a resume of
-//! an interrupted client) and cancel send no capability header at all, as
-//! Desktop does.
+//! A start is sent as Desktop sends it (tamma-brain-client `service.rs`
+//! `run_with_executor`, `client.rs` `post_with_caps`), in one of two shapes:
+//!
+//! - an ordinary start (`run_start`, `run_from_chat`: no run context): a body
+//!   with no `protocol_version`, no `capabilities` and no `run_context`, and
+//!   the headers `x-tamma-protocol-version: v2` and Desktop's
+//!   `HEADER_CLIENT_CAPABILITIES`;
+//! - a start in a run context (the hand-off from `desktop-requirements` to
+//!   `desktop-issue-cycle`, the dev runs, `desktop-requirements`): protocol v2,
+//!   a `run_context` and the capabilities list in the body
+//!   (`capabilities_for(v2)`, or the dev runs' and requirements' own lists),
+//!   and that list, joined with ",", in the header.
+//!
+//! The catalog sends Desktop's own header. next-step, respond (an answer, and
+//! a resume of an interrupted client) and cancel send no capability header at
+//! all, as Desktop does. A Desktop-only flow of the store (its file names the
+//! desktop pool alone) needs a run context on the cell (Tamma #817,
+//! `DesktopThreadProblem`): an ordinary start of it is refused, 400
+//! `invalid_run_context`, and the test keeps that answer.
 //!
 //! Each flow the catalog lists is driven to its end where the test knows its
 //! receipts (and its end is asserted); a listed flow it does not know how to
@@ -44,28 +58,36 @@ use tamma_brain_server::backend::{build_cell_http_client, ElsaCellSettings};
 const CAPS_HEADER: &str = "x-tamma-client-capabilities";
 const VERSION_HEADER: &str = "x-tamma-protocol-version";
 
-/// One client: the capabilities its ordinary starts declare, the header its
-/// catalog fetch sends, and the lists of the starts with lists of their own.
+/// One client: the list a start in a run context declares
+/// (`capabilities_for(v2)`), the header of its catalog fetch and ordinary
+/// starts (`HEADER_CLIENT_CAPABILITIES`), and the lists of the starts with
+/// lists of their own.
 struct Variant {
     name: &'static str,
-    start: &'static [&'static str],
-    catalog_header: &'static str,
+    context_caps: &'static [&'static str],
+    header: &'static str,
     /// (workflow, capabilities): starts whose body has a list of its own.
     own_lists: &'static [(&'static str, &'static [&'static str])],
 }
+
+/// The flows a Desktop client starts in a run context only.
+const CONTEXT_FLOWS: [&str; 3] = ["desktop-coding", "desktop-debug", "desktop-requirements"];
+
+/// The store's Desktop-only flows (their files name the desktop pool alone).
+const DESKTOP_ONLY_FILES: [&str; 1] = ["local-notes"];
 
 const VARIANTS: [Variant; 3] = [
     // Tamma Desktop 0.1.69: protocol.rs `capabilities_for(V2)` and
     // `HEADER_CLIENT_CAPABILITIES`; devruns.rs:77 and requirements.rs:38.
     Variant {
         name: "a (Desktop 0.1.69)",
-        start: &[
+        context_caps: &[
             "file_issue",
             "optional_max_turns",
             "reads_stages",
             "for_each",
         ],
-        catalog_header: "optional_max_turns,reads_stages,for_each",
+        header: "optional_max_turns,reads_stages,for_each",
         own_lists: &[
             ("desktop-coding", &["file_issue", "optional_max_turns"]),
             ("desktop-debug", &["file_issue", "optional_max_turns"]),
@@ -75,7 +97,7 @@ const VARIANTS: [Variant; 3] = [
     // tamma-desktop main: the six it sends.
     Variant {
         name: "b (Desktop main)",
-        start: &[
+        context_caps: &[
             "file_issue",
             "optional_max_turns",
             "reads_stages",
@@ -83,7 +105,7 @@ const VARIANTS: [Variant; 3] = [
             "calls_and_fill",
             "seats",
         ],
-        catalog_header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats",
+        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats",
         own_lists: &[
             ("desktop-coding", &["file_issue", "optional_max_turns"]),
             ("desktop-debug", &["file_issue", "optional_max_turns"]),
@@ -93,7 +115,7 @@ const VARIANTS: [Variant; 3] = [
     // Every capability before engine 17.
     Variant {
         name: "c (every capability before engine 17)",
-        start: &[
+        context_caps: &[
             "file_issue",
             "optional_max_turns",
             "reads_stages",
@@ -105,9 +127,13 @@ const VARIANTS: [Variant; 3] = [
             "data_calls",
             "release_publish",
         ],
-        catalog_header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,\
+        header: "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,\
                          for_each_flows,stage_prompts,data_calls,release_publish",
-        own_lists: &[],
+        own_lists: &[
+            ("desktop-coding", &["file_issue", "optional_max_turns"]),
+            ("desktop-debug", &["file_issue", "optional_max_turns"]),
+            ("desktop-requirements", &["optional_max_turns"]),
+        ],
     },
 ];
 
@@ -505,7 +531,7 @@ impl Desktop<'_> {
             .iter()
             .find(|(w, _)| *w == workflow)
             .map(|(_, caps)| *caps)
-            .unwrap_or(self.v.start)
+            .unwrap_or(self.v.context_caps)
     }
 
     /// `GET /v1/workflows/catalog` with Desktop's headers.
@@ -519,7 +545,7 @@ impl Desktop<'_> {
                 &[
                     ("accept", "application/json"),
                     (VERSION_HEADER, "v2"),
-                    (CAPS_HEADER, self.v.catalog_header),
+                    (CAPS_HEADER, self.v.header),
                 ],
             )
             .await;
@@ -527,25 +553,41 @@ impl Desktop<'_> {
         r
     }
 
-    /// A start as Desktop's `start_run_on`: the capabilities in the body, and
-    /// the same list joined with "," in the header.
-    async fn start(&mut self, workflow: &str, issue: Value) -> Resp {
-        let caps = self.caps_for(workflow);
-        let header = caps.join(",");
-        let r = self
-            .c
-            .post_with_headers(
-                "/v1/workflows/start",
-                json!({
-                    "workflow_id": workflow,
-                    "issue": issue,
-                    "protocol_version": "v2",
-                    "capabilities": caps,
-                }),
-                &[(VERSION_HEADER, "v2"), (CAPS_HEADER, &header)],
-            )
-            .await;
-        self.keep(&format!("start {workflow}"), &r);
+    /// A start as Desktop's `run_with_executor` sends it: ordinary (no run
+    /// context), or in a run context (`context`), as the module says.
+    async fn start(&mut self, label: &str, workflow: &str, issue: Value, context: bool) -> Resp {
+        let mut issue = issue;
+        // IssueContext never serialises `language`.
+        if let Some(o) = issue.as_object_mut() {
+            o.remove("language");
+        }
+        let r = if context {
+            let caps = self.caps_for(workflow);
+            let header = caps.join(",");
+            self.c
+                .post_with_headers(
+                    "/v1/workflows/start",
+                    json!({
+                        "workflow_id": workflow,
+                        "issue": issue,
+                        "protocol_version": "v2",
+                        "run_context": {"device_id": "desktop-clients-device",
+                                        "thread_id": "desktop-clients-thread", "origin": "chat"},
+                        "capabilities": caps,
+                    }),
+                    &[(VERSION_HEADER, "v2"), (CAPS_HEADER, &header)],
+                )
+                .await
+        } else {
+            self.c
+                .post_with_headers(
+                    "/v1/workflows/start",
+                    json!({"workflow_id": workflow, "issue": issue}),
+                    &[(VERSION_HEADER, "v2"), (CAPS_HEADER, self.v.header)],
+                )
+                .await
+        };
+        self.keep(&format!("start {label}"), &r);
         r
     }
 
@@ -1023,7 +1065,29 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
         } else {
             issue()
         };
-        let start = d.start(w, issue).await;
+        let start = d.start(w, w, issue, CONTEXT_FLOWS.contains(&w)).await;
+        if in_catalog && DESKTOP_ONLY_FILES.contains(&w) {
+            eprintln!(
+                ">>> Desktop clients: {}: {w} (Desktop-only file flow) started without a run context: HTTP {} {}",
+                d.v.name,
+                start.status.as_u16(),
+                shown(&start.body)
+            );
+            assert_eq!(
+                start.status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                shown(&start.body)
+            );
+            assert!(
+                start.body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("invalid_run_context")),
+                "{}",
+                shown(&start.body)
+            );
+            continue;
+        }
         if !in_catalog {
             eprintln!(
                 ">>> Desktop clients: {}: {w} not listed; start HTTP {} {}",
@@ -1062,7 +1126,23 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             continue;
         }
         match w {
-            "desktop-issue-cycle" => desktop_cycle(d, &start).await,
+            "desktop-issue-cycle" => {
+                desktop_cycle(d, &start).await;
+                // The hand-off from desktop-requirements: the same flow in a
+                // run context, started and taken back.
+                let w = "desktop-issue-cycle (hand-off)";
+                let handed = d
+                    .start(w, "desktop-issue-cycle", docs_task(&[]), true)
+                    .await;
+                ok(w, &handed);
+                d.active(w).await;
+                let r = d.cancel(w, &handed.body["run_token"]).await;
+                ok(w, &r);
+                eprintln!(
+                    ">>> Desktop clients: {}: {w} started and cancelled",
+                    d.v.name
+                );
+            }
             "local-notes" | "hold-notes" | "fix-and-check" | "spike" => {
                 ai_to_the_end(d, w, &start).await
             }
