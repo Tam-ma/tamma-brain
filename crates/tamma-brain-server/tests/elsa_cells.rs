@@ -1515,6 +1515,11 @@ async fn real_cell_contract() {
         .as_array()
         .expect("spawned children");
     assert_eq!(children.len(), 2);
+    // Tamma #846: while the root waits for them, `/v1/workflows/active` says
+    // what each unfinished child is doing, at this stage too (no `sub_flow`).
+    let root_run_id = &start.body["run_id"];
+    let mut unfinished: Vec<&Value> = children.iter().map(|c| &c["child_run_id"]).collect();
+    fan_out_states(&c, root_run_id, &unfinished).await;
     let mut summaries = Vec::new();
     for child in children {
         let mut cur = Cursor {
@@ -1530,6 +1535,9 @@ async fn real_cell_contract() {
         assert_eq!(cur.step(&c, receipt(&["patch"])).await.0, "execute");
         assert_eq!(cur.step(&c, receipt(&["test_report"])).await.0, "complete");
         summaries.push(json!({"child_run_id":child["child_run_id"], "outcome":"completed","completion_proof":cur.run_token}));
+        // A finished child is left out of both lists.
+        unfinished.retain(|id| **id != child["child_run_id"]);
+        fan_out_states(&c, root_run_id, &unfinished).await;
     }
     let mut join = receipt(&[]);
     join["child_summaries"] = json!(summaries);
@@ -2733,6 +2741,65 @@ fn orchestrator_asks() -> bool {
 /// (Tamma #821): run.sh reads it from their source.
 fn later_reads() -> bool {
     std::env::var("CELL_CONTRACT_LATER_READS").is_ok_and(|v| v == "1")
+}
+
+/// Cells that say what each unfinished child of every fan-out is doing, not
+/// only of a `sub_flow` (Tamma #846): run.sh reads it from their source.
+fn fan_out_states_found() -> bool {
+    std::env::var("CELL_CONTRACT_FAN_OUT_STATES").is_ok_and(|v| v == "1")
+}
+
+/// The seat's `/v1/workflows/active` entry for the root `root_run_id`, which
+/// waits at its fan-out (`implement` of the store's made-up
+/// `desktop-issue-cycle`, no `sub_flow`) on its `unfinished` children, each
+/// at a step. The answer decodes as the protocol's, and lists each of them
+/// under the run id the spawn gave it. Cells with #846
+/// ([`fan_out_states_found`]) also name each in `child_states`, `running`
+/// and with no `target` (no `for_each`), within the gateway's bound; once
+/// none is left the field is absent. Older cells send no `child_states` at
+/// a stage that is no `sub_flow`.
+async fn fan_out_states(c: &Client<'_>, root_run_id: &Value, unfinished: &[&Value]) {
+    use tamma_brain_protocol::{ActiveRunsResponse, ChildRunState, WaitingFor};
+    let active = c.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", shown(&active.body));
+    let decoded: ActiveRunsResponse = serde_json::from_value(active.body.clone())
+        .unwrap_or_else(|e| panic!("active does not decode: {e}: {}", shown(&active.body)));
+    let root_run_id = root_run_id.as_str().expect("root run id");
+    let run = decoded
+        .runs
+        .iter()
+        .find(|r| r.run_id == root_run_id)
+        .unwrap_or_else(|| panic!("root {root_run_id} not listed: {}", shown(&active.body)));
+    let entry = shown(&serde_json::to_value(run).expect("entry"));
+    assert_eq!(run.waiting_for, WaitingFor::Children, "{entry}");
+    assert_eq!(run.stage_id, "implement", "{entry}");
+    let want: std::collections::BTreeSet<&str> = unfinished
+        .iter()
+        .map(|id| id.as_str().expect("child run id"))
+        .collect();
+    let listed: std::collections::BTreeSet<&str> =
+        run.children.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(listed, want, "children: {entry}");
+    if !fan_out_states_found() || want.is_empty() {
+        assert!(run.child_states.is_none(), "{entry}");
+        return;
+    }
+    let states = run
+        .child_states
+        .as_deref()
+        .unwrap_or_else(|| panic!("no child_states: {entry}"));
+    assert!(
+        states.len() <= tamma_brain_core::token::MAX_PENDING_CHILDREN,
+        "{entry}"
+    );
+    assert_eq!(states.len(), want.len(), "{entry}");
+    let named: std::collections::BTreeSet<&str> =
+        states.iter().map(|s| s.child_run_id.as_str()).collect();
+    assert_eq!(named, want, "child_states: {entry}");
+    for s in states {
+        assert_eq!(s.state, ChildRunState::Running, "{entry}");
+        assert!(s.target.is_none(), "{entry}");
+    }
 }
 
 /// The run ids of the seat's active runs on the client's pool, children too.
