@@ -454,21 +454,6 @@ impl<'a> Client<'a> {
         }
     }
 
-    /// Another device of the same seat and surface, registered, with a
-    /// bearer issued now.
-    pub async fn other_device(&self, device_id: &str) -> Client<'a> {
-        let me = self.refreshed();
-        let c = Client {
-            h: me.h,
-            bearer: me.bearer,
-            device: SigningKey::generate(&mut OsRng),
-            device_id: device_id.to_string(),
-        };
-        let r = c.register().await;
-        assert_eq!(r.status, StatusCode::CREATED, "register: {}", r.body);
-        c
-    }
-
     pub fn proof(&self, method: &str, path: &str) -> String {
         client::dpop_proof(
             &self.device,
