@@ -358,7 +358,11 @@ mod tests {
                 "cannot have",
             ),
             (json!({"probe": [{"outcome": "exhausted"}]}), "cannot have"),
-            (json!({"send": [{"outcome": "revise"}]}), "cannot have"),
+            // A deliver stage never reports a review verdict.
+            (
+                json!({"send": [{"outcome": "review_approval_unknown"}]}),
+                "cannot have",
+            ),
             (
                 json!({"probe": [{"receipt": {"status": "succeeded", "test_passed": true}}]}),
                 "unknown field test_passed",
@@ -383,6 +387,9 @@ mod tests {
         ] {
             Script::parse(&f.to_string(), &pack()).expect_err("refused");
         }
+        // A deliver stage may revise (engine 7); on one that does not, the
+        // engine reads it as a fail.
+        parse(json!({"send": [{"outcome": "revise"}]})).expect("deliver revise");
         let ok = json!({"probe": [{"receipt": {
             "status": "succeeded", "documents": [], "tests_passed": true,
             "notes": null, "child_summaries": []
