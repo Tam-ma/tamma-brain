@@ -24,6 +24,8 @@ const CANARY: &str = "Canary-Cell-Body-5e1d";
 /// A plain lowercase key, as a field name is, but one the cell made up: a
 /// key of a dynamic map (a child's `inputs`) never reaches the log.
 const KEY_CANARY: &str = "private_customer_id_5e1d";
+/// A `flow_unavailable` reason the gateway does not know: logged as `other`.
+const REASON_CANARY: &str = "reason_canary_7f3a";
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -104,6 +106,21 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
         let r = c.start("single-issue-cycle").await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
 
+        // A start refused for a reason the gateway does not know, and for one
+        // it maps.
+        cell.fail_next_with_body(
+            503,
+            json!({"error": "flow_unavailable", "reason": REASON_CANARY}),
+        );
+        let r = c.start("single-issue-cycle").await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+        cell.fail_next_with_body(
+            503,
+            json!({"error": "flow_unavailable", "reason": "not_in_store"}),
+        );
+        let r = c.start("single-issue-cycle").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+
         // An active list with one run of a decision kind the gateway does
         // not know, the canary as its kind, a key and a value: that run
         // alone is dropped.
@@ -166,6 +183,16 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
     let lines = sink.lines();
     let raw = String::from_utf8(sink.0.lock().expect("lock").clone()).expect("utf8");
     assert!(!raw.contains(CANARY), "a body byte reached the log: {raw}");
+    assert!(
+        !raw.contains(REASON_CANARY),
+        "a cell's reason reached the log: {raw}"
+    );
+    let unknown = &find(&lines, "elsa cell unavailable")["fields"];
+    assert_eq!(unknown["reason"], "other", "{unknown}");
+    assert_eq!(unknown["status"], 503, "{unknown}");
+    let mapped = &find(&lines, "elsa cell has no version of the flow")["fields"];
+    assert_eq!(mapped["reason"], "not_in_store", "{mapped}");
+    assert_eq!(mapped["endpoint"], PATH_START, "{mapped}");
     assert!(
         !raw.contains(KEY_CANARY),
         "a dynamic map key reached the log: {raw}"

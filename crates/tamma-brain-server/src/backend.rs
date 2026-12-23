@@ -829,6 +829,11 @@ struct CellErrorCodeBody {
     /// Legacy fallback error code field (`{"code":"unknown_instance"}`).
     #[serde(default)]
     code: Option<String>,
+    /// Why a `503 flow_unavailable` was refused. Any JSON value, so a
+    /// malformed one never hides `error`; read only through
+    /// [`CellErrorCodeBody::flow_reason`].
+    #[serde(default)]
+    reason: Option<serde_json::Value>,
 }
 
 impl CellErrorCodeBody {
@@ -844,6 +849,52 @@ impl CellErrorCodeBody {
     fn has_code(&self, expected: &str) -> bool {
         self.error.as_deref() == Some(expected) || self.code.as_deref() == Some(expected)
     }
+
+    /// The `reason` as one of [`CELL_FLOW_REASONS`], or `"other"` for an
+    /// unknown, missing or non-string one. Never the cell's own string.
+    fn flow_reason(&self) -> &'static str {
+        let reason = self.reason.as_ref().and_then(serde_json::Value::as_str);
+        CELL_FLOW_REASONS
+            .iter()
+            .copied()
+            .find(|known| Some(*known) == reason)
+            .unwrap_or("other")
+    }
+}
+
+/// The code of a cell's `503` when it has no version of a flow to start
+/// (Tamma `BrainCellBridgeService.FlowUnavailable`).
+const CELL_ERROR_FLOW_UNAVAILABLE: &str = "flow_unavailable";
+
+/// The cell's `flow_unavailable` reasons (Tamma `Tamma.FlowStore.BrainFlowReasons`):
+/// the only values the gateway logs. Anything else is logged as `other`.
+const CELL_FLOW_REASONS: [&str; 15] = [
+    "store_unreachable",
+    "store_access_denied",
+    "store_empty",
+    "store_not_configured",
+    "index_malformed",
+    "bad_signature",
+    "wrong_store",
+    "index_went_back",
+    "index_changed_without_new_number",
+    "definition_missing",
+    "wrong_hash",
+    "cell_error",
+    "store_not_checked_yet",
+    "not_in_store",
+    "no_valid_version",
+];
+
+/// The `flow_unavailable` reasons of a start that won't pass until the flow
+/// store changes or the cell next checks it: the cell's index has no valid
+/// version of the flow. On a start only, the client sees
+/// `WORKFLOW.NOT_AVAILABLE` with no retry-after; every other reason, and
+/// these on any other call, stay `CELL.UNAVAILABLE`.
+const CELL_FLOW_REASONS_NOT_AVAILABLE: [&str; 2] = ["not_in_store", "no_valid_version"];
+
+fn workflow_not_available() -> CoreError {
+    CoreError::NotAvailable("This workflow is not available right now.".into())
 }
 
 /// A cell's `409` as the client sees it (Tamma #806): status 409 always.
@@ -860,9 +911,7 @@ fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
         return CoreError::Conflict("workflow cell rejected the step");
     };
     match code {
-        CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE => {
-            CoreError::NotAvailable("This workflow is not available right now.".into())
-        }
+        CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE => workflow_not_available(),
         CELL_CONFLICT_INSTANCE_FINISHED => CoreError::InstanceFinished,
         code => CoreError::Conflict(code),
     }
@@ -2047,7 +2096,29 @@ impl ElsaCellBackend {
                 return Err(CoreError::UnsupportedInPool);
             }
             410 => return Err(CoreError::VersionRetired),
-            502..=504 => {
+            503 => {
+                // Only a start maps a refusal: on a step, an answer or a
+                // cancel the run exists and the call may pass on a retry.
+                let reason = read_cell_error_body(&mut resp)
+                    .await
+                    .filter(|b| b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .map(|b| b.flow_reason());
+                if let Some(reason) = reason
+                    .filter(|r| path == PATH_START && CELL_FLOW_REASONS_NOT_AVAILABLE.contains(r))
+                {
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        endpoint = path,
+                        status,
+                        reason,
+                        "elsa cell has no version of the flow"
+                    );
+                    return Err(workflow_not_available());
+                }
+                tracing::warn!(cell_id = %cell.cell_id, status, reason, "elsa cell unavailable");
+                return Err(unavailable());
+            }
+            502 | 504 => {
                 tracing::warn!(cell_id = %cell.cell_id, status, "elsa cell unavailable");
                 return Err(unavailable());
             }
