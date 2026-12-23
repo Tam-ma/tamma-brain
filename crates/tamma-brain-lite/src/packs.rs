@@ -140,6 +140,11 @@ pub struct LitePacks {
     /// `(pack_id, workflow_id)` that the trusted index turns off for new
     /// runs (`workflows.<id>.enabled: false`).
     pub disabled: BTreeSet<(String, String)>,
+    /// `(pack_id, workflow_id)` of the new-run packs whose spawn tree, at
+    /// any depth, reaches a workflow [`Self::disabled`] turns off in the
+    /// same pack, with the first such workflow. New runs of it are refused
+    /// as the off workflow's would be; runs already going still spawn it.
+    pub off_in_tree: BTreeMap<(String, String), String>,
     /// The hash of each stage prompt the engine's texts are, by index key:
     /// what a new run pins. Empty but for [`Need::NewRun`].
     pub prompt_pins: Arc<BTreeMap<String, String>>,
@@ -164,6 +169,14 @@ impl LitePacks {
     pub fn is_disabled(&self, pack_id: &str, workflow_id: &str) -> bool {
         self.disabled
             .contains(&(pack_id.to_string(), workflow_id.to_string()))
+    }
+
+    /// The workflow, turned off in `pack_id`, that a run of `workflow_id`
+    /// there can spawn at any depth; `None` when it spawns none that is off.
+    pub fn off_in_tree(&self, pack_id: &str, workflow_id: &str) -> Option<&str> {
+        self.off_in_tree
+            .get(&(pack_id.to_string(), workflow_id.to_string()))
+            .map(String::as_str)
     }
 
     /// What a new run of `workflow_id` in `pack` pins: the hash of every
@@ -278,6 +291,37 @@ pub struct PackCache {
     current_prompts: RefCell<Option<CurrentPrompts>>,
 }
 
+/// For each workflow of the new-run packs `active` whose spawn tree reaches
+/// one that `disabled` turns off in the same pack: the first such workflow.
+/// One log line each, with ids only: the pack, the workflow a start names
+/// and the off workflow it would spawn.
+fn off_in_trees(
+    active: &[CompiledPack],
+    disabled: &BTreeSet<(String, String)>,
+    log: &dyn Fn(&str),
+) -> BTreeMap<(String, String), String> {
+    let mut out = BTreeMap::new();
+    if disabled.is_empty() {
+        return out;
+    }
+    for pack in active {
+        for id in pack.workflows.keys() {
+            let off = pack
+                .spawned_from(id)
+                .into_iter()
+                .find(|c| disabled.contains(&(pack.pack_id.clone(), c.to_string())));
+            if let Some(off) = off {
+                log(&format!(
+                    "{}: new runs of {id} refused: it spawns {off}, which is off",
+                    pack.pack_id
+                ));
+                out.insert((pack.pack_id.clone(), id.clone()), off.to_string());
+            }
+        }
+    }
+    out
+}
+
 impl PackCache {
     /// The engine with what `need` takes. `log` gets one line for each thing
     /// that is wrong: ids, versions and reasons, never content.
@@ -306,12 +350,13 @@ impl PackCache {
                         self.load(&from, tag, v).await.ok_or(UNAVAILABLE)?;
                     }
                     let pinned = self.pinned(&from, run_id).await?;
-                    let base = self.engine(settings, now)?;
+                    let base = self.engine(settings, now, log)?;
                     // Exactly what the run pinned, never the index's.
                     return Ok(Rc::new(LitePacks {
                         engine: base.engine.with_prompts(pinned.clone().unwrap_or_default()),
                         incomplete: base.incomplete,
                         disabled: base.disabled.clone(),
+                        off_in_tree: base.off_in_tree.clone(),
                         prompt_pins: Arc::default(),
                         prompt_scope: PromptScope::Run {
                             run_id: run_id.clone(),
@@ -322,19 +367,20 @@ impl PackCache {
                 _ => {
                     self.choose(&from, trusted.clone()).await?;
                     self.current(&from, &trusted).await;
-                    let base = self.engine(settings, now)?;
+                    let base = self.engine(settings, now, log)?;
                     let current = self.current_for(&trusted).unwrap_or_default();
                     return Ok(Rc::new(LitePacks {
                         engine: base.engine.with_prompts(current.texts),
                         incomplete: base.incomplete,
                         disabled: base.disabled.clone(),
+                        off_in_tree: base.off_in_tree.clone(),
                         prompt_pins: current.pins,
                         prompt_scope: PromptScope::NewRuns,
                     }));
                 }
             }
         }
-        self.engine(settings, now)
+        self.engine(settings, now, log)
     }
 
     /// The current prompts, when they are those of `trusted` and of the
@@ -647,7 +693,12 @@ impl PackCache {
         out
     }
 
-    fn engine(&self, settings: &LiteSettings, now: u64) -> CoreResult<Rc<LitePacks>> {
+    fn engine(
+        &self,
+        settings: &LiteSettings,
+        now: u64,
+        log: &dyn Fn(&str),
+    ) -> CoreResult<Rc<LitePacks>> {
         if let Some(b) = &*self.built.borrow() {
             return Ok(b.clone());
         }
@@ -671,6 +722,19 @@ impl PackCache {
             }
         }
         active.sort_by(|a, b| a.pack_id.cmp(&b.pack_id));
+        let disabled: BTreeSet<(String, String)> = trusted
+            .as_ref()
+            .map(|t| {
+                let flows = t.index.flows.iter();
+                flows
+                    .flat_map(|(pack, f)| {
+                        f.disabled_workflows()
+                            .map(move |w| (pack.clone(), w.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let off_in_tree = off_in_trees(&active, &disabled, log);
         let registry =
             PlaybookRegistry::with_unrunnable(active, pinned, waits, chosen.waiting, now);
         // No prompt texts: a request gets those it may send, by its need.
@@ -683,18 +747,8 @@ impl PackCache {
             prompt_pins: Arc::default(),
             prompt_scope: PromptScope::None,
             incomplete: chosen.incomplete,
-            disabled: trusted
-                .as_ref()
-                .map(|t| {
-                    let flows = t.index.flows.iter();
-                    flows
-                        .flat_map(|(pack, f)| {
-                            f.disabled_workflows()
-                                .map(move |w| (pack.clone(), w.to_string()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            disabled,
+            off_in_tree,
         });
         *self.built.borrow_mut() = Some(built.clone());
         Ok(built)
@@ -874,5 +928,51 @@ pub fn now_or_never<T>(f: impl Future<Output = T>) -> Option<T> {
     match std::pin::pin!(f).poll(&mut cx) {
         std::task::Poll::Ready(v) => Some(v),
         std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(test)]
+mod off_in_tree_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    fn pack() -> CompiledPack {
+        let mut v: serde_json::Value =
+            serde_json::from_str(tamma_brain_core::sample::V1_0_0).expect("json");
+        v["pack_id"] = "made".into();
+        CompiledPack::compile(&v.to_string(), &|_| None).expect("pack")
+    }
+
+    /// A parent that spawns an off workflow is listed with it, and the log
+    /// line names only ids: the pack, the parent and the off child.
+    #[test]
+    fn a_parent_of_an_off_child_is_listed_and_logged_by_id() {
+        let off: BTreeSet<_> = [("made".to_string(), "sample-part".to_string())].into();
+        let lines = RefCell::new(Vec::new());
+        let log = |l: &str| lines.borrow_mut().push(l.to_string());
+        let out = off_in_trees(&[pack()], &off, &log);
+        assert_eq!(
+            out,
+            BTreeMap::from([(
+                ("made".to_string(), "sample-fanout".to_string()),
+                "sample-part".to_string()
+            )])
+        );
+        assert_eq!(
+            lines.into_inner(),
+            ["made: new runs of sample-fanout refused: it spawns sample-part, which is off"]
+        );
+    }
+
+    /// Off in another pack, or nothing off: no entry, no line.
+    #[test]
+    fn another_packs_flag_does_not_count() {
+        let lines = RefCell::new(Vec::new());
+        let log = |l: &str| lines.borrow_mut().push(l.to_string());
+        let other: BTreeSet<_> = [("other".to_string(), "sample-part".to_string())].into();
+        assert!(off_in_trees(&[pack()], &other, &log).is_empty());
+        assert!(off_in_trees(&[pack()], &BTreeSet::new(), &log).is_empty());
+        assert!(lines.into_inner().is_empty());
     }
 }

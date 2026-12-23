@@ -243,8 +243,14 @@ fn workflow_gate(
     }
     // Turned off in the pack a new run would pin; the same id in another
     // pack is another flow.
+    // So is one whose spawn tree, at any depth, reaches a workflow turned
+    // off there: children run from the same pack. Only `spawn` counts; Lite
+    // offers no workflow at the end of a run. Runs already going still
+    // spawn it.
     if let Some((pack, wf)) = &resolved {
-        if packs.is_disabled(&pack.pack_id, &wf.workflow_id) {
+        if packs.is_disabled(&pack.pack_id, &wf.workflow_id)
+            || packs.off_in_tree(&pack.pack_id, &wf.workflow_id).is_some()
+        {
             return Err(CoreError::NotAvailable(WORKFLOW_DISABLED.into()));
         }
     }
