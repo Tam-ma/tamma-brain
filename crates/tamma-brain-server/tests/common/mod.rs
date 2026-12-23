@@ -254,6 +254,11 @@ impl Harness {
         self.now_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
+    /// Set the clock back `ms` (a clock that jumped ahead, corrected).
+    pub fn set_back(&self, ms: u64) {
+        self.now_ms.fetch_sub(ms, Ordering::Relaxed);
+    }
+
     /// The harness clock, for loopback mock services.
     pub fn clock(&self) -> Clock {
         let clock_ms = self.now_ms.clone();
