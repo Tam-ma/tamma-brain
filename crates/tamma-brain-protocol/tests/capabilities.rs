@@ -453,12 +453,12 @@ fn a_step_needs_the_capabilities_its_features_name() {
     );
     assert_eq!(
         step_lacks(&read_only, &calls, None),
-        Some("read_only_steps")
+        Some(StepLack::Capability("read_only_steps"))
     );
     let some = vec!["seats".to_string()];
     assert_eq!(
         step_lacks(&read_only, &calls, Some(&some)),
-        Some("read_only_steps")
+        Some(StepLack::Capability("read_only_steps"))
     );
     let has = vec!["seats".to_string(), "read_only_steps".to_string()];
     assert_eq!(step_lacks(&read_only, &calls, Some(&has)), None);
@@ -471,7 +471,8 @@ fn a_step_needs_the_capabilities_its_features_name() {
         action: "sample.tracker.action".into(),
         params: None,
     };
-    assert!(StepFeature::TrackerAction("sample.tracker.action").in_step(&plain, &[tracker.clone()]));
+    assert!(StepFeature::TrackerAction("sample.tracker.action")
+        .in_step(&plain, std::slice::from_ref(&tracker)));
     assert!(!StepFeature::TrackerAction("sample_action").in_step(&plain, &[tracker]));
 }
 
@@ -513,7 +514,7 @@ fn engine_18_capabilities_are_negotiable_and_each_call_needs_its_own() {
     };
     let none = StepExtras::default();
     assert_eq!(
-        step_capabilities(&none, &[merge.clone()]),
+        step_capabilities(&none, std::slice::from_ref(&merge)),
         vec!["pr_delivery"]
     );
     assert_eq!(
@@ -583,9 +584,9 @@ fn a_param_keyed_rule_holds_back_unknown_values() {
     };
     let flow_one = call(Some(serde_json::json!({"flow": "sample.flow.one"})));
     let flow_two = call(Some(serde_json::json!({"flow": "sample.flow.two"})));
-    assert_eq!(lacks(&[flow_one.clone()], &one), None);
+    assert_eq!(lacks(std::slice::from_ref(&flow_one), &one), None);
     assert_eq!(
-        lacks(&[flow_one.clone()], &[]),
+        lacks(std::slice::from_ref(&flow_one), &[]),
         Some(StepLack::Capability("sample_one"))
     );
     assert_eq!(
@@ -637,11 +638,14 @@ fn engine_19_local_flow_run_needs_the_capability_of_its_flow() {
         "flow": "run.worktrees.prepare",
         "repository": {"fill": "{sample.repository}"}
     })));
-    assert_eq!(step_lacks(&none, &[prepare.clone()], Some(&every)), None);
+    assert_eq!(
+        step_lacks(&none, std::slice::from_ref(&prepare), Some(&every)),
+        None
+    );
     assert_eq!(
         step_lacks(
             &none,
-            &[prepare.clone()],
+            std::slice::from_ref(&prepare),
             Some(&["pr_delivery".to_string()])
         ),
         Some(StepLack::Capability("local_flows"))

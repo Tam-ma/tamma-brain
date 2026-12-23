@@ -1275,6 +1275,13 @@
             }
           ]
         },
+        "read_only": {
+          "description": "Tamma engine 17: the client refuses every action above a read in the model's turn. Only ever `true`; left out otherwise.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "reads_stages": {
           "description": "Earlier stages whose output the client adds to this step, as on [`crate::StepDirective::reads_stages`].",
           "type": [

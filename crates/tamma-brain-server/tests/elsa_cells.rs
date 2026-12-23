@@ -14908,8 +14908,14 @@ async fn a_read_only_step_reaches_the_client_unchanged() {
             200,
             cell_answer(&start.body, json!({"kind": "execute", "body": step})),
         );
+        // A client that declares read_only_steps on this request too.
         owner
-            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                       "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+                READ_ONLY_CLIENT,
+            )
             .await
     };
 
@@ -14986,7 +14992,11 @@ async fn a_read_only_step_reaches_the_client_unchanged() {
         }),
     );
     let again = owner
-        .respond(json!({"run_token": start.body["run_token"], "resume_state": "suspended"}))
+        .post_with_headers(
+            "/v1/workflows/respond",
+            json!({"run_token": start.body["run_token"], "resume_state": "suspended"}),
+            READ_ONLY_CLIENT,
+        )
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(again.body["decision"]["kind"], "execute", "{}", again.body);
@@ -15003,7 +15013,12 @@ async fn a_read_only_step_reaches_the_client_unchanged() {
     sent["decision"]["body"]["children"][0]["step"]["read_only"] = json!(true);
     t.desktop[0].fail_next_with_body(200, sent);
     let next = owner
-        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .post_with_headers(
+            "/v1/workflows/next-step",
+            json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                   "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+            READ_ONLY_CLIENT,
+        )
         .await;
     assert_eq!(next.status, StatusCode::OK, "{}", next.body);
     assert_eq!(
