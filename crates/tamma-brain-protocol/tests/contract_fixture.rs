@@ -1694,3 +1694,46 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
     answer["run_token"] = Value::from("v1.sample-token");
     round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
 }
+
+/// Tamma engine 16: a `git.release.publish` tracker_action with a
+/// `{"from": "stage.field"}` param round-trips unchanged, as a call and
+/// inside the step example that makes it; the stage it names is one the step
+/// reads. A start's `release_publish` round-trips as sent. The wire shape is
+/// engine 14's: only the action name and the capability are new.
+#[test]
+fn engine_16_release_publish_round_trips() {
+    use tamma_brain_protocol::{StartRunRequest, CAPABILITY_RELEASE_PUBLISH};
+    let f = fixture();
+    let want = serde_json::json!({
+        "type": "tracker_action",
+        "action": "git.release.publish",
+        "params": {"items": {"from": "draft_release.releases"}}
+    });
+    round_trips::<ExactCall>("release publish call", &want);
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| {
+            s["exact_calls"]
+                .as_array()
+                .is_some_and(|cs| cs.contains(&want))
+        })
+        .expect("a step with a release publish call");
+    round_trips::<InternalStep>("step with a release publish call", step);
+    let (stage, _) = want["params"]["items"]["from"]
+        .as_str()
+        .and_then(|p| p.rsplit_once('.'))
+        .expect("stage.field");
+    assert!(
+        items(step, "reads_stages").iter().any(|r| r == stage),
+        "{step}"
+    );
+    let start = items(&f, "start_requests")
+        .iter()
+        .find(|s| {
+            s["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == CAPABILITY_RELEASE_PUBLISH))
+        })
+        .expect("a start with release_publish");
+    round_trips::<StartRunRequest>("start with release_publish", start);
+}

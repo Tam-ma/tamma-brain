@@ -216,3 +216,91 @@ fn data_calls_is_negotiable_in_the_header_and_the_body() {
     merge_header_capabilities_all(&mut merged, ["data_calls"]).expect("merge");
     assert_eq!(merged.capabilities, Some(vec!["data_calls".to_string()]));
 }
+
+/// Tamma engine 16: Desktop declares `release_publish` in the header too,
+/// after the older ones. The token is within the capability bounds, and in
+/// the body it passes as any other.
+#[test]
+fn release_publish_is_negotiable_in_the_header_and_the_body() {
+    use tamma_brain_protocol::{
+        check_capabilities, limits, CAPABILITY_DATA_CALLS, CAPABILITY_RELEASE_PUBLISH,
+    };
+    assert_eq!(CAPABILITY_RELEASE_PUBLISH, "release_publish");
+    assert!(CAPABILITY_RELEASE_PUBLISH.chars().count() <= limits::MAX_CAPABILITY_CHARS);
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["release_publish, data_calls"]).expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_DATA_CALLS.to_string(),
+            CAPABILITY_RELEASE_PUBLISH.to_string(),
+        ])
+    );
+    assert!(client_declares(
+        req.capabilities.as_deref(),
+        CAPABILITY_RELEASE_PUBLISH
+    ));
+    // In the body, kept as sent.
+    let req = request(Some(vec!["release_publish".into()]));
+    check_capabilities(&req).expect("body");
+    let mut merged = req.clone();
+    merge_header_capabilities_all(&mut merged, ["release_publish"]).expect("merge");
+    assert_eq!(
+        merged.capabilities,
+        Some(vec!["release_publish".to_string()])
+    );
+}
+
+/// Desktop's full set: every header capability (engine 16's
+/// `release_publish` included) and the body-only `acceptance` and
+/// `file_issue`. Sent in the body and the header at once, it stays within
+/// `MAX_CAPABILITIES` and the header's byte bound, each token at most
+/// `MAX_CAPABILITY_CHARS`.
+#[test]
+fn desktops_full_capability_set_fits_max_capabilities() {
+    use tamma_brain_protocol::{check_capabilities, limits};
+    // Desktop's set, hard-coded on purpose: update it (and the count below)
+    // with each new Desktop capability, together with the list under
+    // "Desktop's full capability set" in docs/DESKTOP-CLIENT.md. Per-engine
+    // capabilities are described in docs/CELL-ARCHITECTURE.md.
+    const HEADER: &str = "optional_max_turns, reads_stages, for_each, calls_and_fill, seats, \
+        for_each_flows, stage_prompts, data_calls, release_publish";
+    const BODY_ONLY: [&str; 2] = ["acceptance", "file_issue"];
+    let header: Vec<&str> = HEADER.split(',').map(str::trim).collect();
+    let total = header.len() + BODY_ONLY.len();
+    assert_eq!(total, 11);
+    assert!(
+        total <= limits::MAX_CAPABILITIES,
+        "{total} > {}",
+        limits::MAX_CAPABILITIES
+    );
+    for c in header.iter().chain(&BODY_ONLY) {
+        assert!(c.chars().count() <= limits::MAX_CAPABILITY_CHARS, "{c}");
+    }
+
+    // Every header token is negotiable: all of them reach the request.
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, [HEADER]).expect("merge all");
+    assert_eq!(
+        req.capabilities.as_deref(),
+        Some(
+            header
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .as_slice()
+        )
+    );
+
+    // The whole set in the body, and again in the header: kept once each.
+    let all: Vec<String> = BODY_ONLY
+        .iter()
+        .chain(&header)
+        .map(|c| c.to_string())
+        .collect();
+    let req = request(Some(all.clone()));
+    check_capabilities(&req).expect("body");
+    let mut merged = req.clone();
+    merge_header_capabilities_all(&mut merged, [HEADER]).expect("merge");
+    assert_eq!(merged.capabilities, Some(all));
+}

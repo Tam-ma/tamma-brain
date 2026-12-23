@@ -549,6 +549,20 @@ client has; the cell and the gateway never see what is in it.
 * Lite's pack engine has no data calls: it refuses every `tracker_action` when a pack loads
   ("exact call not available in Lite flows"), so a `from` never reaches a Lite run.
 
+**Release publish (Tamma engine 16).** The call `git.release.publish` is a `tracker_action`
+with engine 14 params (`{"items": {"from": "draft_release.releases"}}`, made up), so the wire
+shape does not change: the gateway bounds it as any `tracker_action`, checks no action name,
+and passes it on unchanged.
+
+* Clients declare the start capability `release_publish` **in addition to** `data_calls`:
+  the call's params are a data call. A flow with the call, or a child flow it starts, needs
+  both; a client that declares only `release_publish` gets `422 client_update_required` on a
+  start, and its catalog leaves the flow out.
+* On a start either capability may come in the body or the `x-tamma-client-capabilities`
+  header. The catalog request (`GET /v1/workflows/catalog`) has no body, so it negotiates
+  through the header only; both reach the cell there too.
+* Lite refuses it at pack load, as every `tracker_action`.
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
