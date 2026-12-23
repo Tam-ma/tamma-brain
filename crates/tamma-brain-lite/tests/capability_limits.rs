@@ -78,15 +78,13 @@ fn sixty_four_capabilities_start_and_sixty_five_are_refused() {
     refused(&start(&s, &t, body(62), &[]), "too many capabilities");
 
     // Header: 64 made-up names of the longest length, on one line or one
-    // a line, beside the body's 3. The 65th passes the header's byte bound.
+    // a line, beside the body's 3. On one line the 65th breaks the header's
+    // byte bound. (Names Lite does not know are dropped and not counted, so
+    // 65 a line, 2080 bytes, still start: only the server caps the lines.)
     started(&start(&s, &t, required(), &[made_up(64).join(", ")]));
     started(&start(&s, &t, required(), &made_up(64)));
     refused(
         &start(&s, &t, required(), &[made_up(65).join(", ")]),
-        "capability header too long",
-    );
-    refused(
-        &start(&s, &t, required(), &made_up(65)),
         "capability header too long",
     );
 
