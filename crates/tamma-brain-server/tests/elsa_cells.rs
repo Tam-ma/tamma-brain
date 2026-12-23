@@ -1773,6 +1773,40 @@ async fn real_cell_contract() {
         stage_prompt_cases(&prompt_seat).await;
     }
 
+    // 4.8. Engine 15 (Tamma #826): asks the client's Orchestrator may answer,
+    //      and Tamma #821: a step that edits reads a later stage once it has
+    //      run. Each on a seat of its own, over the run's made-up store. A
+    //      matrix entry that requires them (REQUIRE_ORCHESTRATOR_ASKS,
+    //      REQUIRE_LATER_READS) fails here when run.sh did not find them
+    //      (run.sh fails first; this is the second lock).
+    for (feature, found) in [
+        ("ORCHESTRATOR_ASKS", orchestrator_asks()),
+        ("LATER_READS", later_reads()),
+    ] {
+        let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
+        assert!(
+            found || !required,
+            "this cell version requires the {feature} cases"
+        );
+    }
+    if orchestrator_asks() {
+        assert!(
+            store,
+            "the Orchestrator ask cases need the run's flow store"
+        );
+        let seat = h
+            .client_on("contract", "orchestrator-seat", CellPool::Desktop)
+            .await;
+        orchestrator_ask_cases(&seat).await;
+    }
+    if later_reads() {
+        assert!(store, "the later reads case needs the run's flow store");
+        let seat = h
+            .client_on("contract", "later-reads-seat", CellPool::Desktop)
+            .await;
+        later_reads_case(&seat).await;
+    }
+
     // 5. S7: Autonomous DelayFor wait timer firing (WITHOUT calling /respond first).
     let timed = task(&["plan-approval", "wait-timeout:2"]);
     let start_timed = c
@@ -2600,7 +2634,16 @@ const CODED_DESKTOP_ONLY: [&str; 1] = ["desktop-coding"];
 const CODED_CHILD_ONLY: [&str; 1] = ["desktop-subtask"];
 /// Made-up catalog flows whose ids the cells before Tamma #817 have no entry
 /// for in their list in code: those cells start and list them nowhere.
-const ONLY_FROM_817: [&str; 3] = ["file-issues", "hosted-notes", "local-notes"];
+const ONLY_FROM_817: [&str; 5] = [
+    "file-issues",
+    "fix-and-check",
+    "hosted-notes",
+    "local-notes",
+    "sort-out",
+];
+/// The made-up flow that names a later stage in `reads_stages` (Tamma #821):
+/// a cell before #821 refuses (and skips) it, so it lists it nowhere.
+const LATER_READS_FLOW: &str = "fix-and-check";
 /// What a store flow needs a client to declare, beyond `optional_max_turns,
 /// for_each`, before a cell lists or starts it: the made-up flows' features
 /// (tests/cell-contract/flows/generate.py), from engine 9 on.
@@ -2626,6 +2669,7 @@ fn store_roots_in(pool: &str) -> Vec<String> {
                 && !CODED_CHILD_ONLY.contains(&f.id.as_str())
                 && !(pool == "saas" && CODED_DESKTOP_ONLY.contains(&f.id.as_str()))
                 && (file_pools() || !ONLY_FROM_817.contains(&f.id.as_str()))
+                && (later_reads() || f.id != LATER_READS_FLOW)
         })
         .map(|f| f.id)
         .collect()
@@ -2656,6 +2700,18 @@ fn file_pools() -> bool {
 /// run.sh reads it from their source.
 fn data_calls() -> bool {
     std::env::var("CELL_CONTRACT_DATA_CALLS").is_ok_and(|v| v == "1")
+}
+
+/// Cells with asks the client's Orchestrator may answer (Tamma #826, engine
+/// 15): run.sh reads it from their source.
+fn orchestrator_asks() -> bool {
+    std::env::var("CELL_CONTRACT_ORCHESTRATOR_ASKS").is_ok_and(|v| v == "1")
+}
+
+/// Cells that let a step that edits name a later stage in `reads_stages`
+/// (Tamma #821): run.sh reads it from their source.
+fn later_reads() -> bool {
+    std::env::var("CELL_CONTRACT_LATER_READS").is_ok_and(|v| v == "1")
 }
 
 /// The run ids of the seat's active runs on the client's pool, children too.
@@ -3138,6 +3194,477 @@ async fn data_call_cases(c: &Client<'_>) {
         "{}",
         shown(&cancelled.body)
     );
+}
+
+/// The catalog spec (`customProperties.tamma:catalogSpec`) of the store flow
+/// `id`, from its newest file in tests/cell-contract/flows.
+fn store_spec(id: &str) -> Value {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cell-contract/flows")
+        .join(id);
+    let mut versions: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{id}: {e}"))
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    versions.sort();
+    let newest = versions
+        .last()
+        .unwrap_or_else(|| panic!("{id}: no version"));
+    let def: Value =
+        serde_json::from_slice(&std::fs::read(newest).expect("flow file")).expect("flow JSON");
+    let spec = def["customProperties"]["tamma:catalogSpec"].clone();
+    assert!(spec["stages"].is_array(), "{id}: no catalog spec");
+    spec
+}
+
+/// Whether the cell marks a choice of an ask with `"answers": "orchestrator"`
+/// for the Orchestrator (Tamma #826): only a choice that keeps the run going.
+/// `retry` does (the made-up flow locks no hash); `escalate`, `halt` and an
+/// `end` stay the person's. The made-up flow uses no other route here.
+fn orchestrator_may_pick(route: &Value) -> bool {
+    match route.as_str() {
+        Some("retry") => true,
+        Some("escalate" | "halt") => false,
+        _ if route.get("end").is_some() => false,
+        _ => panic!(
+            "no rule here for the route {route}: keep the made-up ask's choices to retry, escalate, halt and end"
+        ),
+    }
+}
+
+/// The `failed` route's ask of a made-up stage, and its choices sorted by id
+/// (the order of the options on the wire is the cell's).
+fn failed_ask(stage: &Value) -> (Value, Vec<(String, Value)>) {
+    let ask = stage["routes"]["failed"]["ask"].clone();
+    let mut choices: Vec<(String, Value)> = ask["choices"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no choices: {}", shown(stage)))
+        .iter()
+        .map(|(id, route)| (id.clone(), route.clone()))
+        .collect();
+    choices.sort_by(|a, b| a.0.cmp(&b.0));
+    (ask, choices)
+}
+
+/// A wait's options sorted by id, each checked to have exactly the agreed
+/// keys: `id` and a `label`, and `"orchestrator": true` when `marked` names
+/// it. An option that is not marked has no `orchestrator` key at all.
+fn check_wait_options(what: &str, wait: &Value, marked: &[(String, bool)]) {
+    let mut options: Vec<Value> = wait["options"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: no options: {}", shown(wait)))
+        .clone();
+    options.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let ids: Vec<&str> = options
+        .iter()
+        .map(|o| o["id"].as_str().expect("option id"))
+        .collect();
+    let want: Vec<&str> = marked.iter().map(|(id, _)| id.as_str()).collect();
+    eprintln!(
+        ">>> Orchestrator check: {what}: options {}",
+        shown(&json!(options))
+    );
+    assert_eq!(ids, want, "{what}: {}", shown(wait));
+    for (option, (id, may)) in options.iter().zip(marked) {
+        let keys: Vec<&str> = option
+            .as_object()
+            .expect("option")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            option["label"].as_str().is_some_and(|l| !l.is_empty()),
+            "{what}: {id} has no label: {}",
+            shown(option)
+        );
+        if *may {
+            assert_eq!(
+                option.get("orchestrator"),
+                Some(&json!(true)),
+                "{what}: {id} is the Orchestrator's to pick, and the client is not told: {}",
+                shown(option)
+            );
+            assert_eq!(keys.len(), 3, "{what}: {}", shown(option));
+        } else {
+            assert!(
+                option.get("orchestrator").is_none(),
+                "{what}: {id} is the person's, and carries an orchestrator key: {}",
+                shown(option)
+            );
+            assert_eq!(keys.len(), 2, "{what}: {}", shown(option));
+        }
+    }
+}
+
+/// The seat's active run of `workflow`: the one run of it the seat has.
+async fn active_run_of(c: &Client<'_>, workflow: &str) -> Value {
+    let active = c.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", shown(&active.body));
+    let runs: Vec<&Value> = active.body["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter(|r| r["workflow_id"] == workflow || r["flow_id"] == workflow)
+        .collect();
+    assert_eq!(runs.len(), 1, "{workflow}: {}", shown(&active.body));
+    runs[0].clone()
+}
+
+/// A step that fails, a wait comes, and the same step sent again: the
+/// gateway replays its answer. Then the seat's active runs (read again):
+/// the run waits there with the same wait. `marked` is what each option
+/// must say. Returns the wait.
+async fn fail_into_wait(
+    c: &Client<'_>,
+    workflow: &str,
+    cur: &mut Cursor,
+    directive: &Value,
+    marked: &[(String, bool)],
+) -> Value {
+    let what = format!("{workflow} at {}", cur.stage);
+    let before = cur.clone();
+    let failed = as_role(json!({"status": "failed", "documents": []}), directive);
+    let (kind, waits) = cur.step(c, failed.clone()).await;
+    assert_eq!(kind, "await_human", "{what}: {}", shown(&waits.body));
+    let wait = waits.body["decision"]["body"].clone();
+    assert_eq!(wait["stage_id"], before.stage.as_str(), "{}", shown(&wait));
+    check_wait_options(&format!("{what}, the wait"), &wait, marked);
+
+    let again = c
+        .next(&before.run_token, before.step_seq, &before.stage, failed)
+        .await;
+    assert_eq!(
+        again.status,
+        StatusCode::OK,
+        "{what}: {}",
+        shown(&again.body)
+    );
+    assert!(
+        replayed(&again),
+        "{what}: the step sent again is not a replay"
+    );
+    check_wait_options(
+        &format!("{what}, the wait replayed"),
+        &again.body["decision"]["body"],
+        marked,
+    );
+    assert_eq!(again.body["decision"], waits.body["decision"]);
+
+    let run = active_run_of(c, workflow).await;
+    assert_eq!(
+        run["wait"]["wait_id"],
+        wait["wait_id"],
+        "{what}: {}",
+        shown(&run)
+    );
+    check_wait_options(
+        &format!("{what}, the wait read again"),
+        &run["wait"],
+        marked,
+    );
+    wait
+}
+
+/// Engine 15 (Tamma #826): the made-up `sort-out`. Its first stage's
+/// `failed` route is an ask with `"answers": "orchestrator"`: each option the
+/// Orchestrator may pick reaches the client with `"orchestrator": true` (on
+/// the wait, the replayed wait and the active run's wait), the others
+/// without the key. `answered_by: auto` on an unmarked option is the cell's
+/// `400 approval_requires_user`, passed on unchanged, and the run stays at
+/// the wait; on a marked option it is taken and the run goes on. Its second
+/// stage's ask has no `answers`: its wait looks as before, no option has the
+/// key. What the test expects comes from the flow's file.
+async fn orchestrator_ask_cases(c: &Client<'_>) {
+    const FLOW: &str = "sort-out";
+    let spec = store_spec(FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    // The test walks the file's first two stages in order.
+    let (asked, plain) = (&stages[0], &stages[1]);
+    let (ask, choices) = failed_ask(asked);
+    assert_eq!(ask["answers"], "orchestrator", "{FLOW}: {}", shown(asked));
+    let (plain_ask, plain_choices) = failed_ask(plain);
+    assert!(
+        plain_ask.get("answers").is_none(),
+        "{FLOW}: {}",
+        shown(plain)
+    );
+    let marked: Vec<(String, bool)> = choices
+        .iter()
+        .map(|(id, route)| (id.clone(), orchestrator_may_pick(route)))
+        .collect();
+    let pick = choices
+        .iter()
+        .find(|(_, route)| route == "retry")
+        .map(|(id, _)| id.clone())
+        .expect("a marked retry choice");
+    let unmarked: Vec<String> = marked
+        .iter()
+        .filter(|(_, may)| !may)
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert!(!unmarked.is_empty(), "{FLOW}: no choice stays the person's");
+
+    let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
+    let listed = catalog_entries("with Orchestrator asks", &r);
+    let entry = catalog_entry(&listed, FLOW)
+        .unwrap_or_else(|| panic!("{FLOW} is not listed: {}", shown(&r.body)));
+    assert_eq!(entry["available"], true, "{}", shown(entry));
+    let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut cur = Cursor::from_start(&start);
+    assert_eq!(cur.stage, asked["stage_id"].as_str().expect("stage id"));
+
+    let wait = fail_into_wait(c, FLOW, &mut cur, &start.body["directive"], &marked).await;
+    let wait_id = wait["wait_id"].as_str().expect("wait_id").to_string();
+
+    // `auto` on an option that stays the person's: the cell's 400, passed on.
+    for (n, choice) in unmarked.iter().enumerate() {
+        auto_refused(
+            c,
+            FLOW,
+            &cur,
+            &wait_id,
+            choice,
+            &format!("orchestrator-unmarked-{n}"),
+        )
+        .await;
+    }
+
+    // `auto` on the marked retry: taken, and the stage runs again.
+    let taken = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": pick,
+                "answered_by": "auto",
+                "client_request_id": "orchestrator-marked"
+            }),
+        )
+        .await;
+    eprintln!(
+        ">>> Orchestrator check: auto on the marked '{pick}': HTTP {} decision {} at {}",
+        taken.status.as_u16(),
+        taken.body["decision"]["kind"],
+        taken.body["decision"]["body"]["stage_id"]
+    );
+    assert_eq!(taken.status, StatusCode::OK, "{}", shown(&taken.body));
+    assert_eq!(cur.apply(&taken), "execute", "{}", shown(&taken.body));
+    assert_eq!(cur.stage, asked["stage_id"].as_str().expect("stage id"));
+
+    // The stage passes; the next one fails into a plain ask.
+    let directive = taken.body["decision"]["body"].clone();
+    let (kind, next) = cur.step(c, as_role(receipt(&[]), &directive)).await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    assert_eq!(cur.stage, plain["stage_id"].as_str().expect("stage id"));
+    let as_before: Vec<(String, bool)> = plain_choices
+        .iter()
+        .map(|(id, _)| (id.clone(), false))
+        .collect();
+    let directive = next.body["decision"]["body"].clone();
+    let wait = fail_into_wait(c, FLOW, &mut cur, &directive, &as_before).await;
+
+    // Only a person answers it: `auto` is refused on every option, and the
+    // run stays at the wait.
+    let wait_id = wait["wait_id"].as_str().expect("wait_id").to_string();
+    for (n, (choice, _)) in plain_choices.iter().enumerate() {
+        auto_refused(
+            c,
+            FLOW,
+            &cur,
+            &wait_id,
+            choice,
+            &format!("orchestrator-plain-{n}"),
+        )
+        .await;
+    }
+
+    // A person's retry is taken; the stage runs again, passes, and the run completes.
+    let (again, _) = plain_choices
+        .iter()
+        .find(|(_, route)| route == "retry")
+        .expect("a retry choice");
+    let retried = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": again,
+                "answered_by": "user",
+                "client_request_id": "orchestrator-plain-user"
+            }),
+        )
+        .await;
+    eprintln!(
+        ">>> Orchestrator check: the person's '{again}' on the plain ask: HTTP {} decision {} at {}",
+        retried.status.as_u16(),
+        retried.body["decision"]["kind"],
+        retried.body["decision"]["body"]["stage_id"]
+    );
+    assert_eq!(retried.status, StatusCode::OK, "{}", shown(&retried.body));
+    assert_eq!(cur.apply(&retried), "execute", "{}", shown(&retried.body));
+    assert_eq!(cur.stage, plain["stage_id"].as_str().expect("stage id"));
+    let directive = retried.body["decision"]["body"].clone();
+    let (kind, end) = cur.step(c, as_role(receipt(&[]), &directive)).await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
+}
+
+/// `answered_by: auto` on `choice` of the wait `wait_id`: the cell's `400
+/// approval_requires_user`, passed on unchanged, and the run of `workflow`
+/// still at that wait.
+async fn auto_refused(
+    c: &Client<'_>,
+    workflow: &str,
+    cur: &Cursor,
+    wait_id: &str,
+    choice: &str,
+    request_id: &str,
+) {
+    let refused = c
+        .post(
+            "/v1/workflows/respond",
+            json!({
+                "run_token": cur.run_token,
+                "wait_id": wait_id,
+                "choice": choice,
+                "answered_by": "auto",
+                "client_request_id": request_id
+            }),
+        )
+        .await;
+    eprintln!(
+        ">>> Orchestrator check: auto on the person's '{choice}' at {}: HTTP {} {} {}",
+        cur.stage,
+        refused.status.as_u16(),
+        refused.body["code"],
+        refused.body["message"]
+    );
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        shown(&refused.body)
+    );
+    assert_eq!(
+        refused.body["code"],
+        "bad_request",
+        "{}",
+        shown(&refused.body)
+    );
+    assert_eq!(
+        refused.body["message"],
+        "bad request: approval_requires_user",
+        "{}",
+        shown(&refused.body)
+    );
+    let run = active_run_of(c, workflow).await;
+    assert_eq!(run["wait"]["wait_id"], wait_id, "{}", shown(&run));
+}
+
+/// The tools of a step's provider turn, sorted.
+fn provider_tools(step: &Value) -> Vec<String> {
+    let turn = step["exact_calls"]
+        .as_array()
+        .and_then(|calls| calls.iter().find(|x| x["type"] == "provider_turn"))
+        .unwrap_or_else(|| panic!("no provider_turn: {}", shown(step)));
+    let mut tools: Vec<String> = turn["allowed_tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no allowed_tools: {}", shown(turn)))
+        .iter()
+        .map(|t| t.as_str().expect("tool").to_string())
+        .collect();
+    tools.sort();
+    tools
+}
+
+/// Tamma #821: the made-up `fix-and-check`. A step that edits (`fix`) names
+/// a later stage (`check`) in `reads_stages`, and that stage's `revise`
+/// route sends the run back to it. The cell takes the flow (it is listed and
+/// starts); the first time round the step does not read the later stage
+/// (it has not run); after the run was sent back, it does. What the test
+/// expects comes from the flow's file.
+async fn later_reads_case(c: &Client<'_>) {
+    const FLOW: &str = LATER_READS_FLOW;
+    let spec = store_spec(FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    let (fix, check) = (&stages[0], &stages[1]);
+    let fix_id = fix["stage_id"].as_str().expect("stage id");
+    let check_id = check["stage_id"].as_str().expect("stage id");
+    let reads = fix["reads_stages"]
+        .as_array()
+        .expect("reads_stages")
+        .clone();
+    assert!(
+        reads.iter().any(|r| r == check_id),
+        "{FLOW}: the first stage does not name the later one"
+    );
+    assert_eq!(
+        check["routes"]["revise"]["goto"], fix_id,
+        "{FLOW}: the later stage does not send the run back"
+    );
+    // The step edits: its turn has the file's tools, not only ones that read.
+    let mut tools: Vec<String> = fix["allowed_tools"]
+        .as_array()
+        .expect("allowed_tools")
+        .iter()
+        .map(|t| t.as_str().expect("tool").to_string())
+        .collect();
+    tools.sort();
+
+    let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
+    let listed = catalog_entries("with a later stage read", &r);
+    let entry = catalog_entry(&listed, FLOW)
+        .unwrap_or_else(|| panic!("{FLOW} is not listed: {}", shown(&r.body)));
+    assert_eq!(entry["available"], true, "{}", shown(entry));
+    let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+    let mut cur = Cursor::from_start(&start);
+    let first = &start.body["directive"];
+    eprintln!(
+        ">>> Later reads check: {fix_id} the first time round: reads_stages {}",
+        first["reads_stages"]
+    );
+    // It is the first stage: the first time round nothing it names has run.
+    assert_eq!(cur.stage, fix_id);
+    assert!(first.get("reads_stages").is_none(), "{}", shown(first));
+    eprintln!(
+        ">>> Later reads check: {fix_id} the first time round: tools {:?} (file: {tools:?})",
+        provider_tools(first)
+    );
+    assert_eq!(provider_tools(first), tools, "{}", shown(first));
+
+    let (kind, next) = cur.step(c, as_role(receipt(&[]), first)).await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    assert_eq!(cur.stage, check_id);
+    let revise = as_role(
+        json!({"status": "needs_revision", "documents": []}),
+        &next.body["decision"]["body"],
+    );
+    let (kind, back) = cur.step(c, revise).await;
+    assert_eq!(kind, "execute", "{}", shown(&back.body));
+    let again = &back.body["decision"]["body"];
+    eprintln!(
+        ">>> Later reads check: {fix_id} after {check_id} sent the run back: reads_stages {}",
+        again["reads_stages"]
+    );
+    assert_eq!(cur.stage, fix_id);
+    assert_eq!(again["reads_stages"], json!(reads), "{}", shown(again));
+    eprintln!(
+        ">>> Later reads check: {fix_id} after it was sent back: tools {:?} (file: {tools:?})",
+        provider_tools(again)
+    );
+    assert_eq!(provider_tools(again), tools, "{}", shown(again));
+
+    let (kind, next) = cur.step(c, as_role(receipt(&[]), again)).await;
+    assert_eq!(kind, "execute", "{}", shown(&next.body));
+    assert_eq!(cur.stage, check_id);
+    let (kind, end) = cur
+        .step(c, as_role(receipt(&[]), &next.body["decision"]["body"]))
+        .await;
+    assert_eq!(kind, "complete", "{}", shown(&end.body));
 }
 
 /// The made-up prompt files of the store (tests/cell-contract/prompts): the
