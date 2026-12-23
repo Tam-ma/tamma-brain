@@ -3744,8 +3744,7 @@ impl ElsaCellBackend {
         // replaces the unreadable list, then starts with a
         // `run.history_incomplete` event. No kind is filtered but v1's
         // `run.context` events. A cell before #869 answers an unreadable list
-        // `500 events_unreadable`: `call_body` makes that the client's
-        // `502 CELL.UPSTREAM_ERROR`.
+        // as an empty one with no flag.
         resp.run_context = bounded_context(resp.run_context.take()).filter(|_| claims.is_v2());
         if !claims.is_v2() {
             // v1 event shape: no origin, no context events.

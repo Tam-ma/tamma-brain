@@ -203,9 +203,9 @@ All are `POST` with a JSON body.
    `seq` goes on from the last event that can still be seen. Show the person that earlier
    events are missing; the run itself goes on. The gateway passes the flag and the events on
    unchanged, on v2 and v1, with an empty list too. Without the flag (the usual case) the
-   history is complete, and the answer is as before. A cell from before #869 answers such a
-   read with `500 events_unreadable`. The client then gets `502 CELL.UPSTREAM_ERROR`, the
-   gateway's answer to an upstream error. Ask again later; the run is not affected.
+   history is complete, and the answer is as before. A cell from before #869 (such as
+   `sha-bb8d481`, after a rollback) answers such a read with an empty list and no flag, until
+   the run's next event. It may look like an empty history; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,

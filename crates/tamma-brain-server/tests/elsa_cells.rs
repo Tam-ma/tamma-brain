@@ -6691,9 +6691,10 @@ async fn real_cell_rollback() {
     //     declaring marked_answers, with assumptions, left at its approval;
     //     (b) a `hold-notes` run whose event list was made unreadable and
     //     that went on one step (its new list starts with
-    //     `run.history_incomplete`), and (b') one whose list is still
-    //     unreadable; (c) a run of the store's engine-20 `hosted-summary`,
-    //     left at its step.
+    //     `run.history_incomplete`), and (b') and (b'') two whose lists are
+    //     still unreadable: (b') is only read on the rollback cells, (b'')
+    //     is stepped there; (c) a run of the store's engine-20
+    //     `hosted-summary`, left at its step.
     let before_20 = rollback_engine < REPAIR_ENGINE;
     let mut marked_run = None;
     if before_20 && marked_answers_found() && assumptions_found() {
@@ -6718,7 +6719,7 @@ async fn real_cell_rollback() {
         }
     }
     let mut history_runs = None;
-    if before_20 && history_incomplete_found() {
+    if before_20 && history_incomplete_found() && rollback_store {
         let hold = |title: &'static str| {
             let c = &c;
             async move {
@@ -6750,11 +6751,12 @@ async fn real_cell_rollback() {
             Some("run.history_incomplete")
         );
         let still = hold("(b')").await;
+        let later = hold("(b'')").await;
         eprintln!(
-            ">>> {RB}: (b) left at '{}' with a new list {kinds:?}; (b') left with its list unreadable",
+            ">>> {RB}: (b) left at '{}' with a new list {kinds:?}; (b') and (b'') left with their lists unreadable",
             went.stage
         );
-        history_runs = Some((went, next.body["decision"]["body"].clone(), still));
+        history_runs = Some((went, next.body["decision"]["body"].clone(), still, later));
     }
     let mut repair_run = None;
     let saas = on_pool(&c, "saas");
@@ -7105,6 +7107,18 @@ async fn real_cell_rollback() {
             "the rollback cells mark options: {}",
             shown(&run)
         );
+        // The options marked before the swap are all still offered.
+        let offered: Vec<&str> = run["wait"]["options"]
+            .as_array()
+            .map(|o| o.iter().filter_map(|o| o["id"].as_str()).collect())
+            .unwrap_or_default();
+        for id in marked_options(&wait) {
+            assert!(
+                offered.contains(&id.as_str()),
+                "the rollback cells left out '{id}': {}",
+                shown(&run)
+            );
+        }
         let done = answer_wait(&c, &cur, &wait, "approve", Some("user"), "rollback-approve").await;
         eprintln!(
             ">>> {RB}: (a) the person's approve on the rollback cells: HTTP {}, code {}, decision {}",
@@ -7120,10 +7134,17 @@ async fn real_cell_rollback() {
             shown(&done.body)
         );
     }
-    // (b): the new list is read, and the run goes on; (b'): the list the
-    // rollback cells cannot read is the cell's error, `502`.
+    // (b): the new list is read, and the run goes on. (b'): the rollback
+    // cells read a list they cannot read as none: `200`, no events and no
+    // `history_incomplete` (`ReadFromProperty` before Tamma #869). That is
+    // the old cell's known behaviour, not the behaviour we want; engine 20
+    // and later set the flag, as the forward leg checks. (b''): stepped
+    // there, the run carries on to its end, one stage at a time. What its
+    // events then hold is only logged.
     let mut history_left = None;
-    if let Some((mut went, at, still)) = history_runs.take() {
+    if let Some((mut went, at, still, later)) = history_runs.take() {
+        // The stage after the first, where (b) went on the new cells.
+        let second = went.stage.clone();
         let ev = after_swap(RB, "(b)'s events", || {
             c.post("/v1/workflows/events", json!({"run_token": went.run_token}))
         })
@@ -7147,22 +7168,45 @@ async fn real_cell_rollback() {
             )
             .await;
         eprintln!(
-            ">>> {RB}: (b') on the rollback cells: HTTP {}, code {}",
+            ">>> {RB}: (b') on the rollback cells: HTTP {}, code {}, {} events, history_incomplete {}",
             unread.status.as_u16(),
-            unread.body["code"]
-        );
-        assert_eq!(
-            unread.status,
-            StatusCode::BAD_GATEWAY,
-            "{}",
-            shown(&unread.body)
-        );
-        assert_eq!(
             unread.body["code"],
-            "CELL.UPSTREAM_ERROR",
+            unread.body["events"].as_array().map_or(0, Vec::len),
+            unread.body["history_incomplete"]
+        );
+        // The old cell's known behaviour, not the behaviour we want.
+        assert_eq!(unread.status, StatusCode::OK, "{}", shown(&unread.body));
+        assert_eq!(unread.body["events"], json!([]), "{}", shown(&unread.body));
+        assert!(
+            unread.body.get("history_incomplete").is_none(),
             "{}",
             shown(&unread.body)
         );
+        let mut on = Cursor::from_start(&later);
+        let (kind, next) = on
+            .step(&c, as_role(receipt(&[]), &later.body["directive"]))
+            .await;
+        eprintln!(
+            ">>> {RB}: (b'') stepped on the rollback cells: {kind}, now at '{}' (step {})",
+            on.stage, on.step_seq
+        );
+        assert_eq!(kind, "execute", "{}", shown(&next.body));
+        // Its place kept: the next stage, not the one it just did again.
+        assert_eq!(on.stage, second, "{}", shown(&next.body));
+        let renewed = c
+            .post("/v1/workflows/events", json!({"run_token": on.run_token}))
+            .await;
+        eprintln!(
+            ">>> {RB}: (b'') events on the rollback cells: HTTP {}, kinds {:?}, history_incomplete {}",
+            renewed.status.as_u16(),
+            event_kinds(&renewed.body),
+            renewed.body["history_incomplete"]
+        );
+        let (kind, done) = on
+            .step(&c, as_role(receipt(&[]), &next.body["decision"]["body"]))
+            .await;
+        eprintln!(">>> {RB}: (b'') on the rollback cells: {kind}");
+        assert_eq!(kind, "complete", "{}", shown(&done.body));
         history_left = Some(still);
     }
     // (c): refused as a run the rollback cells are too old for, and left.
@@ -7194,6 +7238,31 @@ async fn real_cell_rollback() {
             "conflict: needs_newer_cell",
             "{}",
             shown(&stepped.body)
+        );
+        // A new run of it is refused there in the same way.
+        let started = saas
+            .post(
+                "/v1/workflows/start",
+                json!({"workflow_id": REPAIR_FLOW, "issue": issue(), "protocol_version": "v2"}),
+            )
+            .await;
+        eprintln!(
+            ">>> {RB}: a new {REPAIR_FLOW} run on the rollback cells: HTTP {}, code {}, message {}",
+            started.status.as_u16(),
+            started.body["code"],
+            started.body["message"]
+        );
+        assert_eq!(
+            started.status,
+            StatusCode::CONFLICT,
+            "{}",
+            shown(&started.body)
+        );
+        assert_eq!(
+            started.body["message"],
+            "conflict: needs_newer_cell",
+            "{}",
+            shown(&started.body)
         );
     }
 
@@ -7408,7 +7477,16 @@ async fn real_cell_rollback() {
         );
     }
     if let Some((mut cur, step)) = repair_run {
-        let (kind, done) = cur.step(&saas, as_role(receipt(&[]), &step)).await;
+        let done = after_swap(RB, "(c) on the new cells again", || {
+            saas.next(
+                &cur.run_token,
+                cur.step_seq,
+                &cur.stage,
+                as_role(receipt(&[]), &step),
+            )
+        })
+        .await;
+        let kind = cur.apply(&done);
         eprintln!(">>> {RB}: (c) on the new cells again: {kind}");
         assert_eq!(kind, "complete", "{}", shown(&done.body));
     }

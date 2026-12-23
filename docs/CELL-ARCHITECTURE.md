@@ -697,9 +697,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   `history_incomplete: true` (left out when false). Until the cell replaces the unreadable
   list, `events` is empty; then the new list starts with a `run.history_incomplete` event.
   The gateway passes the flag and the events on unchanged, on v2 and v1, with an empty list
-  too. A cell from before #869 answers such a read with `500 events_unreadable`; like any
-  status the gateway has no mapping for, the client gets `502 CELL.UPSTREAM_ERROR`, and only
-  the status and size are logged.
+  too. A cell from before #869 answers such a read with `200`, an empty list and no flag,
+  until the run's next event (checked on `bb8d481` by `real_cell_rollback`).
 * The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
   may be picked with `answered_by: auto`, and `abort` only by the person. The cell enforces
   it from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it.
