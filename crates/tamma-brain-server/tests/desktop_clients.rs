@@ -308,11 +308,14 @@ fn write_sorted(v: &Value, out: &mut String) {
 /// - a clock time in milliseconds (a key ending in `at_ms`, `elapsed_ms`
 ///   or `duration_ms`, when not 0: 0 is "no deadline"): `<ms>`;
 /// - `watermark_id`, `directive_hash` and `etag` (per seat): `<key>`;
+/// - `receipt_chain_hash` (a hash of the run's ids and receipts), checked to
+///   be 64 lowercase hex digits: `<receipt_chain_hash>`;
 /// - in every string: the tenant, `<tenant>`; an ISO-8601 time, `<time>`;
 ///   a UUID, `<id>`;
 /// - in the value of an id key (`id`, `*_id`, `*_ids`), also each `-`/`_`
 ///   separated part that is a random id (scrub_word): `w_<id>`;
-/// - in `compiled_brief`, the watermark block (without_watermark).
+/// - in every string (a `compiled_brief`, a stage prompt's part), the
+///   watermark block (without_watermark).
 fn normalised(body: &Value, tenant: &str) -> Value {
     normalised_in(body, tenant, false)
 }
@@ -345,11 +348,14 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                         } else {
                             json!(format!("<{lk}>"))
                         }
-                    } else if lk == "compiled_brief" {
-                        match v.as_str() {
-                            Some(s) => json!(scrub(&without_watermark(s), tenant, false)),
-                            None => normalised_in(v, tenant, false),
-                        }
+                    } else if lk == "receipt_chain_hash" && !v.is_null() {
+                        assert!(
+                            v.as_str().is_some_and(|h| h.len() == 64
+                                && h.bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                            "receipt_chain_hash is not 64 lowercase hex digits: {v}"
+                        );
+                        json!("<receipt_chain_hash>")
                     } else {
                         normalised_in(v, tenant, id_key(&lk))
                     };
@@ -358,7 +364,7 @@ fn normalised_in(body: &Value, tenant: &str, ids: bool) -> Value {
                 .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(|x| normalised_in(x, tenant, ids)).collect()),
-        Value::String(s) => json!(scrub(s, tenant, ids)),
+        Value::String(s) => json!(scrub(&without_watermark(s), tenant, ids)),
         other => other.clone(),
     }
 }
@@ -1226,6 +1232,12 @@ async fn real_cell_desktop_clients() {
 }
 
 #[test]
+#[should_panic(expected = "receipt_chain_hash is not 64 lowercase hex digits")]
+fn a_receipt_chain_hash_that_is_not_64_hex_digits_fails() {
+    normalised(&json!({"receipt_chain_hash": "abc"}), "");
+}
+
+#[test]
 fn normalising_keeps_what_the_answer_says() {
     let body = json!({
         "run_token": "abc.def",
@@ -1353,6 +1365,31 @@ fn each_placeholder_replaces_only_its_value() {
         "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     );
     assert_eq!(n["summary"], "plan 9f86d081884c7d659a2feaa0c55ad015 done");
+    // A run's receipt chain hash: the value only.
+    let n = normalised(
+        &json!({"outcome": "succeeded",
+                "receipt_chain_hash": "f07884b9cad748bfa39ed395f78d36b7146ac7c0d47cbee61cf7903af74374d4",
+                "steps_executed": 2}),
+        t,
+    );
+    assert_eq!(
+        canonical(&n),
+        r#"{"outcome":"succeeded","receipt_chain_hash":"<receipt_chain_hash>","steps_executed":2}"#
+    );
+    // The watermark in a stage prompt's part, not only in compiled_brief:
+    // the block alone, the brief before it and the text after it kept.
+    let n = normalised(
+        &json!({"prompt": {"parts": [
+            {"text": "Probe it.\nKeep the note short."},
+            {"text": "Done when the note names it.\n## Working agreements\n\n- __Scope__: Stay in scope.\n* **Tests**: Run them.\nAfter."}
+        ]}}),
+        t,
+    );
+    assert_eq!(
+        n["prompt"]["parts"],
+        json!([{"text": "Probe it.\nKeep the note short."},
+               {"text": "Done when the note names it.\n<working agreements>\nAfter."}])
+    );
     // The per-seat values: the value only, the keys next to it kept.
     let n = normalised(
         &json!({"watermark_id": "wm_x", "directive_hash": "ab", "role": "developer"}),
