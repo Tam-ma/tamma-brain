@@ -699,11 +699,23 @@ impl StepFeature {
     }
 }
 
+/// The capabilities a start's run keeps in its run token, in this order
+/// (the order is the token's: never reorder, only append). On next-step and
+/// respond a run that kept one is refused before anything is asked of the
+/// cell when the request does not declare it. The capabilities from before
+/// these (`optional_max_turns` aside) are never kept.
+pub const SEALED_STEP_CAPABILITIES: [&str; 4] = [
+    CAPABILITY_READ_ONLY_STEPS,
+    CAPABILITY_PR_DELIVERY,
+    CAPABILITY_PREVIEW_TEARDOWN,
+    CAPABILITY_LOCAL_FLOWS,
+];
+
 /// Step feature → the capability a client must declare to be handed a step
 /// with it. A cell checks capabilities only at start, so on next-step and
 /// respond (where another client of the seat may carry the run on) the
 /// gateway holds back such a step from a client that did not declare it
-/// (`422 client_update_required`). Protocol facts only: one row per
+/// (`422`, `step_needs_client_update`). Protocol facts only: one row per
 /// feature, and a step needs every capability any row matches.
 pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
     // Engine 17.
@@ -4123,4 +4135,9 @@ pub struct BrainError {
     /// Set with `WORKFLOW.NEEDS_GATEWAY`: the gateway needed, `>=X.Y.Z`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_gateway: Option<String>,
+    /// Set with a `step_needs_client_update:` refusal: the capability this
+    /// request lacks. Left out when no capability names the step (a
+    /// `local_flow.run` with a `flow` no rule names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_capability: Option<String>,
 }

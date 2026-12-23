@@ -594,7 +594,8 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
 }
 
 /// A next-step or respond answer, for the client on this request: held
-/// back with `422 client_update_required` (the start refusal's code) when
+/// back with [`CoreError::StepNeedsClientUpdate`] (`422
+/// PROTOCOL.UPDATE_REQUIRED`, `step_needs_client_update: …`) when
 /// a step in it needs a capability the client did not declare
 /// ([`tamma_brain_protocol::STEP_CAPABILITY_RULES`]): the step itself, or a
 /// child's first step in a spawn. The cell checks capabilities only at
@@ -603,8 +604,13 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
 /// Called on the answer as stored, after it is stored, and on every
 /// replay of it: the run's position and the answer are kept, so the same
 /// request from a client that declares the capability gets the same bytes.
+///
+/// Bytes that do not read back as a [`NextStepResponse`] are never sent
+/// unchecked: `500`, as for any answer the gateway cannot read back.
 fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Response, ApiError> {
-    if let Ok(resp) = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body) {
+    let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
+        .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
+    {
         let lacks = |d: &tamma_brain_protocol::StepDirective| {
             tamma_brain_protocol::step_lacks(&d.extras, &d.exact_calls, Some(declared))
         };
@@ -613,8 +619,12 @@ fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Respons
             Decision::SpawnSubWorkflows(s) => s.children.iter().find_map(|c| lacks(&c.directive)),
             _ => None,
         };
-        if lacking.is_some() {
-            return Err(CoreError::CellClientUpdateRequired.into());
+        if let Some(lack) = lacking {
+            return Err(CoreError::StepNeedsClientUpdate(match lack {
+                tamma_brain_protocol::StepLack::Capability(c) => Some(c),
+                tamma_brain_protocol::StepLack::UnknownParam { .. } => None,
+            })
+            .into());
         }
     }
     Ok(json_bytes(body, replay))
@@ -887,6 +897,7 @@ async fn next_step(
         }
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
+    tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -1002,6 +1013,9 @@ async fn respond(
         }
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
+    // Answers and resumes alike: nothing is looked up, stored or asked of
+    // the cell for a request without a capability the run keeps.
+    tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let mut cid_conflict = false;
     // A resume (only `resume_state`) is a read: it changes nothing, so it
     // is never cached under its request id, and every resume is answered

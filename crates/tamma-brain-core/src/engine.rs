@@ -663,6 +663,7 @@ impl Engine {
             protocol_v3: protocol_version >= 3,
             ran_stages: 0,
             tracks_ran: wf.has_forward_reads(),
+            sealed_capabilities: 0,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1459,6 +1460,7 @@ impl Engine {
                 protocol_v3: parent.protocol_v3,
                 ran_stages: 0,
                 tracks_ran: child_wf.has_forward_reads(),
+                sealed_capabilities: parent.sealed_capabilities,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);
@@ -1887,6 +1889,19 @@ pub fn require_current_run(claims: &RunClaims) -> CoreResult<()> {
         Ok(())
     } else {
         Err(CoreError::ClientUpdateRequired)
+    }
+}
+
+/// A run whose start declared a gated capability
+/// ([`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`], kept in its token) is
+/// moved on, answered or resumed only by a request that declares it too:
+/// otherwise [`CoreError::StepNeedsClientUpdate`], before anything is asked
+/// of a cell, stored or counted against the run. A run that kept none
+/// (every token from before them) passes.
+pub fn require_sealed_capabilities(claims: &RunClaims, declared: &[String]) -> CoreResult<()> {
+    match claims.sealed_capability_lacking(declared) {
+        Some(c) => Err(CoreError::StepNeedsClientUpdate(Some(c))),
+        None => Ok(()),
     }
 }
 

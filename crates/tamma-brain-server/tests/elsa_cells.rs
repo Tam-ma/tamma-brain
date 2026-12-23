@@ -15264,9 +15264,30 @@ const READ_ONLY_CLIENT: &[(&str, &str)] = &[(
     "optional_max_turns, read_only_steps",
 )];
 
+/// A step held back from a client without its capability: the start
+/// refusal's code (Tamma Desktop 0.1.69 reads only the codes it knows), and
+/// its own message, `step_needs_client_update: …; update Tamma Desktop`,
+/// naming the capability when one is lacking.
+fn assert_step_held(body: &Value, capability: Option<&str>) {
+    assert_eq!(body["code"], "PROTOCOL.UPDATE_REQUIRED", "{body}");
+    let want = match capability {
+        Some(c) => format!(
+            "step_needs_client_update: this step needs a Tamma Desktop that declares {c}; update Tamma Desktop"
+        ),
+        None => "step_needs_client_update: this step needs a newer Tamma Desktop; update Tamma Desktop"
+            .to_string(),
+    };
+    assert_eq!(body["message"], want.as_str(), "{body}");
+    assert!(want.starts_with("step_needs_client_update: "));
+    match capability {
+        Some(c) => assert_eq!(body["missing_capability"], c, "{body}"),
+        None => assert!(body.get("missing_capability").is_none(), "{body}"),
+    }
+}
+
 /// Tamma engine 17: the cell checks `read_only_steps` only at start, so on
 /// next-step the gateway holds a read-only step back from a client that
-/// does not declare it on this request: `422 client_update_required`, as a
+/// does not declare it on this request: `422` (see [`assert_step_held`]), as a
 /// start refusal. The answer is kept: the run stays where the cell put it,
 /// the same request again is held back again without reaching the cell,
 /// and the same request from a client that declares it gets the very bytes.
@@ -15291,11 +15312,7 @@ async fn next_step_holds_back_a_read_only_step_from_a_client_without_the_capabil
     let sent = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
     let old = owner.post("/v1/workflows/next-step", req.clone()).await;
     assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
-    assert!(
-        old.body.to_string().contains("client_update_required"),
-        "{}",
-        old.body
-    );
+    assert_step_held(&old.body, Some("read_only_steps"));
     assert!(!String::from_utf8_lossy(&old.raw).contains("read_only"));
     assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), sent + 1);
     // Again: held back again, from what was kept; the cell is not asked.
@@ -15409,7 +15426,7 @@ async fn respond_holds_back_a_read_only_step_from_a_client_without_the_capabilit
             continue;
         }
         assert_eq!(old.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", old.body);
-        assert!(old.body.to_string().contains("client_update_required"));
+        assert_step_held(&old.body, Some("read_only_steps"));
         let again = owner.respond(answer.clone()).await;
         assert_eq!(
             again.status,
@@ -15542,7 +15559,7 @@ fn engine_18_steps(f: &Value) -> Vec<(Value, &'static str)> {
 
 /// Tamma engine 18: each engine 18 call reaches a client that declares its
 /// capability unchanged (a whole-number param included), and a client that
-/// declares only the other one, or none, gets `422 client_update_required`
+/// declares only the other one, or none, gets `422` (see [`assert_step_held`])
 /// with nothing lost: the same request with the capability then gets the
 /// step. The calls' receipts (`passed`, `checks_failed`, `still_running`,
 /// `notes: no_checks`, failed and denied ones) reach the cell unchanged.
@@ -15591,7 +15608,7 @@ async fn engine_18_calls_reach_the_client_and_are_held_back_without_their_capabi
             "{what}: {}",
             held.body
         );
-        assert!(held.body.to_string().contains("client_update_required"));
+        assert_step_held(&held.body, Some(cap));
         let none = owner.post("/v1/workflows/next-step", req.clone()).await;
         assert_eq!(none.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
         let header = format!("optional_max_turns, {cap}");
@@ -15707,7 +15724,7 @@ async fn a_step_needs_every_capability_its_calls_need() {
 
 /// Tamma engine 19: a `local_flow.run` step reaches a client that declares
 /// `local_flows` unchanged (its literal `flow` and filled params as the cell
-/// sent them), and is held back with `422 client_update_required` from one
+/// sent them), and is held back with `422` (see [`assert_step_held`]) from one
 /// that does not; the same request with it then gets the step. A
 /// `params.flow` the gateway does not know, a missing one or one that is
 /// not a text is held back from every client. The call's receipts reach the
@@ -15755,7 +15772,7 @@ async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
             "{}",
             held.body
         );
-        assert!(held.body.to_string().contains("client_update_required"));
+        assert_step_held(&held.body, Some("local_flows"));
         let r = owner
             .post_with_headers(
                 "/v1/workflows/next-step",
@@ -15801,6 +15818,7 @@ async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
             step["exact_calls"][0],
             r.body
         );
+        assert_step_held(&r.body, None);
     }
 
     // Its receipts reach the cell unchanged.
@@ -15827,4 +15845,372 @@ async fn a_local_flow_run_step_needs_the_capability_of_its_flow() {
 }
 
 #[path = "elsa_cells/long_wait.rs"]
+
+/// A start from a client with `caps` in the header (a Desktop sends its
+/// start capabilities there too).
+async fn start_with(owner: &Client<'_>, workflow: &str, caps: &str) -> Resp {
+    owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": workflow, "issue": issue(), "protocol_version": "v2"}),
+            &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, caps)],
+        )
+        .await
+}
+
+/// Tamma engine 17-19: a run whose start declared a gated capability keeps
+/// it in its token, and a next-step, an answer or a resume that does not
+/// declare it in its header is refused (`422`, see [`assert_step_held`])
+/// before anything is looked up, stored or asked of the cell: the cell
+/// sees nothing and the run's high-water mark is where it was. A value in
+/// another casing is not the capability; the header's name in any casing
+/// is the header. The same request from a client that declares it then
+/// reaches the cell.
+#[tokio::test]
+async fn a_run_that_keeps_a_capability_is_refused_without_it_before_the_cell() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-seal", "seat-seal", CellPool::Desktop)
+            .await;
+    let start = start_with(
+        &owner,
+        "single-issue-cycle",
+        "optional_max_turns, read_only_steps",
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let codec = t.h.state.engine.tokens();
+    let token = start.body["run_token"].as_str().expect("token");
+    let claims = codec.open(token, t.h.now()).expect("open");
+    assert_eq!(claims.sealed_capabilities, 0b0001);
+    let scope = *claims.run_id.as_bytes();
+    let mark = |t: &Topology| t.h.state.idem.high_water(&scope, t.h.now()).expect("store");
+    let before = mark(&t);
+    let hits = t.desktop[0].hit_count();
+    let cur = Cursor::from_start(&start);
+    let next = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                      "stage_id": cur.stage, "receipt": receipt(&["plan"])});
+    let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
+    let calls = [
+        ("/v1/workflows/next-step", next.clone()),
+        (
+            "/v1/workflows/respond",
+            json!({"run_token": cur.run_token, "resume_state": "suspended"}),
+        ),
+        (
+            "/v1/workflows/respond",
+            json!({"run_token": cur.run_token, "resume_state": "interrupted",
+                   "client_request_id": "resume-seal-1"}),
+        ),
+        (
+            "/v1/workflows/respond",
+            json!({"run_token": cur.run_token, "wait_id": "wait-1", "choice": "approve",
+                   "client_request_id": "answer-seal-1"}),
+        ),
+    ];
+    for (path, body) in &calls {
+        for caps in [
+            None,
+            Some("optional_max_turns, pr_delivery, preview_teardown, local_flows"),
+            Some("optional_max_turns, READ_ONLY_STEPS"),
+            Some("optional_max_turns, read_only_steps_v2"),
+        ] {
+            let r = match caps {
+                None => owner.post(path, body.clone()).await,
+                Some(c) => {
+                    owner
+                        .post_with_headers(path, body.clone(), &[(header, c)])
+                        .await
+                }
+            };
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {caps:?}: {}",
+                r.body
+            );
+            assert_step_held(&r.body, Some("read_only_steps"));
+        }
+    }
+    assert_eq!(t.desktop[0].hit_count(), hits, "the cell saw nothing");
+    assert_eq!(mark(&t), before, "the run did not move");
+    // The header's name in another casing is the same header.
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/next-step",
+            next,
+            &[(
+                "X-Tamma-CLIENT-capabilities",
+                "optional_max_turns, read_only_steps",
+            )],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(t.desktop[0].hit_count(), hits + 1, "asked once, now");
+}
+
+/// Refused up front, the run waits where it is: hours later (past the
+/// replay window and the step token's life) the device's client, updated
+/// to declare the run's capabilities (a new client process, a fresh
+/// bearer), resumes it with the token it had and carries it on. Another
+/// device of the seat cannot use that token at all (`403`, the token is
+/// bound to its device, as today). A start that declared none of them keeps
+/// none, and any client moves it on, as before.
+#[tokio::test]
+async fn a_refused_run_is_carried_on_hours_later_by_a_client_that_declares_it() {
+    for other_device in [false, true] {
+        let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+        let owner =
+            t.h.client_on("tenant-late", "seat-late", CellPool::Desktop)
+                .await;
+        let caps = "optional_max_turns, read_only_steps, pr_delivery";
+        let start = start_with(&owner, "single-issue-cycle", caps).await;
+        assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+        let codec = t.h.state.engine.tokens();
+        let claims = codec
+            .open(start.body["run_token"].as_str().expect("token"), t.h.now())
+            .expect("open");
+        assert_eq!(claims.sealed_capabilities, 0b0011);
+        let mut cur = Cursor::from_start(&start);
+        let next = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                          "stage_id": cur.stage, "receipt": receipt(&["plan"])});
+        let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
+        let r = owner.post("/v1/workflows/next-step", next.clone()).await;
+        assert_step_held(&r.body, Some("read_only_steps"));
+        let r = owner
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                next.clone(),
+                &[(header, "optional_max_turns, read_only_steps")],
+            )
+            .await;
+        assert_step_held(&r.body, Some("pr_delivery"));
+
+        t.h.advance(6 * 60 * 60_000);
+        let with = &[(header, caps)];
+        if other_device {
+            let other = owner.other_device("dev-seat-late-2").await;
+            let r = other
+                .post_with_headers(
+                    "/v1/workflows/respond",
+                    json!({"run_token": cur.run_token, "resume_state": "suspended"}),
+                    with,
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        }
+        let c = owner.refreshed();
+        // The step token has run out, as for any run left that long.
+        let r = c
+            .post_with_headers("/v1/workflows/next-step", next.clone(), with)
+            .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+        assert_eq!(r.body["code"], "run_token_expired", "{}", r.body);
+        let resumed = c
+            .post_with_headers(
+                "/v1/workflows/respond",
+                json!({"run_token": cur.run_token, "resume_state": "suspended"}),
+                with,
+            )
+            .await;
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        let stage = cur.stage.clone();
+        assert_eq!(cur.apply(&resumed), "execute");
+        assert_eq!(cur.stage, stage, "where it was");
+        let r = c
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                       "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+                with,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(cur.apply(&r), "execute");
+        assert_ne!(cur.stage, stage, "moved on");
+        let kept = codec
+            .open(cur.run_token.as_str().expect("token"), t.h.now())
+            .expect("open");
+        assert_eq!(kept.sealed_capabilities, 0b0011, "kept step to step");
+    }
+
+    // A start that declared none: any client, as before.
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-late", "seat-none", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let claims =
+        t.h.state
+            .engine
+            .tokens()
+            .open(start.body["run_token"].as_str().expect("token"), t.h.now())
+            .expect("open");
+    assert_eq!(claims.sealed_capabilities, 0);
+    let mut cur = Cursor::from_start(&start);
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute", "{}", r.body);
+}
+
+/// Children keep the capabilities their parent's start declared: a child
+/// is refused up front, as its parent is, from a client without them.
+#[tokio::test]
+async fn children_keep_the_capabilities_of_their_parent() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-kids", "seat-kids", CellPool::Desktop)
+            .await;
+    let caps = "optional_max_turns, local_flows";
+    let start = start_with(&owner, "fanout-review", caps).await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let mut parent = Cursor::from_start(&start);
+    let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
+    let spawn = owner
+        .post_with_headers(
+            "/v1/workflows/next-step",
+            json!({"run_token": parent.run_token, "step_seq": parent.step_seq,
+                   "stage_id": parent.stage, "receipt": receipt(&["plan"])}),
+            &[(header, caps)],
+        )
+        .await;
+    assert_eq!(
+        parent.apply(&spawn),
+        "spawn_sub_workflows",
+        "{}",
+        spawn.body
+    );
+    let codec = t.h.state.engine.tokens();
+    for ch in spawn.body["decision"]["body"]["children"]
+        .as_array()
+        .expect("children")
+    {
+        let token = &ch["child_run_token"];
+        let claims = codec
+            .open(token.as_str().expect("token"), t.h.now())
+            .expect("open");
+        assert_eq!(claims.sealed_capabilities, 0b1000);
+        let next = json!({"run_token": token,
+                          "step_seq": ch["directive"]["step_seq"],
+                          "stage_id": ch["directive"]["stage_id"],
+                          "receipt": receipt(&["test_report"])});
+        let r = owner.post("/v1/workflows/next-step", next.clone()).await;
+        assert_step_held(&r.body, Some("local_flows"));
+        let r = owner
+            .post_with_headers("/v1/workflows/next-step", next, &[(header, caps)])
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+}
+
+/// Two clients of a device at one step (say an old and an updated
+/// Desktop): the first receipt moves the run on; a different receipt for
+/// the same step from the other is a conflict (`409`), never asked of the
+/// cell. Today's behaviour.
+#[tokio::test]
+async fn a_second_client_with_a_different_receipt_gets_a_conflict() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-two", "seat-two", CellPool::Desktop)
+            .await;
+    let other = owner.refreshed();
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let first = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let hits = t.desktop[0].hit_count();
+    let second = other
+        .next(&cur.run_token, cur.step_seq, &cur.stage, failing())
+        .await;
+    assert_eq!(second.status, StatusCode::CONFLICT, "{}", second.body);
+    assert_eq!(t.desktop[0].hit_count(), hits, "not asked of the cell");
+    // The same receipt from the other device is the first's answer.
+    let same = other
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.body);
+    assert_eq!(same.raw, first.raw);
+}
+
+/// Every answer the gateway writes reads back as a next-step answer, so
+/// none is refused for being unreadable: a step with a prompt, a whole
+/// number in a call's params and `read_only`, and a spawn whose child's
+/// step has them too.
+#[tokio::test]
+async fn every_answer_the_gateway_writes_reads_back() {
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rb", "seat-rb", CellPool::Desktop)
+            .await;
+    let mut step = fixture_where(&f, "steps", "prompt");
+    let brief = step["brief"].clone();
+    let n = step["prompt"]["parts"].as_array().expect("parts").len();
+    step["prompt"]["parts"][n - 1]["text"] = brief;
+    let checks = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["exact_calls"][0]["params"]["deadline_minutes"].is_u64())
+        .expect("a checks wait")
+        .clone();
+    step["exact_calls"] = checks["exact_calls"].clone();
+    step["read_only"] = json!(true);
+    let caps = "optional_max_turns, read_only_steps, pr_delivery";
+    let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
+
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    t.desktop[0].fail_next_with_body(
+        200,
+        cell_answer(&start.body, json!({"kind": "execute", "body": step})),
+    );
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/next-step",
+            json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                   "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+            &[(header, caps)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body = &r.body["decision"]["body"];
+    assert_eq!(body["exact_calls"], step["exact_calls"]);
+    assert_eq!(body["read_only"], true);
+    assert!(body["prompt"]["parts"].is_array(), "{body}");
+
+    let start = owner.start_v2("fanout-review").await;
+    let cur = Cursor::from_start(&start);
+    let mut child_step = step.clone();
+    child_step["stage_id"] = json!("implement");
+    child_step["role"] = json!("reviewer");
+    let cell = cell_answer(
+        &start.body,
+        json!({"kind": "spawn_sub_workflows", "body": {
+            "stage_id": "fan", "await_all": true,
+            "children": [{
+                "elsa_instance_id": "elsa-child-rb-1",
+                "bookmark_token": "bookmark-child-rb-1",
+                "workflow_id": "panel-reviewer", "role": "reviewer",
+                "step": child_step,
+            }],
+        }}),
+    );
+    t.desktop[0].fail_next_with_body(200, cell);
+    let r = owner
+        .post_with_headers(
+            "/v1/workflows/next-step",
+            json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                   "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+            &[(header, caps)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let child = &r.body["decision"]["body"]["children"][0]["directive"];
+    assert_eq!(child["exact_calls"], step["exact_calls"], "{}", r.body);
+    assert_eq!(child["read_only"], true);
+}
+
+mod gate_parity;
 mod long_wait;

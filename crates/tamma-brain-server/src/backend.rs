@@ -1407,8 +1407,9 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
                     Value::Bool(_) => true,
                     // Engine 18: a whole number (`forge.pr.checks.wait`'s
                     // `deadline_minutes`, a `pr` by number). The cell checks
-                    // each key's own range; never a fraction or below 0.
-                    Value::Number(n) => n.is_u64(),
+                    // each key's own range; never a fraction or below 0,
+                    // and never past `i64::MAX`, as the cell reads Int64.
+                    Value::Number(n) => n.as_u64().is_some_and(|n| n <= i64::MAX as u64),
                     Value::Array(list) => {
                         (1..=tamma_brain_protocol::MAX_CALL_LIST_VALUES).contains(&list.len())
                             && list.iter().all(one)
@@ -2845,6 +2846,7 @@ impl ElsaCellBackend {
                 protocol_v3: parent.protocol_v3,
                 ran_stages: 0,
                 tracks_ran: false,
+                sealed_capabilities: parent.sealed_capabilities,
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
@@ -3078,6 +3080,11 @@ impl ElsaCellBackend {
             protocol_v3: is_v3,
             ran_stages: 0,
             tracks_ran: false,
+            // Only what reached the cell: a capability the start declared
+            // (body or header) that the gateway knows.
+            sealed_capabilities: tamma_brain_core::token::seal_capabilities(
+                req.capabilities.as_deref(),
+            ),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;

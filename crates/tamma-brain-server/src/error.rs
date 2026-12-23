@@ -25,6 +25,7 @@ impl ApiError {
                 retry_after_ms: None,
                 request_id: None,
                 needs_gateway: None,
+                missing_capability: None,
             },
         }
     }

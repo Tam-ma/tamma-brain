@@ -101,15 +101,38 @@ All are `POST` with a JSON body.
   a start of a flow with such a step, or a child flow with one, gets
   `422 client_update_required`, and the catalog leaves the flow out.
   **Send `x-tamma-client-capabilities` on next-step and respond too** (the same
-  comma-separated value as on start, e.g. `optional_max_turns, read_only_steps`): the cell
-  checks capabilities only at start, so the gateway holds back a step that needs a capability
-  this request does not declare (`STEP_CAPABILITY_RULES`: `read_only: true` needs
-  `read_only_steps`; a `merge_pull_request` or `forge.pr.checks.wait` call needs
-  `pr_delivery`; a `preview.teardown` call needs `preview_teardown`; a `local_flow.run` call
-  needs the capability of its `params.flow`, `local_flows` for `run.worktrees.prepare`, and
-  one with another, a missing or a non-text `flow` is held back from every client) with `422 client_update_required`. Nothing is lost: the answer is kept,
-  and the same request with the capability gets the same bytes within the replay window
-  (15 minutes). These calls have no `capabilities` body field; only the header counts.
+  comma-separated value as on start, e.g. `optional_max_turns, read_only_steps`; exact,
+  lower-case names). The cell checks capabilities only at start, so the gateway checks
+  continued runs, in two ways:
+  - **Up front.** A run whose start declared `read_only_steps`, `pr_delivery`,
+    `preview_teardown` or `local_flows` keeps them in its run token (children inherit them).
+    A next-step, an answer or a resume for it without one of them in this request's header
+    is refused before anything is looked up, stored or sent to the cell: the run stays where
+    it is, and the same request, or a resume, from a client that declares them carries it on
+    at any later time (a resume gives a fresh step token once the step's has run out). A run
+    whose start declared none of them is moved on by any client, as before; so is every run
+    started before this.
+  - **On the step.** A step that needs a capability this request does not declare
+    (`STEP_CAPABILITY_RULES`: `read_only: true` needs `read_only_steps`; a
+    `merge_pull_request` or `forge.pr.checks.wait` call needs `pr_delivery`; a
+    `preview.teardown` call needs `preview_teardown`; a `local_flow.run` call needs the
+    capability of its `params.flow`, `local_flows` for `run.worktrees.prepare`, and one with
+    another, a missing or a non-text `flow` is held back from every client) is held back.
+    This covers runs that kept no capability (started before the up-front check). Here the
+    cell has already applied the receipt or answer: the answer is kept, and the same
+    request with the capability gets the same bytes only within the replay window
+    (15 minutes). After it, such a run cannot be carried on (`409`).
+
+  Both refusals are `422` with code `PROTOCOL.UPDATE_REQUIRED` (the code a start refusal
+  has, which every Desktop reads) and their own message:
+  `step_needs_client_update: this step needs a Tamma Desktop that declares <capability>;
+  update Tamma Desktop`, or, for a `flow` no capability names, `step_needs_client_update:
+  this step needs a newer Tamma Desktop; update Tamma Desktop`. A start refusal's message
+  starts with `client_update_required:` instead. Match on the code and the
+  `step_needs_client_update:` prefix. The body also names the capability lacking,
+  `"missing_capability": "<capability>"`; it is left out (read it as `null`) when no capability
+  names the step, and on every other error. These calls have no `capabilities` body field;
+  only the header counts.
   `/v1/workflows/active` carries no step, so it lists every run as before.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds

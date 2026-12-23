@@ -590,18 +590,30 @@ left out otherwise, so every other step is byte for byte what it was.
   `x-tamma-client-capabilities` header; the catalog request negotiates through the header
   only, and it reaches the cell there too.
 * **Continued runs.** The cell checks capabilities only at start; next-step and respond
-  carry none to it. So the gateway checks each answer it hands out against
-  `STEP_CAPABILITY_RULES` (step feature → capability; engine 17: `read_only: true` →
-  `read_only_steps`; engine 18: `merge_pull_request` and `forge.pr.checks.wait` →
-  `pr_delivery`, `preview.teardown` → `preview_teardown`; engine 19: `local_flow.run` by its
-  `params.flow`, `run.worktrees.prepare` → `local_flows`; a step needs every capability any
-  of its calls needs) and the client's `x-tamma-client-capabilities` header on this request.
-  A step (or a child's first step in a spawn) that needs one the client lacks gets
-  `422 client_update_required`. The answer is stored first, as any answer, and every replay
-  is checked again: the same request with the capability gets the same bytes. The cell has
-  already applied the receipt or answer by then, so the run is recoverable for as long as a
-  lost answer is: the replay window (`IDEMPOTENCY_TTL_MS`, 15 minutes). A resume is a read,
-  so it keeps nothing and asks the cell again. `/v1/workflows/active` carries no step.
+  carry none to it. The gateway checks them, twice:
+  * **Up front, from the token.** A start's declared `SEALED_STEP_CAPABILITIES`
+    (`read_only_steps`, `pr_delivery`, `preview_teardown`, `local_flows`) are sealed into its
+    run claims (bits 3-6 of the v5 flags byte; no new token version: gateways before it read
+    that byte by its own bits and ignore these, and a run that keeps none is the same bytes as
+    before). Children inherit them. A next-step, answer or resume whose
+    `x-tamma-client-capabilities` header lacks one is refused before the idempotency store,
+    the high-water mark, abuse signals or the cell are touched.
+  * **On the step, as the second line.** Each answer handed out is checked against
+    `STEP_CAPABILITY_RULES` (step feature → capability; engine 17: `read_only: true` →
+    `read_only_steps`; engine 18: `merge_pull_request` and `forge.pr.checks.wait` →
+    `pr_delivery`, `preview.teardown` → `preview_teardown`; engine 19: `local_flow.run` by its
+    `params.flow`, `run.worktrees.prepare` → `local_flows`; a step needs every capability any
+    of its calls needs) and this request's header. This is what covers runs that kept nothing
+    (tokens from before the up-front check, or re-sealed by a gateway without it during a
+    rolling deploy). The answer is stored first, as any answer, and every replay is checked
+    again; the cell has already applied the receipt or answer, so the run is recoverable only
+    within the replay window (`IDEMPOTENCY_TTL_MS`, 15 minutes). An answer whose stored bytes
+    do not read back as a next-step answer is never sent unchecked (`500`).
+  * Both refuse with `422 PROTOCOL.UPDATE_REQUIRED`, message
+    `step_needs_client_update: … update Tamma Desktop` (`CoreError::StepNeedsClientUpdate`),
+    and `missing_capability` in the error body (an optional `BrainError` field, as
+    `needs_gateway`; left out when no capability names the step).
+    `/v1/workflows/active` carries no step.
 * Lite's pack engine makes no read-only steps.
 
 **Pull request delivery and preview teardown (Tamma engine 18).** Three new calls, passed on

@@ -61,6 +61,12 @@ const V5_FLAG_OPTIONAL_MAX_TURNS: u8 = 0x01;
 const V5_FLAG_PROTOCOL_V3: u8 = 0x02;
 /// v7 only: `ran_stages` follows (v6 always carries it).
 const V5_FLAG_TRACKS_RAN: u8 = 0x04;
+/// Bits 3-6 of the v5 flags byte: [`RunClaims::sealed_capabilities`], bit
+/// `i` for [`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`]`[i]`. Gateways
+/// from before them read the byte by its own bits and ignore these, so no
+/// version is needed; a token that keeps none is the same bytes as before.
+const V5_SEALED_SHIFT: u32 = 3;
+const V5_SEALED_MASK: u8 = 0b0111_1000;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -192,9 +198,35 @@ pub struct RunClaims {
     /// comes later): v6 tokens. A run whose token predates it has no history,
     /// so it names every declared stage, as before.
     pub tracks_ran: bool,
+    /// The gated capabilities the start declared and the run keeps: bit `i`
+    /// for [`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`]`[i]`. Children
+    /// inherit them. 0 in every token from before them, and for a run whose
+    /// start declared none: such a run is moved on by any client, as before.
+    pub sealed_capabilities: u8,
+}
+
+/// The [`RunClaims::sealed_capabilities`] of a start that declared these.
+pub fn seal_capabilities(declared: Option<&[String]>) -> u8 {
+    let declared = declared.unwrap_or_default();
+    tamma_brain_protocol::SEALED_STEP_CAPABILITIES
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| declared.iter().any(|d| d == *c))
+        .fold(0, |bits, (i, _)| bits | (1 << i))
 }
 
 impl RunClaims {
+    /// The first capability the run keeps that `declared` lacks.
+    pub fn sealed_capability_lacking(&self, declared: &[String]) -> Option<&'static str> {
+        tamma_brain_protocol::SEALED_STEP_CAPABILITIES
+            .iter()
+            .enumerate()
+            .find(|(i, c)| {
+                self.sealed_capabilities & (1u8 << *i) != 0 && !declared.iter().any(|d| d == *c)
+            })
+            .map(|(_, c)| *c)
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.flags & FLAG_TERMINAL != 0
     }
@@ -513,7 +545,8 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         && c.pending_child_spawns.len() == c.pending_children.len()
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
     let needs_v6 = c.tracks_ran && !needs_v7;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3 || needs_v6 || needs_v7;
+    let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
+    let needs_v5 = c.optional_max_turns || c.protocol_v3 || sealed != 0 || needs_v6 || needs_v7;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -562,7 +595,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         };
         w.u32(c.total_steps);
         if needs_v5 {
-            let mut v5 = 0u8;
+            let mut v5 = sealed;
             if c.optional_max_turns {
                 v5 |= V5_FLAG_OPTIONAL_MAX_TURNS;
             }
@@ -724,6 +757,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     };
     let mut optional_max_turns = false;
     let mut protocol_v3 = false;
+    let mut sealed_capabilities = 0;
     let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
@@ -732,6 +766,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         let v5 = r.u8()?;
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
+        sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
         if version == PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
@@ -795,6 +830,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         protocol_v3,
         ran_stages,
         tracks_ran,
+        sealed_capabilities,
     })
 }
 
@@ -852,6 +888,7 @@ mod tests {
             protocol_v3: false,
             ran_stages: 0,
             tracks_ran: false,
+            sealed_capabilities: 0,
         }
     }
 
@@ -1096,5 +1133,115 @@ mod tests {
         assert!(rotated.open(&sealed_old, 2_000).is_ok());
         let sealed_new = rotated.seal(&c).expect("seal");
         assert!(old.open(&sealed_new, 2_000).is_err());
+    }
+
+    /// The claims of [`TODAYS_GATEWAY_TOKEN`], fixed so their bytes are.
+    fn fixed_claims() -> RunClaims {
+        let mut c = claims(1_000);
+        c.run_id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        c.parent_run_id = None;
+        c.depth = 0;
+        c.pending_children.clear();
+        c.pending_wait = None;
+        c.user_decisions.clear();
+        c.optional_max_turns = true;
+        c
+    }
+
+    /// [`fixed_claims`]'s plaintext (base64url) as origin/main's
+    /// `encode_claims` writes it (19102b7, before sealed capabilities): a v5 token of a current
+    /// client's run.
+    const TODAYS_GATEWAY_TOKEN: &str =
+        "BQEjRWeJq83vASNFZ4mrze8CAHQxAgBzMQIAZDELAHNhbXBsZS1tYWluBQAxLjAuMAwAc2FtcGxlQDEuMC4wAgADAAAAAQADAACu661KeW_MLhXcTGBhtF7Zs3Pyat_HmMp9LYzFgYJxjgAAAOgDAAAAAAAA6AMAAAAAAABI7gAAAAAAAAkARml4IGxvZ2luEwBVc2VycyBjYW5ub3QgbG9nIGluAQMAYnVnAQQAcnVzdAEBCwBzYWFzLWNlbGwtMQERAGVsc2EtaW5zdGFuY2UtYWJjDABib29rbWFyay14eXoEAHBsYW4AAAMAAAAB";
+
+    /// A token from today's gateway reads as a run that keeps no
+    /// capability, and a run that keeps none is written as the same bytes:
+    /// nothing changes for runs, or gateways, that know nothing of them.
+    #[test]
+    fn a_token_from_before_sealed_capabilities_keeps_none() {
+        let golden = crate::util::b64d(TODAYS_GATEWAY_TOKEN).expect("base64url");
+        let c = decode_claims(&golden).expect("decodes");
+        assert_eq!(c.sealed_capabilities, 0);
+        assert_eq!(c, fixed_claims());
+        assert_eq!(encode_claims(&c), golden);
+        assert_eq!(c.sealed_capability_lacking(&[]), None);
+    }
+
+    /// The gated capabilities a start declared ride in bits 3-6 of the v5
+    /// flags byte, in [`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`]
+    /// order, without a new version; every other byte is as it was.
+    #[test]
+    fn sealed_capabilities_ride_in_the_v5_flags_byte() {
+        let all: Vec<String> = [
+            "optional_max_turns",
+            "read_only_steps",
+            "pr_delivery",
+            "preview_teardown",
+            "local_flows",
+            "sample_future_capability",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(seal_capabilities(Some(all.as_slice())), 0b1111);
+        assert_eq!(seal_capabilities(None), 0);
+        assert_eq!(
+            seal_capabilities(Some(
+                ["pr_delivery".to_string(), "READ_ONLY_STEPS".to_string()].as_slice()
+            )),
+            0b0010
+        );
+        let base = fixed_claims();
+        let before = encode_claims(&base);
+        for (i, cap) in tamma_brain_protocol::SEALED_STEP_CAPABILITIES
+            .iter()
+            .enumerate()
+        {
+            let mut c = base.clone();
+            c.sealed_capabilities = 1 << i;
+            let bytes = encode_claims(&c);
+            assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
+            assert_eq!(bytes.len(), before.len());
+            let at = bytes.len() - 1;
+            assert_eq!(bytes[at], before[at] | (0x08 << i), "{cap}");
+            assert_eq!(bytes[..at], before[..at]);
+            assert_eq!(decode_claims(&bytes), Some(c.clone()));
+            assert_eq!(c.sealed_capability_lacking(&[]), Some(*cap));
+            assert_eq!(c.sealed_capability_lacking(&[cap.to_string()]), None);
+        }
+        // A run of a client without `optional_max_turns` keeps them too.
+        let mut c = base.clone();
+        c.optional_max_turns = false;
+        c.sealed_capabilities = 0b1001;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
+        assert_eq!(decode_claims(&bytes), Some(c));
+    }
+
+    /// Sealed capabilities are as tamper-proof as the rest of the claims:
+    /// a token whose bits were changed, or one sealed with another key, is
+    /// refused.
+    #[test]
+    fn sealed_capabilities_cannot_be_changed_without_the_key() {
+        let codec = TokenCodec::generate(1);
+        let mut c = fixed_claims();
+        c.sealed_capabilities = 0b0001;
+        let token = codec.seal(&c).expect("seal");
+        assert_eq!(codec.open(&token, 2_000).expect("open"), c);
+        // Every character of the sealed part but the last (whose low bits
+        // may be unused), changed.
+        let body_at = token.rfind('.').expect("dot") + 1;
+        for i in body_at..token.len() - 1 {
+            let mut b = token.clone().into_bytes();
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            let t = String::from_utf8(b).expect("ascii");
+            assert!(codec.open(&t, 2_000).is_err(), "{i}");
+        }
+        // Another key's token claiming every capability, or none.
+        let other = TokenCodec::generate(1);
+        for bits in [0, 0b1111] {
+            c.sealed_capabilities = bits;
+            let forged = other.seal(&c).expect("seal");
+            assert_eq!(codec.open(&forged, 2_000), Err(CoreError::InvalidRunToken));
+        }
     }
 }

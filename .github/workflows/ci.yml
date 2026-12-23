@@ -66,6 +66,47 @@ jobs:
             python3 -I scripts/check-storage-upgrade.py "$f"
           fi
 
+  gate-parity:
+    # #119: a Desktop without the engine 17-19 capabilities (0.1.69's start,
+    # and tamma-desktop main's) gets byte-identical answers from this gateway
+    # and from the base one, 19102b7 (origin/main before #119). The same
+    # test file runs on both; see tests/elsa_cells/gate_parity.rs.
+    name: gate parity with 19102b7
+    runs-on: ubuntu-latest
+    env:
+      GATE_PARITY_BASE: 19102b7fccc940b114fbcff801d6c68d85ba6f5d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The base gateway writes its transcript
+        run: |
+          base="$RUNNER_TEMP/base"
+          git worktree add -q --detach "$base" "$GATE_PARITY_BASE"
+          d=crates/tamma-brain-server/tests/elsa_cells
+          cp "$d/gate_parity.rs" "$d/gate_parity.steps.json" "$base/$d/"
+          sed -i 's/^mod long_wait;$/mod gate_parity;\nmod long_wait;/' \
+            "$base/crates/tamma-brain-server/tests/elsa_cells.rs"
+          grep -q '^mod gate_parity;$' "$base/crates/tamma-brain-server/tests/elsa_cells.rs"
+          cd "$base"
+          GATE_PARITY_WRITE="$RUNNER_TEMP/base.json" \
+            cargo test -p tamma-brain-server --test elsa_cells gate_parity -- --ignored
+          test -s "$RUNNER_TEMP/base.json"
+      - name: This gateway's transcript equals it
+        run: |
+          GATE_PARITY_WRITE="$RUNNER_TEMP/this.json" GATE_PARITY_GOLDEN="$RUNNER_TEMP/base.json" \
+            cargo test -p tamma-brain-server --test elsa_cells gate_parity -- --ignored
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-parity-transcripts
+          path: |
+            ${{ runner.temp }}/base.json
+            ${{ runner.temp }}/this.json
+          if-no-files-found: ignore
+
   wasm:
     name: wasm32 build (Lite Worker, router)
     runs-on: ubuntu-latest
