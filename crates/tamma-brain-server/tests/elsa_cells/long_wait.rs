@@ -95,10 +95,19 @@ async fn a_client_step_resumed_days_later_gets_a_fresh_token_and_its_receipt_com
             t.h.now() + STEP_TTL_MS
         );
 
-        // The gateway's own sweep runs at the later time.
+        // The gateway's own sweep runs at the later time: it forgets the
+        // seat's rate bucket (full again by then), so it has run.
+        assert!(!t.h.state.limiter.is_empty(), "the seat has a bucket");
         t.h.advance(days * DAY_MS);
         let sweep = t.h.state.spawn_maintenance(Duration::from_millis(5));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !t.h.state.limiter.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sweep never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         sweep.abort();
         // The client refreshes its bearer (it lives at most an hour).
         let owner = owner.refreshed();
@@ -303,10 +312,10 @@ async fn a_gateway_clock_jump_is_mended_by_a_resume() {
     assert_eq!(kind, "complete", "{}", done.body);
 }
 
-/// The per-seat limits after the gateway's clock jumped a day ahead and was
+/// The per-seat rate limit after the gateway's clock jumped a day ahead and was
 /// set back: the token bucket refills from the corrected time (it used to
 /// refill only once the clock caught up a day later, so the seat was
-/// rate-limited all day), and the anomaly window rolls from it.
+/// rate-limited all day).
 #[tokio::test]
 async fn a_gateway_clock_set_back_never_freezes_a_seat() {
     let t = topology_opts(

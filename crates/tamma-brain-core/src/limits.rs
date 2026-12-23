@@ -5,6 +5,13 @@
 
 use dashmap::DashMap;
 
+/// How far a request's time may lie behind the latest one a bucket saw and
+/// still be a request that arrived late, not a clock stepped back. Requests
+/// read the clock before they reach the bucket, so concurrent ones can
+/// arrive a little out of order; a request slower than this is rare, and
+/// costs at most this much refill.
+pub const CLOCK_STEP_BACK_MS: u64 = 5_000;
+
 /// Classic token bucket per key.
 pub struct RateLimiter {
     buckets: DashMap<String, Bucket>,
@@ -60,10 +67,17 @@ impl RateLimiter {
         });
         let elapsed = now_ms.saturating_sub(b.last_ms) as f64;
         b.tokens = (b.tokens + elapsed * self.refill_per_ms).min(self.capacity);
-        // A clock stepped back refills nothing, and the bucket refills from
-        // the new time on: kept at the old (later) time, it would not refill
-        // at all until the clock caught up with it, hours or days later.
-        b.last_ms = now_ms;
+        // Requests of one seat can arrive a little out of order (each read
+        // the clock before it got here): the later time is kept, so no
+        // interval is credited twice. A clock stepped back further than
+        // that refills nothing, and the bucket refills from the new time on:
+        // kept at the old (later) time, it would not refill at all until the
+        // clock caught up with it, hours or days later.
+        if b.last_ms.saturating_sub(now_ms) > CLOCK_STEP_BACK_MS {
+            b.last_ms = now_ms;
+        } else {
+            b.last_ms = b.last_ms.max(now_ms);
+        }
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
             Ok(())
@@ -183,10 +197,13 @@ impl AnomalyDetector {
     }
 
     fn roll(w: &mut SeatWindow, window: u64, now: u64) {
-        // A clock stepped back starts the history again: a window kept in
-        // the future would not roll until the clock caught up, and every
-        // signal of that time would count against it.
-        if now < w.window_start {
+        // A clock stepped back by more than a window starts the history
+        // again: a window kept in the future would not roll until the clock
+        // caught up, and every signal of that time would count against it.
+        // A time just before the window began is a request that read the
+        // clock early (it may have waited on a cell); it counts in the
+        // window as it is, so a stale request never wipes the history.
+        if now.saturating_add(window) < w.window_start {
             w.prev = [0; SIGNALS];
             w.curr = [0; SIGNALS];
             w.window_start = now;
@@ -206,19 +223,24 @@ impl AnomalyDetector {
     /// Fails with retry-after if the seat is currently blocked.
     pub fn check(&self, seat: &str, now_ms: u64) -> Result<(), u64> {
         match self.seats.get_mut(seat) {
-            Some(mut w) if w.blocked_until > now_ms => {
-                Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms))
-            }
+            Some(mut w) if w.blocked_until > now_ms => Err(Self::clamp_block(
+                &mut w,
+                now_ms,
+                self.cfg.block_ms,
+                self.cfg.window_ms.max(1),
+            )),
             _ => Ok(()),
         }
     }
 
-    /// The milliseconds left of a block, never more than one block: a
-    /// clock stepped back would otherwise stretch it by the step.
-    fn clamp_block(w: &mut SeatWindow, now_ms: u64, block_ms: u64) -> u64 {
-        let cap = now_ms.saturating_add(block_ms);
-        if w.blocked_until > cap {
-            w.blocked_until = cap;
+    /// The milliseconds left of a block. A clock stepped back by more than a
+    /// window would stretch it by the step, so it then lasts one block from
+    /// now; a time just before the block began (a request that read the
+    /// clock early) meets the block as it is.
+    fn clamp_block(w: &mut SeatWindow, now_ms: u64, block_ms: u64, window_ms: u64) -> u64 {
+        let began = w.blocked_until.saturating_sub(block_ms);
+        if began > now_ms.saturating_add(window_ms) {
+            w.blocked_until = now_ms.saturating_add(block_ms);
         }
         w.blocked_until - now_ms
     }
@@ -232,7 +254,7 @@ impl AnomalyDetector {
             ..Default::default()
         });
         if w.blocked_until > now_ms {
-            return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms));
+            return Err(Self::clamp_block(&mut w, now_ms, self.cfg.block_ms, window));
         }
         Self::roll(&mut w, window, now_ms);
         let i = signal.idx();
@@ -363,6 +385,59 @@ mod tests {
         let on = back + 2 * cfg.window_ms;
         assert!(ad.record("t", Signal::RunStarted, on).is_ok());
         assert!(ad.record("t", Signal::RunStarted, on).is_ok());
+    }
+
+    /// Two requests of one seat can reach the bucket out of order (each read
+    /// the clock before it got here): the later time, then the earlier one.
+    /// That is no step back, and no interval is credited twice.
+    #[test]
+    fn requests_out_of_order_never_refill_twice() {
+        let rl = RateLimiter::new(RateConfig {
+            burst: 1,
+            per_second: 1_000.0,
+        });
+        assert!(rl.check("s", 0).is_ok());
+        assert!(rl.check("s", 1_001).is_ok(), "refilled");
+        assert!(rl.check("s", 1_000).is_err(), "empty");
+        assert!(rl.check("s", 1_001).is_err(), "1000..1001 credited once");
+        assert!(rl.check("s", 1_002).is_ok());
+        // Out of order by just under the tolerance: still no step back.
+        let late = 1_002 + CLOCK_STEP_BACK_MS;
+        assert!(rl.check("s", late).is_ok());
+        assert!(rl.check("s", late - CLOCK_STEP_BACK_MS + 1).is_err());
+        assert!(rl.check("s", late).is_err(), "nothing credited twice");
+    }
+
+    /// A signal recorded with a time read a little before the window began
+    /// (a slow request that read the clock early) keeps the history, and a
+    /// block it meets keeps its full length.
+    #[test]
+    fn a_slightly_stale_time_keeps_the_history_and_the_block() {
+        let cfg = AnomalyConfig {
+            max_run_starts: 2,
+            ..Default::default()
+        };
+        let ad = AnomalyDetector::new(cfg);
+        let start = 10 * DAY_MS;
+        assert!(ad.record("s", Signal::RunStarted, start).is_ok());
+        assert!(ad.record("s", Signal::RunStarted, start).is_ok());
+        assert!(
+            ad.record("s", Signal::RunStarted, start - 5).is_err(),
+            "the two starts still count"
+        );
+        assert_eq!(ad.check("s", start - 5), Err(cfg.block_ms));
+        // An even staler read meets the block as it is, unclamped.
+        assert_eq!(ad.check("s", start - 15), Err(cfg.block_ms + 10));
+        // Across a window boundary: a stale signal never makes the sliding
+        // window a fixed one.
+        let ad = AnomalyDetector::new(cfg);
+        assert!(ad.record("t", Signal::RunStarted, start).is_ok());
+        let next = start + cfg.window_ms;
+        assert!(ad.record("t", Signal::RunStarted, next).is_ok());
+        assert!(
+            ad.record("t", Signal::RunStarted, next - 3).is_err(),
+            "the starts of the window before still weigh"
+        );
     }
 
     /// `purge_idle` forgets a bucket once it is full again, at the corrected
