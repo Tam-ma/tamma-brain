@@ -259,6 +259,10 @@ fn release_publish_is_negotiable_in_the_header_and_the_body() {
 #[test]
 fn desktops_full_capability_set_fits_max_capabilities() {
     use tamma_brain_protocol::{check_capabilities, limits};
+    // Desktop's set, hard-coded on purpose: update it (and the count below)
+    // with each new Desktop capability, together with the list under
+    // "Desktop's full capability set" in docs/DESKTOP-CLIENT.md. Per-engine
+    // capabilities are described in docs/CELL-ARCHITECTURE.md.
     const HEADER: &str = "optional_max_turns, reads_stages, for_each, calls_and_fill, seats, \
         for_each_flows, stage_prompts, data_calls, release_publish";
     const BODY_ONLY: [&str; 2] = ["acceptance", "file_issue"];

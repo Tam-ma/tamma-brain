@@ -11002,8 +11002,10 @@ async fn a_release_publish_call_reaches_the_client_unchanged() {
     assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
 }
 
-/// Tamma engine 16: `release_publish` in the header reaches the cell on a
-/// start and on the catalog request; in the body it reaches the cell as sent.
+/// Tamma engine 16: a release publish flow needs `release_publish` and
+/// `data_calls` together, so a client sends both. Both reach the cell on a
+/// start from the header, on a start from the body, and on the catalog
+/// request, which has no body and negotiates through the header only.
 #[tokio::test]
 async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
@@ -11013,6 +11015,13 @@ async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
     let caps_of = |hit: &Hit| -> Vec<String> {
         serde_json::from_value(hit.body["capabilities"].clone()).expect("capabilities")
     };
+    let both = |what: &str, caps: &[String]| {
+        for want in ["data_calls", "release_publish"] {
+            assert!(caps.iter().any(|c| c == want), "{what}: {want} in {caps:?}");
+        }
+    };
+
+    // Start, both in the header.
     let r = owner
         .post_with_headers(
             "/v1/workflows/start",
@@ -11025,12 +11034,9 @@ async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
-    assert!(
-        caps_of(&hit).iter().any(|c| c == "release_publish"),
-        "{:?}",
-        caps_of(&hit)
-    );
+    both("start, header", &caps_of(&hit));
 
+    // Start, both in the body.
     let r = owner
         .post_with_headers(
             "/v1/workflows/start",
@@ -11044,12 +11050,9 @@ async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let hit = t.desktop[0].hits_on(PATH_START).pop().expect("start");
-    assert!(
-        caps_of(&hit).iter().any(|c| c == "release_publish"),
-        "{:?}",
-        caps_of(&hit)
-    );
+    both("start, body", &caps_of(&hit));
 
+    // Catalog, both in the header, in the gateway's fixed order.
     t.desktop[0].catalog_reply(Some((
         200,
         json!({"pack_version": "tamma-elsa@1.0.0", "workflows": []}),
@@ -11057,7 +11060,7 @@ async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
     let r = owner
         .catalog_with(&[(
             tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
-            "optional_max_turns, release_publish",
+            "release_publish, data_calls, optional_max_turns",
         )])
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
@@ -11065,9 +11068,10 @@ async fn a_start_declaring_release_publish_passes_it_to_the_cell() {
         .hits_on(tamma_brain_protocol::internal::PATH_WORKFLOW_CATALOG)
         .pop()
         .expect("catalog");
+    both("catalog", &caps_of(&hit));
     assert_eq!(
         hit.body["capabilities"],
-        json!(["optional_max_turns", "release_publish"]),
+        json!(["optional_max_turns", "data_calls", "release_publish"]),
         "{}",
         hit.body
     );

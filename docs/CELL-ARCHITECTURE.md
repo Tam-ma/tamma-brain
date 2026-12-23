@@ -554,9 +554,13 @@ with engine 14 params (`{"items": {"from": "draft_release.releases"}}`, made up)
 shape does not change: the gateway bounds it as any `tracker_action`, checks no action name,
 and passes it on unchanged.
 
-* Clients declare the start capability `release_publish`, in the body or the header; it
-  reaches the cell on a start and on the catalog request. A cell refuses a flow with the call
-  for a client without it (`422 client_update_required`), and its catalog leaves the flow out.
+* Clients declare the start capability `release_publish` **in addition to** `data_calls`:
+  the call's params are a data call. A flow with the call, or a child flow it starts, needs
+  both; a client that declares only `release_publish` gets `422 client_update_required` on a
+  start, and its catalog leaves the flow out.
+* On a start either capability may come in the body or the `x-tamma-client-capabilities`
+  header. The catalog request (`GET /v1/workflows/catalog`) has no body, so it negotiates
+  through the header only; both reach the cell there too.
 * Lite refuses it at pack load, as every `tracker_action`.
 
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
