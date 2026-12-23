@@ -666,22 +666,27 @@ needs.
 the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does not read):
 
 * `assumptions` (#862), what Tamma chose where nobody stated a preference, passes on
-  unchanged both ways. To the cell: on a start's `issue`, a next-step's `receipt`, and
-  `evaluate`'s `issue` and `receipt`. To the client: on an `await_human` body (at the level of
+  both ways, unchanged by value (key order is not kept). To the cell: on a start's `issue`,
+  a next-step's `receipt`, and `evaluate`'s `issue` and `receipt`, as raw JSON of any shape,
+  never refused. The cell's reader normalises it, so only the size is capped: serialized, at
+  most `MAX_CLIENT_ASSUMPTIONS_BYTES` (32 KiB). A longer list loses items from the end, and
+  a non-list, or a first item, over the cap drops the field. Only counts and sizes are
+  logged. To the client: on an `await_human` body (at the level of
   the wait, **never inside a question object**: Desktop 0.1.70 refuses any key there but `id`,
   `text` and `options`), its replay and `/v1/workflows/active`, and on a `complete` body.
   Items are `Assumption` (`description`, `about`, `chose`, `keeps_existing`, `why`, `ask_id`,
   `changes`, and unknown keys kept as they are), bounded by `assumptions_bounded`, the cell's
   `DesktopAssumptions` caps (16 items, `about` 120 characters, other texts 300) plus 8 unknown
-  keys of 2 KiB together. A client list over them is `400`; a cell list over them is
-  `502 CELL.UPSTREAM_ERROR`, as an oversized question is. Never logged; not in the run token;
+  keys of 2 KiB together. A cell list over them is `502 CELL.UPSTREAM_ERROR`, as an
+  oversized question is. Never logged; not in the run token;
   absent, every body is byte for byte as before. The cell's child results carry their lists
   inside the cell; the gateway forwards only verified child instance ids at fan-in, as before.
   The author of each answer and requested change is the cell's reading of `respond`'s
   `answered_by`, which the gateway forwards as sent.
 * The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
-  may be picked with `answered_by: auto`, and `abort` only by the person; the cell enforces
-  it. It is known and header-negotiable, so it reaches the cell on a start and on the
+  may be picked with `answered_by: auto`, and `abort` only by the person. It is forwarded
+  ahead of the cell: no cell reads it yet, and the cell is to enforce it (Tam-ma/tamma#861).
+  It is known and header-negotiable, so it reaches the cell on a start and on the
   catalog. The cell reads it at start only, so it is not one of `SEALED_STEP_CAPABILITIES`:
   no token bit, no up-front refusal.
 

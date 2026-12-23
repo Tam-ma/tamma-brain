@@ -933,17 +933,42 @@ fn bounded_context(c: Option<RunContext>) -> Option<RunContext> {
     c.filter(RunContext::is_bounded)
 }
 
-/// A client's `assumptions` (Tamma engine 20) within the cell's caps, or
-/// `400`, as an oversized issue or receipt field is. Passed on unchanged;
-/// the text is never logged.
-fn client_assumptions(list: Option<&Vec<Assumption>>) -> CoreResult<()> {
-    if assumptions_bounded(list.map(Vec::as_slice)) {
-        Ok(())
-    } else {
-        Err(CoreError::BadRequest(
-            "too many or too long assumptions".into(),
-        ))
+/// A client's `assumptions` (Tamma engine 20) to pass to the cell: as sent,
+/// whatever its shape, since the cell normalises it (#862) and never
+/// refuses over it. Never a refusal here either. Only its size is capped
+/// ([`L::MAX_CLIENT_ASSUMPTIONS_BYTES`]): a longer list loses items from the
+/// end until it fits, and a non-list or a first item over the cap drops the
+/// field. Only counts and sizes are logged, never the text.
+fn client_assumptions(
+    v: Option<&serde_json::Value>,
+    on: &'static str,
+) -> Option<serde_json::Value> {
+    let v = v?;
+    let size = |v: &serde_json::Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
+    let cap = L::MAX_CLIENT_ASSUMPTIONS_BYTES;
+    let sent_bytes = size(v);
+    if sent_bytes <= cap {
+        return Some(v.clone());
     }
+    let items = v.as_array().map_or(&[][..], Vec::as_slice);
+    // `[a,b,c]`: the brackets, each item and a comma between two.
+    let sizes: Vec<usize> = items.iter().map(size).collect();
+    let mut kept = items.len();
+    let mut kept_bytes = sent_bytes;
+    while kept > 0 && kept_bytes > cap {
+        kept -= 1;
+        kept_bytes = kept_bytes.saturating_sub(sizes[kept] + usize::from(kept > 0));
+    }
+    tracing::warn!(
+        on,
+        sent_items = items.len(),
+        kept_items = kept,
+        sent_bytes,
+        kept_bytes = if kept > 0 { kept_bytes } else { 0 },
+        cap,
+        "client assumptions over the size cap"
+    );
+    (kept > 0).then(|| serde_json::Value::Array(items[..kept].to_vec()))
 }
 
 fn valid_wait(w: &InternalAwaitHuman) -> bool {
@@ -3169,7 +3194,6 @@ impl ElsaCellBackend {
             }
         };
         let issue = compact_issue(&req.issue)?;
-        client_assumptions(req.issue.assumptions.as_ref())?;
         check_capabilities(req).map_err(|m| CoreError::BadRequest(m.into()))?;
         // The cell's own bounds (`AreWellFormedInputs`); whether the flow
         // declares them is the cell's to say (`missing_inputs`, …).
@@ -3203,7 +3227,7 @@ impl ElsaCellBackend {
             caller: caller(ctx),
             workflow_id: req.workflow_id.clone(),
             issue: IssueContext {
-                assumptions: req.issue.assumptions.clone(),
+                assumptions: client_assumptions(req.issue.assumptions.as_ref(), "start"),
                 title: issue.title.clone(),
                 summary: issue.summary.clone(),
                 labels: issue.labels.clone(),
@@ -3358,7 +3382,6 @@ impl ElsaCellBackend {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         validate_receipt(&req.receipt)?;
-        client_assumptions(req.receipt.assumptions.as_ref())?;
         check_receipt_fields(&claims.workflow_id, &req.stage_id, &req.receipt)
             .map_err(|m| CoreError::BadRequest(m.into()))?;
         // Fan-in: the gateway authenticates completion proofs itself and
@@ -3396,6 +3419,7 @@ impl ElsaCellBackend {
         };
         let mut receipt = req.receipt.clone();
         receipt.child_summaries.clear();
+        receipt.assumptions = client_assumptions(req.receipt.assumptions.as_ref(), "next_step");
         let body = InternalCellNextStepRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -3661,16 +3685,14 @@ impl ElsaCellBackend {
         let (cell, cursor) = self.pinned_cell(claims)?;
         if let Some(r) = &req.receipt {
             validate_receipt(r)?;
-            client_assumptions(r.assumptions.as_ref())?;
             check_receipt_fields(&claims.workflow_id, &cursor.stage_id, r)
                 .map_err(|m| CoreError::BadRequest(m.into()))?;
         }
         let issue = match &req.issue {
             Some(i) => {
                 let c = compact_issue(i)?;
-                client_assumptions(i.assumptions.as_ref())?;
                 Some(IssueContext {
-                    assumptions: i.assumptions.clone(),
+                    assumptions: client_assumptions(i.assumptions.as_ref(), "evaluate"),
                     title: c.title,
                     summary: c.summary,
                     labels: c.labels,
@@ -3687,7 +3709,10 @@ impl ElsaCellBackend {
             kind: req.kind,
             autonomy: req.autonomy,
             issue,
-            receipt: req.receipt.clone(),
+            receipt: req.receipt.clone().map(|mut r| {
+                r.assumptions = client_assumptions(r.assumptions.as_ref(), "evaluate");
+                r
+            }),
         };
         let mut resp: EvaluateResponse = self
             .call(

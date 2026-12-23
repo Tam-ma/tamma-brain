@@ -328,17 +328,30 @@ directions, at these places only:
 | `complete` body → `assumptions` | cell → client | The run's list, to hand to the next workflow's `issue`. |
 
 `evaluate`'s `issue` and `receipt` carry it to the cell the same way. Each item is
-`{description, about, chose, keeps_existing, why, ask_id?, changes?}`. The cell
-always sends `description` and `keeps_existing`; every key is optional for the gateway. Keys
-the gateway does not know pass on unchanged. Limits are the cell's: at most 16 items;
-`about` at most 120 characters; `description`, `chose`, `why`, `ask_id` and `changes` at most
-300 each; at most 8 other keys, 2 KiB together. A client list over them is refused with
-`400 bad_request` (`too many or too long assumptions`) before the cell is asked, as an
-oversized issue or receipt field is. A cell list over them is the cell's fault (`502`). A
-known key of the wrong type (`keeps_existing` that is not a boolean) does not decode, as for
-any typed field. The text is work content: the gateway never logs it, and it is not kept in
-the run token. Without the field every body is byte for byte as before. Lite reads the field
-and drops it.
+`{description, about, chose, keeps_existing, why, ask_id?, changes?}`.
+
+**From the client, any shape.** The gateway passes the client's field to the cell as raw JSON,
+as sent, and never refuses a request over it: the cell's reader normalises it and never
+refuses either. The reader keeps 16 items, preferring those that change behaviour, and cuts
+`about` to 120 characters and the other texts to 300 with `…`. It reads a string item as a
+description, drops a field of the wrong type, and takes a non-list as none. The gateway
+checks only the size: serialized, the field may be at most 32 KiB, which a full list at the
+cell's caps fits (16 × (120 + 5 × 300) characters, about 28 KB with its keys when the text
+is ASCII). A longer list loses items from the end until it fits. A non-list over the cap,
+or a list whose first item alone is over it, is dropped. The gateway logs only the counts
+and sizes, never the text.
+
+**From the cell, typed and bounded.** On a wait, `/v1/workflows/active` and a `complete` body
+the gateway reads each item typed. The cell always sends `description` and `keeps_existing`,
+and every key is optional for the gateway. Keys the gateway does not know pass on unchanged.
+The cell's limits apply: at most 16 items; `about` at most 120 characters;
+`description`, `chose`, `why`, `ask_id` and `changes` at most 300 each; and at most 8 other
+keys, 2 KiB together. A cell list over them, or with a known key of the wrong type, is the
+cell's fault (`502`). A correct cell never sends one.
+
+"Unchanged" means unchanged by value: the order of an object's keys is not kept. The text is
+work content: the gateway never logs it, and it is not kept in the run token. Without the
+field every body is byte for byte as before. Lite reads the field and drops it.
 
 **Who said it.** Every answer and requested change keeps its author (the person, or the
 Orchestrator). The cell reads the author from `respond`'s `answered_by`, which the gateway
@@ -346,8 +359,9 @@ forwards exactly as sent and never fills in. Send it on every answer.
 
 **`marked_answers`** (Tamma #861) is a client capability: the client lets its own automation,
 or the Orchestrator, pick only an option the wait marks `orchestrator: true`. `abort` is the
-person's, marked or not, and a deadline never widens who may answer. The cell enforces the
-rule. Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
+person's, marked or not, and a deadline never widens who may answer. The gateway forwards it
+ahead of the cell: no cell reads it yet, and the cell is to enforce the rule
+(Tam-ma/tamma#861). Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
 forwards it to the cell on the start and on the catalog. The cell reads it only at start, so
 the gateway does not keep it in the run token, and next-step and respond need not repeat it
 (sending it there does no harm).

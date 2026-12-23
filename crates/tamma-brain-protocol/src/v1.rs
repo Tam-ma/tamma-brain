@@ -195,6 +195,14 @@ pub mod limits {
     /// size serialized. They pass on unchanged within these.
     pub const MAX_ASSUMPTION_EXTRA_KEYS: usize = 8;
     pub const MAX_ASSUMPTION_EXTRA_BYTES: usize = 2 * 1024;
+    /// A client's `assumptions` (on an issue or a receipt), serialized: the
+    /// most the gateway passes on (32 KiB). A full list at the cell's caps
+    /// is 16 × (120 + 5 × 300) = 25,920 characters of text, about 28 KB
+    /// with its keys when the text is ASCII, so it fits. A longer one loses
+    /// items from the end until it fits (text in other scripts takes more
+    /// bytes a character); a single item or a non-list over it drops the
+    /// field. Never a refusal: the cell keeps 16 items and cuts each text.
+    pub const MAX_CLIENT_ASSUMPTIONS_BYTES: usize = 32 * 1024;
 }
 
 /// Commercial seat tier, carried in the verified seat token.
@@ -395,10 +403,13 @@ pub struct IssueContext {
     /// Primary language of the repository, e.g. `rust`, `typescript`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// Tamma engine 20: what Tamma chose where nobody stated a preference
-    /// ([`Assumption`]). Passed on unchanged; left out when absent.
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference,
+    /// as the client sent it, whatever its shape: the cell normalises it
+    /// (#862) and never refuses over it, so the gateway passes it on as
+    /// raw JSON and refuses nothing over it. Only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assumptions: Option<Vec<Assumption>>,
+    pub assumptions: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -606,9 +617,10 @@ pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
 /// its own automation, pick only an option the wait marks
 /// `orchestrator: true` (Tamma engine 20, #861): an `answered_by: auto`
 /// answer to any other option, or to `abort`, is the person's, with or
-/// without a deadline. The cell enforces the rule; it reads the capability
-/// at start only, so the gateway forwards it on a start and on the catalog
-/// and does not keep it in the run token.
+/// without a deadline. Forwarded ahead of the cell: no cell reads it yet,
+/// and the cell is to enforce the rule (Tam-ma/tamma#861), reading it at
+/// start only. So the gateway forwards it on a start and on the catalog and
+/// does not keep it in the run token.
 pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
 
 /// Client capability declaring that the client runs the `accept` stage
@@ -2584,10 +2596,13 @@ pub struct StepReceipt {
     /// flow for each takes, fails that stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<i32>,
-    /// Tamma engine 20: what Tamma chose where nobody stated a preference
-    /// ([`Assumption`]). Passed on unchanged; left out when absent.
+    /// Tamma engine 20: what Tamma chose where nobody stated a preference,
+    /// as the client sent it, whatever its shape: the cell normalises it
+    /// (#862) and never refuses over it, so the gateway passes it on as
+    /// raw JSON and refuses nothing over it. Only its size is capped
+    /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assumptions: Option<Vec<Assumption>>,
+    pub assumptions: Option<serde_json::Value>,
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -2844,9 +2859,11 @@ impl WaitQuestion {
 /// #862). Never one of the person's answers. It travels at the level of the
 /// issue, the receipt, the wait or the `complete` body: **never inside a
 /// question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The
-/// gateway passes each item on unchanged, keys it does not know included,
-/// within [`Assumption::is_bounded`]. The text is work content: never
-/// logged.
+/// gateway reads it typed only from the cell (a wait, `/active`, a
+/// `complete` body), and passes each item on unchanged, keys it does not
+/// know included, within [`Assumption::is_bounded`]. From the client it
+/// passes the field on raw ([`IssueContext::assumptions`]). The text is work
+/// content: never logged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Assumption {
     /// One plain sentence saying what was chosen. The cell always sends it.

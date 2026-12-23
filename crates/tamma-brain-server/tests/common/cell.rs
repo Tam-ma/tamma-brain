@@ -138,6 +138,9 @@ struct Inner {
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
     next_reply: Mutex<Option<InternalCellDecision>>,
+    /// When set, the next `respond` (an answer or a resume) answers with
+    /// this decision.
+    respond_reply: Mutex<Option<InternalCellDecision>>,
     /// `child_states` on every run `/workflows/active` reports.
     active_child_states: Mutex<Option<Vec<tamma_brain_protocol::ChildState>>>,
     /// `children` entries on every run `/workflows/active` reports.
@@ -251,6 +254,7 @@ impl MockCell {
             fail_text: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
+            respond_reply: Mutex::new(None),
             active_child_states: Mutex::new(None),
             active_children: Mutex::new(None),
             reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
@@ -381,6 +385,11 @@ impl MockCell {
     /// The next `next-step` answers with `decision`.
     pub fn next_step_with(&self, decision: InternalCellDecision) {
         *self.inner.next_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// The next `respond`, an answer or a resume, answers with `decision`.
+    pub fn respond_with(&self, decision: InternalCellDecision) {
+        *self.inner.respond_reply.lock().expect("lock") = Some(decision);
     }
 
     /// Every run `/workflows/active` reports carries `states`.
@@ -1910,6 +1919,9 @@ async fn respond_now(
         }
         // The cell answers the step again with its existing bookmark.
         let bm = inst.bookmark.clone();
+        if let Some(d) = take_respond_reply(&inner, &req.elsa_instance_id) {
+            return respond(req.elsa_instance_id, bm, d);
+        }
         if let Some(i) = inner
             .instances
             .lock()
@@ -1989,6 +2001,9 @@ async fn respond_now(
             pack_version: None,
         });
     }
+    if let Some(d) = take_respond_reply(&inner, &req.elsa_instance_id) {
+        return respond(req.elsa_instance_id, bm, d);
+    }
     if choice == "deny" {
         return respond(
             req.elsa_instance_id,
@@ -2007,6 +2022,19 @@ async fn respond_now(
         bm,
         InternalCellDecision::Execute(step(&inst.stage, "approved")),
     )
+}
+
+/// The decision a test set with [`MockCell::respond_with`], if any. A
+/// wait becomes the instance's pending wait, as at `next-step`.
+fn take_respond_reply(inner: &Inner, id: &str) -> Option<InternalCellDecision> {
+    let d = inner.respond_reply.lock().expect("lock").take()?;
+    if let InternalCellDecision::AwaitHuman(ref w) = d {
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(id) {
+            i.pending_wait = Some(w.wait_id.clone());
+            i.last_wait = Some(w.clone());
+        }
+    }
+    Some(d)
 }
 
 async fn get_events(

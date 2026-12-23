@@ -17,7 +17,7 @@
   },
   "definitions": {
     "Assumption": {
-      "description": "One thing Tamma chose where nobody stated a preference (Tamma engine 20, #862). Never one of the person's answers. It travels at the level of the issue, the receipt, the wait or the `complete` body: **never inside a question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The gateway passes each item on unchanged, keys it does not know included, within [`Assumption::is_bounded`]. The text is work content: never logged.",
+      "description": "One thing Tamma chose where nobody stated a preference (Tamma engine 20, #862). Never one of the person's answers. It travels at the level of the issue, the receipt, the wait or the `complete` body: **never inside a question object** ([`WaitQuestion`] stays `id`, `text`, `options`). The gateway reads it typed only from the cell (a wait, `/active`, a `complete` body), and passes each item on unchanged, keys it does not know included, within [`Assumption::is_bounded`]. From the client it passes the field on raw ([`IssueContext::assumptions`]). The text is work content: never logged.",
       "type": "object",
       "properties": {
         "about": {

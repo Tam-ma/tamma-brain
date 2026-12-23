@@ -1,8 +1,9 @@
-//! Tamma engine 20 (#862): an `assumptions` item is read with the keys this
-//! gateway knows and passed on with every other key unchanged; the list sits
-//! on the issue, the receipt, the wait and the `complete` body, never in a
-//! question object; and every type is byte for byte as before without it.
-//! Made-up text only.
+//! Tamma engine 20 (#862): from the cell, an `assumptions` item is read with
+//! the keys this gateway knows and passed on with every other key unchanged;
+//! from the client (an issue, a receipt) the field is raw JSON, any shape.
+//! The list sits on the issue, the receipt, the wait and the `complete` body,
+//! never in a question object; and every type is byte for byte as before
+//! without it. Made-up text only.
 
 use serde_json::{json, Value};
 use tamma_brain_protocol::{
@@ -67,6 +68,26 @@ fn the_list_round_trips_on_each_carrier() {
         "assumptions": list});
     let s: RunSummary = serde_json::from_value(summary.clone()).expect("summary");
     assert_eq!(serde_json::to_value(&s).expect("ser"), summary);
+}
+
+/// A client's field is raw: any shape the cell's reader takes decodes on an
+/// issue and a receipt and goes back out unchanged (by value).
+#[test]
+fn a_clients_field_takes_any_shape() {
+    for shape in [
+        json!([{"description": "A made-up choice.", "ask_id": 7, "keeps_existing": "yes"}]),
+        json!([{}, null, 3, "", {"description": "x"}]),
+        json!("none"),
+        json!({"description": "Not a list."}),
+        json!(42),
+    ] {
+        let issue = json!({"title": "t", "summary": "", "labels": [], "assumptions": shape});
+        let i: IssueContext = serde_json::from_value(issue.clone()).expect("issue");
+        assert_eq!(serde_json::to_value(&i).expect("ser"), issue);
+        let receipt = json!({"status": "succeeded", "documents": [], "assumptions": shape});
+        let r: StepReceipt = serde_json::from_value(receipt).expect("receipt");
+        assert_eq!(r.assumptions, Some(shape));
+    }
 }
 
 /// A question object never takes `assumptions`: it stays `id`, `text`,
