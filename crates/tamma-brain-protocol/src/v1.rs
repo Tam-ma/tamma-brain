@@ -1740,6 +1740,10 @@ pub const CELL_ERROR_INVALID_CALLS: &str = "invalid_calls";
 pub const CELL_ERROR_INVALID_REASON_CODE: &str = "invalid_reason_code";
 /// A respond's `reason_code` on a wait with nothing to fill or show.
 pub const CELL_ERROR_UNEXPECTED_REASON_CODE: &str = "unexpected_reason_code";
+/// An `answered_by: auto` answer that would approve an action: the cell's
+/// refusal for an option the person must pick, and Lite's for an action
+/// approval (`400`, `bad request: approval_requires_user`).
+pub const CELL_ERROR_APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
 
 /// Reasons a stage with `after_calls` fails with (Tamma #803). They reach
 /// the client as an escalation's or a wait's `reason_code`, unchanged.
@@ -2555,7 +2559,10 @@ pub struct RespondRequest {
     /// in. An ask or a named choice needs `"user"`: the cell refuses others,
     /// with `400 approval_requires_user`. Engine 15: the cell may take
     /// `"auto"` for an option the wait flags `orchestrator: true`; the cell
-    /// decides, and the gateway forwards every value unchanged.
+    /// decides, and the gateway forwards every value unchanged. Lite (whose
+    /// waits never flag `orchestrator`) refuses `"auto"` that would approve
+    /// an action approval with the same `400 approval_requires_user`; `"auto"`
+    /// may decline one, and may answer every other Lite wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within
