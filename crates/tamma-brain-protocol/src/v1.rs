@@ -557,6 +557,156 @@ pub const CAPABILITY_DATA_CALLS: &str = "data_calls";
 /// (`422 client_update_required`), and its catalog leaves the flow out.
 pub const CAPABILITY_RELEASE_PUBLISH: &str = "release_publish";
 
+/// Client capability declaring that the client keeps to a step's
+/// `read_only: true` (Tamma engine 17): it refuses every action above a read
+/// in the model's turn. A client without it would ignore the field and let
+/// the step change something, so a cell refuses a flow with such a step, or
+/// a child flow with one, for it (`422 client_update_required`), and its
+/// catalog leaves the flow out.
+pub const CAPABILITY_READ_ONLY_STEPS: &str = "read_only_steps";
+
+/// Client capability declaring that the client makes the engine 18 pull
+/// request calls: `git_action` `merge_pull_request` (it merges the run's own
+/// pull request on the code host, at the head that was checked) and
+/// `tracker_action` `forge.pr.checks.wait` (optional params `pr` and
+/// `deadline_minutes`; its receipt's `result` is `passed`, `checks_failed`
+/// or `still_running`). A cell refuses a flow with either for a client
+/// without it (`422 client_update_required`), and its catalog leaves the
+/// flow out.
+pub const CAPABILITY_PR_DELIVERY: &str = "pr_delivery";
+
+/// Client capability declaring that the client makes the engine 18 call
+/// `tracker_action` `preview.teardown` (param `environment_id`, always a
+/// fill): it takes that preview down, and refuses one Tamma did not
+/// create. Apart from [`CAPABILITY_PR_DELIVERY`].
+pub const CAPABILITY_PREVIEW_TEARDOWN: &str = "preview_teardown";
+
+/// Client capability declaring that the client runs the `accept` stage
+/// itself and reports `acceptance` on its receipt. Body only.
+pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
+
+/// Client capability declaring that the client runs the `file_issue` call.
+/// Body only.
+pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
+
+/// Client capability a cell reads to run a Full v3 flow (protocol v3).
+/// Body only.
+pub const CAPABILITY_FULL_V3: &str = "full_v3";
+
+/// Every capability this gateway knows: [`HEADER_NEGOTIABLE_CAPABILITIES`]
+/// and the body-only ones. Only these reach a cell
+/// ([`known_capabilities`]): a capability says the client keeps to fields
+/// the gateway must pass on, and a gateway that does not know one may drop
+/// them. Add a new capability here together with the fields it covers.
+pub const KNOWN_CAPABILITIES: &[&str] = &[
+    CAPABILITY_OPTIONAL_MAX_TURNS,
+    CAPABILITY_READS_STAGES,
+    CAPABILITY_FOR_EACH,
+    CAPABILITY_CALLS_AND_FILL,
+    CAPABILITY_SEATS,
+    CAPABILITY_FOR_EACH_FLOWS,
+    CAPABILITY_STAGE_PROMPTS,
+    CAPABILITY_DATA_CALLS,
+    CAPABILITY_RELEASE_PUBLISH,
+    CAPABILITY_READ_ONLY_STEPS,
+    CAPABILITY_PR_DELIVERY,
+    CAPABILITY_PREVIEW_TEARDOWN,
+    CAPABILITY_ACCEPTANCE,
+    CAPABILITY_FILE_ISSUE,
+    CAPABILITY_FULL_V3,
+];
+
+/// The capabilities a gateway forwards to a cell: those of `capabilities`
+/// in [`KNOWN_CAPABILITIES`], exactly as spelled there, in the client's
+/// order and once each. Any other is left out, so the cell sees the client
+/// as if it had not declared it. `None` stays `None`, and a list with no
+/// known capability becomes an empty list.
+pub fn known_capabilities(capabilities: Option<&[String]>) -> Option<Vec<String>> {
+    capabilities.map(|caps| {
+        let mut out: Vec<String> = Vec::new();
+        for c in caps {
+            if KNOWN_CAPABILITIES.contains(&c.as_str()) && !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        out
+    })
+}
+
+/// A step feature a client must declare a capability for before it is
+/// handed a step that has it (see [`STEP_CAPABILITY_RULES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepFeature {
+    /// The step says `read_only: true`.
+    ReadOnly,
+    /// A `git_action` call with this `action_key`.
+    GitAction(&'static str),
+    /// A `tracker_action` call with this `action`.
+    TrackerAction(&'static str),
+}
+
+impl StepFeature {
+    /// Whether a step with these `extras` and `calls` has the feature.
+    pub fn in_step(self, extras: &StepExtras, calls: &[ExactCall]) -> bool {
+        match self {
+            StepFeature::ReadOnly => extras.read_only == Some(true),
+            StepFeature::GitAction(key) => calls.iter().any(
+                |c| matches!(c, ExactCall::GitAction { action_key, .. } if action_key == key),
+            ),
+            StepFeature::TrackerAction(name) => calls
+                .iter()
+                .any(|c| matches!(c, ExactCall::TrackerAction { action, .. } if action == name)),
+        }
+    }
+}
+
+/// Step feature → the capability a client must declare to be handed a step
+/// with it. A cell checks capabilities only at start, so on next-step and
+/// respond (where another client of the seat may carry the run on) the
+/// gateway holds back such a step from a client that did not declare it
+/// (`422 client_update_required`). Protocol facts only: one row per
+/// feature, and a step needs every capability any row matches.
+pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
+    // Engine 17.
+    (StepFeature::ReadOnly, CAPABILITY_READ_ONLY_STEPS),
+    // Engine 18.
+    (
+        StepFeature::GitAction("merge_pull_request"),
+        CAPABILITY_PR_DELIVERY,
+    ),
+    (
+        StepFeature::TrackerAction("forge.pr.checks.wait"),
+        CAPABILITY_PR_DELIVERY,
+    ),
+    (
+        StepFeature::TrackerAction("preview.teardown"),
+        CAPABILITY_PREVIEW_TEARDOWN,
+    ),
+];
+
+/// The capabilities a step needs ([`STEP_CAPABILITY_RULES`]), in table
+/// order, once each.
+pub fn step_capabilities(extras: &StepExtras, calls: &[ExactCall]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (feature, cap) in STEP_CAPABILITY_RULES {
+        if feature.in_step(extras, calls) && !out.contains(cap) {
+            out.push(cap);
+        }
+    }
+    out
+}
+
+/// The first capability a step needs that `declared` lacks, if any.
+pub fn step_lacks(
+    extras: &StepExtras,
+    calls: &[ExactCall],
+    declared: Option<&[String]>,
+) -> Option<&'static str> {
+    step_capabilities(extras, calls)
+        .into_iter()
+        .find(|c| !client_declares(declared, c))
+}
+
 /// Whether `capabilities` advertises `capability`.
 pub fn client_declares(capabilities: Option<&[String]>, capability: &str) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|c| c == capability))
@@ -582,6 +732,9 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_STAGE_PROMPTS,
     CAPABILITY_DATA_CALLS,
     CAPABILITY_RELEASE_PUBLISH,
+    CAPABILITY_READ_ONLY_STEPS,
+    CAPABILITY_PR_DELIVERY,
+    CAPABILITY_PREVIEW_TEARDOWN,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1030,6 +1183,9 @@ pub struct StepExtras {
     )]
     #[schemars(with = "StepPrompt")]
     pub prompt: Option<Box<StepPrompt>>,
+    /// Tamma engine 17: the client refuses every action above a read in the model's turn. Only ever `true`; left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 impl StepExtras {
@@ -1050,6 +1206,7 @@ impl StepExtras {
         pass: None,
         count_targets: None,
         prompt: None,
+        read_only: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -3492,7 +3649,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 26] = [
+        pub const KEYS: [&'static str; 27] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -3519,6 +3676,7 @@ pub mod internal {
             "pass",
             "count_targets",
             "prompt",
+            "read_only",
         ];
     }
 

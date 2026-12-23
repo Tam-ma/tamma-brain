@@ -115,7 +115,14 @@ fn step_keys_match_the_type_and_the_fixture() {
     let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
     assert_eq!(in_fixture, listed, "fixture steps");
     let mut fullest = keys_of(&items(&f, "steps")[0]);
-    for later in ["after_calls", "seats", "pass", "count_targets", "prompt"] {
+    for later in [
+        "after_calls",
+        "seats",
+        "pass",
+        "count_targets",
+        "prompt",
+        "read_only",
+    ] {
         fullest.insert(later.into());
     }
     assert_eq!(fullest, listed, "fixture steps[0]");
@@ -1736,4 +1743,116 @@ fn engine_16_release_publish_round_trips() {
         })
         .expect("a start with release_publish");
     round_trips::<StartRunRequest>("start with release_publish", start);
+}
+
+/// Tamma engine 17: a step's `read_only: true` round-trips unchanged, as a
+/// step and inside an execute decision; it is only ever `true`. A step
+/// without it serializes byte for byte as before: no `read_only` key, and
+/// the same text as the step with the flag taken out. A start's
+/// `read_only_steps` round-trips as sent.
+#[test]
+fn engine_17_read_only_round_trips() {
+    use tamma_brain_protocol::{
+        internal::InternalCellDecision, StartRunRequest, StepExtras, CAPABILITY_READ_ONLY_STEPS,
+    };
+    let f = fixture();
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s.get("read_only").is_some())
+        .expect("a read-only step");
+    assert_eq!(step["read_only"], Value::Bool(true));
+    round_trips::<InternalStep>("read-only step", step);
+    let decision = items(&f, "decisions")
+        .iter()
+        .find(|d| d["kind"] == "execute" && d["body"].get("read_only").is_some())
+        .expect("an execute decision with a read-only step");
+    assert_eq!(decision["body"]["read_only"], Value::Bool(true));
+    round_trips::<InternalCellDecision>("read-only execute", decision);
+    // Every other step leaves it out: only ever true.
+    for s in items(&f, "steps") {
+        assert!(s.get("read_only").is_none_or(|v| v == true), "{s}");
+    }
+
+    // Without it: no key, and the same bytes as the flagged step with the
+    // flag taken out.
+    let parsed: InternalStep = serde_json::from_value(step.clone()).expect("parse");
+    assert_eq!(parsed.extras.read_only, Some(true));
+    let mut without = parsed.clone();
+    without.extras.read_only = None;
+    let text = serde_json::to_string(&without).expect("serialize");
+    assert!(!text.contains("read_only"), "{text}");
+    let mut want = step.clone();
+    want.as_object_mut().expect("step").remove("read_only");
+    let from_value: InternalStep = serde_json::from_value(want).expect("parse");
+    assert_eq!(serde_json::to_string(&from_value).expect("serialize"), text);
+    // Extras with nothing set are still empty, so a step's hash is as before.
+    assert!(StepExtras::default().is_empty());
+    assert_eq!(StepExtras::NONE, StepExtras::default());
+
+    let start = items(&f, "start_requests")
+        .iter()
+        .find(|s| {
+            s["capabilities"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == CAPABILITY_READ_ONLY_STEPS))
+        })
+        .expect("a start with read_only_steps");
+    round_trips::<StartRunRequest>("start with read_only_steps", start);
+}
+
+/// Tamma engine 18: `merge_pull_request` (a git_action with no other
+/// field), `forge.pr.checks.wait` (with a fill and a whole number, and with
+/// no params) and `preview.teardown` (a fill) round-trip unchanged, as calls
+/// and in their steps; their receipts' results round-trip; a start's
+/// `pr_delivery` and `preview_teardown` round-trip as sent.
+#[test]
+fn engine_18_calls_round_trip() {
+    use tamma_brain_protocol::{
+        StartRunRequest, StepReceipt, CAPABILITY_PREVIEW_TEARDOWN, CAPABILITY_PR_DELIVERY,
+    };
+    let f = fixture();
+    let with = |key: &str, name: &str| -> Vec<Value> {
+        items(&f, "steps")
+            .iter()
+            .filter(|s| items(s, "exact_calls").iter().any(|c| c[key] == name))
+            .cloned()
+            .collect()
+    };
+    let merges = with("action_key", "merge_pull_request");
+    let waits = with("action", "forge.pr.checks.wait");
+    let teardowns = with("action", "preview.teardown");
+    assert_eq!((merges.len(), waits.len(), teardowns.len()), (1, 2, 1));
+    assert_eq!(
+        merges[0]["exact_calls"][0],
+        serde_json::json!({"type": "git_action", "action_key": "merge_pull_request"})
+    );
+    assert!(waits
+        .iter()
+        .any(|s| s["exact_calls"][0]["params"]["deadline_minutes"].is_u64()));
+    assert!(waits.iter().any(|s| s["exact_calls"][0].get("params").is_none()));
+    assert!(teardowns[0]["exact_calls"][0]["params"]["environment_id"]["fill"].is_string());
+    for s in merges.iter().chain(&waits).chain(&teardowns) {
+        round_trips::<InternalStep>("engine 18 step", s);
+        for c in items(s, "exact_calls") {
+            round_trips::<ExactCall>("engine 18 call", c);
+        }
+    }
+    for result in ["passed", "checks_failed", "still_running"] {
+        let r = items(&f, "receipts")
+            .iter()
+            .find(|r| r["result"] == result)
+            .unwrap_or_else(|| panic!("a receipt with {result}"));
+        round_trips::<StepReceipt>(result, r);
+    }
+    for cap in [CAPABILITY_PR_DELIVERY, CAPABILITY_PREVIEW_TEARDOWN] {
+        let start = items(&f, "start_requests")
+            .iter()
+            .find(|s| {
+                s["capabilities"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| c == cap))
+            })
+            .unwrap_or_else(|| panic!("a start with {cap}"));
+        round_trips::<StartRunRequest>(cap, start);
+    }
 }

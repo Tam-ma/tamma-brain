@@ -94,6 +94,21 @@ All are `POST` with a JSON body.
   `capabilities` or `x-tamma-client-capabilities`). Lite refuses, with `426`, to start
   a workflow that reads stages for a client without it. Elsa cells receive the
   capabilities and must do the same.
+  A step may also say `read_only: true` (Elsa engine 17): the client refuses every action
+  above a read in the model's turn; the calls counted by `after_calls` keep their own rules.
+  It is only ever `true`, and left out otherwise. A client that keeps to it declares
+  `read_only_steps` at start (in `capabilities` or `x-tamma-client-capabilities`); without it
+  a start of a flow with such a step, or a child flow with one, gets
+  `422 client_update_required`, and the catalog leaves the flow out.
+  **Send `x-tamma-client-capabilities` on next-step and respond too** (the same
+  comma-separated value as on start, e.g. `optional_max_turns, read_only_steps`): the cell
+  checks capabilities only at start, so the gateway holds back a step that needs a capability
+  this request does not declare (`STEP_CAPABILITY_RULES`: `read_only: true` needs
+  `read_only_steps`; a `merge_pull_request` or `forge.pr.checks.wait` call needs
+  `pr_delivery`; a `preview.teardown` call needs `preview_teardown`) with `422 client_update_required`. Nothing is lost: the answer is kept,
+  and the same request with the capability gets the same bytes within the replay window
+  (15 minutes). These calls have no `capabilities` body field; only the header counts.
+  `/v1/workflows/active` carries no step, so it lists every run as before.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
   `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds
@@ -229,9 +244,17 @@ so a client that sends none of them works as before.
 
 - **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
-- **Desktop's full capability set** (11 of the 16): `optional_max_turns`, `reads_stages`,
-  `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls` and
-  `release_publish`, which it may also send in `x-tamma-client-capabilities`, and the body-only
+- **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
+  the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
+  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, `acceptance`, `file_issue`
+  and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
+  body or the header, is left out, and the client is treated as if it had not declared it.
+  A capability says the client keeps to fields the gateway must pass on; a gateway that does
+  not know it may drop them.
+- **Desktop's full capability set** (14 of the 16): `optional_max_turns`, `reads_stages`,
+  `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls`,
+  `release_publish`, `read_only_steps`, `pr_delivery` and `preview_teardown`, which it may also send in
+  `x-tamma-client-capabilities`, and the body-only
   `acceptance` and `file_issue`. Keep this list and the test
   `desktops_full_capability_set_fits_max_capabilities`
   (`crates/tamma-brain-protocol/tests/capabilities.rs`) in step when Desktop adds one.

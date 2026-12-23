@@ -563,6 +563,58 @@ and passes it on unchanged.
   through the header only; both reach the cell there too.
 * Lite refuses it at pack load, as every `tracker_action`.
 
+**Read-only steps (Tamma engine 17).** A step may say `read_only: true`, on the step body next
+to `review_vote`: the client refuses every action above a read in the model's turn (the calls
+counted by `after_calls` are the flow's own and keep their rules). It is only ever `true` and
+left out otherwise, so every other step is byte for byte what it was.
+
+* The gateway passes it on unchanged, never dropped: on next-step, on a start's first step,
+  on respond and on a child's first step in a spawn. `/v1/workflows/active` carries no step.
+  A cell that sends `read_only: false` is at fault (`502 CELL.UPSTREAM_ERROR`), as with
+  `count_targets`.
+* Clients that keep to it declare the start capability `read_only_steps`. A flow with such a
+  step, or a child flow with one, gets `422 client_update_required` for a client without it,
+  and its catalog leaves the flow out. On a start it may come in the body or the
+  `x-tamma-client-capabilities` header; the catalog request negotiates through the header
+  only, and it reaches the cell there too.
+* **Continued runs.** The cell checks capabilities only at start; next-step and respond
+  carry none to it. So the gateway checks each answer it hands out against
+  `STEP_CAPABILITY_RULES` (step feature → capability; engine 17: `read_only: true` →
+  `read_only_steps`; engine 18: `merge_pull_request` and `forge.pr.checks.wait` →
+  `pr_delivery`, `preview.teardown` → `preview_teardown`; a step needs every capability any
+  of its calls needs) and the client's `x-tamma-client-capabilities` header on this request.
+  A step (or a child's first step in a spawn) that needs one the client lacks gets
+  `422 client_update_required`. The answer is stored first, as any answer, and every replay
+  is checked again: the same request with the capability gets the same bytes. The cell has
+  already applied the receipt or answer by then, so the run is recoverable for as long as a
+  lost answer is: the replay window (`IDEMPOTENCY_TTL_MS`, 15 minutes). A resume is a read,
+  so it keeps nothing and asks the cell again. `/v1/workflows/active` carries no step.
+* Lite's pack engine makes no read-only steps.
+
+**Pull request delivery and preview teardown (Tamma engine 18).** Three new calls, passed on
+unchanged (the gateway checks no action name):
+
+* `{"type": "git_action", "action_key": "merge_pull_request"}`, with no other field: the
+  client merges the run's own pull request at the head that was checked.
+* `tracker_action` `forge.pr.checks.wait`, optional params `pr` (a text, a whole number or a
+  fill) and `deadline_minutes` (a whole number). Its receipt's `result` is `passed`,
+  `checks_failed` or `still_running`; a pull request without checks is `passed` with
+  `notes: no_checks`. From engine 18 a param may be a whole number (a JSON integer of 0 or
+  more; the cell checks each key's range); a fraction, a negative number or a number in a
+  list is the cell's fault (`502`).
+* `tracker_action` `preview.teardown`, param `environment_id` (always a fill).
+* Capabilities: `pr_delivery` for the first two, `preview_teardown` for the third. Both are
+  header-negotiable, reach the cell on a start and on the catalog, and are in
+  `STEP_CAPABILITY_RULES`, so a continued run's step with such a call is held back from a
+  client that does not declare its capability.
+
+**Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
+catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
+whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
+its gateway therefore never starts a flow for a capability whose fields the gateway would drop
+(such as `read_only_steps` before the gateway passed `read_only` on). Exact spelling counts:
+the gateway does not trim or fold case.
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
