@@ -333,7 +333,7 @@ fn a_back_route_past_max_loops_is_answered_again_as_the_person() {
         let rec = Recording::parse(&rec_text).expect("recording");
         let s = rec.answers(&compile(&text)).script;
         let again = go(&text, "sample-main", Mode::Replay, s, Control::default());
-        let end = again.end.expect("end");
+        let end = again.end.as_ref().expect("end");
         assert_eq!(compare(&rec, &end.runs), []);
         assert_eq!(end.outcome, first_end.outcome);
         assert_eq!(again.of("wait.answered_as_user").len(), 1);
