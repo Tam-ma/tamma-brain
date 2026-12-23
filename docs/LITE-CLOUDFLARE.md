@@ -278,7 +278,8 @@ they would pin that pack, are refused with `409 WORKFLOW.NOT_AVAILABLE` and the 
 message "This workflow is not available right now."; the same id in another pack is
 another flow. A workflow whose spawn tree (its fan-out stages' `spawn` entries, at any
 depth, in the same pack) reaches one turned off there is refused and listed the same way,
-and logged once by id when the index is applied; runs already going still spawn it. A
+and logged by id once per seat object each time that list changes (each seat has its own
+pack cache); runs already going still spawn it. A
 missing map, workflow or flag means enabled; `enabled` must be a JSON
 boolean, or the whole index is refused and the seat keeps its last good one. Runs already
 going carry on, and a replayed start answers as before. Turning it back on is a newer

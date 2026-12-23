@@ -59,7 +59,10 @@ fn off(index: &mut FlowIndex, workflow: &str) {
 }
 
 fn with_off(off_ids: &[&str]) -> InProcess {
-    let f = Fixture::new();
+    with_off_on(Fixture::new(), off_ids)
+}
+
+fn with_off_on(f: Fixture, off_ids: &[&str]) -> InProcess {
     let (tag, json) = pack();
     let ids: Vec<String> = off_ids.iter().map(|s| s.to_string()).collect();
     f.publish_with(2, &[(&tag, json)], |i| ids.iter().for_each(|w| off(i, w)));
@@ -160,4 +163,30 @@ fn a_run_started_before_its_child_was_turned_off_still_spawns_it() {
         .as_array()
         .expect("children");
     assert_eq!(children.len(), 2, "{}", r.body);
+    for c in children {
+        assert_eq!(c["workflow_id"], "sample-part", "{c}");
+    }
+}
+
+/// A start refused for its tree uses none of the seat's daily starts: the
+/// refusal comes before the count.
+#[test]
+fn a_start_refused_for_its_tree_does_not_count() {
+    let f = Fixture::with(|v| {
+        v.insert("DAILY_RUN_STARTS".into(), "1".into());
+    });
+    let t = with_off_on(f, &["sample-part"]);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-t", "seat-count");
+    assert_eq!(s.register().status, 201);
+    for _ in 0..3 {
+        refused(&s.start_v2("sample-fanout"));
+    }
+    // The one start of the day is still there.
+    let r = s.start_v2("sample-quick");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let over = to_resp(t.send(s.request(
+        "/v1/workflows/start",
+        &json!({"workflow_id": "sample-quick", "issue": issue(), "protocol_version": "v2"}),
+    )));
+    assert_eq!(over.status, 429, "{}", over.body);
 }

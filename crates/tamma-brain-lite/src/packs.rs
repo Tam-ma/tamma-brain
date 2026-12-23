@@ -144,7 +144,7 @@ pub struct LitePacks {
     /// any depth, reaches a workflow [`Self::disabled`] turns off in the
     /// same pack, with the first such workflow. New runs of it are refused
     /// as the off workflow's would be; runs already going still spawn it.
-    pub off_in_tree: BTreeMap<(String, String), String>,
+    pub off_in_tree: Arc<OffInTree>,
     /// The hash of each stage prompt the engine's texts are, by index key:
     /// what a new run pins. Empty but for [`Need::NewRun`].
     pub prompt_pins: Arc<BTreeMap<String, String>>,
@@ -175,7 +175,8 @@ impl LitePacks {
     /// there can spawn at any depth; `None` when it spawns none that is off.
     pub fn off_in_tree(&self, pack_id: &str, workflow_id: &str) -> Option<&str> {
         self.off_in_tree
-            .get(&(pack_id.to_string(), workflow_id.to_string()))
+            .get(pack_id)?
+            .get(workflow_id)
             .map(String::as_str)
     }
 
@@ -289,40 +290,67 @@ pub struct PackCache {
     /// every use.
     prompt_objects: RefCell<HashMap<String, PromptObject>>,
     current_prompts: RefCell<Option<CurrentPrompts>>,
+    /// The off-tree map last logged, so that a rebuild with the same one
+    /// logs nothing.
+    logged_off: RefCell<Option<Arc<OffInTree>>>,
 }
 
-/// For each workflow of the new-run packs `active` whose spawn tree reaches
-/// one that `disabled` turns off in the same pack: the first such workflow.
-/// One log line each, with ids only: the pack, the workflow a start names
-/// and the off workflow it would spawn.
-fn off_in_trees(
-    active: &[CompiledPack],
-    disabled: &BTreeSet<(String, String)>,
-    log: &dyn Fn(&str),
-) -> BTreeMap<(String, String), String> {
-    let mut out = BTreeMap::new();
+/// By pack id, then by workflow id: the first workflow turned off in that
+/// pack that a new run of the workflow would spawn ([`off_in_trees`]).
+pub type OffInTree = BTreeMap<String, BTreeMap<String, String>>;
+
+/// For each workflow a client could start in the new-run packs `active`
+/// (on, and not child-only) whose spawn tree reaches one that `disabled`
+/// turns off in the same pack: the first such workflow. A workflow that is
+/// itself off or child-only is refused anyway and left out.
+fn off_in_trees(active: &[CompiledPack], disabled: &BTreeSet<(String, String)>) -> OffInTree {
+    let mut out = OffInTree::new();
     if disabled.is_empty() {
         return out;
     }
+    let is_off = |pack: &str, id: &str| disabled.contains(&(pack.to_string(), id.to_string()));
     for pack in active {
-        for id in pack.workflows.keys() {
-            let off = pack
+        for (id, wf) in &pack.workflows {
+            if wf.child_only || is_off(&pack.pack_id, id) {
+                continue;
+            }
+            if let Some(off) = pack
                 .spawned_from(id)
                 .into_iter()
-                .find(|c| disabled.contains(&(pack.pack_id.clone(), c.to_string())));
-            if let Some(off) = off {
-                log(&format!(
-                    "{}: new runs of {id} refused: it spawns {off}, which is off",
-                    pack.pack_id
-                ));
-                out.insert((pack.pack_id.clone(), id.clone()), off.to_string());
+                .find(|c| is_off(&pack.pack_id, c))
+            {
+                out.entry(pack.pack_id.clone())
+                    .or_default()
+                    .insert(id.clone(), off.to_string());
             }
         }
     }
     out
 }
 
+/// One line for each entry, by pack and workflow id: ids only.
+fn log_off_in_trees(map: &OffInTree, log: &dyn Fn(&str)) {
+    for (pack, by_id) in map {
+        for (id, off) in by_id {
+            log(&format!(
+                "{pack}: new runs of {id} refused: it spawns {off}, which is off"
+            ));
+        }
+    }
+}
+
 impl PackCache {
+    /// Log `map` ([`log_off_in_trees`]) when it is not the one this cache
+    /// logged last: once per seat object for each change, not at every
+    /// rebuild (a newer index, a version loaded, a new choice).
+    fn log_off_if_changed(&self, map: &Arc<OffInTree>, log: &dyn Fn(&str)) {
+        if self.logged_off.borrow().as_deref() == Some(&**map) {
+            return;
+        }
+        log_off_in_trees(map, log);
+        *self.logged_off.borrow_mut() = Some(map.clone());
+    }
+
     /// The engine with what `need` takes. `log` gets one line for each thing
     /// that is wrong: ids, versions and reasons, never content.
     pub async fn get(
@@ -734,7 +762,8 @@ impl PackCache {
                     .collect()
             })
             .unwrap_or_default();
-        let off_in_tree = off_in_trees(&active, &disabled, log);
+        let off_in_tree = Arc::new(off_in_trees(&active, &disabled));
+        self.log_off_if_changed(&off_in_tree, log);
         let registry =
             PlaybookRegistry::with_unrunnable(active, pinned, waits, chosen.waiting, now);
         // No prompt texts: a request gets those it may send, by its need.
@@ -944,35 +973,65 @@ mod off_in_tree_tests {
         CompiledPack::compile(&v.to_string(), &|_| None).expect("pack")
     }
 
-    /// A parent that spawns an off workflow is listed with it, and the log
-    /// line names only ids: the pack, the parent and the off child.
+    fn off(ids: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        ids.iter()
+            .map(|(p, w)| (p.to_string(), w.to_string()))
+            .collect()
+    }
+
+    /// A parent that spawns an off workflow is listed with it; the log line
+    /// names only ids: the pack, the parent and the off child.
     #[test]
     fn a_parent_of_an_off_child_is_listed_and_logged_by_id() {
-        let off: BTreeSet<_> = [("made".to_string(), "sample-part".to_string())].into();
+        let out = off_in_trees(&[pack()], &off(&[("made", "sample-part")]));
+        let expected: OffInTree = [(
+            "made".to_string(),
+            [("sample-fanout".to_string(), "sample-part".to_string())].into(),
+        )]
+        .into();
+        assert_eq!(out, expected);
         let lines = RefCell::new(Vec::new());
-        let log = |l: &str| lines.borrow_mut().push(l.to_string());
-        let out = off_in_trees(&[pack()], &off, &log);
-        assert_eq!(
-            out,
-            BTreeMap::from([(
-                ("made".to_string(), "sample-fanout".to_string()),
-                "sample-part".to_string()
-            )])
-        );
+        log_off_in_trees(&out, &|l: &str| lines.borrow_mut().push(l.to_string()));
         assert_eq!(
             lines.into_inner(),
             ["made: new runs of sample-fanout refused: it spawns sample-part, which is off"]
         );
     }
 
-    /// Off in another pack, or nothing off: no entry, no line.
+    /// A parent that is itself off is refused for that alone: left out.
     #[test]
-    fn another_packs_flag_does_not_count() {
+    fn an_off_parent_is_left_out() {
+        let both = off(&[("made", "sample-part"), ("made", "sample-fanout")]);
+        assert!(off_in_trees(&[pack()], &both).is_empty());
+    }
+
+    /// A rebuild with the same map logs nothing; a changed map logs again.
+    #[test]
+    fn the_same_map_is_logged_once() {
+        let cache = PackCache::default();
         let lines = RefCell::new(Vec::new());
         let log = |l: &str| lines.borrow_mut().push(l.to_string());
-        let other: BTreeSet<_> = [("other".to_string(), "sample-part".to_string())].into();
-        assert!(off_in_trees(&[pack()], &other, &log).is_empty());
-        assert!(off_in_trees(&[pack()], &BTreeSet::new(), &log).is_empty());
-        assert!(lines.into_inner().is_empty());
+        let one = Arc::new(off_in_trees(&[pack()], &off(&[("made", "sample-part")])));
+        cache.log_off_if_changed(&one, &log);
+        cache.log_off_if_changed(&Arc::new((*one).clone()), &log);
+        assert_eq!(lines.borrow().len(), 1);
+        let nested = Arc::new(off_in_trees(
+            &[pack()],
+            &off(&[("made", "sample-part"), ("made", "sample-nested")]),
+        ));
+        // `sample-nested` is itself off, and spawns only itself: same map.
+        cache.log_off_if_changed(&nested, &log);
+        assert_eq!(lines.borrow().len(), 1);
+        cache.log_off_if_changed(&Arc::new(OffInTree::new()), &log);
+        cache.log_off_if_changed(&one, &log);
+        assert_eq!(lines.borrow().len(), 2);
+    }
+
+    /// Off in another pack, or nothing off: no entry.
+    #[test]
+    fn another_packs_flag_does_not_count() {
+        let other = off(&[("other", "sample-part")]);
+        assert!(off_in_trees(&[pack()], &other).is_empty());
+        assert!(off_in_trees(&[pack()], &BTreeSet::new()).is_empty());
     }
 }
