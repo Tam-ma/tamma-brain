@@ -4773,7 +4773,7 @@ fn repair_turns_found() -> bool {
 }
 
 /// One query in the Desktop pool's database (the compose project run.sh
-/// started), its rows unaligned, one per line.
+/// started), its rows unaligned, one per line, without the command tag.
 fn desktop_db(sql: &str) -> String {
     let files = std::env::var("CELL_CONTRACT_COMPOSE_FILES").expect("compose files");
     let out = compose(&files)
@@ -4786,7 +4786,7 @@ fn desktop_db(sql: &str) -> String {
             "elsa",
             "-d",
             "elsa",
-            "-tA",
+            "-qtA",
             "-v",
             "ON_ERROR_STOP=1",
             "-c",
@@ -4866,7 +4866,8 @@ async fn history_incomplete_case(c: &Client<'_>) {
          '\"{EVENTS_PROPERTY}\":\"not json\"') WHERE \"Id\" = '{instance}' AND strpos(\"Data\", '{key}') > 0 \
          RETURNING \"Id\""
     ));
-    let rows = updated.lines().filter(|l| !l.trim().is_empty()).count();
+    // The returned ids only (`-q` leaves out the command tag `UPDATE n`).
+    let rows = updated.lines().filter(|l| l.trim() == instance).count();
     eprintln!(">>> {CHECK}: the stored event list replaced in {rows} instance");
     if rows != 1 {
         let shape = desktop_db(&format!(
