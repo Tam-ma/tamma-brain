@@ -379,9 +379,8 @@ forwards exactly as sent and never fills in. Send it on every answer.
 
 **`marked_answers`** (Tamma #861) is a client capability: the client lets its own automation,
 or the Orchestrator, pick only an option the wait marks `orchestrator: true`. `abort` is the
-person's, marked or not, and a deadline never widens who may answer. The gateway forwards it
-ahead of the cell: no cell reads it yet, and the cell is to enforce the rule
-(Tam-ma/tamma#861). Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
+person's, marked or not, and a deadline never widens who may answer. The cell enforces the
+rule from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it. Declare it at start, in `capabilities` or `x-tamma-client-capabilities`; the gateway
 forwards it to the cell on the start and on the catalog. The cell reads it only at start, so
 the gateway does not keep it in the run token, and next-step and respond need not repeat it
 (sending it there does no harm).

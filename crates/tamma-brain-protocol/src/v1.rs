@@ -623,10 +623,10 @@ pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
 /// its own automation, pick only an option the wait marks
 /// `orchestrator: true` (Tamma engine 20, #861): an `answered_by: auto`
 /// answer to any other option, or to `abort`, is the person's, with or
-/// without a deadline. Forwarded ahead of the cell: no cell reads it yet,
-/// and the cell is to enforce the rule (Tam-ma/tamma#861), reading it at
-/// start only. So the gateway forwards it on a start and on the catalog and
-/// does not keep it in the run token.
+/// without a deadline. The cell enforces the rule from engine 20
+/// (Tam-ma/tamma#867), reading it at start only; an older cell gets it
+/// forwarded and ignores it. So the gateway forwards it on a start and on
+/// the catalog and does not keep it in the run token.
 pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
 
 /// Client capability declaring that the client runs the `accept` stage

@@ -694,8 +694,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   `500 events_unreadable`; like any status the gateway has no mapping for, the client gets
   `502 CELL.UPSTREAM_ERROR`, never an empty list, and only the status and size are logged.
 * The client capability `marked_answers` (#861): only an option marked `orchestrator: true`
-  may be picked with `answered_by: auto`, and `abort` only by the person. It is forwarded
-  ahead of the cell: no cell reads it yet, and the cell is to enforce it (Tam-ma/tamma#861).
+  may be picked with `answered_by: auto`, and `abort` only by the person. The cell enforces
+  it from engine 20 (Tam-ma/tamma#867); an older cell gets it forwarded and ignores it.
   It is known and header-negotiable, so it reaches the cell on a start and on the
   catalog. The cell reads it at start only, so it is not one of `SEALED_STEP_CAPABILITIES`:
   no token bit, no up-front refusal.

@@ -845,9 +845,9 @@ async fn a_v1_client_gets_no_assumptions_on_complete() {
 }
 
 /// `marked_answers` reaches the cell on a start, from the body or the
-/// header, and on the catalog: forwarded ahead of the cell, which is to
-/// read it at start only (Tam-ma/tamma#861). So it is not kept in the run
-/// token: later calls need no header for it.
+/// header, and on the catalog. The cell enforces it from engine 20 and
+/// reads it at start only (Tam-ma/tamma#867); an older cell ignores it. So
+/// it is not kept in the run token: later calls need no header for it.
 #[tokio::test]
 async fn marked_answers_reaches_the_cell_and_is_not_sealed() {
     assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_MARKED_ANSWERS));
