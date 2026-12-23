@@ -427,28 +427,167 @@ pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> 
     !(ends_run || answers_approval || declines_delivery || signs_off_review || passes_a_spent_limit)
 }
 
+/// Where a run stands at a wait, as far as an answer's route depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitPlace {
+    pub stage_idx: u16,
+    pub loop_count: u8,
+    pub retry_count: u8,
+    /// Nesting depth of the run (`0` for a root run).
+    pub depth: u8,
+    pub is_v2: bool,
+}
+
+impl WaitPlace {
+    pub fn of(claims: &RunClaims) -> Self {
+        Self {
+            stage_idx: claims.stage_idx,
+            loop_count: claims.loop_count,
+            retry_count: claims.retry_count,
+            depth: claims.depth,
+            is_v2: claims.is_v2(),
+        }
+    }
+}
+
+/// How a route ends, once [`resolve_route`] has followed its redirects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteEnd {
+    /// Issue the stage at `stage_idx`.
+    Execute,
+    /// Spawn the fan-out at `stage_idx`.
+    Spawn,
+    Complete,
+    Escalate,
+    /// End the run by policy; `depth` when the depth limit said so.
+    Halt {
+        depth: bool,
+    },
+}
+
+/// Where [`Engine::route`] takes a target: the one reading of a route, so a
+/// check made before an answer is carried out cannot drift from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Routed {
+    pub end: RouteEnd,
+    pub stage_idx: u16,
+    /// The stage's retry count once the route is taken.
+    pub retry_count: u8,
+    /// Rounds the route starts: each goto to the same or an earlier stage.
+    pub loops: u8,
+    /// Whether it ends in another attempt at a stage (a `retry`).
+    pub retried: bool,
+    pub reason: &'static str,
+}
+
+/// Follow `target` from `at` as [`Engine::route`] does: a `retry` past the
+/// stage's budget with a non-terminal fallback goes to `on_exhausted`, and a
+/// goto to a fan-out at the depth limit to its `on_depth_limit`. `None` when
+/// it does not settle (a pathological pack).
+pub fn resolve_route(
+    wf: &CompiledWorkflow,
+    at: WaitPlace,
+    mut target: Target,
+    mut reason: &'static str,
+) -> Option<Routed> {
+    let (mut idx, mut retry, mut loops) = (at.stage_idx, at.retry_count, 0u8);
+    let done = |end, idx, retry, loops, retried, reason| {
+        Some(Routed {
+            end,
+            stage_idx: idx,
+            retry_count: retry,
+            loops,
+            retried,
+            reason,
+        })
+    };
+    // Bounded: depth-limit and non-terminal retry-fallback redirects resolve
+    // in a handful of hops; a cap guards against pathological packs.
+    for _ in 0..8 {
+        let cur = wf.stages.get(idx as usize)?;
+        match target {
+            Target::Retry => {
+                if has_non_terminal_retry_fallback(cur, at.is_v2) && retry >= cur.max_retries {
+                    target = cur.on_exhausted;
+                    reason = "retries_exhausted";
+                    continue;
+                }
+                let retry = retry.saturating_add(1);
+                return done(RouteEnd::Execute, idx, retry, loops, true, reason);
+            }
+            Target::Goto(j) => {
+                if j <= idx {
+                    loops = loops.saturating_add(1);
+                }
+                idx = j;
+                retry = 0;
+                let dest = wf.stages.get(j as usize)?;
+                if dest.kind != StageKind::Fanout {
+                    return done(RouteEnd::Execute, idx, retry, loops, false, reason);
+                }
+                if at.depth.saturating_add(1) > L::MAX_WORKFLOW_DEPTH {
+                    target = dest.on_depth_limit;
+                    reason = "max_workflow_depth";
+                    if target == Target::Halt {
+                        let end = RouteEnd::Halt { depth: true };
+                        return done(end, idx, retry, loops, false, reason);
+                    }
+                    continue;
+                }
+                return done(RouteEnd::Spawn, idx, retry, loops, false, reason);
+            }
+            Target::Complete => return done(RouteEnd::Complete, idx, retry, loops, false, reason),
+            Target::Escalate => return done(RouteEnd::Escalate, idx, retry, loops, false, reason),
+            Target::Halt => {
+                let end = RouteEnd::Halt { depth: false };
+                return done(end, idx, retry, loops, false, reason);
+            }
+        }
+    }
+    None
+}
+
 /// Whether an automatic answer may pick `choice` at a Lite wait of `kind`,
-/// raised for `reason_code` at stage `stage_idx` of `wf`, with the run's
-/// `loop_count`: [`auto_may_choose`], and never a round past `max_loops`.
-/// A choice the flow routes back to the same or an earlier stage (a goto,
-/// whatever the choice: `request_changes`, a question's `answer`, `skip` or
-/// `needs-human`) starts another round, so once `loop_count` has reached
-/// the flow's `max_loops` it is the person's (#125). [`Engine::respond`]
-/// checks this before it records anything; the flow runner asks it too.
+/// raised for `reason_code`, with the run at `at` in `wf`:
+/// [`auto_may_choose`], and nothing the flow's route makes a spent limit's.
+/// The route is read as [`Engine::route`] reads it ([`resolve_route`]):
+///
+/// - **a round past `max_loops`**: a route that ends up at the same or an
+///   earlier stage (directly, through a retry fallback, or through a fan-out's
+///   `on_depth_limit`), whatever the choice (`request_changes`, a question's
+///   `answer`, `skip` or `needs-human`), once the run has used its loops;
+/// - **an attempt past `max_retries`**: a route that ends in another attempt
+///   at the stage (`request_changes` on a stage whose `on_fail` is `retry`),
+///   once the stage's retry count has reached its budget. Within it, the
+///   attempt adds to the count, as #129's automatic retry does.
+///
+/// Within those budgets the choice stays automatic (#125).
+/// [`Engine::respond`] checks this before it records anything; the flow
+/// runner asks it too, with what it can see of the run.
 pub fn auto_may_answer(
     wf: &CompiledWorkflow,
-    stage_idx: u16,
-    loop_count: u8,
+    at: WaitPlace,
     kind: HumanWaitKind,
     reason_code: &str,
     choice: &str,
 ) -> bool {
-    let goes_back = matches!(
-        choice_target(wf, stage_idx, reason_code, choice),
-        Some((Target::Goto(j), _)) if j <= stage_idx
-    );
-    let past_max_loops = goes_back && loop_count >= wf.limits.max_loops;
-    auto_may_choose(kind, reason_code, choice) && !past_max_loops
+    if !auto_may_choose(kind, reason_code, choice) {
+        return false;
+    }
+    let Some((target, why)) = choice_target(wf, at.stage_idx, reason_code, choice) else {
+        return true;
+    };
+    let Some(r) = resolve_route(wf, at, target, why) else {
+        // The engine refuses a route that does not settle anyway.
+        return true;
+    };
+    let past_loops = r.loops > 0 && at.loop_count.saturating_add(r.loops) > wf.limits.max_loops;
+    let past_retries = r.retried
+        && wf
+            .stages
+            .get(r.stage_idx as usize)
+            .is_some_and(|s| r.retry_count.saturating_sub(1) >= s.max_retries);
+    !(past_loops || past_retries)
 }
 
 /// What answering a pack wait with `choice` does to the run.
@@ -1099,8 +1238,7 @@ impl Engine {
             if req.answered_by == Some(AnsweredBy::Auto)
                 && !auto_may_answer(
                     &wf,
-                    claims.stage_idx,
-                    claims.loop_count,
+                    WaitPlace::of(&claims),
                     pw.kind,
                     &pw.reason_code,
                     choice,
@@ -1264,72 +1402,34 @@ impl Engine {
         pack: &CompiledPack,
         wf: &Arc<CompiledWorkflow>,
         mut next: RunClaims,
-        mut target: Target,
-        mut reason: &'static str,
+        target: Target,
+        reason: &'static str,
         prior: Option<&StepReceipt>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        // Bounded: depth-limit and non-terminal retry-fallback redirects resolve
-        // in a handful of hops; a cap guards against pathological packs.
-        for _ in 0..8 {
-            let cur = &wf.stages[next.stage_idx as usize];
-            match target {
-                Target::Retry => {
-                    if has_non_terminal_retry_fallback(cur, next.is_v2())
-                        && next.retry_count >= cur.max_retries
-                    {
-                        target = cur.on_exhausted;
-                        reason = "retries_exhausted";
-                        continue;
-                    }
-                    next.retry_count = next.retry_count.saturating_add(1);
-                    return self.execute(pack, wf, next, prior, Some(reason), now_ms);
-                }
-                Target::Goto(j) => {
-                    if j <= next.stage_idx {
-                        next.loop_count = next.loop_count.saturating_add(1);
-                    }
-                    next.stage_idx = j;
-                    next.retry_count = 0;
-                    let dest = &wf.stages[j as usize];
-                    if dest.kind != StageKind::Fanout {
-                        return self.execute(pack, wf, next, prior, Some(reason), now_ms);
-                    }
-                    if next.depth.saturating_add(1) > L::MAX_WORKFLOW_DEPTH {
-                        target = dest.on_depth_limit;
-                        reason = "max_workflow_depth";
-                        if target == Target::Halt {
-                            return self.terminal_halt(
-                                next,
-                                wf,
-                                HaltCode::PolicyViolation,
-                                "maximum workflow depth reached",
-                                now_ms,
-                            );
-                        }
-                        continue;
-                    }
-                    return self.spawn(pack, wf, next, now_ms);
-                }
-                Target::Complete => return self.terminal(next, wf, FLAG_COMPLETED, reason, now_ms),
-                Target::Escalate => {
-                    if next.is_v2() {
-                        return self.await_human(next, wf, reason, now_ms);
-                    }
-                    return self.terminal(next, wf, FLAG_ESCALATED, reason, now_ms);
-                }
-                Target::Halt => {
-                    return self.terminal_halt(
-                        next,
-                        wf,
-                        HaltCode::PolicyViolation,
-                        "workflow halted by policy",
-                        now_ms,
-                    )
-                }
-            }
+        let r = resolve_route(wf, WaitPlace::of(&next), target, reason)
+            .ok_or_else(|| CoreError::Internal("routing did not converge".into()))?;
+        next.loop_count = next.loop_count.saturating_add(r.loops);
+        next.stage_idx = r.stage_idx;
+        next.retry_count = r.retry_count;
+        match r.end {
+            RouteEnd::Execute => self.execute(pack, wf, next, prior, Some(r.reason), now_ms),
+            RouteEnd::Spawn => self.spawn(pack, wf, next, now_ms),
+            RouteEnd::Complete => self.terminal(next, wf, FLAG_COMPLETED, r.reason, now_ms),
+            RouteEnd::Escalate if next.is_v2() => self.await_human(next, wf, r.reason, now_ms),
+            RouteEnd::Escalate => self.terminal(next, wf, FLAG_ESCALATED, r.reason, now_ms),
+            RouteEnd::Halt { depth } => self.terminal_halt(
+                next,
+                wf,
+                HaltCode::PolicyViolation,
+                if depth {
+                    "maximum workflow depth reached"
+                } else {
+                    "workflow halted by policy"
+                },
+                now_ms,
+            ),
         }
-        Err(CoreError::Internal("routing did not converge".into()))
     }
 
     fn execute(

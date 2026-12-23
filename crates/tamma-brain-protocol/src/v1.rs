@@ -2862,9 +2862,11 @@ pub struct RespondRequest {
     /// (`use_fallback`), signs off a missing review (`approve` on
     /// `review_approval_unknown`), or resets or goes past a spent limit
     /// (`retry` on `retries_exhausted` or `loop_budget_exhausted`, `repair`
-    /// on `done_checks_failed`, `reverify` on `change_unverified`), with the
-    /// same `400 approval_requires_user`; `"auto"` may pick every other
-    /// option.
+    /// on `done_checks_failed`, `reverify` on `change_unverified`), or
+    /// whose route, once the run has used its `max_loops`, goes back to the
+    /// same or an earlier stage, or tries the stage again once its
+    /// `max_retries` are spent, with the same `400 approval_requires_user`;
+    /// `"auto"` may pick every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
     /// Resume a client-suspended or interrupted run (with no `wait_id`) within

@@ -152,12 +152,13 @@ a `retries_exhausted` wait, which the runner answers as the person
 (`answered_by: user`), or, on a later failure, the stage's `on_exhausted`
 fallback.
 
-The run's loop count is in its sealed token, which the runner cannot read, so it
-cannot tell beforehand that a choice sending the run back would go past
-`max_loops` (Lite refuses that from `auto`). It sends such a choice as `auto`.
-If Lite refuses it with `approval_requires_user`, the runner sends the same
-answer once more as `user` and writes a `wait.answered_as_user` line ("Lite
-asked for a person's answer at <stage>; answered as user"). The runner's
+The run's loop and retry counts are in its sealed token, which the runner
+cannot read, so it cannot tell beforehand that a choice would send the run
+round past `max_loops` or try the stage again past `max_retries` (Lite refuses
+those from `auto`). It sends such a choice as `auto`. If Lite refuses it with
+`approval_requires_user`, the runner sends the same answer once more as `user`
+and, once that is taken, writes a `wait.answered_as_user` line ("Lite asked
+for a person's answer at <stage> (<choice>); answered as user"). The runner's
 scripted answers stand for the person running it, so that is their answer. It
 does this only for that refusal and only once: any other error, or a second
 refusal, ends the run with it. A refused answer leaves no event, so the run's

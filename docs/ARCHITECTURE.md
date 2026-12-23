@@ -144,8 +144,10 @@ Lite is the free tier. It serves the packs of its flow store
   escalation's `approve` (`review_approval_unknown`); nor `retry` on
   `retries_exhausted` or `loop_budget_exhausted`, `repair` on
   `done_checks_failed` or `reverify` on `change_unverified`; nor, once the run has used its
-  `max_loops`, any choice the flow routes back to the same or an earlier stage, whatever
-  its id (`auto_may_answer`, which the flow runner asks too). Each is refused with the cells' `400
+  `max_loops`, any choice whose route (read by `resolve_route`, the one reading
+  `route` uses, through retry fallbacks and `on_depth_limit`) goes back to the same or an
+  earlier stage, whatever its id, nor one that tries the stage again once its
+  `max_retries` are spent (`auto_may_answer`, which the flow runner asks too). Each is refused with the cells' `400
   approval_requires_user` (only an explicit `auto`: an answer that leaves
   `answered_by` out is taken). `auto` may pick every other option (retry
   and resume on a wait not raised because a limit is spent, a review

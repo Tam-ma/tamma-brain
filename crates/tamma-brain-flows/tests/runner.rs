@@ -310,7 +310,7 @@ fn a_back_route_past_max_loops_is_answered_again_as_the_person() {
     assert_eq!(notes[0]["choice"], "request_changes");
     assert_eq!(
         notes[0]["message"],
-        "Lite asked for a person's answer at look; answered as user"
+        "Lite asked for a person's answer at look (request_changes); answered as user"
     );
     // The refused answer left no event: one `run.resumed` per wait, the
     // first by `auto`, the second by the person.

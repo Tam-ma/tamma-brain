@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tamma_brain_core::{
     catalog::{outcome, outcome_name},
-    engine::{auto_may_answer, auto_may_choose, classify},
+    engine::{auto_may_answer, auto_may_choose, classify, WaitPlace},
     pack::{CompiledPack, CompiledStage, CompiledWorkflow},
     requires::GATEWAY_VERSION,
     run_events::{halt_code_str, outcome_str},
@@ -387,9 +387,11 @@ impl Runner<'_> {
                             // person, so it answers once more as them. Only for
                             // that refusal, and only once.
                             Err(e) if by == "auto" && asks_for_a_person(&e) => {
+                                body["answered_by"] = "user".into();
+                                let next = self.advance(run, "/v1/workflows/respond", body)?;
                                 let message = format!(
-                                    "Lite asked for a person's answer at {}; answered as user",
-                                    w.stage_id
+                                    "Lite asked for a person's answer at {} ({}); answered as user",
+                                    w.stage_id, a.choice
                                 );
                                 self.line(
                                     run,
@@ -397,8 +399,7 @@ impl Runner<'_> {
                                     json!({"stage_id": w.stage_id, "choice": a.choice,
                                            "message": message}),
                                 )?;
-                                body["answered_by"] = "user".into();
-                                self.advance(run, "/v1/workflows/respond", body)?
+                                next
                             }
                             r => r?,
                         }
@@ -670,9 +671,9 @@ fn decision_fields(d: &Decision) -> Value {
 /// Who the runner answers `choice` at wait `w` as. It plays the person:
 /// where Lite refuses `answered_by: auto` ([`auto_may_answer`]) it answers as
 /// `user`, and every other choice as the Desktop gives it on its own. The
-/// run's loop count is in its sealed token, out of the runner's sight, so
-/// it is taken as `0`: a back-route past `max_loops` is found by Lite's
-/// refusal instead ([`asks_for_a_person`]).
+/// run's loop and retry counts and its depth are in its sealed token, out of
+/// the runner's sight, so they are taken as `0`: a route past `max_loops` or
+/// `max_retries` is found by Lite's refusal instead ([`asks_for_a_person`]).
 fn answered_by(
     flow: Option<&CompiledWorkflow>,
     w: &AwaitHumanDirective,
@@ -684,7 +685,16 @@ fn answered_by(
         Some((f, u16::try_from(i).ok()?))
     });
     let may = match at {
-        Some((f, i)) => auto_may_answer(f, i, 0, w.kind, reason, choice),
+        Some((f, i)) => {
+            let at = WaitPlace {
+                stage_idx: i,
+                loop_count: 0,
+                retry_count: 0,
+                depth: 0,
+                is_v2: true,
+            };
+            auto_may_answer(f, at, w.kind, reason, choice)
+        }
         None => auto_may_choose(w.kind, reason, choice),
     };
     if may {
