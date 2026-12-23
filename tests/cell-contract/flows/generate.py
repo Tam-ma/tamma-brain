@@ -177,3 +177,21 @@ write(catalog("fix-and-check", 5, {"stages": [
     stage("fix", max_retries=0, allowed_tools=["read", "bash"], reads_stages=["check"]),
     stage("check", max_retries=0, routes={"revise": {"goto": "fix", "loop": "redo"}})],
     "loops": {"redo": {"max": 2}}}))
+# Engine 16 (Tamma #840): git.release.publish, a call on the list an earlier stage's reply
+# holds. Only a client that declares data_calls and release_publish starts it. It changes
+# something, so the step never runs twice by itself (max_retries 3 here, 0 on the wire),
+# and a "no" takes the stage's `denied` route, here to the only_on_fail `hold`.
+RELEASE_STAGES = [
+    stage("draft"),
+    stage("publish", kind="bookkeeping", reads_stages=["draft"], max_retries=3,
+          call={"type": "tracker_action", "key": "git.release.publish", "params": {"items": {"from": "draft.releases"}}},
+          routes={"denied": {"goto": "hold"}}),
+    stage("hold", only_on_fail=True)]
+write(catalog("publish-release", 16, {"stages": RELEASE_STAGES}))
+# The same call in a child flow only: the client still needs release_publish to start the parent.
+write(catalog("release-part", 16, {"stages": RELEASE_STAGES},
+              subflow={"inputs": [], "outputs": [{"name": "status", "meaning": "How the release went", "codes": ["done"]}]}))
+write(catalog("ship-release", 16, {"stages": [
+    stage("prepare"),
+    stage("ship", sub_flow={"workflow_id": "release-part", "version": "1.0.0", "inputs": {}})]},
+    flows={"release-part": "1.0.0"}))
