@@ -1499,7 +1499,7 @@ async fn real_cell_contract() {
 
     // Client-interrupted resume (no wait_id) re-issues the active step cleanly.
     let interrupted_resume = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": root.run_token,
@@ -1577,7 +1577,7 @@ async fn real_cell_contract() {
 
     // Another seat cannot answer or inspect events for this run.
     let foreign_respond = other_seat
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": root.run_token,
@@ -1595,7 +1595,7 @@ async fn real_cell_contract() {
 
     // Owning seat responds with answered_by = "auto", client_request_id, and 4000-char answer.
     let push_resumed = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": root.run_token,
@@ -1633,7 +1633,7 @@ async fn real_cell_contract() {
         .expect("pr wait_id")
         .to_string();
     let pr_resumed = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": root.run_token,
@@ -1944,7 +1944,7 @@ async fn real_cell_contract() {
 
     // Late /respond after autonomous timer expiry returns Halt(WaitExpired) with no duplicate events.
     let late_respond = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": timed_cur.run_token,
@@ -2113,7 +2113,7 @@ async fn real_cell_contract() {
         );
 
         let late_after_restart = c
-            .post(
+            .post_run(
                 "/v1/workflows/respond",
                 json!({
                     "run_token": restart_cur.run_token,
@@ -2185,7 +2185,7 @@ async fn real_cell_contract() {
                 tokio::time::sleep(rem).await;
             }
             let race_resp = c
-                .post(
+                .post_run(
                     "/v1/workflows/respond",
                     json!({
                         "run_token": race_cur.run_token,
@@ -5026,7 +5026,7 @@ async fn orchestrator_ask_cases(c: &Client<'_>) {
 
     // `auto` on the marked retry: taken, and the stage runs again.
     let taken = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": cur.run_token,
@@ -5080,7 +5080,7 @@ async fn orchestrator_ask_cases(c: &Client<'_>) {
         .find(|(_, route)| route == "retry")
         .expect("a retry choice");
     let retried = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": cur.run_token,
@@ -5117,7 +5117,7 @@ async fn auto_refused(
     request_id: &str,
 ) {
     let refused = c
-        .post(
+        .post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": cur.run_token,
@@ -5841,7 +5841,7 @@ async fn real_cell_upgrade() {
     store_in_use(UP, &forward_files).await;
 
     let answered = after_swap(UP, "the answer to (a)", || {
-        c.post(
+        c.post_run(
             "/v1/workflows/respond",
             json!({
                 "run_token": a.run_token,
@@ -6193,7 +6193,7 @@ async fn real_cell_rollback() {
         RB,
         "the answer to the left wait on the rollback cells",
         || {
-            c.post(
+            c.post_run(
                 "/v1/workflows/respond",
                 json!({
                     "run_token": waiting.run_token,
@@ -6470,7 +6470,7 @@ async fn real_cell_rollback() {
         .await
     } else {
         after_swap(RB, "the answer to the left wait on the new cells", || {
-            c.post(
+            c.post_run(
                 "/v1/workflows/respond",
                 json!({
                     "run_token": waiting.run_token,
