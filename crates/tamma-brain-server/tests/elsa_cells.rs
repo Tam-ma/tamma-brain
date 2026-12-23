@@ -1454,6 +1454,14 @@ async fn real_cell_contract() {
     assert_eq!(v1_end_kind, "complete", "{}", shown(&v1_end.body));
     assert_eq!(v1_end.body["protocol_version"], "v1");
 
+    // 2.55. Tamma engine 17-19 (#119): a run whose start declared one of the
+    //       capabilities the gateway keeps is carried on only by calls that
+    //       declare it too; without it, refused before the cell.
+    let sealed_seat = h
+        .client_on("contract", "sealed-seat", CellPool::Desktop)
+        .await;
+    sealed_capability_cases(&sealed_seat).await;
+
     // 2.6. A code task (no kind label), the common Desktop case: implement runs one
     //      `desktop-coding` child through design -> red -> green -> refactor -> verify ->
     //      self_review; the root takes it at fan-in and goes on to its end.
@@ -2280,6 +2288,115 @@ fn as_role(mut receipt: Value, directive: &Value) -> Value {
     assert!(role.is_string(), "no role in {}", shown(directive));
     receipt["executed_role"] = role.clone();
     receipt
+}
+
+/// Tamma engine 17-19 (#119), on real cells: for each capability the gateway
+/// keeps from a start (`SEALED_STEP_CAPABILITIES`), a run whose start
+/// declared it:
+/// - without it in the header, gets exactly `422 PROTOCOL.UPDATE_REQUIRED`,
+///   `step_needs_client_update: …`, `missing_capability` naming it, on
+///   next-step, on an answer and on a resume, and nothing reaches the cell:
+///   the run's high-water mark is unchanged, the answer is not the cell's
+///   `409` (the run is at no wait), and the very receipt then moves it on;
+/// - with it, resumes where it was and moves on.
+async fn sealed_capability_cases(c: &Client<'_>) {
+    let header = tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
+    // The contract's bug task (its `task(&["bug"])`).
+    let mut bug = issue();
+    bug["labels"] = json!(["bug", "docs"]);
+    for (i, cap) in tamma_brain_protocol::SEALED_STEP_CAPABILITIES
+        .iter()
+        .enumerate()
+    {
+        let caps = format!("optional_max_turns, {cap}");
+        let with = &[(header, caps.as_str())];
+        let start = c
+            .post_with_headers(
+                "/v1/workflows/start",
+                json!({"workflow_id": "desktop-issue-cycle", "issue": bug.clone(),
+                       "protocol_version": "v2"}),
+                with,
+            )
+            .await;
+        assert_eq!(
+            start.status,
+            StatusCode::OK,
+            "{cap}: {}",
+            shown(&start.body)
+        );
+        let claims =
+            c.h.state
+                .engine
+                .tokens()
+                .open_unchecked_expiry(start.body["run_token"].as_str().expect("token"))
+                .expect("token");
+        assert_eq!(claims.sealed_capabilities, 1 << i, "{cap}");
+        let scope = *claims.run_id.as_bytes();
+        let mark = || c.h.state.idem.high_water(&scope, c.h.now()).expect("store");
+        let before = mark();
+        let mut cur = Cursor::from_start(&start);
+        assert_eq!(cur.stage, "plan", "{cap}");
+        let next = json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                          "stage_id": cur.stage, "receipt": receipt(&["plan"])});
+        let resume = json!({"run_token": cur.run_token, "resume_state": "suspended"});
+        let answer = json!({"run_token": cur.run_token, "wait_id": "wait-sealed",
+                            "choice": "go", "client_request_id": format!("sealed-{cap}")});
+        for (path, body) in [
+            ("/v1/workflows/next-step", &next),
+            ("/v1/workflows/respond", &resume),
+            ("/v1/workflows/respond", &answer),
+        ] {
+            let r = c.post(path, body.clone()).await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{cap} {path}: {}",
+                shown(&r.body)
+            );
+            assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{cap} {path}");
+            assert_eq!(
+                r.body["message"],
+                format!(
+                    "step_needs_client_update: this step needs a Tamma Desktop that declares {cap}; update Tamma Desktop"
+                ),
+                "{cap} {path}"
+            );
+            assert_eq!(r.body["missing_capability"], *cap, "{cap} {path}");
+        }
+        assert_eq!(mark(), before, "{cap}: the run did not move");
+
+        let resumed = c
+            .post_with_headers("/v1/workflows/respond", resume, with)
+            .await;
+        assert_eq!(
+            resumed.status,
+            StatusCode::OK,
+            "{cap}: {}",
+            shown(&resumed.body)
+        );
+        assert_eq!(cur.apply(&resumed), "execute", "{cap}");
+        assert_eq!(cur.stage, "plan", "{cap}: where it was");
+        let moved = c
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                       "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+                with,
+            )
+            .await;
+        assert_eq!(cur.apply(&moved), "execute", "{cap}");
+        assert_eq!(cur.stage, "implement", "{cap}: moved on");
+        // The shared helpers declare it on their own.
+        let (kind, r) = cur.step(c, receipt(&["patch"])).await;
+        assert_eq!(kind, "execute", "{cap}: {}", shown(&r.body));
+        let cancelled = cancel(c, &cur.run_token).await;
+        assert_eq!(
+            cancelled.status,
+            StatusCode::OK,
+            "{}",
+            shown(&cancelled.body)
+        );
+    }
 }
 
 /// A `desktop-coding` receipt for `stage`: every checklist item of the stage done,
