@@ -15316,3 +15316,6 @@ async fn a_late_answer_gets_a_wait_expired_ending() {
     let resumed = owner.respond(resume_of(&wait)).await;
     assert!(resumed.raw == late.raw, "{}", shown(&resumed.body));
 }
+
+#[path = "elsa_cells/flow_unavailable.rs"]
+mod flow_unavailable;
