@@ -1734,9 +1734,14 @@ async fn real_cell_contract() {
         // client cannot start a sub-flow or an unknown id. Before #817 (the
         // live cells' job) only the refusals, which must be the same.
         // A matrix entry that requires a feature (REQUIRE_FILE_POOLS,
-        // REQUIRE_DATA_CALLS) fails here when run.sh did not find it, instead
-        // of skipping its cases (run.sh fails first; this is the second lock).
-        for (feature, found) in [("FILE_POOLS", file_pools()), ("DATA_CALLS", data_calls())] {
+        // REQUIRE_DATA_CALLS, REQUIRE_RELEASE_PUBLISH) fails here when run.sh
+        // did not find it, instead of skipping its cases (run.sh fails first;
+        // this is the second lock).
+        for (feature, found) in [
+            ("FILE_POOLS", file_pools()),
+            ("DATA_CALLS", data_calls()),
+            ("RELEASE_PUBLISH", release_publish()),
+        ] {
             let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
             assert!(
                 found || !required,
@@ -1750,6 +1755,10 @@ async fn real_cell_contract() {
         // Engine 14 (Tamma #815): a call on an earlier stage's list.
         if data_calls() {
             data_call_cases(&catalog_seat).await;
+        }
+        // Engine 16 (Tamma #840): the call that publishes a release.
+        if release_publish() {
+            release_publish_cases(&catalog_seat).await;
         }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
@@ -2647,9 +2656,15 @@ const LATER_READS_FLOW: &str = "fix-and-check";
 /// What a store flow needs a client to declare, beyond `optional_max_turns,
 /// for_each`, before a cell lists or starts it: the made-up flows' features
 /// (tests/cell-contract/flows/generate.py), from engine 9 on.
-const GATES: [(&str, &str); 5] = [
+/// A flow with more than one gate is listed once per gate; `ship-release` has
+/// its gates from its child flow `release-part`.
+const GATES: [(&str, &str); 9] = [
     ("file-issues", "data_calls"),
     ("plan", "calls_and_fill"),
+    ("publish-release", "data_calls"),
+    ("publish-release", "release_publish"),
+    ("ship-release", "data_calls"),
+    ("ship-release", "release_publish"),
     ("spec", "seats"),
     ("spike", "stage_prompts"),
     ("split-work", "for_each_flows"),
@@ -2700,6 +2715,12 @@ fn file_pools() -> bool {
 /// run.sh reads it from their source.
 fn data_calls() -> bool {
     std::env::var("CELL_CONTRACT_DATA_CALLS").is_ok_and(|v| v == "1")
+}
+
+/// Cells with the call that publishes a release (Tamma #840, engine 16):
+/// run.sh reads it from their source.
+fn release_publish() -> bool {
+    std::env::var("CELL_CONTRACT_RELEASE_PUBLISH").is_ok_and(|v| v == "1")
 }
 
 /// Cells with asks the client's Orchestrator may answer (Tamma #826, engine
@@ -2974,10 +2995,11 @@ async fn catalog_cases(c: &Client<'_>) {
     eprintln!(">>> Catalog check: If-None-Match with the ETag: 304");
 }
 
-/// Every capability a current client declares, `data_calls` included: the
-/// catalog then leaves out no flow for want of one.
-const EVERY_CAPABILITY: &str =
-    "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls";
+/// Every capability a current client declares, `data_calls` and
+/// `release_publish` included: the catalog then leaves out no flow for want
+/// of one. A cell before engine 16 does not know `release_publish`, and reads
+/// past it.
+const EVERY_CAPABILITY: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish";
 
 /// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
 fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
@@ -3194,6 +3216,193 @@ async fn data_call_cases(c: &Client<'_>) {
         "{}",
         shown(&cancelled.body)
     );
+}
+
+/// The call that publishes a release (Tamma #840).
+const RELEASE_PUBLISH_KEY: &str = "git.release.publish";
+
+/// The stages of the store flow `id` whose `call` has `key`.
+fn stages_calling(id: &str, key: &str) -> Vec<Value> {
+    store_spec(id)["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .filter(|s| s["call"]["key"] == key)
+        .cloned()
+        .collect()
+}
+
+/// Engine 16 (Tamma #840): the made-up `publish-release` has a bookkeeping
+/// stage whose `git.release.publish` call takes its `items` from an earlier
+/// stage's reply (`{"from": "<stage>.<field>"}`); `ship-release` has the same
+/// call only in the child flow it starts. A client must declare both
+/// `data_calls` and `release_publish` for either: without one of them the
+/// catalog leaves both out and their start is `422 PROTOCOL.UPDATE_REQUIRED`,
+/// with no run. With both they are listed, deliver nothing (the call changes
+/// something but is no push, pull request or merge), and the call reaches
+/// the client as the file has it, on a step that is never run twice by itself
+/// (`max_retries` 0 whatever the file gives the stage). What the client then
+/// reports decides: `done` takes the stage on (here the run ends: every later
+/// stage is `only_on_fail`), a "no" (`denied`) takes the stage's `denied` route.
+async fn release_publish_cases(c: &Client<'_>) {
+    const FLOW: &str = "publish-release";
+    const PARENT: &str = "ship-release";
+    // What the files say.
+    let spec = store_spec(FLOW);
+    let stages = spec["stages"].as_array().expect("stages");
+    let at = stages
+        .iter()
+        .position(|s| s["call"]["key"] == RELEASE_PUBLISH_KEY)
+        .unwrap_or_else(|| panic!("{FLOW}: no stage calls {RELEASE_PUBLISH_KEY}"));
+    let publish = &stages[at];
+    let publish_id = publish["stage_id"].as_str().expect("stage id");
+    let file_call = &publish["call"];
+    assert_eq!(file_call["type"], "tracker_action", "{}", shown(publish));
+    assert!(
+        file_call["params"]["items"]["from"].is_string(),
+        "{FLOW}: the call does not take its items from a stage: {}",
+        shown(publish)
+    );
+    let want_call = json!({
+        "type": file_call["type"],
+        "action": file_call["key"],
+        "params": file_call["params"],
+    });
+    assert!(
+        publish["max_retries"].as_u64().is_some_and(|n| n > 0),
+        "{FLOW}: give {publish_id} retries in the file, so that 0 on the wire is the call's rule"
+    );
+    assert!(
+        stages[at + 1..].iter().all(|s| s["only_on_fail"] == true),
+        "{FLOW}: a stage after {publish_id} runs after a done call"
+    );
+    let denied_to = publish["routes"]["denied"]["goto"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{FLOW}: {publish_id} has no denied route"));
+    let parent = store_spec(PARENT);
+    let children: Vec<&str> = parent["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .filter_map(|s| s["sub_flow"]["workflow_id"].as_str())
+        .collect();
+    assert!(
+        stages_calling(PARENT, RELEASE_PUBLISH_KEY).is_empty(),
+        "{PARENT}: the call must be in its child only"
+    );
+    assert!(
+        children
+            .iter()
+            .any(|child| !stages_calling(child, RELEASE_PUBLISH_KEY).is_empty()),
+        "{PARENT}: no child flow ({children:?}) calls {RELEASE_PUBLISH_KEY}"
+    );
+
+    // Without one of the two capabilities: neither flow is listed, and
+    // neither starts.
+    for missing in ["release_publish", "data_calls"] {
+        let caps: Vec<&str> = EVERY_CAPABILITY
+            .split(',')
+            .map(str::trim)
+            .filter(|c| *c != missing)
+            .collect();
+        let caps = caps.join(", ");
+        let r = catalog_declaring(c, &caps, &[]).await;
+        let listed = catalog_entries(&format!("without {missing}"), &r);
+        for id in [FLOW, PARENT] {
+            eprintln!(
+                ">>> Release check: without {missing}: {id} listed: {}",
+                catalog_entry(&listed, id).is_some()
+            );
+            assert!(
+                catalog_entry(&listed, id).is_none(),
+                "{id} without {missing}: {}",
+                shown(&r.body)
+            );
+            refused_without_a_run(
+                c,
+                &format!("Release check: without {missing} (not in the catalog)"),
+                id,
+                &caps,
+                (StatusCode::UNPROCESSABLE_ENTITY, "PROTOCOL.UPDATE_REQUIRED"),
+            )
+            .await;
+        }
+    }
+
+    // With both: listed, available, and delivering nothing; the parent's
+    // start agrees with its entry.
+    let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
+    let listed = catalog_entries("with release_publish", &r);
+    for id in [FLOW, PARENT] {
+        let entry = catalog_entry(&listed, id)
+            .unwrap_or_else(|| panic!("{id} is not listed: {}", shown(&r.body)));
+        eprintln!(
+            ">>> Release check: with release_publish: {id} available={} delivers_changes={}",
+            entry["available"], entry["delivers_changes"]
+        );
+        assert_eq!(entry["available"], true, "{}", shown(entry));
+        assert_eq!(entry["delivers_changes"], false, "{}", shown(entry));
+    }
+    let parent_entry = catalog_entry(&listed, PARENT).expect("listed").clone();
+    let started = start_declaring(c, PARENT, EVERY_CAPABILITY).await;
+    start_matches_catalog(c, &parent_entry, &started).await;
+
+    // One run to the call for each answer the client may give.
+    for outcome in ["done", "denied"] {
+        let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
+        assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+        assert_eq!(
+            start.body["delivers_changes"],
+            false,
+            "{}",
+            shown(&start.body)
+        );
+        let mut cur = Cursor::from_start(&start);
+        assert_eq!(cur.stage, stages[0]["stage_id"].as_str().expect("stage id"));
+        let mut step = start.body["directive"].clone();
+        while cur.stage != publish_id {
+            let (kind, next) = cur.step(c, as_role(receipt(&[]), &step)).await;
+            assert_eq!(kind, "execute", "{}", shown(&next.body));
+            step = next.body["decision"]["body"].clone();
+        }
+        let calls = step["exact_calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no exact_calls: {}", shown(&step)));
+        eprintln!(
+            ">>> Release check: with release_publish: the {publish_id} step's calls {}, reads_stages {}, max_retries {}",
+            json!(calls),
+            step["reads_stages"],
+            step["max_retries"]
+        );
+        assert_eq!(calls, &vec![want_call.clone()], "{}", shown(&step));
+        assert_eq!(
+            step["reads_stages"],
+            publish["reads_stages"],
+            "{}",
+            shown(&step)
+        );
+        assert_eq!(step["max_retries"], 0, "{}", shown(&step));
+        let mut reply = receipt(&[]);
+        reply["action_outcome"] = json!(outcome);
+        let (kind, after) = cur.step(c, reply).await;
+        eprintln!(
+            ">>> Release check: {publish_id} reported {outcome}: {kind}, next stage {}",
+            after.body["decision"]["body"]["stage_id"]
+        );
+        if outcome == "done" {
+            assert_eq!(kind, "complete", "{}", shown(&after.body));
+        } else {
+            assert_eq!(kind, "execute", "{}", shown(&after.body));
+            assert_eq!(cur.stage, denied_to, "{}", shown(&after.body));
+            let cancelled = cancel(c, &after.body["run_token"]).await;
+            assert_eq!(
+                cancelled.status,
+                StatusCode::OK,
+                "{}",
+                shown(&cancelled.body)
+            );
+        }
+    }
 }
 
 /// The catalog spec (`customProperties.tamma:catalogSpec`) of the store flow
