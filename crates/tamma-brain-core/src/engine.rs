@@ -560,7 +560,6 @@ pub fn resolve_route(
 ///   at the stage (`request_changes` on a stage whose `on_fail` is `retry`),
 ///   once the stage's retry count has reached its budget. Within it, the
 ///   attempt adds to the count, as #129's automatic retry does.
-///
 /// - **an end of the run**: a route that halts, or an escalation that ends
 ///   the run (v1, where `escalate` is terminal; on v2 it is a wait), as
 ///   `abort` is;
@@ -588,7 +587,9 @@ pub fn auto_may_answer(
         // The engine refuses a route that does not settle anyway.
         return true;
     };
-    let past_loops = r.loops > 0 && at.loop_count.saturating_add(r.loops) > wf.limits.max_loops;
+    // In u16: a u8 sum would stop at 255 and never pass a `max_loops` of 255.
+    let past_loops = r.loops > 0
+        && u16::from(at.loop_count) + u16::from(r.loops) > u16::from(wf.limits.max_loops);
     let past_retries = r.retried
         && wf
             .stages
@@ -1257,11 +1258,17 @@ impl Engine {
                 return Err(bad("choice is not an option of this wait"));
             }
             let answer = classify_answer(&wf, claims.stage_idx, &pw, choice);
-            // A safety floor for every run and pack: `auto` may not approve,
-            // decline, fall back or end a run, nor grant the extra round
-            // `reverify` gives, nor send the run back past `max_loops`. Those
-            // are the person's ([`auto_may_answer`]). Checked before anything
-            // is recorded: a refused answer changes nothing.
+            // A safety floor for every run and pack ([`auto_may_answer`]).
+            // These are the person's, never `auto`'s:
+            // - the floor ([`auto_may_choose`]): approving, declining,
+            //   falling back, `abort`, and the extra round `reverify` gives;
+            // - sending the run round past `max_loops`;
+            // - another attempt at a stage past its `max_retries`;
+            // - ending the run: a route that halts (a fan-out's depth limit
+            //   too), or an escalation that ends it (v1);
+            // - completing the run from a wait that stands for open findings.
+            // Checked before anything is recorded: a refused answer changes
+            // nothing.
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
             if req.answered_by == Some(AnsweredBy::Auto)
                 && !auto_may_answer(

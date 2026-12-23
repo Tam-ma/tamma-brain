@@ -757,4 +757,22 @@ mod answered_by_tests {
             );
         }
     }
+
+    /// With the flow, a choice whose route halts the run is the person's
+    /// from the start; the same choice routed back a stage stays `auto`.
+    #[test]
+    fn a_halting_route_is_the_persons() {
+        let mut v: Value = serde_json::from_str(tamma_brain_core::sample::LATEST).expect("json");
+        let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+        let mut review = wait(HumanWaitKind::Escalation, "review_approval_unknown");
+        review.stage_id = "look".into();
+        let flow = &pack.workflows["sample-main"];
+        assert_eq!(answered_by(Some(flow), &review, "request_changes"), "auto");
+        let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
+        let look = stages.iter_mut().find(|s| s["stage_id"] == "look");
+        look.expect("look")["on_revise"] = json!("halt");
+        let pack = CompiledPack::compile(&v.to_string(), &|_| None).expect("pack");
+        let flow = &pack.workflows["sample-main"];
+        assert_eq!(answered_by(Some(flow), &review, "request_changes"), "user");
+    }
 }

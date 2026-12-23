@@ -144,6 +144,31 @@ fn pack() -> CompiledPack {
                  "on_exhausted": "escalate"}
             ]),
         ),
+        // `assess` → `fan`, which runs itself again, one level deeper each
+        // time; at the depth limit `fan` goes on to `check` instead, whose
+        // changes go forward to the fan-out `fan2`, which halts there.
+        flow(
+            "made-up-deep",
+            2,
+            "assess",
+            json!([
+                {"stage_id": "assess", "title": "assess", "role": "implementer", "tier": "fast",
+                 "kind": "work", "template": "x", "max_retries": 1,
+                 "on_pass": {"goto": "fan"}, "on_fail": "retry", "on_exhausted": "escalate"},
+                {"stage_id": "fan", "title": "fan", "role": "orchestrator", "tier": "fast",
+                 "kind": "fanout", "max_retries": 0, "on_pass": "complete",
+                 "on_fail": "escalate", "on_depth_limit": {"goto": "check"},
+                 "spawn": [{"workflow_id": "made-up-deep", "role": "implementer", "label": "one"}]},
+                {"stage_id": "check", "title": "check", "role": "reviewer", "tier": "fast",
+                 "kind": "review", "template": "x", "max_retries": 1,
+                 "on_pass": "complete", "on_fail": "retry", "on_revise": {"goto": "fan2"},
+                 "on_exhausted": "escalate"},
+                {"stage_id": "fan2", "title": "fan2", "role": "orchestrator", "tier": "fast",
+                 "kind": "fanout", "max_retries": 0, "on_pass": "complete",
+                 "on_fail": "escalate", "on_depth_limit": "halt",
+                 "spawn": [{"workflow_id": "made-up-child", "role": "implementer", "label": "one"}]}
+            ]),
+        ),
         flow(
             LITE_TRIAGE_WORKFLOW_ID,
             2,
@@ -603,4 +628,78 @@ fn auto_may_still_complete_a_run() {
     assert_eq!(wait.reason_code.as_deref(), Some("clarifying_questions"));
     let d = auto(&e, &mut run, &wait, "answer");
     assert_eq!(kind(&d), "complete");
+}
+
+/// `max_loops` at its largest, 255: the count and the round are added
+/// without stopping at 255, so a run that has used all 255 loops cannot be
+/// sent round again by `auto`.
+#[test]
+fn auto_may_not_go_round_past_255_loops() {
+    use HumanWaitKind::Escalation;
+    let mut wf = review_flow(
+        "made-up-loop255",
+        json!({"on_fail": "retry", "max_retries": 1, "on_revise": {"goto": "draft"},
+               "on_exhausted": "escalate"}),
+    );
+    wf["limits"]["max_loops"] = 255.into();
+    let pack = json!({"pack_id": "made-up", "version": "1.0.0", "workflows": [wf]}).to_string();
+    let pack = CompiledPack::compile(&pack, &|_| None).expect("compiles");
+    let wf = &pack.workflows["made-up-loop255"];
+    assert_eq!(wf.limits.max_loops, 255);
+    for (loops, may) in [(0, true), (254, true), (255, false)] {
+        assert_eq!(
+            auto_may_answer(
+                wf,
+                place(1, loops, 0, 0),
+                Escalation,
+                "review_approval_unknown",
+                "request_changes"
+            ),
+            may,
+            "{loops}"
+        );
+    }
+}
+
+/// A child at the depth limit, through `respond`: its review's changes go
+/// forward to a fan-out that cannot spawn there and halts the run, so
+/// `auto` may not give them and leaves no trace; the person may, and the
+/// child halts.
+#[test]
+fn auto_may_not_halt_a_child_at_the_depth_limit() {
+    use tamma_brain_protocol::limits::MAX_WORKFLOW_DEPTH;
+    let e = engine();
+    let (mut run, _) = start_with(&e, "made-up-deep", Some("v2"));
+    let mut depth = 0;
+    loop {
+        match step(&e, &mut run, ok(&[])) {
+            Decision::SpawnSubWorkflows(s) => {
+                let child = &s.children[0];
+                depth = child.depth;
+                run = Run {
+                    sealed: child.child_run_token.clone(),
+                    seq: child.directive.step_seq,
+                    stage: child.directive.stage_id.clone(),
+                };
+            }
+            Decision::Execute(d) => {
+                assert_eq!(d.stage_id, "check");
+                break;
+            }
+            other => panic!("{}", kind(&other)),
+        }
+    }
+    assert_eq!(depth, MAX_WORKFLOW_DEPTH);
+    let mut missing = ok(&[DocumentKind::Review]);
+    missing.review_approved = None;
+    let wait = await_of(step(&e, &mut run, missing));
+    assert_eq!(wait.reason_code.as_deref(), Some("review_approval_unknown"));
+    assert_auto_refused(&e, &run, &wait, "request_changes");
+    let d = respond(
+        &e,
+        by(&run, &wait, "request_changes", AnsweredBy::User),
+        &mut run,
+        NOW + 10,
+    );
+    assert_eq!(kind(&d), "halt");
 }

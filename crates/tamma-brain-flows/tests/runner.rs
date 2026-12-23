@@ -340,6 +340,35 @@ fn a_back_route_past_max_loops_is_answered_again_as_the_person() {
     }
 }
 
+/// A choice whose route ends the run is the person's, and the shared check
+/// sees that without the run's counts: the runner answers it as `user` from
+/// the start, so Lite never refuses it and there is no
+/// `wait.answered_as_user` line. Here `look`'s changes halt the run. Made-up
+/// pack. (The runner's own test `a_halting_route_is_the_persons` checks the
+/// answer it sends.)
+#[test]
+fn a_halting_route_is_answered_as_the_person_from_the_start() {
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
+    let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
+    let look = stages.iter_mut().find(|s| s["stage_id"] == "look");
+    look.expect("look")["on_revise"] = json!("halt");
+    let text = v.to_string();
+    let f = json!({"schema": RECEIPTS_SCHEMA,
+        "stages": {"look": [{"outcome": "review_approval_unknown"}]},
+        "waits": {"look": [{"choice": "request_changes"}]}});
+    let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
+    let o = go(&text, "sample-main", Mode::Sandbox, s, Control::default());
+    let end = o.end.as_ref().expect("end");
+    // Lite refuses the halt from `auto`, so had the runner sent it as
+    // `auto` it would have sent it again and said so: it halted, and there
+    // is no such line.
+    assert_eq!(end.outcome, "halted", "{}", o.jsonl());
+    let answered = o.of("wait.answered");
+    assert_eq!(answered.len(), 1, "{}", o.jsonl());
+    assert_eq!(answered[0]["decision"], "halt", "{}", o.jsonl());
+    assert!(o.of("wait.answered_as_user").is_empty(), "{}", o.jsonl());
+}
+
 #[test]
 fn a_replay_on_an_edited_flow_reports_where_it_differs() {
     let first = sandbox(

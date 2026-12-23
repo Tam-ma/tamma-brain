@@ -157,7 +157,10 @@ cannot read, so it cannot tell beforehand that a choice would send the run
 round past `max_loops` or try the stage again past `max_retries` (Lite refuses
 those from `auto`). It answers a choice whose route ends the run, or completes
 it from a wait with open findings, as `user` from the start: the shared check
-sees those without the counts. It sends such a choice as `auto`. If Lite refuses it with
+sees those without the counts. Every other choice it sends as `auto`. The
+runner asks the check as if the run were a root (`depth: 0`), so a route that
+halts only at the depth limit, in a child run, is caught by Lite's refusal
+alone, and then answered as `user` as below. If Lite refuses an answer with
 `approval_requires_user`, the runner sends the same answer once more as `user`
 and, once that is taken, writes a `wait.answered_as_user` line ("Lite asked
 for a person's answer at <stage> (<choice>); answered as user"). The runner's
