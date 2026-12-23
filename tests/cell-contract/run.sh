@@ -123,11 +123,36 @@ fi
 if grep -q '^ *ChildStates = childStates,$' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"; then
   export CELL_CONTRACT_FAN_OUT_STATES=1
 fi
+# Cells whose catalog flows wait for the person with no deadline at a needs_approval or
+# blocked the stage has no route for (Tamma #848); older cells end that wait after an
+# hour. real_cell_contract checks which on the store's made-up `local-notes`.
+if grep -q 'var waits = stage.TimeoutSeconds is not > 0;' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/CatalogFlowPolicy.Routes.cs" 2>/dev/null; then
+  export CELL_CONTRACT_OPEN_APPROVAL_WAITS=1
+fi
+# Cells with stages that may only read (Tamma #849, engine 17), the pull request calls
+# and the preview teardown (Tamma #853, engine 18), each for a client that declares its
+# capability: real_cell_contract runs the store's made-up `look-first`,
+# `merge-when-green` and `drop-preview`. The cases that need the gateway to take the
+# capability from the header run only on one that does (REQUIRE_GATEWAY_<feature>=1
+# requires it there).
+dtos="$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"
+if grep -q 'ReadOnlySteps = "read_only_steps"' "$dtos"; then
+  export CELL_CONTRACT_READ_ONLY_STEPS=1
+fi
+if grep -q 'PrDelivery = "pr_delivery"' "$dtos"; then
+  export CELL_CONTRACT_PR_DELIVERY=1
+fi
+if grep -q 'PreviewTeardown = "preview_teardown"' "$dtos"; then
+  export CELL_CONTRACT_PREVIEW_TEARDOWN=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
-# REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1) fails here when the source
-# check above misses one, instead of skipping its cases or checking the older catalog.
-for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES; do
+# REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
+# REQUIRE_READ_ONLY_STEPS=1, REQUIRE_PR_DELIVERY=1, REQUIRE_PREVIEW_TEARDOWN=1) fails
+# here when the source check above misses one, instead of skipping its cases or
+# checking the older catalog.
+for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
+  OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -137,7 +162,8 @@ done
 echo ">>> Pools from the flow files: ${CELL_CONTRACT_FILE_POOLS:-0} (required: ${REQUIRE_FILE_POOLS:-0}); data call case: ${CELL_CONTRACT_DATA_CALLS:-0} (required: ${REQUIRE_DATA_CALLS:-0})"
 echo ">>> Orchestrator ask cases: ${CELL_CONTRACT_ORCHESTRATOR_ASKS:-0} (required: ${REQUIRE_ORCHESTRATOR_ASKS:-0}); later stage read case: ${CELL_CONTRACT_LATER_READS:-0} (required: ${REQUIRE_LATER_READS:-0})"
 echo ">>> Release publish cases: ${CELL_CONTRACT_RELEASE_PUBLISH:-0} (required: ${REQUIRE_RELEASE_PUBLISH:-0})"
-echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${REQUIRE_FAN_OUT_STATES:-0})"
+echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${REQUIRE_FAN_OUT_STATES:-0}); open approval waits (#848): ${CELL_CONTRACT_OPEN_APPROVAL_WAITS:-0} (required: ${REQUIRE_OPEN_APPROVAL_WAITS:-0})"
+echo ">>> Read-only steps: ${CELL_CONTRACT_READ_ONLY_STEPS:-0} (required: ${REQUIRE_READ_ONLY_STEPS:-0}, gateway required: ${REQUIRE_GATEWAY_READ_ONLY_STEPS:-0}); PR delivery: ${CELL_CONTRACT_PR_DELIVERY:-0} (required: ${REQUIRE_PR_DELIVERY:-0}, gateway required: ${REQUIRE_GATEWAY_PR_DELIVERY:-0}); preview teardown: ${CELL_CONTRACT_PREVIEW_TEARDOWN:-0} (required: ${REQUIRE_PREVIEW_TEARDOWN:-0}, gateway required: ${REQUIRE_GATEWAY_PREVIEW_TEARDOWN:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

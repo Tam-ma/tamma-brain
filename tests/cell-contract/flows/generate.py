@@ -195,3 +195,28 @@ write(catalog("ship-release", 16, {"stages": [
     stage("prepare"),
     stage("ship", sub_flow={"workflow_id": "release-part", "version": "1.0.0", "inputs": {}})]},
     flows={"release-part": "1.0.0"}))
+# Engine 17 (Tamma #849, and #853's read tools): a stage that may only read. The step says
+# "read_only": true, and only a client that declares read_only_steps starts the flow. Its
+# shell does not count as a change, so the flow does not deliver changes.
+write(catalog("look-first", 17, {"stages": [
+    stage("inspect", role="devops", read_only=True,
+          allowed_tools=["read", "grep", "bash", "git_read", "forge_read", "tracker_read"]),
+    stage("note")]}))
+# Engine 18 (Tamma #853): wait for the checks of the run's own pull request (no `pr`), at most
+# 30 minutes, then merge it. Each result has its route, as in Tamma's flow README. Only a
+# client that declares pr_delivery (and calls_and_fill) starts it.
+write(catalog("merge-when-green", 18, {"stages": [
+    stage("change"),
+    stage("checks", kind="bookkeeping", role="devops",
+          call={"type": "tracker_action", "key": "forge.pr.checks.wait", "params": {"deadline_minutes": 30}},
+          result=["passed", "checks_failed", "still_running"],
+          routes={"passed": "next", "checks_failed": "escalate", "still_running": "ask"}),
+    stage("merge", kind="bookkeeping", role="devops", call={"type": "git_action", "key": "merge_pull_request"})]}))
+# Engine 18 (Tamma #853): take down the preview an earlier stage handed back (a field of its
+# output.local, which only the client has). Only a client that declares preview_teardown (and
+# calls_and_fill) starts it.
+write(catalog("drop-preview", 18, {"stages": [
+    stage("preview", role="devops", output={"local": {"environment": {"max_chars": 100}}}),
+    stage("remove", kind="bookkeeping", role="devops", reads_stages=["preview"],
+          call={"type": "tracker_action", "key": "preview.teardown",
+                "params": {"environment_id": {"fill": "{preview.environment}"}}})]}))
