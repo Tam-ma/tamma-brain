@@ -94,6 +94,46 @@ All are `POST` with a JSON body.
   `capabilities` or `x-tamma-client-capabilities`). Lite refuses, with `426`, to start
   a workflow that reads stages for a client without it. Elsa cells receive the
   capabilities and must do the same.
+  A step may also say `read_only: true` (Elsa engine 17): the client refuses every action
+  above a read in the model's turn; the calls counted by `after_calls` keep their own rules.
+  It is only ever `true`, and left out otherwise. A client that keeps to it declares
+  `read_only_steps` at start (in `capabilities` or `x-tamma-client-capabilities`); without it
+  a start of a flow with such a step, or a child flow with one, gets
+  `422 client_update_required`, and the catalog leaves the flow out.
+  **Send `x-tamma-client-capabilities` on next-step and respond too** (the same
+  comma-separated value as on start, e.g. `optional_max_turns, read_only_steps`; exact,
+  lower-case names). The cell checks capabilities only at start, so the gateway checks
+  continued runs, in two ways:
+  - **Up front.** A run whose start declared `read_only_steps`, `pr_delivery`,
+    `preview_teardown` or `local_flows` keeps them in its run token (children inherit them).
+    A next-step, an answer or a resume for it without one of them in this request's header
+    is refused before anything is looked up, stored or sent to the cell: the run stays where
+    it is, and the same request, or a resume, from a client that declares them carries it on
+    at any later time (a resume gives a fresh step token once the step's has run out). A run
+    whose start declared none of them is moved on by any client, as before; so is every run
+    started before this.
+  - **On the step.** A step that needs a capability this request does not declare
+    (`STEP_CAPABILITY_RULES`: `read_only: true` needs `read_only_steps`; a
+    `merge_pull_request` or `forge.pr.checks.wait` call needs `pr_delivery`; a
+    `preview.teardown` call needs `preview_teardown`; a `local_flow.run` call needs the
+    capability of its `params.flow`, `local_flows` for `run.worktrees.prepare`, and one with
+    another, a missing or a non-text `flow` is held back from every client) is held back.
+    This covers runs that kept no capability (started before the up-front check). Here the
+    cell has already applied the receipt or answer: the answer is kept, and the same
+    request with the capability gets the same bytes only within the replay window
+    (15 minutes). After it, such a run cannot be carried on (`409`).
+
+  Both refusals are `422` with code `PROTOCOL.UPDATE_REQUIRED` (the code a start refusal
+  has, which every Desktop reads) and their own message:
+  `step_needs_client_update: this step needs a Tamma Desktop that declares <capability>;
+  update Tamma Desktop`, or, for a `flow` no capability names, `step_needs_client_update:
+  this step needs a newer Tamma Desktop; update Tamma Desktop`. A start refusal's message
+  starts with `client_update_required:` instead. Match on the code and the
+  `step_needs_client_update:` prefix. The body also names the capability lacking,
+  `"missing_capability": "<capability>"`; it is left out (read it as `null`) when no capability
+  names the step, and on every other error. These calls have no `capabilities` body field;
+  only the header counts.
+  `/v1/workflows/active` carries no step, so it lists every run as before.
 - `complete`: a run summary. A `desktop-requirements` or `desktop-debug` run adds
   `stage_id`, `document?`, `assumed` and `next_workflow_id?`; `desktop-debug` also adds
   `fix` and `regression_test?`; `desktop-coding` adds `coding` (the coding result). A v2 `desktop-triage` run that names `desktop-debug` adds
@@ -249,9 +289,17 @@ so a client that sends none of them works as before.
 
 - **Start** may carry `capabilities`, a list of strings (at most 64, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
-- **Desktop's full capability set** (11 of the 64): `optional_max_turns`, `reads_stages`,
-  `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls` and
-  `release_publish`, which it may also send in `x-tamma-client-capabilities`, and the body-only
+- **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
+  the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
+  `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, `acceptance`, `file_issue`
+  and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
+  body or the header, is left out, and the client is treated as if it had not declared it.
+  A capability says the client keeps to fields the gateway must pass on; a gateway that does
+  not know it may drop them.
+- **Desktop's full capability set** (15 of the 64): `optional_max_turns`, `reads_stages`,
+  `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls`,
+  `release_publish`, `read_only_steps`, `pr_delivery`, `preview_teardown` and `local_flows`, which it may also send in
+  `x-tamma-client-capabilities`, and the body-only
   `acceptance` and `file_issue`. Keep this list and the test
   `desktops_full_capability_set_fits_max_capabilities`
   (`crates/tamma-brain-protocol/tests/capabilities.rs`) in step when Desktop adds one.

@@ -1405,6 +1405,11 @@ fn params_ok(params: &BTreeMap<String, serde_json::Value>) -> bool {
             receipt_result_ok(name)
                 && match v {
                     Value::Bool(_) => true,
+                    // Engine 18: a whole number (`forge.pr.checks.wait`'s
+                    // `deadline_minutes`, a `pr` by number). The cell checks
+                    // each key's own range; never a fraction or below 0,
+                    // and never past `i64::MAX`, as the cell reads Int64.
+                    Value::Number(n) => n.as_u64().is_some_and(|n| n <= i64::MAX as u64),
                     Value::Array(list) => {
                         (1..=tamma_brain_protocol::MAX_CALL_LIST_VALUES).contains(&list.len())
                             && list.iter().all(one)
@@ -1523,6 +1528,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         })
         // Tamma #806: only ever `true`.
         && x.count_targets != Some(false)
+        // Engine 17: only ever `true`; passed on unchanged, never dropped.
+        && x.read_only != Some(false)
         // Engine 13: 1 to 8 parts, names and texts within bounds; outside
         // them the step is refused (502), as labels and reads_stages are.
         // Neither the names nor the texts are ever logged.
@@ -2839,6 +2846,7 @@ impl ElsaCellBackend {
                 protocol_v3: parent.protocol_v3,
                 ran_stages: 0,
                 tracks_ran: false,
+                sealed_capabilities: parent.sealed_capabilities,
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
@@ -3010,7 +3018,9 @@ impl ElsaCellBackend {
         let cell = self.cells.assign_tenant(ctx.pool, &ctx.tenant_id)?;
         let run_id = Uuid::new_v4();
         let body = InternalCellStartRequest {
-            capabilities: req.capabilities.clone(),
+            // Only the capabilities this gateway knows: one it does not
+            // may cover fields it would drop.
+            capabilities: tamma_brain_protocol::known_capabilities(req.capabilities.as_deref()),
             run_context: req.run_context.clone(),
             run_id: run_id.to_string(),
             caller: caller(ctx),
@@ -3070,6 +3080,11 @@ impl ElsaCellBackend {
             protocol_v3: is_v3,
             ran_stages: 0,
             tracks_ran: false,
+            // Only what reached the cell: a capability the start declared
+            // (body or header) that the gateway knows.
+            sealed_capabilities: tamma_brain_core::token::seal_capabilities(
+                req.capabilities.as_deref(),
+            ),
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
@@ -3111,7 +3126,7 @@ impl ElsaCellBackend {
         let body = InternalCellCatalogRequest {
             caller: caller(ctx),
             protocol_version: Some(negotiated.into()),
-            capabilities: probe.capabilities.clone(),
+            capabilities: tamma_brain_protocol::known_capabilities(probe.capabilities.as_deref()),
         };
         match self
             .call::<_, CellCatalogWire>(

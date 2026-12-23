@@ -1,0 +1,1051 @@
+{
+  "description": "Made-up steps for the gate parity test (crates/tamma-brain-server/tests/elsa_cells/gate_parity.rs): origin/main 19102b7's contract fixture steps, and one step per example exact call (every ExactCall variant). Nothing here uses Tamma engine 17-19.",
+  "steps": [
+    {
+      "name": "fixture step build",
+      "step": {
+        "stage_id": "build",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Build the sample widget.",
+        "brief_fill": {
+          "fill": "Build the sample widget in {plan.files} files for {input.size}."
+        },
+        "acceptance_checks": [
+          "widget builds"
+        ],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read",
+              "edit"
+            ],
+            "skill": "sample-skill"
+          },
+          {
+            "type": "tracker_action",
+            "action": "close_issue"
+          }
+        ],
+        "max_retries": 2,
+        "output_schema": "review_vote",
+        "review_vote": true,
+        "labels": [
+          "sample"
+        ],
+        "reads_stages": [
+          "outline",
+          "look"
+        ],
+        "step_kind": "provider_turn",
+        "narration": {
+          "label": "Building",
+          "message": "Building the sample widget.",
+          "why": "The plan was approved.",
+          "importance": "important"
+        },
+        "timeout_ms": 1200000,
+        "poll_interval_ms": 5000,
+        "retry_policy": {
+          "max_retries": 3,
+          "backoff_base_ms": 1000,
+          "backoff_max_ms": 30000,
+          "max_turn_resumes": 2
+        },
+        "approval_policy": {
+          "mode": "always_ask",
+          "action_id": "sample-action",
+          "action_level": 2
+        },
+        "for_each": {
+          "from_stage": "find",
+          "max": 10,
+          "mode": "sequential",
+          "on_error": "stop"
+        },
+        "output": {
+          "report": {
+            "verdict": {
+              "enum": [
+                "good",
+                "poor"
+              ]
+            },
+            "met": {
+              "count": true
+            },
+            "total": {
+              "count": true
+            },
+            "tested": {
+              "bool": true
+            },
+            "digest": {
+              "sha256": true
+            }
+          },
+          "result_from": "verdict",
+          "rules": [
+            {
+              "if": {
+                "ne": [
+                  "met",
+                  "total"
+                ]
+              },
+              "result": "poor"
+            },
+            {
+              "if": {
+                "gt": [
+                  "met",
+                  3
+                ]
+              },
+              "result": "good"
+            },
+            {
+              "if": {
+                "is": [
+                  "tested",
+                  false
+                ]
+              },
+              "result": "failed"
+            },
+            {
+              "if": {
+                "in": [
+                  "verdict",
+                  [
+                    "poor"
+                  ]
+                ]
+              },
+              "result": "poor"
+            }
+          ],
+          "local": {
+            "summary": {
+              "max_items": 5,
+              "max_chars": 2000
+            },
+            "sections": [
+              "intro",
+              "plan"
+            ],
+            "documents": [
+              "plan"
+            ]
+          }
+        },
+        "hash": {
+          "match": "draft",
+          "sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "name": "fixture step plain",
+      "step": {
+        "stage_id": "plain",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "A step with no optional fields.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "fixture step narrated",
+      "step": {
+        "stage_id": "narrated",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "Narration with the default importance and auto approval.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "step_kind": "compose_instructions",
+        "narration": {
+          "label": "Planning",
+          "message": "Writing the plan.",
+          "importance": "normal"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-provider-turn",
+      "step": {
+        "stage_id": "kind-provider-turn",
+        "role": "orchestrator",
+        "recommended_tier": "balanced",
+        "brief": "Sample step of kind provider_turn.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "tech_writer",
+            "tier": "fast",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "provider_turn",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "normal"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-verify-gate",
+      "step": {
+        "stage_id": "kind-verify-gate",
+        "role": "product_owner",
+        "recommended_tier": "frontier",
+        "brief": "Sample step of kind verify_gate.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "ux_designer",
+            "tier": "balanced",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "verify_gate",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "important"
+        },
+        "approval_policy": {
+          "mode": "always_ask"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-git-action",
+      "step": {
+        "stage_id": "kind-git-action",
+        "role": "developer",
+        "recommended_tier": "fast",
+        "brief": "Sample step of kind git_action.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "researcher",
+            "tier": "frontier",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "git_action",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "critical"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-mcp-tool",
+      "step": {
+        "stage_id": "kind-mcp-tool",
+        "role": "devops",
+        "recommended_tier": "balanced",
+        "brief": "Sample step of kind mcp_tool.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "dba",
+            "tier": "fast",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "mcp_tool",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "normal"
+        },
+        "approval_policy": {
+          "mode": "always_ask"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-project-probe",
+      "step": {
+        "stage_id": "kind-project-probe",
+        "role": "sre",
+        "recommended_tier": "frontier",
+        "brief": "Sample step of kind project_probe.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "scrum_master",
+            "tier": "balanced",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "project_probe",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "important"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-hygiene-action",
+      "step": {
+        "stage_id": "kind-hygiene-action",
+        "role": "tester",
+        "recommended_tier": "fast",
+        "brief": "Sample step of kind hygiene_action.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "support",
+            "tier": "frontier",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "hygiene_action",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "critical"
+        },
+        "approval_policy": {
+          "mode": "always_ask"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-done-facts",
+      "step": {
+        "stage_id": "kind-done-facts",
+        "role": "architect",
+        "recommended_tier": "balanced",
+        "brief": "Sample step of kind done_facts.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "fast",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "done_facts",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "normal"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-tracker-action",
+      "step": {
+        "stage_id": "kind-tracker-action",
+        "role": "reviewer",
+        "recommended_tier": "frontier",
+        "brief": "Sample step of kind tracker_action.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "tracker_action",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "important"
+        },
+        "approval_policy": {
+          "mode": "always_ask"
+        }
+      }
+    },
+    {
+      "name": "fixture step kind-compose-instructions",
+      "step": {
+        "stage_id": "kind-compose-instructions",
+        "role": "pentester",
+        "recommended_tier": "fast",
+        "brief": "Sample step of kind compose_instructions.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "repairer",
+            "tier": "frontier",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0,
+        "step_kind": "compose_instructions",
+        "narration": {
+          "label": "Sample",
+          "message": "Sample narration.",
+          "importance": "critical"
+        },
+        "approval_policy": {
+          "mode": "auto"
+        }
+      }
+    },
+    {
+      "name": "fixture step draft",
+      "step": {
+        "stage_id": "draft",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "A step with no optional fields.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "hash": {
+          "lock": "draft"
+        }
+      }
+    },
+    {
+      "name": "fixture step ship",
+      "step": {
+        "stage_id": "ship",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Ship the sample widget.",
+        "brief_fill": {
+          "fill": "Ship the sample widget in {plan.files} files."
+        },
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read",
+              "edit"
+            ]
+          },
+          {
+            "type": "git_action",
+            "action_key": "commit"
+          },
+          {
+            "type": "tracker_action",
+            "action": "labels.write",
+            "params": {
+              "labels": [
+                "tamma:docs",
+                {
+                  "fill": "{input.label}"
+                }
+              ]
+            }
+          }
+        ],
+        "max_retries": 0,
+        "reads_stages": [
+          "plan"
+        ],
+        "after_calls": 2
+      }
+    },
+    {
+      "name": "fixture step review_trio",
+      "step": {
+        "stage_id": "review_trio",
+        "role": "reviewer",
+        "recommended_tier": "balanced",
+        "brief": "Review the sample widget.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "review_vote": true,
+        "seats": [
+          "reviewer",
+          "tester",
+          "architect"
+        ],
+        "pass": "majority"
+      }
+    },
+    {
+      "name": "fixture step panel",
+      "step": {
+        "stage_id": "panel",
+        "role": "reviewer",
+        "recommended_tier": "balanced",
+        "brief": "Review the sample widget as a panel.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "reviewer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read"
+            ]
+          }
+        ],
+        "max_retries": 1,
+        "output_schema": "review_vote",
+        "review_vote": true,
+        "seats": [
+          "reviewer",
+          "pentester",
+          "tech_writer",
+          "ux_designer",
+          "dba",
+          "support"
+        ],
+        "pass": "all"
+      }
+    },
+    {
+      "name": "fixture step find",
+      "step": {
+        "stage_id": "find",
+        "role": "planner",
+        "recommended_tier": "fast",
+        "brief": "List the sample parts.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "count_targets": true
+      }
+    },
+    {
+      "name": "fixture step threat-model",
+      "step": {
+        "stage_id": "threat-model",
+        "role": "architect",
+        "recommended_tier": "balanced",
+        "brief": "Model the threats to the sample change.",
+        "acceptance_checks": [],
+        "exact_calls": [],
+        "max_retries": 0,
+        "prompt": {
+          "parts": [
+            {
+              "source": "role",
+              "role": "security",
+              "text": "You review sample changes for security."
+            },
+            {
+              "source": "action",
+              "role": "security",
+              "action": "threat-model",
+              "text": "List the threats to {{component}} and how each is met."
+            },
+            {
+              "source": "step",
+              "text": "Model the threats to the sample change."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "fixture step file_issues",
+      "step": {
+        "stage_id": "file_issues",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "File the drafted sample issues.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read"
+            ]
+          },
+          {
+            "type": "tracker_action",
+            "action": "tracker.issue.create",
+            "params": {
+              "items": {
+                "from": "draft_issues.issues"
+              }
+            }
+          }
+        ],
+        "max_retries": 0,
+        "reads_stages": [
+          "draft_issues"
+        ],
+        "after_calls": 1
+      }
+    },
+    {
+      "name": "fixture step publish_release",
+      "step": {
+        "stage_id": "publish_release",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Publish the drafted sample release.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read"
+            ]
+          },
+          {
+            "type": "tracker_action",
+            "action": "git.release.publish",
+            "params": {
+              "items": {
+                "from": "draft_release.releases"
+              }
+            }
+          }
+        ],
+        "max_retries": 0,
+        "reads_stages": [
+          "draft_release"
+        ],
+        "after_calls": 1
+      }
+    },
+    {
+      "name": "call 0 provider_turn",
+      "step": {
+        "stage_id": "call_0",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 0.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "implementer",
+            "tier": "balanced",
+            "allowed_tools": [
+              "read",
+              "edit"
+            ],
+            "max_turns": 40,
+            "timeout_ms": 600000,
+            "skill": "sample-skill"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 1 provider_turn",
+      "step": {
+        "stage_id": "call_1",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 1.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "fast",
+            "allowed_tools": []
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 2 verify_gate",
+      "step": {
+        "stage_id": "call_2",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 2.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "verify_gate",
+            "gate_id": "sample-gate",
+            "required_checks": [
+              "tests",
+              "lint"
+            ],
+            "checks": [
+              {
+                "check_id": "tests",
+                "source": "confirmed",
+                "required": true,
+                "timeout_ms": 900000
+              },
+              {
+                "check_id": "lint",
+                "source": "manifest_discovered",
+                "required": true
+              },
+              {
+                "check_id": "docs",
+                "source": "declared",
+                "required": false
+              }
+            ]
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 3 verify_gate",
+      "step": {
+        "stage_id": "call_3",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 3.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "verify_gate",
+            "gate_id": "plain-gate",
+            "required_checks": []
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 4 git_action",
+      "step": {
+        "stage_id": "call_4",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 4.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "git_action",
+            "action_key": "open_pull_request",
+            "base_ref": "main",
+            "allow_detached": false
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 5 git_action",
+      "step": {
+        "stage_id": "call_5",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 5.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "git_action",
+            "action_key": "commit"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 6 mcp_tool",
+      "step": {
+        "stage_id": "call_6",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 6.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "mcp_tool",
+            "server": "sample-server",
+            "tool": "sample_tool",
+            "args_schema_ref": "sample-args.v1"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 7 file_issue",
+      "step": {
+        "stage_id": "call_7",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 7.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "file_issue",
+            "kind": "tech-debt",
+            "title": "Sample: tidy the widget loader",
+            "body": "Found during review.\n\n- the loader reads the file twice",
+            "labels": [
+              "tech-debt",
+              "sample"
+            ],
+            "doc_location_hint": "docs/KNOWN-ISSUES.md",
+            "code_comment": {
+              "prefix": "TODO(tech-debt)",
+              "sites": [
+                "src/widget.rs:42"
+              ]
+            },
+            "when": "backlog",
+            "finding_ids": [
+              "f-1",
+              "f-2"
+            ]
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 8 project_probe",
+      "step": {
+        "stage_id": "call_8",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 8.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "project_probe",
+            "probes": [
+              "git_status",
+              "git_remote",
+              "project_type",
+              "agent_instructions",
+              "check_discovery",
+              "hygiene_scan"
+            ]
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 9 hygiene_action",
+      "step": {
+        "stage_id": "call_9",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 9.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "hygiene_action",
+            "action": "scan"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 10 hygiene_action",
+      "step": {
+        "stage_id": "call_10",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 10.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "hygiene_action",
+            "action": "propose"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 11 hygiene_action",
+      "step": {
+        "stage_id": "call_11",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 11.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "hygiene_action",
+            "action": "apply"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 12 done_facts",
+      "step": {
+        "stage_id": "call_12",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 12.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "done_facts",
+            "checks": [
+              "tests",
+              "lint"
+            ]
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 13 tracker_action",
+      "step": {
+        "stage_id": "call_13",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 13.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "tracker_action",
+            "action": "close_issue"
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 14 tracker_action",
+      "step": {
+        "stage_id": "call_14",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 14.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "tracker_action",
+            "action": "labels.write",
+            "params": {
+              "labels": [
+                "tamma:docs",
+                {
+                  "fill": "{input.label}"
+                }
+              ]
+            }
+          }
+        ],
+        "max_retries": 0
+      }
+    },
+    {
+      "name": "call 15 tracker_action",
+      "step": {
+        "stage_id": "call_15",
+        "role": "implementer",
+        "recommended_tier": "balanced",
+        "brief": "Run the sample call 15.",
+        "acceptance_checks": [],
+        "exact_calls": [
+          {
+            "type": "tracker_action",
+            "action": "file_issue",
+            "params": {
+              "title": "Sample known issue",
+              "body": "First line of a made-up issue.\n\nSteps:\n1. Open the sample.\n2. See the made-up error.",
+              "labels": [
+                "known-issue"
+              ]
+            }
+          }
+        ],
+        "max_retries": 0
+      }
+    }
+  ],
+  "wait": {
+    "wait_id": "wait-sample-1",
+    "stage_id": "choose",
+    "kind": "plan_decision",
+    "reason_code": "sample_choice",
+    "question": "Which way should the sample go?",
+    "options": [
+      {
+        "id": "keep_going",
+        "label": "Keep going"
+      },
+      {
+        "id": "option-a",
+        "label": "Option A"
+      },
+      {
+        "id": "option-b",
+        "label": "Option B"
+      },
+      {
+        "id": "split_it",
+        "label": "Split it into two smaller changes first"
+      },
+      {
+        "id": "ask-later",
+        "label": "Ask me later"
+      },
+      {
+        "id": "stop",
+        "label": "Stop here"
+      }
+    ],
+    "expires_at_ms": 1800000000000
+  },
+  "answer": {
+    "wait_id": "wait-sample-1",
+    "choice": "option-a",
+    "answered_by": "user"
+  }
+}
