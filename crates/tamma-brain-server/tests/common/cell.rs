@@ -165,6 +165,10 @@ struct Inner {
     /// A resume of a finished instance answers with how it ended, as the
     /// bridge does for an ending it marks replayable.
     replay_endings: std::sync::atomic::AtomicBool,
+    /// Conflicts carry the bridge's codes, and a respond to a finished
+    /// instance answers as the bridge does: its ending when that is one
+    /// the bridge replays, else `409 instance_finished`.
+    bridge_conflicts: std::sync::atomic::AtomicBool,
     /// The next `respond` is answered at once and its reply held back this
     /// long (milliseconds): a reply still on its way while others go on.
     respond_reply_delay_ms: AtomicU64,
@@ -257,6 +261,7 @@ impl MockCell {
             busy: AtomicU32::new(0),
             delay_ms: AtomicU64::new(0),
             replay_endings: std::sync::atomic::AtomicBool::new(false),
+            bridge_conflicts: std::sync::atomic::AtomicBool::new(false),
             respond_reply_delay_ms: AtomicU64::new(0),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
@@ -428,6 +433,27 @@ impl MockCell {
     /// bridge's replayable endings), not a bare `409`.
     pub fn replay_endings(&self, on: bool) {
         self.inner.replay_endings.store(on, Ordering::Relaxed);
+    }
+
+    /// Conflicts carry the bridge's codes (`instance_finished`,
+    /// `stale_bookmark`), and a respond to a finished instance answers as
+    /// the bridge does (`BrainCellBridgeService.RespondAsync`): with how it
+    /// ended when that is an ending the bridge replays (`wait_expired`,
+    /// `run_expired`, or any with [`MockCell::replay_endings`]), else
+    /// `409 instance_finished`.
+    pub fn bridge_conflicts(&self, on: bool) {
+        self.inner.bridge_conflicts.store(on, Ordering::Relaxed);
+    }
+
+    /// Every unfinished root instance ends on its own with `decision` (the
+    /// parked-run sweep, as the cell ends a run).
+    pub fn end_roots_with(&self, decision: InternalCellDecision) {
+        let mut m = self.inner.instances.lock().expect("lock");
+        for i in m.values_mut().filter(|i| i.parent.is_none() && !i.finished) {
+            i.finished = true;
+            i.pending_wait = None;
+            i.outcome = Some(decision.clone());
+        }
     }
 
     /// The next `respond` is done at once, and its reply reaches the
@@ -1079,6 +1105,15 @@ fn finish(inner: &Inner, id: String, ended: InternalCellDecision) -> Response {
     respond(id, bm, ended)
 }
 
+/// A `409` as the bridge sends one: `{"error": code}`.
+fn bridge_conflict(code: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "error": code })),
+    )
+        .into_response()
+}
+
 fn advance_bookmark(inner: &Inner, id: &str, stage: &str) -> String {
     let mut m = inner.instances.lock().expect("lock");
     let i = m.get_mut(id).expect("instance");
@@ -1118,6 +1153,14 @@ async fn next(
         )
             .into_response();
     };
+    if inner.bridge_conflicts.load(Ordering::Relaxed) {
+        if inst.finished {
+            return bridge_conflict("instance_finished");
+        }
+        if inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
+            return bridge_conflict("stale_bookmark");
+        }
+    }
     if inst.finished || inst.bookmark != req.bookmark_token || inst.stage != req.stage_id {
         return StatusCode::CONFLICT.into_response();
     }
@@ -1782,6 +1825,22 @@ async fn respond_now(
     if inst.finished && inner.replay_endings.load(Ordering::Relaxed) {
         if let Some(ended) = inst.outcome.clone() {
             return respond(req.elsa_instance_id, inst.bookmark, ended);
+        }
+    }
+    if inner.bridge_conflicts.load(Ordering::Relaxed) {
+        if inst.finished {
+            return match inst.outcome.clone() {
+                Some(
+                    ended @ InternalCellDecision::Halt(HaltReason {
+                        code: HaltCode::WaitExpired | HaltCode::RunExpired,
+                        ..
+                    }),
+                ) => respond(req.elsa_instance_id, inst.bookmark, ended),
+                _ => bridge_conflict("instance_finished"),
+            };
+        }
+        if inst.bookmark != req.bookmark_token {
+            return bridge_conflict("stale_bookmark");
         }
     }
     if inst.bookmark != req.bookmark_token {
