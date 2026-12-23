@@ -247,11 +247,15 @@ Full Brain only (Desktop pool).
   whichever of the run's tokens you send; so does a late answer to its wait. A run that
   ended through a step's answer (`complete`, `escalate`, another `halt`) answers with that
   step's answer; until it is recorded, the cancel is `409` with
-  `code: "instance_finished"` and no token (retry, or keep the answer that ended it).
-  A routed flow's ending that the cell reaches on its own, with no answer of yours
-  (`not_delivered`, `undo_failed`, a timed-out wait routed to another ending), has no
-  such answer: its cancel stays `409` `instance_finished`, so stop retrying and treat the
-  run as ended (Tamma #856). A
+  `code: "instance_finished"` and no token. The same `409` comes when a routed flow
+  reached an ending on the cell's side with no answer involved (`not_delivered`,
+  `undo_failed`, a timed-out wait routed to an ending with a code other than
+  `wait_expired` or `run_expired`); then nothing is on its way and repeating the cancel
+  keeps answering `409` (Tamma #856). The two look the same, so do not retry the cancel
+  for long: keep the answer that ended it if you have one, else read the run's `events`
+  to see how it ended. A run that ended at a wait also gets its ending, with a
+  `run_token`, as the answer to that wait (send it with the wait's token), and from then
+  on the cancel answers that ending too. A
   `503` with `retry_after_ms` means the gateway cannot tell yet; retry. A token that is itself terminal answers
   `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
