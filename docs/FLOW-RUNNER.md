@@ -142,7 +142,9 @@ and takes only `cancel` and `abort`.
 `waits` answers the questions a stage asks the person: an option's id, or
 `cancel`. Without an entry the runner picks the option that goes on.
 It answers an action approval as the person (`answered_by: user`), since Lite
-refuses an `auto` approval, and every other wait with `answered_by: auto`. A
+refuses an `auto` approval, and every other wait with `answered_by: auto`. Its
+automatic `retry` and `resume` spend the stage's retry budget, so a stage that
+blocks again and again reaches a `retries_exhausted` wait. A
 replay answers the same way, so a recording made before this answered its
 approvals with `auto` and replays them with `user`. The replay leaves
 `answered_by` out of the events it compares (only where the run went counts),

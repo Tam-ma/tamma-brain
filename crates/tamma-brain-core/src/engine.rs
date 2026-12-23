@@ -1064,8 +1064,27 @@ impl Engine {
                     next.retry_count = 0;
                     self.execute(&pack, &wf, next, None, None, now_ms)
                 }
+                // retry / resume answered automatically at a wait not raised
+                // because a limit is spent: another attempt within the stage's
+                // retry budget, counted as a failed attempt is. Once the budget
+                // is spent the person decides (`retries_exhausted`); the run
+                // does not end.
+                WaitAnswer::Reissue
+                    if req.answered_by == Some(AnsweredBy::Auto)
+                        && !matches!(
+                            pw.reason_code.as_str(),
+                            "retries_exhausted" | "loop_budget_exhausted"
+                        ) =>
+                {
+                    if next.retry_count >= stage.max_retries {
+                        return self.await_human(next, &wf, "retries_exhausted", now_ms);
+                    }
+                    next.retry_count = next.retry_count.saturating_add(1);
+                    self.reissue(&pack, &wf, stage, next, now_ms)
+                }
                 WaitAnswer::Reissue => {
-                    // retry / resume: grant a fresh attempt at the same stage.
+                    // A person's retry / resume (or one at a spent limit's
+                    // wait): a fresh attempt at the stage.
                     next.retry_count = 0;
                     if pw.reason_code == "loop_budget_exhausted" {
                         next.loop_count = next.loop_count.saturating_sub(1);

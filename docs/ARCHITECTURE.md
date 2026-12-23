@@ -141,7 +141,12 @@ Lite is the free tier. It serves the packs of its flow store
   carries out the action rather than routing or aborting) is refused with the
   cells' `400 approval_requires_user` (only an explicit `auto`: an answer that
   leaves `answered_by` out is taken); `auto` may decline one and may answer every
-  other wait (retry, resume, a review escalation). An
+  other wait (retry, resume, a review escalation). An automatic `retry` or
+  `resume` at a `blocked`, `review_approval_unknown` or other escalation keeps
+  the stage's retry count: the attempt it gives counts against `max_retries` as a
+  failed attempt does, and once the budget is spent the run waits for the person
+  (`retries_exhausted`) rather than ending. A person's answer (`user`, or
+  `answered_by` left out) resets the count, as an approval does. An
   expired wait halts with `wait_expired` on v2 (`run_expired` on v1). v1 runs never
   receive `await_human`.
 * **Run events** (`POST /v1/workflows/events`) use the same event kinds as Elsa cells.
