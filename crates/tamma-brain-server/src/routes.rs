@@ -1172,11 +1172,12 @@ async fn active_runs(
     WireJson(req): WireJson<ActiveRunsRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let resp = st
+    let (resp, dropped) = st
         .backend
         .active(&ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
+    st.metrics.active_runs_dropped(dropped);
     Ok(Json(resp).into_response())
 }
 

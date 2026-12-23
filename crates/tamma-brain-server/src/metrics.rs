@@ -73,6 +73,7 @@ pub struct Metrics {
     seats_erased: AtomicU64,
     seat_erases_failed: AtomicU64,
     cell_failures: AtomicU64,
+    active_runs_dropped: AtomicU64,
     test_seat_runs_started: AtomicU64,
     test_seat_children_spawned: AtomicU64,
     test_seat_rate_limited: AtomicU64,
@@ -100,6 +101,7 @@ impl Metrics {
             seats_erased: AtomicU64::new(0),
             seat_erases_failed: AtomicU64::new(0),
             cell_failures: AtomicU64::new(0),
+            active_runs_dropped: AtomicU64::new(0),
             test_seat_runs_started: AtomicU64::new(0),
             test_seat_children_spawned: AtomicU64::new(0),
             test_seat_rate_limited: AtomicU64::new(0),
@@ -154,6 +156,11 @@ impl Metrics {
     }
     pub fn cell_failure(&self) {
         self.cell_failures.fetch_add(1, Relaxed);
+    }
+    /// Run or child entries of a cell's active list that did not decode and
+    /// were left out of `/v1/workflows/active`.
+    pub fn active_runs_dropped(&self, n: u64) {
+        self.active_runs_dropped.fetch_add(n, Relaxed);
     }
 
     pub fn runs_started_total(&self) -> u64 {
@@ -276,6 +283,11 @@ impl Metrics {
                 "tamma_brain_cell_failures_total",
                 &self.cell_failures,
                 "Elsa cell requests that failed (unavailable or upstream error).",
+            ),
+            (
+                "tamma_brain_active_runs_dropped_total",
+                &self.active_runs_dropped,
+                "Entries of a cell's active list left out because they did not decode.",
             ),
             (
                 "tamma_brain_test_seat_runs_started_total",

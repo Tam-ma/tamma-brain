@@ -31,16 +31,15 @@ use tamma_brain_protocol::{
     admin::{CellInfo, CellStatus},
     check_capabilities, inputs_ok,
     internal::{
-        InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman, InternalCaller,
-        InternalCatalogWorkflow, InternalCellActiveRequest, InternalCellCancelRequest,
-        InternalCellCatalogRequest, InternalCellDecision, InternalCellDirectiveResponse,
-        InternalCellEraseSeatRequest, InternalCellEvaluateRequest, InternalCellEventsRequest,
-        InternalCellNextStepRequest, InternalCellOrcRequest, InternalCellRespondRequest,
-        InternalCellStartRequest, InternalChildResult, InternalCompleteBody,
-        InternalEraseSeatResponse, InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL,
-        HEADER_SIG, HEADER_TENANT_ID, HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT,
-        PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
-        PATH_WORKFLOW_CATALOG,
+        InternalActiveRun, InternalAwaitHuman, InternalCaller, InternalCatalogWorkflow,
+        InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
+        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
+        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
+        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
+        InternalChildResult, InternalCompleteBody, InternalEraseSeatResponse, InternalStep,
+        ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
+        PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
+        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -732,6 +731,38 @@ pub(crate) fn unknown_call_type(v: &serde_json::Value) -> Option<String> {
         })
 }
 
+/// The typed decode of a cell's success body ([`ElsaCellBackend::call`]).
+/// A `not_delivered` body is typed (Tamma #803), so it decodes as it is and
+/// one out of bounds is malformed: no retry without it. A field named twice
+/// fails the typed decode too.
+fn decode_body<Resp: DeserializeOwned + schemars::JsonSchema>(
+    cell: &CellInfo,
+    path: &'static str,
+    status: u16,
+    buf: &[u8],
+) -> CoreResult<Resp> {
+    let out = match serde_json::from_slice(buf) {
+        Ok(out) => out,
+        Err(e) => {
+            let at = decode_path::<Resp>(buf);
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = path,
+                status,
+                body_bytes = buf.len(),
+                decode_kind = decode_kind(&e),
+                decode_path = %at,
+                line = e.line(),
+                column = e.column(),
+                "elsa cell response did not decode"
+            );
+            return Err(decode_error(buf));
+        }
+    };
+    warn_unknown_step_keys(buf);
+    Ok(out)
+}
+
 /// Log step keys of a decoded cell response that the gateway does not read.
 fn warn_unknown_step_keys(buf: &[u8]) {
     use serde_json::Value;
@@ -977,6 +1008,103 @@ fn complete_body(b: InternalCompleteBody) -> CoreResult<CompleteParts> {
     })
 }
 
+/// A cell's `/workflows/active` answer with each run left as JSON, so that
+/// one run that does not decode drops only that run. The envelope is as
+/// strict as
+/// [`tamma_brain_protocol::internal::InternalActiveRunsResponse`]: not an object, or `runs` not an
+/// array, refuses the whole answer.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ActiveRunsWire {
+    #[serde(default)]
+    #[allow(dead_code)]
+    protocol_version: String,
+    #[serde(default)]
+    runs: Vec<serde_json::Value>,
+}
+
+/// The runs of a cell's `/workflows/active` answer (the first
+/// [`L::MAX_ACTIVE_RUNS`]), each decoded on its own, and how many entries
+/// were dropped. A run that does not decode (a decision `kind`, a child
+/// state or a strict type's key this gateway does not know) is dropped and
+/// logged; so is a child entry, alone: its run is kept without it.
+fn decode_active_runs(
+    cell: &CellInfo,
+    status: u16,
+    buf: &[u8],
+) -> CoreResult<(Vec<InternalActiveRun>, u64)> {
+    // Serde reads a struct from a JSON list too (`[]` as an empty answer):
+    // only an object is an answer here.
+    if buf.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        tracing::warn!(
+            cell_id = %cell.cell_id,
+            endpoint = PATH_ACTIVE,
+            status,
+            body_bytes = buf.len(),
+            decode_kind = "not_an_object",
+            "elsa cell response did not decode"
+        );
+        return Err(upstream("cell response did not match contract"));
+    }
+    let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
+    let mut dropped = 0;
+    let runs = wire
+        .runs
+        .into_iter()
+        .take(L::MAX_ACTIVE_RUNS)
+        .filter_map(|v| decode_active_run(cell, v, "run", &mut dropped))
+        .collect();
+    Ok((runs, dropped))
+}
+
+/// One entry of an active list ([`decode_active_runs`]); `entry` is `run` or
+/// `child`, for the log. The log line names the cell, the entry, the decode
+/// error kind and the run id when it is a UUID: never a value of the body.
+fn decode_active_run(
+    cell: &CellInfo,
+    mut v: serde_json::Value,
+    entry: &'static str,
+    dropped: &mut u64,
+) -> Option<InternalActiveRun> {
+    use serde_json::Value;
+    let run_id = v
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    // Children decode one by one below; any other `children` (`null`, or
+    // not a list) is left to the run's own decode.
+    let children = match v.as_object_mut() {
+        Some(m) if m.get("children").is_some_and(Value::is_array) => match m.remove("children") {
+            Some(Value::Array(cs)) => Some(cs),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut run = match serde_json::from_value::<InternalActiveRun>(v) {
+        Ok(run) => run,
+        Err(e) => {
+            *dropped += 1;
+            tracing::warn!(
+                cell_id = %cell.cell_id,
+                endpoint = PATH_ACTIVE,
+                entry,
+                reason = "decode",
+                decode_kind = decode_kind(&e),
+                run_id = run_id.map(|id| id.to_string()),
+                "elsa cell active run dropped"
+            );
+            return None;
+        }
+    };
+    if let Some(cs) = children {
+        run.children = Some(
+            cs.into_iter()
+                .filter_map(|c| decode_active_run(cell, c, "child", dropped))
+                .collect(),
+        );
+    }
+    Some(run)
+}
+
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds.
 fn public_active_run(r: InternalActiveRun, engine: &Engine) -> Option<ActiveRun> {
@@ -1027,7 +1155,8 @@ fn public_run(
                 action_key: w.action_key,
                 assumed,
                 assumption_reason,
-                expires_at_ms: w.expires_at_ms.filter(|e| *e > 0),
+                // As next-step sends it: `0` is no deadline.
+                expires_at_ms: Some(wait_expiry(w.expires_at_ms)),
                 binds: w.binds,
                 question_fill: w.question_fill,
                 questions_from: w.questions_from,
@@ -1771,6 +1900,23 @@ impl ElsaCellBackend {
         body: &Req,
         now_ms: u64,
     ) -> CoreResult<Resp> {
+        let (buf, status) = self
+            .call_body(cell, expected_pool, path, tenant_id, body, now_ms)
+            .await?;
+        decode_body(cell, path, status, &buf)
+    }
+
+    /// [`Self::call`] up to the typed decode: the success body, within its
+    /// size bound and with no key named twice, and its status.
+    async fn call_body<Req: Serialize>(
+        &self,
+        cell: &CellInfo,
+        expected_pool: CellPool,
+        path: &'static str,
+        tenant_id: &str,
+        body: &Req,
+        now_ms: u64,
+    ) -> CoreResult<(Vec<u8>, u16)> {
         if cell.pool != expected_pool {
             return Err(CoreError::PoolMismatch);
         }
@@ -1859,29 +2005,7 @@ impl ElsaCellBackend {
             );
             return Err(decode_error(&buf));
         }
-        // A `not_delivered` body is typed (Tamma #803), so it decodes as
-        // it is and one out of bounds is malformed: no retry without it.
-        // A field named twice fails the typed decode too.
-        let out = match serde_json::from_slice(&buf) {
-            Ok(out) => out,
-            Err(e) => {
-                let at = decode_path::<Resp>(&buf);
-                tracing::warn!(
-                    cell_id = %cell.cell_id,
-                    endpoint = path,
-                    status,
-                    body_bytes = buf.len(),
-                    decode_kind = decode_kind(&e),
-                    decode_path = %at,
-                    line = e.line(),
-                    column = e.column(),
-                    "elsa cell response did not decode"
-                );
-                return Err(decode_error(&buf));
-            }
-        };
-        warn_unknown_step_keys(&buf);
-        Ok(out)
+        Ok((buf, status))
     }
 
     /// Sign `bytes` for `cell` and POST them. Transport failures map to
@@ -3290,12 +3414,15 @@ impl ElsaCellBackend {
         Ok(resp)
     }
 
+    /// The seat's unfinished runs on every reachable cell of its pool, and
+    /// how many run or child entries were dropped because they did not
+    /// decode (for the gateway's counter).
     pub async fn active(
         &self,
         ctx: &AuthContext,
         req: &ActiveRunsRequest,
         now_ms: u64,
-    ) -> CoreResult<ActiveRunsResponse> {
+    ) -> CoreResult<(ActiveRunsResponse, u64)> {
         let ok = |v: &Option<String>| {
             v.as_deref().map_or(true, |s| {
                 !s.is_empty() && s.len() <= L::MAX_RUN_CONTEXT_FIELD_CHARS
@@ -3318,27 +3445,28 @@ impl ElsaCellBackend {
             .into_iter()
             .filter(|c| c.status != CellStatus::Offline)
             .collect();
-        // Ask the cells concurrently; each call has the cell timeout.
-        let answers = futures_util::future::join_all(cells.iter().map(|cell| {
-            self.call::<_, InternalActiveRunsResponse>(
-                cell,
-                ctx.pool,
-                PATH_ACTIVE,
-                &ctx.tenant_id,
-                &body,
-                now_ms,
-            )
+        // Ask the cells concurrently; each call has the cell timeout. The
+        // answer's size and repeated keys are checked whole, as for any
+        // call; then each run decodes on its own ([`decode_active_runs`]).
+        let body = &body;
+        let answers = futures_util::future::join_all(cells.iter().map(|cell| async move {
+            let (buf, status) = self
+                .call_body(cell, ctx.pool, PATH_ACTIVE, &ctx.tenant_id, body, now_ms)
+                .await?;
+            decode_active_runs(cell, status, &buf)
         }))
         .await;
         let mut runs = Vec::new();
+        let mut dropped = 0;
         for answer in answers {
             match answer {
-                Ok(r) => runs.extend(
-                    r.runs
-                        .into_iter()
-                        .take(L::MAX_ACTIVE_RUNS)
-                        .filter_map(|run| public_active_run(run, &self.engine)),
-                ),
+                Ok((r, n)) => {
+                    dropped += n;
+                    runs.extend(
+                        r.into_iter()
+                            .filter_map(|run| public_active_run(run, &self.engine)),
+                    );
+                }
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -3346,10 +3474,13 @@ impl ElsaCellBackend {
         }
         runs.sort_by_key(|r| std::cmp::Reverse(r.updated_at_ms));
         runs.truncate(L::MAX_ACTIVE_RUNS);
-        Ok(ActiveRunsResponse {
-            protocol_version: PROTOCOL_VERSION_V2.into(),
-            runs,
-        })
+        Ok((
+            ActiveRunsResponse {
+                protocol_version: PROTOCOL_VERSION_V2.into(),
+                runs,
+            },
+            dropped,
+        ))
     }
 
     pub async fn cancel(
@@ -3517,5 +3648,110 @@ mod decode_path_tests {
     fn field_names_and_indexes_are_logged() {
         let body = br#"{"known": {"steps": [{"name": "a"}, {"name": 7}]}}"#;
         assert_eq!(decode_path::<Reply>(body), "known.steps[1].name");
+    }
+}
+
+#[cfg(test)]
+mod active_decode_tests {
+    use serde_json::{json, Value};
+    use tamma_brain_protocol::{
+        admin::{CellInfo, CellStatus},
+        internal::InternalActiveRunsResponse,
+        CellPool,
+    };
+
+    use super::decode_active_runs;
+
+    fn cell() -> CellInfo {
+        CellInfo {
+            cell_id: "cell-test".into(),
+            pool: CellPool::Desktop,
+            base_url: "http://cell.invalid".into(),
+            region: String::new(),
+            status: CellStatus::Active,
+            weight: 1,
+            max_tenants: 0,
+        }
+    }
+
+    fn fixture() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/contract/brain-protocol-contract.v1.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture")).expect("parse")
+    }
+
+    /// A list where every run decodes comes out exactly as the whole-answer
+    /// decode made it: the same runs, serialized to the same bytes.
+    #[test]
+    fn a_list_of_valid_runs_decodes_as_the_whole_answer_did() {
+        let f = fixture();
+        let mut runs = f["active_runs"].as_array().expect("active_runs").clone();
+        let wait = f["waits"]["kinds"]
+            .as_array()
+            .expect("kinds")
+            .iter()
+            .find(|w| w.get("binds").is_some())
+            .expect("binds")
+            .clone();
+        let mut human = runs[0].clone();
+        human["waiting_for"] = json!("human");
+        human["decision"] = json!({"kind": "await_human", "body": wait});
+        let mut child = runs[1].clone();
+        child["children"] = json!([]);
+        human["children"] = json!([child, runs[0].clone()]);
+        runs.push(human);
+        let mut null_children = runs[0].clone();
+        null_children["children"] = Value::Null;
+        runs.push(null_children);
+        let body =
+            serde_json::to_vec(&json!({"protocol_version": "v2", "runs": runs})).expect("body");
+
+        let whole: InternalActiveRunsResponse = serde_json::from_slice(&body).expect("whole");
+        let (each, dropped) = decode_active_runs(&cell(), 200, &body).expect("each");
+        assert_eq!(dropped, 0);
+        assert_eq!(each, whole.runs);
+        assert_eq!(
+            serde_json::to_vec(&each).expect("each bytes"),
+            serde_json::to_vec(&whole.runs).expect("whole bytes")
+        );
+    }
+
+    #[test]
+    fn a_malformed_envelope_is_refused_whole() {
+        for body in [
+            json!([]),
+            json!("runs"),
+            json!({"runs": {}}),
+            json!({"runs": "x"}),
+            json!({"runs": null}),
+            json!({"protocol_version": 2, "runs": []}),
+        ] {
+            let bytes = serde_json::to_vec(&body).expect("body");
+            assert!(decode_active_runs(&cell(), 200, &bytes).is_err(), "{body}");
+        }
+    }
+
+    /// One bad run is dropped and counted; a bad child is dropped alone and
+    /// its run kept; a `children` that is not a list drops its run.
+    #[test]
+    fn a_bad_run_or_child_is_dropped_alone() {
+        let f = fixture();
+        let good = f["active_runs"][0].clone();
+        let mut bad_kind = good.clone();
+        bad_kind["decision"] = json!({"kind": "made_up_kind", "body": {}});
+        let mut bad_state = good.clone();
+        bad_state["child_states"] = json!([{"child_run_id": "inst-x", "state": "made_up"}]);
+        let mut parent = good.clone();
+        parent["children"] = json!([good.clone(), bad_state.clone()]);
+        let mut bad_children = good.clone();
+        bad_children["children"] = json!({});
+        let runs = json!([good, bad_kind, parent, bad_state, bad_children]);
+        let body = serde_json::to_vec(&json!({"runs": runs})).expect("body");
+        let (each, dropped) = decode_active_runs(&cell(), 200, &body).expect("each");
+        assert_eq!(dropped, 4);
+        assert_eq!(each.len(), 2);
+        assert_eq!(each[1].children.as_ref().map(Vec::len), Some(1));
     }
 }

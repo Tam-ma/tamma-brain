@@ -2368,7 +2368,7 @@ pub struct ChildRunSummary {
     pub summary_id: Option<String>,
 }
 
-/// Where a child of a `sub_flow` stage stands.
+/// Where a child of a stage that waits for children stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildRunState {
@@ -2380,8 +2380,9 @@ pub enum ChildRunState {
     Ended,
 }
 
-/// One child of a `sub_flow` stage: unfinished, or with `for_each` any
-/// child of the round.
+/// One child of a stage that waits for children (a `sub_flow` or a
+/// fan-out, Tamma #846): unfinished, or with `for_each` any child of the
+/// round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChildState {
     pub child_run_id: String,
@@ -2733,8 +2734,8 @@ pub struct ActiveRun {
     /// Unfinished child runs (`waiting_for: children`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ActiveRun>,
-    /// While a `sub_flow` stage runs its child: where that child stands,
-    /// until it ends.
+    /// While a stage waits for children (a `sub_flow` or a fan-out, Tamma
+    /// #846): where each child stands, until it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_states: Option<Vec<ChildState>>,
     /// Question rounds so far (`desktop-requirements`); 0 otherwise.
@@ -2770,9 +2771,9 @@ pub struct SpawnSubWorkflows {
     /// Whether every child must finish before fan-in.
     pub await_all: bool,
     pub children: Vec<SubWorkflowSpawn>,
-    /// Of a `sub_flow`: every unfinished child, and with `for_each` the
-    /// ended ones of the round too. `children` then holds only those at a
-    /// step.
+    /// Of a stage that waits for children (a `sub_flow` or a fan-out,
+    /// Tamma #846): every unfinished child, and with `for_each` the ended
+    /// ones of the round too. `children` then holds only those at a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_states: Option<Vec<ChildState>>,
     /// Tamma #806: one child per target, `mode` and `on_error` as the
@@ -3646,7 +3647,8 @@ pub mod internal {
             stage_id: String,
             await_all: bool,
             children: Vec<InternalChildSpawn>,
-            /// Of a `sub_flow`: every unfinished child, by its
+            /// Of a stage that waits for children (a `sub_flow` or a
+            /// fan-out, Tamma #846): every unfinished child, by its
             /// `elsa_instance_id`, and with `for_each` the ended ones of the
             /// round too. `children` then holds only those at a step.
             #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3778,8 +3780,8 @@ pub mod internal {
         pub child_instance_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub children: Option<Vec<InternalActiveRun>>,
-        /// While a `sub_flow` stage runs its child: where that child stands,
-        /// by its `elsa_instance_id`.
+        /// While a stage waits for children (a `sub_flow` or a fan-out,
+        /// Tamma #846): where each child stands, by its `elsa_instance_id`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_states: Option<Vec<ChildState>>,
         #[serde(default)]

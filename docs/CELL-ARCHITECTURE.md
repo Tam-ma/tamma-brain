@@ -171,7 +171,14 @@ optional fields, each left out when not set:
   which no client ever sees. The gateway renames each child to the `child_run_id` it gives
   the client, on the spawn answer and on `/workflows/active` (child entries too), and leaves
   out the rest. A spawn answer with no new `children` is accepted only when it carries
-  `child_states`: it is the cell answering again while children run.
+  `child_states`: it is the cell answering again while children run. The gateway reads
+  `child_states` the same on any stage that waits for children, not only a `sub_flow`.
+* On `/workflows/active` the gateway checks the cell's answer whole (its size, and no key
+  named twice), then decodes each run on its own: a run, or a child entry, that does not
+  decode is left out of the list, counted in `tamma_brain_active_runs_dropped_total` and
+  logged with the cell, `entry` (`run` or `child`), the decode error kind and the run id
+  when it is a UUID, never a value of the body. An answer that is not an object, or whose
+  `runs` is not a list, still fails the request.
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.

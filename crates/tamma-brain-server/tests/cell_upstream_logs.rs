@@ -14,7 +14,10 @@ use std::{
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
-use tamma_brain_protocol::{internal::PATH_START, CellPool};
+use tamma_brain_protocol::{
+    internal::{PATH_ACTIVE, PATH_START},
+    CellPool,
+};
 
 /// In the body as a value and as a key: neither may reach a log.
 const CANARY: &str = "Canary-Cell-Body-5e1d";
@@ -100,8 +103,36 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
         cell.fail_next_with(500);
         let r = c.start("single-issue-cycle").await;
         assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.body);
-        size
+
+        // An active list with one run of a decision kind the gateway does
+        // not know, the canary as its kind, a key and a value: that run
+        // alone is dropped.
+        let run = |id: &str| {
+            json!({
+                "run_id": id, "elsa_instance_id": "inst-1", "workflow_id": "desktop-coding",
+                "workflow_version": "2.3.0", "stage_id": "red", "stage_label": "Red",
+                "waiting_for": "step", "bookmark_token": "bm",
+                "started_at_ms": 1, "updated_at_ms": 1,
+            })
+        };
+        let bad_id = uuid::Uuid::new_v4().to_string();
+        let mut bad = run(&bad_id);
+        bad["waiting_for"] = json!("human");
+        bad["stage_label"] = json!(CANARY);
+        bad["decision"] = json!({"kind": CANARY, "body": {CANARY: CANARY}});
+        let good = run(&uuid::Uuid::new_v4().to_string());
+        cell.fail_next_with_body(200, json!({"runs": [bad, good]}));
+        let r = c.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(
+            r.body["runs"].as_array().map(Vec::len),
+            Some(1),
+            "{}",
+            r.body
+        );
+        (size, bad_id)
     });
+    let (contract, bad_id) = contract;
 
     let lines = sink.lines();
     let raw = String::from_utf8(sink.0.lock().expect("lock").clone()).expect("utf8");
@@ -128,6 +159,28 @@ fn an_upstream_error_logs_its_status_size_and_decode_path_but_no_body() {
     assert_eq!(decode["body_bytes"], contract as u64, "{decode}");
     assert_eq!(decode["decode_kind"], "data", "{decode}");
     assert_eq!(decode["decode_path"], "decision.kind", "{decode}");
+
+    let dropped = &find(&lines, "elsa cell active run dropped")["fields"];
+    assert_eq!(dropped["cell_id"], "stand-in-desktop", "{dropped}");
+    assert_eq!(dropped["endpoint"], PATH_ACTIVE, "{dropped}");
+    assert_eq!(dropped["entry"], "run", "{dropped}");
+    assert_eq!(dropped["reason"], "decode", "{dropped}");
+    assert_eq!(dropped["decode_kind"], "data", "{dropped}");
+    assert_eq!(dropped["run_id"], json!(bad_id), "{dropped}");
+    let keys: Vec<&String> = dropped.as_object().expect("fields").keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "cell_id",
+            "decode_kind",
+            "endpoint",
+            "entry",
+            "message",
+            "reason",
+            "run_id"
+        ],
+        "{dropped}"
+    );
 
     let status = &find(&lines, "elsa cell error status")["fields"];
     assert_eq!(status["cell_id"], "stand-in-desktop", "{status}");
