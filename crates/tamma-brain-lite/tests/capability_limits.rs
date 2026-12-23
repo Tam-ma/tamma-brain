@@ -78,9 +78,12 @@ fn sixty_four_capabilities_start_and_sixty_five_are_refused() {
     refused(&start(&s, &t, body(62), &[]), "too many capabilities");
 
     // Header: 64 made-up names of the longest length, on one line or one
-    // a line, beside the body's 3. On one line the 65th breaks the header's
-    // byte bound. (Names Lite does not know are dropped and not counted, so
-    // 65 a line, 2080 bytes, still start: only the server caps the lines.)
+    // a line, beside the body's 3; 65 on one line break the header's byte
+    // bound (2208 > 2176 bytes). This in-process harness keeps repeated
+    // lines apart, and unknown names are not counted, so 65 lines here
+    // would only be 2080 bytes. The deployed worker joins repeated lines
+    // with ", " (`req.headers().entries()`), so there 65 lines arrive as
+    // the one 2208-byte line refused below. The server caps the lines.
     started(&start(&s, &t, required(), &[made_up(64).join(", ")]));
     started(&start(&s, &t, required(), &made_up(64)));
     refused(
