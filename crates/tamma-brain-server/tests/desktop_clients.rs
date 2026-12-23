@@ -29,8 +29,9 @@
 //! a resume of an interrupted client) and cancel send no capability header at
 //! all, as Desktop does. A Desktop-only flow of the store (its file names the
 //! desktop pool alone) needs a run context on the cell (Tamma #817,
-//! `DesktopThreadProblem`): an ordinary start of it is refused, 400
-//! `invalid_run_context`, and the test keeps that answer.
+//! `DesktopThreadProblem`): an ordinary start of it is refused with exactly
+//! `400 {"code":"bad_request","message":"bad request: invalid_run_context"}`,
+//! and a start of it in a run context (protocol v2) is then run to its end.
 //!
 //! Each flow the catalog lists is driven to its end where the test knows its
 //! receipts (and its end is asserted); a listed flow it does not know how to
@@ -1079,12 +1080,23 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
                 "{}",
                 shown(&start.body)
             );
-            assert!(
-                start.body["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("invalid_run_context")),
+            // The whole answer, exactly: the cell's code, as the gateway
+            // passes it on.
+            assert_eq!(
+                start.body,
+                json!({"code": "bad_request", "message": "bad request: invalid_run_context"}),
                 "{}",
                 shown(&start.body)
+            );
+            // The same flow in a run context, protocol v2 (as start_listed
+            // in elsa_cells.rs), run through to its end.
+            let label = format!("{w} (in a run context)");
+            let started = d.start(&label, w, issue(), true).await;
+            ok(&label, &started);
+            ai_to_the_end(d, &label, &started).await;
+            eprintln!(
+                ">>> Desktop clients: {}: {label} driven to its end",
+                d.v.name
             );
             continue;
         }
