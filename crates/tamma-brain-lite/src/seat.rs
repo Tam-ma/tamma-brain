@@ -986,7 +986,10 @@ impl<S: SeatStorage> SeatService<S> {
         // cached, so the person's answer at this step is not taken for "a
         // different response". The high-water check below still applies: a
         // resume of a wait that was already answered is stale.
-        let reshow = body.resume_state.is_some() && claims.is_awaiting_human();
+        // As the engine decides it (`Engine::respond`, Case 1).
+        let reshow = body.resume_state.is_some()
+            && claims.is_awaiting_human()
+            && claims.pending_wait.is_some();
         let mut wait_conflict = false;
         if !reshow {
             match self.idem.lookup(&key, &fp, now) {
@@ -1035,6 +1038,18 @@ impl<S: SeatStorage> SeatService<S> {
             }
         };
         if reshow {
+            // Only the same wait may go back under the client's own token
+            // without a high-water mark, cache entry or event: anything else
+            // moved the run, so it is never sent this way.
+            let same_wait = matches!(
+                &advanced.response.decision,
+                Decision::AwaitHuman(w) if Some(&w.wait_id) == wait_id.as_ref()
+            );
+            if !same_wait {
+                return Err(CoreError::Internal(
+                    "a resume at a wait did not show the same wait".into(),
+                ));
+            }
             // The same wait, under the client's own token: no step, no
             // cache entry and no event (the wait was recorded when it opened).
             advanced.response.run_token = body.run_token.clone();

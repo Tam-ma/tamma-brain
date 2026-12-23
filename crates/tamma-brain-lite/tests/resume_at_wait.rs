@@ -155,3 +155,86 @@ fn a_resume_of_a_run_not_at_a_wait_gives_back_its_step() {
     assert_eq!(run.stage, stage);
     assert!(run.step_seq > seq, "a Lite resume re-issues the step");
 }
+
+/// A run of `seat` stopped at a question wait.
+fn at_question(s: &Seat<'_>) -> (Cursor, Value) {
+    let mut run = Cursor::from_start(&s.start_v2("sample-main"));
+    let (kind, r) = run.step(s, json!({"status": "blocked", "documents": []}));
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let wait = wait_of(&r);
+    (run, wait)
+}
+
+#[test]
+fn a_resume_with_an_answer_is_refused_and_records_nothing() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-resume", "seat-mixed");
+    assert_eq!(s.register().status, 201);
+    let (run, wait) = at_question(&s);
+    let before = event_kinds(&s.events(&run.run_token, 0).body);
+    for extra in [
+        json!({"wait_id": wait["wait_id"]}),
+        json!({"choice": "retry"}),
+        json!({"wait_id": wait["wait_id"], "choice": "retry"}),
+    ] {
+        let mut body = resume(&run);
+        for (k, v) in extra.as_object().expect("object") {
+            body[k] = v.clone();
+        }
+        let r = s.respond(body);
+        assert_eq!(r.status, 400, "{}", r.body);
+    }
+    assert_eq!(event_kinds(&s.events(&run.run_token, 0).body), before);
+    // The wait is still open, and shown again.
+    assert_same_wait(&s.respond(resume(&run)), &run, &wait);
+}
+
+#[test]
+fn another_tenant_cannot_resume_the_wait() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-resume-a", "seat-shared-name");
+    assert_eq!(s.register().status, 201);
+    let other = Seat::new(&t, k, "tenant-resume-b", "seat-shared-name");
+    assert_eq!(other.register().status, 201);
+    let (run, wait) = at_question(&s);
+    let r = other.respond(resume(&run));
+    assert_ne!(r.status, 200, "{}", r.body);
+    assert!(r.body.get("decision").is_none(), "{}", r.body);
+    assert_same_wait(&s.respond(resume(&run)), &run, &wait);
+}
+
+#[test]
+fn a_resume_of_a_wait_opened_more_than_48h_ago_is_expired() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-resume", "seat-old-wait");
+    assert_eq!(s.register().status, 201);
+    let (run, wait) = at_question(&s);
+    // Within the window the wait is shown again; a re-shown wait renews
+    // nothing, so the window still counts from when it opened.
+    t.advance(47 * 3_600_000);
+    s.refresh(k);
+    assert_same_wait(&s.respond(resume(&run)), &run, &wait);
+    t.advance(2 * 3_600_000);
+    s.refresh(k);
+    let r = s.respond(resume(&run));
+    assert_eq!(r.status, 401, "{}", r.body);
+    assert_eq!(r.body["code"], "run_token_expired", "{}", r.body);
+}
+
+#[test]
+fn a_resume_after_cancel_is_stale() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let k = &t.fixture.keys;
+    let s = Seat::new(&t, k, "tenant-resume", "seat-cancelled");
+    assert_eq!(s.register().status, 201);
+    let (run, _) = at_question(&s);
+    let c = s.post("/v1/workflows/cancel", json!({"run_token": run.run_token}));
+    assert_eq!(c.status, 200, "{}", c.body);
+    assert_eq!(c.body["decision"]["body"]["code"], "cancelled");
+    let r = s.respond(resume(&run));
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.get("decision").is_none(), "{}", r.body);
+}
