@@ -284,6 +284,91 @@ fn a_replay_of_a_run_goes_the_same_way() {
     }
 }
 
+/// `sample-main` allowing one loop. The review asks twice for a verdict
+/// and is sent back each time: the first `auto` `request_changes` is taken,
+/// the second would go past `max_loops`, so Lite refuses it from `auto`
+/// and the runner answers it once more as the person. A replay of that
+/// run compares equal. Made-up pack.
+#[test]
+fn a_back_route_past_max_loops_is_answered_again_as_the_person() {
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
+    v["workflows"][0]["limits"]["max_loops"] = 1.into();
+    let text = v.to_string();
+    let unknown = json!({"outcome": "review_approval_unknown"});
+    let changes = json!({"choice": "request_changes"});
+    let f = json!({"schema": RECEIPTS_SCHEMA,
+        "stages": {"look": [unknown.clone(), unknown]},
+        "waits": {"look": [changes.clone(), changes]}});
+    let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
+    let first = go(&text, "sample-main", Mode::Sandbox, s, Control::default());
+    let first_end = first.end.as_ref().expect("end");
+    assert_eq!(first_end.outcome, "succeeded");
+
+    let notes = first.of("wait.answered_as_user");
+    assert_eq!(notes.len(), 1, "{}", first.jsonl());
+    assert_eq!(notes[0]["stage_id"], "look");
+    assert_eq!(notes[0]["choice"], "request_changes");
+    assert_eq!(
+        notes[0]["message"],
+        "Lite asked for a person's answer at look (request_changes); answered as user"
+    );
+    // The refused answer left no event: one `run.resumed` per wait, the
+    // first by `auto`, the second by the person.
+    let resumed: Vec<Value> = first
+        .of("engine.event")
+        .into_iter()
+        .filter(|l| l["event"]["kind"] == "run.resumed")
+        .map(|l| l["event"]["answered_by"].clone())
+        .collect();
+    assert_eq!(resumed, [json!("auto"), json!("user")]);
+    assert_eq!(
+        first.stages(),
+        [
+            "outline", "build", "probe", "look", "build", "probe", "look", "build", "probe",
+            "look", "send", "propose"
+        ]
+    );
+
+    for rec_text in [first.jsonl(), first.gateway_log()] {
+        let rec = Recording::parse(&rec_text).expect("recording");
+        let s = rec.answers(&compile(&text)).script;
+        let again = go(&text, "sample-main", Mode::Replay, s, Control::default());
+        let end = again.end.as_ref().expect("end");
+        assert_eq!(compare(&rec, &end.runs), []);
+        assert_eq!(end.outcome, first_end.outcome);
+        assert_eq!(again.of("wait.answered_as_user").len(), 1);
+    }
+}
+
+/// A choice whose route ends the run is the person's, and the shared check
+/// sees that without the run's counts: the runner answers it as `user` from
+/// the start, so Lite never refuses it and there is no
+/// `wait.answered_as_user` line. Here `look`'s changes halt the run. Made-up
+/// pack. (The runner's own test `a_halting_route_is_the_persons` checks the
+/// answer it sends.)
+#[test]
+fn a_halting_route_is_answered_as_the_person_from_the_start() {
+    let mut v: Value = serde_json::from_str(sample::LATEST).expect("json");
+    let stages = v["workflows"][0]["stages"].as_array_mut().expect("stages");
+    let look = stages.iter_mut().find(|s| s["stage_id"] == "look");
+    look.expect("look")["on_revise"] = json!("halt");
+    let text = v.to_string();
+    let f = json!({"schema": RECEIPTS_SCHEMA,
+        "stages": {"look": [{"outcome": "review_approval_unknown"}]},
+        "waits": {"look": [{"choice": "request_changes"}]}});
+    let s = Script::parse(&f.to_string(), &compile(&text)).expect("script");
+    let o = go(&text, "sample-main", Mode::Sandbox, s, Control::default());
+    let end = o.end.as_ref().expect("end");
+    // Lite refuses the halt from `auto`, so had the runner sent it as
+    // `auto` it would have sent it again and said so: it halted, and there
+    // is no such line.
+    assert_eq!(end.outcome, "halted", "{}", o.jsonl());
+    let answered = o.of("wait.answered");
+    assert_eq!(answered.len(), 1, "{}", o.jsonl());
+    assert_eq!(answered[0]["decision"], "halt", "{}", o.jsonl());
+    assert!(o.of("wait.answered_as_user").is_empty(), "{}", o.jsonl());
+}
+
 #[test]
 fn a_replay_on_an_edited_flow_reports_where_it_differs() {
     let first = sandbox(
