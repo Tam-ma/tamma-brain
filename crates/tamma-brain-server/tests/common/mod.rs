@@ -616,13 +616,51 @@ impl<'a> Client<'a> {
         .await
     }
 
+    /// The capabilities a run keeps from its start (Tamma engine 17-19's
+    /// `read_only_steps`, `pr_delivery`, `preview_teardown`, `local_flows`),
+    /// with `optional_max_turns`, as a client that declared them sends them
+    /// on every later call; `None` for a run that keeps none (or a token
+    /// this gateway cannot open).
+    fn run_capabilities(&self, token: &Value) -> Option<String> {
+        let claims = self
+            .h
+            .state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(token.as_str()?)
+            .ok()?;
+        let kept: Vec<&str> = tamma_brain_protocol::SEALED_STEP_CAPABILITIES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| claims.sealed_capabilities & (1u8 << i) != 0)
+            .map(|(_, c)| *c)
+            .collect();
+        (!kept.is_empty()).then(|| format!("{CAPABILITY_OPTIONAL_MAX_TURNS}, {}", kept.join(", ")))
+    }
+
+    /// POST to a later call of the run `token` names, declaring what its
+    /// start declared ([`Client::run_capabilities`]). `post` sends no
+    /// header, for the cases that leave it out.
+    async fn post_for_run(&self, path: &str, token: &Value, body: Value) -> Resp {
+        match self.run_capabilities(token) {
+            Some(caps) => {
+                self.post_with_headers(path, body, &[(CLIENT_CAPABILITIES_HEADER, &caps)])
+                    .await
+            }
+            None => self.post(path, body).await,
+        }
+    }
+
     pub async fn respond(&self, body: Value) -> Resp {
-        self.post("/v1/workflows/respond", body).await
+        let token = body["run_token"].clone();
+        self.post_for_run("/v1/workflows/respond", &token, body)
+            .await
     }
 
     pub async fn next(&self, cursor: &Value, step_seq: u64, stage: &str, receipt: Value) -> Resp {
-        self.post(
+        self.post_for_run(
             "/v1/workflows/next-step",
+            cursor,
             json!({"run_token": cursor, "step_seq": step_seq, "stage_id": stage, "receipt": receipt}),
         )
         .await
