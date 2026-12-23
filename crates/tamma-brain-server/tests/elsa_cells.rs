@@ -3222,6 +3222,66 @@ async fn data_call_cases(c: &Client<'_>) {
 /// The call that publishes a release (Tamma #840).
 const RELEASE_PUBLISH_KEY: &str = "git.release.publish";
 
+/// The call keys of the made-up flows whose entry in Tamma's activity catalog
+/// has `changes_something: true` (`tracker.issue.create`, Tamma #815;
+/// `git.release.publish`, Tamma #840). A key the store's flows use that is in
+/// neither list fails the test, so that a new one is looked up.
+const CALLS_THAT_CHANGE: [&str; 2] = ["tracker.issue.create", RELEASE_PUBLISH_KEY];
+const CALLS_THAT_CHANGE_NOTHING: [&str; 0] = [];
+
+/// The tools a step may have without reaching outside the run's worktree.
+const WORKTREE_TOOLS: [&str; 5] = ["read", "grep", "glob", "edit", "write"];
+
+/// A flow's `delivers_changes`, from the store's files, by the rule of Tamma's
+/// flows/brain/README.md (the workflow catalog): true when a stage of the
+/// flow, or of a flow it starts, can change something outside the run's own
+/// worktree: a call with `changes_something`, or (not on a gate) an
+/// `action_key`, a `human_approval_action`, the proof `action_done`, or a
+/// tool other than WORKTREE_TOOLS (Tamma `CatalogFlowPolicy.ReachesOutside`). Not to be confused with a call's own
+/// `delivers` in the activity catalog, which says the call delivers the
+/// run's code (a push, a pull request, a merge): `git.release.publish`
+/// changes something and delivers nothing, and its flow still has
+/// `delivers_changes: true`, because publishing reaches outside the worktree.
+fn reaches_outside(id: &str) -> bool {
+    let spec = store_spec(id);
+    spec["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .any(|stage| {
+            let calls = stage["call"]
+                .is_object()
+                .then(|| stage["call"].clone())
+                .into_iter()
+                .chain(stage["after"].as_array().cloned().unwrap_or_default());
+            let call_changes = calls.into_iter().any(|call| {
+                let key = call["key"].as_str().unwrap_or_default();
+                if CALLS_THAT_CHANGE.contains(&key) {
+                    true
+                } else if CALLS_THAT_CHANGE_NOTHING.contains(&key) {
+                    false
+                } else {
+                    panic!("{id}: look up whether the call {call} changes something")
+                }
+            });
+            // A gate's own approval, proof and tools stay in the run.
+            let outside = stage["kind"] != "gate"
+                && (stage.get("action_key").is_some()
+                    || stage.get("human_approval_action").is_some()
+                    || stage["proof_kind"] == "action_done"
+                    || stage["allowed_tools"].as_array().is_some_and(|tools| {
+                        tools
+                            .iter()
+                            .any(|t| !WORKTREE_TOOLS.contains(&t.as_str().expect("tool")))
+                    }));
+            call_changes
+                || outside
+                || stage["sub_flow"]["workflow_id"]
+                    .as_str()
+                    .is_some_and(reaches_outside)
+        })
+}
+
 /// The stages of the store flow `id` whose `call` has `key`.
 fn stages_calling(id: &str, key: &str) -> Vec<Value> {
     store_spec(id)["stages"]
@@ -3239,9 +3299,9 @@ fn stages_calling(id: &str, key: &str) -> Vec<Value> {
 /// call only in the child flow it starts. A client must declare both
 /// `data_calls` and `release_publish` for either: without one of them the
 /// catalog leaves both out and their start is `422 PROTOCOL.UPDATE_REQUIRED`,
-/// with no run. With both they are listed, deliver nothing (the call changes
-/// something but is no push, pull request or merge), and the call reaches
-/// the client as the file has it, on a step that is never run twice by itself
+/// with no run. With both they are listed with the `delivers_changes` their
+/// files give them (reaches_outside), and the call reaches the client as the
+/// file has it, on a step that is never run twice by itself
 /// (`max_retries` 0 whatever the file gives the stage). What the client then
 /// reports decides: `done` takes the stage on (here the run ends: every later
 /// stage is `only_on_fail`), a "no" (`denied`) takes the stage's `denied` route.
@@ -3330,31 +3390,44 @@ async fn release_publish_cases(c: &Client<'_>) {
         }
     }
 
-    // With both: listed, available, and delivering nothing; the parent's
-    // start agrees with its entry.
+    // With both: listed, available, with the `delivers_changes` the files
+    // give each (the parent's through its child); the parent's start agrees
+    // with its entry.
     let r = catalog_declaring(c, EVERY_CAPABILITY, &[]).await;
     let listed = catalog_entries("with release_publish", &r);
     for id in [FLOW, PARENT] {
         let entry = catalog_entry(&listed, id)
             .unwrap_or_else(|| panic!("{id} is not listed: {}", shown(&r.body)));
+        let want = reaches_outside(id);
         eprintln!(
-            ">>> Release check: with release_publish: {id} available={} delivers_changes={}",
+            ">>> Release check: with release_publish: {id} available={} delivers_changes={} (files: {want})",
             entry["available"], entry["delivers_changes"]
         );
         assert_eq!(entry["available"], true, "{}", shown(entry));
-        assert_eq!(entry["delivers_changes"], false, "{}", shown(entry));
+        assert_eq!(entry["delivers_changes"], want, "{}", shown(entry));
     }
     let parent_entry = catalog_entry(&listed, PARENT).expect("listed").clone();
     let started = start_declaring(c, PARENT, EVERY_CAPABILITY).await;
+    assert_eq!(
+        started.body["delivers_changes"],
+        reaches_outside(PARENT),
+        "{}",
+        shown(&started.body)
+    );
     start_matches_catalog(c, &parent_entry, &started).await;
 
     // One run to the call for each answer the client may give.
     for outcome in ["done", "denied"] {
         let start = start_declaring(c, FLOW, EVERY_CAPABILITY).await;
         assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
+        eprintln!(
+            ">>> Release check: start of {FLOW} ({outcome} run): delivers_changes={} (files: {})",
+            start.body["delivers_changes"],
+            reaches_outside(FLOW)
+        );
         assert_eq!(
             start.body["delivers_changes"],
-            false,
+            reaches_outside(FLOW),
             "{}",
             shown(&start.body)
         );
