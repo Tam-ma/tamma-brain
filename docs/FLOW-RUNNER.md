@@ -143,7 +143,9 @@ and takes only `cancel` and `abort`.
 `cancel`. Without an entry the runner picks the option that goes on.
 It answers as the person (`answered_by: user`) where Lite refuses `auto`: an
 action approval (either way), an `abort`, a `use_fallback`, a review escalation's
-`approve`, and a `reverify`; it answers every
+`approve`, and an answer past a spent limit (`retry` on `retries_exhausted`
+or `loop_budget_exhausted`, `repair` on `done_checks_failed`, `reverify`); it
+answers every
 other choice with `answered_by: auto`. A replay answers the same way, so a
 recording made before this answered those with `auto` and replays them with
 `user`. The replay leaves

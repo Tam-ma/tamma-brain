@@ -390,24 +390,40 @@ pub fn choice_target(
 }
 
 /// Whether an automatic answer (`answered_by: auto`) may pick `choice` at a
-/// Lite wait of `kind` raised for `reason_code`. `auto` may not approve,
-/// decline, fall back or end a run: never `abort`; never any answer to an
-/// action approval (`approve` runs the action, `deny` declines it; its only
-/// other choice is `abort`); never `use_fallback` (the `on_denied` route, a
-/// decline of the delivery); never a review escalation's `approve`
-/// (`review_approval_unknown`), which signs off a change no review approved.
-/// Nor may it grant the extra round `reverify` gives on a `change_unverified`
-/// wait. `repair`, `retry`, `resume`, `request_changes` and a question's
-/// answers stay automatic for now (#125). The engine refuses the others with
-/// `approval_requires_user`; a runner that plays the person answers those as
-/// `user`.
+/// Lite wait of `kind` raised for `reason_code`. An answer is judged by what
+/// it does, and `auto` may not do any of these:
+///
+/// - **end the run**: `abort`, at any wait;
+/// - **approve or decline an action**: any answer to an action approval
+///   (`approve` runs it, `deny` declines it, and its only other choice is
+///   `abort`);
+/// - **decline the delivery**: `use_fallback`, which takes the `on_denied`
+///   route;
+/// - **sign off a change no review approved**: `approve` at a
+///   `review_approval_unknown` wait;
+/// - **reset or go past a spent limit**: `retry` at `retries_exhausted`
+///   (resets the retry count), `retry` at `loop_budget_exhausted` (lowers the
+///   loop count), `repair` at `done_checks_failed` and `reverify` at
+///   `change_unverified` (each a round past `max_loops`).
+///
+/// Everything else stays automatic: `request_changes`, a question's answers,
+/// and `retry` and `resume` at a wait not raised because a limit is spent
+/// (`blocked`, `review_approval_unknown`, the default escalation). The engine
+/// refuses the others with `approval_requires_user`; a runner that plays the
+/// person answers those as `user`.
 pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> bool {
-    let aborts = choice == "abort";
+    let ends_run = choice == "abort";
     let answers_approval = kind == HumanWaitKind::ActionApproval;
-    let falls_back = choice == USE_FALLBACK;
+    let declines_delivery = choice == USE_FALLBACK;
     let signs_off_review = reason_code == "review_approval_unknown" && choice == "approve";
-    let reverifies = reason_code == CHANGE_UNVERIFIED && choice == REVERIFY;
-    !(aborts || answers_approval || falls_back || signs_off_review || reverifies)
+    let passes_a_spent_limit = matches!(
+        (reason_code, choice),
+        ("retries_exhausted", "retry")
+            | ("loop_budget_exhausted", "retry")
+            | (DONE_CHECKS_FAILED, "repair")
+            | (CHANGE_UNVERIFIED, REVERIFY)
+    );
+    !(ends_run || answers_approval || declines_delivery || signs_off_review || passes_a_spent_limit)
 }
 
 /// What answering a pack wait with `choice` does to the run.

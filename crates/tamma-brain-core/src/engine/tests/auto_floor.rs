@@ -1,9 +1,11 @@
-//! The automatic-answer floor: an `answered_by: auto` answer may not abort a
-//! run, approve or decline an action approval, sign off a missing review,
-//! fall back (`use_fallback`) or grant the extra round `reverify` gives. Each is refused with the
+//! The automatic-answer floor: an `answered_by: auto` answer is judged by
+//! what it does. It may not end a run, approve or decline an action approval,
+//! sign off a missing review, fall back (`use_fallback`), or reset or go past
+//! a spent limit (`retry` at `retries_exhausted` or `loop_budget_exhausted`,
+//! `repair` at `done_checks_failed`, `reverify`). Each is refused with the
 //! cells' `approval_requires_user`, leaving the run at the wait. Every other
 //! automatic choice is taken, and a person (`user`, or `answered_by` left
-//! out) may pick all three. Made-up packs only.
+//! out) may pick them all. Made-up packs only.
 
 use serde_json::json;
 use tamma_brain_protocol::triage::{TriageReceipt, LITE_TRIAGE_WORKFLOW_ID};
@@ -73,6 +75,38 @@ fn review_wait(e: &Engine) -> (Run, AwaitHumanDirective) {
     missing_review.review_approved = None;
     let wait = await_of(step(e, &mut run, missing_review));
     assert_eq!(wait.reason_code.as_deref(), Some("review_approval_unknown"));
+    (run, wait)
+}
+
+/// `propose` failing past its retry budget: a `retries_exhausted` wait.
+fn retries_exhausted_wait(e: &Engine) -> (Run, AwaitHumanDirective) {
+    let mut run = main_at_send(e);
+    assert_eq!(
+        stage_of(&step(e, &mut run, act("push", ActionOutcome::Done))),
+        "propose"
+    );
+    assert_eq!(stage_of(&step(e, &mut run, failed())), "propose");
+    let wait = await_of(step(e, &mut run, failed()));
+    assert_eq!(wait.reason_code.as_deref(), Some("retries_exhausted"));
+    assert!(wait.options.iter().any(|o| o.id == "retry"));
+    (run, wait)
+}
+
+/// Done checks failing at `send` until the loop budget is spent: a
+/// `done_checks_failed` wait.
+fn done_checks_failed_wait(e: &Engine) -> (Run, AwaitHumanDirective) {
+    let mut run = main_at_send(e);
+    let wait = loop {
+        match step(e, &mut run, premerge_failed()) {
+            Decision::Execute(d) => {
+                assert_eq!(d.stage_id, "build");
+                build_round_to_send(e, &mut run);
+            }
+            other => break await_of(other),
+        }
+    };
+    assert_eq!(wait.reason_code.as_deref(), Some("done_checks_failed"));
+    assert!(wait.options.iter().any(|o| o.id == "repair"));
     (run, wait)
 }
 
@@ -213,5 +247,66 @@ fn auto_may_answer_a_question() {
             Decision::Execute(_) | Decision::Complete(_) | Decision::Escalate(_) => {}
             other => panic!("{choice}: {}", kind(&other)),
         }
+    }
+}
+
+/// `retry` at `retries_exhausted` resets the retry count the stage has spent:
+/// the person's to give. `auto` is refused; a person gets the attempt.
+#[test]
+fn auto_may_not_grant_another_attempt() {
+    let e = engine();
+    let (run, wait) = retries_exhausted_wait(&e);
+    assert_auto_refused(&e, &run, &wait, "retry");
+    for who in [Some(AnsweredBy::User), None] {
+        let (mut run, wait) = retries_exhausted_wait(&e);
+        let req = by(&run, &wait, "retry", who);
+        assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "propose");
+    }
+}
+
+/// `repair` at `done_checks_failed` is a repair round past `max_loops`: the
+/// person's to give. `auto` is refused; a person gets the round.
+#[test]
+fn auto_may_not_allow_another_repair_round() {
+    let e = engine();
+    let (run, wait) = done_checks_failed_wait(&e);
+    assert_auto_refused(&e, &run, &wait, "repair");
+    for who in [Some(AnsweredBy::User), None] {
+        let (mut run, wait) = done_checks_failed_wait(&e);
+        let req = by(&run, &wait, "repair", who);
+        assert_eq!(stage_of(&respond(&e, req, &mut run, NOW + 10)), "build");
+    }
+}
+
+/// Every answer that resets or goes past a spent limit is the person's,
+/// `loop_budget_exhausted` included (no pack route raises it in Lite yet;
+/// its `retry` lowers the loop count). The same choices at a wait not
+/// raised because a limit is spent stay automatic.
+#[test]
+fn the_floor_judges_an_answer_by_what_it_does() {
+    use HumanWaitKind::Escalation;
+    for (reason, choice) in [
+        ("retries_exhausted", "retry"),
+        ("loop_budget_exhausted", "retry"),
+        ("done_checks_failed", "repair"),
+        ("change_unverified", "reverify"),
+    ] {
+        assert!(
+            !auto_may_choose(Escalation, reason, choice),
+            "{reason} {choice}"
+        );
+    }
+    for (reason, choice) in [
+        ("blocked", "retry"),
+        ("blocked", "resume"),
+        ("review_approval_unknown", "retry"),
+        ("review_approval_unknown", "request_changes"),
+        ("made_up_reason", "retry"),
+        ("made_up_reason", "resume"),
+    ] {
+        assert!(
+            auto_may_choose(Escalation, reason, choice),
+            "{reason} {choice}"
+        );
     }
 }

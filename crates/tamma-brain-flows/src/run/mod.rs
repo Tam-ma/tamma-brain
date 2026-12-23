@@ -691,9 +691,17 @@ mod answered_by_tests {
         for c in ["retry", "resume"] {
             assert_eq!(answered_by(&blocked, c), "auto", "{c}");
         }
-        assert_eq!(
-            answered_by(&wait(Escalation, "done_checks_failed"), "repair"),
-            "auto"
-        );
+        // An answer that resets or goes past a spent limit.
+        for (reason, c) in [
+            ("retries_exhausted", "retry"),
+            ("loop_budget_exhausted", "retry"),
+            ("done_checks_failed", "repair"),
+        ] {
+            assert_eq!(
+                answered_by(&wait(Escalation, reason), c),
+                "user",
+                "{reason}"
+            );
+        }
     }
 }
