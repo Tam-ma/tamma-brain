@@ -1074,12 +1074,12 @@ async fn one_variant(d: &mut Desktop<'_>, engine: u32) {
             );
         }
         let in_catalog = CODED.contains(&w) || ids.iter().any(|i| i == w);
-        let issue = if w == "desktop-issue-cycle" {
+        let first_issue = if w == "desktop-issue-cycle" {
             docs_task(&["fanout:2"])
         } else {
             issue()
         };
-        let start = d.start(w, w, issue, CONTEXT_FLOWS.contains(&w)).await;
+        let start = d.start(w, w, first_issue, CONTEXT_FLOWS.contains(&w)).await;
         if in_catalog && DESKTOP_ONLY_FILES.contains(&w) {
             eprintln!(
                 ">>> Desktop clients: {}: {w} (Desktop-only file flow) started without a run context: HTTP {} {}",

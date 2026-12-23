@@ -226,6 +226,7 @@ jobs:
       - name: Build the test binary
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p out
           bin="$(cargo test -p tamma-brain-server --test desktop_clients --no-run --message-format=json \
             | python3 -c 'import json, sys
@@ -233,6 +234,10 @@ jobs:
               m = json.loads(l)
               if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "desktop_clients":
                   print(m["executable"])')"
+          if [[ -z "$bin" || ! -x "$bin" ]]; then
+            echo "::error::Desktop clients (${{ matrix.gateway }}): cargo built no desktop_clients test binary"
+            exit 1
+          fi
           cp "$bin" "out/desktop_clients-${{ matrix.gateway }}"
       - uses: actions/upload-artifact@v4
         with:
