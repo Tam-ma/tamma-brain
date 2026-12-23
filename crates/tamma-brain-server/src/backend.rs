@@ -2446,9 +2446,13 @@ impl ElsaCellBackend {
     /// How a run the cell reports finished (`409 instance_finished` to a
     /// receipt) ended: its recorded ending, else what a resume reads from
     /// the cell. A finished instance never runs again, so that resume
-    /// changes nothing there: the bridge answers it with an ending it
-    /// replays (its timer's, the parked-run sweep's, a flow's marked one),
-    /// sealed here once as the cell's own, or `409 instance_finished`.
+    /// changes no state there (the bridge only resends the run's end
+    /// events): it answers with an ending it replays, or
+    /// `409 instance_finished`. Only an ending the cell made itself
+    /// (`is_own_ending`) is sealed here; any other replayed ending (a routed
+    /// flow's `not_delivered`, `undo_failed`, ...) may still race an answer
+    /// on its way, so with no record it stays `409 instance_finished`
+    /// (Tamma #856).
     async fn ended(
         &self,
         ctx: &AuthContext,
@@ -3353,9 +3357,16 @@ impl ElsaCellBackend {
                 ));
             }
             if claims.is_awaiting_human() {
-                return Err(CoreError::Conflict(
-                    "run is awaiting human response; supply wait_id and choice",
-                ));
+                // A run at a wait learns how it ended through its answer (a
+                // late answer gets the cell's replayed ending). A resume
+                // with the wait's token gets the run's recorded ending, if
+                // it has one, and is otherwise refused as before.
+                return match self.recorded_ending(&claims) {
+                    Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
+                        "run is awaiting human response; supply wait_id and choice",
+                    )),
+                    r => r,
+                };
             }
             // Never expire a suspended or interrupted run (e.g. while all
             // client agent accounts are waiting for usage limits to reset):
@@ -3444,12 +3455,17 @@ impl ElsaCellBackend {
             );
         // A resume carries no answer, so it never moves the run's chain on.
         // The bridge answers one with anything else only when the run has
-        // already moved without it. An ending it replays is the run's own:
-        // the cell's (its timer, the parked-run sweep) is sealed once, from
-        // the run's kept position; any other came from a receipt or an
-        // answer, which recorded it. Either way the resume gets the run's
-        // one record, never a proof built on its old token. A run still
-        // alive at another step moved on: ask again with the newest token.
+        // already moved without it. An ending the cell made itself (its
+        // timer, the parked-run sweep: `is_own_ending`) is sealed once, from
+        // the run's kept position. Any other replayed ending gets the run's
+        // recorded ending, never a proof built on this old token. That is
+        // usually the record a receipt or an answer claimed, but not always:
+        // a routed flow can also end on the cell's side (`not_delivered`
+        // from the sweep or a step's expiry, `undo_failed`, a timed-out wait
+        // routed to another ending) and nothing records that here. It is not
+        // sealed, since an answer may still be on its way, so it stays
+        // `409 instance_finished` (Tamma #856). A run still alive at another
+        // step moved on: ask again with the newest token.
         if req.resume_state.is_some() && !reemitted {
             if is_own_ending(&resp.decision) {
                 return self.own_ending(claims, resp, now_ms, false);
