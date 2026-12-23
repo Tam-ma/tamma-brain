@@ -166,6 +166,19 @@ fn auto_answers_to_a_blocked_stage_spend_its_retry_budget() {
             claims.pending_wait.as_ref().map(|w| w.wait_id.as_str()),
             Some(spent.wait_id.as_str())
         );
+        // And `auto` cannot answer that wait (#126's floor): its `retry`
+        // would reset the count. The run stays there, the count unchanged.
+        let mut req = respond_req(&run, Some(&spent.wait_id), Some("retry"));
+        req.answered_by = Some(AnsweredBy::Auto);
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 20).expect("open");
+        assert_eq!(
+            e.respond(claims, &req, NOW + 20).err(),
+            Some(CoreError::BadRequest(
+                tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER.into()
+            )),
+            "{choice}"
+        );
+        assert_eq!(retry_count(&e, &run), DRAFT_RETRIES, "{choice}");
     }
 }
 

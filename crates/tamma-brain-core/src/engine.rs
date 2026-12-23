@@ -389,6 +389,43 @@ pub fn choice_target(
     }
 }
 
+/// Whether an automatic answer (`answered_by: auto`) may pick `choice` at a
+/// Lite wait of `kind` raised for `reason_code`. An answer is judged by what
+/// it does, and `auto` may not do any of these:
+///
+/// - **end the run**: `abort`, at any wait;
+/// - **approve or decline an action**: any answer to an action approval
+///   (`approve` runs it, `deny` declines it, and its only other choice is
+///   `abort`);
+/// - **decline the delivery**: `use_fallback`, which takes the `on_denied`
+///   route;
+/// - **sign off a change no review approved**: `approve` at a
+///   `review_approval_unknown` wait;
+/// - **reset or go past a spent limit**: `retry` at `retries_exhausted`
+///   (resets the retry count), `retry` at `loop_budget_exhausted` (lowers the
+///   loop count), `repair` at `done_checks_failed` and `reverify` at
+///   `change_unverified` (each a round past `max_loops`).
+///
+/// Everything else stays automatic: `request_changes`, a question's answers,
+/// and `retry` and `resume` at a wait not raised because a limit is spent
+/// (`blocked`, `review_approval_unknown`, the default escalation). The engine
+/// refuses the others with `approval_requires_user`; a runner that plays the
+/// person answers those as `user`.
+pub fn auto_may_choose(kind: HumanWaitKind, reason_code: &str, choice: &str) -> bool {
+    let ends_run = choice == "abort";
+    let answers_approval = kind == HumanWaitKind::ActionApproval;
+    let declines_delivery = choice == USE_FALLBACK;
+    let signs_off_review = reason_code == "review_approval_unknown" && choice == "approve";
+    let passes_a_spent_limit = matches!(
+        (reason_code, choice),
+        ("retries_exhausted", "retry")
+            | ("loop_budget_exhausted", "retry")
+            | (DONE_CHECKS_FAILED, "repair")
+            | (CHANGE_UNVERIFIED, REVERIFY)
+    );
+    !(ends_run || answers_approval || declines_delivery || signs_off_review || passes_a_spent_limit)
+}
+
 /// What answering a pack wait with `choice` does to the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitAnswer {
@@ -1028,14 +1065,12 @@ impl Engine {
                 return Err(bad("choice is not an option of this wait"));
             }
             let answer = classify_answer(&wf, claims.stage_idx, &pw, choice);
-            // An approval is the person's: `auto` may decline it or answer any
-            // other wait, never approve one (as the cells do for older flows).
+            // A safety floor for every run and pack: `auto` may not approve,
+            // decline, fall back or end a run, nor grant the extra round
+            // `reverify` gives. Those are the person's ([`auto_may_choose`]).
             // If Lite ever serves desktop-coding or desktop-debug, it must honour `orchestrator: true` per option, as the cells do: the Orchestrator answers their approvals with `auto`.
-            // Nor may it send an unverified change round again: each round
-            // past the run's budget is the person's to give.
-            let auto_reverify = pw.reason_code == CHANGE_UNVERIFIED && choice == REVERIFY;
-            if (answer == WaitAnswer::RunAction || auto_reverify)
-                && req.answered_by == Some(AnsweredBy::Auto)
+            if req.answered_by == Some(AnsweredBy::Auto)
+                && !auto_may_choose(pw.kind, &pw.reason_code, choice)
             {
                 return Err(bad(tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER));
             }

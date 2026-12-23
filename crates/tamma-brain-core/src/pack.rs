@@ -510,6 +510,29 @@ impl CompiledPack {
         out
     }
 
+    /// Every workflow a run of `workflow_id` can start as a child, at any
+    /// depth, through its stages' `spawn` entries: each once, in the order
+    /// first reached, without `workflow_id` itself. Children run from this
+    /// pack. A spawn cycle is walked once.
+    pub fn spawned_from(&self, workflow_id: &str) -> Vec<&str> {
+        let mut seen = HashSet::from([workflow_id]);
+        let mut todo = std::collections::VecDeque::from([workflow_id]);
+        let mut out = Vec::new();
+        while let Some(id) = todo.pop_front() {
+            let Some(wf) = self.workflows.get(id) else {
+                continue;
+            };
+            for sp in wf.stages.iter().flat_map(|st| &st.spawn) {
+                let child = sp.workflow_id.as_str();
+                if seen.insert(child) {
+                    out.push(child);
+                    todo.push_back(child);
+                }
+            }
+        }
+        out
+    }
+
     /// Every stage a run of `workflow_id` can reach: its own and those of
     /// every child it can spawn.
     pub fn stages_from(&self, workflow_id: &str) -> Vec<&CompiledStage> {
@@ -1741,6 +1764,38 @@ mod tests {
         assert!(mutate(|v| v["workflows"][0]["stages"][0]["exact_calls"] =
             serde_json::json!([{"type": "provider_turn", "role": "planner", "tier": "fast", "allowed_tools": ["read_file"]}]))
         .is_ok());
+    }
+
+    /// Every child a run can spawn, at any depth, once each, never the
+    /// workflow itself; a recursive spawn is walked once.
+    #[test]
+    fn spawned_from_walks_the_whole_tree() {
+        let p = mutate(|_| {}).expect("pack");
+        assert_eq!(p.spawned_from("sample-fanout"), ["sample-part"]);
+        assert!(p.spawned_from("sample-part").is_empty());
+        assert!(p.spawned_from("sample-main").is_empty());
+        // `sample-nested` spawns itself.
+        assert!(p.spawned_from("sample-nested").is_empty());
+        assert!(p.spawned_from("ghost").is_empty());
+        // A grandchild: a flow whose fan-out spawns `sample-fanout`.
+        let p = mutate(|v| {
+            let wfs = v["workflows"].as_array_mut().expect("arr");
+            let mut top = wfs
+                .iter()
+                .find(|w| w["workflow_id"] == "sample-fanout")
+                .expect("wf")
+                .clone();
+            top["workflow_id"] = "sample-top".into();
+            for sp in top["stages"][1]["spawn"].as_array_mut().expect("spawn") {
+                sp["workflow_id"] = "sample-fanout".into();
+            }
+            wfs.push(top);
+        })
+        .expect("pack");
+        assert_eq!(
+            p.spawned_from("sample-top"),
+            ["sample-fanout", "sample-part"]
+        );
     }
 
     /// Mutate the 1.0.0 pack (it still carries the fan-out and recursion flows).

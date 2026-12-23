@@ -141,13 +141,18 @@ and takes only `cancel` and `abort`.
 
 `waits` answers the questions a stage asks the person: an option's id, or
 `cancel`. Without an entry the runner picks the option that goes on.
-It answers an action approval as the person (`answered_by: user`), since Lite
-refuses an `auto` approval, and every other wait with `answered_by: auto`. Its
-automatic `retry` and `resume` spend the stage's retry budget, so a stage that
-blocks again and again reaches a `retries_exhausted` wait (or, on a later
-failure, the stage's `on_exhausted` fallback). A
-replay answers the same way, so a recording made before this answered its
-approvals with `auto` and replays them with `user`. The replay leaves
+It answers as the person (`answered_by: user`) where Lite refuses `auto`: an
+action approval (either way), an `abort`, a `use_fallback`, a review escalation's
+`approve`, and an answer past a spent limit (`retry` on `retries_exhausted`
+or `loop_budget_exhausted`, `repair` on `done_checks_failed`, `reverify`); it
+answers every
+other choice with `answered_by: auto`. Its automatic `retry` and `resume`
+spend the stage's retry budget, so a stage that blocks again and again reaches
+a `retries_exhausted` wait, which the runner answers as the person
+(`answered_by: user`), or, on a later failure, the stage's `on_exhausted`
+fallback. A replay answers the same way, so a
+recording made before this answered those with `auto` and replays them with
+`user`. The replay leaves
 `answered_by` out of the events it compares (only where the run went counts),
 so such a recording still replays without a difference.
 
