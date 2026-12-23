@@ -251,8 +251,45 @@ fn release_publish_is_negotiable_in_the_header_and_the_body() {
     );
 }
 
+/// Tamma engine 17: Desktop declares `read_only_steps` in the header too,
+/// after the older ones. The token is within the capability bounds, and in
+/// the body it passes as any other.
+#[test]
+fn read_only_steps_is_negotiable_in_the_header_and_the_body() {
+    use tamma_brain_protocol::{
+        check_capabilities, limits, CAPABILITY_READ_ONLY_STEPS, CAPABILITY_RELEASE_PUBLISH,
+    };
+    assert_eq!(CAPABILITY_READ_ONLY_STEPS, "read_only_steps");
+    assert!(CAPABILITY_READ_ONLY_STEPS.chars().count() <= limits::MAX_CAPABILITY_CHARS);
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["read_only_steps, release_publish"]).expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_RELEASE_PUBLISH.to_string(),
+            CAPABILITY_READ_ONLY_STEPS.to_string(),
+        ])
+    );
+    assert!(client_declares(
+        req.capabilities.as_deref(),
+        CAPABILITY_READ_ONLY_STEPS
+    ));
+    // In the body, kept as sent.
+    let req = request(Some(vec!["read_only_steps".into()]));
+    check_capabilities(&req).expect("body");
+    let mut merged = req.clone();
+    merge_header_capabilities_all(&mut merged, ["read_only_steps"]).expect("merge");
+    assert_eq!(
+        merged.capabilities,
+        Some(vec!["read_only_steps".to_string()])
+    );
+}
+
 /// Desktop's full set: every header capability (engine 16's
-/// `release_publish` included) and the body-only `acceptance` and
+/// `release_publish`, engine 17's `read_only_steps` and engine 18's
+/// `pr_delivery` and `preview_teardown`, and engine 19's `local_flows`
+/// included) and the
+/// body-only `acceptance` and
 /// `file_issue`. Sent in the body and the header at once, it stays within
 /// `MAX_CAPABILITIES` and the header's byte bound, each token at most
 /// `MAX_CAPABILITY_CHARS`.
@@ -264,11 +301,12 @@ fn desktops_full_capability_set_fits_max_capabilities() {
     // "Desktop's full capability set" in docs/DESKTOP-CLIENT.md. Per-engine
     // capabilities are described in docs/CELL-ARCHITECTURE.md.
     const HEADER: &str = "optional_max_turns, reads_stages, for_each, calls_and_fill, seats, \
-        for_each_flows, stage_prompts, data_calls, release_publish";
+        for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, \
+        pr_delivery, preview_teardown, local_flows";
     const BODY_ONLY: [&str; 2] = ["acceptance", "file_issue"];
     let header: Vec<&str> = HEADER.split(',').map(str::trim).collect();
     let total = header.len() + BODY_ONLY.len();
-    assert_eq!(total, 11);
+    assert_eq!(total, 15);
     assert!(
         total <= limits::MAX_CAPABILITIES,
         "{total} > {}",
@@ -303,6 +341,334 @@ fn desktops_full_capability_set_fits_max_capabilities() {
     let mut merged = req.clone();
     merge_header_capabilities_all(&mut merged, [HEADER]).expect("merge");
     assert_eq!(merged.capabilities, Some(all));
+}
+
+/// The gateway forwards to a cell only the capabilities it knows: the
+/// header ones, `acceptance`, `file_issue` and `full_v3`. Any other token,
+/// from the body or the header, is left out, so a newer client is treated
+/// as if it had not declared it, and a cell newer than the gateway never
+/// starts a flow whose fields the gateway would drop. Kept in the client's
+/// order, once each; an empty list stays an empty list.
+#[test]
+fn only_known_capabilities_are_forwarded() {
+    use tamma_brain_protocol::{known_capabilities, KNOWN_CAPABILITIES};
+    for c in [
+        "optional_max_turns",
+        "reads_stages",
+        "for_each",
+        "calls_and_fill",
+        "seats",
+        "for_each_flows",
+        "stage_prompts",
+        "data_calls",
+        "release_publish",
+        "read_only_steps",
+        "pr_delivery",
+        "preview_teardown",
+        "local_flows",
+        "acceptance",
+        "file_issue",
+        "full_v3",
+    ] {
+        assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
+    }
+    assert_eq!(KNOWN_CAPABILITIES.len(), 16);
+    let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert_eq!(known_capabilities(None), None);
+    assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
+    assert_eq!(
+        known_capabilities(Some(&caps(&[
+            "sample_future_capability",
+            "acceptance",
+            "Acceptance",
+            " seats",
+            "read_only_steps",
+            "acceptance",
+        ]))),
+        Some(caps(&["acceptance", "read_only_steps"]))
+    );
+    assert_eq!(
+        known_capabilities(Some(&caps(&["sample_future_capability"]))),
+        Some(vec![])
+    );
+}
+
+/// One table, step feature → capability. Engine 17: `read_only: true`
+/// needs `read_only_steps`. A step needs every capability any of its
+/// features needs; a step with none needs none.
+#[test]
+fn a_step_needs_the_capabilities_its_features_name() {
+    use tamma_brain_protocol::{
+        step_capabilities, step_lacks, ExactCall, ModelTier, Role, StepExtras, StepFeature,
+        StepLack, STEP_CAPABILITY_RULES, STEP_PARAM_KEYED_ACTIONS,
+    };
+    assert_eq!(STEP_PARAM_KEYED_ACTIONS, &[("local_flow.run", "flow")]);
+    assert_eq!(
+        STEP_CAPABILITY_RULES,
+        &[
+            (StepFeature::ReadOnly, "read_only_steps"),
+            (StepFeature::GitAction("merge_pull_request"), "pr_delivery"),
+            (
+                StepFeature::TrackerAction("forge.pr.checks.wait"),
+                "pr_delivery"
+            ),
+            (
+                StepFeature::TrackerAction("preview.teardown"),
+                "preview_teardown"
+            ),
+            (
+                StepFeature::TrackerActionParam {
+                    action: "local_flow.run",
+                    param: "flow",
+                    value: "run.worktrees.prepare",
+                },
+                "local_flows"
+            ),
+        ]
+    );
+    let turn = ExactCall::ProviderTurn {
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read".into()],
+        max_turns: None,
+        timeout_ms: None,
+        skill: None,
+    };
+    let sample_git = ExactCall::GitAction {
+        action_key: "sample_action".into(),
+        base_ref: None,
+        allow_detached: None,
+    };
+    let plain = StepExtras::default();
+    let read_only = StepExtras {
+        read_only: Some(true),
+        ..StepExtras::default()
+    };
+    let calls = vec![turn, sample_git];
+    assert!(step_capabilities(&plain, &calls).is_empty());
+    assert_eq!(step_lacks(&plain, &calls, None), None);
+    assert_eq!(
+        step_capabilities(&read_only, &calls),
+        vec!["read_only_steps"]
+    );
+    assert_eq!(
+        step_lacks(&read_only, &calls, None),
+        Some(StepLack::Capability("read_only_steps"))
+    );
+    let some = vec!["seats".to_string()];
+    assert_eq!(
+        step_lacks(&read_only, &calls, Some(&some)),
+        Some(StepLack::Capability("read_only_steps"))
+    );
+    let has = vec!["seats".to_string(), "read_only_steps".to_string()];
+    assert_eq!(step_lacks(&read_only, &calls, Some(&has)), None);
+    // Matching by call: a git_action by its action_key, a tracker_action by
+    // its action, exactly.
+    let git = StepFeature::GitAction("sample_action");
+    assert!(git.in_step(&plain, &calls));
+    assert!(!StepFeature::GitAction("sample").in_step(&plain, &calls));
+    let tracker = ExactCall::TrackerAction {
+        action: "sample.tracker.action".into(),
+        params: None,
+    };
+    assert!(StepFeature::TrackerAction("sample.tracker.action")
+        .in_step(&plain, std::slice::from_ref(&tracker)));
+    assert!(!StepFeature::TrackerAction("sample_action").in_step(&plain, &[tracker]));
+}
+
+/// Tamma engine 18: `pr_delivery` and `preview_teardown` are negotiable in
+/// the header, after the older ones, and within the capability bounds.
+/// A step needs `pr_delivery` for `merge_pull_request` or
+/// `forge.pr.checks.wait`, `preview_teardown` for `preview.teardown`, and
+/// every one any of its calls needs.
+#[test]
+fn engine_18_capabilities_are_negotiable_and_each_call_needs_its_own() {
+    use tamma_brain_protocol::{
+        limits, step_capabilities, ExactCall, StepExtras, CAPABILITY_PREVIEW_TEARDOWN,
+        CAPABILITY_PR_DELIVERY, CAPABILITY_READ_ONLY_STEPS,
+    };
+    assert_eq!(CAPABILITY_PR_DELIVERY, "pr_delivery");
+    assert_eq!(CAPABILITY_PREVIEW_TEARDOWN, "preview_teardown");
+    for c in [CAPABILITY_PR_DELIVERY, CAPABILITY_PREVIEW_TEARDOWN] {
+        assert!(c.chars().count() <= limits::MAX_CAPABILITY_CHARS);
+    }
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["preview_teardown, pr_delivery, read_only_steps"])
+        .expect("merge");
+    assert_eq!(
+        req.capabilities,
+        Some(vec![
+            CAPABILITY_READ_ONLY_STEPS.to_string(),
+            CAPABILITY_PR_DELIVERY.to_string(),
+            CAPABILITY_PREVIEW_TEARDOWN.to_string(),
+        ])
+    );
+    let merge = ExactCall::GitAction {
+        action_key: "merge_pull_request".into(),
+        base_ref: None,
+        allow_detached: None,
+    };
+    let tracker = |action: &str| ExactCall::TrackerAction {
+        action: action.into(),
+        params: None,
+    };
+    let none = StepExtras::default();
+    assert_eq!(
+        step_capabilities(&none, std::slice::from_ref(&merge)),
+        vec!["pr_delivery"]
+    );
+    assert_eq!(
+        step_capabilities(&none, &[tracker("forge.pr.checks.wait")]),
+        vec!["pr_delivery"]
+    );
+    assert_eq!(
+        step_capabilities(&none, &[tracker("preview.teardown")]),
+        vec!["preview_teardown"]
+    );
+    // Every call's, once each.
+    let read_only = StepExtras {
+        read_only: Some(true),
+        ..StepExtras::default()
+    };
+    assert_eq!(
+        step_capabilities(
+            &read_only,
+            &[
+                tracker("preview.teardown"),
+                merge,
+                tracker("forge.pr.checks.wait"),
+            ]
+        ),
+        vec!["read_only_steps", "pr_delivery", "preview_teardown"]
+    );
+    // Other action names need nothing.
+    assert!(step_capabilities(&none, &[tracker("git.release.publish")]).is_empty());
+}
+
+/// A param-keyed rule, on a made-up table: a `tracker_action` whose
+/// capability depends on one param's text. A value a row names needs that
+/// row's capability; a value no row names, a missing param or one that is
+/// not a text is held back whatever the client declares. Other actions are
+/// not keyed.
+#[test]
+fn a_param_keyed_rule_holds_back_unknown_values() {
+    use tamma_brain_protocol::{step_lacks_in, ExactCall, StepExtras, StepFeature, StepLack};
+    const RULES: &[(StepFeature, &str)] = &[
+        (
+            StepFeature::TrackerActionParam {
+                action: "sample.flow.run",
+                param: "flow",
+                value: "sample.flow.one",
+            },
+            "sample_one",
+        ),
+        (
+            StepFeature::TrackerActionParam {
+                action: "sample.flow.run",
+                param: "flow",
+                value: "sample.flow.two",
+            },
+            "sample_two",
+        ),
+    ];
+    const KEYED: &[(&str, &str)] = &[("sample.flow.run", "flow")];
+    let call = |params: Option<serde_json::Value>| ExactCall::TrackerAction {
+        action: "sample.flow.run".into(),
+        params: params.map(|p| serde_json::from_value(p).expect("params")),
+    };
+    let none = StepExtras::default();
+    let all: Vec<String> = vec!["sample_one".into(), "sample_two".into()];
+    let one: Vec<String> = vec!["sample_one".into()];
+    let lacks = |calls: &[ExactCall], declared: &[String]| {
+        step_lacks_in(RULES, KEYED, &none, calls, Some(declared))
+    };
+    let flow_one = call(Some(serde_json::json!({"flow": "sample.flow.one"})));
+    let flow_two = call(Some(serde_json::json!({"flow": "sample.flow.two"})));
+    assert_eq!(lacks(std::slice::from_ref(&flow_one), &one), None);
+    assert_eq!(
+        lacks(std::slice::from_ref(&flow_one), &[]),
+        Some(StepLack::Capability("sample_one"))
+    );
+    assert_eq!(
+        lacks(&[flow_one.clone(), flow_two.clone()], &one),
+        Some(StepLack::Capability("sample_two"))
+    );
+    assert_eq!(lacks(&[flow_one, flow_two], &all), None);
+    let unknown = Some(StepLack::UnknownParam {
+        action: "sample.flow.run",
+    });
+    for params in [
+        Some(serde_json::json!({"flow": "sample.flow.later"})),
+        Some(serde_json::json!({"flow": 3})),
+        Some(serde_json::json!({"flow": {"fill": "{a.b}"}})),
+        Some(serde_json::json!({"other": "sample.flow.one"})),
+        None,
+    ] {
+        assert_eq!(lacks(&[call(params.clone())], &all), unknown, "{params:?}");
+    }
+    // Another action is not keyed.
+    let other = ExactCall::TrackerAction {
+        action: "sample.other".into(),
+        params: None,
+    };
+    assert_eq!(lacks(&[other], &[]), None);
+}
+
+/// Tamma engine 19: `local_flows` is negotiable in the header. A
+/// `local_flow.run` call needs the capability of its `params.flow`
+/// (`run.worktrees.prepare`: `local_flows`); a flow the gateway does not
+/// know, a missing `flow` or one that is not a text is held back whatever
+/// the client declares.
+#[test]
+fn engine_19_local_flow_run_needs_the_capability_of_its_flow() {
+    use tamma_brain_protocol::{
+        step_lacks, ExactCall, StepExtras, StepLack, CAPABILITY_LOCAL_FLOWS, KNOWN_CAPABILITIES,
+    };
+    assert_eq!(CAPABILITY_LOCAL_FLOWS, "local_flows");
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["local_flows"]).expect("merge");
+    assert_eq!(req.capabilities, Some(vec!["local_flows".to_string()]));
+    let call = |params: Option<serde_json::Value>| ExactCall::TrackerAction {
+        action: "local_flow.run".into(),
+        params: params.map(|p| serde_json::from_value(p).expect("params")),
+    };
+    let none = StepExtras::default();
+    let every: Vec<String> = KNOWN_CAPABILITIES.iter().map(|c| c.to_string()).collect();
+    let prepare = call(Some(serde_json::json!({
+        "flow": "run.worktrees.prepare",
+        "repository": {"fill": "{sample.repository}"}
+    })));
+    assert_eq!(
+        step_lacks(&none, std::slice::from_ref(&prepare), Some(&every)),
+        None
+    );
+    assert_eq!(
+        step_lacks(
+            &none,
+            std::slice::from_ref(&prepare),
+            Some(&["pr_delivery".to_string()])
+        ),
+        Some(StepLack::Capability("local_flows"))
+    );
+    assert_eq!(
+        step_lacks(&none, &[prepare], None),
+        Some(StepLack::Capability("local_flows"))
+    );
+    for params in [
+        Some(serde_json::json!({"flow": "sample.flow.later"})),
+        Some(serde_json::json!({"flow": 7})),
+        Some(serde_json::json!({"flow": {"fill": "{sample.flow}"}})),
+        Some(serde_json::json!({"repository": {"fill": "{sample.repository}"}})),
+        None,
+    ] {
+        assert_eq!(
+            step_lacks(&none, &[call(params.clone())], Some(&every)),
+            Some(StepLack::UnknownParam {
+                action: "local_flow.run"
+            }),
+            "{params:?}"
+        );
+    }
 }
 
 /// `n` made-up names of `MAX_CAPABILITY_CHARS` characters each, distinct.

@@ -546,6 +546,16 @@ fn negotiate(headers: &HeaderMap, req: &mut StartRunRequest) -> Result<(), ApiEr
             .into());
         }
     }
+    merge_capability_headers(headers, req)
+}
+
+/// Every `x-tamma-client-capabilities` header into `req.capabilities`
+/// ([`tamma_brain_protocol::merge_header_capabilities_all`]: known tokens
+/// only, in a fixed order, within the bounds).
+fn merge_capability_headers(
+    headers: &HeaderMap,
+    req: &mut StartRunRequest,
+) -> Result<(), ApiError> {
     let mut cap_hdrs = Vec::new();
     for v in headers.get_all(CLIENT_CAPABILITIES_HEADER) {
         if cap_hdrs.len() >= tamma_brain_protocol::limits::MAX_CAPABILITIES {
@@ -559,6 +569,65 @@ fn negotiate(headers: &HeaderMap, req: &mut StartRunRequest) -> Result<(), ApiEr
     tamma_brain_protocol::merge_header_capabilities_all(req, cap_hdrs)
         .map_err(|m| CoreError::BadRequest(m.into()))?;
     Ok(())
+}
+
+/// The capabilities the client declares on this request, from its
+/// `x-tamma-client-capabilities` headers alone (next-step and respond have
+/// no `capabilities` field), read as a start reads them.
+fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
+    let mut probe = StartRunRequest {
+        workflow_id: String::new(),
+        issue: tamma_brain_protocol::IssueContext {
+            title: String::new(),
+            summary: String::new(),
+            labels: Vec::new(),
+            language: None,
+        },
+        client_request_id: None,
+        protocol_version: None,
+        run_context: None,
+        capabilities: None,
+        inputs: None,
+    };
+    merge_capability_headers(headers, &mut probe)?;
+    Ok(probe.capabilities.unwrap_or_default())
+}
+
+/// A next-step or respond answer, for the client on this request: held
+/// back with [`CoreError::StepNeedsClientUpdate`] (`422
+/// PROTOCOL.UPDATE_REQUIRED`, `step_needs_client_update: …`) when
+/// a step in it needs a capability the client did not declare
+/// ([`tamma_brain_protocol::STEP_CAPABILITY_RULES`]): the step itself, or a
+/// child's first step in a spawn. The cell checks capabilities only at
+/// start, and another client of the seat may carry the run on.
+///
+/// Called on the answer as stored, after it is stored, and on every
+/// replay of it: the run's position and the answer are kept, so the same
+/// request from a client that declares the capability gets the same bytes.
+///
+/// Bytes that do not read back as a [`NextStepResponse`] are never sent
+/// unchecked: `500`, as for any answer the gateway cannot read back.
+fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Response, ApiError> {
+    let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
+        .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
+    {
+        let lacks = |d: &tamma_brain_protocol::StepDirective| {
+            tamma_brain_protocol::step_lacks(&d.extras, &d.exact_calls, Some(declared))
+        };
+        let lacking = match &resp.decision {
+            Decision::Execute(d) => lacks(d),
+            Decision::SpawnSubWorkflows(s) => s.children.iter().find_map(|c| lacks(&c.directive)),
+            _ => None,
+        };
+        if let Some(lack) = lacking {
+            return Err(CoreError::StepNeedsClientUpdate(match lack {
+                tamma_brain_protocol::StepLack::Capability(c) => Some(c),
+                tamma_brain_protocol::StepLack::UnknownParam { .. } => None,
+            })
+            .into());
+        }
+    }
+    Ok(json_bytes(body, replay))
 }
 
 /// `GET /v1/workflows/catalog`: the workflows a start from this client could
@@ -820,9 +889,11 @@ fn child_position(st: &AppState, is_cell: bool, advanced: &Advanced, answered: u
 async fn next_step(
     State(st): State<AppState>,
     Authed(ctx): Authed,
+    headers: HeaderMap,
     WireJson(req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
+    let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     // The seal and the seat binding are checked before anything is read;
     // the token's expiry only after the cache. The cache is keyed on the
@@ -843,6 +914,7 @@ async fn next_step(
         }
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
+    tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -852,7 +924,7 @@ async fn next_step(
     let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
-        return Ok(json_bytes(body, true));
+        return deliver(body, true, &declared);
     }
     if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(&claims, now) {
         // A receipt for a run that has ended gets its ending, whatever
@@ -909,7 +981,7 @@ async fn next_step(
         .store_at(key, fp, body.clone(), position.as_write(), now)
     {
         IdemOutcome::Miss => {}
-        IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+        IdemOutcome::Hit(existing) => return deliver(existing, true, &declared),
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(
@@ -938,15 +1010,17 @@ async fn next_step(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    Ok(json_bytes(body, false))
+    deliver(body, false, &declared)
 }
 
 async fn respond(
     State(st): State<AppState>,
     Authed(ctx): Authed,
+    headers: HeaderMap,
     WireJson(req): WireJson<RespondRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
+    let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
     if let Some(cid) = &req.client_request_id {
@@ -968,6 +1042,9 @@ async fn respond(
         }
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
+    // Answers and resumes alike: nothing is looked up, stored or asked of
+    // the cell for a request without a capability the run keeps.
+    tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let mut cid_conflict = false;
     // A resume (only `resume_state`) is a read: it changes nothing, so it
     // is never cached under its request id, and every resume is answered
@@ -1001,7 +1078,7 @@ async fn respond(
                     // The answer as it was, child tokens included: the
                     // client keeps any newer tokens it has since.
                     st.metrics.idempotent_replay();
-                    return Ok(json_bytes(body, true));
+                    return deliver(body, true, &declared);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
@@ -1023,7 +1100,7 @@ async fn respond(
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
-            return Ok(json_bytes(body, true));
+            return deliver(body, true, &declared);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
@@ -1098,7 +1175,7 @@ async fn respond(
                 .store_at(key, fp, body.clone(), position.as_write(), now)
             {
                 IdemOutcome::Miss => {}
-                IdemOutcome::Hit(existing) => return Ok(json_bytes(existing, true)),
+                IdemOutcome::Hit(existing) => return deliver(existing, true, &declared),
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
@@ -1115,7 +1192,7 @@ async fn respond(
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
                     st.metrics.idempotent_replay();
-                    return Ok(json_bytes(stored, true));
+                    return deliver(stored, true, &declared);
                 }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
@@ -1147,7 +1224,7 @@ async fn respond(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    Ok(json_bytes(body, false))
+    deliver(body, false, &declared)
 }
 
 async fn run_events(

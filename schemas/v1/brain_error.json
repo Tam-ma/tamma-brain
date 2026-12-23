@@ -14,6 +14,13 @@
     "message": {
       "type": "string"
     },
+    "missing_capability": {
+      "description": "Set with a `step_needs_client_update:` refusal: the capability this request lacks. Left out when no capability names the step (a `local_flow.run` with a `flow` no rule names).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "needs_gateway": {
       "description": "Set with `WORKFLOW.NEEDS_GATEWAY`: the gateway needed, `>=X.Y.Z`.",
       "type": [

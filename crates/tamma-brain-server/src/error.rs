@@ -9,23 +9,25 @@ use axum::{
 use tamma_brain_core::CoreError;
 use tamma_brain_protocol::{BrainError, ErrorCode};
 
+/// The body is boxed: a `Result<_, ApiError>` stays small.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
-    pub body: BrainError,
+    pub body: Box<BrainError>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             status,
-            body: BrainError {
+            body: Box::new(BrainError {
                 code,
                 message: message.into(),
                 retry_after_ms: None,
                 request_id: None,
                 needs_gateway: None,
-            },
+                missing_capability: None,
+            }),
         }
     }
 
@@ -52,7 +54,7 @@ impl From<CoreError> for ApiError {
         Self {
             status: StatusCode::from_u16(e.http_status())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            body: e.to_wire(None),
+            body: Box::new(e.to_wire(None)),
         }
     }
 }
@@ -78,7 +80,7 @@ impl From<JsonRejection> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let retry = self.body.retry_after_ms;
-        let mut resp = (self.status, Json(self.body)).into_response();
+        let mut resp = (self.status, Json(*self.body)).into_response();
         if let Some(ms) = retry {
             let secs = ms.div_ceil(1000).max(1);
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {

@@ -71,6 +71,14 @@ pub enum CoreError {
     /// `seats`, Tamma #805). The message starts with the cell's code.
     #[error("client_update_required: this workflow needs a newer client; update the client")]
     CellClientUpdateRequired,
+    /// A step of a run already going needs a capability the client did not
+    /// declare on this request (Tamma engine 17-19's `read_only`,
+    /// `pr_delivery`, `preview_teardown`, `local_flows`), or a value the
+    /// gateway does not know (`None`). The code is the start refusal's,
+    /// which every Tamma Desktop reads; the message is its own and names
+    /// the capability. HTTP 422.
+    #[error("{}", step_update_message(*.0))]
+    StepNeedsClientUpdate(Option<&'static str>),
     #[error("workflow cell unavailable")]
     CellUnavailable { retry_after_ms: u64 },
     /// The gateway's shared store could not say what an answer needs (a
@@ -87,6 +95,17 @@ pub enum CoreError {
     Pack(String),
     #[error("internal error")]
     Internal(String),
+}
+
+/// [`CoreError::StepNeedsClientUpdate`]'s message.
+fn step_update_message(capability: Option<&str>) -> String {
+    match capability {
+        Some(c) => format!(
+            "step_needs_client_update: this step needs a Tamma Desktop that declares {c}; update Tamma Desktop"
+        ),
+        None => "step_needs_client_update: this step needs a newer Tamma Desktop; update Tamma Desktop"
+            .to_string(),
+    }
 }
 
 /// Retry hint while a run waits for a gateway upgrade.
@@ -132,7 +151,9 @@ impl CoreError {
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
             CoreError::UnsupportedInPool => ErrorCode::CellUnsupportedInPool,
-            CoreError::CellClientUpdateRequired => ErrorCode::ProtocolUpdateRequired,
+            CoreError::CellClientUpdateRequired | CoreError::StepNeedsClientUpdate(_) => {
+                ErrorCode::ProtocolUpdateRequired
+            }
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
             CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
             CoreError::StoreUnavailable { .. } => ErrorCode::Unavailable,
@@ -163,7 +184,9 @@ impl CoreError {
             | CoreError::Conflict(_)
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
-            CoreError::UnsupportedInPool | CoreError::CellClientUpdateRequired => 422,
+            CoreError::UnsupportedInPool
+            | CoreError::CellClientUpdateRequired
+            | CoreError::StepNeedsClientUpdate(_) => 422,
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => 502,
             CoreError::CellUnavailable { .. }
@@ -196,6 +219,51 @@ impl CoreError {
                 CoreError::NeedsGateway { gateway, .. } => Some(gateway.clone()),
                 _ => None,
             },
+            missing_capability: match self {
+                CoreError::StepNeedsClientUpdate(c) => c.map(str::to_string),
+                _ => None,
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod step_refusal_tests {
+    use super::*;
+
+    /// Tamma Desktop matches the step refusal on its code and on this exact
+    /// message prefix; the capability it lacks is `missing_capability`.
+    #[test]
+    fn a_step_refusal_is_pinned() {
+        const PREFIX: &str = "step_needs_client_update: ";
+        let e = CoreError::StepNeedsClientUpdate(Some("read_only_steps"));
+        assert_eq!(e.http_status(), 422);
+        let wire = serde_json::to_value(e.to_wire(None)).expect("json");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "code": "PROTOCOL.UPDATE_REQUIRED",
+                "message": "step_needs_client_update: this step needs a Tamma Desktop that declares read_only_steps; update Tamma Desktop",
+                "missing_capability": "read_only_steps",
+            })
+        );
+        assert!(wire["message"].as_str().expect("text").starts_with(PREFIX));
+
+        let e = CoreError::StepNeedsClientUpdate(None);
+        let wire = serde_json::to_value(e.to_wire(None)).expect("json");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "code": "PROTOCOL.UPDATE_REQUIRED",
+                "message": "step_needs_client_update: this step needs a newer Tamma Desktop; update Tamma Desktop",
+            })
+        );
+
+        // The start refusal keeps its own message, and names no capability.
+        let start =
+            serde_json::to_value(CoreError::CellClientUpdateRequired.to_wire(None)).expect("json");
+        assert_eq!(start["code"], "PROTOCOL.UPDATE_REQUIRED");
+        assert!(!start["message"].as_str().expect("text").starts_with(PREFIX));
+        assert!(start.get("missing_capability").is_none());
     }
 }
