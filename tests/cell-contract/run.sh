@@ -117,11 +117,17 @@ fi
 if grep -q 'ReleasePublish = "release_publish"' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellDtos.cs"; then
   export CELL_CONTRACT_RELEASE_PUBLISH=1
 fi
+# Cells that say in /workflows/active what each unfinished child of every fan-out is
+# doing (Tamma #846), not only of a sub_flow: real_cell_contract expects child_states
+# on the store's made-up desktop-issue-cycle at its fan-out. Older cells send none there.
+if grep -q '^ *ChildStates = childStates,$' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"; then
+  export CELL_CONTRACT_FAN_OUT_STATES=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
-# REQUIRE_RELEASE_PUBLISH=1) fails here when the source check above misses one,
-# instead of skipping its cases or checking the older catalog.
-for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH; do
+# REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1) fails here when the source
+# check above misses one, instead of skipping its cases or checking the older catalog.
+for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -131,6 +137,7 @@ done
 echo ">>> Pools from the flow files: ${CELL_CONTRACT_FILE_POOLS:-0} (required: ${REQUIRE_FILE_POOLS:-0}); data call case: ${CELL_CONTRACT_DATA_CALLS:-0} (required: ${REQUIRE_DATA_CALLS:-0})"
 echo ">>> Orchestrator ask cases: ${CELL_CONTRACT_ORCHESTRATOR_ASKS:-0} (required: ${REQUIRE_ORCHESTRATOR_ASKS:-0}); later stage read case: ${CELL_CONTRACT_LATER_READS:-0} (required: ${REQUIRE_LATER_READS:-0})"
 echo ">>> Release publish cases: ${CELL_CONTRACT_RELEASE_PUBLISH:-0} (required: ${REQUIRE_RELEASE_PUBLISH:-0})"
+echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${REQUIRE_FAN_OUT_STATES:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

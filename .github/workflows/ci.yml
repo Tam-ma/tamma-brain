@@ -191,18 +191,18 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma f64987a (engine 16, #840: the call
-          # git.release.publish, a tracker_action on an earlier stage's list, which
-          # only a client that declares data_calls and release_publish may get).
-          # Built here with the test store build arg, so run.sh signs a flow store
-          # (flows and prompts) of its own per run.
-          - name: engine 16, f64987a
-            ref: f64987a1a7caf4869e767bd121d7fa59da1a6c38
-            # S1 upgrade check: from the cells in production (b36f4da, below).
-            upgrade_from: b36f4da7204d9fe06e3d124deed5f16f932c73d0
+          # The next cell: Tamma bb8d481 (engine 16, #846: /workflows/active says in
+          # child_states what each unfinished child of every stage that waits for
+          # children is doing, not only of a sub_flow). Built here with the test
+          # store build arg, so run.sh signs a flow store (flows and prompts) of its
+          # own per run.
+          - name: engine 16, bb8d481
+            ref: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            # S1 upgrade check: from the cells in production (f64987a, below).
+            upgrade_from: f64987a1a7caf4869e767bd121d7fa59da1a6c38
             # Rollback check: back to the cells in production on these databases,
             # then forward again (real_cell_rollback).
-            rollback_to: b36f4da7204d9fe06e3d124deed5f16f932c73d0
+            rollback_to: f64987a1a7caf4869e767bd121d7fa59da1a6c38
             # Runs paused on the production cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
@@ -214,20 +214,22 @@ jobs:
             orchestrator_asks: "1"
             later_reads: "1"
             release_publish: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-b36f4da (Tamma
-          # #827, #828, #831 and #832, engine 15). Built here from the same commit,
-          # with the test store build arg as above: production's image trusts
+            fan_out_states: "1"
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-f64987a on all
+          # four cells (Tamma #840, engine 16). Built here from the same commit, with
+          # the test store build arg as above: production's image trusts
           # production's flow store, this one the run's own.
-          - name: live sha-b36f4da
-            ref: b36f4da7204d9fe06e3d124deed5f16f932c73d0
-            # S1 upgrade check: from the cells before (sha-5444175), on whose
+          - name: live sha-f64987a
+            ref: f64987a1a7caf4869e767bd121d7fa59da1a6c38
+            # S1 upgrade check: from the cells before (sha-b36f4da), on whose
             # databases the production cells now run.
-            upgrade_from: 5444175a2b987f67a29ddb6c49bf8dad3ac76690
+            upgrade_from: b36f4da7204d9fe06e3d124deed5f16f932c73d0
             stage_prompts: "1"
             file_pools: "1"
             data_calls: "1"
             orchestrator_asks: "1"
             later_reads: "1"
+            release_publish: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -250,6 +252,7 @@ jobs:
           REQUIRE_ORCHESTRATOR_ASKS: ${{ matrix.cell.orchestrator_asks }}
           REQUIRE_LATER_READS: ${{ matrix.cell.later_reads }}
           REQUIRE_RELEASE_PUBLISH: ${{ matrix.cell.release_publish }}
+          REQUIRE_FAN_OUT_STATES: ${{ matrix.cell.fan_out_states }}
         run: tests/cell-contract/run.sh
 
   # The required check: passes only when every cell version above passed.
