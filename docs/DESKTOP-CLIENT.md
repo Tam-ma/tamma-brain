@@ -247,9 +247,9 @@ self_review → complete`. It runs as a child of `desktop-issue-cycle` for each 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
 so a client that sends none of them works as before.
 
-- **Start** may carry `capabilities`, a list of strings (at most 16, each at most 32
+- **Start** may carry `capabilities`, a list of strings (at most 64, each at most 32
   characters). `acceptance` means the client runs the `accept` stage itself.
-- **Desktop's full capability set** (11 of the 16): `optional_max_turns`, `reads_stages`,
+- **Desktop's full capability set** (11 of the 64): `optional_max_turns`, `reads_stages`,
   `for_each`, `calls_and_fill`, `seats`, `for_each_flows`, `stage_prompts`, `data_calls` and
   `release_publish`, which it may also send in `x-tamma-client-capabilities`, and the body-only
   `acceptance` and `file_issue`. Keep this list and the test

@@ -108,8 +108,10 @@ fn start_accepts_optional_capabilities() {
 #[test]
 fn capabilities_are_bounded() {
     let mk = |caps: Vec<String>| start(json!({ "capabilities": caps }));
-    check_capabilities(&mk(vec!["a".into(); MAX_CAPABILITIES])).expect("at the limit");
-    assert!(check_capabilities(&mk(vec!["a".into(); MAX_CAPABILITIES + 1])).is_err());
+    // Desktop sends 11 and adds more with each release (0.1.71 adds 4).
+    assert_eq!(MAX_CAPABILITIES, 64);
+    check_capabilities(&mk(vec!["a".into(); 64])).expect("at the limit");
+    assert!(check_capabilities(&mk(vec!["a".into(); 65])).is_err());
     check_capabilities(&mk(vec!["a".repeat(MAX_CAPABILITY_CHARS)])).expect("at the limit");
     assert!(check_capabilities(&mk(vec!["a".repeat(MAX_CAPABILITY_CHARS + 1)])).is_err());
 }

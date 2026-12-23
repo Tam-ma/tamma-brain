@@ -5,7 +5,9 @@ mod common;
 
 use common::*;
 use serde_json::json;
-use tamma_brain_protocol::{SeatTier, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH};
+use tamma_brain_protocol::{
+    limits::MAX_CAPABILITIES, SeatTier, LITE_REGISTER_DEVICE_PATH, LITE_START_PATH,
+};
 
 fn register_on_lite(s: &Seat<'_>) -> Resp {
     s.post(
@@ -215,8 +217,8 @@ fn lite_header_optional_max_turns_omits_limit_and_old_clients_must_update() {
         );
     }
 
-    // More than 16 known tokens, in one header or across repeated headers, still return 400.
-    let too_many_caps = vec!["optional_max_turns"; 17].join(",");
+    // More than `MAX_CAPABILITIES` known tokens, in one header or across repeated headers, still return 400.
+    let too_many_caps = vec!["optional_max_turns"; MAX_CAPABILITIES + 1].join(",");
     let mut over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     over.headers
         .push(("x-tamma-protocol-version".into(), "v2".into()));
@@ -226,7 +228,8 @@ fn lite_header_optional_max_turns_omits_limit_and_old_clients_must_update() {
     ));
     assert_eq!(to_resp(t.send(over)).status, 400);
 
-    let nine_valid = ["optional_max_turns"; 9].join(",");
+    // Each header alone is within the cap; together they are over it.
+    let nine_valid = vec!["optional_max_turns"; MAX_CAPABILITIES / 2 + 1].join(",");
     let mut rep_over = s.request_as_old_client(LITE_START_PATH, &plain_body);
     rep_over
         .headers
