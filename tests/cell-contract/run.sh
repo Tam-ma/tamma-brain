@@ -436,26 +436,46 @@ RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
 # tokens and the brief's watermark replaced; a tenant of its own), and the two must
 # be the same. Without both binaries (a local run) this branch's runs alone.
 desktop_clients() {
-  local gateway="$1" bin="$2"
-  echo ">>> Desktop clients: through the $gateway gateway"
+  local run="$1" bin="$2"
+  echo ">>> Desktop clients: run '$run'"
   chmod +x "$bin"
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    CELL_CONTRACT_TENANT="desktop-clients-$gateway" \
-    CELL_CONTRACT_TRANSCRIPT="$transcripts/$gateway.txt" \
+    CELL_CONTRACT_TENANT="desktop-clients-$run" \
+    CELL_CONTRACT_TRANSCRIPT="$transcripts/$run.txt" \
     "$bin" real_cell_desktop_clients --ignored --exact --nocapture
+}
+# The lines two transcripts differ on, per variant (the first field of a line).
+differing_per_variant() {
+  diff "$1" "$2" | sed -n 's/^[<>] \([^|]*\) |.*/\1/p' | sort | uniq -c | sed 's/^/>>>   /' || true
+  echo ">>>   total: $(diff "$1" "$2" | grep -c '^[<>]' || true) lines"
 }
 transcripts="$(mktemp -d)"
 if [[ -n "${DESKTOP_CLIENTS_HEAD_BIN:-}" && -n "${DESKTOP_CLIENTS_MAIN_BIN:-}" ]]; then
   desktop_clients head "$DESKTOP_CLIENTS_HEAD_BIN"
   desktop_clients main "$DESKTOP_CLIENTS_MAIN_BIN"
+  # The noise check: main's gateway twice. Whatever differs between these two
+  # runs is not the gateway's; it must be nothing.
+  desktop_clients main-again "$DESKTOP_CLIENTS_MAIN_BIN"
+  echo ">>> Desktop clients: main's gateway against itself (noise check), differing lines per variant:"
+  differing_per_variant "$transcripts/main.txt" "$transcripts/main-again.txt"
+  echo ">>> Desktop clients: this branch's gateway against main's, differing lines per variant:"
+  differing_per_variant "$transcripts/main.txt" "$transcripts/head.txt"
+  failed=0
+  if ! diff -u "$transcripts/main.txt" "$transcripts/main-again.txt" >"$transcripts/noise.diff"; then
+    echo "::error::Desktop clients: main's gateway answers differently on two runs (the transcript keeps noise)" >&2
+    echo ">>> Desktop clients: main against main (first run, then the second):"
+    cat "$transcripts/noise.diff"
+    failed=1
+  fi
   if diff -u "$transcripts/main.txt" "$transcripts/head.txt" >"$transcripts/diff"; then
     echo ">>> Desktop clients: the two gateways' transcripts are the same ($(wc -l <"$transcripts/head.txt") answers)"
   else
     echo "::error::Desktop clients: this branch's gateway answers differently from main's" >&2
     echo ">>> Desktop clients: transcripts differ (main's, then this branch's):"
     cat "$transcripts/diff"
-    exit 1
+    failed=1
   fi
+  [[ "$failed" == 0 ]] || exit 1
 else
   CELL_CONTRACT_TENANT=desktop-clients-head CELL_CONTRACT_TRANSCRIPT="$transcripts/head.txt" \
     RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
