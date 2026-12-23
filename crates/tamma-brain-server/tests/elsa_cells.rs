@@ -17994,3 +17994,7 @@ mod flow_unavailable;
 // Tamma engine 20: assumptions pass through; marked_answers reaches the cell.
 #[path = "elsa_cells/assumptions.rs"]
 mod assumptions;
+
+// Tamma engine 20 (#869): a run's events that cannot be read.
+#[path = "elsa_cells/history.rs"]
+mod history;

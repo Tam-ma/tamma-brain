@@ -1144,6 +1144,7 @@ impl<S: SeatStorage> SeatService<S> {
         Ok(LiteResponse::json(
             200,
             &RunEventsResponse {
+                history_incomplete: false,
                 run_context: None,
                 protocol_version: claims.protocol_version().into(),
                 events: self.store.events_after(&run_id, body.after_seq),

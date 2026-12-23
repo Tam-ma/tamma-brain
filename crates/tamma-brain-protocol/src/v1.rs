@@ -3076,6 +3076,13 @@ pub struct RunEventsResponse {
     pub run_id: String,
     pub workflow_version: String,
     pub events: Vec<RunEvent>,
+    /// Tamma engine 20 (#869): the cell could not read the run's earlier
+    /// events, so `events` is not its whole history. The cell set the
+    /// unreadable list aside and went on in a new one, which starts with a
+    /// `run.history_incomplete` event. Left out when false: absent means the
+    /// history is complete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_incomplete: bool,
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,

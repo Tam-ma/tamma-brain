@@ -2067,6 +2067,7 @@ async fn get_events(
         .filter(|e| e.seq > req.after_seq)
         .collect();
     Json(RunEventsResponse {
+        history_incomplete: false,
         run_context: None,
         protocol_version: "v1".into(),
         run_id: req.run_id,

@@ -83,7 +83,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/start` (or `/v1/lite/workflows/start`) | `{workflow_id, issue:{title, summary, labels, language?, assumptions?}, client_request_id?, protocol_version:"v2", run_context?, capabilities?}` → `{protocol_version, run_id, pack_version, workflow_version, run_token, directive, run_context?}` |
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
-| `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}]}` |
+| `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
 | `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
@@ -192,6 +192,16 @@ All are `POST` with a JSON body.
    a resume with its token is stale (`409`). The cells still answer such a resume with
    `409` ("supply wait_id and choice").
 4. To follow a run, poll `events {run_token, after_seq}` with the highest `seq` seen.
+   **Incomplete history (Tamma engine 20, #869).** When the cell cannot read a run's saved
+   events, it sets that list aside and goes on in a new one. From then on `events` answers
+   with `"history_incomplete": true`, and the new list starts with an event of kind
+   `run.history_incomplete`. Its `seq` goes on from the last event that can still be seen.
+   Show the person that earlier events are missing; the run itself goes on. The gateway
+   passes the flag and the event on unchanged, on v2 and v1. Without the flag (the usual
+   case) the history is complete, and the answer is as before. A cell from before #869
+   answers such a read with `500 events_unreadable`. The client then gets
+   `502 CELL.UPSTREAM_ERROR`, the gateway's answer to an upstream error, never a `200` with
+   no events. Ask again later; the run is not affected.
 5. `start`, `next-step` and `respond` return a new `run_token`; always send the latest one.
    The exception is a resume at a wait on Lite (see 3), which returns the token you sent.
    `events` returns none, so keep the current token. Repeating one of those three calls,
