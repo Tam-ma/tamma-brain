@@ -1021,6 +1021,8 @@ impl<'a> RunLeft<'a> {
                     let r = answer_as(&self.seat, &self.cur, &self.wait, choice, BOTH).await;
                     self.too_new(&format!("'{}' by {:?}", choice.0, choice.1), &r);
                 }
+                let r = resumed_as(&self.seat, &self.cur, BOTH).await;
+                self.too_new("asked where it is, at its wait", &r);
             }
             (LeftAt::Flow, spawn) => {
                 let spawn = spawn.as_ref().expect("a spawn");

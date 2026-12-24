@@ -62,7 +62,7 @@ pub enum CoreError {
     #[error("conflict: {0}")]
     Conflict(&'static str),
     /// The cell cannot read what the run waits for (`409 run_unreadable`,
-    /// Tamma #888). The run is left as it is. Like the next two it is its
+    /// Tamma #888). The run is left as it is. Like the next one it is its
     /// own kind, not a [`CoreError::Conflict`]: the client did nothing
     /// wrong, so the gateway does not count it against the seat.
     #[error("conflict: {CELL_CONFLICT_RUN_UNREADABLE}")]
@@ -71,10 +71,6 @@ pub enum CoreError {
     /// rollback) and leaves it as it is.
     #[error("conflict: {CELL_CONFLICT_NEEDS_NEWER_CELL}")]
     NeedsNewerCell,
-    /// The same to a resume of a run at a wait: the message is that of a
-    /// resume at an open wait.
-    #[error("conflict: {AWAITING_HUMAN}")]
-    WaitNeedsNewerCell,
     #[error("the run has already finished")]
     InstanceFinished,
     #[error("not a root run")]
@@ -176,9 +172,7 @@ impl CoreError {
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
             // The one place that gives these their public code.
-            CoreError::RunUnreadable { .. }
-            | CoreError::NeedsNewerCell
-            | CoreError::WaitNeedsNewerCell => ErrorCode::Conflict,
+            CoreError::RunUnreadable { .. } | CoreError::NeedsNewerCell => ErrorCode::Conflict,
             CoreError::InstanceFinished => ErrorCode::InstanceFinished,
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
@@ -218,7 +212,6 @@ impl CoreError {
             | CoreError::Conflict(_)
             | CoreError::RunUnreadable { .. }
             | CoreError::NeedsNewerCell
-            | CoreError::WaitNeedsNewerCell
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool

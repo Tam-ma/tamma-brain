@@ -741,8 +741,9 @@ async fn a_resume_against_an_answer_on_its_way_never_makes_a_second_record() {
 
 /// A cell from before engine 21 (bb8d481) never says `ended_by_cell`:
 /// whatever it answers a resume with a wait's token, the client gets
-/// exactly the refusal it got before, and nothing is recorded. A late
-/// answer then gets what it got before too.
+/// exactly the refusal it got before, and nothing is recorded. Only a run
+/// the cell is too old for is refused by that name, as on every other
+/// request. A late answer then gets what it got before too.
 #[tokio::test]
 async fn an_older_cell_keeps_the_old_refusal_of_a_resume_at_a_wait() {
     let store = ScriptedStore::new();
@@ -758,12 +759,19 @@ async fn an_older_cell_keeps_the_old_refusal_of_a_resume_at_a_wait() {
     for (status, error) in [
         (409, "not_resumable"),
         (409, "instance_finished"),
-        (409, "needs_newer_cell"),
         (404, "unknown_instance"),
     ] {
         t.desktop[0].fail_next_with_error(status, error);
         is_the_wait_refusal(&owner.respond(resume_of(&wait)).await, error);
     }
+    t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
+    let too_old = owner.respond(resume_of(&wait)).await;
+    assert_eq!(too_old.status, StatusCode::CONFLICT);
+    assert_eq!(
+        too_old.body,
+        json!({"code": "conflict", "message": "conflict: needs_newer_cell"})
+    );
+    assert!(record_of(&t, &store, &wait).is_none());
     t.desktop[0].end_roots_with(halt(HaltCode::WaitExpired));
     for what in ["timer", "timer, again"] {
         is_the_wait_refusal(&owner.respond(resume_of(&wait)).await, what);

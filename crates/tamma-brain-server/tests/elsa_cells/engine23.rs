@@ -5,6 +5,7 @@
 //! run's ending, on the first answer and on every later one. A malformed
 //! list costs only itself, never the ending.
 
+use super::unreadable::kept;
 use super::*;
 
 const CAPS: &str = "optional_max_turns, refusal_dispute";
@@ -191,4 +192,49 @@ async fn the_tools_hash_reaches_the_cell_unchanged() {
             .body;
         assert_eq!(sent["receipt"]["verification"], r["verification"]);
     }
+}
+
+/// A field on a fact that this gateway does not know, as `tool_sha256` is to
+/// one from before #889: `400 bad_request`, whose message names the field,
+/// and nothing is recorded. A client may then send the receipt without it
+/// (docs/DESKTOP-CLIENT.md): the code and the words are contract.
+#[tokio::test]
+async fn an_unknown_field_on_a_fact_is_named_and_nothing_is_recorded() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-e23u", "seat-e23u", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let hash = "e".repeat(64);
+    let send = |fact: Value| {
+        let mut r = receipt(&["plan"]);
+        r["verification"] = json!({"refusal_id": "rf-0123456789abcdef",
+            "dispute_id": "dp-0123456789abcdef", "verdict": "upheld", "facts": [fact],
+            "measured_seq": 11, "evidence_sha256": hash,
+            "allowed_outcomes": ["tool_missing", "unsettled"]});
+        owner.next(&cur.run_token, cur.step_seq, &cur.stage, r)
+    };
+    let known = json!({"code": "command_not_found", "tool_state": "absent", "tool_sha256": hash});
+    let mut unknown = known.clone();
+    unknown["made_up_field"] = json!(hash);
+    let before = kept(&t, &store, &cur.run_token);
+    for _ in 0..2 {
+        let r = send(unknown.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.body["code"], "bad_request", "{}", r.body);
+        let message = r.body["message"].as_str().expect("message");
+        assert!(
+            message.contains("unknown field `made_up_field`"),
+            "{message}"
+        );
+        assert!(!message.contains(&hash), "{message}");
+    }
+    assert!(t.desktop[0].hits_on(PATH_NEXT_STEP).is_empty());
+    assert_eq!(kept(&t, &store, &cur.run_token), before);
+    // Without the field it is a first receipt for this step.
+    let r = send(known).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!replayed(&r));
 }

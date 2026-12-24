@@ -23,6 +23,41 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
 - `x-tamma-protocol-version: v2`, or `"protocol_version": "v2"` on `start`. Pause and resume
   need v2.
 
+## What this gateway takes (`x-tamma-gateway-capabilities`)
+
+The gateway refuses a request with a field it does not know (`400`), and a gateway can be
+older than the client: during a rollout, or after a rollback. So **a new field that a client
+may send has a name in this response header**:
+
+```
+x-tamma-gateway-capabilities: refusal_tool_hash
+```
+
+- **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
+  errors, replays, and also `401`, `404`, `405`, `408`, `413` and `429`. It describes the
+  gateway answering now, not the cells, and not the gateway that first gave a replayed answer.
+- **Format.** Names separated by commas, each `[a-z0-9_]+`, none twice, at most 32 names and
+  1 KiB. Allow spaces around a comma. Ignore names you don't know.
+- **When to send a field.** Only while the latest `/v1/workflows/*` answer for that seat from
+  that gateway lists its name. No header, or an empty one, means none. Keep Full and Lite
+  apart: Lite sends no such header today, and neither do the edge router's own errors (when it
+  cannot reach the gateway). Don't keep the list for long, such as across restarts.
+
+| Name | The client may send |
+|---|---|
+| `refusal_tool_hash` | `tool_sha256` on a fact of a `verification` (see "Which tool is missing") |
+
+**If a receipt is refused all the same.** The gateway can change between two requests. When a
+receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
+``unknown field `tool_sha256` ``, send it once more without that field. Nothing was recorded
+for the refused one, so the second is a first receipt. Any other `400` is not about this.
+
+**Adding a field later** (for this repository): add its name to `GATEWAY_CAPABILITIES`
+(`crates/tamma-brain-protocol/src/v1.rs`) in the change that makes the gateway take the field,
+never before, and a row to the table above. A name is contract once released: it is not
+renamed or used for something else, and it goes only when the gateway stops taking the field.
+Lite lists a name only once Lite really takes the field.
+
 ## Choosing the engine
 
 | Seat | Default (`/v1/workflows/start`, `/v1/devices/register`) | Explicit Lite (`/v1/lite/workflows/start`, `/v1/lite/devices/register`) |
@@ -186,7 +221,9 @@ All are `POST` with a JSON body.
    21) when the cell ended the run itself, such as a wait that ran out of time or a cancel
    whose answer you lost. While the wait is open, on an older cell with no ending on record,
    and while the cell cannot be asked, it is refused with the same `409` ("supply wait_id and
-   choice"). That `409` does not say the run is still going: a later resume asks again, and a
+   choice"). On a cell that cannot read the run, or is too old for it, it gets
+   `conflict: run_unreadable` or `conflict: needs_newer_cell`, as any other request does. The
+   first `409` does not say the run is still going: a later resume asks again, and a
    late answer to the wait gets the ending too. A resume at a wait can still get a `503` with
    `retry_after_ms`, when the gateway's own store cannot answer: retry it. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
@@ -294,8 +331,7 @@ Full Brain only (Desktop pool).
   won't change either string. The run has **not** ended in either case, so keep its token and
   stop asking until the person asks again or the cells change. A `run_unreadable` run can be
   cancelled now; a `needs_newer_cell` run only once the cells are newer (its cancel gets the
-  same `409`). A `resume_state` at an open wait is the exception: on cells too old for the run it
-  still says `run is awaiting human response; supply wait_id and choice`.
+  same `409`). A `resume_state` gets them too, also at an open wait.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
@@ -505,7 +541,8 @@ the flow runs on.
 
 **Which tool is missing** (Tamma #889, engine 23, issue #135). A fact `command_not_found` or
 `check_unavailable` may say `tool_sha256`: 64 lowercase hex digits, the same for the same tool.
-Send it whenever you know the tool; it needs no capability, and older cells ignore it. A
+Send it whenever you know the tool and the gateway lists `refusal_tool_hash` ("What this
+gateway takes" above). You declare no capability for it, and older cells ignore it. A
 malformed one counts as left out, and the receipt is taken. When an agent has said that the
 tool can be used and it is missing again in the same run, the cell does not start
 `tool-availability` again: it asks `refusal_disputed`, and only the person can answer.

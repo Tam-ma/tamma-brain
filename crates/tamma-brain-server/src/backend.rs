@@ -3997,6 +3997,7 @@ impl ElsaCellBackend {
 
     /// A resume with a wait's token. The run's recorded ending, if it has
     /// one, or one the cell now says it made ([`Self::left_the_wait`]).
+    /// A run the cell cannot read or is too old for is refused by that name.
     /// Anything else is refused as ever: the wait is open, an answer may
     /// still be on its way, the cell is from before engine 21 and never says
     /// so (a run there learns its ending through its answer), or the cell
@@ -4020,12 +4021,9 @@ impl ElsaCellBackend {
         {
             Ok(Some(ended)) => return Ok(ended),
             Ok(None) => {}
-            // The cell cannot read the run: no answer could go through either.
-            Err(e @ CoreError::RunUnreadable { .. }) => return self.recorded_ending_or(&claims, e),
-            // Too old for it (after a rollback): the answer of an open wait.
-            Err(CoreError::NeedsNewerCell) => {
-                return self.recorded_ending_or(&claims, CoreError::WaitNeedsNewerCell)
-            }
+            // The cell cannot read the run, or is too old for it (after a
+            // rollback): no answer could go through either.
+            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             // Out of service, down, or an answer that cannot be read.
             Err(
                 e @ (CoreError::CellUnavailable { .. }

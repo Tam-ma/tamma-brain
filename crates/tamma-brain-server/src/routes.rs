@@ -24,9 +24,9 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
     EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    WORKFLOW_CATALOG_PATH,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES,
+    GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_CATALOG_PATH,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -127,6 +127,8 @@ pub fn build_router(state: AppState) -> Router {
         HeaderName::from_static(DPOP_HEADER),
         HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
     ]);
+    let takes = HeaderValue::from_str(&GATEWAY_CAPABILITIES.join(","))
+        .expect("the gateway's capabilities are plain ASCII names");
     Router::new()
         .merge(seat_api)
         .merge(admin_api)
@@ -156,7 +158,25 @@ pub fn build_router(state: AppState) -> Router {
                 }))
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
+        // Outside every layer that answers by itself.
+        .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
+}
+
+/// Adds [`GATEWAY_CAPABILITIES_HEADER`] to every answer under
+/// `/v1/workflows/`, whichever layer made it.
+async fn list_capabilities(
+    State(takes): State<HeaderValue>,
+    req: Request,
+    next: middleware::Next,
+) -> Response {
+    let listed = req.uri().path().starts_with("/v1/workflows/");
+    let mut resp = next.run(req).await;
+    if listed {
+        resp.headers_mut()
+            .insert(GATEWAY_CAPABILITIES_HEADER, takes);
+    }
+    resp
 }
 
 async fn not_found() -> ApiError {
@@ -332,9 +352,8 @@ fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError
 
 /// Whether a refused receipt or answer counts as [`Signal::OutOfOrder`]: a
 /// stale step or a conflict, but not a run the cell cannot read or is too old
-/// for ([`CoreError::RunUnreadable`], [`CoreError::NeedsNewerCell`],
-/// [`CoreError::WaitNeedsNewerCell`]). That is the cell's trouble, and never
-/// a reason to block the seat.
+/// for ([`CoreError::RunUnreadable`], [`CoreError::NeedsNewerCell`]). That is
+/// the cell's trouble, and never a reason to block the seat.
 fn is_out_of_order(e: &CoreError) -> bool {
     matches!(e, CoreError::StaleStep | CoreError::Conflict(_))
 }

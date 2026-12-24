@@ -121,6 +121,20 @@ pub const LITE_REGISTER_DEVICE_PATH: &str = "/v1/lite/devices/register";
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 
+/// Header on every answer of the full gateway under `/v1/workflows/`: what
+/// the gateway answering now takes from a client, comma-separated
+/// ([`GATEWAY_CAPABILITIES`]). A client sends a field named here only while
+/// the last such answer listed it; no header means none. It is added as the
+/// answer goes out, never stored with one. Lite does not send it: it takes
+/// none of these.
+pub const GATEWAY_CAPABILITIES_HEADER: &str = "x-tamma-gateway-capabilities";
+/// A `verification`'s facts may carry `tool_sha256` (Tamma #889).
+pub const GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH: &str = "refusal_tool_hash";
+/// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
+/// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
+/// and only for what this gateway does take.
+pub const GATEWAY_CAPABILITIES: &[&str] = &[GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH];
+
 /// Input bounds enforced server-side (exported for client-side pre-validation).
 pub mod limits {
     pub const MAX_TITLE_CHARS: usize = 256;

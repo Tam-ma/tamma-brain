@@ -191,6 +191,7 @@ async fn missing_again(c: &Client<'_>, first: &str, second: &str) -> (Cursor, Va
 /// the cell counts as absent, whose receipts it takes.
 pub(super) async fn the_same_tool_again(c: &Client<'_>) {
     let (tool, other, upper) = ("1a".repeat(32), "2b".repeat(32), "1A".repeat(32));
+    hash_is_listed(&list_as(c, BOTH).await);
     let (mut cur, wait) = missing_again(c, &tool, &tool).await;
     check_disputed_wait(
         "await_human",
@@ -347,6 +348,14 @@ impl Unreadable {
     }
 }
 
+/// This gateway lists what it takes beside the cell's answer `r`: a client
+/// may send `tool_sha256` (`Harness::send` checks every other answer).
+fn hash_is_listed(r: &Resp) {
+    let list = &r.headers[tamma_brain_protocol::GATEWAY_CAPABILITIES_HEADER];
+    eprintln!(">>> {CHECK}: the gateway's capabilities: {list:?}");
+    assert_eq!(list, "refusal_tool_hash");
+}
+
 /// `409 run_unreadable`, with the cell's reason and nothing else.
 fn unreadable(what: &str, r: &Resp) {
     eprintln!(
@@ -461,6 +470,8 @@ impl RunLeft<'_> {
                 too_new(&who, &format!("'{choice}' by {by:?}"), &r);
             }
         }
+        let r = resumed_as(c, asks, BOTH).await;
+        too_new(&who, "asked where it is, at its wait", &r);
         if let LeftAt::Install { child, .. } = &self.at {
             // A client that gave up on the flows ends nothing there.
             let r = answer_as(c, child, &self.wait, ("stop", Some("user")), NONE).await;

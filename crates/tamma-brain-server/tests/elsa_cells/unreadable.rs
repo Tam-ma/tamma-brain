@@ -11,7 +11,6 @@ use tamma_brain_protocol::internal::PATH_ORC_DECIDE;
 const ERROR: &str = "run_unreadable";
 /// After a rollback: the cells are too old for the run.
 const TOO_OLD: &str = "needs_newer_cell";
-const OPEN_WAIT: &str = "run is awaiting human response; supply wait_id and choice";
 
 /// More than the out-of-order signals that block a seat (15 in a minute).
 const REFUSALS: usize = 20;
@@ -37,7 +36,7 @@ fn refused(r: &Resp, message: &str, reason: Option<&str>, what: &str) {
 
 /// What the gateway keeps of the run `token` is for: the last step
 /// answered, and whether it has a recorded ending.
-fn kept(t: &Topology, store: &ScriptedStore, token: &Value) -> (Option<u32>, bool) {
+pub(super) fn kept(t: &Topology, store: &ScriptedStore, token: &Value) -> (Option<u32>, bool) {
     let claims =
         t.h.state
             .engine
@@ -58,14 +57,14 @@ fn kept(t: &Topology, store: &ScriptedStore, token: &Value) -> (Option<u32>, boo
 /// seat is not blocked and the cell not counted as failing.
 #[tokio::test]
 async fn an_unreadable_run_is_refused_by_name_and_nothing_is_used_up() {
-    refused_and_nothing_is_used_up(ERROR, ERROR).await;
+    refused_and_nothing_is_used_up(ERROR).await;
 }
 
 /// The same for a run the cell is too old for: the client did nothing wrong,
-/// so it never gets a `429` for asking. A resume at a wait keeps its answer.
+/// so it never gets a `429` for asking.
 #[tokio::test]
 async fn a_run_the_cell_is_too_old_for_never_blocks_the_seat() {
-    refused_and_nothing_is_used_up(TOO_OLD, OPEN_WAIT).await;
+    refused_and_nothing_is_used_up(TOO_OLD).await;
 }
 
 /// Any other conflict still counts against the seat, a resume at a wait that
@@ -94,9 +93,8 @@ async fn other_conflicts_still_block_the_seat() {
     }
 }
 
-/// `error` to every request of a run, and `at_wait` as the message of the
-/// answer to a resume at a wait.
-async fn refused_and_nothing_is_used_up(error: &str, at_wait: &str) {
+/// `error` to every request of a run, a resume at a wait included.
+async fn refused_and_nothing_is_used_up(error: &str) {
     let store = ScriptedStore::new();
     let t = scripted_topology(&store, None).await;
     t.desktop[0].bridge_conflicts(true);
@@ -175,9 +173,8 @@ async fn refused_and_nothing_is_used_up(error: &str, at_wait: &str) {
         for n in 0..REFUSALS {
             t.desktop[0].fail_next_with_body(409, refusal(error));
             let r = owner.post(&route, body.clone()).await;
-            let message = if resume_at_wait { at_wait } else { error };
             let reason = (error == ERROR).then_some("not_decodable");
-            refused(&r, message, reason, &format!("{what}, refusal {n}"));
+            refused(&r, error, reason, &format!("{what}, refusal {n}"));
         }
         assert_eq!(t.desktop[0].hits_on(path).len(), asked + REFUSALS, "{what}");
         assert_eq!(kept(&t, &store, &body["run_token"]), before, "{what}");
