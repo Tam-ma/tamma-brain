@@ -129,6 +129,7 @@ image=ghcr.io/tam-ma/tamma-elsa
 live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481\n"
 # newer_sql <engine>
 newer_sql() {
+  # shellcheck disable=SC1003 # the SQL has backslashes in quotes, and escapes no quote
   printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'' or props <> '\''object'\'') from (select json_typeof(state) as kind, json_typeof(state -> '\''properties'\'') as props, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 newer "engine 16" '2|0\n' 2 "$live"
