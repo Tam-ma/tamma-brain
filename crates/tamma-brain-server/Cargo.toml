@@ -46,6 +46,8 @@ rsa = { version = "0.9", features = ["sha2"] }
 tamma-brain-redis = { workspace = true, features = ["mock"] }
 http-body-util.workspace = true
 tempfile.workspace = true
+# A clock a test can pause, for the routes' timeouts.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "tamma-brain-server"

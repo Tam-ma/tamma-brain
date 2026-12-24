@@ -294,6 +294,12 @@ pub struct RefusalFact {
     pub kind: Option<RefusalFactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_state: Option<ToolState>,
+    /// Of a missing tool (Tamma engine 23): the hash of its bare program
+    /// name, made by the client; the name is not sent. Passed on as sent and
+    /// never judged here: the cell counts one in any other spelling, or on a
+    /// fact about something else, as absent and takes the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +368,7 @@ impl RefusalDispute {
 }
 
 impl RefusalFact {
+    /// Its shape, but for `tool_sha256`, which never refuses a receipt.
     pub fn is_valid(&self) -> bool {
         refusal_name_ok(&self.code)
             && sha_or_none(&self.expected_sha256)

@@ -34,6 +34,7 @@ use tamma_brain_core::{
 };
 use tamma_brain_protocol::{
     CellPool, SeatTier, CAPABILITY_OPTIONAL_MAX_TURNS, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER,
+    GATEWAY_CAPABILITIES_HEADER,
 };
 use tamma_brain_server::{
     backend::ElsaCellSettings, build_router, state::ReadinessCheck, AppState, BrainSettings,
@@ -321,10 +322,22 @@ impl Harness {
         )
     }
 
+    /// Every answer under `/v1/workflows/` must list what the gateway takes
+    /// (tests/gateway_capabilities.rs); checked here, so also on real cells.
     pub async fn send(&self, req: Request<Body>) -> Resp {
+        let path = req.uri().path().to_string();
         let resp = self.router.clone().oneshot(req).await.expect("infallible");
         let status = resp.status();
         let headers = resp.headers().clone();
+        let lists: Vec<_> = headers
+            .get_all(GATEWAY_CAPABILITIES_HEADER)
+            .iter()
+            .collect();
+        if path.starts_with("/v1/workflows/") {
+            assert_eq!(lists, ["refusal_tool_hash"], "{path}: HTTP {status}");
+        } else {
+            assert!(lists.is_empty(), "{path}: HTTP {status}: {lists:?}");
+        }
         let raw = to_bytes(resp.into_body(), 64 * 1024 * 1024)
             .await
             .expect("body")

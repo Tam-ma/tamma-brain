@@ -24,9 +24,9 @@ use tamma_brain_protocol::{
     limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
     EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, IDEMPOTENT_REPLAY_HEADER,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    WORKFLOW_CATALOG_PATH,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES,
+    GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_CATALOG_PATH,
 };
 use tower::ServiceBuilder;
 use tower_http::{
@@ -127,6 +127,8 @@ pub fn build_router(state: AppState) -> Router {
         HeaderName::from_static(DPOP_HEADER),
         HeaderName::from_static(DPOP_AUTHORIZER_HEADER),
     ]);
+    let takes = HeaderValue::from_str(&GATEWAY_CAPABILITIES.join(","))
+        .expect("the gateway's capabilities are plain ASCII names");
     Router::new()
         .merge(seat_api)
         .merge(admin_api)
@@ -156,7 +158,27 @@ pub fn build_router(state: AppState) -> Router {
                 }))
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
+        // The outermost layer: add nothing outside it. A layer there could
+        // answer under /v1/workflows/ without the header, which is contract
+        // on every answer (tests/gateway_capabilities.rs).
+        .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
+}
+
+/// Adds [`GATEWAY_CAPABILITIES_HEADER`] to every answer under
+/// `/v1/workflows/`, whichever layer made it.
+async fn list_capabilities(
+    State(takes): State<HeaderValue>,
+    req: Request,
+    next: middleware::Next,
+) -> Response {
+    let listed = req.uri().path().starts_with("/v1/workflows/");
+    let mut resp = next.run(req).await;
+    if listed {
+        resp.headers_mut()
+            .insert(GATEWAY_CAPABILITIES_HEADER, takes);
+    }
+    resp
 }
 
 async fn not_found() -> ApiError {
@@ -328,6 +350,14 @@ fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError
         st.metrics.anomaly_blocked();
         ApiError::rate_limited(ms)
     })
+}
+
+/// Whether a refused receipt or answer counts as [`Signal::OutOfOrder`]: a
+/// stale step or a conflict, but not a run the cell cannot read or is too old
+/// for ([`CoreError::RunUnreadable`], [`CoreError::NeedsNewerCell`]). That is
+/// the cell's trouble, and never a reason to block the seat.
+fn is_out_of_order(e: &CoreError) -> bool {
+    matches!(e, CoreError::StaleStep | CoreError::Conflict(_))
 }
 
 async fn register_device(
@@ -964,10 +994,7 @@ async fn next_step(
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::Conflict(
-                "a different receipt was already submitted for this step",
-            )
-            .into());
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
         }
     }
     if st
@@ -990,7 +1017,7 @@ async fn next_step(
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
-            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+            if is_out_of_order(&e) {
                 signal(&st, &seat, Signal::OutOfOrder, now)?;
             }
             return Err(e.into());
@@ -1009,10 +1036,7 @@ async fn next_step(
         IdemOutcome::Hit(existing) => return deliver(existing, true, &workflow_id, &declared),
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
-            return Err(CoreError::Conflict(
-                "a different receipt was already submitted for this step",
-            )
-            .into())
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
         }
     }
     let (kind, detail) = match &advanced.response.decision {
@@ -1178,7 +1202,7 @@ async fn respond(
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
-            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+            if is_out_of_order(&e) {
                 signal(&st, &seat, Signal::OutOfOrder, now)?;
             }
             return Err(e.into());

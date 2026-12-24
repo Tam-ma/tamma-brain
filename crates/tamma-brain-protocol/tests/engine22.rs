@@ -58,6 +58,7 @@ fn receipts() -> Vec<Value> {
                                 "verdict": "upheld",
                                 "facts": [{"code": "blob_differs"},
                                           {"code": "check_denied", "tool_state": "denied"},
+                                          {"code": "command_not_found", "tool_state": "absent", "tool_sha256": E},
                                           {"code": "doc_hash_match", "kind": "requirement",
                                            "expected_sha256": C, "observed_sha256": C}],
                                 "measured_seq": 11, "evidence_sha256": E,

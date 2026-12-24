@@ -121,6 +121,20 @@ pub const LITE_REGISTER_DEVICE_PATH: &str = "/v1/lite/devices/register";
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 
+/// Header on every answer of the full gateway under `/v1/workflows/`: what
+/// the gateway answering now takes from a client, comma-separated
+/// ([`GATEWAY_CAPABILITIES`]). A client sends a field named here only while
+/// the last such answer listed it; no header means none. It is added as the
+/// answer goes out, never stored with one. Lite does not send it: it takes
+/// none of these.
+pub const GATEWAY_CAPABILITIES_HEADER: &str = "x-tamma-gateway-capabilities";
+/// A `verification`'s facts may carry `tool_sha256` (Tamma #889).
+pub const GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH: &str = "refusal_tool_hash";
+/// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
+/// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
+/// and only for what this gateway does take.
+pub const GATEWAY_CAPABILITIES: &[&str] = &[GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH];
+
 /// Input bounds enforced server-side (exported for client-side pre-validation).
 pub mod limits {
     pub const MAX_TITLE_CHARS: usize = 256;
@@ -2361,7 +2375,7 @@ pub const CELL_ERROR_INVALID_TARGETS: &str = "invalid_targets";
 /// `instance_finished`, any other as the message's code (`conflict:
 /// child_outcome_mismatch`). A code not listed here is the generic
 /// conflict.
-pub const CELL_CONFLICT_CODES: [&str; 17] = [
+pub const CELL_CONFLICT_CODES: [&str; 18] = [
     CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     "awaiting_children",
     "awaiting_human",
@@ -2376,6 +2390,7 @@ pub const CELL_CONFLICT_CODES: [&str; 17] = [
     "not_awaiting_human",
     "not_resumable",
     "run_id_conflict",
+    CELL_CONFLICT_RUN_UNREADABLE,
     "stage_mismatch",
     "stale_bookmark",
     "wait_id_mismatch",
@@ -2386,6 +2401,12 @@ pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
 /// The run needs a newer engine than the cell's; the cell leaves it as it is.
 pub const CELL_CONFLICT_NEEDS_NEWER_CELL: &str = "needs_newer_cell";
+/// Tamma #888: the cell cannot read the step or wait it stored for the run
+/// ([`ActiveRun::decision_unreadable`]) and leaves the run as it is. The run
+/// did not end, and the same request may pass later. The answer to a
+/// next-step, a respond or an orc/decide, never to a cancel; its `reason` is
+/// an [`UnreadableReason`].
+pub const CELL_CONFLICT_RUN_UNREADABLE: &str = "run_unreadable";
 
 /// Reasons a stage that runs a flow per target fails with before it starts
 /// one (Tamma #806), besides `items_missing` and `no_targets` of
@@ -2944,6 +2965,13 @@ pub struct NextStepResponse {
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// With an ending only (Full, Tamma engine 23): the ids of the stages
+    /// where a person chose to go on, or to finish, while something found
+    /// was still open (a review problem, a known issue, tech debt, an
+    /// unchecked criterion), each once and in order. For the client's report.
+    /// Left out when there is none. A child run's ending has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_open_findings: Option<Vec<String>>,
 }
 
 /// What the client must do next.
@@ -3395,6 +3423,38 @@ pub struct ActiveWait {
     pub measured_failure: Option<crate::MeasuredFailure>,
 }
 
+/// Why a cell could not read what a listed run waits for (Tamma #888).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableReason {
+    /// What is stored does not match the cell's types: a newer cell wrote
+    /// it before a rollback, or it is damaged.
+    NotDecodable,
+    /// Reading it failed in another way.
+    NotReadable,
+}
+
+impl UnreadableReason {
+    /// As it is on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnreadableReason::NotDecodable => "not_decodable",
+            UnreadableReason::NotReadable => "not_readable",
+        }
+    }
+}
+
+/// A value this version does not know, in any shape, is left out: it must
+/// never lose the run it stands on.
+fn known_or_none<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// One unfinished run. Resume it with the `run_token` the client kept for
 /// `run_id`; this list carries no token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3407,6 +3467,23 @@ pub struct ActiveRun {
     pub waiting_for: WaitingFor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<ActiveWait>,
+    /// Tamma #888: the cell cannot read the step or wait this run is at, so
+    /// a `human` run has no `wait` here. Only ever `true`; left out for a
+    /// run the cell can read.
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_unreadable: Option<bool>,
+    /// Why, only with `decision_unreadable`; left out when this gateway
+    /// does not know the cell's reason.
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_unreadable_reason: Option<UnreadableReason>,
     /// Unfinished child runs (`waiting_for: children`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ActiveRun>,
@@ -4433,6 +4510,14 @@ pub mod internal {
         /// receipt or an answer ended it, or the cell does not know.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_by_cell: Option<bool>,
+        /// Tamma engine 23 (#889): with an ending only: the ids of the
+        /// stages where a person chose to go on, or to finish, while
+        /// something found was still open, each once and in order; left out
+        /// when there is none. Any JSON reads here, so that a malformed list
+        /// never loses the ending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Vec<String>>")]
+        pub accepted_open_findings: Option<serde_json::Value>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).
@@ -4492,6 +4577,21 @@ pub mod internal {
         pub waiting_for: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub decision: Option<InternalCellDecision>,
+        /// Tamma #888: `true` when the cell cannot read what it stored for
+        /// the run's step or wait; `decision` is then left out.
+        #[serde(
+            default,
+            deserialize_with = "super::known_or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub decision_unreadable: Option<bool>,
+        /// Why; a reason this gateway does not know is read as left out.
+        #[serde(
+            default,
+            deserialize_with = "super::known_or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub decision_unreadable_reason: Option<super::UnreadableReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_instance_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4573,7 +4673,9 @@ pub struct BrainError {
     /// (the cell's `subflow_unavailable`, Tamma engine 21): why the cell
     /// cannot run it (`store_unreachable`, `cell_error`, ...). Left out when
     /// the cell gave no reason this gateway knows. For diagnosis only: the
-    /// client retries whatever it says.
+    /// client retries whatever it says. Also set with `409 conflict:
+    /// run_unreadable` (Tamma #888): why the cell cannot read the run, an
+    /// [`UnreadableReason`]; left out in the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

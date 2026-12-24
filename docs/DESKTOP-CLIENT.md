@@ -23,6 +23,74 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
 - `x-tamma-protocol-version: v2`, or `"protocol_version": "v2"` on `start`. Pause and resume
   need v2.
 
+## What this gateway takes (`x-tamma-gateway-capabilities`)
+
+The gateway refuses a request with a field it does not know (`400`), and a gateway can be
+older than the client: during a rollout, or after a rollback. So **a new field that a client
+may send has a name in this response header**:
+
+```
+x-tamma-gateway-capabilities: refusal_tool_hash
+```
+
+- **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
+  errors, replays, and also `401`, `404`, `405`, `408`, `413` and `429`. It describes the
+  gateway answering now, not the cells, and not the gateway that first gave a replayed answer.
+- **Format.** Names separated by commas, each `[a-z0-9_]+`, none twice, at most 32 names and
+  1 KiB. Allow spaces around a comma. Ignore names you don't know.
+- **When to send a field.** Decide once, when you first build the request: send the field only
+  if the latest `/v1/workflows/*` answer for that seat from that gateway lists its name. No
+  header, or an empty one, means none. Keep Full and Lite apart: Lite sends no such header
+  today, and neither do the edge router's own errors (when it cannot reach the gateway). Don't
+  keep the list for long, such as across restarts.
+- **A retry is the same request, unchanged.** Never add or drop the field on a retry, whatever
+  the header says by then: a later answer without the header counts only for requests you build
+  after it. The gateway knows a repeated receipt by its whole content. If the first one was
+  taken and only its answer was lost, the same receipt gets that answer again, but a changed
+  one gets `409` (`conflict: a different receipt was already submitted for this step`), which
+  counts as an out-of-order request.
+
+| Name | The client may send |
+|---|---|
+| `refusal_tool_hash` | `tool_sha256` on a fact of a `verification` (see "Which tool is missing") |
+
+**If a receipt is refused all the same.** The gateway can change between two requests. When a
+receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
+``unknown field `tool_sha256` ``, send it once more without that field, and keep to that
+receipt from then on. This is the only reason to change a receipt you have sent. Nothing was
+recorded for the refused one. Any other `400` is not about this.
+
+**If that second receipt gets the `409` above**, an earlier try with the field had been taken
+before the gateway was rolled back, and its answer was lost. The body is contract, exactly:
+
+```json
+{"code": "conflict", "message": "conflict: a different receipt was already submitted for this step"}
+```
+
+Match it **only as the answer to your own resend without the field**. Anywhere else it means
+that two different receipts were sent for one step, which is a fault in the client.
+The stored answer is kept for 15 minutes. After that, the resend gets `409` `stale_step` if the
+run is still going (treat it like the `409` above), the ending if the run has ended, or
+`401` once the step's token has expired.
+
+Don't send more changed receipts. Send one resume, `respond {run_token, resume_state}`, with the step's token:
+
+- The run has ended: the resume answers with its ending. Done.
+- `409` `stale_step`: the run went on, and you don't have its new token. For a **child run**,
+  resume its parent, which gives the child's token where the child is now (if the child is at a
+  step; a child that waits for a person or for its own children is listed without a token).
+- For a **root run** nothing gives a newer token: a resume does not, and
+  `/v1/workflows/active` and `events` carry none. They still show where the run is. Only the
+  first receipt, unchanged and with the field, gets the lost answer, from a gateway that knows
+  the field, within 15 minutes of the first try. So try that one again now and then during
+  that time. After it, tell the person; the run can still be cancelled with the token you have.
+
+**Adding a field later** (for this repository): add its name to `GATEWAY_CAPABILITIES`
+(`crates/tamma-brain-protocol/src/v1.rs`) in the change that makes the gateway take the field,
+never before, and a row to the table above. A name is contract once released: it is not
+renamed or used for something else, and it goes only when the gateway stops taking the field.
+Lite lists a name only once Lite really takes the field.
+
 ## Choosing the engine
 
 | Seat | Default (`/v1/workflows/start`, `/v1/devices/register`) | Explicit Lite (`/v1/lite/workflows/start`, `/v1/lite/devices/register`) |
@@ -66,7 +134,7 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   cell's fixed codes (such as `store_unreachable`, `store_not_checked_yet`, `not_in_store`
   or `no_valid_version`). Retry it like any other `503`. Use `reason` only to say or log
   why; it is left out when the cell gives none or one the gateway does not know, and new
-  values may come. The `409` never has it.
+  values may come. The `409` of a start never has it.
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.
@@ -89,7 +157,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
-| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
+| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
@@ -186,7 +254,9 @@ All are `POST` with a JSON body.
    21) when the cell ended the run itself, such as a wait that ran out of time or a cancel
    whose answer you lost. While the wait is open, on an older cell with no ending on record,
    and while the cell cannot be asked, it is refused with the same `409` ("supply wait_id and
-   choice"). That `409` does not say the run is still going: a later resume asks again, and a
+   choice"). On a cell that cannot read the run, or is too old for it, it gets
+   `conflict: run_unreadable` or `conflict: needs_newer_cell`, as any other request does. The
+   first `409` does not say the run is still going: a later resume asks again, and a
    late answer to the wait gets the ending too. A resume at a wait can still get a `503` with
    `retry_after_ms`, when the gateway's own store cannot answer: retry it. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
@@ -266,6 +336,35 @@ Full Brain only (Desktop pool).
   on both. A run (or a child entry) the cell reports in a form this gateway cannot read, or
   past its bounds, is left out of the list, and the rest are listed; a cell answer that is
   malformed as a whole still fails the request (`502`).
+- **A run the cell cannot read.** A run (or a child entry) in the list may say
+  `decision_unreadable: true`: the cell has the run, but cannot read the step or question
+  it is at. `waiting_for` still says `step` or `human`, and a `human` run then has no
+  `wait`. `decision_unreadable_reason` is `not_decodable` (the cell does not know what is
+  stored, for example after a rollback to an older version, or it is damaged),
+  `not_readable` (any other failure), or left out. Show the run, never hide it: its
+  workflow, stage and times are right. Say that its current step cannot be shown right now,
+  and offer to check again later. Do not show an empty question
+  or answer for the person, not even with an automatic answer. Keep the run's `run_token`,
+  and never cancel or restart the run by yourself. The person can cancel it: offer that,
+  since a cancel works on such a run as on any other.
+  When the cell can read it again, the mark is gone, a `human` run has its `wait` back, and
+  the run goes on with the token you kept.
+  Both fields are left out for every other run. An unknown reason means the same as none.
+  Treat a `human` run listed without a `wait` in the same way even without the mark.
+- **`409` with `conflict: run_unreadable`** (`code: "conflict"`) on `next-step`, on `respond`,
+  for an answer and for a resume, and on `orc/decide`: the same trouble, met on the run itself.
+  Its `reason` is one of the two above, or left out; use it only to say or log why. The run did
+  **not** end and keeps its token, and the receipt or answer was not taken. Keep it, and
+  send the same request again later, when the person asks or once the run is listed without
+  the mark. There is no `retry_after_ms`: don't retry in a loop. Show the run as above, and
+  never start it again by yourself.
+- **Two exact messages, and they are contract.** `conflict: run_unreadable` and
+  `conflict: needs_newer_cell` (after a rollback of the cells), both `409` with
+  `code: "conflict"`. Match the whole `message`: Tamma Desktop does from 0.1.72, and the gateway
+  won't change either string. The run has **not** ended in either case, so keep its token and
+  stop asking until the person asks again or the cells change. A `run_unreadable` run can be
+  cancelled now; a `needs_newer_cell` run only once the cells are newer (its cancel gets the
+  same `409`). A `resume_state` gets them too, also at an open wait.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
@@ -295,7 +394,8 @@ Full Brain only (Desktop pool).
   `409` with `code: "instance_finished"`; treat that as done too. A cancel that answers
   `409` with `code: "conflict"` and the message `conflict: needs_newer_cell` did **not**
   end the run: after a rollback, the cells are too old for it. The run stays open and
-  keeps its token; cancel it again once the cells are newer, and don't retry in a loop. A cancelled child
+  keeps its token; cancel it again once the cells are newer, and don't retry in a loop. Any
+  other `409` than `instance_finished` did not end the run either. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`
   instead of waiting. Cancelling a parent also halts its unfinished children. A cancel
@@ -472,10 +572,39 @@ stands: a resume (`resume_state`) answers with the coding run's next step. The l
 runs ends nothing. A request for the flow's own run does not cancel it, whatever it declares;
 the flow runs on.
 
+**Which tool is missing** (Tamma #889, engine 23, issue #135). A fact `command_not_found` or
+`check_unavailable` may say `tool_sha256`: 64 lowercase hex digits, the same for the same tool.
+Send it whenever you know the tool and the gateway lists `refusal_tool_hash` ("What this
+gateway takes" above). You declare no capability for it, and older cells ignore it. A
+malformed one counts as left out, and the receipt is taken. When an agent has said that the
+tool can be used and it is missing again in the same run, the cell does not start
+`tool-availability` again: it asks `refusal_disputed`, and only the person can answer.
+
+`tool-availability` may ask the person whether to install the tool. That option is the
+person's alone (`400 approval_requires_user` for anyone else). The flow then ends with
+`install_requested`, and the coding run goes back to its stage with a brief that says so:
+install the tool as a normal action, under the run's action levels.
+
 The cell's `400`s pass on unchanged: `outcome_not_allowed`, `approval_requires_user`,
 `unexpected_dispute` (`refusal`, `dispute` or `verification` on another workflow),
 `unexpected_measured_failure` (on another workflow's start) and `no_measured_failure` (one in
 which nothing failed).
+
+## What was left open on purpose (Tamma #889)
+
+A catalog flow may offer a choice that goes on, or finishes, while something found is still
+open. Only the person can pick it: it has no `orchestrator` mark, and any other answer is `400
+approval_requires_user`. The answer that ends such a run has, beside `decision`:
+
+```json
+"accepted_open_findings": ["check", "confirm"]
+```
+
+These are the stages where the person did that, each once, in order. It is there whatever the
+ending, a cancel's included, and on every later answer about the run. Left out, nothing was
+left open this way; it is never `null` or empty. Show it in the run's report. A child run has
+its own list, on its own ending. It comes from engine 23 cells only, and can appear on any
+protocol version, `v1` too.
 
 ## Acceptance and review issues (Tamma #732, #737, #739)
 

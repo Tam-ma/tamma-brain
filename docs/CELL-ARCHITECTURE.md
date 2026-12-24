@@ -184,6 +184,11 @@ optional fields, each left out when not set:
   fixed `kind` label and the run id when it is a UUID, never a value of the body; past 4
   lines for one answer, one summary line gives the count. An answer that is not an object,
   or whose `runs` is not a list, still fails the request.
+* A cell with Tamma #888 lists a run, or a child entry, whose stored step or wait it cannot
+  read: `decision` left out, `decision_unreadable: true` and `decision_unreadable_reason`
+  (`not_decodable` or `not_readable`). The gateway passes both on. A reason it does not know,
+  in any shape, is left out and the mark stays; a reason without the mark is left out too.
+  An older cell answers such a list with an error, so the seat sees none of its runs.
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.
@@ -308,11 +313,14 @@ never leave the gateway.
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
   record when there is one. With none, the cell is asked, and only an ending it flags with
   `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
-  wait, an unflagged ending of an older cell, a `404`), and a cell that cannot be reached or
+  wait, an unflagged ending of an older cell, a `404`, but not `run_unreadable` or
+  `needs_newer_cell`, which the client gets by name), and a cell that cannot be reached or
   whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
   recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
-  a wait that the cell refuses with a `409` (an older cell's `instance_finished` or
-  `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
+  a wait that the cell refuses with a `409` (`run_unreadable`, or an older cell's
+  `instance_finished` or `needs_newer_cell`) gets the record too when there is one, and so does a
+  receipt it refuses with one of these: a cell too old for a run says so before it looks whether
+  the run has ended. A resume of a step already answered, and a receipt for one,
   answer with the record too when the run has one. A run still alive at another bookmark
   means the run moved on without this resume: the gateway's own check answers `409` (a
   stale step, or "ask again with its newest token" when the cell answered with another
@@ -765,8 +773,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   reads it the same way: on a start, `not_in_store` or `no_valid_version` is `409
   WORKFLOW.NOT_AVAILABLE`. Where it stays a `503 CELL.UNAVAILABLE`, the client's error body
   carries the `reason` too, if it is one the gateway knows.
-* CI's real-cell check runs these on cells built from a24fdbf5 (the matrix entry "engine 21",
-  with the upgrade and rollback checks from bb8d481), over made-up flows only
+* CI's real-cell check runs these on every cell from engine 21 on (the entry "live sha-b1bd00b" with
+  the upgrade and rollback checks from bb8d481; engine 21 itself was never deployed), over made-up flows only
   (`tests/cell-contract/flows`: `tidy-branches`, `answer-reviews`, `short-hold`, and made-up
   `desktop-coding` runs): each call held back from a request without its capability and
   delivered with it, a late answer after a cancel and a resume after a wait the cell's timer
@@ -809,12 +817,55 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and changes nothing. The run tokens are as in engine 21, byte for byte.
 * #880 (an automatic answer starts no limit over) is counted in the cell, and its answers are
   shapes the gateway already passes on. #887 is the cell's alone.
-* CI's real-cell check runs these on cells built from b1bd00b5 (the matrix entry "engine 22").
+* CI's real-cell check runs these on cells built from b1bd00b5 (the matrix entry "live sha-b1bd00b").
   `review-changes` has a call stage named `review`. The disputes need a `desktop-coding`
   version with `refusalRoutes`, so they run last, on a second index of the test's store
   (`tests/cell-contract/flows-next`, `real_cell_disputes`): every check before runs the flows
   all cell versions share. Its rollback leg leaves runs at `verify_refusal`, at
   `refusal_disputed` and at a refusal's flow for bb8d481.
+
+**Tamma engine 23 (4f6b6f94: #888, #889).**
+
+* `tool_sha256` on a fact of a `verification`: which tool was missing, as 64 lowercase hex
+  digits, on the facts `command_not_found` and `check_unavailable`. It goes to the cell as
+  sent and is never logged (`tests/refusal_logs.rs`). The gateway does not check it: the cell
+  counts a malformed one, or one on another fact, as absent and takes the receipt, so a `400`
+  here would be stricter than the cell. A value that is no string is a `400` in both. Cells of
+  engine 22 ignore the field, so the gateway may pass it on before the cells move.
+* **`x-tamma-gateway-capabilities: refusal_tool_hash`.** A gateway from before #889 refuses a
+  receipt with `tool_sha256` (`400`), so a client must know which gateway it talks to. Every
+  answer under `/v1/workflows/` lists what the gateway answering now takes
+  (`GATEWAY_CAPABILITIES` in `crates/tamma-brain-protocol/src/v1.rs`). The outermost layer of
+  the router adds it (`list_capabilities`), so errors, replays, timeouts and unknown routes
+  have it too; no stored answer and no body does. It says nothing about the cells. The tunnel
+  and the edge router pass it on unchanged. The router's own answers (when it cannot reach the
+  gateway) and Lite's do not have it: Lite refuses every `verification`.
+* What the cell does with it: once an agent has said that a tool can be used (the flow
+  `tool-availability` ended `available` or `alternative` with no person's answer), and the same
+  tool is missing again in the same run, the flow does not start again. The cell asks
+  `refusal_disputed` with no option marked for the Orchestrator, and notes
+  `refusal.flow_skipped`.
+* `accepted_open_findings` on an answer with an ending: the ids of the stages where a person
+  went on, or finished, with something found still open. The client gets it beside `decision`,
+  whatever the ending, a cancel's included. It is part of the run's one terminal record, so
+  every replay has it. The gateway passes on 1 to 64 different stage ids. It leaves any other
+  value out, with a warning that names no content, and keeps the ending; so also a list beside
+  a step.
+* **No new client capability.** Both person-only choices are options of ordinary waits: the
+  ask of a catalog flow (`accepts_open_findings`), and the question in `tool-availability` whose
+  answer ends that flow with `install_requested`. `install_requested` is an outcome of that
+  flow, not an option of `refusal_disputed`; the coding run is told of it in its next brief. The
+  cell never marks such an option for the Orchestrator and answers anyone but the person `400
+  approval_requires_user`.
+* **No token seal either.** `accepts_open_findings` needs a flow of engine 23 (the validator
+  refuses it below), and the rules about a missing tool are on only for a `desktop-coding`
+  version that itself needs engine 23. Such runs are pinned to it, so an older cell answers
+  everything about them `409 needs_newer_cell` and changes nothing.
+* CI's real-cell check runs these, and `run_unreadable` below, in `real_cell_disputes`
+  (`real_engine23.rs`), on the flows of `flows-next` that need engine 23: `desktop-coding`
+  1.2.0, `tool-availability` 1.1.0 and `accept-findings`. Its rollback leg leaves runs at both
+  person-only choices for b1bd00b5, starts a `desktop-coding` run there whose client already
+  sends `tool_sha256`, and takes them all on again.
 
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
@@ -823,17 +874,38 @@ its gateway therefore never starts a flow for a capability whose fields the gate
 (such as `read_only_steps` before the gateway passed `read_only` on). Exact spelling counts:
 the gateway does not trim or fold case.
 
+**A run the cell cannot read (Tamma #888).** To a next-step, a respond (an answer or a
+resume, also after the wait's deadline) or an orc/decide, the cell answers
+`409 run_unreadable` when it cannot read the step or wait it stored, and leaves the run as it
+is. The client sees `conflict: run_unreadable`, with the cell's `reason` (`not_decodable` or
+`not_readable`) in the error's `reason`; any other reason is left out. The gateway stores
+nothing for the request, so the same one goes through once the cell can read the run, and it
+counts neither as a cell failure nor as an out-of-order request of the seat. A cancel works on
+such a run.
+
+**Two messages are contract.** Tamma Desktop, from 0.1.72, matches `conflict: run_unreadable`
+and `conflict: needs_newer_cell` exactly, under `code: "conflict"`, and stops asking. They get no
+public code of their own, since an installed Desktop cannot read one it does not know. Both say
+that this cell leaves the run as it is, not that it ended: a run that is `run_unreadable` can be
+cancelled now, one that is `needs_newer_cell` only once the cells are newer. (A cell too old for a
+run says so of one that has ended too; the gateway then answers with the recorded ending, if it
+has one.) A test in `tamma-brain-core`'s `error.rs` pins both bodies.
+The gateway's own `conflict: a different receipt was already submitted for this step` is
+contract too, for a client's one resend without a field the gateway did not know
+(`docs/DESKTOP-CLIENT.md`); `elsa_cells/engine23.rs` pins it.
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
 `fan_in_mismatch`, `instance_finished`, `instance_state_not_ready`, `needs_newer_cell`,
-`no_pending_step`, `not_awaiting_human`, `not_resumable`, `run_id_conflict`, `stage_mismatch`,
-`stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
+`no_pending_step`, `not_awaiting_human`, `not_resumable`, `run_id_conflict`,
+`run_unreadable`, `stage_mismatch`, `stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
 `instance_finished` as the public codes of the same name, every other as `conflict` with the
 message `conflict: <code>`, as the cell's `400` codes do. Any other `409`, or one without a
-code, stays the generic `conflict: workflow cell rejected the step`. A cancel still reads any
-cell conflict, `WORKFLOW.NOT_AVAILABLE` included, as the run having finished
-(`instance_finished`).
+code, stays the generic `conflict: workflow cell rejected the step`. A cancel reads none of them
+but `instance_finished` as the run having finished: after any other, `WORKFLOW.NOT_AVAILABLE`
+included, the run is still open, and the client gets that `409`, or the run's recorded ending if
+it has one.
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
 object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and
@@ -1019,9 +1091,12 @@ it reads at most 4 KiB of the cell's error body (a body over that, or one that d
 parse, is the plain `503`). A mapped start is logged as "elsa cell has no version of the
 flow"; every other `503` keeps "elsa cell unavailable", with the reason. A mapped start
 is not counted as a cell failure (`tamma_brain_cell_failures_total`). A flow that needs a newer engine is the
-cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`.
-A cancel gives it too, unless the run has a recorded ending (then that is the answer); every
-other cell `409` to a cancel is `409 instance_finished`.
+cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`
+(a resume at an open wait too). Like `run_unreadable`, it is not counted as
+an out-of-order request of the seat, so asking again never leads to a `429` for that.
+A cancel gives it too, unless the run has a recorded ending (then that is the answer), and
+so with any other cell `409`: the run is still open. Only the cell's own `instance_finished`
+is `409 instance_finished`.
 
 ## Gateway HTTP client
 

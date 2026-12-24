@@ -97,11 +97,13 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
-#### Moving the cells to engine 22 (`sha-b1bd00b`)
+#### Moving the cells to engine 22 (`sha-b1bd00b`): done
 
-The cells in production run `sha-bb8d481` (Tamma #846, engine 16) in both pools. The next image is `sha-b1bd00b` (Tamma b1bd00b5, engine 22), so engines 17 to 22 go live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "engine 22, b1bd00b5" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases. These are documented steps only: nobody has run them yet.
+**Done on 2026-12-24, both pools, SaaS first, with the gateway at `28c5aaf`.** No run was open at the move, and there were no problems. The cells in production run `sha-b1bd00b` (Tamma b1bd00b5, engine 22). The next move is the section below. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-bb8d481`.
 
-0. **The gateway first.** It must be the one from the PR that added this section, or later: an older gateway drops the engine 22 fields and refuses the new call. A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production runs `sha-bb8d481` only because both pool variables say so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
+Before it, both pools ran `sha-bb8d481` (Tamma #846, engine 16), so engines 17 to 22 went live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "live sha-b1bd00b" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases.
+
+0. **The gateway first.** It must be the one from the PR that added this section, or later: an older gateway drops the engine 22 fields and refuses the new call. A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production ran `sha-bb8d481` only because both pool variables said so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
 1. **SaaS first.** Set `TAMMA_ELSA_TAG_SAAS=sha-b1bd00b` and run the deploy. Then check:
    - `GET /version`: `commit` and `brain_image` as before, `elsa_image` still the Desktop pool's digest;
    - `GET /healthz` and `GET /readyz`: `200`, `/readyz` with `{"redis_ok":true,"status":"ready"}`;
@@ -132,6 +134,8 @@ The cells in production run `sha-bb8d481` (Tamma #846, engine 16) in both pools.
 - `history_incomplete: true` on `/v1/workflows/events`. The cell keeps the unreadable list under `Tamma:BrainCell:EventsUnreadable`, and from the run's next event starts a new list with `run.history_incomplete`. Its error log line names the run, never what was stored.
 - `502 CELL.UPSTREAM_ERROR` on next-step or respond, in the gateway's warnings: a cell answer the gateway does not accept. That includes a refusal's flow whose inputs are not the cell's codes. The warning names the field, never its text.
 
+Don't roll the cells back below the running engine until clients stop on `conflict: run_unreadable` and `conflict: needs_newer_cell` (Desktop 0.1.72 or later). Older Desktops show such a run as stalled and send the same request again at every start, resume or retry.
+
 **Before a rollback**, on the new cells, while they still run. An old cell cannot do any of this for you.
 
 1. **Finish or cancel every run at a step the old engine does not know:** a `forge_action`, a `git_action` `git.branch.delete.local` (engine 21), or `verify_refusal` in `desktop-coding` (engine 22). Afterwards neither works: the old cells answer the run's next step and its cancel with `409` (`conflict: needs_newer_cell`). If one is missed, its owner's whole list of active runs (`/v1/workflows/active`) fails with `502 CELL.UPSTREAM_ERROR` until the cells roll forward. Other seats' lists keep working. After rolling forward the list works again and the run can be finished or cancelled.
@@ -150,7 +154,35 @@ Points 2 and 3, and what the old cells list of point 4, were read from `bb8d481`
 
 Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the new cells stays open after a rollback.
 
-Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>` and `running runs: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. If a database cannot be read, the count is `unknown` and the deploy goes on. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
+#### Moving the cells from engine 22 to engine 23 (`sha-4f6b6f9`)
+
+This is the next move. Both pools run `sha-b1bd00b`. The next image is `sha-4f6b6f9` (Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`). CI's cell contract job "engine 23, 4f6b6f94" checks it on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. These are documented steps only: nobody has run them yet.
+
+0. **The gateway first**, from the PR that added this section, or later. An older one refuses a receipt with `tool_sha256` (`400`) and drops `accepted_open_findings`. Desktop sends `tool_sha256` only to a gateway that lists `refusal_tool_hash` in `x-tamma-gateway-capabilities`. This gateway works with `b1bd00b` cells too: they ignore `tool_sha256`. Leave both pool variables at `sha-b1bd00b`, and pass no `elsa_image_tag`, until `GET /version` shows this PR's merge commit or a later one.
+1. **SaaS first, then Desktop**, with `sha-4f6b6f9` and the same checks as for engine 22.
+2. **Publish flows that need engine 23 only after both pools have moved:** a flow with `accepts_open_findings`, and the `desktop-coding` version that goes with a `tool-availability` that can end `install_requested`. That `desktop-coding` version must itself say `requires.engine: >=23`. Otherwise the cell ignores the person's choice to install (the refusal stands), and never notices that the same tool is missing again. Nothing checks this when the flow is published.
+3. **Switch `tool-availability` on last.** On engine 22, or on a `desktop-coding` version below 23, a tool that an agent wrongly calls available can start the flow again and again.
+
+**What changes for runs**, those that are open at the move included:
+
+| Change | For whom |
+|---|---|
+| #888: a run whose stored step or wait the cell cannot read answers a step, an answer, a resume and `orc/decide` with `409` (`conflict: run_unreadable`) and stays as it is. A cancel ends it. | every client |
+| #889: `accepted_open_findings` on an ending. | runs of a flow with `accepts_open_findings` |
+| #889: the same missing tool a second time goes to the person; `install_requested`. | new runs of a `desktop-coding` version that needs engine 23, on a client that sends `tool_sha256` |
+
+**What to watch** after each step: `run_unreadable` in clients' reports, and the cell's warning `Brain cell cannot read what run <id> … waits for`, which names the run and never what was stored; and the cell's warning `sent a tool_sha256 that does not count`, which means a client sends it in a wrong shape.
+
+**Rollback** to `sha-b1bd00b`, Desktop first if both pools moved. Nothing has to be ended before it because of engine 23: it adds no call and no kind of step, so `b1bd00b` lists every run.
+
+- A run of a flow version that needs engine 23 is refused with `409` (`conflict: needs_newer_cell`), its answers and its cancel too, whoever sends them, and is left as it is for the newer cells. That covers every run at one of the two choices only a person may make. `runs needing a newer engine` in the deploy log counts them. Finish or cancel them first if their owners should not wait for that.
+- A run that had ended keeps its ending, with `accepted_open_findings`: the gateway has it on record. One that ended without the gateway hearing of it answers `needs_newer_cell` until the newer cells are back.
+- New starts take the newest version those cells can run.
+- A run that cannot be read is not refused by name there, since `b1bd00b` does not have #888.
+
+CI's rollback check runs the first three points on `b1bd00b` cells (`real_cell_disputes`). The older cells' rules for engines 20 to 22 (points 1 to 5 above) do not apply between these two images.
+
+Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>`, `running runs: <pool> <N>` and `runs needing a newer engine: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. The third count is how many of them need a newer engine than the image being deployed has. The new cells answer those with `409 needs_newer_cell` and leave them as they are, until a newer image is back; expect 0 except on a rollback. If a database cannot be read, the count is `unknown` and the deploy goes on. The third count is also `unknown` when one open run's state cannot be read, or when the script does not know the image's engine (an image not in its list, or a tag that is not `sha-` and a commit): add each new cell image to `engine_of` in the script. A 0 does not mean that a rollback is safe for every run: a run on an older flow can have a step or wait that a newer cell stored in a form the older cell cannot read. The count leaves such a run out, and the active list marks it `decision_unreadable` on cells that can say so. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
 
 The cells' networks have no internet access, and that stays so. A pool that reads the store gets a forwarder (`flow-store-desktop` or `flow-store-saas`) that passes TLS connections to the relay's host (`brain.tamma.dev`) and refuses any other. It shares a network with that pool's cells alone, and cannot read the traffic. It needs outbound TCP 443, and UDP 53 to `1.1.1.1` and `9.9.9.9`.
 

@@ -50,6 +50,24 @@
             "$ref": "#/definitions/ActiveRun"
           }
         },
+        "decision_unreadable": {
+          "description": "Tamma #888: the cell cannot read the step or wait this run is at, so a `human` run has no `wait` here. Only ever `true`; left out for a run the cell can read.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "decision_unreadable_reason": {
+          "description": "Why, only with `decision_unreadable`; left out when this gateway does not know the cell's reason.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnreadableReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "round": {
           "description": "Question rounds so far (`desktop-requirements`); 0 otherwise.",
           "default": 0,
@@ -497,6 +515,25 @@
         "chat",
         "issue",
         "connector"
+      ]
+    },
+    "UnreadableReason": {
+      "description": "Why a cell could not read what a listed run waits for (Tamma #888).",
+      "oneOf": [
+        {
+          "description": "What is stored does not match the cell's types: a newer cell wrote it before a rollback, or it is damaged.",
+          "type": "string",
+          "enum": [
+            "not_decodable"
+          ]
+        },
+        {
+          "description": "Reading it failed in another way.",
+          "type": "string",
+          "enum": [
+            "not_readable"
+          ]
+        }
       ]
     },
     "WaitOption": {

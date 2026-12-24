@@ -4899,17 +4899,22 @@ async fn run_events(c: &Client<'_>, check: &str, token: &Value) -> Value {
     ev.body
 }
 
-/// Replaces the stored event list of the run of `token` in the Desktop
-/// pool's database by text that is no list, in exactly that run's instance.
-fn garble_events(c: &Client<'_>, check: &str, token: &Value) {
-    let instance = elsa_instance_of(c, token);
+/// Elsa's table of workflow instances in the Desktop pool's database.
+fn instances_table(check: &str) -> String {
     let schema = desktop_db(
         "SELECT table_schema FROM information_schema.tables WHERE table_name = 'WorkflowInstances' \
          ORDER BY table_schema LIMIT 1",
     );
     let schema = schema.trim();
     assert!(!schema.is_empty(), "{check}: no WorkflowInstances table");
-    let table = format!("\"{schema}\".\"WorkflowInstances\"");
+    format!("\"{schema}\".\"WorkflowInstances\"")
+}
+
+/// Replaces the stored event list of the run of `token` in the Desktop
+/// pool's database by text that is no list, in exactly that run's instance.
+fn garble_events(c: &Client<'_>, check: &str, token: &Value) {
+    let instance = elsa_instance_of(c, token);
+    let table = instances_table(check);
     let key = format!("\"{EVENTS_PROPERTY}\":\"");
     // The property's JSON string, whatever it holds, becomes `not json`.
     let updated = desktop_db(&format!(
@@ -10642,6 +10647,8 @@ async fn active_runs_name_children_by_their_client_run_ids() {
             stage_label: "Red".into(),
             waiting_for: "step".into(),
             decision: None,
+            decision_unreadable: None,
+            decision_unreadable_reason: None,
             child_instance_ids: None,
             children,
             child_states: None,
@@ -13392,6 +13399,8 @@ async fn a_token_key_rotation_never_renames_a_child() {
         stage_label: "Red".into(),
         waiting_for: "step".into(),
         decision: None,
+        decision_unreadable: None,
+        decision_unreadable_reason: None,
         child_instance_ids: None,
         children: None,
         child_states: None,
@@ -16303,36 +16312,54 @@ async fn the_cells_conflict_codes_reach_the_client() {
     }
 }
 
-/// A cancel reads a cell conflict as the run having finished meanwhile
-/// (`instance_finished`): `WORKFLOW.NOT_AVAILABLE` too, and the cell's
-/// other codes, but `needs_newer_cell`
-/// (`a_cancel_the_cell_is_too_old_for_leaves_the_run_open`).
+/// Only the cell's `instance_finished` tells a cancel that the run has
+/// ended. After any other conflict, known or not, the run is still open: the
+/// client gets that conflict, and the same cancel ends the run later.
 #[tokio::test]
-async fn a_cancel_reads_every_cell_conflict_as_finished() {
+async fn a_cancel_the_cell_refuses_leaves_the_run_open() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
-    for (n, code) in [
-        "WORKFLOW.NOT_AVAILABLE",
-        "stale_bookmark",
-        "sample_future_conflict",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let refusals = [
+        (
+            "WORKFLOW.NOT_AVAILABLE",
+            json!({"code": "WORKFLOW.NOT_AVAILABLE",
+                   "message": "This workflow is not available right now."}),
+        ),
+        (
+            "instance_state_not_ready",
+            json!({"code": "conflict", "message": "conflict: instance_state_not_ready"}),
+        ),
+        (
+            "stale_bookmark",
+            json!({"code": "conflict", "message": "conflict: stale_bookmark"}),
+        ),
+        (
+            "sample_future_conflict",
+            json!({"code": "conflict", "message": "conflict: workflow cell rejected the step"}),
+        ),
+    ];
+    for (n, (code, body)) in refusals.into_iter().enumerate() {
         let owner =
             t.h.client_on("tenant-cx", &format!("seat-cx-{n}"), CellPool::Desktop)
                 .await;
         let start = owner.start_v2("single-issue-cycle").await;
         assert_eq!(start.status, StatusCode::OK, "{}", start.body);
         t.desktop[0].fail_next_with_error(409, code);
-        let r = owner
-            .post(
-                "/v1/workflows/cancel",
-                json!({"run_token": start.body["run_token"]}),
-            )
-            .await;
+        let r = cancel(&owner, &start.body["run_token"]).await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{code}: {}", r.body);
-        assert_eq!(r.body["code"], "instance_finished", "{code}: {}", r.body);
+        assert_eq!(r.body, body, "{code}");
+        let r = cancel(&owner, &start.body["run_token"]).await;
+        assert_eq!(r.status, StatusCode::OK, "{code}: {}", r.body);
+        assert_eq!(r.body["decision"]["body"]["code"], "cancelled", "{code}");
     }
+
+    let owner =
+        t.h.client_on("tenant-cx", "seat-cx-f", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    t.desktop[0].fail_next_with_error(409, "instance_finished");
+    let r = cancel(&owner, &start.body["run_token"]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.body["code"], "instance_finished", "{}", r.body);
 }
 
 /// Two cancels of a child the cell ended on its own, with tokens of
@@ -17260,6 +17287,94 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     let m = t.h.get("/v1/metrics").await.raw;
     assert!(
         metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
+        "{}",
+        String::from_utf8_lossy(&m)
+    );
+}
+
+/// Tamma #888: a run or child whose stored step or wait the cell cannot
+/// read is listed with the cell's mark, and nothing is dropped. A reason
+/// this gateway does not know leaves only the reason out. A readable run
+/// has neither field, whatever else the cell says of it.
+#[tokio::test]
+async fn an_active_run_the_cell_cannot_read_is_listed_with_its_mark() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ur", "seat-ur", CellPool::Desktop)
+            .await;
+    let marked = |run_id: &str, stage: &str, waiting_for: &str, reason: Value| {
+        let mut v = active_entry(run_id, stage, 2);
+        v["waiting_for"] = json!(waiting_for);
+        v["decision_unreadable"] = json!(true);
+        v["decision_unreadable_reason"] = reason;
+        v
+    };
+    let id = || uuid::Uuid::new_v4().to_string();
+    let step = marked(&id(), "at-step", "step", json!("not_decodable"));
+    let human = marked(&id(), "at-wait", "human", json!("not_readable"));
+    let unknown = marked(&id(), "unknown", "step", json!("made_up_reason"));
+    let parent_id = id();
+    let mut parent = active_entry(&parent_id, "parent", 2);
+    parent["waiting_for"] = json!("children");
+    parent["children"] = json!([
+        marked(&parent_id, "child", "step", json!("not_decodable")),
+        active_entry(&parent_id, "good-child", 1),
+    ]);
+    let good = active_entry(&id(), "good", 1);
+    // Not the cell's to say: a reason, or a `false`, without the mark.
+    let mut unmarked = active_entry(&id(), "unmarked", 1);
+    unmarked["decision_unreadable"] = json!(false);
+    unmarked["decision_unreadable_reason"] = json!("not_readable");
+    // A mark of another shape is no mark, and never loses the run.
+    let mut odd = active_entry(&id(), "odd", 1);
+    odd["decision_unreadable"] = json!("true");
+    odd["decision_unreadable_reason"] = json!("not_readable");
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({"protocol_version": "v2",
+               "runs": [step, human, unknown, parent, good, unmarked, odd]}),
+    );
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let runs = r.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 7, "{}", r.body);
+    let children = runs[3]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 2, "{}", r.body);
+    let mark = |v: &Value| {
+        (
+            v["stage_id"].as_str().expect("stage").to_owned(),
+            v["waiting_for"].as_str().expect("waiting_for").to_owned(),
+            v.get("decision_unreadable").cloned(),
+            v.get("decision_unreadable_reason").cloned(),
+        )
+    };
+    let want = |stage: &str, waiting_for: &str, mark: bool, reason: Option<&str>| {
+        (
+            stage.to_owned(),
+            waiting_for.to_owned(),
+            mark.then_some(json!(true)),
+            reason.map(|r| json!(r)),
+        )
+    };
+    assert_eq!(
+        runs.iter().chain(children).map(mark).collect::<Vec<_>>(),
+        [
+            want("at-step", "step", true, Some("not_decodable")),
+            want("at-wait", "human", true, Some("not_readable")),
+            want("unknown", "step", true, None),
+            want("parent", "children", false, None),
+            want("good", "step", false, None),
+            want("unmarked", "step", false, None),
+            want("odd", "step", false, None),
+            want("child", "step", true, Some("not_decodable")),
+            want("good-child", "step", false, None),
+        ]
+    );
+    assert!(runs[1].get("wait").is_none(), "{}", r.body);
+    assert!(!String::from_utf8_lossy(&r.raw).contains("made_up_reason"));
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(
+        metrics_has(&m, "tamma_brain_active_runs_dropped_total 0"),
         "{}",
         String::from_utf8_lossy(&m)
     );
@@ -18970,6 +19085,11 @@ async fn a_routed_cell_ending_with_no_record_stays_instance_finished() {
 
 /// Puts the next step of a run at a wait for a person (`wait-1`, at `plan`).
 fn wait_next(t: &Topology) {
+    wait_next_until(t, 0);
+}
+
+/// [`wait_next`] with a deadline; `0` is none.
+fn wait_next_until(t: &Topology, expires_at_ms: u64) {
     use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
         assumptions: None,
@@ -18986,7 +19106,7 @@ fn wait_next(t: &Topology) {
         action_key: None,
         assumed: None,
         assumption_reason: None,
-        expires_at_ms: Some(0),
+        expires_at_ms: Some(expires_at_ms),
         questions: None,
         binds: None,
         question_fill: None,
@@ -19085,6 +19205,10 @@ mod history;
 #[path = "elsa_cells/engine21.rs"]
 mod engine21;
 
+// Tamma #888: a run the cell cannot read (`409 run_unreadable`).
+#[path = "elsa_cells/unreadable.rs"]
+mod unreadable;
+
 // Tamma engine 21 on the real cells (real_cell_contract): the calls that got
 // their own type, the cell's own endings, red_tests_edited.
 #[path = "elsa_cells/real_engine21.rs"]
@@ -19094,6 +19218,14 @@ use real_engine21::*;
 #[path = "elsa_cells/engine22.rs"]
 mod engine22;
 
+// Tamma engine 23 (#889): tool_sha256, accepted_open_findings.
+#[path = "elsa_cells/engine23.rs"]
+mod engine23;
+
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;
+
+// Tamma engine 23 and `run_unreadable` on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine23.rs"]
+mod real_engine23;

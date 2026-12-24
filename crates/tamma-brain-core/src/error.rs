@@ -3,9 +3,20 @@
 //! Messages are deliberately generic: they never echo tokens, keys, internal
 //! stage graphs or the precise reason a cryptographic check failed.
 
-use tamma_brain_protocol::{BrainError, ErrorCode};
+use tamma_brain_protocol::{
+    BrainError, ErrorCode, UnreadableReason, CELL_CONFLICT_NEEDS_NEWER_CELL,
+    CELL_CONFLICT_RUN_UNREADABLE,
+};
 
 pub type CoreResult<T> = Result<T, CoreError>;
+
+/// A step already took another receipt. The whole public message is
+/// contract: Tamma Desktop matches it after its one resend without a field
+/// the gateway did not know (docs/DESKTOP-CLIENT.md).
+pub const DIFFERENT_RECEIPT: &str = "a different receipt was already submitted for this step";
+
+/// The conflict of a resume at a wait that is open.
+pub const AWAITING_HUMAN: &str = "run is awaiting human response; supply wait_id and choice";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CoreError {
@@ -55,6 +66,16 @@ pub enum CoreError {
     StaleStep,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// The cell cannot read what the run waits for (`409 run_unreadable`,
+    /// Tamma #888). The run is left as it is. Like the next one it is its
+    /// own kind, not a [`CoreError::Conflict`]: the client did nothing
+    /// wrong, so the gateway does not count it against the seat.
+    #[error("conflict: {CELL_CONFLICT_RUN_UNREADABLE}")]
+    RunUnreadable { reason: Option<UnreadableReason> },
+    /// The cell is too old for the run (`409 needs_newer_cell`, after a
+    /// rollback) and leaves it as it is.
+    #[error("conflict: {CELL_CONFLICT_NEEDS_NEWER_CELL}")]
+    NeedsNewerCell,
     #[error("the run has already finished")]
     InstanceFinished,
     #[error("not a root run")]
@@ -155,6 +176,8 @@ impl CoreError {
             CoreError::Replay => ErrorCode::ReplayDetected,
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
+            // The one place that gives these their public code.
+            CoreError::RunUnreadable { .. } | CoreError::NeedsNewerCell => ErrorCode::Conflict,
             CoreError::InstanceFinished => ErrorCode::InstanceFinished,
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
@@ -192,6 +215,8 @@ impl CoreError {
             CoreError::StaleStep
             | CoreError::NotAvailable(_)
             | CoreError::Conflict(_)
+            | CoreError::RunUnreadable { .. }
+            | CoreError::NeedsNewerCell
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool
@@ -237,6 +262,7 @@ impl CoreError {
             },
             reason: match self {
                 CoreError::SubflowUnavailable { reason, .. } => reason.map(str::to_string),
+                CoreError::RunUnreadable { reason } => reason.map(|r| r.as_str().to_string()),
                 _ => None,
             },
         }
@@ -246,6 +272,38 @@ impl CoreError {
 #[cfg(test)]
 mod step_refusal_tests {
     use super::*;
+
+    /// Contract: Tamma Desktop (0.1.72 and later) matches these two messages
+    /// exactly, under `code: "conflict"`, and then stops asking. Installed
+    /// Desktops cannot read an unknown code. Never change a string here.
+    #[test]
+    fn the_messages_of_a_run_another_cell_must_carry_on_are_contract() {
+        let body = |e: CoreError| {
+            assert_eq!(e.http_status(), 409);
+            serde_json::to_value(e.to_wire(None)).expect("json")
+        };
+        assert_eq!(
+            body(CoreError::NeedsNewerCell),
+            serde_json::json!({"code": "conflict", "message": "conflict: needs_newer_cell"})
+        );
+        assert_eq!(
+            body(CoreError::RunUnreadable { reason: None }),
+            serde_json::json!({"code": "conflict", "message": "conflict: run_unreadable"})
+        );
+        for (reason, name) in [
+            (UnreadableReason::NotDecodable, "not_decodable"),
+            (UnreadableReason::NotReadable, "not_readable"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).expect("json"), name);
+            assert_eq!(
+                body(CoreError::RunUnreadable {
+                    reason: Some(reason)
+                }),
+                serde_json::json!({"code": "conflict", "message": "conflict: run_unreadable",
+                                   "reason": name})
+            );
+        }
+    }
 
     /// Tamma Desktop matches the step refusal on its code and on this exact
     /// message prefix; the capability it lacks is `missing_capability`.

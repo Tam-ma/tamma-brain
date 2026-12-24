@@ -172,7 +172,7 @@ fi
 if grep -q 'SpecRepairTurns = "stages.output.repair_turns"' "$engine_cs"; then
   export CELL_CONTRACT_REPAIR_TURNS=1
 fi
-# Engine 21 cells (Tamma a24fdbf5): the calls that got their own type, each for a client that
+# Engine 21 cells: the calls that got their own type, each for a client that
 # declares its own capability (#871: git_action git.branch.delete.local, forge_action
 # forge.pr.comment and forge.pr.review.comment), the cell saying it ended a run itself
 # (#874: ended_by_cell), and a change to the red tests with no reason asked about with its own
@@ -211,6 +211,23 @@ fi
 if [[ "$CELL_ENGINE" -ge 22 ]]; then
   export CELL_CONTRACT_REVIEW_CALL_STAGE=1
 fi
+# Engine 23 cells (Tamma #889): the hash of a missing tool on a fact (tool_sha256), a person's
+# choice that accepts open findings (accepted_open_findings on the ending), and
+# tool-availability ending with install_requested. real_cell_disputes runs them on the second
+# index (real_engine23.rs).
+if grep -q 'SpecAcceptsOpenFindings = "stages.routes.accepts_open_findings"' "$engine_cs" \
+  && grep -q 'RuleInstallRequested = "desktop-coding install_requested"' "$engine_cs" \
+  && grep -q '\[JsonPropertyName("accepted_open_findings")\]' "$dtos" \
+  && grep -q '\[JsonPropertyName("tool_sha256")\]' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/RefusalDtos.cs"; then
+  export CELL_CONTRACT_ENGINE_23=1
+fi
+# Cells that refuse a run they cannot read by name, and mark it in the active list (Tamma
+# #888): real_cell_disputes makes a stored step and a stored wait unreadable in the Desktop
+# database, and cancels such a run.
+if grep -q '409, "run_unreadable"' "$bridge_cs" \
+  && grep -q '\[JsonPropertyName("decision_unreadable")\]' "$dtos"; then
+  export CELL_CONTRACT_RUN_UNREADABLE=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
@@ -218,12 +235,13 @@ fi
 # REQUIRE_LOCAL_FLOWS=1, REQUIRE_ASSUMPTIONS=1, REQUIRE_MARKED_ANSWERS=1,
 # REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1, REQUIRE_ENGINE_21_CALLS=1,
 # REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1,
-# REQUIRE_REFUSAL_FLOWS=1, REQUIRE_REVIEW_CALL_STAGE=1) fails here when the source check above misses one, instead of skipping its cases or
-# checking the older catalog.
+# REQUIRE_REFUSAL_FLOWS=1, REQUIRE_REVIEW_CALL_STAGE=1, REQUIRE_ENGINE_23=1,
+# REQUIRE_RUN_UNREADABLE=1) fails here when the source check above misses one, instead of
+# skipping its cases or checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
   ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
-  RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS REVIEW_CALL_STAGE; do
+  RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS REVIEW_CALL_STAGE ENGINE_23 RUN_UNREADABLE; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -239,6 +257,7 @@ echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCA
 echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
 echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
 echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0}); refusal flows: ${CELL_CONTRACT_REFUSAL_FLOWS:-0} (required: ${REQUIRE_REFUSAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_FLOWS:-0}); call stage 'review': ${CELL_CONTRACT_REVIEW_CALL_STAGE:-0} (required: ${REQUIRE_REVIEW_CALL_STAGE:-0})"
+echo ">>> Engine 23: ${CELL_CONTRACT_ENGINE_23:-0} (required: ${REQUIRE_ENGINE_23:-0}); run_unreadable: ${CELL_CONTRACT_RUN_UNREADABLE:-0} (required: ${REQUIRE_RUN_UNREADABLE:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -607,16 +626,16 @@ else
   echo ">>> Rollback check NOT RUN: no ROLLBACK_REF for this cell version"
 fi
 
-# Disputed refusals (engine 22), last: real_cell_disputes publishes the store's second index,
-# starts the cells above again on it, walks its cases, and with a rollback image leaves runs
-# for those cells too, then takes them on again.
+# Disputed refusals (engine 22) and the engine 23 cases, last: real_cell_disputes publishes the
+# store's second index, starts the cells above again on it, walks its cases, and with a rollback
+# image of an older engine leaves runs for those cells too, then takes them on again.
 if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
   export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
     scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_engine22::real_cell_disputes -- --ignored --exact --nocapture
   echo ">>> Refusal dispute check: passed"
-elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 ]]; then
-  echo "::error::this cell version requires the refusal dispute check, but there is no second index for it (it needs the flow store and refusal_flows)" >&2
+elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 || "${REQUIRE_ENGINE_23:-0}" == 1 || "${REQUIRE_RUN_UNREADABLE:-0}" == 1 ]]; then
+  echo "::error::this cell version requires the refusal dispute, engine 23 or run_unreadable cases, but there is no second index for it (it needs the flow store and refusal_flows)" >&2
   exit 1
 else
   echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"

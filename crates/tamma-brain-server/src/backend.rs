@@ -52,10 +52,11 @@ use tamma_brain_protocol::{
     HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
     OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, WaitOption, WaitQuestion, WaitingFor,
-    WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier, CELL_ERROR_CLIENT_UPDATE_REQUIRED,
-    MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
+    StartRunResponse, StepDirective, SubWorkflowSpawn, UnreadableReason, WaitOption, WaitQuestion,
+    WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
+    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS,
+    MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     client_declares, is_refusal_disputed, triage::DESKTOP_CODING_WORKFLOW_ID,
@@ -63,8 +64,7 @@ use tamma_brain_protocol::{
     CELL_ERROR_NO_MEASURED_FAILURE, CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
 };
 use tamma_brain_protocol::{
-    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
-    CELL_CONFLICT_NEEDS_NEWER_CELL, MAX_FOR_EACH_FLOWS,
+    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -324,6 +324,33 @@ fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
         Some(true) if is_ending(&r.decision) => Ok(true),
         Some(_) => Err(upstream("cell returned ended_by_cell out of bounds")),
     }
+}
+
+/// Most stages a cell's flow has (`CatalogFlowPolicy.MaxStages`), so the most
+/// `accepted_open_findings` names.
+const MAX_ACCEPTED_STAGES: usize = 64;
+
+/// The stages where a person accepted open findings, for the client beside
+/// the ending the cell answers with (Tamma engine 23): one or more stage
+/// ids, each once. A list that is anything else, or beside no ending, is
+/// left out and logged, never its content: the ending must not be lost over
+/// a note on it.
+fn accepted_open_findings(r: &mut InternalCellDirectiveResponse) -> Option<Vec<String>> {
+    let list = r.accepted_open_findings.take()?;
+    let stages = serde_json::from_value::<Vec<String>>(list)
+        .ok()
+        .filter(|ids| {
+            is_ending(&r.decision)
+                && (1..=MAX_ACCEPTED_STAGES).contains(&ids.len())
+                && ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| is_valid_id(id) && !ids[..i].contains(id))
+        });
+    if stages.is_none() {
+        tracing::warn!("cell returned accepted_open_findings out of bounds; left out");
+    }
+    stages
 }
 
 /// Whether the gateway itself keeps a wait of `workflow_id` raised for
@@ -874,9 +901,9 @@ struct CellErrorCodeBody {
     /// Legacy fallback error code field (`{"code":"unknown_instance"}`).
     #[serde(default)]
     code: Option<String>,
-    /// Why a `503 flow_unavailable` or `subflow_unavailable` was refused. Any JSON value, so a
-    /// malformed one never hides `error`; read only through
-    /// [`CellErrorCodeBody::flow_reason`].
+    /// Why a `503 flow_unavailable` or `subflow_unavailable`, or a `409 run_unreadable`, was
+    /// refused. Any JSON value, so a malformed one never hides `error`; read only through
+    /// [`CellErrorCodeBody::flow_reason`] and [`CellErrorCodeBody::unreadable_reason`].
     #[serde(default)]
     reason: Option<serde_json::Value>,
 }
@@ -900,6 +927,14 @@ impl CellErrorCodeBody {
     fn flow_reason(&self) -> Option<&'static str> {
         let reason = self.reason.as_ref().and_then(serde_json::Value::as_str)?;
         CELL_FLOW_REASONS.iter().copied().find(|k| *k == reason)
+    }
+
+    /// The `reason` of a `409 run_unreadable`; `None` for an unknown,
+    /// missing or non-string one.
+    fn unreadable_reason(&self) -> Option<UnreadableReason> {
+        // Only a string: serde also takes an object naming one.
+        let reason = self.reason.as_ref().filter(|r| r.is_string())?;
+        serde_json::from_value(reason.clone()).ok()
     }
 }
 
@@ -946,12 +981,14 @@ fn workflow_not_available() -> CoreError {
 
 /// A cell's `409` as the client sees it (Tamma #806): status 409 always.
 /// `WORKFLOW.NOT_AVAILABLE` and `instance_finished` have public codes of
-/// their own; the cell's other documented conflict codes reach the client
-/// as the message's code, as its `400` codes do. Anything else is the
-/// generic conflict.
+/// their own; `run_unreadable` and `needs_newer_cell` are kinds of their own
+/// ([`left_for_another_cell`]). The cell's other documented conflict codes
+/// reach the client as the message's code, as its `400` codes do. Anything
+/// else is the generic conflict.
 fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
     use tamma_brain_protocol::{
-        CELL_CONFLICT_CODES, CELL_CONFLICT_INSTANCE_FINISHED, CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
+        CELL_CONFLICT_CODES, CELL_CONFLICT_INSTANCE_FINISHED, CELL_CONFLICT_NEEDS_NEWER_CELL,
+        CELL_CONFLICT_RUN_UNREADABLE, CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     };
     let Some(code) = body.and_then(|b| CELL_CONFLICT_CODES.iter().find(|c| b.has_code(c)).copied())
     else {
@@ -960,8 +997,22 @@ fn cell_conflict(body: Option<&CellErrorCodeBody>) -> CoreError {
     match code {
         CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE => workflow_not_available(),
         CELL_CONFLICT_INSTANCE_FINISHED => CoreError::InstanceFinished,
+        CELL_CONFLICT_RUN_UNREADABLE => CoreError::RunUnreadable {
+            reason: body.and_then(CellErrorCodeBody::unreadable_reason),
+        },
+        CELL_CONFLICT_NEEDS_NEWER_CELL => CoreError::NeedsNewerCell,
         code => CoreError::Conflict(code),
     }
+}
+
+/// Whether the cell refused the run because it cannot read it or is too old
+/// for it, and left it as it is for a cell that can. A cell too old says so
+/// before it looks whether the run has ended.
+fn left_for_another_cell(e: &CoreError) -> bool {
+    matches!(
+        e,
+        CoreError::RunUnreadable { .. } | CoreError::NeedsNewerCell
+    )
 }
 
 async fn read_cell_error_body(resp: &mut reqwest::Response) -> Option<CellErrorCodeBody> {
@@ -1554,6 +1605,7 @@ fn public_run(
         }
         None => (Vec::new(), None),
     };
+    let unreadable = r.decision_unreadable == Some(true);
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -1562,6 +1614,8 @@ fn public_run(
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         wait,
+        decision_unreadable: unreadable.then_some(true),
+        decision_unreadable_reason: r.decision_unreadable_reason.filter(|_| unreadable),
         children,
         child_states,
         round: r.round,
@@ -2788,6 +2842,15 @@ impl ElsaCellBackend {
         }
     }
 
+    /// The run's recorded ending, or the cell's refusal `e` while it has
+    /// none.
+    fn recorded_ending_or(&self, claims: &RunClaims, e: CoreError) -> CoreResult<Advanced> {
+        match self.recorded_ending(claims) {
+            Err(CoreError::InstanceFinished) => Err(e),
+            r => r,
+        }
+    }
+
     /// How a run the cell reports finished (`409 instance_finished` to a
     /// receipt) ended: its recorded ending, else what a resume reads from
     /// the cell. A finished instance never runs again, so that resume
@@ -2836,6 +2899,7 @@ impl ElsaCellBackend {
             .map_err(|e| match e {
                 // Anything but an ending: the run is finished all the same.
                 CoreError::Conflict(_) => CoreError::InstanceFinished,
+                e if left_for_another_cell(&e) => CoreError::InstanceFinished,
                 e => e,
             })?;
         if cell_ended(&resp)? {
@@ -2867,6 +2931,7 @@ impl ElsaCellBackend {
         let protocol_version = next.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&next)?,
@@ -2898,8 +2963,10 @@ impl ElsaCellBackend {
     ) -> CoreResult<Advanced> {
         // run_context is a v2 field: a v1 client never sees it.
         let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
+        let accepted = accepted_open_findings(&mut resp);
         let mut adv = self.apply_decision(next, resp, now_ms, allow_budget_halt)?;
         adv.response.run_context = run_context;
+        adv.response.accepted_open_findings = accepted;
         Ok(adv)
     }
 
@@ -2943,6 +3010,7 @@ impl ElsaCellBackend {
                 let stage = directive.stage_id.clone();
                 Ok(Advanced {
                     response: NextStepResponse {
+                        accepted_open_findings: None,
                         run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
@@ -3016,6 +3084,7 @@ impl ElsaCellBackend {
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
+                        accepted_open_findings: None,
                         run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
@@ -3345,6 +3414,7 @@ impl ElsaCellBackend {
         let protocol_version = parent.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&parent)?,
@@ -3702,6 +3772,8 @@ impl ElsaCellBackend {
         // gets that ending, never a proof built on it.
         let resp = match resp {
             Err(CoreError::InstanceFinished) => return self.ended(ctx, &claims, now_ms).await,
+            // It may have ended too: the run's recorded ending, if it has one.
+            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             r => r?,
         };
         // An ending the cell made on its own: the run's one record, never
@@ -3840,14 +3912,13 @@ impl ElsaCellBackend {
         // A run that has ended, with an ending the bridge does not replay
         // (`409 instance_finished`: a cancel, or a step's answer), or that
         // the cell is too old to read (`needs_newer_cell`, after a
-        // rollback): the run's recorded ending, if it has one.
+        // rollback) or cannot read (`run_unreadable`): the run's recorded
+        // ending, if it has one.
         let resp = match resp {
             Err(e @ (CoreError::InstanceFinished | CoreError::Conflict(_))) => {
-                return match self.recorded_ending(&claims) {
-                    Err(CoreError::InstanceFinished) => Err(e),
-                    r => r,
-                }
+                return self.recorded_ending_or(&claims, e)
             }
+            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             r => r?,
         };
         // A resume the cell answers with the step it was at, under the same
@@ -3926,6 +3997,7 @@ impl ElsaCellBackend {
 
     /// A resume with a wait's token. The run's recorded ending, if it has
     /// one, or one the cell now says it made ([`Self::left_the_wait`]).
+    /// A run the cell cannot read or is too old for is refused by that name.
     /// Anything else is refused as ever: the wait is open, an answer may
     /// still be on its way, the cell is from before engine 21 and never says
     /// so (a run there learns its ending through its answer), or the cell
@@ -3949,6 +4021,9 @@ impl ElsaCellBackend {
         {
             Ok(Some(ended)) => return Ok(ended),
             Ok(None) => {}
+            // The cell cannot read the run, or is too old for it (after a
+            // rollback): no answer could go through either.
+            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             // Out of service, down, or an answer that cannot be read.
             Err(
                 e @ (CoreError::CellUnavailable { .. }
@@ -3965,9 +4040,9 @@ impl ElsaCellBackend {
         }
         // Another request may have recorded the ending meanwhile.
         match self.recorded_ending(&claims) {
-            Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
-                "run is awaiting human response; supply wait_id and choice",
-            )),
+            Err(CoreError::InstanceFinished) => {
+                Err(CoreError::Conflict(tamma_brain_core::error::AWAITING_HUMAN))
+            }
             r => r,
         }
     }
@@ -4015,6 +4090,7 @@ impl ElsaCellBackend {
             )
             .await;
         let resp = match resp {
+            Err(e) if left_for_another_cell(&e) => return Err(e),
             Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
                 return Ok(None)
             }
@@ -4249,22 +4325,18 @@ impl ElsaCellBackend {
             )
             .await;
         let resp = match resp {
-            // The cell is too old for this run (after a rollback) and looks
-            // no further: the run's recorded ending, if it has one, else the
-            // run is still open and the client must know its cancel did not
-            // happen.
-            Err(e @ CoreError::Conflict(CELL_CONFLICT_NEEDS_NEWER_CELL)) => {
-                return match self.recorded_ending(&claims) {
-                    Err(CoreError::InstanceFinished) => Err(e),
-                    r => r,
-                }
+            // Of the conflicts only `409 instance_finished` says that the run
+            // has ended; it goes to the client as it is. After any other the
+            // run is still open, and the client must know that its cancel did
+            // not happen: the run's recorded ending, if it has one, else the
+            // cell's refusal. The cells up to engine 22 give a cancel one
+            // conflict, `needs_newer_cell` (after a rollback), and answer a
+            // finished run with its ending. Tamma #888's cancels a run it
+            // cannot read.
+            Err(e @ (CoreError::Conflict(_) | CoreError::NotAvailable(_))) => {
+                return self.recorded_ending_or(&claims, e)
             }
-            // The token held here is not terminal, so any other cell conflict
-            // means the run finished meanwhile (`instance_finished`). Newer
-            // cells answer with the final directive instead.
-            Err(CoreError::Conflict(_) | CoreError::NotAvailable(_)) => {
-                return Err(CoreError::InstanceFinished)
-            }
+            Err(e) if left_for_another_cell(&e) => return self.recorded_ending_or(&claims, e),
             r => r?,
         };
         // The cell answers with how the run ended: `halt (cancelled)` when this

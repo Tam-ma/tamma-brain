@@ -1,4 +1,4 @@
-//! Tamma engine 21 (a24fdbf5) on the real cells, for real_cell_contract:
+//! Tamma engine 21 on the real cells, for real_cell_contract:
 //! the calls that got their own type (#871), each held back from a client
 //! without its own capability; the endings the cell says it made itself
 //! (#874: `ended_by_cell`), on a cancel and on a wait its timer ends; and the

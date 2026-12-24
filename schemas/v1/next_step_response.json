@@ -8,6 +8,16 @@
     "run_token"
   ],
   "properties": {
+    "accepted_open_findings": {
+      "description": "With an ending only (Full, Tamma engine 23): the ids of the stages where a person chose to go on, or to finish, while something found was still open (a review problem, a known issue, tech debt, an unchecked criterion), each once and in order. For the client's report. Left out when there is none. A child run's ending has its own.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "decision": {
       "$ref": "#/definitions/Decision"
     },
