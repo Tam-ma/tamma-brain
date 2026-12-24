@@ -1907,8 +1907,9 @@ async fn real_cell_contract() {
                 .await;
             red_tests_edited_cases(&seat, gateway).await;
         }
-        // Engine 22 (Tamma #875, #877): a disputed refusal and a debug
-        // start from a measured failure, on a seat of their own.
+        // Engine 22 (Tamma #875, #877): a debug start from a measured
+        // failure, and where a dispute does not belong, on a seat of their
+        // own. The disputes themselves are real_cell_disputes'.
         if real_engine22::refusal_dispute_found() {
             let gateway = gateway_check(
                 "Refusal dispute check",
@@ -2950,12 +2951,13 @@ const LATER_READS_FLOW: &str = "fix-and-check";
 /// A flow with more than one gate is listed once per gate; `ship-release` has
 /// its gates from its child flow `release-part`. The gates a flow's file
 /// shows by itself (file_gates) are added to these (gates_of).
-const GATES: [(&str, &str); 11] = [
+const GATES: [(&str, &str); 12] = [
     ("answer-reviews", "data_calls"),
     ("file-issues", "data_calls"),
     ("plan", "calls_and_fill"),
     ("publish-release", "data_calls"),
     ("publish-release", "release_publish"),
+    ("review-changes", "data_calls"),
     ("ship-release", "data_calls"),
     ("ship-release", "release_publish"),
     ("spec", "seats"),
@@ -4176,6 +4178,13 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
     let pr = if capability == MARKED_ANSWERS {
         "#127, the gateway PR for engine 20"
+    } else if [
+        tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
+        tamma_brain_protocol::CAPABILITY_REFUSAL_FLOWS,
+    ]
+    .contains(&capability)
+    {
+        "the gateway PR for engine 22 (Tamma b1bd00b5)"
     } else if capability == RED_TESTS_EDITED
         || ENGINE_21_CALLS.iter().any(|(_, _, c)| *c == capability)
     {
@@ -6306,28 +6315,52 @@ fn cycle_receipt(stage: &str) -> Value {
     }
 }
 
-/// Every cell has logged the store index it took (after a swap: the new
-/// containers' logs only).
+/// The log of a cell's container (after a swap: the new one's only).
+fn cell_log(files: &str, svc: &str) -> String {
+    let log = compose(files)
+        .args(["logs", "--no-color", svc])
+        .output()
+        .expect("docker compose logs");
+    String::from_utf8_lossy(&log.stdout).into_owned()
+}
+
+/// Every cell has logged the store index it took.
 async fn store_in_use(check: &str, files: &str) {
+    index_in_use(check, files, None).await;
+}
+
+/// Every cell has logged that it took the store's index `seq`, or any.
+async fn index_in_use(check: &str, files: &str, seq: Option<u64>) {
+    let index = seq.map_or("Brain flows: index ".to_string(), |n| {
+        format!("Brain flows: index {n} in use")
+    });
     for (svc, _) in CONTRACT_CELLS {
         let mut in_use = false;
         for _ in 0..60 {
-            let log = compose(files)
-                .args(["logs", "--no-color", svc])
-                .output()
-                .expect("docker compose logs");
-            let log = String::from_utf8_lossy(&log.stdout).into_owned();
-            if log
+            if cell_log(files, svc)
                 .lines()
-                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
+                .any(|l| l.contains(&index) && l.contains("in use"))
             {
                 in_use = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        assert!(in_use, "{svc} took no store index");
+        assert!(in_use, "{svc} took no store index ({index})");
         eprintln!(">>> {check}: {svc} has the store index in use");
+    }
+}
+
+/// No cell skipped a flow of the store (as run.sh checks for the first
+/// index): every one is a flow the test runs.
+fn none_skipped(check: &str, files: &str) {
+    for (svc, _) in CONTRACT_CELLS {
+        let log = cell_log(files, svc);
+        let skipped: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("Brain flow ") && l.contains("skipped"))
+            .collect();
+        assert!(skipped.is_empty(), "{check}: {svc}: {skipped:#?}");
     }
 }
 
@@ -19061,6 +19094,6 @@ use real_engine21::*;
 #[path = "elsa_cells/engine22.rs"]
 mod engine22;
 
-// Tamma engine 22 on the real cells (real_cell_contract).
+// Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;

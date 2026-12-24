@@ -7,6 +7,7 @@
 //! ```text
 //! cell_contract_store build --flows <dir> --out <dir> --channel <channel>
 //!     [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]...
+//!     [--next-flows <dir>]
 //! cell_contract_store serve --store <dir> --listen <addr>
 //! ```
 //!
@@ -16,10 +17,17 @@
 //!   `--prompts` adds the prompt files `<dir>/<role>/<action>.md` (and
 //!   `<role>/_system.md`), listed under the index's `prompts` (Tamma engine
 //!   13). `--max-engine` leaves out the flows that need a newer cell engine,
-//!   so a cell under test skips none of the store's flows.
+//!   so a cell under test skips none of the store's flows. `--next-flows` also
+//!   signs, with the same key, the index of the store's next publish (`seq` 2):
+//!   the flows and versions of that folder beside the others, the newest
+//!   version of each the active one. It goes to `next/<channel>/index.json`,
+//!   which no relay serves; a test publishes it by putting it in the place of
+//!   `<channel>/index.json`. The files it lists are in the channel from the
+//!   start.
 //! - `serve` answers `GET /v1/lite/flow-store/<channel>/<key>` from that folder
 //!   with the Lite Worker's own relay code: the same HMAC check
 //!   (`FLOW_RELAY_KEYS`, `kid:base64url`) and channels (`BRAIN_FLOW_CHANNELS`).
+//!   It reads the folder again for each request, so a publish needs no restart.
 //!   It logs the method, path and status of each request, never a header.
 
 use std::{
@@ -47,7 +55,7 @@ const TARGET: &str = "brain";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]...\n       cell_contract_store serve --store <dir> --listen <addr>"
+        "usage: cell_contract_store build --flows <dir> --out <dir> --channel <channel> [--prompts <dir>] [--max-engine <n>] [--disable <flow-id>]... [--next-flows <dir>]\n       cell_contract_store serve --store <dir> --listen <addr>"
     );
     std::process::exit(2)
 }
@@ -82,14 +90,17 @@ fn main() {
             let max_engine =
                 optional("--max-engine").map(|n| n.parse::<u32>().unwrap_or_else(|_| usage()));
             let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let flows = [Path::new(one("--flows"))];
             let store = Store {
-                flows: Path::new(one("--flows")),
+                flows: &flows,
+                seq: 1,
                 prompts: optional("--prompts").map(Path::new),
                 channel: one("--channel"),
                 disabled: &disabled,
                 max_engine,
             };
-            let files = build_store(&store, &key).unwrap_or_else(|e| {
+            let next = optional("--next-flows").map(Path::new);
+            let files = build_stores(&store, next, &key).unwrap_or_else(|e| {
                 eprintln!("cell_contract_store build: {e}");
                 std::process::exit(1)
             });
@@ -112,7 +123,9 @@ fn main() {
 
 /// What `build` puts in the store.
 struct Store<'a> {
-    flows: &'a Path,
+    /// The folders with the flows; one flow may have versions in several.
+    flows: &'a [&'a Path],
+    seq: u64,
     /// `<role>/<action>.md` and `<role>/_system.md`.
     prompts: Option<&'a Path>,
     channel: &'a str,
@@ -127,6 +140,40 @@ fn engine_of(requires: &str) -> Option<u32> {
     requires.strip_prefix(">=")?.parse().ok()
 }
 
+/// The store, and with `next` the index of its next publish beside it
+/// (`next/<channel>/index.json`), with the files only that one lists.
+fn build_stores(
+    store: &Store<'_>,
+    next: Option<&Path>,
+    key: &SigningKey,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = build_store(store, key)?;
+    let Some(next) = next else { return Ok(files) };
+    let mut flows = store.flows.to_vec();
+    flows.push(next);
+    let published = Store {
+        flows: &flows,
+        seq: store.seq + 1,
+        ..*store
+    };
+    let index = format!("{}/{INDEX_FILE}", store.channel);
+    for (name, bytes) in build_store(&published, key)? {
+        if name == index {
+            files.insert(format!("next/{name}"), bytes);
+        } else {
+            files.insert(name, bytes);
+        }
+    }
+    Ok(files)
+}
+
+/// `x.y.z` as numbers, to order versions.
+fn version_of(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.split('.').map(|n| n.parse().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
 /// Every file of the store, by its object key (`<channel>/index.json`,
 /// `<channel>/flows/<id>/<x.y.z>.json`, `<channel>/prompts/<role>/<action>/<sha256>.md`),
 /// with the index signed by `key`.
@@ -135,21 +182,27 @@ fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, V
     let mut files = BTreeMap::new();
     let mut index_flows = Map::new();
     // Each folder is a flow; other files (the script that wrote them) are not.
-    let mut ids: Vec<_> = read_dir(flows)?
-        .into_iter()
-        .filter(|id| flows.join(id).is_dir())
-        .collect();
-    ids.sort();
-    for id in ids {
+    let mut ids = BTreeMap::<String, Vec<(String, PathBuf)>>::new();
+    for dir in flows {
+        for id in read_dir(dir)? {
+            if dir.join(&id).is_dir() {
+                let versions = ids.entry(id.clone()).or_default();
+                for name in read_dir(&dir.join(&id))? {
+                    let path = dir.join(&id).join(&name);
+                    versions.push((name, path));
+                }
+            }
+        }
+    }
+    for (id, names) in ids {
         let mut versions = Map::new();
-        let mut names = read_dir(&flows.join(&id))?;
-        names.sort();
         let mut active = None;
-        for name in names {
+        for (name, path) in names {
             let Some(version) = name.strip_suffix(".json") else {
                 continue;
             };
-            let bytes = std::fs::read(flows.join(&id).join(&name)).map_err(|e| e.to_string())?;
+            let number = version_of(version).ok_or(format!("{id}/{name}: not x.y.z.json"))?;
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
             let def: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{id}/{name}: not JSON ({e})"))?;
             let engine = def["requires"]["engine"]
@@ -171,15 +224,17 @@ fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, V
                 entry["calls"] = Value::Object(calls.clone());
             }
             files.insert(format!("{channel}/flows/{id}/{name}"), bytes);
-            versions.insert(version.to_string(), entry);
-            active = Some(version.to_string());
+            if versions.insert(version.to_string(), entry).is_some() {
+                return Err(format!("{id}/{name}: in two folders"));
+            }
+            active = active.max(Some((number, version.to_string())));
         }
         // Every version needs a newer engine than the cell's.
         if versions.is_empty() && store.max_engine.is_some() {
             continue;
         }
         let mut flow =
-            json!({"active": active.ok_or(format!("{id}: no version"))?, "versions": versions});
+            json!({"active": active.ok_or(format!("{id}: no version"))?.1, "versions": versions});
         if disabled.contains(&id.as_str()) {
             flow["enabled"] = json!(false);
         }
@@ -194,7 +249,7 @@ fn build_store(store: &Store<'_>, key: &SigningKey) -> Result<BTreeMap<String, V
         "schema": INDEX_SCHEMA,
         "target": TARGET,
         "channel": channel,
-        "seq": 1,
+        "seq": store.seq,
         "commit": "0".repeat(40),
         "flows": index_flows,
     });
@@ -301,7 +356,10 @@ fn load_store(dir: &Path) -> BTreeMap<String, Vec<u8>> {
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
-                out.insert(key, std::fs::read(&path).expect("store file"));
+                // A publish may move an index while the folder is read.
+                if let Ok(bytes) = std::fs::read(&path) {
+                    out.insert(key, bytes);
+                }
             }
         }
     }
@@ -311,7 +369,6 @@ fn load_store(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 struct Relay {
-    store: BTreeMap<String, Vec<u8>>,
     keys: RelayKeys,
     channels: Vec<String>,
 }
@@ -321,6 +378,7 @@ impl Relay {
     /// waits, so the answer is ready at once.
     fn answer(
         &self,
+        store: &BTreeMap<String, Vec<u8>>,
         method: &str,
         path: &str,
         has_query: bool,
@@ -333,7 +391,7 @@ impl Relay {
             headers,
         };
         now_or_never(relay_flow_store(
-            &self.store,
+            store,
             Some(&self.keys),
             &self.channels,
             &req,
@@ -353,10 +411,10 @@ fn serve(store: &Path, listen: &str) {
             std::process::exit(1)
         });
     let relay = std::sync::Arc::new(Relay {
-        store: load_store(store),
         keys,
         channels: channels(std::env::var("BRAIN_FLOW_CHANNELS").ok().as_deref()),
     });
+    let dir: std::sync::Arc<Path> = store.into();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -364,7 +422,7 @@ fn serve(store: &Path, listen: &str) {
         .expect("runtime");
     rt.block_on(async move {
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let relay = relay.clone();
+            let (relay, dir) = (relay.clone(), dir.clone());
             async move {
                 let headers: Vec<(String, String)> = req
                     .headers()
@@ -375,6 +433,7 @@ fn serve(store: &Path, listen: &str) {
                     .collect();
                 let path = req.uri().path().to_string();
                 let r = relay.answer(
+                    &load_store(&dir),
                     req.method().as_str(),
                     &path,
                     req.uri().query().is_some(),
@@ -435,9 +494,10 @@ mod tests {
     }
 
     /// The flows of `dir` on `staging`, without prompts or an engine cap.
-    fn plain<'a>(dir: &'a Path, disabled: &'a [&'a str]) -> Store<'a> {
+    fn plain<'a>(dir: &'a [&'a Path], disabled: &'a [&'a str]) -> Store<'a> {
         Store {
             flows: dir,
+            seq: 1,
             prompts: None,
             channel: "staging",
             disabled,
@@ -446,7 +506,11 @@ mod tests {
     }
 
     fn payload(files: &BTreeMap<String, Vec<u8>>) -> Value {
-        let envelope: Value = serde_json::from_slice(&files["staging/index.json"]).expect("env");
+        payload_of(&files["staging/index.json"])
+    }
+
+    fn payload_of(index: &[u8]) -> Value {
+        let envelope: Value = serde_json::from_slice(index).expect("env");
         serde_json::from_slice(&b64d(envelope["payload"].as_str().expect("payload")).expect("b64"))
             .expect("payload json")
     }
@@ -457,7 +521,7 @@ mod tests {
     fn the_index_is_signed_with_the_test_key_for_brain_cells() {
         let key = SigningKey::from_bytes(&[7; 32]);
         let dir = flows();
-        let files = build_store(&plain(dir.path(), &["off"]), &key).expect("store");
+        let files = build_store(&plain(&[dir.path()], &["off"]), &key).expect("store");
         let trusted = [(TEST_KEY_ID.to_string(), key.verifying_key())];
         let t = verify_index(&files["staging/index.json"], &trusted, TARGET, "staging")
             .expect("verifies");
@@ -479,7 +543,7 @@ mod tests {
     fn the_index_lists_each_file_as_the_cell_reads_it() {
         let key = SigningKey::from_bytes(&[7; 32]);
         let dir = flows();
-        let files = build_store(&plain(dir.path(), &["off"]), &key).expect("store");
+        let files = build_store(&plain(&[dir.path()], &["off"]), &key).expect("store");
         let p = payload(&files);
         assert_eq!(p["target"], "brain");
         let parent = &p["flows"]["parent"];
@@ -496,7 +560,7 @@ mod tests {
             .is_none());
         assert_eq!(p["flows"]["off"]["enabled"], false);
         assert!(parent.get("enabled").is_none());
-        assert!(build_store(&plain(dir.path(), &["nope"]), &key).is_err());
+        assert!(build_store(&plain(&[dir.path()], &["nope"]), &key).is_err());
     }
 
     /// `--max-engine` leaves out the flows that need a newer engine, and
@@ -513,10 +577,11 @@ mod tests {
         let action = "---\nversion: 3\nvariables: conventions, plan\n---\nDo it.\n";
         std::fs::write(prompts.path().join("made_up/_system.md"), system).expect("write");
         std::fs::write(prompts.path().join("made_up/probe.md"), action).expect("write");
+        let roots = [dir.path()];
         let store = Store {
             prompts: Some(prompts.path()),
             max_engine: Some(10),
-            ..plain(dir.path(), &["off"])
+            ..plain(&roots, &["off"])
         };
         let files = build_store(&store, &key).expect("store");
         let p = payload(&files);
@@ -539,13 +604,57 @@ mod tests {
         assert!(build_store(&store, &key).is_err());
     }
 
+    /// `--next-flows`: the first index is as without it; the next one, signed
+    /// with the same key at `seq` 2, also lists the other folder's versions,
+    /// each flow's newest (by number) active, and every file it lists is in
+    /// the channel.
+    #[test]
+    fn the_next_index_adds_versions_and_leaves_the_first_as_it_was() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let dir = flows();
+        let next = tempfile::tempdir().expect("tmp");
+        for (id, version) in [("child", "1.10.0"), ("child", "1.9.0"), ("added", "1.0.0")] {
+            std::fs::create_dir_all(next.path().join(id)).expect("dir");
+            std::fs::write(
+                next.path().join(id).join(format!("{version}.json")),
+                json!({"definitionId": id, "requires": {"engine": ">=22"}}).to_string(),
+            )
+            .expect("write");
+        }
+        let roots = [dir.path()];
+        let store = plain(&roots, &["off"]);
+        let alone = build_store(&store, &key).expect("store");
+        let files = build_stores(&store, Some(next.path()), &key).expect("stores");
+        assert_eq!(payload(&files), payload(&alone));
+        for (name, bytes) in &alone {
+            assert_eq!(&files[name], bytes, "{name}");
+        }
+        let trusted = [(TEST_KEY_ID.to_string(), key.verifying_key())];
+        let index = &files["next/staging/index.json"];
+        let t = verify_index(index, &trusted, TARGET, "staging").expect("verifies");
+        assert_eq!(t.index.seq, 2);
+        let p = payload_of(index);
+        assert_eq!(p["flows"]["child"]["active"], "1.10.0");
+        assert_eq!(p["flows"]["added"]["active"], "1.0.0");
+        assert_eq!(p["flows"]["parent"], payload(&files)["flows"]["parent"]);
+        assert_eq!(p["flows"]["off"]["enabled"], false);
+        for flow in p["flows"].as_object().expect("flows").values() {
+            for v in flow["versions"].as_object().expect("versions").values() {
+                let path = format!("staging/{}", v["path"].as_str().expect("path"));
+                assert_eq!(v["sha256"], hex::encode(sha256(&[&files[&path]])), "{path}");
+            }
+        }
+        // The same version in both folders is a mistake.
+        assert!(build_stores(&store, Some(dir.path()), &key).is_err());
+    }
+
     /// The relay answers a request signed with its key, as the cell signs
     /// it, and refuses one that is not.
     #[test]
     fn the_relay_serves_signed_requests_only() {
         let material = [9u8; 32];
+        let store = BTreeMap::from([("production/index.json".to_string(), b"idx".to_vec())]);
         let relay = Relay {
-            store: BTreeMap::from([("production/index.json".to_string(), b"idx".to_vec())]),
             keys: RelayKeys::parse(&format!("contract-desktop:{}", b64e(&material))).expect("keys"),
             channels: channels(None),
         };
@@ -564,12 +673,13 @@ mod tests {
                 ("x-tamma-flow-relay-sig".to_string(), sig.to_string()),
             ]
         };
-        let ok = relay.answer("GET", &path, false, &signed(&sig));
+        let ok = relay.answer(&store, "GET", &path, false, &signed(&sig));
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, b"idx");
-        let bad = relay.answer("GET", &path, false, &signed(&"0".repeat(64)));
+        let bad = relay.answer(&store, "GET", &path, false, &signed(&"0".repeat(64)));
         assert_eq!(bad.status, 401);
         let missing = relay.answer(
+            &store,
             "GET",
             &format!("{FLOW_RELAY_PREFIX}production/nope.json"),
             false,

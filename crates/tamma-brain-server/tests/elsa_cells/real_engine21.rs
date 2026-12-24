@@ -44,9 +44,12 @@ const ENGINE_21: u32 = 21;
 /// The made-up flows with the engine 21 calls. The review stage of
 /// `answer-reviews` is `post_review`, not `review`: engine 21 at a24fdbf5
 /// wrongly applies the coded flows' `review` rule to catalog flows (a
-/// succeeded receipt without `review_approved` fails). Fixed in engine 22,
-/// whose contract test will use a call stage named `review`.
+/// succeeded receipt without `review_approved` fails). Tamma #887 fixed it
+/// in engine 22: REVIEW_FLOW.
 const CALL_FLOWS: [&str; 2] = ["tidy-branches", "answer-reviews"];
+/// The made-up engine 22 flow whose call stage is named `review` (Tamma
+/// #887): in the store of cells of engine 22 and later only.
+const REVIEW_FLOW: &str = "review-changes";
 /// The made-up SaaS flow whose gate waits 60 seconds, then ends the run as
 /// HOLD_ENDING.
 const HOLD_FLOW: &str = "short-hold";
@@ -75,7 +78,7 @@ pub(super) fn red_tests_edited_found() -> bool {
 
 /// CELL_CONTRACT_<feature>=1; a matrix entry that requires it
 /// (REQUIRE_<feature>=1) fails here without it (run.sh fails first).
-fn required_or_found(feature: &str) -> bool {
+pub(super) fn required_or_found(feature: &str) -> bool {
     let on = |name: String| std::env::var(name).is_ok_and(|v| v == "1");
     let found = on(format!("CELL_CONTRACT_{feature}"));
     assert!(
@@ -87,7 +90,12 @@ fn required_or_found(feature: &str) -> bool {
 
 /// A next-step of `cur` with `receipt`, declaring `capabilities` in the
 /// header on this request.
-async fn next_declaring(c: &Client<'_>, cur: &Cursor, receipt: Value, capabilities: &str) -> Resp {
+pub(super) async fn next_declaring(
+    c: &Client<'_>,
+    cur: &Cursor,
+    receipt: Value,
+    capabilities: &str,
+) -> Resp {
     c.post_with_headers(
         NEXT_STEP,
         json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
@@ -141,7 +149,17 @@ pub(super) async fn engine_21_call_cases(c: &Client<'_>, gateway: bool) {
             "this gateway does not take {cap} from the header"
         );
     }
-    for flow in CALL_FLOWS {
+    let mut flows = CALL_FLOWS.to_vec();
+    if store_flows().iter().any(|f| f.id == REVIEW_FLOW) {
+        // Its receipt is a call's like any other: `succeeded`, and nothing
+        // said of a review.
+        let stages = &store_spec(REVIEW_FLOW)["stages"];
+        assert_eq!(stages[1]["stage_id"], "review", "{}", shown(stages));
+        let done = call_receipt("forge.pr.review.comment", "done");
+        assert!(done.get("review_approved").is_none());
+        flows.push(REVIEW_FLOW);
+    }
+    for flow in flows {
         let spec = store_spec(flow);
         let stages = spec["stages"].as_array().expect("stages").clone();
         let caps: Vec<&str> = stages
@@ -427,7 +445,8 @@ pub(super) async fn ended_by_cell_cases(c: &Client<'_>) {
 }
 
 /// A red-test hash other than the one coding_receipt reports at red.
-const CHANGED_RED_TESTS: &str = "7e57000000000000000000000000000000000000000000000000000000000002";
+pub(super) const CHANGED_RED_TESTS: &str =
+    "7e57000000000000000000000000000000000000000000000000000000000002";
 
 /// A made-up `desktop-coding` root (protocol v2, in a run context) of a
 /// client whose start declares `capabilities`, stepped through design and
@@ -525,7 +544,7 @@ fn check_red_edit_wait(check: &str, wait: &Value) {
 }
 
 /// The run ends with a cancel; the seat keeps none.
-async fn cancelled(c: &Client<'_>, check: &str, cur: &Cursor) {
+pub(super) async fn cancelled(c: &Client<'_>, check: &str, cur: &Cursor) {
     let r = cancel(c, &cur.run_token).await;
     assert_eq!(r.status, StatusCode::OK, "{check}: {}", shown(&r.body));
 }
@@ -704,7 +723,7 @@ async fn active_list(c: &Client<'_>) -> Resp {
 }
 
 /// How many runs the list holds.
-fn listed(r: &Resp) -> usize {
+pub(super) fn listed(r: &Resp) -> usize {
     assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
     r.body["runs"].as_array().expect("runs").len()
 }

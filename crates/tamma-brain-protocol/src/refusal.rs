@@ -189,7 +189,7 @@ fn checks_ok(ids: &[String]) -> bool {
 }
 
 fn sha_or_none(s: &Option<String>) -> bool {
-    s.as_deref().is_none_or(sha256_ok)
+    s.as_deref().map_or(true, sha256_ok)
 }
 
 /// The refusal a step answers (`refusal` on the step).
@@ -216,7 +216,7 @@ impl StepRefusal {
             && refusal_name_ok(&self.code)
             && refusal_name_ok(&self.stage)
             && sha256_ok(&self.subject_sha256)
-            && self.dispute_id.as_deref().is_none_or(dispute_id_ok)
+            && self.dispute_id.as_deref().map_or(true, dispute_id_ok)
     }
 }
 
@@ -366,7 +366,7 @@ impl RefusalFact {
         refusal_name_ok(&self.code)
             && sha_or_none(&self.expected_sha256)
             && sha_or_none(&self.observed_sha256)
-            && self.count.is_none_or(count_ok)
+            && self.count.map_or(true, count_ok)
     }
 }
 
@@ -392,7 +392,7 @@ impl RefusalVerification {
             && self
                 .measured
                 .as_ref()
-                .is_none_or(RefusalMeasurement::is_valid)
+                .map_or(true, RefusalMeasurement::is_valid)
     }
 }
 
@@ -417,11 +417,13 @@ impl StepReceiptRefusals<'_> {
     /// Their shape. `coding.measured_seq` is a whole number from 0 to
     /// `u32::MAX`, or `null`, as the cell reads it.
     pub fn is_valid(&self) -> bool {
-        self.refusal.is_none_or(RefusalReport::is_valid)
-            && self.dispute.is_none_or(RefusalDispute::is_valid)
-            && self.verification.is_none_or(RefusalVerification::is_valid)
+        self.refusal.map_or(true, RefusalReport::is_valid)
+            && self.dispute.map_or(true, RefusalDispute::is_valid)
             && self
-                .measured_seq
-                .is_none_or(|v| v.is_null() || v.as_u64().is_some_and(|n| n <= u32::MAX as u64))
+                .verification
+                .map_or(true, RefusalVerification::is_valid)
+            && self.measured_seq.map_or(true, |v| {
+                v.is_null() || v.as_u64().is_some_and(|n| n <= u32::MAX as u64)
+            })
     }
 }
