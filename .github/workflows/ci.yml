@@ -200,6 +200,8 @@ jobs:
         run: scripts/test-cell-log-summary.sh
       - name: Lite deploy failure path (contract retry, rollback; fake curl and wrangler)
         run: scripts/test-lite-rollback.sh
+      - name: A real-cell test that did not run is a failure
+        run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
 
@@ -233,7 +235,57 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The cell after that: Tamma a24fdbf5 (engine 21: #871, the calls git_action
+          # The next cell: Tamma b1bd00b5 (engine 22: #875, #877 and #880, a refused result
+          # of desktop-coding disputed by the client and settled by the cell, for clients that
+          # declare refusal_dispute, and a desktop-debug start from a measured failure; #878,
+          # the flows requirement-question and tool-availability a settled dispute starts, for
+          # clients that also declare refusal_flows; #887, a catalog flow's call stage named
+          # `review`; with every engine before it, as below). The move is from bb8d481 to
+          # this image: engines 20 and 21, below, were never deployed.
+          - name: engine 22, b1bd00b5
+            ref: b1bd00b58e694f33dee2095dd48989dbf701ebd2
+            # S1 upgrade check: from the cells in production (bb8d481, below).
+            upgrade_from: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            # Rollback check: back to the cells in production on these databases,
+            # then forward again (real_cell_rollback).
+            rollback_to: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            upgrade_runs: "1"
+            stage_prompts: "1"
+            file_pools: "1"
+            data_calls: "1"
+            orchestrator_asks: "1"
+            later_reads: "1"
+            release_publish: "1"
+            fan_out_states: "1"
+            open_approval_waits: "1"
+            read_only_steps: "1"
+            pr_delivery: "1"
+            preview_teardown: "1"
+            local_flows: "1"
+            assumptions: "1"
+            marked_answers: "1"
+            history_incomplete: "1"
+            repair_turns: "1"
+            engine_21_calls: "1"
+            ended_by_cell: "1"
+            red_tests_edited: "1"
+            refusal_dispute: "1"
+            refusal_flows: "1"
+            review_call_stage: "1"
+            gateway_read_only_steps: "1"
+            gateway_pr_delivery: "1"
+            gateway_preview_teardown: "1"
+            gateway_local_flows: "1"
+            gateway_marked_answers: "1"
+            # The engine 21 capabilities: this gateway takes them from the header.
+            gateway_engine_21_calls: "1"
+            # And it seals an ending only the cell's ended_by_cell marks as the cell's.
+            gateway_ended_by_cell: "1"
+            gateway_red_tests_edited: "1"
+            # The engine 22 capabilities, from the header of every request.
+            gateway_refusal_dispute: "1"
+            gateway_refusal_flows: "1"
+          # Not deployed: Tamma a24fdbf5 (engine 21: #871, the calls git_action
           # git.branch.delete.local and forge_action forge.pr.comment and
           # forge.pr.review.comment, each for clients that declare its own capability, which
           # the run token does not keep; #874, a cell's ending it says it made itself
@@ -277,7 +329,7 @@ jobs:
             # And it seals an ending only the cell's ended_by_cell marks as the cell's.
             gateway_ended_by_cell: "1"
             gateway_red_tests_edited: "1"
-          # The next cell: Tamma f7aced72 (engine 20: #862, what Tamma assumed in the coded
+          # Not deployed: Tamma f7aced72 (engine 20: #862, what Tamma assumed in the coded
           # Desktop flows, beside the person's answers; #867, for a client that declares
           # marked_answers, an automatic answer only to an option the wait marks for the
           # Orchestrator; #869, a run whose stored events cannot be read answered as an
@@ -382,6 +434,9 @@ jobs:
           REQUIRE_ENGINE_21_CALLS: ${{ matrix.cell.engine_21_calls }}
           REQUIRE_ENDED_BY_CELL: ${{ matrix.cell.ended_by_cell }}
           REQUIRE_RED_TESTS_EDITED: ${{ matrix.cell.red_tests_edited }}
+          REQUIRE_REFUSAL_DISPUTE: ${{ matrix.cell.refusal_dispute }}
+          REQUIRE_REFUSAL_FLOWS: ${{ matrix.cell.refusal_flows }}
+          REQUIRE_REVIEW_CALL_STAGE: ${{ matrix.cell.review_call_stage }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}
@@ -390,6 +445,8 @@ jobs:
           REQUIRE_GATEWAY_ENGINE_21_CALLS: ${{ matrix.cell.gateway_engine_21_calls }}
           REQUIRE_GATEWAY_ENDED_BY_CELL: ${{ matrix.cell.gateway_ended_by_cell }}
           REQUIRE_GATEWAY_RED_TESTS_EDITED: ${{ matrix.cell.gateway_red_tests_edited }}
+          REQUIRE_GATEWAY_REFUSAL_DISPUTE: ${{ matrix.cell.gateway_refusal_dispute }}
+          REQUIRE_GATEWAY_REFUSAL_FLOWS: ${{ matrix.cell.gateway_refusal_flows }}
         run: tests/cell-contract/run.sh
       # The Desktop clients transcripts (made-up flows only): a new cell build's
       # fixed answers are checked in from here.

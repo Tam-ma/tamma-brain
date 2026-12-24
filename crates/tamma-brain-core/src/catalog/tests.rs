@@ -434,6 +434,7 @@ mod routing {
                         client_request_id: None,
                         protocol_version: Some("v2".into()),
                         inputs: None,
+                        measured_failure: None,
                     },
                     NOW,
                 )

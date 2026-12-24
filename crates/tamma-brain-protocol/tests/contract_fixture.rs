@@ -122,6 +122,7 @@ fn step_keys_match_the_type_and_the_fixture() {
         "count_targets",
         "prompt",
         "read_only",
+        "refusal",
     ] {
         fullest.insert(later.into());
     }

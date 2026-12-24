@@ -107,6 +107,7 @@ fn ship_engine(pack_json: &str) -> Engine {
 
 fn ship_request(protocol_version: Option<&str>) -> StartRunRequest {
     StartRunRequest {
+        measured_failure: None,
         capabilities: Some(vec![
             tamma_brain_protocol::CAPABILITY_OPTIONAL_MAX_TURNS.into()
         ]),

@@ -141,6 +141,9 @@ struct Inner {
     /// When set, the next `respond` (an answer or a resume) answers with
     /// this decision.
     respond_reply: Mutex<Option<InternalCellDecision>>,
+    /// When set, the next resume moves the run on to this decision, also
+    /// from an open wait (see [`MockCell::resume_moves_to`]).
+    resume_moves: Mutex<Option<InternalCellDecision>>,
     /// `child_states` on every run `/workflows/active` reports.
     active_child_states: Mutex<Option<Vec<tamma_brain_protocol::ChildState>>>,
     /// `children` entries on every run `/workflows/active` reports.
@@ -287,6 +290,7 @@ impl MockCell {
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             respond_reply: Mutex::new(None),
+            resume_moves: Mutex::new(None),
             active_child_states: Mutex::new(None),
             active_children: Mutex::new(None),
             reask_child_waiting: std::sync::atomic::AtomicBool::new(false),
@@ -425,6 +429,13 @@ impl MockCell {
     /// The next `respond`, an answer or a resume, answers with `decision`.
     pub fn respond_with(&self, decision: InternalCellDecision) {
         *self.inner.respond_reply.lock().expect("lock") = Some(decision);
+    }
+
+    /// The next resume moves the run on to `decision` with a new bookmark,
+    /// also from an open wait: a Tamma engine 22 cell, when the resume no
+    /// longer declares what the open dispute needs.
+    pub fn resume_moves_to(&self, decision: InternalCellDecision) {
+        *self.inner.resume_moves.lock().expect("lock") = Some(decision);
     }
 
     /// Every run `/workflows/active` reports carries `states`.
@@ -1345,6 +1356,7 @@ async fn next(
                 questions_from: None,
                 reads_stages: None,
                 answer_stays_local: None,
+                measured_failure: None,
             }),
         );
     }
@@ -1393,6 +1405,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1465,6 +1478,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1553,6 +1567,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1971,6 +1986,25 @@ async fn respond_now(
         }
         if inst.bookmark != req.bookmark_token {
             return bridge_conflict("stale_bookmark");
+        }
+    }
+    if req.resume_state.is_some() {
+        let moves = inner.resume_moves.lock().expect("lock").take();
+        if let Some(d) = moves {
+            let stage = match &d {
+                InternalCellDecision::Execute(s) => s.stage_id.clone(),
+                _ => inst.stage.clone(),
+            };
+            let bm = advance_bookmark(&inner, &req.elsa_instance_id, &stage);
+            if let Some(i) = inner
+                .instances
+                .lock()
+                .expect("lock")
+                .get_mut(&req.elsa_instance_id)
+            {
+                i.pending_wait = None;
+            }
+            return respond(req.elsa_instance_id, bm, d);
         }
     }
     if inst.bookmark != req.bookmark_token {
