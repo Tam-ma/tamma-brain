@@ -9993,7 +9993,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
         step_json["exact_calls"] = serde_json::Value::Array(chunk.to_vec());
         let step: InternalStep = serde_json::from_value(step_json.clone()).expect("step");
         t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
-        // Engine 21's calls are not kept in the run token: a client that
+        // The calls of engines 21 and 22 are not kept in the run token: a client that
         // takes them declares them on each next-step.
         let next = owner
             .post_with_headers(
@@ -10003,7 +10003,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
                 &[(
                     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
                     "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
-                     forge_pr_review_comment",
+                     forge_pr_review_comment, refusal_dispute",
                 )],
             )
             .await;

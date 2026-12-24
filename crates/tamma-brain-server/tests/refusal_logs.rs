@@ -1,5 +1,6 @@
 //! Tamma engine 22: a receipt's `refusal`, `dispute` and `verification`,
-//! its free text, and a step's or a wait's refusal fields are work content:
+//! its free text, a step's or a wait's refusal fields and the inputs of a
+//! refusal's flow are work content:
 //! they never reach the gateway's log, on a path that takes them or one
 //! that refuses them, and a refusal never echoes them. Its own test binary:
 //! it installs a global trace subscriber. Made-up values only.
@@ -92,9 +93,27 @@ fn refusal_fields_never_reach_the_log() {
             assert!(!raw.contains(BAD_CANARY), "echoed: {raw}");
         };
 
-        // Refused: the client did not declare `refusal_dispute`.
-        let cur = Cursor::from_start(&c.start_v2("single-issue-cycle").await);
+        let coding = || async {
+            let start = c
+                .post(
+                    "/v1/workflows/start",
+                    json!({"workflow_id": "desktop-coding", "issue": issue(),
+                           "protocol_version": "v2",
+                           "run_context": {"device_id": "dev-1", "thread_id": "thread-1",
+                                           "origin": "chat"}}),
+                )
+                .await;
+            assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+            Cursor::from_start(&start)
+        };
+        // Passed on without the capability; the cell's to judge.
+        let cur = coding().await;
         let r = next(&cur, with_fields(CANARY), "optional_max_turns").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        // Refused by the cell.
+        let cur = coding().await;
+        cell.fail_next_with_error(400, "unexpected_dispute");
+        let r = next(&cur, with_fields(CANARY), with).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         no_echo(&r);
         // Refused: out of bounds.
@@ -123,6 +142,18 @@ fn refusal_fields_never_reach_the_log() {
             "expires_at_ms": 0,
         }))
         .expect("wait");
+        // A refusal's flow with free text in a code's place.
+        let InternalCellDecision::Execute(s) = common::cell::execute("ask") else {
+            unreachable!()
+        };
+        let flow: InternalCellDecision = serde_json::from_value(json!({
+            "kind": "spawn_sub_workflows", "body": {
+                "stage_id": "refusal_flow", "await_all": true,
+                "children": [{"elsa_instance_id": "flow-made-up-1",
+                              "bookmark_token": "flow-bookmark-1",
+                              "workflow_id": "requirement-question", "role": "orchestrator",
+                              "step": s, "inputs": {"question_code": BAD_CANARY}}]}}))
+        .expect("spawn");
         for (decision, caps, status) in [
             (
                 InternalCellDecision::Execute(refusing.clone()),
@@ -144,8 +175,13 @@ fn refusal_fields_never_reach_the_log() {
                 "optional_max_turns",
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
+            (
+                flow,
+                "optional_max_turns, refusal_dispute, refusal_flows",
+                StatusCode::BAD_GATEWAY,
+            ),
         ] {
-            let cur = Cursor::from_start(&c.start_v2("single-issue-cycle").await);
+            let cur = coding().await;
             cell.next_step_with(decision);
             let r = next(&cur, receipt(&["plan"]), caps).await;
             assert_eq!(r.status, status, "{}", r.body);

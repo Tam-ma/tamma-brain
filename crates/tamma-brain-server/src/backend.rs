@@ -60,8 +60,7 @@ use tamma_brain_protocol::{
 use tamma_brain_protocol::{
     client_declares, is_refusal_disputed, triage::DESKTOP_CODING_WORKFLOW_ID,
     triage::DESKTOP_DEBUG_WORKFLOW_ID, CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS,
-    CELL_ERROR_NO_MEASURED_FAILURE, CELL_ERROR_UNEXPECTED_MEASURED_FAILURE,
-    REFUSAL_DISPUTED_PERSON_ONLY, STAGE_REFUSAL_FLOW,
+    CELL_ERROR_NO_MEASURED_FAILURE, CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
@@ -327,39 +326,28 @@ fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
     }
 }
 
-/// Whether the gateway itself keeps answers to a wait of `workflow_id`
-/// raised for `reason` for the person: every one to `desktop-coding`'s
+/// Whether the gateway itself keeps a wait of `workflow_id` raised for
+/// `reason` for the person: `desktop-coding`'s
 /// [`WAIT_REASON_RED_TESTS_EDITED`], as the cell's own rule has it
-/// (`OnlyAPersonAnswers`, Tamma engine 21), and at its
-/// [`WAIT_REFUSAL_DISPUTED`] (engine 22) the two in
-/// [`REFUSAL_DISPUTED_PERSON_ONLY`]. The one place that says so: such a wait
-/// is sealed in the run token ([`PendingWait::of_cell`]), and no other is,
-/// and [`is_persons_answer`] refuses anyone else's answer to it.
+/// (`OnlyAPersonAnswers`, Tamma engine 21). The one place that says so: such
+/// a wait is sealed in the run token ([`PendingWait::of_cell`]), and no other
+/// is, and [`is_persons_wait`] refuses anyone else's answer to it.
 ///
 /// [`WAIT_REASON_RED_TESTS_EDITED`]: tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
-/// [`WAIT_REFUSAL_DISPUTED`]: tamma_brain_protocol::WAIT_REFUSAL_DISPUTED
 fn only_the_person_answers(workflow_id: &str, reason: &str) -> bool {
-    is_refusal_disputed(workflow_id, Some(reason))
-        || (workflow_id == DESKTOP_CODING_WORKFLOW_ID
-            && reason == tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED)
+    workflow_id == tamma_brain_protocol::triage::DESKTOP_CODING_WORKFLOW_ID
+        && reason == tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
 }
 
 /// Whether `claims` are at the wait `wait_id` and only the person answers
-/// it with `choice`. An older gateway carries a sealed wait along to later
-/// steps and waits, so it counts only while the run waits, and only for the
-/// wait it names (a run never uses a wait id twice). A token with none says
-/// nothing: the cell decides. So does it about the marks of the other
-/// options of a disputed refusal.
-fn is_persons_answer(claims: &RunClaims, wait_id: &str, choice: &str) -> bool {
+/// it. An older gateway carries a sealed wait along to later steps and
+/// waits, so it counts only while the run waits, and only for the wait it
+/// names (a run never uses a wait id twice). A token with none says nothing:
+/// the cell decides.
+fn is_persons_wait(claims: &RunClaims, wait_id: &str) -> bool {
     claims.is_awaiting_human()
         && claims.pending_wait.as_ref().is_some_and(|w| {
-            w.wait_id == wait_id
-                && only_the_person_answers(&claims.workflow_id, &w.reason_code)
-                && (!is_refusal_disputed(&claims.workflow_id, Some(&w.reason_code))
-                    // As the cell reads a choice: trimmed, any case.
-                    || REFUSAL_DISPUTED_PERSON_ONLY
-                        .iter()
-                        .any(|c| choice.trim().eq_ignore_ascii_case(c)))
+            w.wait_id == wait_id && only_the_person_answers(&claims.workflow_id, &w.reason_code)
         })
 }
 
@@ -3801,8 +3789,9 @@ impl ElsaCellBackend {
             }
             // The person's alone. A cell from before engine 21, after a
             // rollback, would take any answer, so it is not asked.
-            if req.answered_by != Some(AnsweredBy::User)
-                && choice.is_some_and(|c| is_persons_answer(&claims, w, c))
+            if choice.is_some()
+                && req.answered_by != Some(AnsweredBy::User)
+                && is_persons_wait(&claims, w)
             {
                 return Err(CoreError::BadRequest(
                     tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER.into(),

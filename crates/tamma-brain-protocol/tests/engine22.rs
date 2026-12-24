@@ -1,16 +1,17 @@
-//! Tamma engine 22 (#875, #877): a disputed refusal of `desktop-coding`.
-//! The examples are copies of Tamma 09d32ed1's contract examples (every
-//! value made up); the shared contract file is pinned once engine 22 is
-//! frozen. Each must read and write back exactly, each needs
-//! `refusal_dispute`, and each field's shape is bounded.
+//! Tamma engine 22 (#877, #878, #880, #887 at b1bd00b5): a disputed refusal
+//! of `desktop-coding` and the flows it can start. The examples are the
+//! shared contract file's (every value made up; `the_examples_are_the_
+//! contracts`). Each must read and write back exactly, each needs its
+//! capability, and each field's shape is bounded.
 
 use serde_json::{json, Value};
 use tamma_brain_protocol::{
     internal::{InternalAwaitHuman, InternalCellNextStepRequest, InternalCellRespondRequest},
-    known_capabilities, step_capabilities, step_lacks, ExactCall, MeasuredFailure, StartRunRequest,
-    StepExtras, StepLack, StepReceipt, StepRefusal, CAPABILITY_REFUSAL_DISPUTE,
-    ENGINE_22_CELL_ERRORS, KNOWN_CAPABILITIES, REFUSAL_DISPUTED_PERSON_ONLY,
-    SEALED_STEP_CAPABILITIES, WAIT_REFUSAL_DISPUTED,
+    known_capabilities, refusal_flow_inputs_ok, refusal_flow_lacks, step_capabilities, step_lacks,
+    ExactCall, MeasuredFailure, StartRunRequest, StepExtras, StepLack, StepReceipt, StepRefusal,
+    CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS, ENGINE_22_CELL_ERRORS,
+    KNOWN_CAPABILITIES, REFUSAL_FLOWS, SEALED_STEP_CAPABILITIES, STAGE_REFUSAL_FLOW,
+    WAIT_REFUSAL_DISPUTED,
 };
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -23,7 +24,7 @@ fn verify_call() -> Value {
            "dispute_id": "dp-0123456789abcdef", "evidence_sha256": E})
 }
 
-pub fn step_refusals() -> Vec<Value> {
+fn step_refusals() -> Vec<Value> {
     vec![
         json!({"refusal_id": "rf-0123456789abcdef", "code": "red_tests_edited", "stage": "green",
                "step_seq": 4, "subject_sha256": B, "measured_seq": 10, "dispute_allowed": true}),
@@ -35,7 +36,7 @@ pub fn step_refusals() -> Vec<Value> {
     ]
 }
 
-pub fn receipts() -> Vec<Value> {
+fn receipts() -> Vec<Value> {
     vec![
         json!({"status": "needs_revision", "documents": [], "tests_passed": true,
                "coding": {"red_tests_sha256": A, "tests_total": 9, "change_sha256": C, "measured_seq": 10},
@@ -66,12 +67,12 @@ pub fn receipts() -> Vec<Value> {
     ]
 }
 
-pub fn measured_failure() -> Value {
+fn measured_failure() -> Value {
     json!({"measured_seq": 11, "stage": "green", "tests_total": 9, "tests_failed": 2,
            "failed_checks": [], "red_tests_sha256": A, "change_sha256": C})
 }
 
-pub fn waits() -> Vec<Value> {
+fn waits() -> Vec<Value> {
     vec![
         json!({"wait_id": "wait-green-1", "stage_id": "green", "kind": "escalation",
                "reason_code": "refusal_disputed", "question": "Sample question?",
@@ -94,20 +95,145 @@ fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(v: &Value) -> T
 }
 
 #[test]
-fn the_capability_is_known_negotiable_and_never_sealed() {
+fn the_capabilities_are_known_negotiable_and_never_sealed() {
     assert_eq!(CAPABILITY_REFUSAL_DISPUTE, "refusal_dispute");
-    assert!(KNOWN_CAPABILITIES.contains(&CAPABILITY_REFUSAL_DISPUTE));
-    assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_REFUSAL_DISPUTE));
+    assert_eq!(CAPABILITY_REFUSAL_FLOWS, "refusal_flows");
+    for c in [CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS] {
+        assert!(KNOWN_CAPABILITIES.contains(&c));
+        assert!(!SEALED_STEP_CAPABILITIES.contains(&c));
+    }
     let mut req: StartRunRequest = serde_json::from_value(
         json!({"workflow_id": "w", "issue": {"title": "t", "summary": "s"}}),
     )
     .expect("start");
-    tamma_brain_protocol::merge_header_capabilities_all(&mut req, ["refusal_dispute"])
-        .expect("header");
+    tamma_brain_protocol::merge_header_capabilities_all(
+        &mut req,
+        ["refusal_flows", "refusal_dispute"],
+    )
+    .expect("header");
     assert_eq!(
         known_capabilities(req.capabilities.as_deref()),
-        Some(vec!["refusal_dispute".to_string()])
+        Some(vec![
+            "refusal_dispute".to_string(),
+            "refusal_flows".to_string()
+        ])
     );
+}
+
+/// The copies in this file are the pinned contract file's own examples.
+#[test]
+fn the_examples_are_the_contracts() {
+    let f: Value = serde_json::from_str(include_str!(
+        "../../../schemas/contract/brain-protocol-contract.v1.json"
+    ))
+    .expect("fixture");
+    let has = |key: &str, v: &Value| f[key].as_array().is_some_and(|a| a.contains(v));
+    assert!(has("exact_calls", &verify_call()));
+    for r in receipts() {
+        assert!(has("receipts", &r), "{r}");
+    }
+    let text = f.to_string();
+    for v in step_refusals()
+        .into_iter()
+        .chain(waits())
+        .chain([measured_failure()])
+    {
+        assert!(text.contains(&v.to_string()), "{v}");
+    }
+}
+
+/// Only the closed codes the cell starts a refusal's flow with; a text, an
+/// unknown code or input, or a missing one is not taken.
+#[test]
+fn a_refusal_flows_inputs_are_codes_only() {
+    let ok = |flow: &str, v: Value| {
+        let inputs = serde_json::from_value(v).expect("inputs");
+        refusal_flow_inputs_ok(flow, Some(&inputs))
+    };
+    let run = "00000000-0000-0000-0000-000000000001";
+    for code in ["requirement_unclear", "requirement_conflict"] {
+        assert!(ok(
+            "requirement-question",
+            json!({"question_code": code, "from_run_id": run})
+        ));
+    }
+    for stage in ["red", "green", "refactor", "verify"] {
+        for code in ["exit_127", "unavailable_check"] {
+            assert!(ok(
+                "tool-availability",
+                json!({"needed_for": stage, "missing_code": code, "from_run_id": run})
+            ));
+        }
+    }
+    // The cell leaves the run id out when it has none.
+    assert!(ok(
+        "requirement-question",
+        json!({"question_code": "requirement_unclear"})
+    ));
+    for (flow, bad) in [
+        ("requirement-question", json!({})),
+        ("requirement-question", json!({"from_run_id": run})),
+        (
+            "requirement-question",
+            json!({"question_code": "What does the sample mean?"}),
+        ),
+        (
+            "requirement-question",
+            json!({"question_code": "requirement_unclear", "question": "What?"}),
+        ),
+        (
+            "requirement-question",
+            json!({"question_code": "requirement_unclear", "from_run_id": "a run id"}),
+        ),
+        (
+            "requirement-question",
+            json!({"question_code": "requirement_unclear", "missing_code": "exit_127"}),
+        ),
+        ("tool-availability", json!({"needed_for": "green"})),
+        (
+            "tool-availability",
+            json!({"needed_for": "the sample tool", "missing_code": "exit_127"}),
+        ),
+        (
+            "tool-availability",
+            json!({"needed_for": "green", "missing_code": "sample-tool: not found"}),
+        ),
+        (
+            "sample-flow",
+            json!({"question_code": "requirement_unclear"}),
+        ),
+    ] {
+        assert!(!ok(flow, bad.clone()), "{flow}: {bad}");
+    }
+    for flow in REFUSAL_FLOWS {
+        assert!(!refusal_flow_inputs_ok(flow, None));
+    }
+}
+
+/// The spawn at `refusal_flow` needs both capabilities, on `desktop-coding`
+/// alone.
+#[test]
+fn a_refusal_flow_needs_its_capabilities() {
+    let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let lacks =
+        |flow: &str, stage: &str, c: &[&str]| refusal_flow_lacks(flow, stage, Some(&caps(c)));
+    assert_eq!(STAGE_REFUSAL_FLOW, "refusal_flow");
+    let both = ["refusal_dispute", "refusal_flows"];
+    assert_eq!(lacks("desktop-coding", "refusal_flow", &both), None);
+    assert_eq!(
+        lacks("desktop-coding", "refusal_flow", &["refusal_dispute"]),
+        Some("refusal_flows")
+    );
+    assert_eq!(
+        lacks("desktop-coding", "refusal_flow", &["refusal_flows"]),
+        Some("refusal_dispute")
+    );
+    assert_eq!(
+        refusal_flow_lacks("desktop-coding", "refusal_flow", None),
+        Some("refusal_dispute")
+    );
+    assert_eq!(lacks("desktop-coding", "implement", &[]), None);
+    assert_eq!(lacks("sample-flow", "refusal_flow", &[]), None);
 }
 
 #[test]
@@ -155,12 +281,13 @@ fn the_engine_22_receipts_round_trip_and_are_in_bounds() {
     )
     .expect("plain");
     assert!(!plain.refusals().any());
-    // coding.measured_seq alone counts.
+    // coding.measured_seq is an ordinary count of any coding receipt.
     let seq: StepReceipt = serde_json::from_value(
         json!({"status": "succeeded", "documents": [], "coding": {"measured_seq": 3}}),
     )
     .expect("seq");
-    assert!(seq.refusals().any());
+    assert!(!seq.refusals().any());
+    assert!(seq.refusals().is_valid());
 }
 
 /// Each change makes the receipt's engine 22 fields out of bounds.
@@ -218,16 +345,16 @@ fn the_engine_22_waits_need_the_capability() {
         let directive: tamma_brain_protocol::AwaitHumanDirective =
             serde_json::from_value(public).expect("directive");
         assert_eq!(
-            directive.lacks(None),
+            directive.lacks("desktop-coding", None),
             Some(CAPABILITY_REFUSAL_DISPUTE),
             "{w}"
         );
         assert_eq!(
-            directive.lacks(Some(&["marked_answers".to_string()])),
+            directive.lacks("desktop-coding", Some(&["marked_answers".to_string()])),
             Some(CAPABILITY_REFUSAL_DISPUTE)
         );
         assert_eq!(
-            directive.lacks(Some(&["refusal_dispute".to_string()])),
+            directive.lacks("desktop-coding", Some(&["refusal_dispute".to_string()])),
             None
         );
     }
@@ -235,9 +362,17 @@ fn the_engine_22_waits_need_the_capability() {
         "wait_id": "wait-1", "step_seq": 1, "stage_id": "green", "kind": "escalation",
         "reason_code": "needs_debug", "question": "Sample question?", "options": [], "expires_at_ms": 0}))
     .expect("wait");
-    assert_eq!(other.lacks(None), None);
+    assert_eq!(other.lacks("desktop-coding", None), None);
     assert_eq!(WAIT_REFUSAL_DISPUTED, "refusal_disputed");
-    assert_eq!(REFUSAL_DISPUTED_PERSON_ONLY, ["abort", "refusal_wrong"]);
+    // A reason code of that name in another flow is that flow's own.
+    let mut own = serde_json::to_value(&other).expect("write");
+    own["reason_code"] = json!("refusal_disputed");
+    let own: tamma_brain_protocol::AwaitHumanDirective = serde_json::from_value(own).expect("wait");
+    assert_eq!(own.lacks("sample-flow", None), None);
+    assert_eq!(
+        own.lacks("desktop-coding", None),
+        Some(CAPABILITY_REFUSAL_DISPUTE)
+    );
 }
 
 #[test]
@@ -267,8 +402,8 @@ fn a_measured_failure_round_trips_and_is_bounded() {
     assert!(start.measured_failure.is_some());
 }
 
-/// A next-step and a respond carry the client's capabilities to the cell
-/// when it declared any; left out otherwise.
+/// A next-step and a respond can carry the client's capabilities to the
+/// cell, an empty list too, or leave them out.
 #[test]
 fn next_step_and_respond_may_carry_capabilities() {
     let caller = json!({"tenant_id": "t", "seat_id": "s", "seat_tier": "pro", "pool": "desktop"});

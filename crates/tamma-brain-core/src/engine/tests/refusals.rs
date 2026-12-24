@@ -1,6 +1,5 @@
 //! Tamma engine 22 on the pack engine (Lite). A pack never refuses a
-//! change, so a receipt's `refusal`, `dispute`, `verification` or
-//! `coding.measured_seq` is refused with the cell's `unexpected_dispute`,
+//! change, so a receipt's `refusal`, `dispute` or `verification` is refused with the cell's `unexpected_dispute`,
 //! and a start with a `measured_failure` with the cell's
 //! `unexpected_measured_failure`; never taken silently. Out of their
 //! bounds, any of them is `invalid_receipt` first, as the cell's bounds
@@ -46,7 +45,6 @@ fn pack_runs_refuse_the_engine_22_receipt_fields_with_the_cells_code() {
         json!({"verification": {"refusal_id": "rf-0123456789abcdef", "dispute_id": "dp-0123456789abcdef",
                                 "verdict": "inconclusive", "facts": [], "measured_seq": 1,
                                 "evidence_sha256": A, "allowed_outcomes": []}}),
-        json!({"coding": {"measured_seq": 1}}),
     ] {
         assert_eq!(
             refused(&e, with(extra.clone())),

@@ -1,21 +1,18 @@
-//! Tamma engine 22 (#875, #877 at 09d32ed1): a disputed refusal of
-//! `desktop-coding`. Its start capability `refusal_dispute` is passed
-//! through from the client, never added, and never kept in the token: a
-//! next-step and a respond carry the client's own capabilities (its header,
-//! never the run's sealed set) to the cell, which ends disputes for a run
-//! whose client stops declaring it. Every engine 22 field is held back from
-//! a client that did not declare it, both ways: a step's `refusal`, the
-//! `verify_refusal` call, a `refusal_disputed` wait and a `measured_failure`
-//! (on a wait, `422`), and a receipt's `refusal`, `dispute`,
-//! `verification` and `coding.measured_seq` or a start's
-//! `measured_failure` (`400 refusal_dispute_not_declared`, before the cell
-//! is asked). At a `refusal_disputed` wait `abort` and `refusal_wrong` are
-//! the person's: `auto` is refused with `400 approval_requires_user` before
-//! the cell is asked, whatever the mark, on a child run too, where only the
-//! run's owner may answer. The cell's new `400`s pass on unchanged.
+//! Tamma engine 22 (#877, #878, #880, #887 at b1bd00b5): a disputed refusal
+//! of `desktop-coding` and the flows it can start, against the stand-in
+//! cell.
 //!
-//! The values are copies of Tamma 09d32ed1's contract examples (all made
-//! up), not yet pinned in the shared fixture.
+//! The capabilities `refusal_dispute` and `refusal_flows` are the client's
+//! own: passed on from each request (start, next-step, respond), never
+//! added, never kept in the token. A cell ends a run's disputes when its
+//! client stops declaring them, so a request without them says so to the
+//! cell (an empty list, not a missing one). What the cell sends about a
+//! dispute reaches only a client that declares its capability (`422`
+//! otherwise); what a client sends is passed on in any case, and judged by
+//! the cell. The person-only options of the `refusal_disputed` wait are the
+//! cell's to enforce: its `400`s pass on unchanged.
+//!
+//! The values are those of the contract file's engine 22 examples.
 
 use tamma_brain_protocol::internal::{InternalAwaitHuman, InternalStep};
 use tamma_brain_protocol::{CLIENT_CAPABILITIES_HEADER, ENGINE_22_CELL_ERRORS};
@@ -27,8 +24,10 @@ const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
-/// A client that declares `refusal_dispute`, and one that does not.
+/// A client that declares `refusal_dispute`, one that also declares
+/// `refusal_flows`, and one that declares neither.
 const WITH: &str = "optional_max_turns, refusal_dispute";
+const FLOWS: &str = "optional_max_turns, refusal_dispute, refusal_flows";
 const WITHOUT: &str = "optional_max_turns";
 
 const NEXT: &str = "/v1/workflows/next-step";
@@ -81,6 +80,13 @@ fn disputed_wait() -> Value {
            "expires_at_ms": 0})
 }
 
+/// The same wait for another reason: no part of a dispute.
+fn open_wait() -> Value {
+    let mut w = disputed_wait();
+    w["reason_code"] = json!("blocked");
+    w
+}
+
 fn debug_wait() -> Value {
     json!({"wait_id": "wait-green-2", "stage_id": "green", "kind": "escalation",
            "reason_code": "needs_debug", "question": "Sample question?",
@@ -110,19 +116,93 @@ async fn respond_as(c: &Client<'_>, body: Value, caps: &str) -> Resp {
         .await
 }
 
-async fn started<'a>(t: &'a Topology, tenant: &str) -> (Client<'a>, Cursor) {
-    let owner = t.h.client(tenant, &format!("{tenant}-seat")).await;
-    let cur = Cursor::from_start(&owner.start_v2("single-issue-cycle").await);
+/// A `desktop-coding` run at its first step, started as a client with
+/// `caps` starts one.
+async fn started_as<'a>(t: &'a Topology, tenant: &str, caps: &str) -> (Client<'a>, Cursor) {
+    let owner =
+        t.h.client_on(tenant, &format!("{tenant}-seat"), CellPool::Desktop)
+            .await;
+    let start = owner
+        .post_with_headers(
+            "/v1/workflows/start",
+            json!({"workflow_id": "desktop-coding", "issue": issue(), "protocol_version": "v2",
+                   "run_context": {"device_id": "dev-1", "thread_id": tenant, "origin": "chat"}}),
+            &[(CLIENT_CAPABILITIES_HEADER, caps)],
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let cur = Cursor::from_start(&start);
     (owner, cur)
 }
 
+async fn started<'a>(t: &'a Topology, tenant: &str) -> (Client<'a>, Cursor) {
+    started_as(t, tenant, WITH).await
+}
+
+/// The run of `cur`, moved on by the cell to `decision`: the answer, and
+/// the cursor on it.
+async fn moved_to(
+    t: &Topology,
+    c: &Client<'_>,
+    cur: &Cursor,
+    decision: InternalCellDecision,
+) -> (Cursor, Resp) {
+    t.desktop[0].next_step_with(decision);
+    let r = next_as(c, cur, receipt(&["plan"]), Some(FLOWS)).await;
+    let mut at = Cursor {
+        run_token: cur.run_token.clone(),
+        step_seq: cur.step_seq,
+        stage: cur.stage.clone(),
+    };
+    at.apply(&r);
+    (at, r)
+}
+
+fn answer(token: &Value, wait_id: &str, choice: &str, by: Option<&str>) -> Value {
+    let mut a = json!({"run_token": token, "wait_id": wait_id, "choice": choice});
+    if let Some(b) = by {
+        a["answered_by"] = json!(b);
+    }
+    a
+}
+
+fn resume(token: &Value) -> Value {
+    json!({"run_token": token, "resume_state": "interrupted"})
+}
+
+fn last(t: &Topology, path: &str) -> Value {
+    t.desktop[0].hits_on(path).pop().expect("hit").body
+}
+
+/// The flow a disputed refusal starts, as the cell answers it.
+fn flow_spawn(workflow_id: &str, inputs: Value) -> InternalCellDecision {
+    let mut v = serde_json::to_value(execute("ask")).expect("step");
+    let step = v["body"].take();
+    serde_json::from_value(json!({"kind": "spawn_sub_workflows", "body": {
+        "stage_id": "refusal_flow", "await_all": true,
+        "children": [{"elsa_instance_id": "flow-made-up-1", "bookmark_token": "flow-bookmark-1",
+                      "workflow_id": workflow_id, "role": "orchestrator", "step": step,
+                      "inputs": inputs}],
+        "child_states": [{"child_run_id": "flow-made-up-1", "state": "running"}]}}))
+    .expect("spawn")
+}
+
+fn tool_inputs() -> Value {
+    json!({"needed_for": "green", "missing_code": "exit_127", "from_run_id": "run-made-up-1"})
+}
+
 fn hold_back(r: &Resp) {
+    held_back(r, "refusal_dispute");
+}
+
+/// Held back from a client that lacks `capability`.
+fn held_back(r: &Resp, capability: &str) {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
     assert_eq!(r.body["code"], "PROTOCOL.UPDATE_REQUIRED", "{}", r.body);
     assert!(
         r.body["message"]
             .as_str()
-            .is_some_and(|m| m.contains("refusal_dispute")),
+            .is_some_and(|m| m.contains(capability)),
         "{}",
         r.body
     );
@@ -138,57 +218,130 @@ fn bad_request(r: &Resp, code: &str) {
     );
 }
 
-/// Next-step and respond pass the client's capabilities from its header,
-/// as known: with `refusal_dispute` when it declares it, without it when
-/// it stops (the cell then ends disputes), and none at all when it sends
-/// no header (the cell keeps the start's).
+/// Start, next-step and respond pass on what the request itself declares:
+/// known ones, in the gateway's order, and an empty list when it declares
+/// none. The run's own sealed ones or those of its start are never added.
 #[tokio::test]
-async fn next_step_and_respond_carry_the_clients_own_capabilities() {
+async fn every_request_carries_the_clients_own_capabilities() {
     let t = topology(&["d-1"], &["s-1"]).await;
-    let last = |path: &str| t.desktop[0].hits_on(path).pop().expect("hit").body;
     for (i, (caps, want)) in [
+        (Some(WITH), json!(["optional_max_turns", "refusal_dispute"])),
         (
-            Some(WITH),
-            Some(json!(["optional_max_turns", "refusal_dispute"])),
+            Some("refusal_flows, refusal_dispute, sample_future_capability, optional_max_turns"),
+            json!(["optional_max_turns", "refusal_dispute", "refusal_flows"]),
         ),
-        // Known ones only, in the gateway's order.
-        (
-            Some("refusal_dispute, sample_future_capability, optional_max_turns"),
-            Some(json!(["optional_max_turns", "refusal_dispute"])),
-        ),
-        // It stops declaring it: the cell ends disputes.
-        (Some(WITHOUT), Some(json!(["optional_max_turns"]))),
-        // No header: the cell keeps the start's.
-        (None, None),
+        // Separate: one never brings the other.
+        (Some("refusal_flows"), json!(["refusal_flows"])),
+        // It stops declaring them: the cell ends disputes.
+        (Some(WITHOUT), json!(["optional_max_turns"])),
+        // None at all is an empty list: a missing one would keep them.
+        (None, json!([])),
     ]
     .into_iter()
     .enumerate()
     {
-        let (owner, cur) = started(&t, &format!("tenant-e22c{i}")).await;
+        let (owner, cur) = started_as(&t, &format!("tenant-e22c{i}"), FLOWS).await;
+        assert_eq!(
+            last(&t, PATH_START)["capabilities"],
+            json!(["optional_max_turns", "refusal_dispute", "refusal_flows"])
+        );
+        t.desktop[0].next_step_with(wait(open_wait()));
         let r = next_as(&owner, &cur, receipt(&["plan"]), caps).await;
         assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
-        assert_eq!(
-            last(PATH_NEXT_STEP).get("capabilities"),
-            want.as_ref(),
-            "{i}"
+        assert_eq!(last(&t, PATH_NEXT_STEP)["capabilities"], want, "{i}");
+        let a = answer(
+            &r.body["run_token"],
+            "wait-green-1",
+            "unsettled",
+            Some("user"),
         );
+        let r = match caps {
+            Some(c) => respond_as(&owner, a, c).await,
+            None => owner.post(RESPOND, a).await,
+        };
+        assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
+        assert_eq!(last(&t, PATH_RESPOND)["capabilities"], want, "{i}");
     }
 
-    let (owner, cur) = started(&t, "tenant-e22cw").await;
-    t.desktop[0].next_step_with(wait(disputed_wait()));
-    // No header: the wait is held back, and kept.
-    hold_back(&next_as(&owner, &cur, receipt(&["plan"]), None).await);
-    let r = next_as(&owner, &cur, receipt(&["plan"]), Some(WITH)).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["decision"]["kind"], "await_human", "{}", r.body);
-    let answer = json!({"run_token": r.body["run_token"], "wait_id": "wait-green-1",
-                        "choice": "refusal_agreed", "answered_by": "auto"});
-    let a = respond_as(&owner, answer, WITH).await;
-    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let (_, _) = started_as(&t, "tenant-e22cs", WITHOUT).await;
     assert_eq!(
-        last(PATH_RESPOND)["capabilities"],
-        json!(["optional_max_turns", "refusal_dispute"])
+        last(&t, PATH_START)["capabilities"],
+        json!(["optional_max_turns"])
     );
+}
+
+/// Where the cell would move another run than the asking one, the gateway
+/// says nothing about capabilities, and the cell keeps what it has: a child
+/// run that is not a coding run (a flow a refusal started, whose request
+/// would cancel it), and a resume of a run that waits for children.
+#[tokio::test]
+async fn a_request_that_would_move_another_run_carries_none() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e22n", "seat-e22n", CellPool::Desktop)
+            .await;
+    let mut parent = Cursor::from_start(&owner.start_v2("nested-fanout").await);
+    let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let (_, child) = child_of(&spawn);
+    let r = next_as(&owner, &child, receipt(&["plan"]), Some(WITHOUT)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(last(&t, PATH_NEXT_STEP).get("capabilities").is_none());
+
+    // The coding child of this one speaks for itself; its parent does not.
+    let mut parent = Cursor::from_start(&owner.start_v2("subflow-parent").await);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let (_, child) = child_of(&spawn);
+    let r = respond_as(&owner, resume(&parent.run_token), WITHOUT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(last(&t, PATH_RESPOND).get("capabilities").is_none());
+    let r = next_as(&owner, &child, receipt(&["plan"]), Some(WITHOUT)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        last(&t, PATH_NEXT_STEP)["capabilities"],
+        json!(["optional_max_turns"])
+    );
+}
+
+/// A client that no longer declares the capability resumes its run at a
+/// disputed refusal: the cell ends the dispute and answers with the step
+/// the run goes on at, from a step, from the open wait and from the flow
+/// alike. That step is the client's next one: its token takes a receipt.
+#[tokio::test]
+async fn a_resume_that_ends_a_dispute_gets_the_runs_next_step() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    for (i, at) in [
+        with_verify_call(),
+        wait(disputed_wait()),
+        flow_spawn("tool-availability", tool_inputs()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (owner, cur) = started_as(&t, &format!("tenant-e22m{i}"), FLOWS).await;
+        let (at, _) = moved_to(&t, &owner, &cur, at).await;
+        t.desktop[0].resume_moves_to(execute("green"));
+        let r = respond_as(&owner, resume(&at.run_token), WITHOUT).await;
+        assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
+        assert_eq!(
+            last(&t, PATH_RESPOND)["capabilities"],
+            json!(["optional_max_turns"]),
+            "{i}"
+        );
+        let mut on = at;
+        assert_eq!(on.apply(&r), "execute", "{i}");
+        assert_eq!(on.stage, "green", "{i}");
+        t.desktop[0].next_step_with(execute("refactor"));
+        let r = next_as(&owner, &on, receipt(&["plan"]), Some(WITHOUT)).await;
+        assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
+    }
+
+    // With both capabilities nothing of that kind can have happened: the
+    // open wait refuses a resume as ever.
+    let (owner, cur) = started_as(&t, "tenant-e22mo", FLOWS).await;
+    let (at, _) = moved_to(&t, &owner, &cur, wait(disputed_wait())).await;
+    let r = respond_as(&owner, resume(&at.run_token), FLOWS).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
 }
 
 /// A step with a refusal or the `verify_refusal` call, a `refusal_disputed`
@@ -265,34 +418,22 @@ fn engine_22_receipts() -> Vec<Value> {
     out
 }
 
-/// A receipt's engine 22 fields only from a client that declares
-/// `refusal_dispute` on that request; refused before the cell is asked.
-/// From one that does, they reach the cell unchanged. Out of the cell's
-/// bounds they are `invalid_receipt`, also before the cell is asked.
+/// A receipt's engine 22 fields reach the cell unchanged, whatever the
+/// request declares: the cell reads the same capabilities and answers for
+/// itself. Out of the cell's bounds they are `invalid_receipt` before the
+/// cell is asked.
 #[tokio::test]
-async fn engine_22_receipt_fields_need_the_capability() {
+async fn engine_22_receipt_fields_reach_the_cell() {
     let t = topology(&["d-1"], &["s-1"]).await;
     for (i, r) in engine_22_receipts().into_iter().enumerate() {
-        let (owner, cur) = started(&t, &format!("tenant-e22r{i}")).await;
-        let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
-        for caps in [Some(WITHOUT), None] {
-            bad_request(
-                &next_as(&owner, &cur, r.clone(), caps).await,
-                "refusal_dispute_not_declared",
-            );
-        }
-        assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
-        let ok = next_as(&owner, &cur, r.clone(), Some(WITH)).await;
-        // `coding` belongs to desktop-coding: the rest of the receipt is
-        // checked as before.
-        if r.get("coding").is_some() {
-            bad_request(&ok, "coding is only valid for desktop-coding");
-            continue;
-        }
-        assert_eq!(ok.status, StatusCode::OK, "{i}: {}", ok.body);
-        let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("hit");
-        for k in ["refusal", "dispute", "verification"] {
-            assert_eq!(hit.body["receipt"].get(k), r.get(k), "{k}");
+        for (j, caps) in [Some(WITH), Some(WITHOUT), None].into_iter().enumerate() {
+            let (owner, cur) = started(&t, &format!("tenant-e22r{i}{j}")).await;
+            let ok = next_as(&owner, &cur, r.clone(), caps).await;
+            assert_eq!(ok.status, StatusCode::OK, "{i}: {}", ok.body);
+            let sent = last(&t, PATH_NEXT_STEP);
+            for k in ["refusal", "dispute", "verification", "coding"] {
+                assert_eq!(sent["receipt"].get(k), r.get(k), "{k}");
+            }
         }
     }
 
@@ -308,6 +449,7 @@ async fn engine_22_receipt_fields_need_the_capability() {
             json!({"refusal_id": "rf-0123456789abcdef", "dispute_id": "dp-0123456789abcdef",
                    "claim_code": "tests_wrong", "evidence_sha256": E, "evidence_count": 17}),
         ),
+        ("coding", json!({"tests_total": 9, "measured_seq": -1})),
     ] {
         let mut r = receipt(&["plan"]);
         r[key] = value;
@@ -328,10 +470,10 @@ fn debug_start(measured: Option<Value>) -> Value {
     b
 }
 
-/// A start's measured failure only with `refusal_dispute`, and only in the
-/// cell's shape; then it reaches the cell unchanged.
+/// A start's measured failure reaches the cell unchanged; out of the
+/// cell's shape it is refused with the cell's code, unasked.
 #[tokio::test]
-async fn a_debug_start_carries_a_measured_failure_only_with_the_capability() {
+async fn a_debug_start_carries_a_measured_failure() {
     let t = topology(&["d-1"], &["s-1"]).await;
     let owner = t.h.client("tenant-e22s", "seat-e22s").await;
     let start = |caps: &'static str, m: Option<Value>| {
@@ -347,13 +489,23 @@ async fn a_debug_start_carries_a_measured_failure_only_with_the_capability() {
         }
     };
     let before = t.desktop[0].hits_on(PATH_START).len();
-    bad_request(
-        &start(WITHOUT, Some(measured_failure())).await,
-        "refusal_dispute_not_declared",
-    );
     let mut bad = measured_failure();
     bad["failed_checks"] = json!(["lint"]);
     bad_request(&start(WITH, Some(bad)).await, "no_measured_failure");
+    let mut elsewhere = debug_start(Some(json!({})));
+    elsewhere["workflow_id"] = json!("desktop-coding");
+    elsewhere["measured_failure"] = measured_failure();
+    elsewhere["measured_failure"]["stage"] = json!("Not A Stage");
+    bad_request(
+        &owner
+            .post_with_headers(
+                "/v1/workflows/start",
+                elsewhere,
+                &[(CLIENT_CAPABILITIES_HEADER, WITH)],
+            )
+            .await,
+        "unexpected_measured_failure",
+    );
     assert_eq!(t.desktop[0].hits_on(PATH_START).len(), before);
 
     let ok = start(WITH, Some(measured_failure())).await;
@@ -373,107 +525,55 @@ async fn a_debug_start_carries_a_measured_failure_only_with_the_capability() {
     assert_eq!(hit.body["capabilities"], json!(["optional_max_turns"]));
 }
 
-/// At a `refusal_disputed` wait, `abort` and `refusal_wrong` are the
-/// person's: `auto` (or no `answered_by`) is refused before the cell is
-/// asked, though both are marked. Other marked options stay automatic, the
-/// cell judging the marks; the person may pick any. An `abort` elsewhere
-/// is the existing floor's, unchanged.
+/// The options and marks of a `refusal_disputed` wait reach the client as
+/// the cell sent them, and every answer the cell, with who gave it: which
+/// option is the person's alone is the cell's to say, and its refusal
+/// passes on. The token keeps nothing about the wait.
 #[tokio::test]
-async fn a_disputed_refusals_person_only_options_refuse_auto() {
+async fn answers_to_a_disputed_refusal_are_the_cells_to_judge() {
     let t = topology(&["d-1"], &["s-1"]).await;
     let (owner, cur) = started(&t, "tenant-e22w").await;
-    t.desktop[0].next_step_with(wait(disputed_wait()));
-    let w = next_as(&owner, &cur, receipt(&["plan"]), Some(WITH)).await;
-    assert_eq!(w.status, StatusCode::OK, "{}", w.body);
-    let token = w.body["run_token"].clone();
-    let answer = |choice: &str, by: Option<&str>| {
-        let mut a = json!({"run_token": token, "wait_id": "wait-green-1", "choice": choice});
-        if let Some(b) = by {
-            a["answered_by"] = json!(b);
-        }
-        a
-    };
-    let before = t.desktop[0].hits_on(PATH_RESPOND).len();
-    for choice in ["abort", "refusal_wrong"] {
-        for by in [Some("auto"), None] {
-            bad_request(
-                &respond_as(&owner, answer(choice, by), WITH).await,
-                "approval_requires_user",
-            );
-        }
-    }
+    let (at, w) = moved_to(&t, &owner, &cur, wait(disputed_wait())).await;
     assert_eq!(
-        t.desktop[0].hits_on(PATH_RESPOND).len(),
-        before,
-        "not asked"
+        w.body["decision"]["body"]["options"],
+        disputed_wait()["options"],
+        "{}",
+        w.body
     );
-
-    // The person may say the refusal was wrong.
-    let ok = respond_as(&owner, answer("refusal_wrong", Some("user")), WITH).await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
-    let hit = t.desktop[0].hits_on(PATH_RESPOND).pop().expect("respond");
-    assert_eq!(hit.body["choice"], "refusal_wrong");
-    assert_eq!(hit.body["answered_by"], "user");
-
-    // Another marked option is the cell's to judge.
-    let (owner, cur) = started(&t, "tenant-e22w2").await;
-    t.desktop[0].next_step_with(wait(disputed_wait()));
-    let w = next_as(&owner, &cur, receipt(&["plan"]), Some(WITH)).await;
-    let a = json!({"run_token": w.body["run_token"], "wait_id": "wait-green-1",
-                   "choice": "real_bug", "answered_by": "auto"});
-    let ok = respond_as(&owner, a, WITH).await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
-    assert_eq!(
-        t.desktop[0].hits_on(PATH_RESPOND).pop().expect("hit").body["answered_by"],
-        "auto"
-    );
-
-    // Not a disputed refusal: `refusal_wrong` is just an option id.
-    let (owner, cur) = started(&t, "tenant-e22w3").await;
-    let mut other = disputed_wait();
-    other["reason_code"] = json!("blocked");
-    t.desktop[0].next_step_with(wait(other));
-    let w = next_as(&owner, &cur, receipt(&["plan"]), Some(WITH)).await;
-    let a = json!({"run_token": w.body["run_token"], "wait_id": "wait-green-1",
-                   "choice": "refusal_wrong", "answered_by": "auto"});
-    let ok = respond_as(&owner, a, WITH).await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
-}
-
-/// The mark is the token's: after the wait is answered the run moves on,
-/// and a later wait that is not a disputed refusal does not keep it.
-#[tokio::test]
-async fn the_disputed_mark_lasts_only_while_the_wait_is_open() {
-    let t = topology(&["d-1"], &["s-1"]).await;
-    let (owner, cur) = started(&t, "tenant-e22m").await;
-    t.desktop[0].next_step_with(wait(disputed_wait()));
-    let w = next_as(&owner, &cur, receipt(&["plan"]), Some(WITH)).await;
-    let open = |tok: &Value| {
+    let claims =
         t.h.state
             .engine
             .tokens()
-            .open_unchecked_expiry(tok.as_str().expect("token"))
-            .expect("claims")
-    };
-    assert!(open(&w.body["run_token"]).awaits_refusal_dispute);
-    let mut later = disputed_wait();
-    later["wait_id"] = json!("wait-green-3");
-    later["reason_code"] = json!("blocked");
-    t.desktop[0].respond_with(wait(later));
-    let a = json!({"run_token": w.body["run_token"], "wait_id": "wait-green-1",
-                   "choice": "unsettled", "answered_by": "user"});
-    let next = respond_as(&owner, a, WITH).await;
-    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
-    assert_eq!(next.body["decision"]["kind"], "await_human");
-    assert!(!open(&next.body["run_token"]).awaits_refusal_dispute);
-    let a = json!({"run_token": next.body["run_token"], "wait_id": "wait-green-3",
-                   "choice": "abort", "answered_by": "user"});
-    assert_eq!(respond_as(&owner, a, WITH).await.status, StatusCode::OK);
+            .open_unchecked_expiry(at.run_token.as_str().expect("token"))
+            .expect("claims");
+    assert_eq!(claims.pending_wait, None, "no wait is kept in the token");
+    for (choice, by) in [
+        ("abort", Some("auto")),
+        ("refusal_wrong", Some("auto")),
+        ("unsettled", None),
+    ] {
+        t.desktop[0].fail_next_with_error(400, "approval_requires_user");
+        let r = respond_as(
+            &owner,
+            answer(&at.run_token, "wait-green-1", choice, by),
+            WITH,
+        )
+        .await;
+        bad_request(&r, "approval_requires_user");
+        let asked = last(&t, PATH_RESPOND);
+        assert_eq!(asked["choice"], choice);
+        assert_eq!(asked.get("answered_by").and_then(Value::as_str), by);
+    }
+    // A refused answer changed nothing: a marked option is taken from
+    // `auto`, at once.
+    let a = answer(&at.run_token, "wait-green-1", "real_bug", Some("auto"));
+    let ok = respond_as(&owner, a, WITH).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(last(&t, PATH_RESPOND)["answered_by"], "auto");
 }
 
-/// On a child run the wait is answered only by the run's owner (the token
-/// is bound to the seat), and its person-only options refuse `auto` there
-/// too.
+/// On a child run the wait is answered only by the run's owner: the token
+/// is bound to the seat, and another's answer never reaches the cell.
 #[tokio::test]
 async fn on_a_child_run_only_the_owner_answers_a_disputed_refusal() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
@@ -483,36 +583,211 @@ async fn on_a_child_run_only_the_owner_answers_a_disputed_refusal() {
     let other =
         t.h.client_on("tenant-e22k", "seat-e22k-other", CellPool::Desktop)
             .await;
-    let start = owner.start_v2("subflow-parent").await;
-    let mut parent = Cursor::from_start(&start);
-    let (kind, spawn) = parent.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
+    let mut parent = Cursor::from_start(&owner.start_v2("subflow-parent").await);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
     let (_, child) = child_of(&spawn);
-    t.desktop[0].next_step_with(wait(disputed_wait()));
-    let w = next_as(&owner, &child, receipt(&["test_report"]), Some(WITH)).await;
-    assert_eq!(w.status, StatusCode::OK, "{}", w.body);
+    let (at, w) = moved_to(&t, &owner, &child, wait(disputed_wait())).await;
     assert_eq!(
         w.body["decision"]["body"]["reason_code"],
         "refusal_disputed"
     );
-    let answer = |by: &str| {
-        json!({"run_token": w.body["run_token"], "wait_id": "wait-green-1",
-               "choice": "abort", "answered_by": by})
-    };
     let before = t.desktop[0].hits_on(PATH_RESPOND).len();
-    let r = respond_as(&other, answer("user"), WITH).await;
+    let a = answer(&at.run_token, "wait-green-1", "abort", Some("user"));
+    let r = respond_as(&other, a.clone(), WITH).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
-    bad_request(
-        &respond_as(&owner, answer("auto"), WITH).await,
-        "approval_requires_user",
-    );
     assert_eq!(
         t.desktop[0].hits_on(PATH_RESPOND).len(),
         before,
         "not asked"
     );
-    let ok = respond_as(&owner, answer("user"), WITH).await;
+    let ok = respond_as(&owner, a, WITH).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+}
+
+/// An answer that starts a flow (`refusal_flows`): the spawn is the answer
+/// to `respond`, its child with codes only. A repeat gets the same bytes
+/// without the cell; a client without the capability is refused them, and
+/// still gets them once it declares it.
+#[tokio::test]
+async fn an_answer_can_start_a_refusals_flow() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    for (i, (flow, inputs)) in [
+        ("tool-availability", tool_inputs()),
+        (
+            "requirement-question",
+            json!({"question_code": "requirement_unclear", "from_run_id": "run-made-up-1"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (owner, cur) = started_as(&t, &format!("tenant-e22f{i}"), FLOWS).await;
+        let (at, _) = moved_to(&t, &owner, &cur, wait(disputed_wait())).await;
+        t.desktop[0].respond_with(flow_spawn(flow, inputs.clone()));
+        let mut a = answer(
+            &at.run_token,
+            "wait-green-1",
+            "refusal_agreed",
+            Some("user"),
+        );
+        a["client_request_id"] = json!("cid-made-up-1");
+        let before = t.desktop[0].hits_on(PATH_RESPOND).len();
+        held_back(&respond_as(&owner, a.clone(), WITH).await, "refusal_flows");
+        let r = respond_as(&owner, a.clone(), FLOWS).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["decision"]["kind"], "spawn_sub_workflows");
+        let body = &r.body["decision"]["body"];
+        assert_eq!(body["stage_id"], "refusal_flow");
+        assert_eq!(body["children"][0]["workflow_id"], flow);
+        assert_eq!(body["children"][0]["inputs"], inputs);
+        assert_eq!(body["children"][0]["depth"], 1);
+        // The same child, and the cell was asked once.
+        assert_eq!(respond_as(&owner, a, FLOWS).await.raw, r.raw);
+        assert_eq!(t.desktop[0].hits_on(PATH_RESPOND).len(), before + 1);
+
+        // The coding run may ask again where it is, for itself.
+        let again = r.body["run_token"].clone();
+        t.desktop[0].respond_with(flow_spawn(flow, inputs));
+        let r = respond_as(&owner, resume(&again), FLOWS).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["children"][0]["child_run_id"],
+            body["children"][0]["child_run_id"]
+        );
+        assert_eq!(
+            last(&t, PATH_RESPOND)["capabilities"],
+            json!(["optional_max_turns", "refusal_dispute", "refusal_flows"])
+        );
+    }
+}
+
+/// The coding run can be a child itself: its flow is one level further
+/// down, to the last level clients take (3). One more, which an engine 22
+/// cell never starts, ends the run as for any other flow.
+#[tokio::test]
+async fn a_childs_refusal_flow_keeps_the_depth_limit() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e22d", "seat-e22d", CellPool::Desktop)
+            .await;
+    for depth in 1..=3u8 {
+        let mut parent = Cursor::from_start(&owner.start_v2("subflow-parent").await);
+        let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+        let (_, child) = child_of(&spawn);
+        let (at, _) = moved_to(&t, &owner, &child, wait(disputed_wait())).await;
+        let tokens = t.h.state.engine.tokens();
+        let mut claims = tokens
+            .open_unchecked_expiry(at.run_token.as_str().expect("token"))
+            .expect("claims");
+        assert_eq!(claims.depth, 1);
+        claims.depth = depth;
+        let token = json!(tokens.seal(&claims).expect("seal"));
+        t.desktop[0].respond_with(flow_spawn("tool-availability", tool_inputs()));
+        let a = answer(&token, "wait-green-1", "refusal_agreed", Some("user"));
+        let r = respond_as(&owner, a, FLOWS).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let d = &r.body["decision"];
+        if depth < 3 {
+            assert_eq!(d["kind"], "spawn_sub_workflows", "{}", r.body);
+            assert_eq!(d["body"]["children"][0]["depth"], depth + 1);
+        } else {
+            assert_eq!(d["kind"], "halt", "{}", r.body);
+            assert_eq!(d["body"]["code"], "policy_violation", "{}", r.body);
+        }
+    }
+}
+
+/// A flow's inputs are codes. Anything else at that stage (free text, an
+/// unknown input or flow, a second child) is the cell's fault: `502`,
+/// without the text.
+#[tokio::test]
+async fn a_refusal_flow_with_free_text_is_the_cells_fault() {
+    const TEXT: &str = "Which sample tool is missing?";
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let mut two =
+        serde_json::to_value(flow_spawn("tool-availability", tool_inputs())).expect("spawn");
+    let mut second = two["body"]["children"][0].clone();
+    second["elsa_instance_id"] = json!("flow-made-up-2");
+    two["body"]["children"]
+        .as_array_mut()
+        .expect("children")
+        .push(second);
+    for (i, bad) in [
+        flow_spawn("requirement-question", json!({"question_code": TEXT})),
+        flow_spawn(
+            "requirement-question",
+            json!({"question_code": "requirement_unclear", "question": TEXT}),
+        ),
+        flow_spawn(
+            "tool-availability",
+            json!({"needed_for": TEXT, "missing_code": "exit_127"}),
+        ),
+        flow_spawn("tool-availability", json!({"needed_for": "green"})),
+        flow_spawn("sample-flow", tool_inputs()),
+        serde_json::from_value(two).expect("spawn"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (owner, cur) = started_as(&t, &format!("tenant-e22x{i}"), FLOWS).await;
+        let (at, _) = moved_to(&t, &owner, &cur, wait(disputed_wait())).await;
+        t.desktop[0].respond_with(bad);
+        let a = answer(
+            &at.run_token,
+            "wait-green-1",
+            "refusal_agreed",
+            Some("user"),
+        );
+        let r = respond_as(&owner, a, FLOWS).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{i}: {}", r.body);
+        assert!(!r.body.to_string().contains(TEXT), "{i}: {}", r.body);
+    }
+}
+
+/// The list of a seat's runs holds back the same: without the capability a
+/// run at a disputed refusal is listed without its wait, and one at a debug
+/// question without the measured failure.
+#[tokio::test]
+async fn the_active_list_holds_a_dispute_back() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    for (i, w) in [disputed_wait(), debug_wait()].into_iter().enumerate() {
+        let (owner, cur) = started(&t, &format!("tenant-e22l{i}")).await;
+        moved_to(&t, &owner, &cur, wait(w.clone())).await;
+        let list = |caps: &'static str| {
+            let owner = &owner;
+            async move {
+                let r = owner
+                    .post_with_headers(
+                        "/v1/workflows/active",
+                        json!({}),
+                        &[(CLIENT_CAPABILITIES_HEADER, caps)],
+                    )
+                    .await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+                assert_eq!(
+                    r.body["runs"].as_array().map(Vec::len),
+                    Some(1),
+                    "{}",
+                    r.body
+                );
+                r.body["runs"][0].clone()
+            }
+        };
+        let with = list(WITH).await;
+        assert_eq!(with["wait"]["wait_id"], w["wait_id"], "{with}");
+        assert_eq!(
+            with["wait"].get("measured_failure"),
+            w.get("measured_failure"),
+            "{with}"
+        );
+        let without = list(WITHOUT).await;
+        assert!(!without.to_string().contains("measured"), "{without}");
+        assert_eq!(
+            without["wait"].is_object(),
+            i == 1,
+            "only the dispute's own wait is held back: {without}"
+        );
+    }
 }
 
 /// The cell's engine 22 answers reach the client unchanged.

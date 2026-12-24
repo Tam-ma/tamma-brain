@@ -103,7 +103,11 @@ fn run_id_ok(s: &str) -> bool {
 
 /// The wait about a disputed refusal: its options are marked, and the
 /// marks always hold (an `answered_by: auto` answer to an option without
-/// `orchestrator` is the cell's `400 approval_requires_user`).
+/// `orchestrator`, or one that does not say who answered, is the cell's
+/// `400 approval_requires_user`, whether the client declares
+/// `marked_answers` or not). The cell never marks `abort` or
+/// `refusal_wrong`. The gateway keeps no rule of its own: a run that can
+/// raise this wait needs engine 22, so no older cell ever answers for it.
 pub const WAIT_REFUSAL_DISPUTED: &str = "refusal_disputed";
 
 /// Whether a wait of `workflow_id` raised for `reason_code` is the one
@@ -112,11 +116,6 @@ pub fn is_refusal_disputed(workflow_id: &str, reason_code: Option<&str>) -> bool
     workflow_id == crate::triage::DESKTOP_CODING_WORKFLOW_ID
         && reason_code == Some(WAIT_REFUSAL_DISPUTED)
 }
-
-/// The options of [`WAIT_REFUSAL_DISPUTED`] that only the person may pick,
-/// whatever the wait marks: the gateway refuses any other answer to them
-/// with `400 approval_requires_user` before it asks the cell.
-pub const REFUSAL_DISPUTED_PERSON_ONLY: [&str; 2] = ["abort", "refusal_wrong"];
 
 /// The stage a disputed refusal is checked at, with the one call
 /// [`crate::ExactCall::VerifyRefusal`] and no model turn.

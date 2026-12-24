@@ -377,10 +377,11 @@ fn only_known_capabilities_are_forwarded() {
         "forge_pr_review_comment",
         "red_tests_edited",
         "refusal_dispute",
+        "refusal_flows",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 22);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 23);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));

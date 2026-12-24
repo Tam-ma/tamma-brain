@@ -20,7 +20,7 @@
       "$ref": "#/definitions/InternalCaller"
     },
     "capabilities": {
-      "description": "Tamma engine 22: the known capabilities the client declared on this request ([`super::known_capabilities`] of its header), when it declared any; left out when it sent none (the cell then keeps what the start declared). Without `refusal_dispute` the cell ends disputes for the rest of the run. Never the run's sealed set.",
+      "description": "Tamma engine 22: the known capabilities the client declared on this request ([`super::known_capabilities`] of its header), an empty list when it declared none. The cell ends disputes for the rest of the run without `refusal_dispute`. Never the run's sealed set. Left out, the cell keeps what the start declared: only where the cell would move another run than this one, or on a request of the gateway's own.",
       "type": [
         "array",
         "null"

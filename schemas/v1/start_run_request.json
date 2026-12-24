@@ -39,7 +39,7 @@
       "$ref": "#/definitions/IssueContext"
     },
     "measured_failure": {
-      "description": "Tamma engine 22: a start of `desktop-debug` from a `needs_debug` wait may carry the wait's measured failure. Only from a client that declares [`crate::CAPABILITY_REFUSAL_DISPUTE`]; passed to the cell within [`crate::MeasuredFailure::is_valid`], which decides the rest (`400 unexpected_measured_failure`, `400 no_measured_failure`).",
+      "description": "Tamma engine 22: a start of `desktop-debug` from a `needs_debug` wait may carry the wait's measured failure. Passed to the cell within [`crate::MeasuredFailure::is_valid`]; the cell decides the rest (`400 unexpected_measured_failure`, `400 no_measured_failure`).",
       "anyOf": [
         {
           "$ref": "#/definitions/MeasuredFailure"

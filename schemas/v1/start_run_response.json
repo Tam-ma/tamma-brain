@@ -428,6 +428,34 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Tamma engine 22: the client checks the evidence of a disputed refusal again, with no model turn, and reports `verification`.",
+          "type": "object",
+          "required": [
+            "dispute_id",
+            "evidence_sha256",
+            "refusal_id",
+            "type"
+          ],
+          "properties": {
+            "dispute_id": {
+              "type": "string"
+            },
+            "evidence_sha256": {
+              "type": "string"
+            },
+            "refusal_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "verify_refusal"
+              ]
+            }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -1028,6 +1056,17 @@
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
         },
+        "refusal": {
+          "description": "Tamma engine 22: the refusal this step goes back for ([`crate::StepRefusal`]). Passed on unchanged within its shape, and held back from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRefusal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "retry_policy": {
           "anyOf": [
             {
@@ -1200,6 +1239,57 @@
           },
           "maxItems": 8,
           "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "StepRefusal": {
+      "description": "The refusal a step answers (`refusal` on the step).",
+      "type": "object",
+      "required": [
+        "code",
+        "dispute_allowed",
+        "refusal_id",
+        "stage",
+        "step_seq",
+        "subject_sha256"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "dispute_allowed": {
+          "type": "boolean"
+        },
+        "dispute_id": {
+          "description": "On the `red_review` step a dispute led to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "measured_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "refusal_id": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "step_seq": {
+          "description": "The cell's own count of the receipts so far.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "subject_sha256": {
+          "type": "string"
         }
       },
       "additionalProperties": false

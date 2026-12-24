@@ -113,10 +113,6 @@ fn step_keys_match_the_type_and_the_fixture() {
     let keys_of =
         |s: &Value| -> BTreeSet<String> { s.as_object().expect("step").keys().cloned().collect() };
     let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
-    let listed: BTreeSet<String> = listed
-        .into_iter()
-        .filter(|k| !UNPINNED_STEP_KEYS.contains(&k.as_str()))
-        .collect();
     assert_eq!(in_fixture, listed, "fixture steps");
     let mut fullest = keys_of(&items(&f, "steps")[0]);
     for later in [
@@ -126,6 +122,7 @@ fn step_keys_match_the_type_and_the_fixture() {
         "count_targets",
         "prompt",
         "read_only",
+        "refusal",
     ] {
         fullest.insert(later.into());
     }
@@ -397,11 +394,7 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("seats_pass", enum_values::<SeatsPass>()),
         (
             "call_type",
-            ExactCall::TYPES
-                .iter()
-                .filter(|t| !UNPINNED_CALL_TYPES.contains(t))
-                .map(|s| s.to_string())
-                .collect(),
+            ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
         ),
     ];
     for c in items(&f, "exact_calls") {
