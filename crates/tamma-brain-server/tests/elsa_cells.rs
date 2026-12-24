@@ -11513,15 +11513,25 @@ async fn output_and_hash_reach_the_client_within_bounds() {
 /// itself, none that is also reported, and caps within the 64 KiB kept.
 #[test]
 fn contract_examples_declare_output_a_client_supports() {
+    // Every `output` with a report or local part, on a step or a spawn body.
+    fn outputs<'a>(v: &'a Value, found: &mut Vec<&'a Value>) {
+        if let Some(output) = v.get("output")
+            && (output.get("report").is_some() || output.get("local").is_some())
+        {
+            found.push(output);
+        }
+        match v {
+            Value::Object(o) => o.values().for_each(|v| outputs(v, found)),
+            Value::Array(a) => a.iter().for_each(|v| outputs(v, found)),
+            _ => {}
+        }
+    }
     let f = contract_fixture();
+    let mut found = Vec::new();
+    outputs(&f, &mut found);
     let none = serde_json::Map::new();
     let mut seen = 0;
-    for output in f["steps"]
-        .as_array()
-        .expect("steps")
-        .iter()
-        .filter_map(|s| s.get("output"))
-    {
+    for output in found {
         let part = |name: &str| output[name].as_object().unwrap_or(&none);
         let (report, local) = (part("report"), part("local"));
         assert!(!report.contains_key("summary"));
@@ -11553,7 +11563,7 @@ fn contract_examples_declare_output_a_client_supports() {
         }
         assert!(most <= 64 * 1024, "{most}");
     }
-    assert!(seen > 0, "an example with local fields");
+    assert!(seen > 1, "a step and a spawn body with local fields");
 }
 
 /// Engine 20's `repair_turns` (0 to 3) reaches the client as the cell sent

@@ -426,8 +426,8 @@ before the cell sees it:
 * Desktop has limits on `output` that neither the cell nor the gateway checks. A step past one
   ends with `output_invalid`:
   * It keeps 64 KiB (65536 bytes) of a step's saved output. When the local caps together allow
-    more (`max_items`, or 1, times `max_chars`, summed), the step is refused before it runs.
-    When a local field is not whole in the saved output, the step fails.
+    more (`max_items`, or 1, times `max_chars`, summed; a field without `max_chars` adds
+    nothing), the step is refused before it runs. When a local field is not whole in the saved output, the step fails.
   * `status`, `data`, `files`, `full_json_path` and `data_omitted_inline` cannot be field names
     in `report` or `local`. `summary` can be one in `local` only.
   * A name cannot be in both `report` and `local`.
