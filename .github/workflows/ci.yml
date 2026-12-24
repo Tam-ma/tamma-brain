@@ -200,6 +200,8 @@ jobs:
         run: scripts/test-cell-log-summary.sh
       - name: Lite deploy failure path (contract retry, rollback; fake curl and wrangler)
         run: scripts/test-lite-rollback.sh
+      - name: A real-cell test that did not run is a failure
+        run: scripts/test-run-one-test.sh
       - name: Paused-run count before the cells are recreated
         run: scripts/test-paused-runs.sh --postgres
 

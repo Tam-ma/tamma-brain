@@ -456,7 +456,7 @@ if [[ "${UPGRADE_RUNS:-0}" == "1" ]]; then
   export SAAS_CELL_2_URL="http://127.0.0.1:$SAAS_CELL_2_PORT"
   export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    cargo test -p tamma-brain-server --test elsa_cells real_cell_upgrade -- --ignored --exact --nocapture
+    scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_cell_upgrade -- --ignored --exact --nocapture
   echo ">>> Upgrade check: passed"
 fi
 
@@ -496,7 +496,7 @@ export SAAS_CELL_2_URL="http://$("${dc[@]}" port saas-cell-2 8080)"
 # The gateway's warnings (why a cell answer was a 502: status, body size,
 # decode error kind and path; never a body) reach the test output.
 RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-  cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --nocapture
+  scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_cell_contract -- --ignored --exact --nocapture
 
 # The Desktop clients case (tests/desktop_clients.rs), with fixed answers: Tamma
 # Desktop 0.1.69's capabilities, Desktop main's, and Desktop #1099's (as it is, and
@@ -514,7 +514,7 @@ desktop_clients() {
   echo ">>> Desktop clients: run '$run'"
   CELL_CONTRACT_TENANT="desktop-clients-$run" CELL_CONTRACT_TRANSCRIPT="$transcripts/$run.txt" \
     RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    cargo test -p tamma-brain-server --test desktop_clients real_cell_desktop_clients -- --ignored --exact --nocapture
+    scripts/run-one-test.sh cargo test -p tamma-brain-server --test desktop_clients real_cell_desktop_clients -- --ignored --exact --nocapture
 }
 # The lines two transcripts differ on, per variant (the first field of a line).
 differing_per_variant() {
@@ -597,7 +597,7 @@ if [[ -n "${ROLLBACK_REF:-}" ]]; then
   export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
   export CELL_CONTRACT_ROLLBACK_COMPOSE_FILES="$(IFS=:; echo "${rollback_files[*]}")"
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    cargo test -p tamma-brain-server --test elsa_cells real_cell_rollback -- --ignored --exact --nocapture
+    scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_cell_rollback -- --ignored --exact --nocapture
   echo ">>> Rollback check: passed"
 else
   echo ">>> Rollback check NOT RUN: no ROLLBACK_REF for this cell version"
@@ -609,7 +609,7 @@ fi
 if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
   export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
-    cargo test -p tamma-brain-server --test elsa_cells real_cell_disputes -- --ignored --exact --nocapture
+    scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_engine22::real_cell_disputes -- --ignored --exact --nocapture
   echo ">>> Refusal dispute check: passed"
 else
   echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"
