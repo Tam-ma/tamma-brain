@@ -2,7 +2,7 @@
 //! cell cannot read is refused with `409 run_unreadable` and a `reason`. The
 //! client is told both, the run did not end, and nothing is used up: the same
 //! request goes through once the cell can read the run again. The refusals
-//! are Tamma's own at f2d166a (`BrainCellResult.RunUnreadable`). Made-up runs
+//! are Tamma's own at 4f6b6f94 (`BrainCellResult.RunUnreadable`). Made-up runs
 //! only.
 
 use super::*;

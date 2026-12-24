@@ -10,7 +10,7 @@ are ones the cell starts as roots, the content is made up. Check a change with
 Tamma's flow runner: `Tamma.FlowRunner dry-run --definition <file> --flows <this folder>`.
 
 ../flows-next gets the versions of the store's second index (real_cell_disputes), which only
-engine 22 cells run: the flows here stay what every other case runs.
+cells of engine 22 or later run: the flows here stay what every other case runs.
 """
 import json, os, sys
 
@@ -89,11 +89,11 @@ def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True, engine
                      "connections": conns}}
 
 # --- A catalog flow, as CatalogFlowPolicy.BuildFlowDefinitionJson writes one ------------------
-def catalog(flow_id, engine, spec, flows=None, subflow=None, pools=("desktop", "saas")):
+def catalog(flow_id, engine, spec, flows=None, subflow=None, pools=("desktop", "saas"), version="1.0.0"):
     B = "Tamma.BrainCell."
     requires = {"engine": f">={engine}"}
     if flows: requires["flows"] = flows
-    props = {"tamma:flowVersion": "1.0.0", "tamma:pools": list(pools), "tamma:catalogSpec": spec}
+    props = {"tamma:flowVersion": version, "tamma:pools": list(pools), "tamma:catalogSpec": spec}
     if subflow is not None: props["tamma:subflow"] = subflow
     acts = [
         {"id": "Init", "type": B + "InitCatalogFlow", "version": 1, "stateJson": out("String", "state")},
@@ -306,11 +306,12 @@ write(catalog("review-changes", 22, {"stages": [
 # a settled dispute may start; the issue cycle that starts that version as a child. The routes
 # are those of Tamma's flow README. `refusalRoutes` makes the version need engine 22.
 REFUSAL_FLOWS = ["requirement-question", "tool-availability"]
-write(desktop("desktop-coding", "DesktopCoding", {"refusalRoutes": json.dumps({
+REFUSAL_ROUTES = {"refusalRoutes": json.dumps({
     "refusal_wrong": "continue", "refusal_agreed": "same_stage", "real_bug": "flow:desktop-debug",
     "tests_change": "stage:red_review", "design_change": "stage:design",
     "requirement_unclear": "flow:requirement-question", "tool_missing": "flow:tool-availability"},
-    separators=(",", ":"))}, REFUSAL_FLOWS, engine=22, version="1.1.0"), NEXT)
+    separators=(",", ":"))}
+write(desktop("desktop-coding", "DesktopCoding", REFUSAL_ROUTES, REFUSAL_FLOWS, engine=22, version="1.1.0"), NEXT)
 write(desktop("desktop-issue-cycle", "DesktopCycle", {"isChild": False, "maxSteps": 100},
               {"desktop-subtask": "1.0.0", "desktop-coding": "1.1.0"}, engine=22, version="1.1.0"), NEXT)
 
@@ -325,3 +326,31 @@ def refusal_flow(flow_id, codes, inputs):
 write(refusal_flow("requirement-question", ["answered", "declined"], ["question_code", "from_run_id"]), NEXT)
 write(refusal_flow("tool-availability", ["available", "alternative", "not_available", "proceed_without", "stopped_by_person"],
                    ["needed_for", "missing_code", "from_run_id"]), NEXT)
+
+# Engine 23 (Tamma #889). The same `desktop-coding`, whose own `requires.engine` turns the two
+# rules about a missing tool on: a person may end `tool-availability` with `install_requested`,
+# and a tool an agent said can be used, missing again, is the person's to decide. Engine 22
+# cells skip it and run 1.1.0.
+write(desktop("desktop-coding", "DesktopCoding", REFUSAL_ROUTES,
+              {"requirement-question": "1.0.0", "tool-availability": "1.1.0"}, engine=23, version="1.2.0"), NEXT)
+# `tool-availability` with that ending, by a person's choice (`ask_person`) and by a step's own
+# result, which must not count as one.
+TOOL_CODES = ["available", "alternative", "not_available", "proceed_without", "stopped_by_person", "install_requested"]
+write(catalog("tool-availability", 23, {
+    "outcomes": {c: "complete" for c in TOOL_CODES},
+    "stages": [stage("look", max_retries=0, result=TOOL_CODES + ["ask_person"], routes={
+        **{c: {"end": c} for c in TOOL_CODES},
+        "ask_person": {"ask": {"timeout": "none", "choices": {
+            "install": {"end": "install_requested"}, "stop": {"end": "stopped_by_person"}}}}})]},
+    subflow={"inputs": [{"name": i, "meaning": "Made up: a code of the cell.", "required": True}
+                        for i in ["needed_for", "missing_code", "from_run_id"]],
+             "outputs": [{"name": "result", "meaning": "How it ended.", "codes": TOOL_CODES}]},
+    version="1.1.0"), NEXT)
+# A choice that goes on, or finishes, with something found still open (`accepts_open_findings`):
+# the person's alone, though the Orchestrator may answer the ask (`skip`).
+write(catalog("accept-findings", 23, {"stages": [
+    stage("check", max_retries=0, routes={"failed": {"ask": {"answers": "orchestrator", "timeout": "none", "choices": {
+        "leave": {"goto": "report", "accepts_open_findings": True},
+        "finish": {"end": "completed", "accepts_open_findings": True},
+        "skip": {"goto": "report"}}}}}),
+    stage("report")]}), NEXT)

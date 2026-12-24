@@ -4899,17 +4899,22 @@ async fn run_events(c: &Client<'_>, check: &str, token: &Value) -> Value {
     ev.body
 }
 
-/// Replaces the stored event list of the run of `token` in the Desktop
-/// pool's database by text that is no list, in exactly that run's instance.
-fn garble_events(c: &Client<'_>, check: &str, token: &Value) {
-    let instance = elsa_instance_of(c, token);
+/// Elsa's table of workflow instances in the Desktop pool's database.
+fn instances_table(check: &str) -> String {
     let schema = desktop_db(
         "SELECT table_schema FROM information_schema.tables WHERE table_name = 'WorkflowInstances' \
          ORDER BY table_schema LIMIT 1",
     );
     let schema = schema.trim();
     assert!(!schema.is_empty(), "{check}: no WorkflowInstances table");
-    let table = format!("\"{schema}\".\"WorkflowInstances\"");
+    format!("\"{schema}\".\"WorkflowInstances\"")
+}
+
+/// Replaces the stored event list of the run of `token` in the Desktop
+/// pool's database by text that is no list, in exactly that run's instance.
+fn garble_events(c: &Client<'_>, check: &str, token: &Value) {
+    let instance = elsa_instance_of(c, token);
+    let table = instances_table(check);
     let key = format!("\"{EVENTS_PROPERTY}\":\"");
     // The property's JSON string, whatever it holds, becomes `not json`.
     let updated = desktop_db(&format!(
@@ -19220,3 +19225,7 @@ mod engine23;
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;
+
+// Tamma engine 23 and `run_unreadable` on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine23.rs"]
+mod real_engine23;

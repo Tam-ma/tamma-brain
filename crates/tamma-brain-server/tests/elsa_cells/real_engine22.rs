@@ -6,14 +6,16 @@
 //! `desktop-coding` version without `refusalRoutes`, which has no disputes.
 //!
 //! `real_cell_disputes` (run.sh runs it last): publishes the store's second
-//! index, whose `desktop-coding` 1.1.0 has `refusalRoutes`
+//! index, whose `desktop-coding` from 1.1.0 on has `refusalRoutes`
 //! (tests/cell-contract/flows-next), and walks disputed refusals through the
 //! gateway: with both capabilities, with one, with none and with one given
-//! up on the way; then what cells before engine 22 do with the runs it left.
+//! up on the way; then what the older rollback cells do with the runs it
+//! left. The engine 23 cases beside them are in real_engine23.rs.
 //!
 //! Made-up runs only. The walks are those of Tamma's own
 //! DesktopCodingDisputeBridgeTests.
 
+use super::real_engine23::*;
 use super::*;
 use std::{
     future::Future,
@@ -26,13 +28,14 @@ use tamma_brain_protocol::{
 };
 
 /// What each client declares, in the header of every request.
-const NONE: &str = "optional_max_turns, red_tests_edited";
+pub(super) const NONE: &str = "optional_max_turns, red_tests_edited";
 const DISPUTE: &str = "optional_max_turns, red_tests_edited, refusal_dispute";
-const BOTH: &str = "optional_max_turns, red_tests_edited, refusal_dispute, refusal_flows";
+pub(super) const BOTH: &str =
+    "optional_max_turns, red_tests_edited, refusal_dispute, refusal_flows";
 const START: &str = "/v1/workflows/start";
 const RESPOND: &str = "/v1/workflows/respond";
 const ACTIVE: &str = "/v1/workflows/active";
-const CHECK: &str = "Refusal dispute check";
+pub(super) const CHECK: &str = "Refusal dispute check";
 /// The engine of the cells these cases are for.
 const ENGINE_22: u32 = 22;
 
@@ -54,7 +57,7 @@ fn measured_failure(tests_failed: u32) -> Value {
 }
 
 /// A start of `workflow` in a run context, declaring `caps`.
-async fn start_in_context(
+pub(super) async fn start_in_context(
     c: &Client<'_>,
     workflow: &str,
     measured: Option<Value>,
@@ -72,14 +75,14 @@ async fn start_in_context(
         .await
 }
 
-async fn started(c: &Client<'_>, workflow: &str, caps: &str) -> Cursor {
+pub(super) async fn started(c: &Client<'_>, workflow: &str, caps: &str) -> Cursor {
     let r = start_in_context(c, workflow, None, caps).await;
     assert_eq!(r.status, StatusCode::OK, "{workflow}: {}", shown(&r.body));
     Cursor::from_start(&r)
 }
 
 /// The cell's `400 code`, as it sent it.
-fn refused_with(what: &str, r: &Resp, code: &str) {
+pub(super) fn refused_with(what: &str, r: &Resp, code: &str) {
     eprintln!(
         ">>> {CHECK}: {what}: HTTP {} {}",
         r.status.as_u16(),
@@ -100,14 +103,19 @@ fn refused_with(what: &str, r: &Resp, code: &str) {
 }
 
 /// One step of `cur` declaring `caps`: the decision's kind and body.
-async fn step_as(c: &Client<'_>, cur: &mut Cursor, receipt: Value, caps: &str) -> (String, Value) {
+pub(super) async fn step_as(
+    c: &Client<'_>,
+    cur: &mut Cursor,
+    receipt: Value,
+    caps: &str,
+) -> (String, Value) {
     let r = next_declaring(c, cur, receipt, caps).await;
     let kind = cur.apply(&r);
     (kind, r.body["decision"]["body"].clone())
 }
 
 /// `choice` on `wait`, by `by`, declaring `caps`.
-async fn answer_as(
+pub(super) async fn answer_as(
     c: &Client<'_>,
     cur: &Cursor,
     wait: &Value,
@@ -124,7 +132,7 @@ async fn answer_as(
 }
 
 /// answer_as, taken: the decision's kind and body.
-async fn answered(
+pub(super) async fn answered(
     c: &Client<'_>,
     cur: &mut Cursor,
     wait: &Value,
@@ -143,13 +151,13 @@ async fn answered(
     (kind, r.body["decision"]["body"].clone())
 }
 
-async fn list_as(c: &Client<'_>, caps: &str) -> Resp {
+pub(super) async fn list_as(c: &Client<'_>, caps: &str) -> Resp {
     c.post_with_headers(ACTIVE, json!({}), &[(CLIENT_CAPABILITIES_HEADER, caps)])
         .await
 }
 
 /// The seat's one active run, as a client declaring `caps` sees it.
-async fn only_run(c: &Client<'_>, caps: &str) -> Value {
+pub(super) async fn only_run(c: &Client<'_>, caps: &str) -> Value {
     let r = list_as(c, caps).await;
     assert_eq!(listed(&r), 1, "{}", shown(&r.body));
     r.body["runs"][0].clone()
@@ -161,7 +169,7 @@ fn accepted_red_tests() -> Value {
 }
 
 /// A good receipt of `stage`, from a run of the tests numbered `seq`.
-fn passing(stage: &str, seq: u32) -> Value {
+pub(super) fn passing(stage: &str, seq: u32) -> Value {
     let mut r = coding_receipt(stage);
     r["coding"]["red_tests_sha256"] = accepted_red_tests();
     r["coding"]["measured_seq"] = json!(seq);
@@ -176,10 +184,10 @@ fn edited(seq: u32) -> Value {
     r
 }
 
-const DISPUTE_ID: &str = "dp-00000000000000e2";
+pub(super) const DISPUTE_ID: &str = "dp-00000000000000e2";
 
 /// A dispute of `refusal`, with the client's own check when it has one.
-fn dispute(refusal: &Value, claim: &str, check: Option<Value>) -> Value {
+pub(super) fn dispute(refusal: &Value, claim: &str, check: Option<Value>) -> Value {
     let mut r = json!({"status": "needs_revision", "documents": [],
         "dispute": {"refusal_id": refusal["refusal_id"], "dispute_id": DISPUTE_ID,
                     "claim_code": claim, "evidence_sha256": "e".repeat(64), "evidence_count": 1},
@@ -211,7 +219,7 @@ fn lifted(refusal: &Value) -> Value {
 }
 
 /// The check that finds the red tests changed.
-fn upheld(refusal: &Value) -> Value {
+pub(super) fn upheld(refusal: &Value) -> Value {
     verification(
         refusal,
         "upheld",
@@ -221,7 +229,7 @@ fn upheld(refusal: &Value) -> Value {
 }
 
 /// The check that could not run: a tool is missing.
-fn no_tool(refusal: &Value) -> Value {
+pub(super) fn no_tool(refusal: &Value) -> Value {
     verification(
         refusal,
         "upheld",
@@ -283,7 +291,7 @@ async fn refused(c: &Client<'_>, cur: &mut Cursor, caps: &str) -> Value {
 }
 
 /// The step after a dispute that is over: green, not to be disputed again.
-fn back_at_green(what: &str, cur: &Cursor, kind: &str, step: &Value) {
+pub(super) fn back_at_green(what: &str, cur: &Cursor, kind: &str, step: &Value) {
     assert_eq!(kind, "execute", "{what}: {}", shown(step));
     assert_eq!(cur.stage, "green", "{what}: {}", shown(step));
     assert_eq!(
@@ -296,14 +304,19 @@ fn back_at_green(what: &str, cur: &Cursor, kind: &str, step: &Value) {
 
 /// The `refusal_disputed` wait: its options, and which are marked for the
 /// Orchestrator.
-fn check_disputed_wait(kind: &str, wait: &Value, options: &[(&str, bool)]) {
+pub(super) fn check_disputed_wait(kind: &str, wait: &Value, options: &[(&str, bool)]) {
+    check_options(kind, wait, options);
+    assert_eq!(wait["reason_code"], "refusal_disputed", "{}", shown(wait));
+}
+
+/// A wait's options, and which are marked for the Orchestrator.
+pub(super) fn check_options(kind: &str, wait: &Value, options: &[(&str, bool)]) {
     eprintln!(
         ">>> {CHECK}: {kind} {}: options {}",
         wait["reason_code"],
         shown(&wait["options"])
     );
     assert_eq!(kind, "await_human", "{}", shown(wait));
-    assert_eq!(wait["reason_code"], "refusal_disputed", "{}", shown(wait));
     let got: Vec<(&str, bool)> = wait["options"]
         .as_array()
         .expect("options")
@@ -314,7 +327,7 @@ fn check_disputed_wait(kind: &str, wait: &Value, options: &[(&str, bool)]) {
 }
 
 /// A root of its own at green after a refusal, and the refusal.
-async fn root_refused(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
+pub(super) async fn root_refused(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
     let mut cur = started(c, "desktop-coding", caps).await;
     to_green(c, &mut cur, caps).await;
     let refusal = refused(c, &mut cur, caps).await;
@@ -322,7 +335,7 @@ async fn root_refused(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
 }
 
 /// A root of its own at the `refusal_disputed` wait `check` leads to.
-async fn root_asked(
+pub(super) async fn root_asked(
     c: &Client<'_>,
     caps: &str,
     claim: &str,
@@ -337,7 +350,7 @@ async fn root_asked(
 }
 
 /// The run is still at `wait`.
-async fn still_asks(c: &Client<'_>, wait: &Value) {
+pub(super) async fn still_asks(c: &Client<'_>, wait: &Value) {
     let run = only_run(c, BOTH).await;
     assert_eq!(run["wait"]["wait_id"], wait["wait_id"], "{}", shown(&run));
 }
@@ -543,7 +556,7 @@ async fn given_up(c: &Client<'_>) {
     }
 }
 
-async fn resumed_as(c: &Client<'_>, cur: &Cursor, caps: &str) -> Resp {
+pub(super) async fn resumed_as(c: &Client<'_>, cur: &Cursor, caps: &str) -> Resp {
     c.post_with_headers(
         RESPOND,
         resume_of(cur),
@@ -646,7 +659,7 @@ fn root_run_id(c: &Client<'_>, cur: &Cursor) -> String {
 /// codes `inputs` and the run id of the root, also when the coding run is a
 /// child itself (the cell keeps the root's id on every run below it). Sent
 /// again, the answer is the same bytes; asked again, the same child.
-async fn flow_started(
+pub(super) async fn flow_started(
     c: &Client<'_>,
     cur: &mut Cursor,
     wait: &Value,
@@ -695,18 +708,30 @@ async fn flow_started(
 }
 
 /// The flow's one step ends it with `result`, and the coding run gets it.
-async fn flow_ended(
+pub(super) async fn flow_ended(
     c: &Client<'_>,
     cur: &mut Cursor,
     spawn: &Resp,
     result: &str,
 ) -> (String, Value) {
-    let (child_id, mut child) = child_of(spawn);
+    let (_, mut child) = child_of(spawn);
     let look = &spawn.body["decision"]["body"]["children"][0]["directive"];
     let mut done = as_role(json!({"status": "succeeded", "documents": []}), look);
     done["result"] = json!(result);
     let (kind, end) = step_as(c, &mut child, done, BOTH).await;
     assert_eq!(kind, "complete", "{result}: {}", shown(&end));
+    flow_joined(c, cur, spawn, &child, result).await
+}
+
+/// The coding run gets the flow of `spawn`, whose run `child` has ended.
+pub(super) async fn flow_joined(
+    c: &Client<'_>,
+    cur: &mut Cursor,
+    spawn: &Resp,
+    child: &Cursor,
+    result: &str,
+) -> (String, Value) {
+    let (child_id, _) = child_of(spawn);
     let mut join = json!({"status": "succeeded", "documents": []});
     join["child_summaries"] = json!([{"child_run_id": child_id, "outcome": "completed",
                                       "completion_proof": child.run_token}]);
@@ -718,7 +743,7 @@ async fn flow_ended(
     (kind, body)
 }
 
-const TOOL_FLOW: (&str, &[(&str, &str)]) = (
+pub(super) const TOOL_FLOW: (&str, &[(&str, &str)]) = (
     "tool-availability",
     &[("needed_for", "green"), ("missing_code", "exit_127")],
 );
@@ -875,6 +900,22 @@ enum LeftAt {
     Flow,
 }
 
+/// The rollback cells do not run `who`: `409 needs_newer_cell`.
+pub(super) fn too_new(who: &str, what: &str, r: &Resp) {
+    eprintln!(
+        ">>> {RB}: {who} on the rollback cells: {what}: HTTP {} {}",
+        r.status.as_u16(),
+        r.body["message"]
+    );
+    assert_eq!(r.status, StatusCode::CONFLICT, "{who}: {}", shown(&r.body));
+    assert_eq!(
+        r.body["message"],
+        "conflict: needs_newer_cell",
+        "{who}: {what}: {}",
+        shown(&r.body)
+    );
+}
+
 /// A run left by a seat of its own: a cell before engine 22 cannot list the
 /// runs of a seat with one at `verify_refusal`.
 struct RunLeft<'a> {
@@ -926,29 +967,17 @@ impl<'a> RunLeft<'a> {
         format!("the run at {:?} (to {then})", self.at)
     }
 
-    /// The rollback cells do not run it: `409 needs_newer_cell`.
     fn too_new(&self, what: &str, r: &Resp) {
-        let who = self.who();
-        eprintln!(
-            ">>> {RB}: {who} on the rollback cells: {what}: HTTP {} {}",
-            r.status.as_u16(),
-            r.body["message"]
-        );
-        assert_eq!(r.status, StatusCode::CONFLICT, "{who}: {}", shown(&r.body));
-        assert_eq!(
-            r.body["message"],
-            "conflict: needs_newer_cell",
-            "{who}: {what}: {}",
-            shown(&r.body)
-        );
+        too_new(&self.who(), what, r);
     }
 
-    /// The seat's list on the rollback cells: the run, but for one at
-    /// `verify_refusal`. That call is unknown to bb8d481, which then answers
+    /// The seat's list on the rollback cells of `engine`: the run, but
+    /// before engine 22 for one at `verify_refusal`. That call is unknown to
+    /// bb8d481, which then answers
     /// `500` for all the seat's runs: its known fault with every new call
     /// (real_engine21.rs, list_fails), not the behaviour we want.
     /// docs/HETZNER-DEPLOYMENT.md has such runs ended before a rollback.
-    async fn list_on_rollback_cells(&self, other: &Client<'_>) {
+    async fn list_on_rollback_cells(&self, other: &Client<'_>, engine: u32) {
         let who = self.who();
         // Asked first and tried again: so the answer below is a cell's, not
         // a connection to a container that is gone.
@@ -961,7 +990,7 @@ impl<'a> RunLeft<'a> {
             own.body["code"],
             shown(&own.body["runs"][0]["stage_id"])
         );
-        if self.at == LeftAt::Verify {
+        if self.at == LeftAt::Verify && engine < ENGINE_22 {
             assert_eq!(own.status, StatusCode::BAD_GATEWAY, "{}", shown(&own.body));
             assert_eq!(
                 own.body["code"],
@@ -975,8 +1004,8 @@ impl<'a> RunLeft<'a> {
     }
 
     /// On the rollback cells: nothing is taken, and nothing changes.
-    async fn on_rollback_cells(&self, other: &Client<'_>) {
-        self.list_on_rollback_cells(other).await;
+    async fn on_rollback_cells(&self, other: &Client<'_>, engine: u32) {
+        self.list_on_rollback_cells(other, engine).await;
         match (self.at, &self.spawn) {
             (LeftAt::Verify, _) => {
                 let r = next_declaring(&self.seat, &self.cur, check_done(&self.refusal), BOTH);
@@ -1013,7 +1042,7 @@ impl<'a> RunLeft<'a> {
         }
         let r = cancel(&self.seat, &self.cur.run_token).await;
         self.too_new("its cancel", &r);
-        self.list_on_rollback_cells(other).await;
+        self.list_on_rollback_cells(other, engine).await;
     }
 
     /// On the new cells again: where it was left, and it goes on.
@@ -1088,6 +1117,19 @@ async fn failed(name: &'static str, case: impl Future<Output = ()>) -> Option<&'
     (!ended).then_some(name)
 }
 
+/// `case` on cells that have `feature`, where run.sh found it.
+async fn when(
+    found: bool,
+    feature: &str,
+    case: impl Future<Output = Option<&'static str>>,
+) -> Option<&'static str> {
+    if found {
+        return case.await;
+    }
+    eprintln!(">>> {CHECK}: NOT CHECKED: these cells have no {feature}");
+    None
+}
+
 #[tokio::test]
 async fn a_failed_case_is_named_and_the_next_one_runs() {
     let bad = async {
@@ -1101,13 +1143,15 @@ async fn a_failed_case_is_named_and_the_next_one_runs() {
 /// Disputed refusals on the real cells (run.sh, after every other check: it
 /// publishes the store's second index, and starts the cells again on it).
 ///
-/// With a rollback image (CELL_CONTRACT_ROLLBACK_IMAGE) of cells before
-/// engine 22 it then leaves two runs each at `verify_refusal`, at the
+/// On engine 23 cells the cases of real_engine23.rs run too.
+///
+/// With a rollback image (CELL_CONTRACT_ROLLBACK_IMAGE) of an older engine
+/// it then leaves two runs each at `verify_refusal`, at the
 /// `refusal_disputed` wait and at a refusal's flow, each of a seat of its
 /// own. The rollback cells must refuse every request for them, the cancel
-/// included, with `409 needs_newer_cell` (their flow version says it needs
-/// engine 22) and leave them as they are, and must run the older version of
-/// `desktop-coding` for new starts. On the new cells again one of each two
+/// included, with `409 needs_newer_cell` (their flow version says which
+/// engine it needs) and leave them as they are, and must run the older
+/// version of `desktop-coding` for new starts. On the new cells again one of each two
 /// goes on where it was and the other is cancelled there.
 #[tokio::test]
 #[ignore = "requires the compose cells, after every other check (run.sh)"]
@@ -1175,6 +1219,38 @@ async fn real_cell_disputes() {
             on_a_child(&seat("child").await, &seat("child-other").await).await;
         })
         .await,
+        when(
+            engine_23_found(),
+            "engine 23",
+            failed("accepted findings", async {
+                accepted_findings(&seat("findings").await).await;
+            }),
+        )
+        .await,
+        when(
+            engine_23_found(),
+            "engine 23",
+            failed("the same tool again", async {
+                the_same_tool_again(&seat("same-tool").await).await;
+            }),
+        )
+        .await,
+        when(
+            engine_23_found(),
+            "engine 23",
+            failed("an install", async {
+                an_install(&seat("install").await).await;
+            }),
+        )
+        .await,
+        when(
+            run_unreadable_found(),
+            "run_unreadable",
+            failed("unreadable", async {
+                unreadable_runs(&seat("unreadable").await).await;
+            }),
+        )
+        .await,
     ];
     let failures: Vec<&str> = cases.into_iter().flatten().collect();
     // The rollback part starts only when every case passed.
@@ -1193,7 +1269,13 @@ async fn real_cell_disputes() {
         .parse()
         .expect("a number");
     let store = var("CELL_CONTRACT_ROLLBACK_STORE").is_ok_and(|v| v == "1");
-    if engine >= ENGINE_22 || !store {
+    let cells: u32 = var("CELL_CONTRACT_CELL_ENGINE")
+        .expect("the cells' engine")
+        .parse()
+        .expect("a number");
+    // The second index has a `desktop-coding` for each engine from 22 on, so
+    // the runs left below need the engine of these cells.
+    if engine >= cells || !store {
         eprintln!(">>> {RB}: disputed refusals NOT CHECKED: the rollback cells are engine {engine}, flow store {store}");
         return;
     }
@@ -1203,6 +1285,11 @@ async fn real_cell_disputes() {
             left.push(RunLeft::leave(&h, at, cancel).await);
         }
     }
+    let left_23 = if engine_23_found() {
+        Some(Engine23Left::leave(&h).await)
+    } else {
+        None
+    };
     let rollback_files = var("CELL_CONTRACT_ROLLBACK_COMPOSE_FILES").expect("compose files");
     let label = "the rollback cells";
     swap_cells(RB, label, &rollback_image, &rollback_files, true);
@@ -1210,15 +1297,23 @@ async fn real_cell_disputes() {
     index_in_use(RB, &rollback_files, Some(2)).await;
     let other = seat("rollback-other").await;
     for run in &left {
-        run.on_rollback_cells(&other).await;
+        run.on_rollback_cells(&other, engine).await;
     }
-    // A new run there is of the version those cells can run, which has no
-    // disputes; the new cells carry it on as it is.
-    let mut plain = started(&other, "desktop-coding", BOTH).await;
-    to_green(&other, &mut plain, BOTH).await;
-    let (_, step) = step_as(&other, &mut plain, edited(10), BOTH).await;
-    assert_eq!(plain.stage, "green", "{}", shown(&step));
-    assert!(step.get("refusal").is_none(), "{}", shown(&step));
+    if let Some(left) = &left_23 {
+        left.on_rollback_cells().await;
+    }
+    // A new run there is of the version those cells can run; the new cells
+    // carry it on as it is. Before engine 22 it has no disputes.
+    let plain = if engine < ENGINE_22 {
+        let mut plain = started(&other, "desktop-coding", BOTH).await;
+        to_green(&other, &mut plain, BOTH).await;
+        let (_, step) = step_as(&other, &mut plain, edited(10), BOTH).await;
+        assert_eq!(plain.stage, "green", "{}", shown(&step));
+        assert!(step.get("refusal").is_none(), "{}", shown(&step));
+        plain
+    } else {
+        started_on_engine_22(&other).await
+    };
 
     let label = "the new cells again";
     swap_cells(RB, label, &image, &files, true);
@@ -1227,9 +1322,17 @@ async fn real_cell_disputes() {
     for run in left {
         run.on_new_cells_again().await;
     }
-    let (_, step) = step_as(&other, &mut plain, edited(11), BOTH).await;
-    assert_eq!(plain.stage, "green", "{}", shown(&step));
-    assert!(step.get("refusal").is_none(), "{}", shown(&step));
-    cancelled(&other, RB, &plain).await;
+    if let Some(left) = left_23 {
+        left.on_new_cells_again().await;
+    }
+    if engine < ENGINE_22 {
+        let mut plain = plain;
+        let (_, step) = step_as(&other, &mut plain, edited(11), BOTH).await;
+        assert_eq!(plain.stage, "green", "{}", shown(&step));
+        assert!(step.get("refusal").is_none(), "{}", shown(&step));
+        cancelled(&other, RB, &plain).await;
+    } else {
+        from_engine_22(&other, plain).await;
+    }
     eprintln!(">>> {RB}: disputed refusals passed");
 }
