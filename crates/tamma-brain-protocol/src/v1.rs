@@ -2296,7 +2296,7 @@ pub const CELL_CONFLICT_CODES: [&str; 17] = [
     "fan_in_mismatch",
     CELL_CONFLICT_INSTANCE_FINISHED,
     "instance_state_not_ready",
-    "needs_newer_cell",
+    CELL_CONFLICT_NEEDS_NEWER_CELL,
     "no_pending_step",
     "not_awaiting_human",
     "not_resumable",
@@ -2309,6 +2309,8 @@ pub const CELL_CONFLICT_CODES: [&str; 17] = [
 pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 /// The run has already finished.
 pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
+/// The run needs a newer engine than the cell's; the cell leaves it as it is.
+pub const CELL_CONFLICT_NEEDS_NEWER_CELL: &str = "needs_newer_cell";
 
 /// Reasons a stage that runs a flow per target fails with before it starts
 /// one (Tamma #806), besides `items_missing` and `no_targets` of

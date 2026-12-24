@@ -131,7 +131,12 @@ The gateway side is already deployed: it passes on `assumptions` and `history_in
 
 Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
 
-Before rolling back below engine 21, look for runs waiting at these questions. What `bb8d481` does with them was read from its source, not seen in a run.
+Before rolling back below engine 21, finish or cancel every run that is at a step the old engine does not know. These are the steps with a `forge_action` or a `git_action` `git.branch.delete.local` (engine 21), and from engine 22 also `verify_refusal`, which can occur in `desktop-coding`.
+- Do it **before** the rollback, because afterwards neither works: the old cells answer the run's next step and its cancel with `409` (`conflict: needs_newer_cell`).
+- If one is missed, its owner's whole list of active runs (`/v1/workflows/active`) fails with `502 CELL.UPSTREAM_ERROR` until the cells roll forward. Other seats' lists keep working. After rolling forward, the list works again and the run can be finished or cancelled.
+- CI's rollback check runs this with the engine 21 calls. It is how `bb8d481` behaves, not how it should; only a later Tamma image can fix it.
+
+Also look for runs waiting at these questions. What `bb8d481` does with them was read from its source, not seen in a run.
 - `unverified_change` (`desktop-issue-cycle`), or `same_result_after_answer` that came from an unverified change: these runs must be answered on the new engine or cancelled **before** the rollback. The old engine takes an automatic `retry`, and then pushes, opens the pull request or merges without verifying the change again. A person's `retry` there does the same.
 - `red_tests_edited` (`desktop-coding`): answer or note them. On the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
 

@@ -292,7 +292,10 @@ Full Brain only (Desktop pool).
   `run_token`, as the answer to that wait (send it with the wait's token), and from then
   on the cancel answers that ending too. A
   `503` with `retry_after_ms` means the gateway cannot tell yet; retry. A token that is itself terminal answers
-  `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
+  `409` with `code: "instance_finished"`; treat that as done too. A cancel that answers
+  `409` with `code: "conflict"` and the message `conflict: needs_newer_cell` did **not**
+  end the run: after a rollback, the cells are too old for it. The run stays open and
+  keeps its token; cancel it again once the cells are newer, and don't retry in a loop. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`
   instead of waiting. Cancelling a parent also halts its unfinished children. A cancel

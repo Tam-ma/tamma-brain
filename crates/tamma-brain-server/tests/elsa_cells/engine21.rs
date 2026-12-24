@@ -1246,3 +1246,42 @@ async fn a_stale_kept_wait_refuses_nothing() {
     let fwd = t.desktop[0].hits_on(PATH_RESPOND).pop().expect("forwarded");
     assert_eq!(fwd.body["answered_by"], "auto");
 }
+
+/// A cell older than the run needs refuses to cancel it (`409
+/// needs_newer_cell`) and leaves it open: the client is told that, not that
+/// the run finished. A newer cell cancels it with the same token. The old
+/// cell refuses a cancel of a run that has ended the same way: that gets the
+/// run's record. Root and child runs alike.
+#[tokio::test]
+async fn a_cancel_the_cell_is_too_old_for_leaves_the_run_open() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-old", "seat-old", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let root = Cursor::from_start(&start);
+    let (_parent, _child_id, _older, child) = child_with_two_tokens(&t, &owner).await;
+    for (what, cur) in [("a root", root), ("a child", child)] {
+        t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
+        let r = cancel(&owner, &cur.run_token).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{what}: {}", r.body);
+        assert_eq!(r.body["code"], "conflict", "{what}: {}", r.body);
+        assert_eq!(
+            r.body["message"], "conflict: needs_newer_cell",
+            "{what}: {}",
+            r.body
+        );
+        let r = cancel(&owner, &cur.run_token).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        assert_eq!(r.body["decision"]["kind"], "halt", "{what}: {}", r.body);
+        assert_eq!(
+            r.body["decision"]["body"]["code"], "cancelled",
+            "{what}: {}",
+            r.body
+        );
+        t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
+        let again = cancel(&owner, &cur.run_token).await;
+        assert_eq!(again.status, StatusCode::OK, "{what}: {}", again.body);
+        assert!(again.raw == r.raw, "{what}: {} {}", again.body, r.body);
+    }
+}
