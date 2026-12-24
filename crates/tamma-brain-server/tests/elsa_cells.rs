@@ -11515,11 +11515,10 @@ async fn output_and_hash_reach_the_client_within_bounds() {
 fn contract_examples_declare_output_a_client_supports() {
     // Every `output` with a report or local part, on a step or a spawn body.
     fn outputs<'a>(v: &'a Value, found: &mut Vec<&'a Value>) {
-        if let Some(output) = v.get("output")
-            && (output.get("report").is_some() || output.get("local").is_some())
-        {
-            found.push(output);
-        }
+        found.extend(
+            v.get("output")
+                .filter(|o| o.get("report").is_some() || o.get("local").is_some()),
+        );
         match v {
             Value::Object(o) => o.values().for_each(|v| outputs(v, found)),
             Value::Array(a) => a.iter().for_each(|v| outputs(v, found)),
