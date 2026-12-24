@@ -131,6 +131,10 @@ The gateway side is already deployed: it passes on `assumptions` and `history_in
 
 Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
 
+Before rolling back below engine 21, answer or note runs waiting at `red_tests_edited` or `unverified_change`:
+- `red_tests_edited` (`desktop-coding`): on the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
+- `unverified_change` (`desktop-issue-cycle`): the old engine takes an automatic `retry` too, not only the person's, and either way goes back to the push, pull request or merge step it stopped at. Engine 21 verifies the change again first; the old engine does not.
+
 Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the engine 20 cells stays open after a rollback.
 
 Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>` and `running runs: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. If a database cannot be read, the count is `unknown` and the deploy goes on. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.

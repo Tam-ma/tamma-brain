@@ -2082,13 +2082,26 @@ async fn respond_now(
 }
 
 /// The decision a test set with [`MockCell::respond_with`], if any. A
-/// wait becomes the instance's pending wait, as at `next-step`.
+/// wait becomes the instance's pending wait, as at `next-step`, and an
+/// ending finishes it: one an answer made, not the cell's own.
 fn take_respond_reply(inner: &Inner, id: &str) -> Option<InternalCellDecision> {
     let d = inner.respond_reply.lock().expect("lock").take()?;
     if let InternalCellDecision::AwaitHuman(ref w) = d {
         if let Some(i) = inner.instances.lock().expect("lock").get_mut(id) {
             i.pending_wait = Some(w.wait_id.clone());
             i.last_wait = Some(w.clone());
+        }
+    }
+    if matches!(
+        d,
+        InternalCellDecision::Escalate(_)
+            | InternalCellDecision::Halt(_)
+            | InternalCellDecision::Complete(_)
+            | InternalCellDecision::NotDelivered(_)
+    ) {
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(id) {
+            i.finished = true;
+            i.outcome = Some(d.clone());
         }
     }
     Some(d)

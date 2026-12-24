@@ -113,8 +113,9 @@ pub struct PendingWait {
 }
 
 impl PendingWait {
-    /// What an Elsa cell run keeps of a wait that has a reason: its id and
-    /// why it was raised, so the gateway knows at the answer what was asked.
+    /// What an Elsa cell run keeps of a wait whose answers the gateway itself
+    /// limits to the person: its id and why it was raised, so the gateway
+    /// knows at the answer what was asked. No other wait is kept.
     /// The rest lives on the cell's bookmark and stays empty here. A gateway
     /// from before this reads the token and may carry the wait along to a
     /// later step, so it counts only for the wait with this id.
@@ -196,7 +197,7 @@ pub struct RunClaims {
     /// Elsa instance cursor (`None` for the pack engine).
     pub cell: Option<CellCursor>,
     /// The active human wait. Elsa cell runs keep only what
-    /// [`PendingWait::of_cell`] says, for a wait with a reason; `None` in
+    /// [`PendingWait::of_cell`] says, and `None` at any other wait and in
     /// their tokens from before that.
     pub pending_wait: Option<PendingWait>,
     /// Pack engine: bounded ledger of human decisions, echoed into later briefs.

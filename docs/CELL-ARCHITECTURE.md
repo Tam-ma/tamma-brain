@@ -308,8 +308,9 @@ never leave the gateway.
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
   record when there is one. With none, the cell is asked, and only an ending it flags with
   `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
-  wait, an unflagged ending of an older cell, a `404`) is the old `409` ("supply wait_id and
-  choice"), and a cell that cannot be reached is a retryable `503`. An answer or a resume at
+  wait, an unflagged ending of an older cell, a `404`), and a cell that cannot be reached or
+  whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
+  recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
   a wait that the cell refuses with a `409` (an older cell's `instance_finished` or
   `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
   answer with the record too when the run has one. A run still alive at another bookmark
@@ -749,13 +750,16 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   alone: the cell answers any answer that is not `answered_by: user` with `400
   approval_requires_user` (`OnlyAPersonAnswers`), and so does the gateway, before it asks the
   cell, since a cell from before engine 21 that takes the run on (a rollback) has no such
-  rule. The run token of a cell run at a wait keeps the wait's id and `reason_code` for this
-  (`PendingWait::of_cell`); a token from before that holds none and leaves it to the cell. A
-  resume never answers a wait.
+  rule. The run token of a run at such a wait keeps the wait's id and `reason_code` for this
+  (`PendingWait::of_cell`); at any other wait it keeps nothing, so every other token is as it
+  was (`only_the_person_answers` decides both). The kept wait counts only while the run is at
+  the wait it names, so one an older gateway carried along refuses nothing. A token without
+  it leaves the answer to the cell. A resume never answers a wait.
 * **Rolling back with a run at that wait.** By its source, bb8d481 (engine 16) knows neither
   `restore_red_tests` nor `approve_red_edit`: it takes the person's answer and ends the run
-  (`escalate red_tests_edited`) on both, as on `abort`. Only a flow version that declares
-  engine 21 is refused there (`409 needs_newer_cell`) and kept for the new cells.
+  (`escalate red_tests_edited`) on both, as on `abort`. The production `desktop-coding` flow
+  declares engine `>=1`, so bb8d481 does not refuse the run; see the rollback section of
+  `docs/HETZNER-DEPLOYMENT.md`.
 * `ended_by_cell` on an answer with an ending: see "One terminal record per run" above.
 * `503 subflow_unavailable` carries the reason `flow_unavailable` carries, and the gateway
   reads it the same way: on a start, `not_in_store` or `no_valid_version` is `409

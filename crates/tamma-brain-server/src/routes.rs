@@ -1121,6 +1121,14 @@ async fn respond(
         );
     }
     if wait_conflict {
+        // The answer that took the wait ended the run, and a client that
+        // lost its reply asks again with the wait's token: a resume gets
+        // the run's ending, as below.
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::Conflict(
             "a different response was already submitted for this wait",

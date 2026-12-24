@@ -184,10 +184,10 @@ All are `POST` with a JSON body.
    `run_token` (its one proof). Any token of the run that is not at a wait gets it; a
    wait's token gets it too when the gateway has recorded the ending, or (from cell engine
    21) when the cell ended the run itself, such as a wait that ran out of time or a cancel
-   whose answer you lost. While the wait is open, and on an older cell with no ending on
-   record, it is refused with `409` ("supply wait_id and choice"): there a run at a wait
-   learns how it ended through its answer, since a late answer gets the ending. A `503` with
-   `retry_after_ms` means the cell could not be asked; retry. Every request
+   whose answer you lost. While the wait is open, on an older cell with no ending on record,
+   and while the cell cannot be asked, it is refused with the same `409` ("supply wait_id and
+   choice"). That `409` does not say the run is still going: a later resume asks again, and a
+   late answer to the wait gets the ending too. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
    A `409` with `code: "instance_finished"` and no token means the run has ended but no
    ending is on record here (on a cell before engine 21, for example a flow that ended on

@@ -422,7 +422,7 @@ async fn a_resume_at_a_wait_the_cell_ended_gets_the_ending() {
 
 /// A wait that is still open: the cell answers `409 not_resumable`, the
 /// client gets the refusal it has always got, and the wait takes the
-/// person's answer. A cell that cannot be asked is a retryable `503`.
+/// person's answer.
 #[tokio::test]
 async fn a_resume_at_an_open_wait_is_refused_and_changes_nothing() {
     let store = ScriptedStore::new();
@@ -436,12 +436,249 @@ async fn a_resume_at_an_open_wait_is_refused_and_changes_nothing() {
     assert_eq!(asked.body["resume_state"], "suspended");
     assert_ne!(asked.body["expired"], true, "a resume never expires a wait");
 
-    t.desktop[0].fail_next_with(503);
-    let down = owner.respond(resume_of(&wait)).await;
-    assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(down.body["code"], "CELL.UNAVAILABLE", "{}", down.body);
-
     let answered = owner.respond(answer_go(&wait, "user")).await;
+    assert_eq!(wait.apply(&answered), "execute", "{}", answered.body);
+}
+
+/// A resume at a wait whose cell cannot be asked, or whose answer cannot be
+/// read, gets the refusal it has always got: byte for byte the one an open
+/// wait gets, never a `502` or `503`. Nothing is recorded, so once the cell
+/// answers again the next resume gets the ending.
+#[tokio::test]
+async fn a_resume_at_a_wait_the_cell_cannot_answer_is_the_old_refusal() {
+    let store = ScriptedStore::new();
+    let t = engine_21_topology(&store).await;
+    let owner =
+        t.h.client_on("tenant-eu", "seat-eu", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut wait = Cursor::from_start(&start);
+    wait_next(&t);
+    let (kind, r) = wait.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", r.body);
+    let cell = &t.desktop[0];
+    let old = owner.respond(resume_of(&wait)).await;
+    is_the_wait_refusal(&old, "open");
+    cell.end_roots_with(halt(HaltCode::Cancelled));
+
+    let asked = || t.desktop[0].hits_on(PATH_RESPOND).len();
+    let same = |r: &Resp, what: &str| {
+        assert_eq!(r.status, old.status, "{what}: {}", shown(&r.body));
+        assert!(r.raw == old.raw, "{what}: {}", shown(&r.body));
+        assert!(r.headers.get("retry-after").is_none(), "{what}");
+    };
+    for status in [500, 502, 503, 504] {
+        let before = asked();
+        cell.fail_next_with(status);
+        same(
+            &owner.respond(resume_of(&wait)).await,
+            &format!("HTTP {status}"),
+        );
+        assert_eq!(asked(), before + 1, "the cell was asked");
+    }
+    cell.fail_next_with_text(200, "{\"decision\":".into());
+    same(&owner.respond(resume_of(&wait)).await, "cut short");
+    cell.fail_next_with_text(200, "[]".into());
+    same(&owner.respond(resume_of(&wait)).await, "another shape");
+    // It decodes, and breaks the contract: the flag beside a step, and an
+    // ending of another version than the run's.
+    let ending = json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled."}});
+    let step = json!({"kind": "execute",
+                      "body": step_with(&contract_fixture(),
+                                        &json!({"type": "git_action", "action_key": "commit"}))});
+    let mut flagged_step = cell_answer(&start.body, step);
+    flagged_step["ended_by_cell"] = json!(true);
+    let mut other_version = cell_answer(&start.body, ending);
+    other_version["ended_by_cell"] = json!(true);
+    other_version["workflow_version"] = json!("9.9.9");
+    for (what, answer) in [
+        ("a flagged step", flagged_step),
+        ("another version", other_version),
+    ] {
+        cell.fail_next_with_body(200, answer);
+        same(&owner.respond(resume_of(&wait)).await, what);
+    }
+    // The cell taken out of service, and back in.
+    let admin = |path: &'static str, body: Value| t.h.admin(Method::POST, path, Some(body));
+    let off = admin(
+        "/v1/admin/cells/offline",
+        json!({"cell_id": "desktop-cell-1"}),
+    )
+    .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    let before = asked();
+    same(&owner.respond(resume_of(&wait)).await, "offline");
+    assert_eq!(asked(), before, "an offline cell is not asked");
+    let on = admin(
+        "/v1/admin/cells/register",
+        serde_json::to_value(cell.registration()).expect("json"),
+    )
+    .await;
+    assert!(on.status.is_success(), "{}", on.body);
+
+    let ended = owner.respond(resume_of(&wait)).await;
+    is_ending(&ended, "halt");
+    let again = owner.respond(resume_of(&wait)).await;
+    assert!(again.raw == ended.raw, "{}", shown(&again.body));
+}
+
+/// Two replicas of one gateway over one store and one cell, and a client
+/// of each on the same seat.
+async fn two_replicas(store: &Arc<ScriptedStore>) -> (Topology, Harness) {
+    let id = ReplicaIdentity::generate();
+    let t = scripted_topology(store, Some(id.clone())).await;
+    t.desktop[0].bridge_conflicts(true);
+    t.desktop[0].engine_21_endings(true);
+    let b = t.replica_with(id, Some(store.clone()));
+    (t, b)
+}
+
+/// The same seat and device on the replica `b`.
+async fn on_replica<'a>(owner: &Client<'_>, b: &'a Harness) -> Client<'a> {
+    let there = Client {
+        h: b,
+        bearer: owner.bearer.clone(),
+        device: owner.device.clone(),
+        device_id: owner.device_id.clone(),
+    };
+    assert_eq!(there.register().await.status, StatusCode::CREATED);
+    there
+}
+
+/// The run of `wait`'s one record, as the store has it.
+fn record_of(t: &Topology, store: &ScriptedStore, wait: &Cursor) -> Option<Arc<[u8]>> {
+    let claims =
+        t.h.state
+            .engine
+            .tokens()
+            .open_unchecked_expiry(wait.run_token.as_str().expect("token"))
+            .expect("open");
+    store
+        .inner
+        .terminal(claims.run_id.as_bytes())
+        .expect("store")
+}
+
+/// Two resumes at a wait and a cancel, in the cell at the same time and
+/// over two replicas. The wait is open, so a resume is refused or sees the
+/// cancel; or the cell's timer ended it first, and all three see that
+/// ending. One record, and every answer with an ending is its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumes_and_a_cancel_together_make_one_record() {
+    let store = ScriptedStore::new();
+    let (t, b) = two_replicas(&store).await;
+    let owner =
+        t.h.client_on("tenant-e3", "seat-e3", CellPool::Desktop)
+            .await;
+    let owner_b = on_replica(&owner, &b).await;
+    for round in 0..12 {
+        let timer_first = round % 2 == 1;
+        let wait = at_a_wait(&t, &owner).await;
+        if timer_first {
+            t.desktop[0].end_roots_with(InternalCellDecision::NotDelivered(None));
+        }
+        t.desktop[0].rendezvous(3);
+        let (x, y, cancelled) = tokio::join!(
+            owner.respond(resume_of(&wait)),
+            owner_b.respond(resume_of(&wait)),
+            cancel(&owner, &wait.run_token)
+        );
+        let record = record_of(&t, &store, &wait).expect("one record");
+        is_ending(&cancelled, if timer_first { "complete" } else { "halt" });
+        assert!(cancelled.raw[..] == record[..], "round {round}: the cancel");
+        for r in [&x, &y] {
+            if timer_first || r.status == StatusCode::OK {
+                assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+                assert!(r.raw[..] == record[..], "round {round}: a resume");
+            } else {
+                is_the_wait_refusal(r, "before the cancel");
+            }
+        }
+        for c in [&owner, &owner_b] {
+            let later = c.respond(resume_of(&wait)).await;
+            assert!(later.raw[..] == record[..], "round {round}: later");
+        }
+        assert!(record_of(&t, &store, &wait).expect("record") == record);
+    }
+}
+
+/// A resume against an answer on its way, over two replicas. An ending the
+/// answer made is the answer's to record: a resume that sees it first is
+/// refused and records nothing, and one whose reply comes back after the
+/// answer landed gets the answer's bytes. An answer the run goes on from
+/// leaves no record.
+#[tokio::test]
+async fn a_resume_against_an_answer_on_its_way_never_makes_a_second_record() {
+    let store = ScriptedStore::new();
+    let (t, b) = two_replicas(&store).await;
+    let owner =
+        t.h.client_on("tenant-e4", "seat-e4", CellPool::Desktop)
+            .await;
+    let owner_b = on_replica(&owner, &b).await;
+    let stopped = || {
+        InternalCellDecision::Escalate(EscalationDirective {
+            stage_id: "plan".into(),
+            reason_code: "user_aborted".into(),
+            message: "The person stopped this work.".into(),
+        })
+    };
+    let hold = Duration::from_millis(400);
+    let after = Duration::from_millis(100);
+
+    // The answer ended the run in the cell; its reply is on its way.
+    let wait = at_a_wait(&t, &owner).await;
+    t.desktop[0].respond_with(stopped());
+    t.desktop[0].delay_next_respond_reply(hold);
+    let (answered, resumed) = tokio::join!(owner.respond(answer_go(&wait, "user")), async {
+        tokio::time::sleep(after).await;
+        let r = owner_b.respond(resume_of(&wait)).await;
+        assert!(record_of(&t, &store, &wait).is_none(), "not the resume's");
+        r
+    });
+    is_the_wait_refusal(&resumed, "the answer is on its way");
+    is_ending(&answered, "escalate");
+    let record = record_of(&t, &store, &wait).expect("the answer's");
+    assert!(answered.raw[..] == record[..]);
+    let later = owner_b.respond(resume_of(&wait)).await;
+    assert!(later.raw == answered.raw, "{}", shown(&later.body));
+
+    // The resume's reply is on its way; the answer ends the run meanwhile.
+    let wait = at_a_wait(&t, &owner).await;
+    t.desktop[0].delay_next_respond_reply(hold);
+    let (resumed, answered) = tokio::join!(owner_b.respond(resume_of(&wait)), async {
+        tokio::time::sleep(after).await;
+        t.desktop[0].respond_with(stopped());
+        owner.respond(answer_go(&wait, "user")).await
+    });
+    is_ending(&answered, "escalate");
+    assert!(resumed.raw == answered.raw, "{}", shown(&resumed.body));
+
+    // The answer comes too late: the cell's timer ended the wait, and both
+    // see it at the same time.
+    for _ in 0..6 {
+        let wait = at_a_wait(&t, &owner).await;
+        t.desktop[0].end_roots_with(InternalCellDecision::NotDelivered(None));
+        t.desktop[0].rendezvous(2);
+        let (answered, resumed) = tokio::join!(
+            owner.respond(answer_go(&wait, "user")),
+            owner_b.respond(resume_of(&wait))
+        );
+        is_ending(&answered, "complete");
+        assert!(resumed.raw == answered.raw, "{}", shown(&resumed.body));
+        let record = record_of(&t, &store, &wait).expect("record");
+        assert!(answered.raw[..] == record[..]);
+    }
+
+    // The run goes on from the answer.
+    let mut wait = at_a_wait(&t, &owner).await;
+    let asked = resume_of(&wait);
+    t.desktop[0].delay_next_respond_reply(hold);
+    let (resumed, answered) = tokio::join!(owner_b.respond(asked), async {
+        tokio::time::sleep(after).await;
+        owner.respond(answer_go(&wait, "user")).await
+    });
+    is_the_wait_refusal(&resumed, "the run went on");
+    assert!(record_of(&t, &store, &wait).is_none());
     assert_eq!(wait.apply(&answered), "execute", "{}", answered.body);
 }
 
@@ -840,4 +1077,115 @@ async fn the_kept_wait_reason_is_only_its_own_waits() {
     cur.run_token = json!(tokens.seal(&carried).expect("seal"));
     let r = owner.respond(answer_go(&cur, "auto")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// Only a wait whose reason the gateway itself keeps for the person is
+/// sealed: any other token stays as it was before the gateway kept any.
+#[tokio::test]
+async fn only_a_persons_wait_is_kept_in_the_token() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ro", "seat-ro", CellPool::Desktop)
+            .await;
+    let tokens = t.h.state.engine.tokens();
+    let kept = |token: &Value| {
+        tokens
+            .open_unchecked_expiry(token.as_str().expect("token"))
+            .expect("open")
+            .pending_wait
+    };
+    let (mut cur, wait) = at_red_tests_edited(&t, &owner).await;
+    assert_eq!(
+        kept(&cur.run_token).expect("kept").reason_code,
+        "red_tests_edited"
+    );
+    // The same run at a wait with another reason, and with none.
+    let mut at = wait.clone();
+    for (n, reason) in [Some("retries_exhausted"), Some("blocked"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let go_on = red_answer(&cur.run_token, &at, "restore_red_tests", Some("user"));
+        let r = owner.respond(go_on).await;
+        assert_eq!(cur.apply(&r), "execute", "{reason:?}: {}", r.body);
+        assert_eq!(kept(&cur.run_token), None, "a running step");
+        at["wait_id"] = json!(format!("wait-other-{n}"));
+        at["reason_code"] = json!(reason);
+        let other: InternalAwaitHuman = serde_json::from_value(at.clone()).expect("wait");
+        t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(other));
+        let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+        assert_eq!(kind, "await_human", "{}", r.body);
+        assert_eq!(kept(&cur.run_token), None, "{reason:?}");
+    }
+    // The same reason in another workflow is not the gateway's to refuse.
+    let start = start_with(&owner, "single-issue-cycle", &header("red_tests_edited")).await;
+    let mut cur = Cursor::from_start(&start);
+    let same: InternalAwaitHuman = serde_json::from_value(wait).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(same));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", r.body);
+    assert_eq!(kept(&cur.run_token), None, "another workflow");
+}
+
+/// A gateway from before (origin/main) clones the claims forward and never
+/// clears a kept wait. The stale value refuses nothing: a running step's
+/// receipt is taken, an answer sent there is the same `409` as without it,
+/// and a later wait takes an automatic answer, unless the token is really
+/// at the wait it names.
+#[tokio::test]
+async fn a_stale_kept_wait_refuses_nothing() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-rs", "seat-rs", CellPool::Desktop)
+            .await;
+    let tokens = t.h.state.engine.tokens();
+    let open = |token: &Value| {
+        tokens
+            .open_unchecked_expiry(token.as_str().expect("token"))
+            .expect("open")
+    };
+    let (mut cur, wait) = at_red_tests_edited(&t, &owner).await;
+    let stale = open(&cur.run_token).pending_wait;
+    assert!(stale.is_some());
+    let carry = |token: &Value| {
+        let mut claims = open(token);
+        claims.pending_wait = stale.clone();
+        json!(tokens.seal(&claims).expect("seal"))
+    };
+    let r = owner
+        .respond(red_answer(
+            &cur.run_token,
+            &wait,
+            "restore_red_tests",
+            Some("user"),
+        ))
+        .await;
+    assert_eq!(cur.apply(&r), "execute", "{}", r.body);
+
+    // At a running step.
+    let clean = red_answer(&cur.run_token, &wait, "abort", Some("auto"));
+    cur.run_token = carry(&cur.run_token);
+    let carried = red_answer(&cur.run_token, &wait, "abort", Some("auto"));
+    let clean = owner.respond(clean).await;
+    let carried = owner.respond(carried).await;
+    assert_eq!(clean.status, StatusCode::CONFLICT, "{}", clean.body);
+    assert_eq!(carried.status, clean.status, "{}", carried.body);
+    assert_eq!(carried.body, clean.body);
+
+    // Its receipt is taken, to a later wait with a reason of its own.
+    let mut later = wait.clone();
+    later["wait_id"] = json!("wait-green-9");
+    later["reason_code"] = json!("retries_exhausted");
+    let at: InternalAwaitHuman = serde_json::from_value(later.clone()).expect("wait");
+    t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(at));
+    let (kind, r) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "await_human", "{}", r.body);
+    cur.run_token = carry(&cur.run_token);
+    let choice = later["options"][0]["id"].as_str().expect("id").to_string();
+    let r = owner
+        .respond(red_answer(&cur.run_token, &later, &choice, Some("auto")))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fwd = t.desktop[0].hits_on(PATH_RESPOND).pop().expect("forwarded");
+    assert_eq!(fwd.body["answered_by"], "auto");
 }

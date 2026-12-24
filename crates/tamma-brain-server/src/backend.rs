@@ -320,16 +320,28 @@ fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
     }
 }
 
-/// Whether the wait `wait_id` that `claims` is at is one only the person
-/// answers: `desktop-coding`'s [`WAIT_REASON_RED_TESTS_EDITED`], as the
-/// cell's own rule has it (`OnlyAPersonAnswers`, Tamma engine 21). A token
-/// from before the gateway kept a wait's reason says nothing: the cell
-/// decides.
+/// Whether the gateway itself keeps a wait of `workflow_id` raised for
+/// `reason` for the person: `desktop-coding`'s
+/// [`WAIT_REASON_RED_TESTS_EDITED`], as the cell's own rule has it
+/// (`OnlyAPersonAnswers`, Tamma engine 21). The one place that says so: such
+/// a wait is sealed in the run token ([`PendingWait::of_cell`]), and no other
+/// is, and [`is_persons_wait`] refuses anyone else's answer to it.
+///
+/// [`WAIT_REASON_RED_TESTS_EDITED`]: tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
+fn only_the_person_answers(workflow_id: &str, reason: &str) -> bool {
+    workflow_id == tamma_brain_protocol::triage::DESKTOP_CODING_WORKFLOW_ID
+        && reason == tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
+}
+
+/// Whether `claims` are at the wait `wait_id` and only the person answers
+/// it. An older gateway carries a sealed wait along to later steps and
+/// waits, so it counts only while the run waits, and only for the wait it
+/// names (a run never uses a wait id twice). A token with none says nothing:
+/// the cell decides.
 fn is_persons_wait(claims: &RunClaims, wait_id: &str) -> bool {
-    claims.workflow_id == tamma_brain_protocol::triage::DESKTOP_CODING_WORKFLOW_ID
+    claims.is_awaiting_human()
         && claims.pending_wait.as_ref().is_some_and(|w| {
-            w.wait_id == wait_id
-                && w.reason_code == tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
+            w.wait_id == wait_id && only_the_person_answers(&claims.workflow_id, &w.reason_code)
         })
 }
 
@@ -2833,7 +2845,7 @@ impl ElsaCellBackend {
         let protocol_version = next.protocol_version().to_string();
         let instance = resp.elsa_instance_id;
         let bookmark = resp.bookmark_token;
-        // The wait just answered, if any: only a new one is kept, below.
+        // The wait just answered, if one was kept: a new one is kept below.
         next.pending_wait = None;
         match resp.decision {
             InternalCellDecision::Execute(step) => {
@@ -2901,6 +2913,7 @@ impl ElsaCellBackend {
                     .map(|r| sanitize_line(r, L::MAX_ID_CHARS));
                 next.pending_wait = reason_code
                     .clone()
+                    .filter(|r| only_the_person_answers(&next.workflow_id, r))
                     .map(|r| PendingWait::of_cell(wait.wait_id.clone(), wait.kind, r));
                 let directive = AwaitHumanDirective {
                     assumptions: trim_assumption_extras(wait.assumptions),
@@ -3773,14 +3786,12 @@ impl ElsaCellBackend {
     }
 
     /// A resume with a wait's token. The run's recorded ending, if it has
-    /// one. Else the cell is asked: from engine 21 it answers any resume of
-    /// a finished run with its ending, and one it says it made itself
-    /// (`ended_by_cell`: the wait's timer, a cancel whose reply was lost) is
-    /// sealed as the run's one record. Anything else it answers is refused
-    /// as ever: the wait is open (`not_resumable`), an answer may still be
-    /// on its way, or the cell is from before engine 21 and never says so
-    /// (a run there learns its ending through its answer). A cell that
-    /// cannot answer is that error, to be retried.
+    /// one, or one the cell now says it made ([`Self::ending_at_wait`]).
+    /// Anything else is refused as ever: the wait is open, an answer may
+    /// still be on its way, the cell is from before engine 21 and never says
+    /// so (a run there learns its ending through its answer), or the cell
+    /// cannot be asked or its answer cannot be read. Nothing is recorded
+    /// then, and the next resume asks again.
     async fn resume_at_wait(
         &self,
         ctx: &AuthContext,
@@ -3792,7 +3803,41 @@ impl ElsaCellBackend {
             Err(CoreError::InstanceFinished) => {}
             r => return r,
         }
-        let (cell, cursor) = self.pinned_cell(&claims)?;
+        match self.ending_at_wait(ctx, &claims, req, now_ms).await {
+            Ok(Some(ended)) => return Ok(ended),
+            Ok(None) => {}
+            // The cell gave the ending and the gateway's own store could
+            // not take it: worth a retry.
+            Err(e @ CoreError::StoreUnavailable { .. }) => return Err(e),
+            // The cell's own refusal (`not_resumable`, ...) is no news.
+            Err(e) if e.http_status() < 500 => {}
+            Err(e) => tracing::warn!(
+                endpoint = PATH_RESPOND,
+                status = e.http_status(),
+                "elsa cell could not answer a resume at a wait; refused as an open wait"
+            ),
+        }
+        // Another request may have recorded the ending meanwhile.
+        match self.recorded_ending(&claims) {
+            Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
+                "run is awaiting human response; supply wait_id and choice",
+            )),
+            r => r,
+        }
+    }
+
+    /// Asks the cell how the run at a wait ended. From engine 21 it answers
+    /// any resume of a finished run with its ending, and one it says it made
+    /// itself (`ended_by_cell`: the wait's timer, a cancel whose reply was
+    /// lost) is sealed as the run's one record. `None` for any other answer.
+    async fn ending_at_wait(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        req: &RespondRequest,
+        now_ms: u64,
+    ) -> CoreResult<Option<Advanced>> {
+        let (cell, cursor) = self.pinned_cell(claims)?;
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -3806,7 +3851,7 @@ impl ElsaCellBackend {
             resume_state: req.resume_state,
             expired: false,
         };
-        let resp: CoreResult<InternalCellDirectiveResponse> = self
+        let resp: InternalCellDirectiveResponse = self
             .call(
                 &cell,
                 claims.pool,
@@ -3815,23 +3860,12 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await;
-        match resp {
-            Ok(resp) => {
-                if resp.ended_by_cell.is_some() && cell_ended(&resp)? {
-                    return self.own_ending(claims, resp, now_ms, false);
-                }
-            }
-            Err(e) if e.http_status() >= 500 => return Err(e),
-            Err(_) => {}
+            .await?;
+        if resp.ended_by_cell.is_none() || !cell_ended(&resp)? {
+            return Ok(None);
         }
-        // Another request may have recorded the ending meanwhile.
-        match self.recorded_ending(&claims) {
-            Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
-                "run is awaiting human response; supply wait_id and choice",
-            )),
-            r => r,
-        }
+        self.own_ending(claims.clone(), resp, now_ms, false)
+            .map(Some)
     }
 
     pub async fn events(

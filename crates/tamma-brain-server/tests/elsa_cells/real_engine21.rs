@@ -790,7 +790,9 @@ impl Engine21Left {
     /// The person's answer here is `abort`. `restore_red_tests` and
     /// `approve_red_edit` are not checked: bb8d481 does not know them, and
     /// by its source ends the run on both, as on `abort`. That is not the
-    /// behaviour we want, so nothing here says it is.
+    /// behaviour we want, so nothing here says it is. What to do about such
+    /// runs is in docs/HETZNER-DEPLOYMENT.md, **Rollback**: "Before rolling
+    /// back below engine 21, answer or note runs waiting at ...".
     pub(super) async fn on_rollback_cells(&mut self, c: &Client<'_>) {
         for (flow, cur, step) in &self.calls {
             call_refused(c, flow, cur, step).await;
@@ -825,11 +827,11 @@ impl Engine21Left {
                 taken.body["decision"]["kind"]
             );
             assert_eq!(taken.status, StatusCode::OK, "{}", shown(&taken.body));
-            assert!(
-                matches!(
-                    taken.body["decision"]["kind"].as_str(),
-                    Some("halt" | "escalate" | "complete")
-                ),
+            let decision = &taken.body["decision"];
+            assert_eq!(decision["kind"], "escalate", "{}", shown(&taken.body));
+            assert_eq!(
+                decision["body"]["reason_code"],
+                "red_tests_edited",
                 "{}",
                 shown(&taken.body)
             );
