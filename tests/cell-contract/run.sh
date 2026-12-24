@@ -196,12 +196,16 @@ if grep -q 'RedTestsEdited = "red_tests_edited"' "$dtos" \
   && grep -q 'RuleRedChangeRepeat = "desktop-coding red_change_repeat"' "$engine_cs"; then
   export CELL_CONTRACT_RED_TESTS_EDITED=1
 fi
-# Engine 22 cells (Tamma #875, #877): a disputed refusal of desktop-coding, for a client that
-# declares refusal_dispute, and a desktop-debug start from a measured failure.
+# Engine 22 cells (Tamma b1bd00b5): a disputed refusal of desktop-coding, for a client that
+# declares refusal_dispute, and a desktop-debug start from a measured failure (#875, #877);
+# the flows a settled dispute starts, for one that also declares refusal_flows (#878).
 # real_cell_contract runs made-up desktop-debug, desktop-requirements and desktop-coding
-# runs (real_engine22.rs).
+# runs, and real_cell_disputes the disputes (real_engine22.rs).
 if grep -q 'RefusalDispute = "refusal_dispute"' "$dtos"; then
   export CELL_CONTRACT_REFUSAL_DISPUTE=1
+fi
+if grep -q 'RefusalFlows = "refusal_flows"' "$dtos"; then
+  export CELL_CONTRACT_REFUSAL_FLOWS=1
 fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
@@ -209,13 +213,13 @@ fi
 # REQUIRE_READ_ONLY_STEPS=1, REQUIRE_PR_DELIVERY=1, REQUIRE_PREVIEW_TEARDOWN=1,
 # REQUIRE_LOCAL_FLOWS=1, REQUIRE_ASSUMPTIONS=1, REQUIRE_MARKED_ANSWERS=1,
 # REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1, REQUIRE_ENGINE_21_CALLS=1,
-# REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1) fails
-# here when the source check above misses one, instead of skipping its cases or
+# REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1,
+# REQUIRE_REFUSAL_FLOWS=1) fails here when the source check above misses one, instead of skipping its cases or
 # checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
   ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
-  RED_TESTS_EDITED REFUSAL_DISPUTE; do
+  RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -230,7 +234,7 @@ echo ">>> Read-only steps: ${CELL_CONTRACT_READ_ONLY_STEPS:-0} (required: ${REQU
 echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_LOCAL_FLOWS:-0})"
 echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
 echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
-echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0})"
+echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0}); refusal flows: ${CELL_CONTRACT_REFUSAL_FLOWS:-0} (required: ${REQUIRE_REFUSAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_FLOWS:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -241,15 +245,23 @@ if reads_store "$TAMMA_CHECKOUT"; then
   # `research` is listed with "enabled": false: a start of it is 409 WORKFLOW.NOT_AVAILABLE.
   # The made-up prompts are listed under the index's `prompts` (a cell before engine 13
   # reads past them); a flow that needs a newer engine than CELL_ENGINE is left out.
+  # Cells with disputes get a second index too (tests/cell-contract/flows-next), which no
+  # relay serves until real_cell_disputes publishes it: every check before that runs on the
+  # first one, with the flows every other cell version has.
+  NEXT_FLOWS=()
+  if [[ "${CELL_CONTRACT_REFUSAL_DISPUTE:-0}" == 1 && "${CELL_CONTRACT_REFUSAL_FLOWS:-0}" == 1 ]]; then
+    NEXT_FLOWS=(--next-flows tests/cell-contract/flows-next)
+  fi
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
     --channel "$FLOWS_CHANNEL" $(printf -- '--disable %s ' $CELL_CONTRACT_DISABLED_FLOWS) --prompts tests/cell-contract/prompts \
-    --max-engine "$CELL_ENGINE")"
+    --max-engine "$CELL_ENGINE" ${NEXT_FLOWS[@]+"${NEXT_FLOWS[@]}"})"
   BUILD_ARGS=(--build-arg "BRAIN_FLOWS_TEST_STORE_KEY=$store_key")
-  # The store holds the signed index, the flow files and the prompt files, nothing else: the signing key
+  # The store holds the signed index (and the next one), the flow files and the prompt files, nothing else: the signing key
   # never leaves the build step's memory, and the relay keys reach the relays only
   # through their environment. So the relay container's user may read all of it
   # (mktemp -d makes the folder 0700, owned by the runner's user).
   unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
+    ! -path "./next/$FLOWS_CHANNEL/index.json" \
     ! -path "./$FLOWS_CHANNEL/flows/*/*.json" ! -path "./$FLOWS_CHANNEL/prompts/*/*/*.md" -print)"
   if [[ -n "$unexpected" ]]; then
     echo "::error::the flow store holds files it should not: $unexpected" >&2
@@ -509,6 +521,8 @@ differing_per_variant() {
   diff "$1" "$2" | sed -n 's/^[<>] \([^|]*\) |.*/\1/p' | sort | uniq -c | sed 's/^/>>>   /' || true
   echo ">>>   total: $(diff "$1" "$2" | grep -c '^[<>]' || true) lines"
 }
+# A difference fails the run at its end, after the checks below: a new cell build has no
+# fixed answers yet, and its first run must still show whether everything else holds.
 transcripts="${DESKTOP_CLIENTS_TRANSCRIPTS:-$(mktemp -d)}"
 mkdir -p "$transcripts"
 desktop_clients first
@@ -518,16 +532,16 @@ fixed="tests/cell-contract/desktop-clients/$cell_commit.txt"
 cp "$transcripts/first.txt" "$transcripts/$cell_commit.txt"
 echo ">>> Desktop clients: the two runs, differing lines per variant (noise check):"
 differing_per_variant "$transcripts/first.txt" "$transcripts/second.txt"
-failed=0
+clients_failed=0
 if ! diff -u "$transcripts/first.txt" "$transcripts/second.txt" >"$transcripts/noise.diff"; then
   echo "::error::Desktop clients: the gateway answers differently on two runs (the transcript keeps noise)" >&2
   echo ">>> Desktop clients: the first run against the second:"
   cat "$transcripts/noise.diff"
-  failed=1
+  clients_failed=1
 fi
 if [[ ! -f "$fixed" ]]; then
   echo "::error::Desktop clients: no fixed answers for cell build $cell_commit ($fixed): check in this run's transcript (artifact desktop-clients-transcript-$(git -C "$TAMMA_CHECKOUT" rev-parse HEAD), $cell_commit.txt) after reading it" >&2
-  failed=1
+  clients_failed=1
 else
   echo ">>> Desktop clients: the fixed answers ($fixed) against this run, differing lines per variant:"
   differing_per_variant "$fixed" "$transcripts/first.txt"
@@ -537,10 +551,9 @@ else
     echo "::error::Desktop clients: the gateway's answers differ from the fixed answers for cell build $cell_commit" >&2
     echo ">>> Desktop clients: the fixed answers, then this run's:"
     cat "$transcripts/fixed.diff"
-    failed=1
+    clients_failed=1
   fi
 fi
-[[ "$failed" == 0 ]] || exit 1
 
 # Rollback check (ROLLBACK_REF, the cells in production): the cells of that commit
 # start on the databases the cells above have just used, answer a new run and the
@@ -590,8 +603,25 @@ else
   echo ">>> Rollback check NOT RUN: no ROLLBACK_REF for this cell version"
 fi
 
+# Disputed refusals (engine 22), last: real_cell_disputes publishes the store's second index,
+# starts the cells above again on it, walks its cases, and with a rollback image leaves runs
+# for those cells too, then takes them on again.
+if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
+  export CELL_CONTRACT_FORWARD_IMAGE="$TAMMA_ELSA_SERVER_IMAGE"
+  RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
+    cargo test -p tamma-brain-server --test elsa_cells real_cell_disputes -- --ignored --exact --nocapture
+  echo ">>> Refusal dispute check: passed"
+else
+  echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"
+fi
+
 # nginx writes every access to stdout. Any request to the dispatch mediator is a failure.
 access_log=$("${dc[@]}" logs dispatch-observer)
 if grep -E '"[A-Z]+ /' <<<"$access_log"; then
+  exit 1
+fi
+
+if [[ "$clients_failed" != 0 ]]; then
+  echo "::error::Desktop clients: see the errors above; every other check passed" >&2
   exit 1
 fi
