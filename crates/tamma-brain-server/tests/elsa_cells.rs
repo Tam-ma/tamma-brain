@@ -17206,7 +17206,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
     }
 
     // The runs the seat has open show the same options.
-    for (name, want) in [("marked", marked), ("explicit-false", plain)] {
+    for (name, want) in [("marked", marked), ("left-out", plain)] {
         // The fake cell lists the waits it was given as typed decisions.
         let started = owner
             .post(
@@ -17224,7 +17224,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         let mut wait = example.clone();
         wait["wait_id"] = json!(format!("wait-active-{name}"));
         if name != "marked" {
-            wait["options"] = json!([{"id": "approve", "label": "Approve", "approves": false},
+            wait["options"] = json!([{"id": "approve", "label": "Approve"},
                                      {"id": "skip", "label": "Skip"}]);
         }
         t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(
