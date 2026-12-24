@@ -198,6 +198,22 @@ pub(super) async fn nothing_to_commit(c: &Client<'_>) {
     event_says_why(c, &cur).await;
 }
 
+/// The rollback cells do not know `nothing_to_do`: the cell's own `400`.
+fn not_a_receipt_there(what: &str, r: &Resp) {
+    eprintln!(
+        ">>> {RB}: {what}: nothing_to_do on the rollback cells: HTTP {} {}",
+        r.status.as_u16(),
+        r.body["message"]
+    );
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", shown(&r.body));
+    assert_eq!(
+        r.body["message"],
+        "bad request: invalid_body",
+        "{}",
+        shown(&r.body)
+    );
+}
+
 /// What the new cells leave for rollback cells before engine 24, each run on
 /// a seat of its own.
 pub(super) struct Engine24Left<'a> {
@@ -246,12 +262,7 @@ impl<'a> Engine24Left<'a> {
         let list = after_swap(RB, "the seat's runs", || list_as(c, CAPS)).await;
         assert_eq!(listed(&list), 1, "{}", shown(&list.body));
         let r = next_declaring(c, cur, nothing_to_do(), CAPS).await;
-        eprintln!(
-            ">>> {RB}: nothing_to_do on the rollback cells: HTTP {} {}",
-            r.status.as_u16(),
-            shown(&r.body)
-        );
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", shown(&r.body));
+        not_a_receipt_there("the plain commit", &r);
         let again = resumed_as(c, cur, CAPS).await;
         assert_eq!(again.status, StatusCode::OK, "{}", shown(&again.body));
         let step = &again.body["decision"]["body"];
@@ -259,12 +270,15 @@ impl<'a> Engine24Left<'a> {
         not_announced("the commit, asked again on the rollback cells", step);
         cur.apply(&again);
 
+        // They read the receipt before they look at the run.
         let (c, cur) = &self.routed;
         let r = after_swap(RB, "a step", || {
             next_declaring(c, cur, nothing_to_do(), CAPS)
         })
         .await;
-        too_new("the run at its commit", "nothing_to_do", &r);
+        not_a_receipt_there("the commit with a route", &r);
+        let r = next_declaring(c, cur, call_receipt("commit", "done"), CAPS).await;
+        too_new("the run at its commit", "done", &r);
         let r = resumed_as(c, cur, CAPS).await;
         too_new("the run at its commit", "asked where it is", &r);
     }

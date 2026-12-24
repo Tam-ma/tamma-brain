@@ -885,14 +885,17 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
 
 * `approves: true` on a wait's option: picking it approves the action the wait asks about. The
   cell marks a gate's choice that goes on, when the gate names a `human_approval_action`;
-  `approve` at a step's missing approval; and `approve` at a coded flow's `action_approval` or
+  that gate's `approve` when it has no choices; `approve` before a step that needs an approval
+  or at a step's missing one; and `approve` at a coded flow's `action_approval` or
   `plan_decision`. It is left out everywhere else, and left out means not an approval.
 * `accepts_action_outcomes: ["nothing_to_do"]` on the step of a stage whose `call` is a commit,
-  in every flow version, with or without a route for it. The receipt `nothing_to_do` takes the
+  in every flow version, with or without a route for it (not with `for_each`, and not when the
+  stage declares a result of that name). The receipt `nothing_to_do` takes the
   stage's route of that name (engine 24), or is a failure with the reason
   `git_action.nothing_to_commit`. It never counts as done.
-* #891: a flow version whose exact pin needs a higher engine than its caller declares is left
-  out of the cell's flows. The made-up flows of the contract test keep to that.
+* #891: a run never starts a flow above the engine its caller declares. A version whose
+  `sub_flow` or `next_flow` pins such a flow is skipped. A version named in `requires.flows`
+  only, also an exact one, is itself left out. The made-up flows of the contract test keep to that.
 * No new client capability. The gateway takes both since #137 and #138.
 * CI's real-cell check runs these in `real_cell_disputes` (`real_engine24.rs`), on `commit-plain`
   and `commit-notes` of `flows-next`. Its rollback leg leaves runs with both fields stored for
