@@ -573,8 +573,10 @@ fn merge_capability_headers(
 
 /// The capabilities the client declares on this request, from its
 /// `x-tamma-client-capabilities` headers alone (next-step and respond have
-/// no `capabilities` field), read as a start reads them.
-fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
+/// no `capabilities` field), read as a start reads them. `None` with no
+/// such header: the cell then keeps the run's capabilities as at start
+/// (Tamma engine 22), and everything held back stays held back.
+fn declared_capabilities(headers: &HeaderMap) -> Result<Option<Vec<String>>, ApiError> {
     let mut probe = StartRunRequest {
         workflow_id: String::new(),
         issue: tamma_brain_protocol::IssueContext {
@@ -589,9 +591,34 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
         run_context: None,
         capabilities: None,
         inputs: None,
+        measured_failure: None,
     };
     merge_capability_headers(headers, &mut probe)?;
-    Ok(probe.capabilities.unwrap_or_default())
+    Ok(probe.capabilities)
+}
+
+/// Tamma engine 22: a receipt's `refusal`, `dispute`, `verification` and
+/// `coding.measured_seq` only from a client that declares
+/// `refusal_dispute` on this request (`400
+/// refusal_dispute_not_declared`), as they are held back from any other.
+/// Nothing is looked up, stored or asked of the cell first. Their bounds
+/// are checked with the rest of the receipt (`invalid_receipt`).
+fn check_receipt_refusals(
+    receipt: &tamma_brain_protocol::StepReceipt,
+    declared: &[String],
+) -> Result<(), ApiError> {
+    if receipt.refusals().any()
+        && !tamma_brain_protocol::client_declares(
+            Some(declared),
+            tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
+        )
+    {
+        return Err(CoreError::BadRequest(
+            tamma_brain_protocol::ERROR_REFUSAL_DISPUTE_NOT_DECLARED.into(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// A next-step or respond answer, for the client on this request: held
@@ -618,6 +645,11 @@ fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Respons
         let lacking = match &resp.decision {
             Decision::Execute(d) => lacks(d),
             Decision::SpawnSubWorkflows(s) => s.children.iter().find_map(|c| lacks(&c.directive)),
+            // Engine 22: a `refusal_disputed` wait, or one with a measured
+            // failure, only to a client that declares `refusal_dispute`.
+            Decision::AwaitHuman(w) => w
+                .lacks(Some(declared))
+                .map(tamma_brain_protocol::StepLack::Capability),
             _ => None,
         };
         if let Some(lack) = lacking {
@@ -655,6 +687,7 @@ async fn workflow_catalog(
         run_context: None,
         capabilities: None,
         inputs: None,
+        measured_failure: None,
     };
     negotiate(&headers, &mut probe)?;
     tamma_brain_core::engine::require_current_client(&probe)?;
@@ -895,7 +928,8 @@ async fn next_step(
     WireJson(req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let declared = declared_capabilities(&headers)?;
+    let header_capabilities = declared_capabilities(&headers)?;
+    let declared = header_capabilities.clone().unwrap_or_default();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     // The seal and the seat binding are checked before anything is read;
     // the token's expiry only after the cache. The cache is keyed on the
@@ -917,6 +951,7 @@ async fn next_step(
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
+    check_receipt_refusals(&req.receipt, &declared)?;
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -963,7 +998,11 @@ async fn next_step(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.advance(&ctx, claims, &req, now).await {
+    let advanced = match st
+        .backend
+        .advance(&ctx, claims, &req, header_capabilities.as_deref(), now)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1022,7 +1061,8 @@ async fn respond(
     WireJson(req): WireJson<RespondRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let declared = declared_capabilities(&headers)?;
+    let header_capabilities = declared_capabilities(&headers)?;
+    let declared = header_capabilities.clone().unwrap_or_default();
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
     if let Some(cid) = &req.client_request_id {
@@ -1142,7 +1182,11 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st.backend.respond(&ctx, claims, &req, now).await {
+    let advanced = match st
+        .backend
+        .respond(&ctx, claims, &req, header_capabilities.as_deref(), now)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);

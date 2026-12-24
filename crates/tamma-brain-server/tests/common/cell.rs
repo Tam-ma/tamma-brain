@@ -1257,6 +1257,7 @@ async fn next(
                 questions_from: None,
                 reads_stages: None,
                 answer_stays_local: None,
+                measured_failure: None,
             }),
         );
     }
@@ -1305,6 +1306,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1377,6 +1379,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());
@@ -1465,6 +1468,7 @@ async fn next(
                     questions_from: None,
                     reads_stages: None,
                     answer_stays_local: None,
+                    measured_failure: None,
                 };
                 if let Some(i) = inner.instances.lock().expect("lock").get_mut(&id) {
                     i.pending_wait = Some(wait.wait_id.clone());

@@ -23,6 +23,26 @@ fn round_trips<T: DeserializeOwned + Serialize>(what: &str, v: &Value) {
     assert_eq!(&back, v, "{what} changed on the way through");
 }
 
+/// Tamma engine 22 (09d32ed1, not yet frozen): a call type and a step key
+/// the gateway reads before the shared fixture has them. Their examples
+/// are in `tests/engine22.rs`. Each must still be missing from the
+/// fixture, so the list is emptied when engine 22 is pinned.
+const UNPINNED_CALL_TYPES: [&str; 1] = ["verify_refusal"];
+const UNPINNED_STEP_KEYS: [&str; 1] = ["refusal"];
+
+#[test]
+fn the_unpinned_engine_22_names_are_not_in_the_fixture_yet() {
+    let f = fixture();
+    for c in items(&f, "exact_calls") {
+        assert!(!UNPINNED_CALL_TYPES.contains(&c["type"].as_str().expect("type")));
+    }
+    for s in items(&f, "steps") {
+        for k in UNPINNED_STEP_KEYS {
+            assert!(s.get(k).is_none(), "{k}");
+        }
+    }
+}
+
 fn items<'a>(f: &'a Value, key: &str) -> &'a Vec<Value> {
     f[key].as_array().unwrap_or_else(|| panic!("{key} list"))
 }
@@ -43,7 +63,12 @@ fn the_fixture_covers_every_call_type_the_gateway_reads() {
         .map(|c| c["type"].as_str().expect("type"))
         .collect();
     let read: BTreeSet<&str> = ExactCall::TYPES.into_iter().collect();
-    assert_eq!(in_fixture, read);
+    let pinned: BTreeSet<&str> = read
+        .iter()
+        .copied()
+        .filter(|t| !UNPINNED_CALL_TYPES.contains(t))
+        .collect();
+    assert_eq!(in_fixture, pinned);
     // TYPES matches the enum itself.
     let schema = serde_json::to_value(schemars::schema_for!(ExactCall)).expect("schema");
     let in_enum: BTreeSet<String> = schema["oneOf"]
@@ -113,6 +138,10 @@ fn step_keys_match_the_type_and_the_fixture() {
     let keys_of =
         |s: &Value| -> BTreeSet<String> { s.as_object().expect("step").keys().cloned().collect() };
     let in_fixture: BTreeSet<String> = items(&f, "steps").iter().flat_map(keys_of).collect();
+    let listed: BTreeSet<String> = listed
+        .into_iter()
+        .filter(|k| !UNPINNED_STEP_KEYS.contains(&k.as_str()))
+        .collect();
     assert_eq!(in_fixture, listed, "fixture steps");
     let mut fullest = keys_of(&items(&f, "steps")[0]);
     for later in [
@@ -393,7 +422,11 @@ fn every_enum_value_a_cell_sends_has_an_example() {
         ("seats_pass", enum_values::<SeatsPass>()),
         (
             "call_type",
-            ExactCall::TYPES.iter().map(|s| s.to_string()).collect(),
+            ExactCall::TYPES
+                .iter()
+                .filter(|t| !UNPINNED_CALL_TYPES.contains(t))
+                .map(|s| s.to_string())
+                .collect(),
         ),
     ];
     for c in items(&f, "exact_calls") {

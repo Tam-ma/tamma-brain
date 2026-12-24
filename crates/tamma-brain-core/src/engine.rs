@@ -245,6 +245,12 @@ pub fn validate_receipt(r: &StepReceipt) -> CoreResult<()> {
     {
         return Err(bad(tamma_brain_protocol::CELL_ERROR_INVALID_TARGETS));
     }
+    // Tamma engine 22: a refusal, a dispute, a verification and
+    // `coding.measured_seq` within the cell's bounds. Their codes and
+    // hashes are never logged.
+    if !r.refusals().is_valid() {
+        return Err(bad(tamma_brain_protocol::ERROR_INVALID_RECEIPT));
+    }
     Ok(())
 }
 
@@ -267,6 +273,10 @@ fn refuse_catalog_only_fields(r: &StepReceipt, has_prompt: bool) -> CoreResult<(
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_VOTES
     } else if r.targets.is_some() {
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_TARGETS
+    } else if r.refusals().any() {
+        // Engine 22: a pack never refuses a change, so there is nothing
+        // to dispute or to report a refusal of.
+        tamma_brain_protocol::CELL_ERROR_UNEXPECTED_DISPUTE
     } else if r
         .items
         .iter()
@@ -880,6 +890,12 @@ impl Engine {
             return Err(CoreError::BadRequest("invalid workflow_id".into()));
         }
         require_current_client(req)?;
+        // Tamma engine 22: no pack flow starts from a measured failure.
+        if req.measured_failure.is_some() {
+            return Err(CoreError::BadRequest(
+                tamma_brain_protocol::CELL_ERROR_UNEXPECTED_MEASURED_FAILURE.into(),
+            ));
+        }
         let issue = compact_issue(&req.issue)?;
         let (pack, wf) = self.registry.resolve_new_for_protocol(
             &auth.tenant_id,
@@ -930,6 +946,7 @@ impl Engine {
             ran_stages: 0,
             tracks_ran: wf.has_forward_reads(),
             sealed_capabilities: 0,
+            awaits_refusal_dispute: false,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1754,6 +1771,7 @@ impl Engine {
                 ran_stages: 0,
                 tracks_ran: child_wf.has_forward_reads(),
                 sealed_capabilities: parent.sealed_capabilities,
+                awaits_refusal_dispute: false,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);
@@ -2765,6 +2783,7 @@ fn wait_directive(
     expires_at_ms: u64,
 ) -> AwaitHumanDirective {
     AwaitHumanDirective {
+        measured_failure: None,
         assumptions: None,
         questions: Vec::new(),
         wait_id,

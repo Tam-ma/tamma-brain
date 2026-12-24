@@ -794,6 +794,7 @@ impl<S: SeatStorage> SeatService<S> {
             run_context: None,
             capabilities: None,
             inputs: None,
+            measured_failure: None,
         };
         negotiate(req, &mut probe)?;
         let pv = tamma_brain_core::engine::parse_protocol_version(

@@ -67,6 +67,10 @@ const V5_FLAG_TRACKS_RAN: u8 = 0x04;
 /// version is needed; a token that keeps none is the same bytes as before.
 const V5_SEALED_SHIFT: u32 = 3;
 const V5_SEALED_MASK: u8 = 0b0111_1000;
+/// Bit 7 of the v5 flags byte: [`RunClaims::awaits_refusal_dispute`].
+/// Gateways from before it ignore the bit (they refuse nothing the cell
+/// would not), so no version is needed.
+const V5_FLAG_REFUSAL_DISPUTED: u8 = 0x80;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -203,6 +207,13 @@ pub struct RunClaims {
     /// inherit them. 0 in every token from before them, and for a run whose
     /// start declared none: such a run is moved on by any client, as before.
     pub sealed_capabilities: u8,
+    /// Tamma engine 22: the token is a cell run's at the wait
+    /// `refusal_disputed`, whose options
+    /// [`tamma_brain_protocol::REFUSAL_DISPUTED_PERSON_ONLY`] only the
+    /// person answers. The gateway refuses any other answer to them itself
+    /// (the cell run's token otherwise holds no wait). False everywhere
+    /// else, and in every token from before it.
+    pub awaits_refusal_dispute: bool,
 }
 
 /// The [`RunClaims::sealed_capabilities`] of a start that declared these.
@@ -546,7 +557,12 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
     let needs_v6 = c.tracks_ran && !needs_v7;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
-    let needs_v5 = c.optional_max_turns || c.protocol_v3 || sealed != 0 || needs_v6 || needs_v7;
+    let needs_v5 = c.optional_max_turns
+        || c.protocol_v3
+        || sealed != 0
+        || c.awaits_refusal_dispute
+        || needs_v6
+        || needs_v7;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -604,6 +620,9 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             }
             if needs_v7 && c.tracks_ran {
                 v5 |= V5_FLAG_TRACKS_RAN;
+            }
+            if c.awaits_refusal_dispute {
+                v5 |= V5_FLAG_REFUSAL_DISPUTED;
             }
             w.u8(v5);
         }
@@ -758,6 +777,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let mut optional_max_turns = false;
     let mut protocol_v3 = false;
     let mut sealed_capabilities = 0;
+    let mut awaits_refusal_dispute = false;
     let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
@@ -767,6 +787,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
         sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
+        awaits_refusal_dispute = v5 & V5_FLAG_REFUSAL_DISPUTED != 0;
         if version == PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
@@ -831,6 +852,7 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         ran_stages,
         tracks_ran,
         sealed_capabilities,
+        awaits_refusal_dispute,
     })
 }
 
@@ -889,6 +911,7 @@ mod tests {
             ran_stages: 0,
             tracks_ran: false,
             sealed_capabilities: 0,
+            awaits_refusal_dispute: false,
         }
     }
 
@@ -1170,6 +1193,32 @@ mod tests {
     /// The gated capabilities a start declared ride in bits 3-6 of the v5
     /// flags byte, in [`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`]
     /// order, without a new version; every other byte is as it was.
+    /// Engine 22: the mark of a `refusal_disputed` wait rides in bit 7 of
+    /// the v5 flags byte, beside the sealed capabilities, and round-trips;
+    /// a token without it is the same bytes as before.
+    #[test]
+    fn the_refusal_disputed_mark_rides_in_the_v5_flags_byte() {
+        let base = fixed_claims();
+        let before = encode_claims(&base);
+        let mut c = base.clone();
+        c.awaits_refusal_dispute = true;
+        let bytes = encode_claims(&c);
+        assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
+        let at = bytes.len() - 1;
+        assert_eq!(bytes[at], before[at] | 0x80);
+        assert_eq!(bytes[..at], before[..at]);
+        assert_eq!(decode_claims(&bytes), Some(c.clone()));
+        // Beside every sealed capability.
+        c.sealed_capabilities = 0b1111;
+        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
+        c.awaits_refusal_dispute = false;
+        let kept = decode_claims(&encode_claims(&c)).expect("claims");
+        assert!(!kept.awaits_refusal_dispute);
+        assert_eq!(kept.sealed_capabilities, 0b1111);
+        // A token without it is the same bytes as before.
+        assert_eq!(encode_claims(&base), before);
+    }
+
     #[test]
     fn sealed_capabilities_ride_in_the_v5_flags_byte() {
         let all: Vec<String> = [

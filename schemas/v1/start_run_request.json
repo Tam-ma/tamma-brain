@@ -38,6 +38,17 @@
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },
+    "measured_failure": {
+      "description": "Tamma engine 22: a start of `desktop-debug` from a `needs_debug` wait may carry the wait's measured failure. Only from a client that declares [`crate::CAPABILITY_REFUSAL_DISPUTE`]; passed to the cell within [`crate::MeasuredFailure::is_valid`], which decides the rest (`400 unexpected_measured_failure`, `400 no_measured_failure`).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MeasuredFailure"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "protocol_version": {
       "description": "Optional protocol version negotiation (`\"v1\"` or `\"v2\"`). When omitted, defaults to `\"v1\"` (or `x-tamma-protocol-version` header if supplied) so older v1 clients never receive `await_human` or v2 delivery stages.",
       "type": [
@@ -94,6 +105,52 @@
           "type": "string"
         }
       }
+    },
+    "MeasuredFailure": {
+      "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
+      "type": "object",
+      "required": [
+        "failed_checks",
+        "measured_seq",
+        "red_tests_sha256",
+        "stage",
+        "tests_failed",
+        "tests_total"
+      ],
+      "properties": {
+        "change_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "measured_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "red_tests_sha256": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "tests_failed": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tests_total": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
     },
     "RunContext": {
       "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",

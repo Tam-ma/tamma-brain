@@ -1,0 +1,346 @@
+//! Tamma engine 22 (#875, #877): a refusal of `desktop-coding` that is
+//! checked and can be disputed, for a client that declares
+//! [`CAPABILITY_REFUSAL_DISPUTE`] at start.
+//!
+//! Every value is an id, a closed code, a hash or a count: the claim, the
+//! reason and the references stay on the client's computer. The gateway
+//! passes each on unchanged and checks only its shape (ids, hashes, the
+//! form of a code, counts and list sizes): which codes exist, and what they
+//! mean, is the cell's (it answers `400 invalid_receipt`). A client that
+//! did not declare the capability on the request neither gets nor sends any
+//! of them.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Client capability: the client checks a disputed refusal itself
+/// (`dispute`, `verification`, the call `verify_refusal`) and can answer
+/// the `desktop-coding` question [`WAIT_REFUSAL_DISPUTED`], also of a child
+/// run. The cell reads it at start and on every next-step and respond that
+/// carries `capabilities`: when it is missing there, disputes are off for
+/// the rest of the run. So the gateway forwards it as sent, never adds it,
+/// and never keeps it in the run token.
+pub const CAPABILITY_REFUSAL_DISPUTE: &str = "refusal_dispute";
+
+/// The wait about a disputed refusal: its options are marked, and the
+/// marks always hold (an `answered_by: auto` answer to an option without
+/// `orchestrator` is the cell's `400 approval_requires_user`).
+pub const WAIT_REFUSAL_DISPUTED: &str = "refusal_disputed";
+
+/// The options of [`WAIT_REFUSAL_DISPUTED`] that only the person may pick,
+/// whatever the wait marks: the gateway refuses any other answer to them
+/// with `400 approval_requires_user` before it asks the cell.
+pub const REFUSAL_DISPUTED_PERSON_ONLY: [&str; 2] = ["abort", "refusal_wrong"];
+
+/// The stage a disputed refusal is checked at, with the one call
+/// [`crate::ExactCall::VerifyRefusal`] and no model turn.
+pub const STAGE_VERIFY_REFUSAL: &str = "verify_refusal";
+
+/// Cell `400` codes of engine 22. The client sees them unchanged.
+pub const ENGINE_22_CELL_ERRORS: [&str; 4] = [
+    CELL_ERROR_OUTCOME_NOT_ALLOWED,
+    CELL_ERROR_UNEXPECTED_DISPUTE,
+    CELL_ERROR_NO_MEASURED_FAILURE,
+    CELL_ERROR_UNEXPECTED_MEASURED_FAILURE,
+];
+/// An answer to [`WAIT_REFUSAL_DISPUTED`] that the wait does not offer.
+pub const CELL_ERROR_OUTCOME_NOT_ALLOWED: &str = "outcome_not_allowed";
+/// `refusal`, `dispute` or `verification` on another workflow.
+pub const CELL_ERROR_UNEXPECTED_DISPUTE: &str = "unexpected_dispute";
+/// `measured_failure` in which nothing failed, or malformed.
+pub const CELL_ERROR_NO_MEASURED_FAILURE: &str = "no_measured_failure";
+/// `measured_failure` on a start of another workflow than `desktop-debug`.
+pub const CELL_ERROR_UNEXPECTED_MEASURED_FAILURE: &str = "unexpected_measured_failure";
+/// The gateway's own refusal of an engine 22 field the client sent without
+/// declaring [`CAPABILITY_REFUSAL_DISPUTE`] on that request (`400`).
+pub const ERROR_REFUSAL_DISPUTE_NOT_DECLARED: &str = "refusal_dispute_not_declared";
+/// The cell's code for a receipt field in a shape it does not take, which
+/// the gateway also gives one out of [`StepReceiptRefusals::is_valid`].
+pub const ERROR_INVALID_RECEIPT: &str = "invalid_receipt";
+
+/// Most of a list (facts, outcomes, checks) and the highest count the cell
+/// takes (`DesktopCodingPolicy.MaxChecks`, `MaxCount`).
+pub const MAX_REFUSAL_LIST: usize = 16;
+pub const MAX_REFUSAL_COUNT: i64 = 10_000;
+/// Most outcomes a verification allows.
+pub const MAX_ALLOWED_OUTCOMES: usize = 8;
+
+/// `^rf-[0-9a-f]{16}$`: an id the cell makes.
+pub fn refusal_id_ok(s: &str) -> bool {
+    id_ok(s, "rf-")
+}
+
+/// `^dp-[0-9a-f]{16}$`: an id the client makes.
+pub fn dispute_id_ok(s: &str) -> bool {
+    id_ok(s, "dp-")
+}
+
+fn id_ok(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// 64 hex digits.
+pub fn sha256_ok(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The form of a code, a stage or a check id: `^[a-z][a-z_]{0,31}$`.
+pub fn refusal_name_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || *c == b'_')
+}
+
+fn count_ok(n: i64) -> bool {
+    (0..=MAX_REFUSAL_COUNT).contains(&n)
+}
+
+fn checks_ok(ids: &[String]) -> bool {
+    ids.len() <= MAX_REFUSAL_LIST && ids.iter().all(|c| refusal_name_ok(c) && c != "lint")
+}
+
+fn sha_or_none(s: &Option<String>) -> bool {
+    s.as_deref().is_none_or(sha256_ok)
+}
+
+/// The refusal a step answers (`refusal` on the step).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepRefusal {
+    pub refusal_id: String,
+    pub code: String,
+    pub stage: String,
+    /// The cell's own count of the receipts so far.
+    pub step_seq: u32,
+    pub subject_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_seq: Option<u32>,
+    pub dispute_allowed: bool,
+    /// On the `red_review` step a dispute led to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_id: Option<String>,
+}
+
+impl StepRefusal {
+    pub fn is_valid(&self) -> bool {
+        refusal_id_ok(&self.refusal_id)
+            && refusal_name_ok(&self.code)
+            && refusal_name_ok(&self.stage)
+            && sha256_ok(&self.subject_sha256)
+            && self.dispute_id.as_deref().is_none_or(dispute_id_ok)
+    }
+}
+
+/// A refusal the client made itself (`refusal` on a receipt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalReport {
+    pub code: String,
+    pub subject_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_seq: Option<u32>,
+}
+
+/// The agent disputes the refusal its step answers (`dispute`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalDispute {
+    pub refusal_id: String,
+    pub dispute_id: String,
+    pub claim_code: String,
+    pub evidence_sha256: String,
+    pub evidence_count: i64,
+    /// The hash of the stated reason for a change to the tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_sha256: Option<String>,
+}
+
+/// The client's verdict on a disputed refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalVerdict {
+    Lifted,
+    Upheld,
+    Inconclusive,
+}
+
+/// What the client measured about a disputed refusal (`verification`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalVerification {
+    pub refusal_id: String,
+    pub dispute_id: String,
+    pub verdict: RefusalVerdict,
+    pub facts: Vec<RefusalFact>,
+    pub measured_seq: u32,
+    pub evidence_sha256: String,
+    pub allowed_outcomes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<RefusalMeasurement>,
+}
+
+/// Of a document fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalFactKind {
+    Requirement,
+    Design,
+}
+
+/// Of a command fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Absent,
+    Denied,
+    Failing,
+}
+
+/// One fact of a verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalFact {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RefusalFactKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_state: Option<ToolState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
+}
+
+/// The test run of a verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalMeasurement {
+    pub tests_total: i64,
+    pub tests_failed: i64,
+    /// Failed checklist items of `verify`, without lint.
+    pub failed_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_tests_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_sha256: Option<String>,
+}
+
+/// The measured failure behind a `needs_debug` wait, and what a start of
+/// `desktop-debug` may carry. Never made from a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredFailure {
+    pub measured_seq: u32,
+    pub stage: String,
+    pub tests_total: i64,
+    pub tests_failed: i64,
+    pub failed_checks: Vec<String>,
+    pub red_tests_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_sha256: Option<String>,
+}
+
+impl MeasuredFailure {
+    /// Its shape (the cell decides whether something failed:
+    /// `400 no_measured_failure`).
+    pub fn is_valid(&self) -> bool {
+        refusal_name_ok(&self.stage)
+            && count_ok(self.tests_total)
+            && count_ok(self.tests_failed)
+            && checks_ok(&self.failed_checks)
+            && sha256_ok(&self.red_tests_sha256)
+            && sha_or_none(&self.change_sha256)
+    }
+}
+
+impl RefusalReport {
+    pub fn is_valid(&self) -> bool {
+        refusal_name_ok(&self.code) && sha256_ok(&self.subject_sha256)
+    }
+}
+
+impl RefusalDispute {
+    pub fn is_valid(&self) -> bool {
+        refusal_id_ok(&self.refusal_id)
+            && dispute_id_ok(&self.dispute_id)
+            && refusal_name_ok(&self.claim_code)
+            && sha256_ok(&self.evidence_sha256)
+            && (1..=MAX_REFUSAL_LIST as i64).contains(&self.evidence_count)
+            && sha_or_none(&self.reason_sha256)
+    }
+}
+
+impl RefusalFact {
+    pub fn is_valid(&self) -> bool {
+        refusal_name_ok(&self.code)
+            && sha_or_none(&self.expected_sha256)
+            && sha_or_none(&self.observed_sha256)
+            && self.count.is_none_or(count_ok)
+    }
+}
+
+impl RefusalMeasurement {
+    pub fn is_valid(&self) -> bool {
+        count_ok(self.tests_total)
+            && count_ok(self.tests_failed)
+            && checks_ok(&self.failed_checks)
+            && sha_or_none(&self.red_tests_sha256)
+            && sha_or_none(&self.change_sha256)
+    }
+}
+
+impl RefusalVerification {
+    pub fn is_valid(&self) -> bool {
+        refusal_id_ok(&self.refusal_id)
+            && dispute_id_ok(&self.dispute_id)
+            && sha256_ok(&self.evidence_sha256)
+            && self.facts.len() <= MAX_REFUSAL_LIST
+            && self.facts.iter().all(RefusalFact::is_valid)
+            && self.allowed_outcomes.len() <= MAX_ALLOWED_OUTCOMES
+            && self.allowed_outcomes.iter().all(|o| refusal_name_ok(o))
+            && self
+                .measured
+                .as_ref()
+                .is_none_or(RefusalMeasurement::is_valid)
+    }
+}
+
+/// The engine 22 fields of a receipt, borrowed: what
+/// [`crate::StepReceipt`] carries about a refusal.
+pub struct StepReceiptRefusals<'a> {
+    pub refusal: Option<&'a RefusalReport>,
+    pub dispute: Option<&'a RefusalDispute>,
+    pub verification: Option<&'a RefusalVerification>,
+    /// `coding.measured_seq`, when the receipt's `coding` has the key.
+    pub measured_seq: Option<&'a serde_json::Value>,
+}
+
+impl StepReceiptRefusals<'_> {
+    /// Whether the receipt carries any of them.
+    pub fn any(&self) -> bool {
+        self.refusal.is_some()
+            || self.dispute.is_some()
+            || self.verification.is_some()
+            || self.measured_seq.is_some()
+    }
+
+    /// Their shape. `coding.measured_seq` is a whole number from 0 to
+    /// `u32::MAX`, as the cell reads it.
+    pub fn is_valid(&self) -> bool {
+        self.refusal.is_none_or(RefusalReport::is_valid)
+            && self.dispute.is_none_or(RefusalDispute::is_valid)
+            && self.verification.is_none_or(RefusalVerification::is_valid)
+            && self
+                .measured_seq
+                .is_none_or(|v| v.as_u64().is_some_and(|n| n <= u32::MAX as u64))
+    }
+}

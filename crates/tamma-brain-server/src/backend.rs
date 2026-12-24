@@ -58,6 +58,11 @@ use tamma_brain_protocol::{
     PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
+    client_declares, AnsweredBy, CAPABILITY_REFUSAL_DISPUTE, CELL_ERROR_APPROVAL_REQUIRES_USER,
+    CELL_ERROR_NO_MEASURED_FAILURE, ERROR_REFUSAL_DISPUTE_NOT_DECLARED,
+    REFUSAL_DISPUTED_PERSON_ONLY,
+};
+use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
@@ -1048,6 +1053,15 @@ fn left_out_note(n: usize) -> serde_json::Value {
     })
 }
 
+/// The capabilities a next-step or respond passes to the cell (engine 22):
+/// the ones this gateway knows from the request's headers, never the run's
+/// sealed set, so a client that stops declaring `refusal_dispute` switches
+/// disputes off for the run. `None` with no header: the cell keeps the
+/// run's capabilities as at start.
+fn forwarded_capabilities(declared: Option<&[String]>) -> Option<Vec<String>> {
+    tamma_brain_protocol::known_capabilities(declared)
+}
+
 fn valid_wait(w: &InternalAwaitHuman) -> bool {
     is_valid_id(&w.wait_id)
         && is_valid_id(&w.stage_id)
@@ -1084,6 +1098,10 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
                     .enumerate()
                     .all(|(i, r)| is_valid_id(r) && !rs[..i].contains(r))
         })
+        // Engine 22: a measured failure in the cell's shape.
+        && w.measured_failure
+            .as_ref()
+            .map_or(true, tamma_brain_protocol::MeasuredFailure::is_valid)
 }
 
 /// Option labels are the flow's fixed text: checked by [`valid_wait`] (one
@@ -1680,6 +1698,16 @@ fn call_in_bounds(c: &ExactCall) -> bool {
         ExactCall::TrackerAction { action, params } => {
             line_ok(action, L::MAX_ID_CHARS) && params.as_ref().map_or(true, params_ok)
         }
+        // Engine 22: the ids and the evidence hash in the cell's shapes.
+        ExactCall::VerifyRefusal {
+            refusal_id,
+            dispute_id,
+            evidence_sha256,
+        } => {
+            tamma_brain_protocol::refusal_id_ok(refusal_id)
+                && tamma_brain_protocol::dispute_id_ok(dispute_id)
+                && tamma_brain_protocol::sha256_ok(evidence_sha256)
+        }
     }
 }
 
@@ -1724,6 +1752,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
         && x.brief_fill
             .as_ref()
             .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
+        // Engine 22: a refusal in the cell's shape; its code is never logged.
+        && x.refusal.as_deref().map_or(true, tamma_brain_protocol::StepRefusal::is_valid)
 }
 
 /// A `for_each` as the cell's checker takes it
@@ -2589,6 +2619,8 @@ impl ElsaCellBackend {
             .run_mark(&scope, now_ms)
             .map_err(|_| store_retry())?;
         let mut next = request;
+        // Engine 22: set again below only for an open `refusal_disputed`.
+        next.awaits_refusal_dispute = false;
         match mark.position {
             Some(p) => {
                 next.step_seq = p.step_seq;
@@ -2682,6 +2714,7 @@ impl ElsaCellBackend {
             answered_by: None,
             resume_state: Some(ResumeState::Interrupted),
             expired: false,
+            capabilities: None,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(
@@ -2829,6 +2862,10 @@ impl ElsaCellBackend {
                     return self.terminal(next, FLAG_ESCALATED, d, now_ms);
                 }
                 next.flags = FLAG_PROTOCOL_V2 | FLAG_AWAITING_HUMAN;
+                // Engine 22: its person-only options are refused to an
+                // automatic answer here, whatever the cell does.
+                next.awaits_refusal_dispute = wait.reason_code.as_deref()
+                    == Some(tamma_brain_protocol::WAIT_REFUSAL_DISPUTED);
                 next.cell = Some(CellCursor {
                     elsa_instance_id: instance,
                     bookmark_token: bookmark,
@@ -2865,6 +2902,7 @@ impl ElsaCellBackend {
                     questions_from: wait.questions_from,
                     reads_stages: wait.reads_stages,
                     answer_stays_local: wait.answer_stays_local,
+                    measured_failure: wait.measured_failure,
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
@@ -3128,6 +3166,7 @@ impl ElsaCellBackend {
                 ran_stages: 0,
                 tracks_ran: false,
                 sealed_capabilities: parent.sealed_capabilities,
+                awaits_refusal_dispute: false,
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
@@ -3280,6 +3319,19 @@ impl ElsaCellBackend {
         if req.inputs.as_ref().is_some_and(|i| !inputs_ok(i)) {
             return Err(CoreError::BadRequest("invalid_inputs".into()));
         }
+        // Engine 22: a measured failure only from a client that declared
+        // `refusal_dispute`, and only in the cell's shape; whether the flow
+        // takes one is the cell's to say (`unexpected_measured_failure`).
+        if let Some(f) = &req.measured_failure {
+            if !client_declares(req.capabilities.as_deref(), CAPABILITY_REFUSAL_DISPUTE) {
+                return Err(CoreError::BadRequest(
+                    ERROR_REFUSAL_DISPUTE_NOT_DECLARED.into(),
+                ));
+            }
+            if !f.is_valid() {
+                return Err(CoreError::BadRequest(CELL_ERROR_NO_MEASURED_FAILURE.into()));
+            }
+        }
         if needs_run_context(&req.workflow_id) && (!is_v2 || req.run_context.is_none()) {
             return Err(CoreError::BadRequest(
                 "this workflow needs protocol_version v2 and a run_context".into(),
@@ -3315,6 +3367,7 @@ impl ElsaCellBackend {
             },
             protocol_version: Some(negotiated.into()),
             inputs: req.inputs.clone(),
+            measured_failure: req.measured_failure.clone(),
         };
         let resp: InternalCellDirectiveResponse = self
             .call(&cell, ctx.pool, PATH_START, &ctx.tenant_id, &body, now_ms)
@@ -3367,6 +3420,7 @@ impl ElsaCellBackend {
             sealed_capabilities: tamma_brain_core::token::seal_capabilities(
                 req.capabilities.as_deref(),
             ),
+            awaits_refusal_dispute: false,
         };
         claims.expires_at_ms = self.expiry(&claims, now_ms);
         let directive = self.directive(&claims, step, now_ms)?;
@@ -3434,11 +3488,14 @@ impl ElsaCellBackend {
         }
     }
 
+    /// `declared`: the capabilities in the request's headers, `None` with
+    /// none (the cell then reads the run's as at start).
     pub async fn advance(
         &self,
         ctx: &AuthContext,
         claims: RunClaims,
         req: &NextStepRequest,
+        declared: Option<&[String]>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
@@ -3509,6 +3566,7 @@ impl ElsaCellBackend {
             stage_id: req.stage_id.clone(),
             receipt,
             children,
+            capabilities: forwarded_capabilities(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -3542,11 +3600,13 @@ impl ElsaCellBackend {
         self.apply(next, resp, now_ms)
     }
 
+    /// `declared` as for [`Self::advance`].
     pub async fn respond(
         &self,
         ctx: &AuthContext,
         claims: RunClaims,
         req: &RespondRequest,
+        declared: Option<&[String]>,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
         if claims.is_terminal() {
@@ -3612,6 +3672,19 @@ impl ElsaCellBackend {
             if !is_valid_id(w) || choice.is_some_and(|c| !is_valid_id(c)) {
                 return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
             }
+            // Engine 22: at a `refusal_disputed` wait, stopping the work and
+            // saying the refusal was wrong are the person's alone. Refused
+            // here before the cell is asked, whatever the option's mark and
+            // whatever the cell would say. The token is bound to the run's
+            // seat, so on a child run too only its owner answers.
+            if claims.awaits_refusal_dispute
+                && choice.is_some_and(|c| REFUSAL_DISPUTED_PERSON_ONLY.contains(&c))
+                && req.answered_by != Some(AnsweredBy::User)
+            {
+                return Err(CoreError::BadRequest(
+                    CELL_ERROR_APPROVAL_REQUIRES_USER.into(),
+                ));
+            }
             (Some(w.to_string()), choice.map(str::to_string), false)
         };
         let (cell, cursor) = self.pinned_cell(&claims)?;
@@ -3641,6 +3714,7 @@ impl ElsaCellBackend {
             answered_by: req.answered_by,
             resume_state: req.resume_state,
             expired,
+            capabilities: forwarded_capabilities(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(

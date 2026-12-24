@@ -1770,6 +1770,7 @@ async fn real_cell_contract() {
             ("MARKED_ANSWERS", marked_answers_found()),
             ("HISTORY_INCOMPLETE", history_incomplete_found()),
             ("REPAIR_TURNS", repair_turns_found()),
+            ("REFUSAL_DISPUTE", real_engine22::refusal_dispute_found()),
         ] {
             let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
             assert!(
@@ -1874,6 +1875,19 @@ async fn real_cell_contract() {
                 .client_on("contract", "repair-seat", CellPool::Desktop)
                 .await;
             repair_turn_case(&seat).await;
+        }
+        // Engine 22 (Tamma #875, #877): a disputed refusal and a debug
+        // start from a measured failure, on a seat of their own.
+        if real_engine22::refusal_dispute_found() {
+            let gateway = gateway_check(
+                "Refusal dispute check",
+                "REFUSAL_DISPUTE",
+                tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
+            );
+            let seat = h
+                .client_on("contract", "refusal-seat", CellPool::Desktop)
+                .await;
+            real_engine22::refusal_dispute_cases(&seat, gateway).await;
         }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
@@ -8202,6 +8216,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             questions_from: None,
             reads_stages: None,
             answer_stays_local: None,
+            measured_failure: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -9297,6 +9312,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -9361,6 +9377,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -9423,6 +9440,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             questions_from: None,
             reads_stages: None,
             answer_stays_local: None,
+            measured_failure: None,
         })
     };
 
@@ -9574,6 +9592,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);
@@ -12598,6 +12617,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind, r) = parent.step(owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", r.body);
@@ -12724,6 +12744,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let waiting = owner
         .next(
@@ -13049,6 +13070,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let send = || {
         owner.next(
@@ -18845,6 +18867,7 @@ fn wait_next(t: &Topology) {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
 }
 
@@ -18930,3 +18953,11 @@ mod assumptions;
 // Tamma engine 20 (#869): a run's events that cannot be read.
 #[path = "elsa_cells/history.rs"]
 mod history;
+
+// Tamma engine 22 (#875, #877): a disputed refusal.
+#[path = "elsa_cells/engine22.rs"]
+mod engine22;
+
+// Tamma engine 22 on the real cells (real_cell_contract).
+#[path = "elsa_cells/real_engine22.rs"]
+mod real_engine22;
