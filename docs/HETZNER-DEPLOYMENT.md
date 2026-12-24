@@ -97,52 +97,60 @@ The production deploy alone makes, sets and rotates the key (`deploy/hetzner/flo
 
 To move to a newer image, set the SaaS variable, run the deploy and check that pool. Then do the same for Desktop. To go back, set the tag that ran before and deploy again. A pool answers `503` with a retry for the seconds its cells take to restart.
 
-#### Moving the cells to engine 20 (`sha-f7aced7`)
+#### Moving the cells to engine 22 (`sha-b1bd00b`)
 
-The cells in production run `sha-bb8d481` (Tamma #846, engine 16) in both pools. The next image is `sha-f7aced7` (Tamma f7aced72, engine 20), so engines 17, 18 and 19 go live in the same step. CI's cell contract job "engine 20, f7aced72" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases. These are documented steps only: nobody has run them yet.
+The cells in production run `sha-bb8d481` (Tamma #846, engine 16) in both pools. The next image is `sha-b1bd00b` (Tamma b1bd00b5, engine 22), so engines 17 to 22 go live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "engine 22, b1bd00b5" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases. These are documented steps only: nobody has run them yet.
 
-The gateway side is already deployed: it passes on `assumptions` and `history_incomplete` and forwards `marked_answers` (#127). It also needs the change that accepts a step output's `repair_turns`, from the PR that added this section. Deploy that gateway before the cells: an older gateway answers a step with `repair_turns` with `502 CELL.UPSTREAM_ERROR`. No production flow has `repair_turns` yet, because a flow needs engine 20 to use it.
-
-0. **The gateway first.** A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production runs `sha-bb8d481` only because both pool variables say so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
-1. **SaaS first.** Set `TAMMA_ELSA_TAG_SAAS=sha-f7aced7` and run the deploy. Then check:
+0. **The gateway first.** It must be the one from the PR that added this section, or later: an older gateway drops the engine 22 fields and refuses the new call. A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production runs `sha-bb8d481` only because both pool variables say so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
+1. **SaaS first.** Set `TAMMA_ELSA_TAG_SAAS=sha-b1bd00b` and run the deploy. Then check:
    - `GET /version`: `commit` and `brain_image` as before, `elsa_image` still the Desktop pool's digest;
    - `GET /healthz` and `GET /readyz`: `200`, `/readyz` with `{"redis_ok":true,"status":"ready"}`;
    - the deploy log: each SaaS cell's line shows the new image and its `digest=sha256:…`, each cell names the index of the store it runs on, and the `paused runs` / `running runs` counts printed before the rollout look as expected.
-2. **Then Desktop.** Set `TAMMA_ELSA_TAG_DESKTOP=sha-f7aced7`, deploy, and check the same, with `elsa_image` now the new digest.
-3. **Publish flows that need an engine newer than 16 only after both pools have moved.** A flow file whose `requires.engine` is above 16 (`">=20"` for one with `repair_turns`, for example) is skipped by a `bb8d481` cell. While one pool is still on `bb8d481`, that pool has no version of it.
+2. **Then Desktop.** Set `TAMMA_ELSA_TAG_DESKTOP=sha-b1bd00b`, deploy, and check the same, with `elsa_image` now the new digest.
+3. **Publish flows that need an engine newer than 16 only after both pools have moved.** A flow file whose `requires.engine` is above 16 is skipped by a `bb8d481` cell. While one pool is still on `bb8d481`, that pool has no version of it. Disputed refusals come with such a file: a `desktop-coding` version with `refusalRoutes` needs engine 22, and if it routes to `requirement-question` or `tool-availability`, publish and switch on those two first. Until then no run has a dispute.
+
+**What changes for runs**, those that are open at the move included, by engine:
+
+| Engine | Change | For whom |
+|---|---|---|
+| 17 | #848: in a catalog flow with routes, a step reported `needs_approval` or `blocked` with no route for it waits for the person with no deadline. Before, the wait ended after an hour. Such waits stay in `/v1/workflows/active` and in the `paused runs` count. | every client |
+| 17 to 19 | #849 `read_only_steps`, #853 `pr_delivery` and `preview_teardown`, #854 `local_flows`: flows that use them are left out of the catalog for a client that does not declare them, and their start is `422 PROTOCOL.UPDATE_REQUIRED`. | flows that say so |
+| 20 | #860: in `desktop-issue-cycle`, a push, pull request or merge reported `needs_revision` after its change is no longer verified goes back to `verify`, or asks `unverified_change`, which only the person answers. | every client |
+| 20 | #862: `assumptions` beside the person's answers, on waits and on what a run hands on. | every client |
+| 20 | #867: an automatic answer only to an option the wait marks `orchestrator: true`; `400 approval_requires_user` otherwise. An answer that does not say who answered counts as automatic. The run keeps what its start declared, so a run from before the move keeps the old rule. | a start with `marked_answers` |
+| 20 | #869: a run whose stored events cannot be read answers `history_incomplete: true` and goes on with a new list. | every client |
+| 21 | #872: in `desktop-coding`, a refused result is not a measured failure: it has a count of its own (3), and asks instead of starting a debug run. | every client |
+| 21 | #876: the question `red_tests_edited`, the person's alone. | a start with `red_tests_edited`; the older questions otherwise |
+| 21 | #874: a late answer to a run the cell ended gets that ending. | every client |
+| 22 | #880: an automatic `retry` or `goto` starts no limit over, and keeps the attempts it had. A run that waits with an option an older cell marked asks again when an automatic answer picks it and it is the person's now. | every client |
+| 22 | #887: a catalog flow's stage may be named `review` without the coded flows' rule for that name. | every client |
+| 22 | #875, #877, #878: disputed refusals. | a start with `refusal_dispute` (and `refusal_flows`), on a flow version with `refusalRoutes` |
 
 **What to watch** after each step:
 
-- `400 approval_requires_user` on `/v1/workflows/respond`. From engine 20, a client that declares `marked_answers` may answer automatically only the options a coded Desktop wait marks `orchestrator: true`. An answer that does not say who answered counts as automatic. A client without the capability sees no marks and no change.
-- `history_incomplete: true` on `/v1/workflows/events`. The cell found a run whose stored event list it cannot read. It keeps that list under `Tamma:BrainCell:EventsUnreadable`, and the run goes on: from the run's next event it starts a new list with `run.history_incomplete`. The cell's error log line names the run, never what was stored. Before engine 20, a cell answered such a run's events with an empty list and no flag.
-- `502 CELL.UPSTREAM_ERROR` on next-step, in the gateway's warnings: a cell answer the gateway does not accept, such as a step output whose `repair_turns` is past 3.
-- `desktop-issue-cycle` runs that go back to `verify`: from engine 20 (Tamma #860), a push, pull request or merge reported `needs_revision` after its change is no longer verified goes back to verify.
-- In the Desktop flows, `assumptions` beside the person's answers, on the requirements approval and on what the run hands on. Only their sizes reach the gateway's logs.
-- Engines 17 to 19, live in the same step:
-  - Tamma #848, for every client: in a catalog flow with routes, a step reported `needs_approval` or `blocked` that its stage has no route for now waits for the person with no deadline. Before, the wait ended after an hour. Expect such waits to stay open in `/v1/workflows/active` and in the `paused runs` count.
-  - Tamma #849 (`read_only_steps`, a stage that may only read), #853 (`pr_delivery`: `merge_pull_request` and `forge.pr.checks.wait`; `preview_teardown`: `preview.teardown`) and #854 (`local_flows`: `local_flow.run`), only for clients that declare them. A flow that needs one is left out of the catalog for any other client, and its start is `422 PROTOCOL.UPDATE_REQUIRED`.
-
-**Rollback.** Set the pool's variable back to `sha-bb8d481` and deploy again, Desktop first if both pools moved. The `bb8d481` cells carry on the runs the engine 20 cells left. After a rollback, CI's rollback check (`real_cell_rollback`) checks these points:
-- coded Desktop waits lose their `orchestrator` marks but keep their options, so a `marked_answers` client asks the person instead, and the person's answer is taken;
-- a run whose stored history became unreadable on the engine 20 cells, and that has had no event since, answers its events with an empty list and no `history_incomplete` flag, until its next event. Clients may show it an empty history. The run itself is not damaged;
-- such a run that a client steps on the `bb8d481` cells carries on to its end;
-- a run that had an event on the engine 20 cells has a new list, which starts with `run.history_incomplete`; the `bb8d481` cells read it and carry the run on;
-- a flow that needs an engine newer than 16 has no version on those cells. A run of one is refused with `409` (`conflict: needs_newer_cell`) and left as it is, for the newer cells to carry on, and a new run of one is refused in the same way.
+- `400 approval_requires_user` on `/v1/workflows/respond` (engines 20 and 22, above). A client that automates answers should ask the person then.
+- `history_incomplete: true` on `/v1/workflows/events`. The cell keeps the unreadable list under `Tamma:BrainCell:EventsUnreadable`, and from the run's next event starts a new list with `run.history_incomplete`. Its error log line names the run, never what was stored.
+- `502 CELL.UPSTREAM_ERROR` on next-step or respond, in the gateway's warnings: a cell answer the gateway does not accept. That includes a refusal's flow whose inputs are not the cell's codes. The warning names the field, never its text.
 
 Don't roll the cells back below the running engine until clients stop on `conflict: run_unreadable` and `conflict: needs_newer_cell` (Desktop 0.1.72 or later). Older Desktops show such a run as stalled and send the same request again at every start, resume or retry.
 
-Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
+**Before a rollback**, on the new cells, while they still run. An old cell cannot do any of this for you.
 
-Before rolling back below engine 21, finish or cancel every run that is at a step the old engine does not know. These are the steps with a `forge_action` or a `git_action` `git.branch.delete.local` (engine 21), and from engine 22 also `verify_refusal`, which can occur in `desktop-coding`.
-- Do it **before** the rollback, because afterwards neither works: the old cells answer the run's next step and its cancel with `409` (`conflict: needs_newer_cell`).
-- If one is missed, its owner's whole list of active runs (`/v1/workflows/active`) fails with `502 CELL.UPSTREAM_ERROR` until the cells roll forward. Other seats' lists keep working. After rolling forward, the list works again and the run can be finished or cancelled.
-- CI's rollback check runs this with the engine 21 calls. It is how `bb8d481` behaves, not how it should; only a later Tamma image can fix it.
+1. **Finish or cancel every run at a step the old engine does not know:** a `forge_action`, a `git_action` `git.branch.delete.local` (engine 21), or `verify_refusal` in `desktop-coding` (engine 22). Afterwards neither works: the old cells answer the run's next step and its cancel with `409` (`conflict: needs_newer_cell`). If one is missed, its owner's whole list of active runs (`/v1/workflows/active`) fails with `502 CELL.UPSTREAM_ERROR` until the cells roll forward. Other seats' lists keep working. After rolling forward the list works again and the run can be finished or cancelled.
+2. **Answer or cancel runs that wait at `unverified_change`** (`desktop-issue-cycle`), or at `same_result_after_answer` that came from an unverified change. The old engine takes an automatic `retry`, and then pushes, opens the pull request or merges without verifying the change again. A person's `retry` there does the same.
+3. **Answer or note runs that wait at `red_tests_edited`** (`desktop-coding`). On the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
+4. **Runs at the question `refusal_disputed`, or waiting for a refusal's flow (`refusal_flow`), can stay.** Their flow version needs engine 22, so the old cells refuse every answer, step and cancel with `409` (`conflict: needs_newer_cell`), the person's too, still list them, and leave them as they are for the newer cells. Finish or cancel them first if their owners should not wait for that.
+5. **Note the runs with an unreadable history.** The old cells will not show them. The new cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
 
-Also look for runs waiting at these questions. What `bb8d481` does with them was read from its source, not seen in a run.
-- `unverified_change` (`desktop-issue-cycle`), or `same_result_after_answer` that came from an unverified change: these runs must be answered on the new engine or cancelled **before** the rollback. The old engine takes an automatic `retry`, and then pushes, opens the pull request or merges without verifying the change again. A person's `retry` there does the same.
-- `red_tests_edited` (`desktop-coding`): answer or note them. On the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
+Points 2 and 3, and what the old cells list of point 4, were read from `bb8d481`'s source. CI's rollback check runs points 1 and 4 on `bb8d481` cells (`real_cell_rollback`, `real_cell_disputes`). Point 1 is how `bb8d481` behaves, not how it should; only a later Tamma image can fix it.
 
-Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the engine 20 cells stays open after a rollback.
+**Rollback.** Set the pool's variable back to `sha-bb8d481` and deploy again, Desktop first if both pools moved. The `bb8d481` cells carry on the runs the new cells left. After a rollback, CI's rollback check also checks these points:
+- coded Desktop waits lose their `orchestrator` marks but keep their options, so a `marked_answers` client asks the person instead, and the person's answer is taken;
+- a run whose stored history became unreadable on the new cells, and that has had no event since, answers its events with an empty list and no `history_incomplete` flag, until its next event. Clients may show it an empty history. The run itself is not damaged, and carries on to its end when a client steps it;
+- a run that had an event on the new cells has a new list, which starts with `run.history_incomplete`; the `bb8d481` cells read it and carry the run on;
+- a flow version that needs an engine newer than 16 does not run on those cells. A run of one is refused with `409` (`conflict: needs_newer_cell`) and left as it is, for the newer cells to carry on. A new start takes the newest version those cells can run, and is refused in the same way when there is none.
+
+Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the new cells stays open after a rollback.
 
 Just before it recreates the cells, the deploy log shows `paused runs: <pool> <N>`, `running runs: <pool> <N>` and `runs needing a newer engine: <pool> <N>` for each pool (`deploy/hetzner/paused-runs.sh`). These are root runs that are still open in the pool's database: those that wait at a bookmark, and those that do not. Only counts are printed, read in a read-only session over the database container's own socket. The third count is how many of them need a newer engine than the image being deployed has. The new cells answer those with `409 needs_newer_cell` and leave them as they are, until a newer image is back; expect 0 except on a rollback. If a database cannot be read, the count is `unknown` and the deploy goes on. The third count is also `unknown` when one open run's state cannot be read, or when the script does not know the image's engine (an image not in its list, or a tag that is not `sha-` and a commit): add each new cell image to `engine_of` in the script. A 0 does not mean that a rollback is safe for every run: a run on an older flow can have a step or wait that a newer cell stored in a form the older cell cannot read. The count leaves such a run out, and the active list marks it `decision_unreadable` on cells that can say so. After the rollout, each cell's line shows its image and `digest=sha256:…`, the digest of the image the container runs, or `digest=unknown`.
 

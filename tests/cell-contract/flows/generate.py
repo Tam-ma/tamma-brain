@@ -8,10 +8,14 @@ apps/tamma-elsa/flows/brain/catalog/activity-catalog.json; the catalog flows as
 CatalogFlowPolicy.BuildFlowDefinitionJson writes one. None is a real flow: the ids
 are ones the cell starts as roots, the content is made up. Check a change with
 Tamma's flow runner: `Tamma.FlowRunner dry-run --definition <file> --flows <this folder>`.
+
+../flows-next gets the versions of the store's second index (real_cell_disputes), which only
+engine 22 cells run: the flows here stay what every other case runs.
 """
 import json, os, sys
 
 OUT = os.path.dirname(os.path.abspath(__file__))
+NEXT = os.path.join(os.path.dirname(OUT), "flows-next")
 CATALOG_FILE = os.path.join(sys.argv[1], "apps/tamma-elsa/flows/brain/catalog/activity-catalog.json")
 STORAGE = "Elsa.Workflows.WorkflowInstanceStorageDriver, Elsa.Workflows.Core"
 
@@ -24,8 +28,9 @@ def conn(a, b, port=None):
     if port: s["port"] = port
     return {"source": s, "target": {"activity": b}}
 
-def write(flow, version="1.0.0"):
-    d = os.path.join(OUT, flow["definitionId"]); os.makedirs(d, exist_ok=True)
+def write(flow, folder=OUT):
+    d = os.path.join(folder, flow["definitionId"]); os.makedirs(d, exist_ok=True)
+    version = flow["customProperties"]["tamma:flowVersion"]
     with open(os.path.join(d, version + ".json"), "w") as f:
         f.write(json.dumps(flow, indent=2, ensure_ascii=False) + "\n")
 
@@ -43,7 +48,7 @@ def variable_of(activity, port):
     if activity == HUMAN and port in HUMAN_WAIT_PORTS: return "wait" + port[0].upper() + port[1:]
     return port
 
-def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True):
+def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True, engine=1, version="1.0.0"):
     B = "Tamma.BrainCell." + kind
     acts = [("Init", B + "InitActivity"), ("Prepare", B + "PrepareStepActivity"), ("Step", STEP), ("Human", HUMAN),
             ("Advance", B + "AdvanceActivity"), ("Finish", B + "FinishActivity")]
@@ -73,10 +78,11 @@ def desktop(flow_id, kind, init_inputs=None, subflows=(), has_apply=True):
     conns.append(conn("Advance", "Prepare"))
     if has_apply: conns.append(conn("Apply", "Prepare"))
     conns.append(conn("Finish", "Done"))
-    requires = {"engine": ">=1"}
-    if subflows: requires["flows"] = {s: "1.0.0" for s in subflows}
+    requires = {"engine": f">={engine}"}
+    # One exact version each: 1.0.0, or the one a dict names.
+    if subflows: requires["flows"] = dict(subflows) if isinstance(subflows, dict) else {s: "1.0.0" for s in subflows}
     return {"definitionId": flow_id, "name": "Contract test " + flow_id, "version": 1, "requires": requires,
-            "customProperties": {"tamma:flowVersion": "1.0.0", "tamma:pools": ["desktop", "saas"]},
+            "customProperties": {"tamma:flowVersion": version, "tamma:pools": ["desktop", "saas"]},
             "variables": [var(k, v) for k, v in variables.items()],
             "root": {"id": "Flow", "type": "Elsa.Flowchart", "version": 1,
                      "activities": [activity(n, t) for n, t in acts] + [{"id": "Done", "type": "Elsa.Finish", "version": 1}],
@@ -264,8 +270,7 @@ write(catalog("hosted-summary", 20, {"stages": [
 # later call too, or the gateway holds the step back.
 # `post_review` is not called `review`: engine 21 at a24fdbf5 wrongly applies the coded flows'
 # rule for a stage of that name to catalog flows too (a succeeded receipt without
-# `review_approved` is a failure). Fixed in engine 22, whose contract test will use a call
-# stage named `review`.
+# `review_approved` is a failure). Tamma #887 fixed it in engine 22: `review-changes` below.
 write(catalog("tidy-branches", 21, {"stages": [
     stage("pick"),
     stage("remove", kind="bookkeeping", reads_stages=["pick"],
@@ -288,3 +293,35 @@ write(catalog("short-hold", 21, {
         stage("note"),
         stage("hold", kind="gate", role="product_owner", timeout_seconds=60,
               routes={"timed_out": {"end": "unanswered"}})]}, pools=["saas"]))
+# Engine 22 (Tamma #887): a call stage named `review`, as in real flows. Its plain `succeeded`
+# receipt, without `review_approved`, takes the run on. It says engine 22, so no older cell,
+# which would fail that receipt, loads it.
+write(catalog("review-changes", 22, {"stages": [
+    stage("draft"),
+    stage("review", kind="bookkeeping", reads_stages=["draft"],
+          call={"type": "forge_action", "key": "forge.pr.review.comment", "params": {"items": {"from": "draft.reviews"}}})]}))
+
+# --- ../flows-next: the store's second index (engine 22, Tamma #875, #877, #880) --------------
+# `desktop-coding` with `refusalRoutes`, which is what turns disputes on, and with the two flows
+# a settled dispute may start; the issue cycle that starts that version as a child. The routes
+# are those of Tamma's flow README. `refusalRoutes` makes the version need engine 22.
+REFUSAL_FLOWS = ["requirement-question", "tool-availability"]
+write(desktop("desktop-coding", "DesktopCoding", {"refusalRoutes": json.dumps({
+    "refusal_wrong": "continue", "refusal_agreed": "same_stage", "real_bug": "flow:desktop-debug",
+    "tests_change": "stage:red_review", "design_change": "stage:design",
+    "requirement_unclear": "flow:requirement-question", "tool_missing": "flow:tool-availability"},
+    separators=(",", ":"))}, REFUSAL_FLOWS, engine=22, version="1.1.0"), NEXT)
+write(desktop("desktop-issue-cycle", "DesktopCycle", {"isChild": False, "maxSteps": 100},
+              {"desktop-subtask": "1.0.0", "desktop-coding": "1.1.0"}, engine=22, version="1.1.0"), NEXT)
+
+def refusal_flow(flow_id, codes, inputs):
+    """One step whose result is how the flow ends."""
+    return catalog(flow_id, 22, {
+        "outcomes": {c: "complete" for c in codes},
+        "stages": [stage("look", max_retries=0, result=codes, routes={c: {"end": c} for c in codes})]},
+        subflow={"inputs": [{"name": i, "meaning": "Made up: a code of the cell.", "required": True} for i in inputs],
+                 "outputs": [{"name": "result", "meaning": "How it ended.", "codes": codes}]})
+
+write(refusal_flow("requirement-question", ["answered", "declined"], ["question_code", "from_run_id"]), NEXT)
+write(refusal_flow("tool-availability", ["available", "alternative", "not_available", "proceed_without", "stopped_by_person"],
+                   ["needed_for", "missing_code", "from_run_id"]), NEXT)

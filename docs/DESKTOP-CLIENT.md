@@ -462,6 +462,52 @@ the gateway answers anything but `answered_by: user` (a missing `answered_by` to
 approval_requires_user`, whichever cell the run is on, and the run stays at the wait. The question after `coding.red_change_repeat` (a
 `red_review` receipt, only with `review_approved: false`) needs no capability.
 
+**`refusal_dispute`** (Tamma #875, #877, engine 22) is a client capability: the client can
+dispute a result of `desktop-coding` the cell refused. It works only on a version of the flow
+with `refusalRoutes`; on any other nothing changes. Declare it on **every** start, next-step
+and respond of the run, in the header or, on a start, in `capabilities`. Unlike the
+capabilities above, the gateway tells the cell on each of them what that request declares,
+and a request without it **switches the run's disputes off for good**: an open dispute ends,
+the refusal stands, and the answer to that request is the stage's next step. This also holds
+for a resume (`resume_state`). A client that declares it:
+
+- gets `refusal` on a step that follows a refused result: `refusal_id`, `code`, `stage`,
+  `step_seq`, `subject_sha256`, `measured_seq` and `dispute_allowed`;
+- may put on a receipt `refusal` (one of its own), `dispute` and `verification` (ids, codes,
+  counts and hashes; the claim's text stays on the computer), and
+  `coding.measured_seq`, the number of the test run the result is from;
+- gets a step at `verify_refusal` with the one call `verify_refusal {refusal_id, dispute_id,
+  evidence_sha256}`, which no model answers: measure again and send `verification` with
+  `status: succeeded`;
+- gets the wait `refusal_disputed`, on a child run too (its owner answers it there). Its
+  options always say `orchestrator: true` where an automatic answer is allowed, with or
+  without `marked_answers`. `abort`, and any option without the mark, take only
+  `answered_by: user`: `400 approval_requires_user` from the cell for anyone else, also when
+  `answered_by` is missing. An option the wait does not offer is `400 outcome_not_allowed`;
+- gets `measured_failure` on the wait `needs_debug`, and can start `desktop-debug` with the
+  same object as `measured_failure`.
+
+Without it, `/v1/workflows/active` leaves these fields out, and a step or wait that needs it
+is held back (`422 PROTOCOL.UPDATE_REQUIRED`), as with the other calls.
+
+**`refusal_flows`** (Tamma #878, engine 22), declared the same way and beside
+`refusal_dispute`: the client can run the two flows a settled dispute may start. The answer
+`tool_missing` or `requirement_unclear` is then answered with `spawn_sub_workflows` at the
+stage `refusal_flow`, with one child, `tool-availability` (`needed_for`, `missing_code`,
+`from_run_id`) or `requirement-question` (`question_code`, `from_run_id`). The inputs are
+codes: the client adds the tool, the question and the reason from its own store. Run the
+child like any other and report it at `refusal_flow` with its `completion_proof`. Without the
+capability those two outcomes are the person's, and no flow starts. A next-step or respond
+for the coding run that stops declaring it cancels a flow that is running, and the refusal
+stands: a resume (`resume_state`) answers with the coding run's next step. The list of active
+runs ends nothing. A request for the flow's own run does not cancel it, whatever it declares;
+the flow runs on.
+
+The cell's `400`s pass on unchanged: `outcome_not_allowed`, `approval_requires_user`,
+`unexpected_dispute` (`refusal`, `dispute` or `verification` on another workflow),
+`unexpected_measured_failure` (on another workflow's start) and `no_measured_failure` (one in
+which nothing failed).
+
 ## Acceptance and review issues (Tamma #732, #737, #739)
 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
@@ -473,7 +519,8 @@ so a client that sends none of them works as before.
   the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
   `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
-  `forge_pr_review_comment` and `red_tests_edited` (header or body), `acceptance`,
+  `forge_pr_review_comment` and `red_tests_edited`, and engine 22's `refusal_dispute` and
+  `refusal_flows` (header or body), `acceptance`,
   `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does

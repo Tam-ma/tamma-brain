@@ -525,6 +525,12 @@ pub struct StartRunRequest {
     /// cell unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<BTreeMap<String, String>>,
+    /// Tamma engine 22: a start of `desktop-debug` from a `needs_debug`
+    /// wait may carry the wait's measured failure. Passed to the cell within
+    /// [`crate::MeasuredFailure::is_valid`]; the cell decides the rest
+    /// (`400 unexpected_measured_failure`, `400 no_measured_failure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_failure: Option<crate::MeasuredFailure>,
 }
 
 /// Client capability declaring that the client decodes `ExactCall::ProviderTurn`
@@ -701,6 +707,8 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_FORGE_PR_COMMENT,
     CAPABILITY_FORGE_PR_REVIEW_COMMENT,
     CAPABILITY_RED_TESTS_EDITED,
+    crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
+    crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -744,6 +752,10 @@ pub enum StepFeature {
         param: &'static str,
         value: &'static str,
     },
+    /// Engine 22: the step says which refusal it answers (`refusal`).
+    Refusal,
+    /// Engine 22: a `verify_refusal` call.
+    VerifyRefusal,
 }
 
 impl StepFeature {
@@ -772,6 +784,7 @@ impl StepFeature {
                         .and_then(serde_json::Value::as_str)
                         == Some(value)
             }
+            (StepFeature::VerifyRefusal, ExactCall::VerifyRefusal { .. }) => true,
             _ => false,
         }
     }
@@ -780,6 +793,7 @@ impl StepFeature {
     pub fn in_step(self, extras: &StepExtras, calls: &[ExactCall]) -> bool {
         match self {
             StepFeature::ReadOnly => extras.read_only == Some(true),
+            StepFeature::Refusal => extras.refusal.is_some(),
             _ => calls.iter().any(|c| self.in_call(c)),
         }
     }
@@ -841,6 +855,15 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
     (
         StepFeature::ForgeAction("forge.pr.review.comment"),
         CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    ),
+    // Engine 22: a disputed refusal.
+    (
+        StepFeature::Refusal,
+        crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
+    ),
+    (
+        StepFeature::VerifyRefusal,
+        crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     ),
 ];
 
@@ -981,6 +1004,8 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_FORGE_PR_COMMENT,
     CAPABILITY_FORGE_PR_REVIEW_COMMENT,
     CAPABILITY_RED_TESTS_EDITED,
+    crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
+    crate::refusal::CAPABILITY_REFUSAL_FLOWS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1312,12 +1337,19 @@ pub enum ExactCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<BTreeMap<String, serde_json::Value>>,
     },
+    /// Tamma engine 22: the client checks the evidence of a disputed
+    /// refusal again, with no model turn, and reports `verification`.
+    VerifyRefusal {
+        refusal_id: String,
+        dispute_id: String,
+        evidence_sha256: String,
+    },
 }
 
 impl ExactCall {
     /// Every `type` the gateway reads. A cell that sends another is refused
     /// with `CELL.UNKNOWN_CALL_TYPE`, never dropped.
-    pub const TYPES: [&'static str; 10] = [
+    pub const TYPES: [&'static str; 11] = [
         "provider_turn",
         "verify_gate",
         "git_action",
@@ -1328,6 +1360,7 @@ impl ExactCall {
         "done_facts",
         "tracker_action",
         "forge_action",
+        "verify_refusal",
     ];
 }
 
@@ -1446,6 +1479,11 @@ pub struct StepExtras {
     /// Tamma engine 17: the client refuses every action above a read in the model's turn. Only ever `true`; left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Tamma engine 22: the refusal this step goes back for
+    /// ([`crate::StepRefusal`]). Passed on unchanged within its shape, and
+    /// held back from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Box<crate::StepRefusal>>,
 }
 
 impl StepExtras {
@@ -1467,6 +1505,7 @@ impl StepExtras {
         count_targets: None,
         prompt: None,
         read_only: None,
+        refusal: None,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -1921,14 +1960,16 @@ pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
 /// or `status` (or with `null` there), or with a `status` or `reason_code`
 /// that is not one of them ([`CELL_ERROR_INVALID_ITEMS`]); a call's
 /// `status` ([`CELL_ERROR_INVALID_CALLS`]); a receipt's or a respond's
-/// `reason_code` ([`CELL_ERROR_INVALID_REASON_CODE`]); or a `report`
-/// value that is not an id, a SHA-256, a count from 0 to
-/// [`MAX_REPORT_COUNT`] or a bool ([`CELL_ERROR_INVALID_REPORT`]). `None`
+/// `reason_code` ([`CELL_ERROR_INVALID_REASON_CODE`]); a `report` value
+/// that is not an id, a SHA-256, a count from 0 to [`MAX_REPORT_COUNT`] or
+/// a bool ([`CELL_ERROR_INVALID_REPORT`]); or a `verification`'s `verdict`,
+/// or a fact's `kind` or `tool_state` ([`crate::ERROR_INVALID_RECEIPT`]). `None`
 /// for anything the cell could not read at all (an item that is not an
 /// object, a field of another kind or one it does not know), which keeps the
 /// typed parse's own message, as the cell answers `invalid_body` first.
 /// Read only after the typed parse failed.
 pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
+    use crate::refusal::{RefusalFactKind, RefusalVerdict, RefusalVerification, ToolState};
     use serde_json::Value;
     let body: Value = serde_json::from_slice(body).ok()?;
     let not_one_of = |v: &Value, closed: fn(Value) -> bool| {
@@ -2025,6 +2066,40 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         })
     {
         return Some(CELL_ERROR_INVALID_REPORT);
+    }
+    // Tamma #875: a verification's `verdict`, and its facts' `kind` and
+    // `tool_state`. Readable when it parses with a value of the closed sets
+    // in the place of each other string.
+    if let Some(v) = receipt.get("verification") {
+        let mut known = v.clone();
+        let mut replaced = false;
+        let mut close = |v: Option<&mut Value>, closed: fn(Value) -> bool, one: &str| {
+            if let Some(v) = v.filter(|v| not_one_of(v, closed)) {
+                *v = Value::from(one);
+                replaced = true;
+            }
+        };
+        close(
+            known.get_mut("verdict"),
+            |v| serde_json::from_value::<RefusalVerdict>(v).is_ok(),
+            "upheld",
+        );
+        let facts = known.get_mut("facts").and_then(Value::as_array_mut);
+        for fact in facts.into_iter().flatten() {
+            close(
+                fact.get_mut("kind"),
+                |v| serde_json::from_value::<RefusalFactKind>(v).is_ok(),
+                "design",
+            );
+            close(
+                fact.get_mut("tool_state"),
+                |v| serde_json::from_value::<ToolState>(v).is_ok(),
+                "absent",
+            );
+        }
+        if replaced && serde_json::from_value::<RefusalVerification>(known).is_ok() {
+            return Some(crate::refusal::ERROR_INVALID_RECEIPT);
+        }
     }
     None
 }
@@ -2718,6 +2793,28 @@ pub struct StepReceipt {
     /// ([`limits::MAX_CLIENT_ASSUMPTIONS_BYTES`]). Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumptions: Option<serde_json::Value>,
+    /// Tamma engine 22, `desktop-coding` with disputes: a refusal the client
+    /// made itself. Codes, hashes and counts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::RefusalReport>,
+    /// Engine 22: the agent disputes the refusal its step answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute: Option<crate::RefusalDispute>,
+    /// Engine 22: what the client measured about the disputed refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Box<crate::RefusalVerification>>,
+}
+
+impl StepReceipt {
+    /// Its engine 22 fields, `coding.measured_seq` among them.
+    pub fn refusals(&self) -> crate::StepReceiptRefusals<'_> {
+        crate::StepReceiptRefusals {
+            refusal: self.refusal.as_ref(),
+            dispute: self.dispute.as_ref(),
+            verification: self.verification.as_deref(),
+            measured_seq: self.coding.as_ref().and_then(|c| c.get("measured_seq")),
+        }
+    }
 }
 
 /// Whether `s` is a well-formed [`StepReceipt::result`]:
@@ -2942,6 +3039,25 @@ pub struct AwaitHumanDirective {
     /// ([`Assumption`]). Passed on unchanged; left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumptions: Option<Vec<Assumption>>,
+    /// Tamma engine 22: on `needs_debug`, the failure to start
+    /// `desktop-debug` with. Held back, with the whole wait, from a client
+    /// without [`crate::CAPABILITY_REFUSAL_DISPUTE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_failure: Option<crate::MeasuredFailure>,
+}
+
+impl AwaitHumanDirective {
+    /// Whether a client that declares `declared` may be handed this wait:
+    /// the capability it lacks, if any. Engine 22: a `refusal_disputed`
+    /// wait of `desktop-coding` (a reason code of another flow is that
+    /// flow's own), and any with `measured_failure`, need
+    /// [`crate::CAPABILITY_REFUSAL_DISPUTE`].
+    pub fn lacks(&self, workflow_id: &str, declared: Option<&[String]>) -> Option<&'static str> {
+        let disputed = crate::is_refusal_disputed(workflow_id, self.reason_code.as_deref())
+            || self.measured_failure.is_some();
+        (disputed && !client_declares(declared, crate::CAPABILITY_REFUSAL_DISPUTE))
+            .then_some(crate::CAPABILITY_REFUSAL_DISPUTE)
+    }
 }
 
 /// One question of a wait, with its suggested answers.
@@ -3281,6 +3397,9 @@ pub struct ActiveWait {
     /// ([`Assumption`]). Passed on unchanged; left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumptions: Option<Vec<Assumption>>,
+    /// Tamma engine 22: as [`AwaitHumanDirective::measured_failure`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_failure: Option<crate::MeasuredFailure>,
 }
 
 /// Why a cell could not read what a listed run waits for (Tamma #888).
@@ -3978,6 +4097,9 @@ pub mod internal {
         /// The start's `inputs` (Tamma #800), as the client sent them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub inputs: Option<BTreeMap<String, String>>,
+        /// Tamma engine 22: the start's `measured_failure`, as sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub measured_failure: Option<crate::MeasuredFailure>,
     }
 
     /// What a start from this caller could pin: the start's caller, protocol
@@ -4042,6 +4164,15 @@ pub mod internal {
         pub receipt: StepReceipt,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub children: Vec<InternalChildResult>,
+        /// Tamma engine 22: the known capabilities the client declared on
+        /// this request ([`super::known_capabilities`] of its header), an
+        /// empty list when it declared none. The cell ends disputes for the
+        /// rest of the run without `refusal_dispute`. Never the run's sealed
+        /// set. Left out, the cell keeps what the start declared: only where
+        /// the cell would move another run than this one, or on a request
+        /// of the gateway's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4110,7 +4241,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 27] = [
+        pub const KEYS: [&'static str; 28] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -4138,6 +4269,7 @@ pub mod internal {
             "count_targets",
             "prompt",
             "read_only",
+            "refusal",
         ];
     }
 
@@ -4191,6 +4323,9 @@ pub mod internal {
         /// cleanly (`wait_expired` / `run_expired`) and record `run.finished`.
         #[serde(default, skip_serializing_if = "is_false")]
         pub expired: bool,
+        /// Tamma engine 22: as [`InternalCellNextStepRequest::capabilities`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<Vec<String>>,
     }
 
     /// Query run/stage events recorded on the cell for an owned instance.
@@ -4249,6 +4384,10 @@ pub mod internal {
         /// ([`Assumption`]). Passed on unchanged; left out when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub assumptions: Option<Vec<Assumption>>,
+        /// Tamma engine 22: on `needs_debug`, the failure to start
+        /// `desktop-debug` with. Passed on unchanged within its shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub measured_failure: Option<crate::MeasuredFailure>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

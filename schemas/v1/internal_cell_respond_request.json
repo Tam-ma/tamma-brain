@@ -32,6 +32,16 @@
     "caller": {
       "$ref": "#/definitions/InternalCaller"
     },
+    "capabilities": {
+      "description": "Tamma engine 22: as [`InternalCellNextStepRequest::capabilities`].",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "choice": {
       "type": [
         "string",

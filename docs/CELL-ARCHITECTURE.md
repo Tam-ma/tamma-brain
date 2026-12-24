@@ -785,6 +785,45 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   `red_tests_edited`, cancelled, ended by the timer) and checks them on bb8d481 and on the
   new cells again.
 
+**Tamma engine 22 (b1bd00b5: #875, #877, #878, #880, #887).**
+
+* The client capabilities `refusal_dispute` and `refusal_flows` are known and
+  header-negotiable, forwarded as sent and never added. Unlike every other, they reach the
+  cell on **next-step and respond** too (`capabilities`, `capabilities_for_cell`): the cell
+  switches a run's disputes off when a request does not list them. So a request that declares
+  nothing sends an empty list, which says so; a missing list would keep what the run has. Two
+  kinds of request send none, because the cell would take it as said about another run: one
+  for a child run that is not `desktop-coding`, and any for a run that waits for its
+  children, unless it waits for a refusal's flow. They are not sealed: what the token kept
+  could only hide that the client gave them up.
+* `refusal` on a step, the call `verify_refusal`, the wait `refusal_disputed`,
+  `measured_failure` on a wait and a spawn at `refusal_flow` reach only a client whose request
+  declares the capability (`422` otherwise). The active list always has the run, and a refusal's
+  flow as its child; without the capability it leaves out the wait `refusal_disputed` and
+  `measured_failure`. `refusal`, `dispute`
+  and `verification` on a receipt, `coding.measured_seq` and a start's `measured_failure` go to
+  the cell from any client, and the cell judges them. Their text is never logged
+  (`tests/refusal_logs.rs`).
+* When a request ends a dispute, the cell answers a resume with the run's next step
+  (`moved_by_resume`), not with the wait or step it was at.
+* A child at `refusal_flow` is one of the two flows, with codes the gateway knows as inputs
+  (`refusal_flow_inputs_ok`). Anything else is the cell's fault (`502`), and only the field is
+  logged. It can come as the answer to `respond`, also on a child run, within the usual depth.
+* **No token seal for `refusal_disputed`**, unlike `red_tests_edited`. The cell enforces the
+  person's options on every path (`AutomaticAnswers.Allows`). A rollback cannot get round it:
+  only a flow version with `refusalRoutes` has disputes (`DesktopCodingPolicy.DisputesOn`), the
+  validator refuses such a version below engine 22 (`BrainEngine.Introduced`), and the run is
+  pinned to that number, so an older cell answers everything about it `409 needs_newer_cell`
+  and changes nothing. The run tokens are as in engine 21, byte for byte.
+* #880 (an automatic answer starts no limit over) is counted in the cell, and its answers are
+  shapes the gateway already passes on. #887 is the cell's alone.
+* CI's real-cell check runs these on cells built from b1bd00b5 (the matrix entry "engine 22").
+  `review-changes` has a call stage named `review`. The disputes need a `desktop-coding`
+  version with `refusalRoutes`, so they run last, on a second index of the test's store
+  (`tests/cell-contract/flows-next`, `real_cell_disputes`): every check before runs the flows
+  all cell versions share. Its rollback leg leaves runs at `verify_refusal`, at
+  `refusal_disputed` and at a refusal's flow for bb8d481.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than

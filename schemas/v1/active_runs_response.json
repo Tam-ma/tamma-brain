@@ -192,6 +192,17 @@
         "kind": {
           "$ref": "#/definitions/HumanWaitKind"
         },
+        "measured_failure": {
+          "description": "Tamma engine 22: as [`AwaitHumanDirective::measured_failure`].",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MeasuredFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "options": {
           "default": [],
           "type": "array",
@@ -394,6 +405,52 @@
         "action_approval",
         "escalation"
       ]
+    },
+    "MeasuredFailure": {
+      "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
+      "type": "object",
+      "required": [
+        "failed_checks",
+        "measured_seq",
+        "red_tests_sha256",
+        "stage",
+        "tests_failed",
+        "tests_total"
+      ],
+      "properties": {
+        "change_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "measured_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "red_tests_sha256": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "tests_failed": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tests_total": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
     },
     "QuestionsFrom": {
       "description": "The questions a wait shows from the client's own output of an earlier stage (Tamma #803). The answers stay on the computer; only the choice (or a [`FillReasonCode`]) is sent.",

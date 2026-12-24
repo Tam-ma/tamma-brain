@@ -1770,6 +1770,7 @@ async fn real_cell_contract() {
             ("MARKED_ANSWERS", marked_answers_found()),
             ("HISTORY_INCOMPLETE", history_incomplete_found()),
             ("REPAIR_TURNS", repair_turns_found()),
+            ("REFUSAL_DISPUTE", real_engine22::refusal_dispute_found()),
         ] {
             let required = var(format!("REQUIRE_{feature}")).is_ok_and(|v| v == "1");
             assert!(
@@ -1905,6 +1906,20 @@ async fn real_cell_contract() {
                 .client_on("contract", "red-edit-seat", CellPool::Desktop)
                 .await;
             red_tests_edited_cases(&seat, gateway).await;
+        }
+        // Engine 22 (Tamma #875, #877): a debug start from a measured
+        // failure, and where a dispute does not belong, on a seat of their
+        // own. The disputes themselves are real_cell_disputes'.
+        if real_engine22::refusal_dispute_found() {
+            let gateway = gateway_check(
+                "Refusal dispute check",
+                "REFUSAL_DISPUTE",
+                tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
+            );
+            let seat = h
+                .client_on("contract", "refusal-seat", CellPool::Desktop)
+                .await;
+            real_engine22::refusal_dispute_cases(&seat, gateway).await;
         }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
@@ -2936,12 +2951,13 @@ const LATER_READS_FLOW: &str = "fix-and-check";
 /// A flow with more than one gate is listed once per gate; `ship-release` has
 /// its gates from its child flow `release-part`. The gates a flow's file
 /// shows by itself (file_gates) are added to these (gates_of).
-const GATES: [(&str, &str); 11] = [
+const GATES: [(&str, &str); 12] = [
     ("answer-reviews", "data_calls"),
     ("file-issues", "data_calls"),
     ("plan", "calls_and_fill"),
     ("publish-release", "data_calls"),
     ("publish-release", "release_publish"),
+    ("review-changes", "data_calls"),
     ("ship-release", "data_calls"),
     ("ship-release", "release_publish"),
     ("spec", "seats"),
@@ -4162,6 +4178,13 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
     let pr = if capability == MARKED_ANSWERS {
         "#127, the gateway PR for engine 20"
+    } else if [
+        tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
+        tamma_brain_protocol::CAPABILITY_REFUSAL_FLOWS,
+    ]
+    .contains(&capability)
+    {
+        "the gateway PR for engine 22 (Tamma b1bd00b5)"
     } else if capability == RED_TESTS_EDITED
         || ENGINE_21_CALLS.iter().any(|(_, _, c)| *c == capability)
     {
@@ -6292,28 +6315,52 @@ fn cycle_receipt(stage: &str) -> Value {
     }
 }
 
-/// Every cell has logged the store index it took (after a swap: the new
-/// containers' logs only).
+/// The log of a cell's container (after a swap: the new one's only).
+fn cell_log(files: &str, svc: &str) -> String {
+    let log = compose(files)
+        .args(["logs", "--no-color", svc])
+        .output()
+        .expect("docker compose logs");
+    String::from_utf8_lossy(&log.stdout).into_owned()
+}
+
+/// Every cell has logged the store index it took.
 async fn store_in_use(check: &str, files: &str) {
+    index_in_use(check, files, None).await;
+}
+
+/// Every cell has logged that it took the store's index `seq`, or any.
+async fn index_in_use(check: &str, files: &str, seq: Option<u64>) {
+    let index = seq.map_or("Brain flows: index ".to_string(), |n| {
+        format!("Brain flows: index {n} in use")
+    });
     for (svc, _) in CONTRACT_CELLS {
         let mut in_use = false;
         for _ in 0..60 {
-            let log = compose(files)
-                .args(["logs", "--no-color", svc])
-                .output()
-                .expect("docker compose logs");
-            let log = String::from_utf8_lossy(&log.stdout).into_owned();
-            if log
+            if cell_log(files, svc)
                 .lines()
-                .any(|l| l.contains("Brain flows: index") && l.contains("in use"))
+                .any(|l| l.contains(&index) && l.contains("in use"))
             {
                 in_use = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        assert!(in_use, "{svc} took no store index");
+        assert!(in_use, "{svc} took no store index ({index})");
         eprintln!(">>> {check}: {svc} has the store index in use");
+    }
+}
+
+/// No cell skipped a flow of the store (as run.sh checks for the first
+/// index): every one is a flow the test runs.
+fn none_skipped(check: &str, files: &str) {
+    for (svc, _) in CONTRACT_CELLS {
+        let log = cell_log(files, svc);
+        let skipped: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("Brain flow ") && l.contains("skipped"))
+            .collect();
+        assert!(skipped.is_empty(), "{check}: {svc}: {skipped:#?}");
     }
 }
 
@@ -8272,6 +8319,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             questions_from: None,
             reads_stages: None,
             answer_stays_local: None,
+            measured_failure: None,
         }));
         let (k, r) = cur.step(&owner, receipt(&["plan"])).await;
         assert_eq!(k, "await_human", "{reason}: {}", r.body);
@@ -9367,6 +9415,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
 
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
@@ -9431,6 +9480,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind2, next2) = cur2.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind2, "await_human", "{}", next2.body);
@@ -9493,6 +9543,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
             questions_from: None,
             reads_stages: None,
             answer_stays_local: None,
+            measured_failure: None,
         })
     };
 
@@ -9644,6 +9695,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", next.body);
@@ -9974,7 +10026,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
         step_json["exact_calls"] = serde_json::Value::Array(chunk.to_vec());
         let step: InternalStep = serde_json::from_value(step_json.clone()).expect("step");
         t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
-        // Engine 21's calls are not kept in the run token: a client that
+        // The calls of engines 21 and 22 are not kept in the run token: a client that
         // takes them declares them on each next-step.
         let next = owner
             .post_with_headers(
@@ -9984,7 +10036,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
                 &[(
                     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
                     "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
-                     forge_pr_review_comment",
+                     forge_pr_review_comment, refusal_dispute",
                 )],
             )
             .await;
@@ -12692,6 +12744,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let (kind, r) = parent.step(owner, receipt(&["plan"])).await;
     assert_eq!(kind, "await_human", "{}", r.body);
@@ -12818,6 +12871,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let waiting = owner
         .next(
@@ -13143,6 +13197,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
     let send = || {
         owner.next(
@@ -19053,6 +19108,7 @@ fn wait_next_until(t: &Topology, expires_at_ms: u64) {
         questions_from: None,
         reads_stages: None,
         answer_stays_local: None,
+        measured_failure: None,
     }));
 }
 
@@ -19153,3 +19209,10 @@ mod unreadable;
 #[path = "elsa_cells/real_engine21.rs"]
 mod real_engine21;
 use real_engine21::*;
+// Tamma engine 22 (#875, #877): a disputed refusal.
+#[path = "elsa_cells/engine22.rs"]
+mod engine22;
+
+// Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
+#[path = "elsa_cells/real_engine22.rs"]
+mod real_engine22;

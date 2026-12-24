@@ -36,6 +36,17 @@
     "issue": {
       "$ref": "#/definitions/IssueContext"
     },
+    "measured_failure": {
+      "description": "Tamma engine 22: the start's `measured_failure`, as sent.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MeasuredFailure"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "protocol_version": {
       "description": "Negotiated wire protocol version (`\"v1\"` or `\"v2\"`, omitted = `\"v1\"`).",
       "type": [
@@ -137,6 +148,52 @@
           "type": "string"
         }
       }
+    },
+    "MeasuredFailure": {
+      "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
+      "type": "object",
+      "required": [
+        "failed_checks",
+        "measured_seq",
+        "red_tests_sha256",
+        "stage",
+        "tests_failed",
+        "tests_total"
+      ],
+      "properties": {
+        "change_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_checks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "measured_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "red_tests_sha256": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "tests_failed": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tests_total": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
     },
     "RunContext": {
       "description": "Client-side ids of a run, for lookup and display only (ownership stays tenant + seat). Opaque ids; the cell enforces their formats.",

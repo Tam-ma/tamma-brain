@@ -7,6 +7,7 @@ use tamma_brain_protocol::{
 
 fn request(capabilities: Option<Vec<String>>) -> StartRunRequest {
     StartRunRequest {
+        measured_failure: None,
         workflow_id: "w".into(),
         issue: IssueContext {
             assumptions: None,
@@ -375,10 +376,12 @@ fn only_known_capabilities_are_forwarded() {
         "forge_pr_comment",
         "forge_pr_review_comment",
         "red_tests_edited",
+        "refusal_dispute",
+        "refusal_flows",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 21);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 23);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -442,6 +445,8 @@ fn a_step_needs_the_capabilities_its_features_name() {
                 StepFeature::ForgeAction("forge.pr.review.comment"),
                 "forge_pr_review_comment"
             ),
+            (StepFeature::Refusal, "refusal_dispute"),
+            (StepFeature::VerifyRefusal, "refusal_dispute"),
         ]
     );
     let turn = ExactCall::ProviderTurn {

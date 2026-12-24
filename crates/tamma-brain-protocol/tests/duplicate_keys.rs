@@ -1,6 +1,7 @@
 //! Client bodies with a repeated object key are refused: maps and `Value`
 //! would keep the last one silently, so the cell would never see it.
 
+use serde_json::{json, Value};
 use tamma_brain_protocol::{refuse_duplicate_keys, ERROR_DUPLICATE_KEY};
 
 fn check(body: &str) -> Result<(), &'static str> {
@@ -213,6 +214,47 @@ fn malformed_receipt_values_get_the_cells_codes() {
             "{receipt}"
         );
     }
+
+    // A disputed refusal's closed sets (Tamma engine 22), in a verification
+    // the cell can read otherwise.
+    let good = json!({"refusal_id": "rf-0123456789abcdef", "dispute_id": "dp-0123456789abcdef",
+        "verdict": "upheld", "facts": [{"code": "x"}, {"code": "y", "kind": "design",
+        "tool_state": null}], "measured_seq": 1, "evidence_sha256": "e".repeat(64),
+        "allowed_outcomes": []});
+    let of = |v: &Value| {
+        let receipt = json!({"status": "succeeded", "verification": v}).to_string();
+        malformed_receipt_code(body(&receipt).as_bytes())
+    };
+    assert_eq!(of(&good), None);
+    for (at, value, code) in [
+        ("/verdict", json!("sample"), Some("invalid_receipt")),
+        ("/facts/1/kind", json!("sample"), Some("invalid_receipt")),
+        (
+            "/facts/1/tool_state",
+            json!("sample"),
+            Some("invalid_receipt"),
+        ),
+        ("/verdict", json!(1), None),
+        ("/facts", json!(5), None),
+        ("/facts/0", json!("sample"), None),
+        ("/measured_seq", json!("sample"), None),
+    ] {
+        let mut v = good.clone();
+        *v.pointer_mut(at).expect("a field") = value;
+        assert_eq!(of(&v), code, "{at}: {v}");
+        // One the cell cannot read at all keeps the parse's own message.
+        for unreadable in ["missing", "unknown"] {
+            let mut v = v.clone();
+            let fields = v.as_object_mut().expect("an object");
+            if unreadable == "missing" {
+                fields.remove("measured_seq");
+            } else {
+                fields.insert("sample".to_string(), json!(1));
+            }
+            assert_eq!(of(&v), None, "{unreadable}, {at}: {v}");
+        }
+    }
+    assert_eq!(of(&json!({"verdict": "sample"})), None);
     assert_eq!(malformed_receipt_code(b"not json"), None);
     assert_eq!(malformed_receipt_code(br#"{"receipt":5}"#), None);
 }

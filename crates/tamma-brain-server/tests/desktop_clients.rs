@@ -298,7 +298,7 @@ const VARIANTS: [Variant; 5] = [
 /// The Desktop pool's roots of the store (tests/cell-contract/flows) and the
 /// coded flows a Desktop client starts, in the order the test takes them.
 /// Each is driven, started and cancelled, or refused, as its catalog says.
-const FLOWS: [&str; 21] = [
+const FLOWS: [&str; 22] = [
     "desktop-issue-cycle",
     "local-notes",
     "hold-notes",
@@ -314,24 +314,26 @@ const FLOWS: [&str; 21] = [
     "desktop-coding",
     "desktop-debug",
     "desktop-requirements",
-    // Engines 17 to 19 and 21: no variant declares their capabilities.
+    // Engines 17 to 19, 21 and 22: no variant declares their capabilities.
     "look-first",
     "merge-when-green",
     "drop-preview",
     "sample-repositories",
     "tidy-branches",
     "answer-reviews",
+    "review-changes",
 ];
 
-/// The flows of engines 17 to 19 and 21 (CELL_CONTRACT_CELL_ENGINE says
+/// The flows of engines 17 to 19, 21 and 22 (CELL_CONTRACT_CELL_ENGINE says
 /// which the cells have).
-const NEWER: [(&str, u32); 6] = [
+const NEWER: [(&str, u32); 7] = [
     ("look-first", 17),
     ("merge-when-green", 18),
     ("drop-preview", 18),
     ("sample-repositories", 19),
     ("tidy-branches", 21),
     ("answer-reviews", 21),
+    ("review-changes", 22),
 ];
 
 /// The coded flows: the cell's own rules, each with a made-up file in the

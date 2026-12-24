@@ -48,6 +48,9 @@ fn doc(kind: DocumentKind, summary: &str) -> DocumentSummary {
 
 fn ok(kinds: &[DocumentKind]) -> StepReceipt {
     StepReceipt {
+        refusal: None,
+        dispute: None,
+        verification: None,
         assumptions: None,
         acceptance: None,
         review_issues: None,
@@ -92,6 +95,9 @@ fn act(action_key: &str, outcome: ActionOutcome) -> StepReceipt {
 
 fn failed() -> StepReceipt {
     StepReceipt {
+        refusal: None,
+        dispute: None,
+        verification: None,
         assumptions: None,
         acceptance: None,
         review_issues: None,
@@ -156,6 +162,7 @@ fn start_with(
                 client_request_id: None,
                 protocol_version: protocol_version.map(str::to_string),
                 inputs: None,
+                measured_failure: None,
             },
             NOW,
         )
@@ -653,6 +660,7 @@ fn child_only_workflows_cannot_be_started() {
             client_request_id: None,
             protocol_version: None,
             inputs: None,
+            measured_failure: None,
         },
         NOW,
     );
@@ -669,6 +677,7 @@ fn child_only_workflows_cannot_be_started() {
             client_request_id: None,
             protocol_version: None,
             inputs: None,
+            measured_failure: None,
         },
         NOW,
     );
@@ -1319,6 +1328,7 @@ fn lite_pack_drops_fanout_flows_but_v1_keeps_them() {
                 client_request_id: None,
                 protocol_version: Some("v2".into()),
                 inputs: None,
+                measured_failure: None,
             },
             NOW,
         );
@@ -2198,6 +2208,7 @@ fn clients_without_optional_max_turns_are_told_to_update() {
         run_context: None,
         capabilities,
         inputs: None,
+        measured_failure: None,
     };
     for (protocol, caps) in [
         (Some("v2"), None),
@@ -2540,6 +2551,9 @@ fn lite_triage_runs_end_to_end_with_canonical_roles_clarity_routing_and_labels()
         votes: None,
         targets: None,
         report: None,
+        refusal: None,
+        dispute: None,
+        verification: None,
     };
 
     // 1. Ambiguous path -> ambiguity.ask -> AwaitHuman(clarifying_questions) -> answer -> fold -> draft -> labels -> unmark -> complete.
@@ -2765,6 +2779,7 @@ fn a_stage_tells_the_client_which_earlier_stages_it_reads() {
         client_request_id: None,
         protocol_version: Some("v2".into()),
         inputs: None,
+        measured_failure: None,
     };
     let err = e
         .start_run(&auth(), &request(&["optional_max_turns"]), NOW)
@@ -3469,6 +3484,7 @@ fn prompt_start(e: &Engine, caps: &[&str]) -> CoreResult<(Run, StartRunResponse)
         client_request_id: None,
         protocol_version: Some("v2".into()),
         inputs: None,
+        measured_failure: None,
     };
     let resp = e.start_run(&auth(), &req, NOW)?;
     let run = Run {
@@ -3616,6 +3632,7 @@ fn a_flow_with_prompts_needs_the_capability_and_its_texts() {
         client_request_id: None,
         protocol_version: Some("v2".into()),
         inputs: None,
+        measured_failure: None,
     };
     bare.start_run(&auth(), &quick, NOW).expect("no prompts");
     prompt_start(&e, PROMPT_CAPS).expect("both");
@@ -3864,3 +3881,5 @@ mod deliver_revise;
 mod auto_floor;
 // #125: an automatic answer never sends a run back past `max_loops`.
 mod auto_loops;
+// Tamma engine 22: a pack has no refusal to dispute or measure.
+mod refusals;

@@ -364,6 +364,231 @@
         "blocked"
       ]
     },
+    "RefusalDispute": {
+      "description": "The agent disputes the refusal its step answers (`dispute`).",
+      "type": "object",
+      "required": [
+        "claim_code",
+        "dispute_id",
+        "evidence_count",
+        "evidence_sha256",
+        "refusal_id"
+      ],
+      "properties": {
+        "claim_code": {
+          "type": "string"
+        },
+        "dispute_id": {
+          "type": "string"
+        },
+        "evidence_count": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "evidence_sha256": {
+          "type": "string"
+        },
+        "reason_sha256": {
+          "description": "The hash of the stated reason for a change to the tests.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refusal_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalFact": {
+      "description": "One fact of a verification.",
+      "type": "object",
+      "required": [
+        "code"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "expected_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RefusalFactKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalFactKind": {
+      "description": "Of a document fact.",
+      "type": "string",
+      "enum": [
+        "requirement",
+        "design"
+      ]
+    },
+    "RefusalMeasurement": {
+      "description": "The test run of a verification.",
+      "type": "object",
+      "required": [
+        "failed_checks",
+        "tests_failed",
+        "tests_total"
+      ],
+      "properties": {
+        "change_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_checks": {
+          "description": "Failed checklist items of `verify`, without lint.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "red_tests_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tests_failed": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tests_total": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalReport": {
+      "description": "A refusal the client made itself (`refusal` on a receipt).",
+      "type": "object",
+      "required": [
+        "code",
+        "subject_sha256"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "measured_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "subject_sha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RefusalVerdict": {
+      "description": "The client's verdict on a disputed refusal.",
+      "type": "string",
+      "enum": [
+        "lifted",
+        "upheld",
+        "inconclusive"
+      ]
+    },
+    "RefusalVerification": {
+      "description": "What the client measured about a disputed refusal (`verification`).",
+      "type": "object",
+      "required": [
+        "allowed_outcomes",
+        "dispute_id",
+        "evidence_sha256",
+        "facts",
+        "measured_seq",
+        "refusal_id",
+        "verdict"
+      ],
+      "properties": {
+        "allowed_outcomes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dispute_id": {
+          "type": "string"
+        },
+        "evidence_sha256": {
+          "type": "string"
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RefusalFact"
+          }
+        },
+        "measured": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RefusalMeasurement"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "measured_seq": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "refusal_id": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/definitions/RefusalVerdict"
+        }
+      },
+      "additionalProperties": false
+    },
     "RepoOutcome": {
       "description": "Every step outcome and workflow outcome of both workflows.",
       "type": "string",
@@ -614,6 +839,17 @@
           ],
           "additionalProperties": true
         },
+        "dispute": {
+          "description": "Engine 22: the agent disputes the refusal its step answers.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RefusalDispute"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "documents": {
           "default": [],
           "type": "array",
@@ -696,6 +932,17 @@
             }
           ]
         },
+        "refusal": {
+          "description": "Tamma engine 22, `desktop-coding` with disputes: a refusal the client made itself. Codes, hashes and counts only.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RefusalReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "report": {
           "description": "Of a step with `output` (Tamma #800): the values it declares, each an id, a count, a bool or a SHA-256. Passed to the cell unchanged within [`report_ok`]; the cell checks them against the step.",
           "type": [
@@ -772,6 +1019,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/TriageReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verification": {
+          "description": "Engine 22: what the client measured about the disputed refusal.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RefusalVerification"
             },
             {
               "type": "null"
@@ -900,6 +1158,15 @@
         "failed",
         "skipped",
         "unknown"
+      ]
+    },
+    "ToolState": {
+      "description": "Of a command fact.",
+      "type": "string",
+      "enum": [
+        "absent",
+        "denied",
+        "failing"
       ]
     },
     "TriageAutomation": {

@@ -557,6 +557,8 @@ pub(crate) const CELL_ONLY_CALLS: &[&str] = &[
     "done_facts",
     "tracker_action",
     "forge_action",
+    // Tamma engine 22: a disputed refusal's check; a pack refuses nothing.
+    "verify_refusal",
 ];
 pub(crate) const CELL_ONLY_FIELDS: &[(&str, &str)] = &[
     ("provider_turn", "timeout_ms"),
