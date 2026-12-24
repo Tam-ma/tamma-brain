@@ -238,3 +238,175 @@ async fn an_unknown_field_on_a_fact_is_named_and_nothing_is_recorded() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!replayed(&r));
 }
+
+/// The run's version is no matter: a v1 client gets the list too.
+#[tokio::test]
+async fn the_accepted_findings_reach_a_v1_client() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e23v", "seat-e23v", CellPool::Desktop)
+            .await;
+    let start = owner.start("single-issue-cycle").await;
+    assert_eq!(start.body["protocol_version"], "v1", "{}", start.body);
+    let cur = Cursor::from_start(&start);
+    let list = json!(["review"]);
+    t.desktop[0].fail_next_with_body(200, ending_with(&start.body, true, &list));
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+        .await;
+    is_ending(&r, "halt");
+    assert_eq!(r.body["protocol_version"], "v1", "{}", r.body);
+    assert_eq!(r.body["accepted_open_findings"], list, "{}", r.body);
+}
+
+/// A receipt whose fact names the missing tool, with the hash or without.
+fn tool_receipt(kind: &str, hash: bool) -> Value {
+    let a = "e".repeat(64);
+    let mut fact = json!({"code": "command_not_found", "tool_state": "absent"});
+    if hash {
+        fact["tool_sha256"] = json!(a);
+    }
+    let mut r = receipt(&[kind]);
+    r["verification"] = json!({"refusal_id": "rf-0123456789abcdef",
+        "dispute_id": "dp-0123456789abcdef", "verdict": "inconclusive", "facts": [fact],
+        "measured_seq": 11, "evidence_sha256": a, "allowed_outcomes": ["unsettled"]});
+    r
+}
+
+/// The receipt with the hash was taken at `cur` (its answer is `lost`), and
+/// the same receipt without the hash comes after it: refused, for a step
+/// that is answered.
+async fn lost_then_changed(c: &Client<'_>, cur: &Cursor, kind: &str) -> Resp {
+    let send = |hash| {
+        c.next(
+            &cur.run_token,
+            cur.step_seq,
+            &cur.stage,
+            tool_receipt(kind, hash),
+        )
+    };
+    let lost = send(true).await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", shown(&lost.body));
+    // The same receipt again gets the answer that was lost.
+    let again = send(true).await;
+    assert!(replayed(&again), "{}", shown(&again.body));
+    assert!(again.raw == lost.raw, "{}", shown(&again.body));
+    let changed = send(false).await;
+    assert_eq!(changed.status, StatusCode::CONFLICT, "{}", changed.body);
+    // The whole body is contract: Tamma Desktop matches it.
+    assert_eq!(
+        changed.body,
+        json!({"code": "conflict",
+               "message": "conflict: a different receipt was already submitted for this step"})
+    );
+    // It took nothing: the first receipt still gets its answer.
+    let again = send(true).await;
+    assert!(again.raw == lost.raw, "{}", shown(&again.body));
+    lost
+}
+
+/// The answer to a receipt with `tool_sha256` is lost, and a gateway that
+/// was rolled back then takes only the receipt without it: `409`. What is
+/// left to a client that holds only the step's token (this is the rule in
+/// docs/DESKTOP-CLIENT.md), for a root run that goes on: no request gives
+/// it a newer token, except the first receipt, unchanged, within the replay
+/// window. The run can be seen and cancelled.
+#[tokio::test]
+async fn a_changed_receipt_after_a_lost_answer_leaves_a_root_run_without_a_token() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e23l", "seat-e23l", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let lost = lost_then_changed(&owner, &cur, "plan").await;
+    assert_eq!(lost.body["decision"]["kind"], "execute", "{}", lost.body);
+
+    let resumed = owner.respond(resume_of(&cur)).await;
+    assert_eq!(resumed.status, StatusCode::CONFLICT, "{}", resumed.body);
+    assert_eq!(resumed.body["code"], "stale_step", "{}", resumed.body);
+    assert!(resumed.body.get("run_token").is_none(), "{}", resumed.body);
+    let active = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.body);
+    assert_eq!(active.body["runs"][0]["run_id"], start.body["run_id"]);
+    assert!(
+        !active.body.to_string().contains("token"),
+        "{}",
+        active.body
+    );
+    let events = owner
+        .post(
+            "/v1/workflows/events",
+            json!({"run_token": cur.run_token, "after_seq": 0}),
+        )
+        .await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+    assert!(events.body.get("run_token").is_none(), "{}", events.body);
+
+    // Past the replay window the stored answer is gone: both receipts are
+    // stale, and once the step's token has expired they are a `401`.
+    for (minutes, status, code) in [
+        (16, StatusCode::CONFLICT, "stale_step"),
+        (60, StatusCode::UNAUTHORIZED, "run_token_expired"),
+    ] {
+        t.h.advance(minutes * 60_000);
+        let owner = owner.refreshed();
+        for hash in [true, false] {
+            let receipt = tool_receipt("plan", hash);
+            let r = owner
+                .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+                .await;
+            assert_eq!(r.status, status, "{hash}: {}", r.body);
+            assert_eq!(r.body["code"], code, "{hash}: {}", r.body);
+        }
+    }
+    let owner = owner.refreshed();
+    is_ending(&cancel(&owner, &cur.run_token).await, "halt");
+}
+
+/// The same where the lost answer ended the run: a resume with the step's
+/// token gets that ending, the same bytes.
+#[tokio::test]
+async fn a_changed_receipt_after_a_lost_ending_is_resolved_by_a_resume() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e23n", "seat-e23n", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let mut cur = Cursor::from_start(&start);
+    let (kind, _) = cur.step(&owner, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+    let lost = lost_then_changed(&owner, &cur, "test_report").await;
+    is_ending(&lost, "complete");
+    let resumed = owner.respond(resume_of(&cur)).await;
+    assert!(resumed.raw == lost.raw, "{}", shown(&resumed.body));
+    // Past the replay window the changed receipt gets the ending as well.
+    t.h.advance(16 * 60_000);
+    let owner = owner.refreshed();
+    let receipt = tool_receipt("test_report", false);
+    let late = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, receipt)
+        .await;
+    assert!(late.raw == lost.raw, "{}", shown(&late.body));
+}
+
+/// The same for a child run at a step: a resume of its parent gives the
+/// child's token where the child is now, and the run goes on with it.
+#[tokio::test]
+async fn a_changed_receipt_after_a_childs_lost_answer_is_resolved_by_its_parent() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-e23c", "seat-e23c", CellPool::Desktop)
+            .await;
+    let (parent, _, child) = child_one_step_on(&t, &owner).await;
+    child_stays_at_a_step(&t);
+    lost_then_changed(&owner, &child, "test_report").await;
+    let own = owner.respond(resume_of(&child)).await;
+    assert_eq!(own.body["code"], "stale_step", "{}", own.body);
+    let again = reask(&owner, &parent).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let (_, mut minted) = child_of(&again);
+    assert_eq!(minted.step_seq, child.step_seq + 1, "{}", again.body);
+    let (kind, r) = minted.step(&owner, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", shown(&r.body));
+}

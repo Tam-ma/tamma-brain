@@ -38,10 +38,17 @@ x-tamma-gateway-capabilities: refusal_tool_hash
   gateway answering now, not the cells, and not the gateway that first gave a replayed answer.
 - **Format.** Names separated by commas, each `[a-z0-9_]+`, none twice, at most 32 names and
   1 KiB. Allow spaces around a comma. Ignore names you don't know.
-- **When to send a field.** Only while the latest `/v1/workflows/*` answer for that seat from
-  that gateway lists its name. No header, or an empty one, means none. Keep Full and Lite
-  apart: Lite sends no such header today, and neither do the edge router's own errors (when it
-  cannot reach the gateway). Don't keep the list for long, such as across restarts.
+- **When to send a field.** Decide once, when you first build the request: send the field only
+  if the latest `/v1/workflows/*` answer for that seat from that gateway lists its name. No
+  header, or an empty one, means none. Keep Full and Lite apart: Lite sends no such header
+  today, and neither do the edge router's own errors (when it cannot reach the gateway). Don't
+  keep the list for long, such as across restarts.
+- **A retry is the same request, unchanged.** Never add or drop the field on a retry, whatever
+  the header says by then: a later answer without the header counts only for requests you build
+  after it. The gateway knows a repeated receipt by its whole content. If the first one was
+  taken and only its answer was lost, the same receipt gets that answer again, but a changed
+  one gets `409` (`conflict: a different receipt was already submitted for this step`), which
+  counts as an out-of-order request.
 
 | Name | The client may send |
 |---|---|
@@ -49,8 +56,34 @@ x-tamma-gateway-capabilities: refusal_tool_hash
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
-``unknown field `tool_sha256` ``, send it once more without that field. Nothing was recorded
-for the refused one, so the second is a first receipt. Any other `400` is not about this.
+``unknown field `tool_sha256` ``, send it once more without that field, and keep to that
+receipt from then on. This is the only reason to change a receipt you have sent. Nothing was
+recorded for the refused one. Any other `400` is not about this.
+
+**If that second receipt gets the `409` above**, an earlier try with the field had been taken
+before the gateway was rolled back, and its answer was lost. The body is contract, exactly:
+
+```json
+{"code": "conflict", "message": "conflict: a different receipt was already submitted for this step"}
+```
+
+Match it **only as the answer to your own resend without the field**. Anywhere else it means
+that two different receipts were sent for one step, which is a fault in the client.
+The stored answer is kept for 15 minutes. After that, the resend gets `409` `stale_step` if the
+run is still going (treat it like the `409` above), the ending if the run has ended, or
+`401` once the step's token has expired.
+
+Don't send more changed receipts. Send one resume, `respond {run_token, resume_state}`, with the step's token:
+
+- The run has ended: the resume answers with its ending. Done.
+- `409` `stale_step`: the run went on, and you don't have its new token. For a **child run**,
+  resume its parent, which gives the child's token where the child is now (if the child is at a
+  step; a child that waits for a person or for its own children is listed without a token).
+- For a **root run** nothing gives a newer token: a resume does not, and
+  `/v1/workflows/active` and `events` carry none. They still show where the run is. Only the
+  first receipt, unchanged and with the field, gets the lost answer, from a gateway that knows
+  the field, within 15 minutes of the first try. So try that one again now and then during
+  that time. After it, tell the person; the run can still be cancelled with the token you have.
 
 **Adding a field later** (for this repository): add its name to `GATEWAY_CAPABILITIES`
 (`crates/tamma-brain-protocol/src/v1.rs`) in the change that makes the gateway take the field,
@@ -570,7 +603,8 @@ approval_requires_user`. The answer that ends such a run has, beside `decision`:
 These are the stages where the person did that, each once, in order. It is there whatever the
 ending, a cancel's included, and on every later answer about the run. Left out, nothing was
 left open this way; it is never `null` or empty. Show it in the run's report. A child run has
-its own list, on its own ending. It comes from engine 23 cells only.
+its own list, on its own ending. It comes from engine 23 cells only, and can appear on any
+protocol version, `v1` too.
 
 ## Acceptance and review issues (Tamma #732, #737, #739)
 

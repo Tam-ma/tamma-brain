@@ -20,8 +20,8 @@ use futures_util::stream;
 use serde_json::json;
 use tamma_brain_core::limits::RateConfig;
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, DPOP_HEADER, GATEWAY_CAPABILITIES, GATEWAY_CAPABILITIES_HEADER,
-    IDEMPOTENT_REPLAY_HEADER, WORKFLOW_CATALOG_PATH,
+    github as gh, limits::MAX_BODY_BYTES, DPOP_HEADER, GATEWAY_CAPABILITIES,
+    GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER, WORKFLOW_CATALOG_PATH,
 };
 
 /// The header of `r`: there once, with exactly the agreed list.
@@ -63,7 +63,13 @@ fn workflow_routes() -> Vec<(Method, String)> {
         let (path, rest) = call.split_once(',').expect("a path and a handler");
         let path = match path.trim() {
             "WORKFLOW_CATALOG_PATH" => WORKFLOW_CATALOG_PATH.to_string(),
-            p if p.starts_with("gh::") => continue,
+            // The GitHub routes, by name; none may be under this path.
+            "gh::PATH_WEBHOOK" => gh::PATH_WEBHOOK.to_string(),
+            "gh::PATH_INSTALL" => gh::PATH_INSTALL.to_string(),
+            "gh::PATH_CALLBACK" => gh::PATH_CALLBACK.to_string(),
+            "gh::PATH_INSTALLATIONS" => gh::PATH_INSTALLATIONS.to_string(),
+            "gh::PATH_BINDINGS" => gh::PATH_BINDINGS.to_string(),
+            "gh::PATH_EVENTS" => gh::PATH_EVENTS.to_string(),
             p => p
                 .strip_prefix('"')
                 .and_then(|p| p.strip_suffix('"'))

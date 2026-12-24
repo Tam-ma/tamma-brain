@@ -10,6 +10,11 @@ use tamma_brain_protocol::{
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// A step already took another receipt. The whole public message is
+/// contract: Tamma Desktop matches it after its one resend without a field
+/// the gateway did not know (docs/DESKTOP-CLIENT.md).
+pub const DIFFERENT_RECEIPT: &str = "a different receipt was already submitted for this step";
+
 /// The conflict of a resume at a wait that is open.
 pub const AWAITING_HUMAN: &str = "run is awaiting human response; supply wait_id and choice";
 

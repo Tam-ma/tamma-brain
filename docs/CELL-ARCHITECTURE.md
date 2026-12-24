@@ -890,6 +890,9 @@ that this cell leaves the run as it is, not that it ended: a run that is `run_un
 cancelled now, one that is `needs_newer_cell` only once the cells are newer. (A cell too old for a
 run says so of one that has ended too; the gateway then answers with the recorded ending, if it
 has one.) A test in `tamma-brain-core`'s `error.rs` pins both bodies.
+The gateway's own `conflict: a different receipt was already submitted for this step` is
+contract too, for a client's one resend without a field the gateway did not know
+(`docs/DESKTOP-CLIENT.md`); `elsa_cells/engine23.rs` pins it.
 
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,

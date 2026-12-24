@@ -158,7 +158,9 @@ pub fn build_router(state: AppState) -> Router {
                 }))
                 .layer(CompressionLayer::new().gzip(true).zstd(true)),
         )
-        // Outside every layer that answers by itself.
+        // The outermost layer: add nothing outside it. A layer there could
+        // answer under /v1/workflows/ without the header, which is contract
+        // on every answer (tests/gateway_capabilities.rs).
         .layer(middleware::from_fn_with_state(takes, list_capabilities))
         .with_state(state)
 }
@@ -992,10 +994,7 @@ async fn next_step(
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             signal(&st, &seat, Signal::OutOfOrder, now)?;
-            return Err(CoreError::Conflict(
-                "a different receipt was already submitted for this step",
-            )
-            .into());
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into());
         }
     }
     if st
@@ -1037,10 +1036,7 @@ async fn next_step(
         IdemOutcome::Hit(existing) => return deliver(existing, true, &workflow_id, &declared),
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
-            return Err(CoreError::Conflict(
-                "a different receipt was already submitted for this step",
-            )
-            .into())
+            return Err(CoreError::Conflict(tamma_brain_core::error::DIFFERENT_RECEIPT).into())
         }
     }
     let (kind, detail) = match &advanced.response.decision {

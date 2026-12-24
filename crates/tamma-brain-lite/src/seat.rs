@@ -889,7 +889,7 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Conflict => {
                 self.signal(&seat, Signal::OutOfOrder, now)?;
                 return Err(CoreError::Conflict(
-                    "a different receipt was already submitted for this step",
+                    tamma_brain_core::error::DIFFERENT_RECEIPT,
                 ));
             }
             IdemOutcome::Miss => {}
@@ -924,7 +924,7 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => {
                 return Err(CoreError::Conflict(
-                    "a different receipt was already submitted for this step",
+                    tamma_brain_core::error::DIFFERENT_RECEIPT,
                 ))
             }
         }
