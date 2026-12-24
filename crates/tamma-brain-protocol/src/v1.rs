@@ -1969,7 +1969,7 @@ pub const CELL_ERROR_INVALID_HASHES: &str = "invalid_hashes";
 /// typed parse's own message, as the cell answers `invalid_body` first.
 /// Read only after the typed parse failed.
 pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
-    use crate::refusal::{RefusalFactKind, RefusalVerdict, ToolState};
+    use crate::refusal::{RefusalFactKind, RefusalVerdict, RefusalVerification, ToolState};
     use serde_json::Value;
     let body: Value = serde_json::from_slice(body).ok()?;
     let not_one_of = |v: &Value, closed: fn(Value) -> bool| {
@@ -2068,19 +2068,36 @@ pub fn malformed_receipt_code(body: &[u8]) -> Option<&'static str> {
         return Some(CELL_ERROR_INVALID_REPORT);
     }
     // Tamma #875: a verification's `verdict`, and its facts' `kind` and
-    // `tool_state`.
+    // `tool_state`. Readable when it parses with a value of the closed sets
+    // in the place of each other string.
     if let Some(v) = receipt.get("verification") {
-        let bad = |v: Option<&Value>, closed| v.is_some_and(|v| not_one_of(v, closed));
-        let facts = v.get("facts").and_then(Value::as_array);
-        if bad(v.get("verdict"), |v| {
-            serde_json::from_value::<RefusalVerdict>(v).is_ok()
-        }) || facts.into_iter().flatten().any(|f| {
-            bad(f.get("kind"), |v| {
-                serde_json::from_value::<RefusalFactKind>(v).is_ok()
-            }) || bad(f.get("tool_state"), |v| {
-                serde_json::from_value::<ToolState>(v).is_ok()
-            })
-        }) {
+        let mut known = v.clone();
+        let mut replaced = false;
+        let mut close = |v: Option<&mut Value>, closed: fn(Value) -> bool, one: &str| {
+            if let Some(v) = v.filter(|v| not_one_of(v, closed)) {
+                *v = Value::from(one);
+                replaced = true;
+            }
+        };
+        close(
+            known.get_mut("verdict"),
+            |v| serde_json::from_value::<RefusalVerdict>(v).is_ok(),
+            "upheld",
+        );
+        let facts = known.get_mut("facts").and_then(Value::as_array_mut);
+        for fact in facts.into_iter().flatten() {
+            close(
+                fact.get_mut("kind"),
+                |v| serde_json::from_value::<RefusalFactKind>(v).is_ok(),
+                "design",
+            );
+            close(
+                fact.get_mut("tool_state"),
+                |v| serde_json::from_value::<ToolState>(v).is_ok(),
+                "absent",
+            );
+        }
+        if replaced && serde_json::from_value::<RefusalVerification>(known).is_ok() {
             return Some(crate::refusal::ERROR_INVALID_RECEIPT);
         }
     }

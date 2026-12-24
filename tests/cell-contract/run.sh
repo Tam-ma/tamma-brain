@@ -615,6 +615,9 @@ if [[ -n "$STORE_DIR" && "${#NEXT_FLOWS[@]}" -gt 0 ]]; then
   RUST_LOG="${RUST_LOG:-warn,tamma_brain_server=info}" \
     scripts/run-one-test.sh cargo test -p tamma-brain-server --test elsa_cells real_engine22::real_cell_disputes -- --ignored --exact --nocapture
   echo ">>> Refusal dispute check: passed"
+elif [[ "${REQUIRE_REFUSAL_DISPUTE:-0}" == 1 ]]; then
+  echo "::error::this cell version requires the refusal dispute check, but there is no second index for it (it needs the flow store and refusal_flows)" >&2
+  exit 1
 else
   echo ">>> Refusal dispute check NOT RUN: these cells have no disputed refusals"
 fi

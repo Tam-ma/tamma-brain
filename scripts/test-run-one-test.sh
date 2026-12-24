@@ -59,7 +59,8 @@ touch "$tmp/go"
 status=0; wait "$pid" || status=$?
 if [ "$status" -eq 9 ]; then echo "ok: live output"; else fail "live output: exit $status"; fi
 
-# Every cargo test of the real-cell script goes through it, by a full name.
+# Every cargo test of the real-cell script goes through it, with --exact. That
+# the name is a full one shows only when it runs: another matches no test.
 script=tests/cell-contract/run.sh
 calls="$(grep -cE '^[^#]*cargo test' "$script" || true)"
 guarded="$(grep -cE '^ +scripts/run-one-test\.sh cargo test .* -- --ignored --exact --nocapture$' "$script" || true)"

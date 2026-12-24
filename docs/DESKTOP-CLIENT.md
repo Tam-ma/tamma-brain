@@ -466,10 +466,11 @@ stage `refusal_flow`, with one child, `tool-availability` (`needed_for`, `missin
 `from_run_id`) or `requirement-question` (`question_code`, `from_run_id`). The inputs are
 codes: the client adds the tool, the question and the reason from its own store. Run the
 child like any other and report it at `refusal_flow` with its `completion_proof`. Without the
-capability those two outcomes are the person's, and no flow starts. A request for the coding
-run that stops declaring it cancels a flow that is running, and the refusal stands: a resume
-(`resume_state`) answers with the coding run's next step. A request for the flow's own run
-does not cancel it, whatever it declares; the flow runs on.
+capability those two outcomes are the person's, and no flow starts. A next-step or respond
+for the coding run that stops declaring it cancels a flow that is running, and the refusal
+stands: a resume (`resume_state`) answers with the coding run's next step. The list of active
+runs ends nothing. A request for the flow's own run does not cancel it, whatever it declares;
+the flow runs on.
 
 The cell's `400`s pass on unchanged: `outcome_not_allowed`, `approval_requires_user`,
 `unexpected_dispute` (`refusal`, `dispute` or `verification` on another workflow),

@@ -15,6 +15,11 @@
 //! DesktopCodingDisputeBridgeTests.
 
 use super::*;
+use std::{
+    future::Future,
+    panic::{catch_unwind, AssertUnwindSafe},
+    task::Poll,
+};
 use tamma_brain_protocol::{
     CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS, CLIENT_CAPABILITIES_HEADER,
     ENGINE_22_CELL_ERRORS, STAGE_REFUSAL_FLOW, STAGE_VERIFY_REFUSAL,
@@ -588,7 +593,7 @@ async fn a_real_bug(c: &Client<'_>) {
     );
     let debug = start_in_context(c, "desktop-debug", Some(failure.clone()), BOTH).await;
     assert_eq!(debug.status, StatusCode::OK, "{}", shown(&debug.body));
-    let brief = debug.body["directive"]["brief"]
+    let brief = debug.body["directive"]["compiled_brief"]
         .as_str()
         .unwrap_or_default();
     assert!(
@@ -640,8 +645,7 @@ fn root_run_id(c: &Client<'_>, cur: &Cursor) -> String {
 /// `choice` on `wait` starts `flow`: the spawn, whose child has only the
 /// codes `inputs` and the run id of the root, also when the coding run is a
 /// child itself (the cell keeps the root's id on every run below it). Sent
-/// again, the answer is the
-/// same bytes; asked again, the same child.
+/// again, the answer is the same bytes; asked again, the same child.
 async fn flow_started(
     c: &Client<'_>,
     cur: &mut Cursor,
@@ -738,8 +742,12 @@ async fn flows_of_a_refusal(c: &Client<'_>) {
     assert_eq!(run["stage_id"], STAGE_REFUSAL_FLOW, "{}", shown(&run));
     let (kind, step) = flow_ended(c, &mut cur, &spawn, "available").await;
     back_at_green("available", &cur, &kind, &step);
-    let brief = step["brief"].as_str().unwrap_or_default();
-    assert!(brief.contains("available"), "{}", shown(&step));
+    let brief = step["compiled_brief"].as_str().unwrap_or_default();
+    assert!(
+        brief.contains("The missing tool was looked into (available)"),
+        "the coding run was not told: {}",
+        shown(&step)
+    );
     let (_, step) = step_as(c, &mut cur, passing("green", 41), BOTH).await;
     assert_eq!(cur.stage, "refactor", "{}", shown(&step));
     cancelled(c, CHECK, &cur).await;
@@ -1064,6 +1072,32 @@ fn publish_next_index() {
     eprintln!(">>> {CHECK}: the store's second index is published");
 }
 
+/// Runs `case` to its end: its name when it failed. The panic is printed as
+/// it happens, and the cases after it still run.
+async fn failed(name: &'static str, case: impl Future<Output = ()>) -> Option<&'static str> {
+    let mut case = std::pin::pin!(case);
+    let ended = std::future::poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| case.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(|()| true),
+            Err(_) => Poll::Ready(false),
+        }
+    })
+    .await;
+    let result = if ended { "passed" } else { "FAILED" };
+    eprintln!(">>> {CHECK}: case '{name}': {result}");
+    (!ended).then_some(name)
+}
+
+#[tokio::test]
+async fn a_failed_case_is_named_and_the_next_one_runs() {
+    let bad = async {
+        tokio::task::yield_now().await;
+        panic!("made up");
+    };
+    assert_eq!(failed("bad", bad).await, Some("bad"));
+    assert_eq!(failed("good", tokio::task::yield_now()).await, None);
+}
+
 /// Disputed refusals on the real cells (run.sh, after every other check: it
 /// publishes the store's second index, and starts the cells again on it).
 ///
@@ -1106,18 +1140,48 @@ async fn real_cell_disputes() {
     index_in_use(CHECK, &files, Some(2)).await;
     none_skipped(CHECK, &files);
 
-    // Each case on a seat of its own: a failure shows only its own runs.
+    // Each case on a seat of its own, so all of them run, and then every
+    // failed one is named.
     let seat = |name: &'static str| h.client_on("disputes", name, CellPool::Desktop);
     let undeclared = seat("undeclared").await;
     after_swap(CHECK, "the first call", || list_as(&undeclared, NONE)).await;
-    no_disputes(&undeclared, NONE).await;
-    lifted_on_request(&seat("lifted").await).await;
-    asked_and_answered(&seat("asked").await).await;
-    given_up(&seat("given-up").await).await;
-    a_real_bug(&seat("real-bug").await).await;
-    without_the_flows(&seat("no-flows").await).await;
-    flows_of_a_refusal(&seat("flows").await).await;
-    on_a_child(&seat("child").await, &seat("child-other").await).await;
+    let cases = [
+        failed("undeclared", no_disputes(&undeclared, NONE)).await,
+        failed("lifted", async {
+            lifted_on_request(&seat("lifted").await).await;
+        })
+        .await,
+        failed("asked", async {
+            asked_and_answered(&seat("asked").await).await;
+        })
+        .await,
+        failed("given up", async {
+            given_up(&seat("given-up").await).await;
+        })
+        .await,
+        failed("real bug", async {
+            a_real_bug(&seat("real-bug").await).await;
+        })
+        .await,
+        failed("without the flows", async {
+            without_the_flows(&seat("no-flows").await).await;
+        })
+        .await,
+        failed("flows", async {
+            flows_of_a_refusal(&seat("flows").await).await;
+        })
+        .await,
+        failed("child", async {
+            on_a_child(&seat("child").await, &seat("child-other").await).await;
+        })
+        .await,
+    ];
+    let failures: Vec<&str> = cases.into_iter().flatten().collect();
+    // The rollback part starts only when every case passed.
+    assert!(
+        failures.is_empty(),
+        "{CHECK}: failed on the second index (each panic is above): {failures:?}"
+    );
     eprintln!(">>> {CHECK}: every case on the second index passed");
 
     let Ok(rollback_image) = var("CELL_CONTRACT_ROLLBACK_IMAGE") else {
