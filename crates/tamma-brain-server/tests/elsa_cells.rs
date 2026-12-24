@@ -17119,6 +17119,67 @@ async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
     assert!(!raw.contains("orchestrator"), "{raw}");
 }
 
+/// Tamma #893: a receipt with `action_outcome: nothing_to_do` reaches the
+/// cell exactly as the client sent it, and the cell's event with it reaches
+/// the client. An outcome no one knows is still refused at the gateway.
+#[tokio::test]
+async fn nothing_to_do_reaches_the_cell_and_its_event_the_client() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ntd", "seat-ntd", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let cur = Cursor::from_start(&start);
+
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let mut unknown = action_receipt("commit", "nothing_at_all");
+    unknown["status"] = json!("failed");
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, unknown)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+
+    let mut sent = action_receipt("commit", "nothing_to_do");
+    sent["status"] = json!("failed");
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, sent.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hits = t.desktop[0].hits_on(PATH_NEXT_STEP);
+    assert_eq!(hits.len(), before + 1);
+    let got = &hits.last().expect("hit").body["receipt"];
+    for key in ["status", "action_key", "action_outcome"] {
+        assert_eq!(got[key], sent[key], "{key}: {got}");
+    }
+    assert_eq!(got["action_outcome"], "nothing_to_do");
+
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "protocol_version": "v1",
+            "run_id": start.body["run_id"],
+            "workflow_version": start.body["workflow_version"],
+            "events": [{"seq": 1, "at_ms": 1, "kind": "action.outcome", "stage_id": "commit",
+                        "action_key": "commit", "action_outcome": "nothing_to_do"}]
+        }),
+    );
+    let r = owner
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["kind"] == "action.outcome" && e["action_outcome"] == "nothing_to_do"),
+        "{}",
+        r.body
+    );
+}
+
 /// Tamma #892: an option's `approves` reaches the client as the cell sent it,
 /// on the wait, on its idempotent replay and on `/v1/workflows/active`. Left
 /// out, or an explicit `false`, there is no key at all, whatever the id. A

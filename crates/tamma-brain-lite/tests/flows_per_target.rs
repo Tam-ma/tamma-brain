@@ -33,6 +33,28 @@ fn refused_with(r: &Resp, code: &str, what: &str) {
     );
 }
 
+/// Tamma #893: only a cell's commit stage may have nothing to do. Lite refuses
+/// the outcome at a deliver stage and records nothing.
+#[test]
+fn nothing_to_do_is_refused_and_the_step_stays_open() {
+    let t = InProcess::new(Fixture::new(), 1);
+    let s = Seat::new(&t, &t.fixture.keys, "tenant-ntd", "seat-ntd");
+    assert_eq!(s.register().status, 201);
+    let mut run = at_push(&s, &t.fixture.keys);
+    let r = s.next(&run, action_receipt("push", "nothing_to_do"));
+    refused_with(
+        &r,
+        "action_outcome nothing_to_do is only valid at a commit stage",
+        "push",
+    );
+    let (kind, r) = run.step(&s, action_receipt("push", "done"));
+    assert!(
+        ["execute", "complete"].contains(&kind.as_str()),
+        "{}",
+        r.body
+    );
+}
+
 #[test]
 fn targets_and_merge_conflicts_are_refused_on_next_step_and_evaluate_alike() {
     let t = InProcess::new(Fixture::new(), 1);

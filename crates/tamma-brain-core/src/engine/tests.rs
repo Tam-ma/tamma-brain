@@ -3883,3 +3883,36 @@ mod auto_floor;
 mod auto_loops;
 // Tamma engine 22: a pack has no refusal to dispute or measure.
 mod refusals;
+
+/// Tamma #893: a pack has no commit stage, so `nothing_to_do` is refused at
+/// its deliver stages, whatever the status, and never counts as delivered.
+/// Nothing moves: the same step still takes its real outcome.
+#[test]
+fn nothing_to_do_is_refused_and_never_a_delivery() {
+    let e = engine();
+    let mut run = main_at_send(&e);
+    for status in [ReceiptStatus::Succeeded, ReceiptStatus::Failed] {
+        let mut receipt = act("push", ActionOutcome::NothingToDo);
+        receipt.status = status;
+        let claims = e.open_bound(&auth(), &run.sealed, NOW + 5).expect("open");
+        let res = e.advance(
+            claims,
+            &NextStepRequest {
+                run_token: run.sealed.clone(),
+                step_seq: run.seq,
+                stage_id: run.stage.clone(),
+                receipt,
+            },
+            NOW + 5,
+        );
+        assert!(
+            matches!(&res, Err(CoreError::BadRequest(m))
+                if m == "action_outcome nothing_to_do is only valid at a commit stage"),
+            "{status:?}"
+        );
+    }
+    assert_eq!(
+        stage_of(&step(&e, &mut run, act("push", ActionOutcome::Done))),
+        "propose"
+    );
+}

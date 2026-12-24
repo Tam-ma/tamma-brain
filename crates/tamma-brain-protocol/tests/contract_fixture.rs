@@ -1704,6 +1704,28 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
     round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
 }
 
+/// Tamma #893: `nothing_to_do` is an outcome of its own and round-trips; the
+/// list of outcomes stays closed.
+#[test]
+fn nothing_to_do_round_trips_and_the_outcomes_stay_closed() {
+    use tamma_brain_protocol::{ActionOutcome, StepReceipt};
+    let f = fixture();
+    let receipt = items(&f, "receipts")
+        .iter()
+        .find(|r| r["action_outcome"] == "nothing_to_do")
+        .expect("a receipt with nothing_to_do");
+    round_trips::<StepReceipt>("nothing_to_do", receipt);
+    assert_eq!(
+        parse::<StepReceipt>(receipt).action_outcome,
+        Some(ActionOutcome::NothingToDo)
+    );
+    for bad in ["nothing-to-do", "NothingToDo", "nothing", "skipped"] {
+        let mut r = receipt.clone();
+        r["action_outcome"] = Value::from(bad);
+        assert!(serde_json::from_value::<StepReceipt>(r).is_err(), "{bad}");
+    }
+}
+
 /// Tamma #892: a wait option's `approves` round-trips as the cell sent it;
 /// left out it stays out (never `false` on the wire), and a value that is not
 /// a JSON boolean does not parse. It is apart from `orchestrator`.

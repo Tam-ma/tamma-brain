@@ -2601,6 +2601,11 @@ pub enum ActionOutcome {
     /// Action was denied by policy/dial; workflow routes to its stage fallback
     /// (not a run failure), ending as `not_delivered` if all delivery options are denied.
     Denied,
+    /// A `commit` stage found nothing to commit (Tamma #893). Never `done`: no
+    /// commit was made. The gateway passes it on and the cell decides where it
+    /// is allowed; a client sends it only to a cell that announces it. Tamma
+    /// AI Lite has no commit stage and refuses it.
+    NothingToDo,
 }
 
 /// Typed artifact kind reported in [`DocumentSummary`].
