@@ -1500,6 +1500,7 @@ impl Engine {
         let stage_id = directive.stage_id.clone();
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
@@ -1563,6 +1564,7 @@ impl Engine {
         );
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
@@ -1606,6 +1608,7 @@ impl Engine {
         );
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version: claims.protocol_version().into(),
                 run_token: self.tokens.seal(claims)?,
@@ -1698,6 +1701,7 @@ impl Engine {
         };
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version: next.protocol_version().into(),
                 run_token: self.tokens.seal(&next)?,
@@ -1793,6 +1797,7 @@ impl Engine {
         parent.expires_at_ms = 0;
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version: parent.protocol_version().into(),
                 run_token: self.tokens.seal(&parent)?,

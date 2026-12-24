@@ -326,6 +326,33 @@ fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
     }
 }
 
+/// Most stages a cell's flow has (`CatalogFlowPolicy.MaxStages`), so the most
+/// `accepted_open_findings` names.
+const MAX_ACCEPTED_STAGES: usize = 64;
+
+/// The stages where a person accepted open findings, for the client beside
+/// the ending the cell answers with (Tamma engine 23): one or more stage
+/// ids, each once. A list that is anything else, or beside no ending, is
+/// left out and logged, never its content: the ending must not be lost over
+/// a note on it.
+fn accepted_open_findings(r: &mut InternalCellDirectiveResponse) -> Option<Vec<String>> {
+    let list = r.accepted_open_findings.take()?;
+    let stages = serde_json::from_value::<Vec<String>>(list)
+        .ok()
+        .filter(|ids| {
+            is_ending(&r.decision)
+                && (1..=MAX_ACCEPTED_STAGES).contains(&ids.len())
+                && ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| is_valid_id(id) && !ids[..i].contains(id))
+        });
+    if stages.is_none() {
+        tracing::warn!("cell returned accepted_open_findings out of bounds; left out");
+    }
+    stages
+}
+
 /// Whether the gateway itself keeps a wait of `workflow_id` raised for
 /// `reason` for the person: `desktop-coding`'s
 /// [`WAIT_REASON_RED_TESTS_EDITED`], as the cell's own rule has it
@@ -2904,6 +2931,7 @@ impl ElsaCellBackend {
         let protocol_version = next.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&next)?,
@@ -2935,8 +2963,10 @@ impl ElsaCellBackend {
     ) -> CoreResult<Advanced> {
         // run_context is a v2 field: a v1 client never sees it.
         let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
+        let accepted = accepted_open_findings(&mut resp);
         let mut adv = self.apply_decision(next, resp, now_ms, allow_budget_halt)?;
         adv.response.run_context = run_context;
+        adv.response.accepted_open_findings = accepted;
         Ok(adv)
     }
 
@@ -2980,6 +3010,7 @@ impl ElsaCellBackend {
                 let stage = directive.stage_id.clone();
                 Ok(Advanced {
                     response: NextStepResponse {
+                        accepted_open_findings: None,
                         run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
@@ -3053,6 +3084,7 @@ impl ElsaCellBackend {
                 };
                 Ok(Advanced {
                     response: NextStepResponse {
+                        accepted_open_findings: None,
                         run_context: None,
                         protocol_version,
                         run_token: self.engine.tokens().seal(&next)?,
@@ -3382,6 +3414,7 @@ impl ElsaCellBackend {
         let protocol_version = parent.protocol_version().to_string();
         Ok(Advanced {
             response: NextStepResponse {
+                accepted_open_findings: None,
                 run_context: None,
                 protocol_version,
                 run_token: self.engine.tokens().seal(&parent)?,

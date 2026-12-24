@@ -2951,6 +2951,13 @@ pub struct NextStepResponse {
     /// The run's `run_context`, as the cell holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<RunContext>,
+    /// With an ending only (Full, Tamma engine 23): the ids of the stages
+    /// where a person chose to go on, or to finish, while something found
+    /// was still open (a review problem, a known issue, tech debt, an
+    /// unchecked criterion), each once and in order. For the client's report.
+    /// Left out when there is none. A child run's ending has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_open_findings: Option<Vec<String>>,
 }
 
 /// What the client must do next.
@@ -4489,6 +4496,14 @@ pub mod internal {
         /// receipt or an answer ended it, or the cell does not know.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_by_cell: Option<bool>,
+        /// Tamma engine 23 (#889): with an ending only: the ids of the
+        /// stages where a person chose to go on, or to finish, while
+        /// something found was still open, each once and in order; left out
+        /// when there is none. Any JSON reads here, so that a malformed list
+        /// never loses the ending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Vec<String>>")]
+        pub accepted_open_findings: Option<serde_json::Value>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).

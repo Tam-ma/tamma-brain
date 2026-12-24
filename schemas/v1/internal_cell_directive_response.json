@@ -11,6 +11,16 @@
     "workflow_version"
   ],
   "properties": {
+    "accepted_open_findings": {
+      "description": "Tamma engine 23 (#889): with an ending only: the ids of the stages where a person chose to go on, or to finish, while something found was still open, each once and in order; left out when there is none. Any JSON reads here, so that a malformed list never loses the ending.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
     "bookmark_token": {
       "description": "Opaque Elsa bookmark to resume from (sealed; never shown).",
       "type": "string"

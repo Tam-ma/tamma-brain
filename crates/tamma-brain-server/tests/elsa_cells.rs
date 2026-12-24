@@ -19213,6 +19213,10 @@ use real_engine21::*;
 #[path = "elsa_cells/engine22.rs"]
 mod engine22;
 
+// Tamma engine 23 (#889): tool_sha256, accepted_open_findings.
+#[path = "elsa_cells/engine23.rs"]
+mod engine23;
+
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;

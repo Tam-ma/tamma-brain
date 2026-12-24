@@ -1,6 +1,6 @@
 //! Tamma engine 22: a receipt's `refusal`, `dispute` and `verification`,
 //! its free text, a step's or a wait's refusal fields and the inputs of a
-//! refusal's flow are work content:
+//! refusal's flow are work content (engine 23: a missing tool's hash too):
 //! they never reach the gateway's log, on a path that takes them or one
 //! that refuses them, and a refusal never echoes them. Its own test binary:
 //! it installs a global trace subscriber. Made-up values only.
@@ -26,6 +26,9 @@ const CANARY: &str = "canary_refusal_text_cxq";
 /// The same canary, out of the code's shape (a refused field).
 const BAD_CANARY: &str = "Canary Refusal Text Cxq";
 
+/// A missing tool's hash as a client might wrongly send it: its name.
+const TOOL_CANARY: &str = "canary-tool-name-cxq";
+
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
@@ -49,7 +52,8 @@ fn with_fields(code: &str) -> Value {
     r["dispute"] = json!({"refusal_id": "rf-0123456789abcdef", "dispute_id": "dp-0123456789abcdef",
                           "claim_code": code, "evidence_sha256": E, "evidence_count": 1});
     r["verification"] = json!({"refusal_id": "rf-0123456789abcdef", "dispute_id": "dp-0123456789abcdef",
-        "verdict": "upheld", "facts": [{"code": code}], "measured_seq": 11, "evidence_sha256": E,
+        "verdict": "upheld", "facts": [{"code": code}, {"code": "command_not_found", "tool_state": "absent",
+                                         "tool_sha256": TOOL_CANARY}], "measured_seq": 11, "evidence_sha256": E,
         "allowed_outcomes": [code]});
     r
 }
@@ -91,6 +95,7 @@ fn refusal_fields_never_reach_the_log() {
             let raw = String::from_utf8_lossy(&r.raw).into_owned();
             assert!(!raw.contains(CANARY), "echoed: {raw}");
             assert!(!raw.contains(BAD_CANARY), "echoed: {raw}");
+            assert!(!raw.contains(TOOL_CANARY), "echoed: {raw}");
         };
 
         let coding = || async {
@@ -118,6 +123,12 @@ fn refusal_fields_never_reach_the_log() {
         no_echo(&r);
         // Refused: out of bounds.
         let r = next(&cur, with_fields(BAD_CANARY), with).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        no_echo(&r);
+        // Refused: a tool's hash that is no string.
+        let mut listed = with_fields(CANARY);
+        listed["verification"]["facts"][1]["tool_sha256"] = json!([TOOL_CANARY]);
+        let r = next(&cur, listed, with).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         no_echo(&r);
         // Taken, and passed to the cell.
@@ -189,11 +200,31 @@ fn refusal_fields_never_reach_the_log() {
                 no_echo(&r);
             }
         }
+
+        // Engine 23: a list of stages that is none is left out, by name only.
+        let start = c.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        cell.fail_next_with_body(
+            200,
+            json!({"elsa_instance_id": "inst-made-up", "bookmark_token": "bm-made-up",
+                   "workflow_version": start.body["workflow_version"],
+                   "pack_version": start.body["pack_version"],
+                   "decision": {"kind": "not_delivered"},
+                   "accepted_open_findings": [BAD_CANARY]}),
+        );
+        let r = next(&cur, receipt(&["plan"]), with).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        no_echo(&r);
     });
 
     let raw = String::from_utf8(sink.0.lock().expect("lock").clone()).expect("utf8");
     assert!(!raw.is_empty(), "the gateway logged nothing");
     assert!(!raw.contains(CANARY), "refusal text reached the log: {raw}");
+    assert!(!raw.contains(TOOL_CANARY), "a tool reached the log: {raw}");
+    assert!(
+        raw.contains("accepted_open_findings"),
+        "a list left out is logged"
+    );
     assert!(
         !raw.contains(BAD_CANARY),
         "refusal text reached the log: {raw}"

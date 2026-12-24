@@ -920,6 +920,7 @@ fn directive(
         decision,
         delivers_changes: None,
         ended_by_cell: None,
+        accepted_open_findings: None,
     }
 }
 
@@ -2346,6 +2347,7 @@ async fn cancel(
                     decision: d,
                     delivers_changes: None,
                     ended_by_cell: None,
+                    accepted_open_findings: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;

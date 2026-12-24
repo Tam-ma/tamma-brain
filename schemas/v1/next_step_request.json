@@ -304,6 +304,13 @@
             "null"
           ]
         },
+        "tool_sha256": {
+          "description": "Of a missing tool (Tamma engine 23): the hash of its bare program name, made by the client; the name is not sent. Passed on as sent and never judged here: the cell counts one in any other spelling, or on a fact about something else, as absent and takes the receipt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tool_state": {
           "anyOf": [
             {
