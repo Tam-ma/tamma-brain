@@ -993,7 +993,9 @@ it reads at most 4 KiB of the cell's error body (a body over that, or one that d
 parse, is the plain `503`). A mapped start is logged as "elsa cell has no version of the
 flow"; every other `503` keeps "elsa cell unavailable", with the reason. A mapped start
 is not counted as a cell failure (`tamma_brain_cell_failures_total`). A flow that needs a newer engine is the
-cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`.
+cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`
+(a resume at a wait keeps the open wait's answer). Like `run_unreadable`, it is not counted as
+an out-of-order request of the seat, so asking again never leads to a `429` for that.
 A cancel gives it too, unless the run has a recorded ending (then that is the answer), and
 so with any other cell `409`: the run is still open. Only the cell's own `instance_finished`
 is `409 instance_finished`.

@@ -43,7 +43,12 @@ jobs:
       - name: GitHub App store and tenant pins against real Redis
         env:
           TEST_REDIS_URL: redis://127.0.0.1:6379/
-        run: cargo test -p tamma-brain-redis --test stores -- --ignored live_github live_pins_and_placement
+        # cargo passes when no test has the names: first check that they are there.
+        run: |
+          live=(cargo test -p tamma-brain-redis --test stores -- --ignored live_github live_pins_and_placement)
+          found="$("${live[@]}" --list | grep -c ': test$' || true)"
+          if [ "$found" -lt 3 ]; then echo "::error::$found live Redis tests, expected 3 or more"; exit 1; fi
+          "${live[@]}"
       - name: JSON Schemas are up to date
         run: |
           cargo run -q -p tamma-brain-protocol --bin export-schemas
@@ -99,6 +104,8 @@ jobs:
         run: |
           GATE_PARITY_WRITE="$RUNNER_TEMP/this.json" GATE_PARITY_GOLDEN="$RUNNER_TEMP/base.json" \
             cargo test -p tamma-brain-server --test elsa_cells gate_parity -- --ignored
+          # Only the test writes it: cargo passes when no test has the name.
+          test -s "$RUNNER_TEMP/this.json"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

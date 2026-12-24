@@ -59,7 +59,7 @@ use tamma_brain_protocol::{
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
-    CELL_CONFLICT_RUN_UNREADABLE, MAX_FOR_EACH_FLOWS,
+    CELL_CONFLICT_NEEDS_NEWER_CELL, CELL_CONFLICT_RUN_UNREADABLE, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -3821,6 +3821,10 @@ impl ElsaCellBackend {
             Err(e @ CoreError::Conflict(CELL_CONFLICT_RUN_UNREADABLE)) => {
                 return self.recorded_ending_or(&claims, e)
             }
+            // Too old for it (after a rollback): the answer of an open wait.
+            Err(CoreError::Conflict(CELL_CONFLICT_NEEDS_NEWER_CELL)) => {
+                return self.recorded_ending_or(&claims, CoreError::WaitNeedsNewerCell)
+            }
             // Out of service, down, or an answer that cannot be read.
             Err(
                 e @ (CoreError::CellUnavailable { .. }
@@ -3837,9 +3841,9 @@ impl ElsaCellBackend {
         }
         // Another request may have recorded the ending meanwhile.
         match self.recorded_ending(&claims) {
-            Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
-                "run is awaiting human response; supply wait_id and choice",
-            )),
+            Err(CoreError::InstanceFinished) => {
+                Err(CoreError::Conflict(tamma_brain_core::error::AWAITING_HUMAN))
+            }
             r => r,
         }
     }
@@ -3882,8 +3886,12 @@ impl ElsaCellBackend {
             )
             .await;
         let resp = match resp {
-            // The one refusal the client is told: the cell cannot read the run.
-            Err(e @ CoreError::Conflict(CELL_CONFLICT_RUN_UNREADABLE)) => return Err(e),
+            // The cell cannot read the run, or is too old for it.
+            Err(
+                e @ CoreError::Conflict(
+                    CELL_CONFLICT_RUN_UNREADABLE | CELL_CONFLICT_NEEDS_NEWER_CELL,
+                ),
+            ) => return Err(e),
             Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
                 return Ok(None)
             }

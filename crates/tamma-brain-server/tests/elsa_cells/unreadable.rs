@@ -6,16 +6,19 @@
 use super::*;
 
 const ERROR: &str = "run_unreadable";
+/// After a rollback: the cells are too old for the run.
+const TOO_OLD: &str = "needs_newer_cell";
+const OPEN_WAIT: &str = "run is awaiting human response; supply wait_id and choice";
 
 /// More than the out-of-order signals that block a seat (15 in a minute).
 const REFUSALS: usize = 20;
 
-fn refused(r: &Resp, what: &str) {
+fn refused(r: &Resp, message: &str, what: &str) {
     assert_eq!(r.status, StatusCode::CONFLICT, "{what}: {}", shown(&r.body));
     // The whole body: no `retry_after_ms`.
     assert_eq!(
         r.body,
-        json!({"code": "conflict", "message": "conflict: run_unreadable"}),
+        json!({"code": "conflict", "message": format!("conflict: {message}")}),
         "{what}"
     );
     assert!(r.headers.get("retry-after").is_none(), "{what}");
@@ -43,6 +46,45 @@ fn kept(t: &Topology, store: &ScriptedStore, token: &Value) -> (Option<u32>, boo
 /// seat is not blocked and the cell not counted as failing.
 #[tokio::test]
 async fn an_unreadable_run_is_refused_by_name_and_nothing_is_used_up() {
+    refused_and_nothing_is_used_up(ERROR, ERROR).await;
+}
+
+/// The same for a run the cell is too old for: the client did nothing wrong,
+/// so it never gets a `429` for asking. A resume at a wait keeps its answer.
+#[tokio::test]
+async fn a_run_the_cell_is_too_old_for_never_blocks_the_seat() {
+    refused_and_nothing_is_used_up(TOO_OLD, OPEN_WAIT).await;
+}
+
+/// Any other conflict still counts against the seat, a resume at a wait that
+/// is open included.
+#[tokio::test]
+async fn other_conflicts_still_block_the_seat() {
+    for (what, code) in [("step", "stale_bookmark"), ("wait", "not_resumable")] {
+        let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+        let owner =
+            t.h.client_on("tenant-ub", "seat-ub", CellPool::Desktop)
+                .await;
+        let start = owner.start_v2("single-issue-cycle").await;
+        let mut cur = Cursor::from_start(&start);
+        if what == "wait" {
+            cur = at_a_wait(&t, &owner).await;
+        }
+        let mut last = StatusCode::OK;
+        for _ in 0..REFUSALS {
+            t.desktop[0].fail_next_with_error(409, code);
+            last = owner.respond(resume_of(&cur)).await.status;
+            if last != StatusCode::CONFLICT {
+                break;
+            }
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "{what}");
+    }
+}
+
+/// `error` to every request of a run, and `at_wait` as the message of the
+/// answer to a resume at a wait.
+async fn refused_and_nothing_is_used_up(error: &str, at_wait: &str) {
     let store = ScriptedStore::new();
     let t = scripted_topology(&store, None).await;
     t.desktop[0].bridge_conflicts(true);
@@ -89,9 +131,14 @@ async fn an_unreadable_run_is_refused_by_name_and_nothing_is_used_up() {
         assert!(!before.1, "{what}");
         let asked = t.desktop[0].hits_on(path).len();
         for n in 0..REFUSALS {
-            t.desktop[0].fail_next_with_error(409, ERROR);
+            t.desktop[0].fail_next_with_error(409, error);
             let r = owner.post(&route, body.clone()).await;
-            refused(&r, &format!("{what}, refusal {n}"));
+            let message = if what == "a resume at a wait" {
+                at_wait
+            } else {
+                error
+            };
+            refused(&r, message, &format!("{what}, refusal {n}"));
         }
         assert_eq!(t.desktop[0].hits_on(path).len(), asked + REFUSALS, "{what}");
         assert_eq!(kept(&t, &store, &body["run_token"]), before, "{what}");
@@ -171,22 +218,4 @@ async fn an_unreadable_run_with_a_recorded_ending_answers_with_it() {
             assert!(r.raw == ended.raw, "{what}, {route}: {}", shown(&r.body));
         }
     }
-}
-
-/// A resume at a wait that the cell is too old for keeps its old answer.
-#[tokio::test]
-async fn a_resume_at_a_wait_the_cell_is_too_old_for_is_refused_as_before() {
-    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
-    let owner =
-        t.h.client_on("tenant-uo", "seat-uo", CellPool::Desktop)
-            .await;
-    let wait = at_a_wait(&t, &owner).await;
-    t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
-    let r = owner.respond(resume_of(&wait)).await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", shown(&r.body));
-    assert_eq!(
-        r.body,
-        json!({"code": "conflict",
-               "message": "conflict: run is awaiting human response; supply wait_id and choice"})
-    );
 }

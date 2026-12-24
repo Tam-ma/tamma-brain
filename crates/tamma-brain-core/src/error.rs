@@ -7,6 +7,9 @@ use tamma_brain_protocol::{BrainError, ErrorCode};
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// The conflict of a resume at a wait that is open.
+pub const AWAITING_HUMAN: &str = "run is awaiting human response; supply wait_id and choice";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CoreError {
     #[error("bad request: {0}")]
@@ -55,6 +58,12 @@ pub enum CoreError {
     StaleStep,
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// A resume of a run at a wait, on a cell too old for the run (after a
+    /// rollback). On the wire it is the [`CoreError::Conflict`] of a resume
+    /// at an open wait; it is its own kind because the client did nothing
+    /// wrong, so the gateway does not count it against the seat.
+    #[error("conflict: {AWAITING_HUMAN}")]
+    WaitNeedsNewerCell,
     #[error("the run has already finished")]
     InstanceFinished,
     #[error("not a root run")]
@@ -154,7 +163,7 @@ impl CoreError {
             CoreError::RunTokenExpired => ErrorCode::RunTokenExpired,
             CoreError::Replay => ErrorCode::ReplayDetected,
             CoreError::StaleStep => ErrorCode::StaleStep,
-            CoreError::Conflict(_) => ErrorCode::Conflict,
+            CoreError::Conflict(_) | CoreError::WaitNeedsNewerCell => ErrorCode::Conflict,
             CoreError::InstanceFinished => ErrorCode::InstanceFinished,
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
@@ -192,6 +201,7 @@ impl CoreError {
             CoreError::StaleStep
             | CoreError::NotAvailable(_)
             | CoreError::Conflict(_)
+            | CoreError::WaitNeedsNewerCell
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool
