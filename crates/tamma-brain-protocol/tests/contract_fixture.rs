@@ -1670,6 +1670,7 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
         id: "stop".into(),
         label: "Stop here".into(),
         orchestrator: false,
+        approves: false,
     };
     assert_eq!(
         serde_json::to_string(&person_only).expect("ser"),
@@ -1701,6 +1702,56 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
     assert_eq!(answer["wait_id"], wait["wait_id"]);
     answer["run_token"] = Value::from("v1.sample-token");
     round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
+}
+
+/// Tamma #892: a wait option's `approves` round-trips as the cell sent it;
+/// left out it stays out (never `false` on the wire), and a value that is not
+/// a JSON boolean does not parse. It is apart from `orchestrator`.
+#[test]
+fn an_approving_option_round_trips_and_is_a_boolean() {
+    use tamma_brain_protocol::{internal::InternalAwaitHuman, WaitOption};
+    let f = fixture();
+    let wait = items(&f["waits"], "kinds")
+        .iter()
+        .find(|w| w["wait_id"] == "wait-approves")
+        .expect("a wait with an approving option")
+        .clone();
+    round_trips::<InternalAwaitHuman>("wait with approves", &wait);
+    let parsed: InternalAwaitHuman = serde_json::from_value(wait.clone()).expect("wait");
+    assert!(parsed.options[0].approves && !parsed.options[0].orchestrator);
+    assert!(!parsed.options[1].approves);
+    assert!(wait["options"][1].get("approves").is_none());
+
+    // An explicit `false` reads as left out and is never written.
+    for text in [
+        r#"{"id":"skip","label":"Skip","approves":false}"#,
+        r#"{"id":"skip","label":"Skip"}"#,
+    ] {
+        let option: WaitOption = serde_json::from_str(text).expect("option");
+        assert!(!option.approves);
+        assert_eq!(
+            serde_json::to_string(&option).expect("ser"),
+            r#"{"id":"skip","label":"Skip"}"#
+        );
+    }
+    let both = r#"{"id":"go","label":"Go","orchestrator":true,"approves":true}"#;
+    let option: WaitOption = serde_json::from_str(both).expect("option");
+    assert_eq!(serde_json::to_string(&option).expect("ser"), both);
+
+    for bad in [
+        Value::from("true"),
+        Value::from(1),
+        Value::Null,
+        serde_json::json!([true]),
+        serde_json::json!({}),
+    ] {
+        let mut w = wait.clone();
+        w["options"][0]["approves"] = bad.clone();
+        assert!(
+            serde_json::from_value::<InternalAwaitHuman>(w).is_err(),
+            "approves {bad} must not parse"
+        );
+    }
 }
 
 /// Tamma engine 16: a `git.release.publish` tracker_action with a

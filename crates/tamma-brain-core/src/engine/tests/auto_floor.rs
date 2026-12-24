@@ -310,3 +310,32 @@ fn the_floor_judges_an_answer_by_what_it_does() {
         );
     }
 }
+
+/// Tamma #892: a client reads a missing `approves` as "not an approval", so
+/// Lite marks the options that are one, and only those: `approve` on an
+/// action approval and on a review that gave no verdict.
+#[test]
+fn only_a_yes_is_marked_approves() {
+    let marked = |reason: &str| -> Vec<String> {
+        human_wait_prompt("s", reason, Some("git.push"))
+            .2
+            .into_iter()
+            .filter(|o| o.approves)
+            .map(|o| o.id)
+            .collect()
+    };
+    for reason in ["action_needs_approval", "review_approval_unknown"] {
+        assert_eq!(marked(reason), ["approve"], "{reason}");
+    }
+    for reason in [
+        "blocked",
+        "retries_exhausted",
+        DONE_CHECKS_FAILED,
+        CHANGE_UNVERIFIED,
+        "clarifying_questions",
+        "loop_budget_exhausted",
+        "any_other_reason",
+    ] {
+        assert!(marked(reason).is_empty(), "{reason}");
+    }
+}

@@ -2191,6 +2191,10 @@
         "label"
       ],
       "properties": {
+        "approves": {
+          "description": "Picking this option approves what the wait asks about (Tamma #892). Left out when false, and left out means it is not an approval, whatever its id. It says nothing about who may pick it (`orchestrator`), nor whether the run goes on. Must be a JSON boolean.",
+          "type": "boolean"
+        },
         "id": {
           "type": "string"
         },

@@ -16,6 +16,9 @@ fn wait_at_push(s: &Seat<'_>, k: &ClientKeys) -> (Cursor, Value) {
     assert_eq!(wait["kind"], "action_approval", "{wait}");
     for o in wait["options"].as_array().expect("options") {
         assert!(o.get("orchestrator").is_none(), "Lite flags no option: {o}");
+        // The yes says so; every other option has no `approves` at all.
+        let yes = (o["id"] == "approve").then_some(&Value::Bool(true));
+        assert_eq!(o.get("approves"), yes, "{o}");
     }
     (run, wait)
 }

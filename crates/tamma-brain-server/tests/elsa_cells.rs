@@ -8307,11 +8307,13 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                     id: "retry".into(),
                     label: "Retry".into(),
                     orchestrator: false,
+                    approves: false,
                 },
                 WaitOption {
                     id: "abort".into(),
                     label: "Cancel".into(),
                     orchestrator: false,
+                    approves: false,
                 },
             ],
             questions: None,
@@ -9403,11 +9405,13 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
                 id: "approve".into(),
                 label: "Approve".into(),
                 orchestrator: false,
+                approves: false,
             },
             WaitOption {
                 id: "change".into(),
                 label: "Ask for a change".into(),
                 orchestrator: false,
+                approves: false,
             },
         ],
         action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -9474,6 +9478,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
             id: "answer".into(),
             label: "Answer".into(),
             orchestrator: false,
+            approves: false,
         }],
         action_key: None,
         assumed: None,
@@ -9531,11 +9536,13 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
                     id: "approve".into(),
                     label: "Approve".into(),
                     orchestrator: false,
+                    approves: false,
                 },
                 WaitOption {
                     id: "change".into(),
                     label: "Ask for a change".into(),
                     orchestrator: false,
+                    approves: false,
                 },
             ],
             action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -9683,11 +9690,13 @@ async fn cell_400_error_code_passes_through_on_respond() {
                 id: "answer".into(),
                 label: "Answer".into(),
                 orchestrator: false,
+                approves: false,
             },
             WaitOption {
                 id: "proceed".into(),
                 label: "Proceed".into(),
                 orchestrator: false,
+                approves: false,
             },
         ],
         action_key: None,
@@ -12738,6 +12747,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
             id: "go".into(),
             label: "Go on".into(),
             orchestrator: false,
+            approves: false,
         }],
         action_key: None,
         assumed: None,
@@ -12865,6 +12875,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
             id: "go".into(),
             label: "Go on".into(),
             orchestrator: false,
+            approves: false,
         }],
         action_key: None,
         assumed: None,
@@ -13191,6 +13202,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
             id: "go".into(),
             label: "Go on".into(),
             orchestrator: false,
+            approves: false,
         }],
         action_key: None,
         assumed: None,
@@ -17107,6 +17119,133 @@ async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
     assert!(!raw.contains("orchestrator"), "{raw}");
 }
 
+/// Tamma #892: an option's `approves` reaches the client as the cell sent it,
+/// on the wait, on its idempotent replay and on `/v1/workflows/active`. Left
+/// out, or an explicit `false`, there is no key at all, whatever the id. A
+/// value that is not a JSON boolean is the cell's fault.
+#[tokio::test]
+async fn approving_wait_option_reaches_the_client_and_its_replay() {
+    let f = contract_fixture();
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let owner = t.h.client("tenant-ap", "seat-ap").await;
+    let example = f["waits"]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|w| w["wait_id"] == "wait-approves")
+        .expect("a wait with an approving option")
+        .clone();
+    let marked = r#""options":[{"id":"post","label":"Post it","approves":true},{"id":"skip","label":"Go on without posting"}]"#;
+    let plain = r#""options":[{"id":"approve","label":"Approve"},{"id":"skip","label":"Skip"}]"#;
+    let cases = [
+        ("marked", example["options"].clone(), Some(marked)),
+        (
+            "left-out",
+            json!([{"id": "approve", "label": "Approve"}, {"id": "skip", "label": "Skip"}]),
+            Some(plain),
+        ),
+        (
+            "explicit-false",
+            json!([{"id": "approve", "label": "Approve", "approves": false},
+                   {"id": "skip", "label": "Skip"}]),
+            Some(plain),
+        ),
+        (
+            "not-a-boolean",
+            json!([{"id": "approve", "label": "Approve", "approves": "true"}]),
+            None,
+        ),
+    ];
+    for (name, options, want) in cases {
+        let started = owner
+            .post(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "desktop-requirements",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                    "run_context": {"device_id": "dev-1", "thread_id": name, "origin": "chat"}
+                }),
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{name}: {}", started.body);
+        let cur = Cursor::from_start(&started);
+        let mut wait = example.clone();
+        wait["wait_id"] = json!(format!("wait-{name}"));
+        wait["options"] = options;
+        // The cell's own bytes, not our types: a dropped field would show.
+        t.desktop[0].fail_next_with_text(
+            200,
+            json!({
+                "elsa_instance_id": format!("inst-{name}"),
+                "bookmark_token": format!("bm-{name}"),
+                "workflow_version": started.body["workflow_version"],
+                "pack_version": started.body["pack_version"],
+                "decision": {"kind": "await_human", "body": wait},
+            })
+            .to_string(),
+        );
+        let first = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        let Some(want) = want else {
+            assert_eq!(first.status, StatusCode::BAD_GATEWAY, "{}", first.body);
+            assert_eq!(first.body["code"], "CELL.UPSTREAM_ERROR", "{}", first.body);
+            continue;
+        };
+        assert_eq!(first.status, StatusCode::OK, "{name}: {}", first.body);
+        let raw = String::from_utf8_lossy(&first.raw).into_owned();
+        assert!(raw.contains(want), "{name}: {raw}");
+
+        let again = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(again.status, StatusCode::OK, "{name}: {}", again.body);
+        assert!(replayed(&again), "{name}: a replay");
+        assert!(again.raw == first.raw, "{name}: the cached answer");
+    }
+
+    // The runs the seat has open show the same options.
+    for (name, want) in [("marked", marked), ("explicit-false", plain)] {
+        // The fake cell lists the waits it was given as typed decisions.
+        let started = owner
+            .post(
+                "/v1/workflows/start",
+                json!({
+                    "workflow_id": "desktop-requirements",
+                    "issue": issue(),
+                    "protocol_version": "v2",
+                    "run_context": {"device_id": "dev-1", "thread_id": format!("active-{name}"),
+                                    "origin": "chat"}
+                }),
+            )
+            .await;
+        let cur = Cursor::from_start(&started);
+        let mut wait = example.clone();
+        wait["wait_id"] = json!(format!("wait-active-{name}"));
+        if name != "marked" {
+            wait["options"] = json!([{"id": "approve", "label": "Approve", "approves": false},
+                                     {"id": "skip", "label": "Skip"}]);
+        }
+        t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(
+            serde_json::from_value(wait).expect("wait"),
+        ));
+        let next = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{name}: {}", next.body);
+        let active = owner
+            .post(
+                "/v1/workflows/active",
+                json!({"device_id": "dev-1", "thread_id": format!("active-{name}")}),
+            )
+            .await;
+        assert_eq!(active.status, StatusCode::OK, "{name}: {}", active.body);
+        let raw = String::from_utf8_lossy(&active.raw).into_owned();
+        assert!(raw.contains(want), "{name}: {raw}");
+    }
+}
+
 /// An `orchestrator` that is not a JSON boolean is a malformed cell answer:
 /// `502 CELL.UPSTREAM_ERROR`, as any other.
 #[tokio::test]
@@ -19102,6 +19241,7 @@ fn wait_next_until(t: &Topology, expires_at_ms: u64) {
             id: "go".into(),
             label: "Go on".into(),
             orchestrator: false,
+            approves: false,
         }],
         action_key: None,
         assumed: None,

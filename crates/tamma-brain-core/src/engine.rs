@@ -2743,6 +2743,18 @@ fn option(id: &str, label: &str) -> WaitOption {
         id: id.into(),
         label: label.into(),
         orchestrator: false,
+        approves: false,
+    }
+}
+
+/// The option that says yes to what the wait asks: the action of an action
+/// approval, or a change whose review gave no verdict. Every other option of
+/// Lite's (another attempt, another round, an answer, a fallback, a refusal)
+/// is not an approval, and a client reads a missing `approves` as that.
+fn approval(id: &str, label: &str) -> WaitOption {
+    WaitOption {
+        approves: true,
+        ..option(id, label)
     }
 }
 
@@ -2822,7 +2834,7 @@ fn human_wait_prompt(
                 action_key.unwrap_or("delivery")
             ),
             vec![
-                option("approve", "Approve and run it"),
+                approval("approve", "Approve and run it"),
                 option("deny", "Deny (use the fallback)"),
                 option("abort", "Cancel request"),
             ],
@@ -2831,7 +2843,7 @@ fn human_wait_prompt(
             HumanWaitKind::Escalation,
             format!("Stage '{stage_id}' did not report review approval. Choose how to proceed."),
             vec![
-                option("approve", "Approve and continue"),
+                approval("approve", "Approve and continue"),
                 option("request_changes", "Request changes"),
                 option("retry", "Re-run review"),
                 option("abort", "Cancel request"),
