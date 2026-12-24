@@ -19025,6 +19025,11 @@ async fn a_routed_cell_ending_with_no_record_stays_instance_finished() {
 
 /// Puts the next step of a run at a wait for a person (`wait-1`, at `plan`).
 fn wait_next(t: &Topology) {
+    wait_next_until(t, 0);
+}
+
+/// [`wait_next`] with a deadline; `0` is none.
+fn wait_next_until(t: &Topology, expires_at_ms: u64) {
     use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
         assumptions: None,
@@ -19041,7 +19046,7 @@ fn wait_next(t: &Topology) {
         action_key: None,
         assumed: None,
         assumption_reason: None,
-        expires_at_ms: Some(0),
+        expires_at_ms: Some(expires_at_ms),
         questions: None,
         binds: None,
         question_fill: None,

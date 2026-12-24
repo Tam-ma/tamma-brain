@@ -66,7 +66,7 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   cell's fixed codes (such as `store_unreachable`, `store_not_checked_yet`, `not_in_store`
   or `no_valid_version`). Retry it like any other `503`. Use `reason` only to say or log
   why; it is left out when the cell gives none or one the gateway does not know, and new
-  values may come. The `409` never has it.
+  values may come. The `409` of a start never has it.
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.
@@ -280,12 +280,22 @@ Full Brain only (Desktop pool).
   When the cell can read it again, the mark is gone, a `human` run has its `wait` back, and
   the run goes on with the token you kept.
   Both fields are left out for every other run. An unknown reason means the same as none.
-- **`409` with `conflict: run_unreadable`** (`code: "conflict"`) on `next-step` or `respond`,
-  for an answer and for a resume: the same trouble, met on the run itself. The run did
+  Treat a `human` run listed without a `wait` in the same way even without the mark.
+- **`409` with `conflict: run_unreadable`** (`code: "conflict"`) on `next-step`, on `respond`,
+  for an answer and for a resume, and on `orc/decide`: the same trouble, met on the run itself.
+  Its `reason` is one of the two above, or left out; use it only to say or log why. The run did
   **not** end and keeps its token, and the receipt or answer was not taken. Keep it, and
   send the same request again later, when the person asks or once the run is listed without
   the mark. There is no `retry_after_ms`: don't retry in a loop. Show the run as above, and
   never start it again by yourself.
+- **Two exact messages, and they are contract.** `conflict: run_unreadable` and
+  `conflict: needs_newer_cell` (after a rollback of the cells), both `409` with
+  `code: "conflict"`. Match the whole `message`: Tamma Desktop does from 0.1.72, and the gateway
+  won't change either string. The run has **not** ended in either case, so keep its token and
+  stop asking until the person asks again or the cells change. A `run_unreadable` run can be
+  cancelled now; a `needs_newer_cell` run only once the cells are newer (its cancel gets the
+  same `409`). A `resume_state` at an open wait is the exception: on cells too old for the run it
+  still says `run is awaiting human response; supply wait_id and choice`.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or

@@ -314,11 +314,13 @@ never leave the gateway.
   record when there is one. With none, the cell is asked, and only an ending it flags with
   `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
   wait, an unflagged ending of an older cell, a `404`, but not `run_unreadable`, which the
-  client gets as it is), and a cell that cannot be reached or
+  client gets with its `reason`), and a cell that cannot be reached or
   whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
   recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
   a wait that the cell refuses with a `409` (`run_unreadable`, or an older cell's
-  `instance_finished` or `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
+  `instance_finished` or `needs_newer_cell`) gets the record too when there is one, and so does a
+  receipt it refuses with one of these: a cell too old for a run says so before it looks whether
+  the run has ended. A resume of a step already answered, and a receipt for one,
   answer with the record too when the run has one. A run still alive at another bookmark
   means the run moved on without this resume: the gateway's own check answers `409` (a
   stale step, or "ask again with its newest token" when the cell answered with another
@@ -790,12 +792,22 @@ its gateway therefore never starts a flow for a capability whose fields the gate
 (such as `read_only_steps` before the gateway passed `read_only` on). Exact spelling counts:
 the gateway does not trim or fold case.
 
-**A run the cell cannot read (Tamma #888).** To a next-step or a respond, an answer or a
-resume, the cell answers `409 run_unreadable` when it cannot read the step or wait it stored,
-and leaves the run as it is. The client sees `conflict: run_unreadable`. The gateway stores
+**A run the cell cannot read (Tamma #888).** To a next-step, a respond (an answer or a
+resume, also after the wait's deadline) or an orc/decide, the cell answers
+`409 run_unreadable` when it cannot read the step or wait it stored, and leaves the run as it
+is. The client sees `conflict: run_unreadable`, with the cell's `reason` (`not_decodable` or
+`not_readable`) in the error's `reason`; any other reason is left out. The gateway stores
 nothing for the request, so the same one goes through once the cell can read the run, and it
 counts neither as a cell failure nor as an out-of-order request of the seat. A cancel works on
 such a run.
+
+**Two messages are contract.** Tamma Desktop, from 0.1.72, matches `conflict: run_unreadable`
+and `conflict: needs_newer_cell` exactly, under `code: "conflict"`, and stops asking. They get no
+public code of their own, since an installed Desktop cannot read one it does not know. Both say
+that this cell leaves the run as it is, not that it ended: a run that is `run_unreadable` can be
+cancelled now, one that is `needs_newer_cell` only once the cells are newer. (A cell too old for a
+run says so of one that has ended too; the gateway then answers with the recorded ending, if it
+has one.) A test in `tamma-brain-core`'s `error.rs` pins both bodies.
 
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
@@ -805,9 +817,10 @@ cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_child
 `run_unreadable`, `stage_mismatch`, `stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
 `instance_finished` as the public codes of the same name, every other as `conflict` with the
 message `conflict: <code>`, as the cell's `400` codes do. Any other `409`, or one without a
-code, stays the generic `conflict: workflow cell rejected the step`. A cancel still reads any
-cell conflict, `WORKFLOW.NOT_AVAILABLE` included, as the run having finished
-(`instance_finished`).
+code, stays the generic `conflict: workflow cell rejected the step`. A cancel reads none of them
+but `instance_finished` as the run having finished: after any other, `WORKFLOW.NOT_AVAILABLE`
+included, the run is still open, and the client gets that `409`, or the run's recorded ending if
+it has one.
 
 Every client body the gateways parse is refused with `400 duplicate_key` if it names an
 object key twice, at any depth, `nesting_too_deep` past 64 arrays and objects, and

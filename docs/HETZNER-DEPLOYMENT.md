@@ -129,6 +129,8 @@ The gateway side is already deployed: it passes on `assumptions` and `history_in
 - a run that had an event on the engine 20 cells has a new list, which starts with `run.history_incomplete`; the `bb8d481` cells read it and carry the run on;
 - a flow that needs an engine newer than 16 has no version on those cells. A run of one is refused with `409` (`conflict: needs_newer_cell`) and left as it is, for the newer cells to carry on, and a new run of one is refused in the same way.
 
+Don't roll the cells back below the running engine until clients stop on `conflict: run_unreadable` and `conflict: needs_newer_cell` (Desktop 0.1.72 or later). Older Desktops show such a run as stalled and send the same request again at every start, resume or retry.
+
 Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
 
 Before rolling back below engine 21, finish or cancel every run that is at a step the old engine does not know. These are the steps with a `forge_action` or a `git_action` `git.branch.delete.local` (engine 21), and from engine 22 also `verify_refusal`, which can occur in `desktop-coding`.

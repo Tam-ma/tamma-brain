@@ -332,17 +332,11 @@ fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError
 
 /// Whether a refused receipt or answer counts as [`Signal::OutOfOrder`]: a
 /// stale step or a conflict, but not a run the cell cannot read or is too old
-/// for (also [`CoreError::WaitNeedsNewerCell`]). That is the cell's trouble,
-/// and never a reason to block the seat.
+/// for ([`CoreError::RunUnreadable`], [`CoreError::NeedsNewerCell`],
+/// [`CoreError::WaitNeedsNewerCell`]). That is the cell's trouble, and never
+/// a reason to block the seat.
 fn is_out_of_order(e: &CoreError) -> bool {
-    use tamma_brain_protocol::{CELL_CONFLICT_NEEDS_NEWER_CELL, CELL_CONFLICT_RUN_UNREADABLE};
-    match e {
-        CoreError::Conflict(code) => !matches!(
-            *code,
-            CELL_CONFLICT_RUN_UNREADABLE | CELL_CONFLICT_NEEDS_NEWER_CELL
-        ),
-        e => matches!(e, CoreError::StaleStep),
-    }
+    matches!(e, CoreError::StaleStep | CoreError::Conflict(_))
 }
 
 async fn register_device(

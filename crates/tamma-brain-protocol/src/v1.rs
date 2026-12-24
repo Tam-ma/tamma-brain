@@ -2314,7 +2314,9 @@ pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
 pub const CELL_CONFLICT_NEEDS_NEWER_CELL: &str = "needs_newer_cell";
 /// Tamma #888: the cell cannot read the step or wait it stored for the run
 /// ([`ActiveRun::decision_unreadable`]) and leaves the run as it is. The run
-/// did not end, and the same request may pass later.
+/// did not end, and the same request may pass later. The answer to a
+/// next-step, a respond or an orc/decide, never to a cancel; its `reason` is
+/// an [`UnreadableReason`].
 pub const CELL_CONFLICT_RUN_UNREADABLE: &str = "run_unreadable";
 
 /// Reasons a stage that runs a flow per target fails with before it starts
@@ -3290,6 +3292,16 @@ pub enum UnreadableReason {
     NotDecodable,
     /// Reading it failed in another way.
     NotReadable,
+}
+
+impl UnreadableReason {
+    /// As it is on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnreadableReason::NotDecodable => "not_decodable",
+            UnreadableReason::NotReadable => "not_readable",
+        }
+    }
 }
 
 /// A value this version does not know, in any shape, is left out: it must
@@ -4493,7 +4505,9 @@ pub struct BrainError {
     /// (the cell's `subflow_unavailable`, Tamma engine 21): why the cell
     /// cannot run it (`store_unreachable`, `cell_error`, ...). Left out when
     /// the cell gave no reason this gateway knows. For diagnosis only: the
-    /// client retries whatever it says.
+    /// client retries whatever it says. Also set with `409 conflict:
+    /// run_unreadable` (Tamma #888): why the cell cannot read the run, an
+    /// [`UnreadableReason`]; left out in the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

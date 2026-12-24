@@ -52,13 +52,14 @@ answer=$'^[ \t\r]*([0-9]{1,9})[ \t\r]*[|][ \t\r]*([0-9]{1,9})[ \t\r]*$'
 SQL='select count(*) filter (where "SubStatus" = '\''Suspended'\''), count(*) filter (where "SubStatus" <> '\''Suspended'\'') from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null;'
 
 # newer_sql <engine>: the open runs that need a newer one, and those whose
-# state is missing or is not a JSON object. PostgreSQL reads no \u0000 out of
+# state, or the properties in it, is not a JSON object, or whose state is
+# missing (a state with no properties at all needs engine 1). PostgreSQL reads no \u0000 out of
 # JSON, so it is taken out first, after each escaped backslash (which may stand
 # before the text u0000); neither is in what is read here. A state that is still
 # not JSON fails the question.
 newer_sql() {
   # shellcheck disable=SC1003 # the SQL has backslashes in quotes, and escapes no quote
-  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'') from (select json_typeof(state) as kind, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
+  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'' or props <> '\''object'\'') from (select json_typeof(state) as kind, json_typeof(state -> '\''properties'\'') as props, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 
 # The engine of each published tamma-elsa image (BrainEngine.ApiVersion at its
@@ -105,7 +106,7 @@ for pool in "$@"; do
       engine="$(image_engine "$pool")"
       if [ -n "$engine" ]; then
         out="$(ask "$pool" "$(newer_sql "$engine")")" || out=""
-        # The second number: runs whose state is missing. Any makes it unknown.
+        # The second number: runs that cannot be read. Any makes it unknown.
         if [[ "$out" =~ $answer ]] && [ "${BASH_REMATCH[2]}" -eq 0 ]; then newer="${BASH_REMATCH[1]}"; fi
       fi
     fi

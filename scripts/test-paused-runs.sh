@@ -129,7 +129,7 @@ image=ghcr.io/tam-ma/tamma-elsa
 live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481\n"
 # newer_sql <engine>
 newer_sql() {
-  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'') from (select json_typeof(state) as kind, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
+  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'' or props <> '\''object'\'') from (select json_typeof(state) as kind, json_typeof(state -> '\''properties'\'') as props, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 newer "engine 16" '2|0\n' 2 "$live"
 [ "$(cat "$stub/stdin-newer")" = "$(newer_sql 16)" ] || fail "engine SQL sent: $(cat "$stub/stdin-newer")"
@@ -294,7 +294,8 @@ STUB
     real "a run with data $1" sha-bb8d481 "$2"
   }
   # One run that cannot be read: that count is unknown, the others stay.
-  for data in "'not json'" "null" "'null'" "'[]'" "'5'" "'\"x\"'"; do real_data "$data" unknown; done
+  for data in "'not json'" "null" "'null'" "'[]'" "'5'" "'\"x\"'" \
+    "'{\"properties\":null}'" "'{\"properties\":[]}'" "'{\"properties\":\"x\"}'" "'{\"properties\":5}'"; do real_data "$data" unknown; done
   # As the cell reads it: a run without an engine needs engine 1.
   real_data "'{}'" 2
   # Backslashes in a run's texts: a \u0000 typed as text, a real one, one
