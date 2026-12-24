@@ -24,9 +24,10 @@
 #
 # A run is a root workflow instance: sub-flows and fan-out children are
 # instances under it, and a run that waits for them is counted once. The
-# table is Elsa 3.5.3's "Elsa"."WorkflowInstances", the same in sha-65fa001 and
-# sha-dff2ab5 (both on Elsa 3.5.3 with no migration of their own): "Status" and
-# "SubStatus" are the WorkflowStatus / WorkflowSubStatus enums stored as text.
+# table is Elsa 3.5.3's "Elsa"."WorkflowInstances", the same in every image
+# listed below (all on Elsa 3.5.3, none with a migration of its own for it):
+# "Status" and "SubStatus" are the WorkflowStatus / WorkflowSubStatus enums
+# stored as text.
 #
 # "Data" is the run's state as JSON text, not compressed (Elsa's default). The
 # cell stores the engine a run needs in its properties, on a root run the
@@ -50,11 +51,14 @@ answer=$'^[ \t\r]*([0-9]{1,9})[ \t\r]*[|][ \t\r]*([0-9]{1,9})[ \t\r]*$'
 
 SQL='select count(*) filter (where "SubStatus" = '\''Suspended'\''), count(*) filter (where "SubStatus" <> '\''Suspended'\'') from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null;'
 
-# newer_sql <engine>: the open runs that need a newer one, and those with no
-# state. PostgreSQL reads no \u0000 out of JSON, so it is taken out first; a
-# state that is still not JSON fails the question.
+# newer_sql <engine>: the open runs that need a newer one, and those whose
+# state is missing or is not a JSON object. PostgreSQL reads no \u0000 out of
+# JSON, so it is taken out first, after each escaped backslash (which may stand
+# before the text u0000); neither is in what is read here. A state that is still
+# not JSON fails the question.
 newer_sql() {
-  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where "Data" is null) from (select "Data", replace("Data", '\''\u0000'\'', '\'' '\'')::json -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) open_runs;'
+  # shellcheck disable=SC1003 # the SQL has backslashes in quotes, and escapes no quote
+  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'') from (select json_typeof(state) as kind, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 
 # The engine of each published tamma-elsa image (BrainEngine.ApiVersion at its

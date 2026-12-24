@@ -55,6 +55,18 @@ fn an_unknown_reason_is_left_out_and_the_mark_stays() {
     }
 }
 
+/// A mark in another shape is read as left out: the run stays listed.
+#[test]
+fn a_mark_of_another_shape_never_loses_the_run() {
+    for mark in [json!("true"), json!(1), json!({}), json!([]), json!(null)] {
+        let mut v = unreadable("step", json!("not_decodable"));
+        v["decision_unreadable"] = mark.clone();
+        let run: InternalActiveRun =
+            serde_json::from_value(v).unwrap_or_else(|e| panic!("{mark}: {e}"));
+        assert_eq!(run.decision_unreadable, None, "{mark}");
+    }
+}
+
 #[test]
 fn a_readable_run_has_neither_field() {
     let v = entry("step");

@@ -16252,36 +16252,54 @@ async fn the_cells_conflict_codes_reach_the_client() {
     }
 }
 
-/// A cancel reads a cell conflict as the run having finished meanwhile
-/// (`instance_finished`): `WORKFLOW.NOT_AVAILABLE` too, and the cell's
-/// other codes, but `needs_newer_cell`
-/// (`a_cancel_the_cell_is_too_old_for_leaves_the_run_open`).
+/// Only the cell's `instance_finished` tells a cancel that the run has
+/// ended. After any other conflict, known or not, the run is still open: the
+/// client gets that conflict, and the same cancel ends the run later.
 #[tokio::test]
-async fn a_cancel_reads_every_cell_conflict_as_finished() {
+async fn a_cancel_the_cell_refuses_leaves_the_run_open() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
-    for (n, code) in [
-        "WORKFLOW.NOT_AVAILABLE",
-        "stale_bookmark",
-        "sample_future_conflict",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let refusals = [
+        (
+            "WORKFLOW.NOT_AVAILABLE",
+            json!({"code": "WORKFLOW.NOT_AVAILABLE",
+                   "message": "This workflow is not available right now."}),
+        ),
+        (
+            "instance_state_not_ready",
+            json!({"code": "conflict", "message": "conflict: instance_state_not_ready"}),
+        ),
+        (
+            "stale_bookmark",
+            json!({"code": "conflict", "message": "conflict: stale_bookmark"}),
+        ),
+        (
+            "sample_future_conflict",
+            json!({"code": "conflict", "message": "conflict: workflow cell rejected the step"}),
+        ),
+    ];
+    for (n, (code, body)) in refusals.into_iter().enumerate() {
         let owner =
             t.h.client_on("tenant-cx", &format!("seat-cx-{n}"), CellPool::Desktop)
                 .await;
         let start = owner.start_v2("single-issue-cycle").await;
         assert_eq!(start.status, StatusCode::OK, "{}", start.body);
         t.desktop[0].fail_next_with_error(409, code);
-        let r = owner
-            .post(
-                "/v1/workflows/cancel",
-                json!({"run_token": start.body["run_token"]}),
-            )
-            .await;
+        let r = cancel(&owner, &start.body["run_token"]).await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{code}: {}", r.body);
-        assert_eq!(r.body["code"], "instance_finished", "{code}: {}", r.body);
+        assert_eq!(r.body, body, "{code}");
+        let r = cancel(&owner, &start.body["run_token"]).await;
+        assert_eq!(r.status, StatusCode::OK, "{code}: {}", r.body);
+        assert_eq!(r.body["decision"]["body"]["code"], "cancelled", "{code}");
     }
+
+    let owner =
+        t.h.client_on("tenant-cx", "seat-cx-f", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    t.desktop[0].fail_next_with_error(409, "instance_finished");
+    let r = cancel(&owner, &start.body["run_token"]).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.body["code"], "instance_finished", "{}", r.body);
 }
 
 /// Two cancels of a child the cell ended on its own, with tokens of
@@ -17247,15 +17265,19 @@ async fn an_active_run_the_cell_cannot_read_is_listed_with_its_mark() {
     let mut unmarked = active_entry(&id(), "unmarked", 1);
     unmarked["decision_unreadable"] = json!(false);
     unmarked["decision_unreadable_reason"] = json!("not_readable");
+    // A mark of another shape is no mark, and never loses the run.
+    let mut odd = active_entry(&id(), "odd", 1);
+    odd["decision_unreadable"] = json!("true");
+    odd["decision_unreadable_reason"] = json!("not_readable");
     t.desktop[0].fail_next_with_body(
         200,
         json!({"protocol_version": "v2",
-               "runs": [step, human, unknown, parent, good, unmarked]}),
+               "runs": [step, human, unknown, parent, good, unmarked, odd]}),
     );
     let r = owner.post("/v1/workflows/active", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let runs = r.body["runs"].as_array().expect("runs");
-    assert_eq!(runs.len(), 6, "{}", r.body);
+    assert_eq!(runs.len(), 7, "{}", r.body);
     let children = runs[3]["children"].as_array().expect("children");
     assert_eq!(children.len(), 2, "{}", r.body);
     let mark = |v: &Value| {
@@ -17283,6 +17305,7 @@ async fn an_active_run_the_cell_cannot_read_is_listed_with_its_mark() {
             want("parent", "children", false, None),
             want("good", "step", false, None),
             want("unmarked", "step", false, None),
+            want("odd", "step", false, None),
             want("child", "step", true, Some("not_decodable")),
             want("good-child", "step", false, None),
         ]

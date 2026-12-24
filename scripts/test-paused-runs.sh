@@ -129,7 +129,7 @@ image=ghcr.io/tam-ma/tamma-elsa
 live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481\n"
 # newer_sql <engine>
 newer_sql() {
-  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where "Data" is null) from (select "Data", replace("Data", '\''\u0000'\'', '\'' '\'')::json -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) open_runs;'
+  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where kind is distinct from '\''object'\'') from (select json_typeof(state) as kind, state -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from (select replace(replace("Data", '\''\\'\'', '\''//'\''), '\''\u0000'\'', '\'' '\'')::json as state from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) states) open_runs;'
 }
 newer "engine 16" '2|0\n' 2 "$live"
 [ "$(cat "$stub/stdin-newer")" = "$(newer_sql 16)" ] || fail "engine SQL sent: $(cat "$stub/stdin-newer")"
@@ -138,7 +138,7 @@ newer "none" ' 0 | 0 \r\n' 0 "$live"
 newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_SERVER_IMAGE=$image:sha-b1bd00b\n"
 [ "$(cat "$stub/stdin-newer")" = "$(newer_sql 22)" ] || fail "the shared image was not used"
 newer "a full commit in the tag" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481e5946790b64e170b0e479a75145fe9fc2\n"
-newer "a run without data" '1|1\n' unknown "$live"
+newer "a run whose state is not one" '1|1\n' unknown "$live"
 newer "a run that is not JSON" 'ERROR:  invalid input syntax for type json\n' unknown "$live"
 newer "the question fails" fail unknown "$live"
 newer "the question times out" hang unknown "$live"
@@ -287,11 +287,20 @@ STUB
   real "engine 16" sha-bb8d481 2
   real "engine 20" sha-f7aced7 1
   real "engine 22" sha-b1bd00b 0
+  # real_data <data, an SQL value> <expected engine count>: r4 with that state.
+  real_data() {
+    "$real_docker" exec "$name" psql -X -q -v ON_ERROR_STOP=1 -U elsa -d elsa \
+      -c "update \"Elsa\".\"WorkflowInstances\" set \"Data\" = $1 where \"Id\" = 'r4'" || fail "cannot set $1"
+    real "a run with data $1" sha-bb8d481 "$2"
+  }
   # One run that cannot be read: that count is unknown, the others stay.
-  for data in "'not json'" "null"; do
-    "$real_docker" exec "$name" psql -X -q -U elsa -d elsa \
-      -c "update \"Elsa\".\"WorkflowInstances\" set \"Data\" = $data where \"Id\" = 'r4'"
-    real "a run with data $data" sha-bb8d481 unknown
+  for data in "'not json'" "null" "'null'" "'[]'" "'5'" "'\"x\"'"; do real_data "$data" unknown; done
+  # As the cell reads it: a run without an engine needs engine 1.
+  real_data "'{}'" 2
+  # Backslashes in a run's texts: a \u0000 typed as text, a real one, one
+  # after a backslash, and a text that looks like the property.
+  for text in 'a \\u0000 b' '\u0000\u0000' '\\\u0000' '\\\",\"Tamma:BrainCell:RequiresEngine\":\"1'; do
+    real_data "'{\"properties\":{\"other\":\"$text\",\"Tamma:BrainCell:RequiresEngine\":\"22\"}}'" 3
   done
   # Read-only: a write in the same session settings is refused.
   if "$real_docker" exec -e PGOPTIONS='-c default_transaction_read_only=on' "$name" \

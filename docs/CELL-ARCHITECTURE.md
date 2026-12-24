@@ -994,8 +994,9 @@ parse, is the plain `503`). A mapped start is logged as "elsa cell has no versio
 flow"; every other `503` keeps "elsa cell unavailable", with the reason. A mapped start
 is not counted as a cell failure (`tamma_brain_cell_failures_total`). A flow that needs a newer engine is the
 cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`.
-A cancel gives it too, unless the run has a recorded ending (then that is the answer); every
-other cell `409` to a cancel is `409 instance_finished`.
+A cancel gives it too, unless the run has a recorded ending (then that is the answer), and
+so with any other cell `409`: the run is still open. Only the cell's own `instance_finished`
+is `409 instance_finished`.
 
 ## Gateway HTTP client
 

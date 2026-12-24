@@ -3292,13 +3292,15 @@ pub enum UnreadableReason {
     NotReadable,
 }
 
-/// A reason this version does not know, in any shape, is left out: it must
+/// A value this version does not know, in any shape, is left out: it must
 /// never lose the run it stands on.
-fn known_unreadable_reason<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<UnreadableReason>, D::Error> {
-    let reason = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(reason).ok())
+fn known_or_none<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -3316,13 +3318,17 @@ pub struct ActiveRun {
     /// Tamma #888: the cell cannot read the step or wait this run is at, so
     /// a `human` run has no `wait` here. Only ever `true`; left out for a
     /// run the cell can read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub decision_unreadable: Option<bool>,
     /// Why, only with `decision_unreadable`; left out when this gateway
     /// does not know the cell's reason.
     #[serde(
         default,
-        deserialize_with = "known_unreadable_reason",
+        deserialize_with = "known_or_none",
         skip_serializing_if = "Option::is_none"
     )]
     pub decision_unreadable_reason: Option<UnreadableReason>,
@@ -4393,12 +4399,16 @@ pub mod internal {
         pub decision: Option<InternalCellDecision>,
         /// Tamma #888: `true` when the cell cannot read what it stored for
         /// the run's step or wait; `decision` is then left out.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "super::known_or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub decision_unreadable: Option<bool>,
         /// Why; a reason this gateway does not know is read as left out.
         #[serde(
             default,
-            deserialize_with = "super::known_unreadable_reason",
+            deserialize_with = "super::known_or_none",
             skip_serializing_if = "Option::is_none"
         )]
         pub decision_unreadable_reason: Option<super::UnreadableReason>,
