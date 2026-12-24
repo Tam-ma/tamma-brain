@@ -172,9 +172,18 @@ struct Inner {
     /// instance answers as the bridge does: its ending when that is one
     /// the bridge replays, else `409 instance_finished`.
     bridge_conflicts: std::sync::atomic::AtomicBool,
+    /// Tamma engine 21 (#856): a respond to a finished instance answers as
+    /// the bridge then does, and an ending the cell made says
+    /// `ended_by_cell` (see [`MockCell::engine_21_endings`]).
+    engine_21_endings: std::sync::atomic::AtomicBool,
+    /// The instances the cell ended itself (a cancel, a timer, the sweep).
+    ended_by_cell: Mutex<std::collections::HashSet<String>>,
     /// The next `respond` is answered at once and its reply held back this
     /// long (milliseconds): a reply still on its way while others go on.
     respond_reply_delay_ms: AtomicU64,
+    /// The next resume (`true`) or answer (`false`) is done at once, and
+    /// its reply held back until the test opens the gate.
+    respond_gate: Mutex<Option<(bool, RespondGate)>>,
     /// Requests still to hold at the rendezvous, and the barrier they meet
     /// at: each waits there until all have arrived, so they provably run
     /// at the same time.
@@ -193,6 +202,29 @@ struct Inner {
     catalog_text: Mutex<Option<(u16, String)>>,
     /// Per tenant, before `catalog_reply`.
     catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
+}
+
+/// A reply the stand-in cell holds back until the test says so: the
+/// request it holds is known to be done in the cell, whatever the machine's
+/// speed.
+#[derive(Clone, Default)]
+pub struct RespondGate {
+    held: Arc<tokio::sync::Notify>,
+    opened: Arc<tokio::sync::Notify>,
+}
+
+impl RespondGate {
+    /// Waits until the cell has done the request and holds its reply.
+    pub async fn held(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.held.notified())
+            .await
+            .expect("the request never reached the cell");
+    }
+
+    /// Lets the reply go.
+    pub fn open(&self) {
+        self.opened.notify_one();
+    }
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -266,7 +298,10 @@ impl MockCell {
             delay_ms: AtomicU64::new(0),
             replay_endings: std::sync::atomic::AtomicBool::new(false),
             bridge_conflicts: std::sync::atomic::AtomicBool::new(false),
+            engine_21_endings: std::sync::atomic::AtomicBool::new(false),
+            ended_by_cell: Mutex::new(std::collections::HashSet::new()),
             respond_reply_delay_ms: AtomicU64::new(0),
+            respond_gate: Mutex::new(None),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
@@ -458,11 +493,27 @@ impl MockCell {
     /// parked-run sweep, as the cell ends a run).
     pub fn end_roots_with(&self, decision: InternalCellDecision) {
         let mut m = self.inner.instances.lock().expect("lock");
-        for i in m.values_mut().filter(|i| i.parent.is_none() && !i.finished) {
+        let mut by_cell = self.inner.ended_by_cell.lock().expect("lock");
+        for (id, i) in m
+            .iter_mut()
+            .filter(|(_, i)| i.parent.is_none() && !i.finished)
+        {
             i.finished = true;
             i.pending_wait = None;
             i.outcome = Some(decision.clone());
+            by_cell.insert(id.clone());
         }
+    }
+
+    /// As a Tamma engine 21 bridge (#856): a respond to a finished
+    /// instance answers with its ending, with `ended_by_cell: true` when
+    /// the cell ended it itself (a cancel, [`MockCell::end_roots_with`],
+    /// [`MockCell::end_children_with`]). A resume always gets it; an answer
+    /// only one the cell ended (else `409 instance_finished`, as a
+    /// next-step always is, with [`MockCell::bridge_conflicts`]). A cancel
+    /// says it on the ending it makes or repeats.
+    pub fn engine_21_endings(&self, on: bool) {
+        self.inner.engine_21_endings.store(on, Ordering::Relaxed);
     }
 
     /// The next `respond` is done at once, and its reply reaches the
@@ -472,6 +523,23 @@ impl MockCell {
         self.inner
             .respond_reply_delay_ms
             .store(ms, Ordering::Relaxed);
+    }
+
+    /// The next resume is done at once, and its reply reaches the gateway
+    /// only once the gate is opened. Answers pass it by.
+    pub fn hold_next_resume_reply(&self) -> RespondGate {
+        self.hold_reply(true)
+    }
+
+    /// The same for the next answer to a wait; resumes pass it by.
+    pub fn hold_next_answer_reply(&self) -> RespondGate {
+        self.hold_reply(false)
+    }
+
+    fn hold_reply(&self, resume: bool) -> RespondGate {
+        let gate = RespondGate::default();
+        *self.inner.respond_gate.lock().expect("lock") = Some((resume, gate.clone()));
+        gate
     }
 
     /// The next `n` requests wait inside the cell until all `n` have
@@ -486,10 +554,15 @@ impl MockCell {
     /// wait timer or the parked-run sweep, as the cell ends a run).
     pub fn end_children_with(&self, decision: InternalCellDecision) {
         let mut m = self.inner.instances.lock().expect("lock");
-        for i in m.values_mut().filter(|i| i.parent.is_some() && !i.finished) {
+        let mut by_cell = self.inner.ended_by_cell.lock().expect("lock");
+        for (id, i) in m
+            .iter_mut()
+            .filter(|(_, i)| i.parent.is_some() && !i.finished)
+        {
             i.finished = true;
             i.pending_wait = None;
             i.outcome = Some(decision.clone());
+            by_cell.insert(id.clone());
         }
     }
 
@@ -835,7 +908,22 @@ fn directive(
         pack_version: "tamma-elsa@46".into(),
         decision,
         delivers_changes: None,
+        ended_by_cell: None,
     }
+}
+
+/// An ending as an engine 21 cell answers it: `ended_by_cell: true` when
+/// the cell ended the instance itself.
+fn ending(
+    id: String,
+    bookmark: String,
+    decision: InternalCellDecision,
+    by_cell: bool,
+    run_context: Option<RunContext>,
+) -> Response {
+    let mut d = directive(id, bookmark, decision, run_context);
+    d.ended_by_cell = by_cell.then_some(true);
+    Json(d).into_response()
 }
 
 async fn start(
@@ -1804,7 +1892,19 @@ async fn respond_wait(
     tenant: Extension<VerifiedTenant>,
     req: Json<InternalCellRespondRequest>,
 ) -> Response {
+    let resume = req.resume_state.is_some();
     let reply = respond_now(State(inner.clone()), tenant, req).await;
+    let gate = {
+        let mut g = inner.respond_gate.lock().expect("lock");
+        match &*g {
+            Some((of_resume, _)) if *of_resume == resume => g.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, gate)) = gate {
+        gate.held.notify_one();
+        gate.opened.notified().await;
+    }
     let delay = inner.respond_reply_delay_ms.swap(0, Ordering::Relaxed);
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -1836,6 +1936,19 @@ async fn respond_now(
         )
             .into_response();
     };
+    if inst.finished && inner.engine_21_endings.load(Ordering::Relaxed) {
+        let by_cell = inner
+            .ended_by_cell
+            .lock()
+            .expect("lock")
+            .contains(&req.elsa_instance_id);
+        return match inst.outcome.clone() {
+            Some(ended) if by_cell || req.resume_state.is_some() => {
+                ending(req.elsa_instance_id, inst.bookmark, ended, by_cell, None)
+            }
+            _ => bridge_conflict("instance_finished"),
+        };
+    }
     // The bridge replays a replayable ending to any respond (a resume or a
     // late answer to a wait), whatever its bookmark: the instance has
     // finished.
@@ -1866,7 +1979,7 @@ async fn respond_now(
     let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
     if let Some(rs) = req.resume_state {
         if inst.pending_wait.is_some() {
-            return StatusCode::CONFLICT.into_response();
+            return bridge_conflict("not_resumable");
         }
         if req.expired {
             let bm = advance_bookmark(&inner, &req.elsa_instance_id, "done");
@@ -2025,13 +2138,26 @@ async fn respond_now(
 }
 
 /// The decision a test set with [`MockCell::respond_with`], if any. A
-/// wait becomes the instance's pending wait, as at `next-step`.
+/// wait becomes the instance's pending wait, as at `next-step`, and an
+/// ending finishes it: one an answer made, not the cell's own.
 fn take_respond_reply(inner: &Inner, id: &str) -> Option<InternalCellDecision> {
     let d = inner.respond_reply.lock().expect("lock").take()?;
     if let InternalCellDecision::AwaitHuman(ref w) = d {
         if let Some(i) = inner.instances.lock().expect("lock").get_mut(id) {
             i.pending_wait = Some(w.wait_id.clone());
             i.last_wait = Some(w.clone());
+        }
+    }
+    if matches!(
+        d,
+        InternalCellDecision::Escalate(_)
+            | InternalCellDecision::Halt(_)
+            | InternalCellDecision::Complete(_)
+            | InternalCellDecision::NotDelivered(_)
+    ) {
+        if let Some(i) = inner.instances.lock().expect("lock").get_mut(id) {
+            i.finished = true;
+            i.outcome = Some(d.clone());
         }
     }
     Some(d)
@@ -2183,6 +2309,7 @@ async fn cancel(
                     pack_version: "tamma-elsa@46".into(),
                     decision: d,
                     delivers_changes: None,
+                    ended_by_cell: None,
                 })
                 .expect("json");
                 v["decision"]["body"] = body;
@@ -2204,7 +2331,18 @@ async fn cancel(
         }
         return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
     }
+    let engine_21 = inner.engine_21_endings.load(Ordering::Relaxed);
     if i.finished {
+        if engine_21 {
+            let by_cell = inner
+                .ended_by_cell
+                .lock()
+                .expect("lock")
+                .contains(&req.elsa_instance_id);
+            if let Some(d) = i.outcome.clone() {
+                return ending(req.elsa_instance_id.clone(), bookmark, d, by_cell, ctx);
+            }
+        }
         return match i.outcome.clone() {
             Some(d) => respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx),
             None => StatusCode::CONFLICT.into_response(),
@@ -2219,7 +2357,11 @@ async fn cancel(
         if let Some(i) = m.get_mut(id).filter(|i| !i.finished) {
             i.finished = true;
             i.outcome = Some(halted.clone());
+            inner.ended_by_cell.lock().expect("lock").insert(id.clone());
         }
+    }
+    if engine_21 {
+        return ending(req.elsa_instance_id.clone(), bookmark, halted, true, ctx);
     }
     respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
 }

@@ -61,7 +61,12 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   refuses for a reason that may pass (its store not read yet, the store unreachable, the
   cell's own error) is `503 CELL.UNAVAILABLE`: retry after `retry_after_ms`. Later calls
   of a run (`next-step`, `respond`, `cancel`) that the cell refuses this way are always
-  `503 CELL.UNAVAILABLE`. The cell's reason is never in the answer.
+  `503 CELL.UNAVAILABLE`. The cell's reason is not in the answer, except for a flow that the
+  run's flow runs itself: from cell engine 21 that `503` may carry `reason`, one of the
+  cell's fixed codes (such as `store_unreachable`, `store_not_checked_yet`, `not_in_store`
+  or `no_valid_version`). Retry it like any other `503`. Use `reason` only to say or log
+  why; it is left out when the cell gives none or one the gateway does not know, and new
+  values may come. The `409` never has it.
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.
@@ -125,7 +130,12 @@ All are `POST` with a JSON body.
     `merge_pull_request` or `forge.pr.checks.wait` call needs `pr_delivery`; a
     `preview.teardown` call needs `preview_teardown`; a `local_flow.run` call needs the
     capability of its `params.flow`, `local_flows` for `run.worktrees.prepare`, and one with
-    another, a missing or a non-text `flow` is held back from every client) is held back.
+    another, a missing or a non-text `flow` is held back from every client; from engine 21,
+    a `git_action` `git.branch.delete.local` needs `git_branch_delete_local`, a
+    `forge_action` `forge.pr.comment` needs `forge_pr_comment` and `forge.pr.review.comment`
+    `forge_pr_review_comment`, and a `forge_action` with any other `action` is held back
+    from every client) is held back. The engine 21 call capabilities are checked on the
+    step only: the run token has no room left to keep them.
     This covers runs that kept no capability (started before the up-front check). Here the
     cell has already applied the receipt or answer: the answer is kept, and the same
     request with the capability gets the same bytes only within the replay window
@@ -172,13 +182,18 @@ All are `POST` with a JSON body.
    `next-step` answers one: `200` with the terminal `decision` (`halt` with `run_expired`,
    `wait_expired` or `cancelled`, a `complete`, an `escalate`, ...) and the run's
    `run_token` (its one proof). Any token of the run that is not at a wait gets it; a
-   wait's token gets it only when the gateway has recorded the ending, and is otherwise
-   refused with `409` ("supply wait_id and choice"): a run at a wait learns how it ended
-   through its answer, since a late answer gets the cell's replayed ending. Every request
+   wait's token gets it too when the gateway has recorded the ending, or (from cell engine
+   21) when the cell ended the run itself, such as a wait that ran out of time or a cancel
+   whose answer you lost. While the wait is open, on an older cell with no ending on record,
+   and while the cell cannot be asked, it is refused with the same `409` ("supply wait_id and
+   choice"). That `409` does not say the run is still going: a later resume asks again, and a
+   late answer to the wait gets the ending too. A resume at a wait can still get a `503` with
+   `retry_after_ms`, when the gateway's own store cannot answer: retry it. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
    A `409` with `code: "instance_finished"` and no token means the run has ended but no
-   ending is on record here (for example a flow that ended on the cell's side, such as a
-   `not_delivered` after its time ran out). Do not retry it: read the run's `events` to
+   ending is on record here (on a cell before engine 21, for example a flow that ended on
+   the cell's side, such as a `not_delivered` after its time ran out; from engine 21 the
+   cell says so and the resume gets that ending). Do not retry it: read the run's `events` to
    see how it ended. If the run is still going at a later step (another device answered
    the step), it is `409` with no token: ask again with the newest token you hold, or
    read the run's `events`.
@@ -262,17 +277,25 @@ Full Brain only (Desktop pool).
   whichever of the run's tokens you send; so does a late answer to its wait. A run that
   ended through a step's answer (`complete`, `escalate`, another `halt`) answers with that
   step's answer; until it is recorded, the cancel is `409` with
-  `code: "instance_finished"` and no token. The same `409` comes when a routed flow
-  reached an ending on the cell's side with no answer involved (`not_delivered`,
-  `undo_failed`, a timed-out wait routed to an ending with a code other than
-  `wait_expired` or `run_expired`); then nothing is on its way and repeating the cancel
-  keeps answering `409` (Tamma #856). The two look the same, so do not retry the cancel
+  `code: "instance_finished"` and no token. From cell engine 21 (Tamma #856) the cell
+  says when it ended a run itself (a cancel of the run or its parent, a wait or step that
+  ran out of time, its deadline), whatever the ending: a routed flow's `not_delivered`,
+  `undo_failed` or a timed-out wait routed to another ending then answers like a
+  `wait_expired`, with that ending and its `run_token`. The first answer that finds such
+  an ending records it; it is never replaced, so every later request gets the same bytes.
+  A late answer to a wait of a run that was cancelled gets `200` with that cancel's
+  `halt` (`cancelled`), the same bytes as the cancel. On an older cell such a routed
+  ending gives the same `409` as above, and nothing is on its way, so repeating the
+  cancel keeps answering `409`. The two look the same, so do not retry the cancel
   for long: keep the answer that ended it if you have one, else read the run's `events`
   to see how it ended. A run that ended at a wait also gets its ending, with a
   `run_token`, as the answer to that wait (send it with the wait's token), and from then
   on the cancel answers that ending too. A
   `503` with `retry_after_ms` means the gateway cannot tell yet; retry. A token that is itself terminal answers
-  `409` with `code: "instance_finished"`; treat that as done too. A cancelled child
+  `409` with `code: "instance_finished"`; treat that as done too. A cancel that answers
+  `409` with `code: "conflict"` and the message `conflict: needs_newer_cell` did **not**
+  end the run: after a rollback, the cells are too old for it. The run stays open and
+  keeps its token; cancel it again once the cells are newer, and don't retry in a loop. A cancelled child
   ends `halted`: send its returned `run_token` as the child's `completion_proof` (outcome
   `halted`) at the parent's fan-in, and the parent escalates `child_not_completed`
   instead of waiting. Cancelling a parent also halts its unfinished children. A cancel
@@ -389,6 +412,25 @@ forwards it to the cell on the start and on the catalog. The cell reads it only 
 the gateway does not keep it in the run token, and next-step and respond need not repeat it
 (sending it there does no harm).
 
+**Engine 21 calls** (Tamma #871). A `git_action` may carry `params`, as a `tracker_action`'s
+(`git.branch.delete.local`: `items`, one branch each), and `forge_action {action, params}` is
+a new call type, for `forge.pr.comment` and `forge.pr.review.comment`. Each call needs its own
+capability, declared at start (`git_branch_delete_local`, `forge_pr_comment`,
+`forge_pr_review_comment`): the cell refuses a flow with it for a client without it
+(`422 client_update_required`) and its catalog leaves it out, and the gateway holds the step
+back as above. The same keys as a `tracker_action` (a flow from before engine 21) are as they
+were.
+
+**`red_tests_edited`** (Tamma #876) is a client capability: the person can answer the
+`desktop-coding` question `red_tests_edited` in the client (`restore_red_tests`,
+`approve_red_edit`, `abort`), also about a change to the red tests that nobody explained. A
+client without it is asked `retries_exhausted` or `blocked` (`retry`, `abort`) there
+instead, and `retry` puts the red tests back. Declare it at start; the gateway forwards it as
+sent, never adds it, and does not keep it in the run token. The wait is the person's alone:
+the gateway answers anything but `answered_by: user` (a missing `answered_by` too) with `400
+approval_requires_user`, whichever cell the run is on, and the run stays at the wait. The question after `coding.red_change_repeat` (a
+`red_review` receipt, only with `review_approved: false`) needs no capability.
+
 ## Acceptance and review issues (Tamma #732, #737, #739)
 
 The gateway passes these fields between Desktop and the cell unchanged. All are optional,
@@ -399,7 +441,9 @@ so a client that sends none of them works as before.
 - **Only known capabilities reach the cell.** The Full gateway forwards, on a start and on
   the catalog, only the capabilities it knows (`KNOWN_CAPABILITIES` in
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
-  `marked_answers` (header or body), `acceptance`, `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
+  `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
+  `forge_pr_review_comment` and `red_tests_edited` (header or body), `acceptance`,
+  `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does
   not know it may drop them.

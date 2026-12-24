@@ -345,7 +345,7 @@ fn desktops_full_capability_set_fits_max_capabilities() {
 }
 
 /// The gateway forwards to a cell only the capabilities it knows: the
-/// header ones (engine 20's `marked_answers` among them), `acceptance`, `file_issue` and `full_v3`. Any other token,
+/// header ones (engine 20's `marked_answers` and engine 21's four among them), `acceptance`, `file_issue` and `full_v3`. Any other token,
 /// from the body or the header, is left out, so a newer client is treated
 /// as if it had not declared it, and a cell newer than the gateway never
 /// starts a flow whose fields the gateway would drop. Kept in the client's
@@ -371,10 +371,14 @@ fn only_known_capabilities_are_forwarded() {
         "acceptance",
         "file_issue",
         "full_v3",
+        "git_branch_delete_local",
+        "forge_pr_comment",
+        "forge_pr_review_comment",
+        "red_tests_edited",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 17);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 21);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -426,6 +430,18 @@ fn a_step_needs_the_capabilities_its_features_name() {
                 },
                 "local_flows"
             ),
+            (
+                StepFeature::GitAction("git.branch.delete.local"),
+                "git_branch_delete_local"
+            ),
+            (
+                StepFeature::ForgeAction("forge.pr.comment"),
+                "forge_pr_comment"
+            ),
+            (
+                StepFeature::ForgeAction("forge.pr.review.comment"),
+                "forge_pr_review_comment"
+            ),
         ]
     );
     let turn = ExactCall::ProviderTurn {
@@ -440,6 +456,7 @@ fn a_step_needs_the_capabilities_its_features_name() {
         action_key: "sample_action".into(),
         base_ref: None,
         allow_detached: None,
+        params: None,
     };
     let plain = StepExtras::default();
     let read_only = StepExtras {
@@ -509,6 +526,7 @@ fn engine_18_capabilities_are_negotiable_and_each_call_needs_its_own() {
         action_key: "merge_pull_request".into(),
         base_ref: None,
         allow_detached: None,
+        params: None,
     };
     let tracker = |action: &str| ExactCall::TrackerAction {
         action: action.into(),
@@ -767,6 +785,202 @@ fn marked_answers_is_negotiable_and_not_sealed() {
     check_capabilities(&body).expect("body");
     assert_eq!(
         known_capabilities(body.capabilities.as_deref()),
+        Some(vec!["marked_answers".into()])
+    );
+}
+
+/// Tamma engine 21 (#871): `git_branch_delete_local`, `forge_pr_comment`
+/// and `forge_pr_review_comment` are negotiable in the header and the body
+/// and forwarded. Each call needs its own: `git_action`
+/// `git.branch.delete.local`, `forge_action` `forge.pr.comment` and
+/// `forge.pr.review.comment`. The same keys as a `tracker_action` (an older
+/// flow's) need nothing. A `forge_action` with any other `action` is held
+/// back whatever the client declares: the gateway cannot say what it needs.
+/// None of them is kept in the run token.
+#[test]
+fn engine_21_calls_need_their_own_capabilities() {
+    use tamma_brain_protocol::{
+        check_capabilities, known_capabilities, step_capabilities, step_lacks, ExactCall,
+        StepExtras, StepLack, CAPABILITY_FORGE_PR_COMMENT, CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+        CAPABILITY_GIT_BRANCH_DELETE_LOCAL, KNOWN_CAPABILITIES, SEALED_STEP_CAPABILITIES,
+    };
+    assert_eq!(
+        CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+        "git_branch_delete_local"
+    );
+    assert_eq!(CAPABILITY_FORGE_PR_COMMENT, "forge_pr_comment");
+    assert_eq!(
+        CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+        "forge_pr_review_comment"
+    );
+    let caps = [
+        CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+        CAPABILITY_FORGE_PR_COMMENT,
+        CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    ];
+    for c in caps {
+        assert!(!SEALED_STEP_CAPABILITIES.contains(&c), "{c}");
+    }
+    let mut req = request(None);
+    merge_header_capabilities_all(
+        &mut req,
+        ["forge_pr_review_comment, git_branch_delete_local, forge_pr_comment"],
+    )
+    .expect("merge");
+    assert_eq!(
+        known_capabilities(req.capabilities.as_deref()),
+        Some(vec![
+            "git_branch_delete_local".into(),
+            "forge_pr_comment".into(),
+            "forge_pr_review_comment".into(),
+        ])
+    );
+    let body = request(Some(caps.iter().map(|c| c.to_string()).collect()));
+    check_capabilities(&body).expect("body");
+    assert_eq!(
+        known_capabilities(body.capabilities.as_deref()).map(|c| c.len()),
+        Some(3)
+    );
+
+    let items = || {
+        Some(
+            serde_json::from_value(serde_json::json!({"items": {"from": "sample.items"}}))
+                .expect("params"),
+        )
+    };
+    let delete = ExactCall::GitAction {
+        action_key: "git.branch.delete.local".into(),
+        base_ref: None,
+        allow_detached: None,
+        params: items(),
+    };
+    let forge = |action: &str| ExactCall::ForgeAction {
+        action: action.into(),
+        params: items(),
+    };
+    let tracker = |action: &str| ExactCall::TrackerAction {
+        action: action.into(),
+        params: items(),
+    };
+    let none = StepExtras::default();
+    assert_eq!(
+        step_capabilities(&none, std::slice::from_ref(&delete)),
+        vec!["git_branch_delete_local"]
+    );
+    assert_eq!(
+        step_capabilities(&none, &[forge("forge.pr.comment")]),
+        vec!["forge_pr_comment"]
+    );
+    assert_eq!(
+        step_capabilities(&none, &[forge("forge.pr.review.comment")]),
+        vec!["forge_pr_review_comment"]
+    );
+    assert_eq!(
+        step_capabilities(
+            &none,
+            &[
+                forge("forge.pr.review.comment"),
+                delete.clone(),
+                forge("forge.pr.comment")
+            ]
+        ),
+        vec![
+            "git_branch_delete_local",
+            "forge_pr_comment",
+            "forge_pr_review_comment"
+        ]
+    );
+    // The older tracker_action form of each key needs none of them.
+    for key in [
+        "git.branch.delete.local",
+        "forge.pr.comment",
+        "forge.pr.review.comment",
+    ] {
+        assert!(
+            step_capabilities(&none, &[tracker(key)]).is_empty(),
+            "{key}"
+        );
+        assert_eq!(step_lacks(&none, &[tracker(key)], Some(&[])), None, "{key}");
+    }
+    let every: Vec<String> = KNOWN_CAPABILITIES.iter().map(|c| c.to_string()).collect();
+    let only = |c: &str| vec![c.to_string()];
+    assert_eq!(
+        step_lacks(
+            &none,
+            std::slice::from_ref(&delete),
+            Some(&only("forge_pr_comment"))
+        ),
+        Some(StepLack::Capability("git_branch_delete_local"))
+    );
+    assert_eq!(
+        step_lacks(
+            &none,
+            &[forge("forge.pr.comment")],
+            Some(&only("forge_pr_review_comment"))
+        ),
+        Some(StepLack::Capability("forge_pr_comment"))
+    );
+    assert_eq!(
+        step_lacks(&none, &[forge("forge.pr.review.comment")], None),
+        Some(StepLack::Capability("forge_pr_review_comment"))
+    );
+    assert_eq!(
+        step_lacks(
+            &none,
+            &[
+                delete,
+                forge("forge.pr.comment"),
+                forge("forge.pr.review.comment")
+            ],
+            Some(&every)
+        ),
+        None
+    );
+    // A forge action the gateway does not know: held back from every client.
+    assert_eq!(
+        step_lacks(&none, &[forge("forge.sample.later")], Some(&every)),
+        Some(StepLack::UnknownCall {
+            call_type: "forge_action"
+        })
+    );
+    // Another git action key needs nothing new.
+    let plain = ExactCall::GitAction {
+        action_key: "commit".into(),
+        base_ref: None,
+        allow_detached: None,
+        params: None,
+    };
+    assert_eq!(step_lacks(&none, &[plain], Some(&[])), None);
+}
+
+/// Tamma engine 21 (#876): `red_tests_edited` is negotiable in the header
+/// and the body and forwarded as the client sent it, never added. The cell
+/// reads it at start only, so it is not kept in the run token.
+#[test]
+fn red_tests_edited_is_negotiable_and_not_sealed() {
+    use tamma_brain_protocol::{
+        check_capabilities, known_capabilities, CAPABILITY_RED_TESTS_EDITED,
+        SEALED_STEP_CAPABILITIES,
+    };
+    assert_eq!(CAPABILITY_RED_TESTS_EDITED, "red_tests_edited");
+    assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_RED_TESTS_EDITED));
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["optional_max_turns, red_tests_edited"])
+        .expect("merge");
+    assert_eq!(
+        known_capabilities(req.capabilities.as_deref()),
+        Some(vec!["optional_max_turns".into(), "red_tests_edited".into()])
+    );
+    let body = request(Some(vec!["red_tests_edited".into()]));
+    check_capabilities(&body).expect("body");
+    assert_eq!(
+        known_capabilities(body.capabilities.as_deref()),
+        Some(vec!["red_tests_edited".into()])
+    );
+    // Never added: a client without it is forwarded without it.
+    let plain = request(Some(vec!["marked_answers".into()]));
+    assert_eq!(
+        known_capabilities(plain.capabilities.as_deref()),
         Some(vec!["marked_answers".into()])
     );
 }

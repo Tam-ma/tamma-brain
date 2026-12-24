@@ -98,8 +98,8 @@ pub const MAX_TOKEN_USER_ENTRIES: usize = 8;
 /// Maximum options a sealed pending wait may carry.
 pub const MAX_PENDING_WAIT_OPTIONS: usize = 8;
 
-/// Pack engine: sealed metadata of the active human wait (`Some` iff
-/// `FLAG_AWAITING_HUMAN` is set on a pack run).
+/// Sealed metadata of the active human wait. Pack engine: `Some` iff
+/// `FLAG_AWAITING_HUMAN` is set. Elsa cell runs: see [`PendingWait::of_cell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWait {
     pub wait_id: String,
@@ -110,6 +110,25 @@ pub struct PendingWait {
     pub wait_expires_at_ms: u64,
     /// Allowed option ids.
     pub options: Vec<String>,
+}
+
+impl PendingWait {
+    /// What an Elsa cell run keeps of a wait whose answers the gateway itself
+    /// limits to the person: its id and why it was raised, so the gateway
+    /// knows at the answer what was asked. No other wait is kept.
+    /// The rest lives on the cell's bookmark and stays empty here. A gateway
+    /// from before this reads the token and may carry the wait along to a
+    /// later step, so it counts only for the wait with this id.
+    pub fn of_cell(wait_id: String, kind: HumanWaitKind, reason_code: String) -> Self {
+        Self {
+            wait_id,
+            kind,
+            reason_code,
+            action_key: None,
+            wait_expires_at_ms: 0,
+            options: Vec::new(),
+        }
+    }
 }
 
 /// Issue context carried (encrypted) in the token so any replica can compile
@@ -177,8 +196,9 @@ pub struct RunClaims {
     pub cell_id: Option<String>,
     /// Elsa instance cursor (`None` for the pack engine).
     pub cell: Option<CellCursor>,
-    /// Pack engine: active human wait (never set for Elsa cell runs, whose
-    /// waits live on the cell's bookmark).
+    /// The active human wait. Elsa cell runs keep only what
+    /// [`PendingWait::of_cell`] says, and `None` at any other wait and in
+    /// their tokens from before that.
     pub pending_wait: Option<PendingWait>,
     /// Pack engine: bounded ledger of human decisions, echoed into later briefs.
     pub user_decisions: Vec<String>,
@@ -921,6 +941,38 @@ mod tests {
         let mut bad = v2;
         bad[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&bad).is_none());
+    }
+
+    /// A cell run at a wait keeps the wait's id and reason. The bytes are
+    /// ones a gateway from before reads too, and at their largest they
+    /// leave the token far below its bound.
+    #[test]
+    fn a_cell_run_keeps_its_waits_reason() {
+        let mut c = claims(1_000);
+        c.user_decisions.clear();
+        c.optional_max_turns = true;
+        c.pending_wait = None;
+        let without = encode_claims(&c);
+        assert_eq!(without[0], PLAINTEXT_VERSION_V5);
+        assert_eq!(
+            decode_claims(&without).expect("decode").pending_wait,
+            None,
+            "a token without the field"
+        );
+        let id = |ch: &str| ch.repeat(tamma_brain_protocol::limits::MAX_ID_CHARS);
+        c.pending_wait = Some(PendingWait::of_cell(
+            id("w"),
+            HumanWaitKind::Escalation,
+            id("r"),
+        ));
+        let with = encode_claims(&c);
+        assert_eq!(with[0], PLAINTEXT_VERSION_V5);
+        assert_eq!(decode_claims(&with), Some(c.clone()));
+        let more = with.len() - without.len();
+        assert!(more <= 2 * id("w").len() + 16, "{more} bytes more");
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&c).expect("seal");
+        assert!(sealed.len() < MAX_TOKEN_CHARS / 8, "{}", sealed.len());
     }
 
     #[test]

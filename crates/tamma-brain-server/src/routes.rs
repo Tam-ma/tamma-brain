@@ -372,7 +372,9 @@ async fn register_device(
 fn cell_failure(st: &AppState, e: &CoreError) {
     if matches!(
         e,
-        CoreError::CellUnavailable { .. } | CoreError::CellUpstream(_)
+        CoreError::CellUnavailable { .. }
+            | CoreError::SubflowUnavailable { .. }
+            | CoreError::CellUpstream(_)
     ) {
         st.metrics.cell_failure();
     }
@@ -623,7 +625,8 @@ fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Respons
         if let Some(lack) = lacking {
             return Err(CoreError::StepNeedsClientUpdate(match lack {
                 tamma_brain_protocol::StepLack::Capability(c) => Some(c),
-                tamma_brain_protocol::StepLack::UnknownParam { .. } => None,
+                tamma_brain_protocol::StepLack::UnknownParam { .. }
+                | tamma_brain_protocol::StepLack::UnknownCall { .. } => None,
             })
             .into());
         }
@@ -1118,6 +1121,14 @@ async fn respond(
         );
     }
     if wait_conflict {
+        // The answer that took the wait ended the run, and a client that
+        // lost its reply asks again with the wait's token: a resume gets
+        // the run's ending, as below.
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::Conflict(
             "a different response was already submitted for this wait",

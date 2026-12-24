@@ -1875,6 +1875,37 @@ async fn real_cell_contract() {
                 .await;
             repair_turn_case(&seat).await;
         }
+        // Engine 21 (Tamma #871, #872, #874, #876): the calls that got their
+        // own type, the cell's own endings, and the question about a change
+        // to the red tests. Each on a seat of its own.
+        if engine_21_calls_found() {
+            let gateway = gateway_check(
+                "Engine 21 call check",
+                "ENGINE_21_CALLS",
+                GIT_BRANCH_DELETE_LOCAL,
+            );
+            let seat = h
+                .client_on("contract", "engine-21-call-seat", CellPool::Desktop)
+                .await;
+            engine_21_call_cases(&seat, gateway).await;
+        }
+        if ended_by_cell_found() {
+            let seat = h
+                .client_on("contract", "ended-by-cell-seat", CellPool::Desktop)
+                .await;
+            ended_by_cell_cases(&seat).await;
+        }
+        if red_tests_edited_found() {
+            let gateway = gateway_check(
+                "Red test change check",
+                "RED_TESTS_EDITED",
+                RED_TESTS_EDITED,
+            );
+            let seat = h
+                .client_on("contract", "red-edit-seat", CellPool::Desktop)
+                .await;
+            red_tests_edited_cases(&seat, gateway).await;
+        }
     } else {
         no_catalog_route_cases(&catalog_seat).await;
     }
@@ -2905,7 +2936,8 @@ const LATER_READS_FLOW: &str = "fix-and-check";
 /// A flow with more than one gate is listed once per gate; `ship-release` has
 /// its gates from its child flow `release-part`. The gates a flow's file
 /// shows by itself (file_gates) are added to these (gates_of).
-const GATES: [(&str, &str); 9] = [
+const GATES: [(&str, &str); 11] = [
+    ("answer-reviews", "data_calls"),
     ("file-issues", "data_calls"),
     ("plan", "calls_and_fill"),
     ("publish-release", "data_calls"),
@@ -2915,6 +2947,7 @@ const GATES: [(&str, &str); 9] = [
     ("spec", "seats"),
     ("spike", "stage_prompts"),
     ("split-work", "for_each_flows"),
+    ("tidy-branches", "data_calls"),
 ];
 
 /// The roots the store's files give `pool` (`"desktop"` or `"saas"`): the
@@ -2944,9 +2977,9 @@ fn store_roots_in(pool: &str) -> Vec<String> {
 /// `read_only_steps` for one that says `read_only` (engine 17),
 /// `pr_delivery` for a call of `merge_pull_request` or
 /// `forge.pr.checks.wait`, `preview_teardown` for one of `preview.teardown`
-/// (engine 18), `local_flows` for one of `local_flow.run` (engine 19), and
-/// `for_each_flows` for a stage with `for_each` and `sub_flow`. None for a
-/// coded flow.
+/// (engine 18), `local_flows` for one of `local_flow.run` (engine 19), each
+/// engine 21 call's own capability (ENGINE_21_CALLS), and `for_each_flows`
+/// for a stage with `for_each` and `sub_flow`. None for a coded flow.
 fn file_gates(id: &str) -> Vec<&'static str> {
     let Some(spec) = store_spec_of(id) else {
         return Vec::new();
@@ -2974,7 +3007,11 @@ fn file_gates(id: &str) -> Vec<&'static str> {
                 MERGE_PR_KEY | CHECKS_WAIT_KEY => add(PR_DELIVERY),
                 PREVIEW_TEARDOWN_KEY => add(PREVIEW_TEARDOWN),
                 LOCAL_FLOW_KEY => add(LOCAL_FLOWS),
-                _ => {}
+                key => {
+                    if let Some((_, _, cap)) = ENGINE_21_CALLS.iter().find(|(_, k, _)| *k == key) {
+                        add(cap);
+                    }
+                }
             }
         }
         if stage.get("for_each").is_some() && stage.get("sub_flow").is_some() {
@@ -3390,7 +3427,7 @@ async fn catalog_cases(c: &Client<'_>) {
 /// out no flow for want of one. A cell before an engine does not know its
 /// capabilities, and reads past them; so does this gateway in the header
 /// (gateway_negotiates).
-const EVERY_CAPABILITY: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, local_flows";
+const EVERY_CAPABILITY: &str = "optional_max_turns, for_each, calls_and_fill, seats, for_each_flows, stage_prompts, data_calls, release_publish, read_only_steps, pr_delivery, preview_teardown, local_flows, git_branch_delete_local, forge_pr_comment, forge_pr_review_comment";
 
 /// The client of `pool` (`"desktop"` or `"saas"`), on the same seat as `c`.
 fn on_pool<'a>(c: &Client<'a>, pool: &str) -> Client<'a> {
@@ -3667,6 +3704,8 @@ fn call_changes(id: &str, call: &Value) -> bool {
         ("git_action", "commit" | MERGE_PR_KEY) => true,
         ("tracker_action", "tracker.issue.create" | RELEASE_PUBLISH_KEY | PREVIEW_TEARDOWN_KEY) => true,
         ("tracker_action", CHECKS_WAIT_KEY | LOCAL_FLOW_KEY) => false,
+        // Engine 21 (Tamma #871): each changes something and delivers nothing.
+        (ty, key) if ENGINE_21_CALLS.iter().any(|(t, k, _)| (*t, *k) == (ty, key)) => true,
         _ => panic!(
             "{id}: look up the call {call} in Tamma's activity catalog (changes_something) and add it here"
         ),
@@ -4118,11 +4157,15 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 /// Says that the run cases of `flow`, started with `capability`, did not
 /// run: this gateway does not take the capability (one before the gateway
 /// PR that added it: #119 for engines 17 to 19, #127 for engine 20's
-/// `marked_answers`). With REQUIRE_GATEWAY_<feature>=1, as CI sets it,
-/// gateway_check fails instead.
+/// `marked_answers`, the engine 21 gateway PR for engine 21's). With
+/// REQUIRE_GATEWAY_<feature>=1, as CI sets it, gateway_check fails instead.
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
     let pr = if capability == MARKED_ANSWERS {
         "#127, the gateway PR for engine 20"
+    } else if capability == RED_TESTS_EDITED
+        || ENGINE_21_CALLS.iter().any(|(_, _, c)| *c == capability)
+    {
+        "the gateway PR for engine 21 (Tamma a24fdbf5)"
     } else {
         "#119, the gateway PR for engines 17 to 19"
     };
@@ -4237,8 +4280,9 @@ async fn started_in_body(c: &Client<'_>, check: &str, flow: &str) -> (Cursor, Va
 }
 
 /// The one stage of the store flow `id` whose `call` has `key`, and the call
-/// as it must reach the client: a `tracker_action`'s `action` and `params`,
-/// a `git_action`'s `action_key` and nothing else.
+/// as it must reach the client: a `tracker_action`'s or a `forge_action`'s
+/// `action` and `params`, a `git_action`'s `action_key` and, from engine 21,
+/// its `params`.
 fn call_stage_of(id: &str, key: &str) -> (Value, Value) {
     let stages = stages_calling(id, key);
     assert_eq!(stages.len(), 1, "{id}: one stage calls {key}");
@@ -4249,7 +4293,11 @@ fn call_stage_of(id: &str, key: &str) -> (Value, Value) {
             json!({"type": "tracker_action", "action": key, "params": call["params"]})
         }
         "tracker_action" => json!({"type": "tracker_action", "action": key}),
+        "git_action" if call.get("params").is_some() => {
+            json!({"type": "git_action", "action_key": key, "params": call["params"]})
+        }
         "git_action" => json!({"type": "git_action", "action_key": key}),
+        "forge_action" => json!({"type": "forge_action", "action": key, "params": call["params"]}),
         other => panic!("{id}: a {other} call"),
     };
     (stage, wire)
@@ -6519,8 +6567,17 @@ fn event_kinds(events: &Value) -> Vec<String> {
 /// whose person's answer they take; a `hold-notes` run that went on after its
 /// event list was made unreadable, whose new list they read, and one whose
 /// list is still unreadable, which they answer `502`; and a run of the
-/// engine-20 `hosted-summary`, which they refuse as above. The new cells then
-/// take every run that is still open on again, to its next step or its end.
+/// engine-20 `hosted-summary`, which they refuse as above. On engine 21 cells,
+/// for rollback cells before it (Engine21Left): two runs of `tidy-branches` and two
+/// of `answer-reviews`, each left at its call by a seat of its own: the rollback
+/// cells refuse its step and its cancel as above and cannot list that seat's
+/// runs, while another seat's list works; on the new cells again one of each
+/// two goes on to its end and the other is cancelled; a
+/// `desktop-coding` run left at `red_tests_edited`, where the gateway refuses
+/// an automatic answer and the person's is taken; and a run a cancel ended and
+/// one the cell's timer ended, whose record a late answer and a resume get, on
+/// the rollback cells and on the new cells again. The new cells then take
+/// every run that is still open on again, to its next step or its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -6550,6 +6607,10 @@ async fn real_cell_rollback() {
     let (h, http) = contract_gateway();
     let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
     let made_up = |title: &str| made_up_cycle(title, &[]);
+
+    // Engine 21, for rollback cells before it (Engine21Left): first, so the
+    // time its 60-second wait takes runs beside the steps below.
+    let mut engine21 = Engine21Left::leave(&c, rollback_engine).await;
 
     // 1. On the new cells: a run left at its first client step.
     let start = c
@@ -6772,6 +6833,10 @@ async fn real_cell_rollback() {
         eprintln!(">>> {RB}: (c) an engine-{REPAIR_ENGINE} run ({REPAIR_FLOW}) left at its step");
         repair_run = Some((Cursor::from_start(&start), start.body["directive"].clone()));
     }
+
+    // 1h. The engine 21 run whose wait ends by the cell's timer has ended,
+    //     and the gateway has its record.
+    engine21.ends_recorded(&c).await;
 
     // 2. Back: the old cells on the same databases, as production runs them.
     swap_cells(
@@ -7266,6 +7331,9 @@ async fn real_cell_rollback() {
         );
     }
 
+    // Engine 21 on the rollback cells.
+    engine21.on_rollback_cells(&c).await;
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -7490,6 +7558,8 @@ async fn real_cell_rollback() {
         eprintln!(">>> {RB}: (c) on the new cells again: {kind}");
         assert_eq!(kind, "complete", "{}", shown(&done.body));
     }
+    // ...and engine 21's.
+    engine21.on_new_cells_again(&c).await;
 
     if carries_on {
         return;
@@ -9886,9 +9956,7 @@ fn contract_fixture() -> serde_json::Value {
 async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
     use tamma_brain_protocol::internal::{InternalCellDecision, InternalStep};
     let f = contract_fixture();
-    let mut step_json = f["steps"][0].clone();
-    step_json["exact_calls"] = f["exact_calls"].clone();
-    let step: InternalStep = serde_json::from_value(step_json.clone()).expect("step");
+    let calls = f["exact_calls"].as_array().expect("calls");
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
     let owner =
         t.h.client_on("tenant-ec", "seat-ec", CellPool::Desktop)
@@ -9896,27 +9964,51 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
     let start = owner.start_v2("single-issue-cycle").await;
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut cur = Cursor::from_start(&start);
-    t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
-    let (kind, next) = cur.step(&owner, receipt(&["plan"])).await;
-    assert_eq!(kind, "execute", "{}", next.body);
-    let body = &next.body["decision"]["body"];
-    assert_eq!(body["exact_calls"], f["exact_calls"]);
-    for key in [
-        "reads_stages",
-        "labels",
-        "output_schema",
-        "review_vote",
-        "step_kind",
-        "narration",
-        "timeout_ms",
-        "poll_interval_ms",
-        "retry_policy",
-        "approval_policy",
-        "for_each",
-        "brief_fill",
-        "after_calls",
-    ] {
-        assert_eq!(body[key], step_json[key], "{key}");
+    // A step holds at most MAX_EXACT_CALLS calls; the fixture has more, so
+    // they go out over as many steps as that takes.
+    for (i, chunk) in calls
+        .chunks(tamma_brain_protocol::limits::MAX_EXACT_CALLS)
+        .enumerate()
+    {
+        let mut step_json = f["steps"][0].clone();
+        step_json["exact_calls"] = serde_json::Value::Array(chunk.to_vec());
+        let step: InternalStep = serde_json::from_value(step_json.clone()).expect("step");
+        t.desktop[0].next_step_with(InternalCellDecision::Execute(step));
+        // Engine 21's calls are not kept in the run token: a client that
+        // takes them declares them on each next-step.
+        let next = owner
+            .post_with_headers(
+                "/v1/workflows/next-step",
+                json!({"run_token": cur.run_token, "step_seq": cur.step_seq,
+                       "stage_id": cur.stage, "receipt": receipt(&["plan"])}),
+                &[(
+                    tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
+                    "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
+                     forge_pr_review_comment",
+                )],
+            )
+            .await;
+        let kind = cur.apply(&next);
+        assert_eq!(kind, "execute", "chunk {i}: {}", next.body);
+        let body = &next.body["decision"]["body"];
+        assert_eq!(body["exact_calls"], step_json["exact_calls"], "chunk {i}");
+        for key in [
+            "reads_stages",
+            "labels",
+            "output_schema",
+            "review_vote",
+            "step_kind",
+            "narration",
+            "timeout_ms",
+            "poll_interval_ms",
+            "retry_policy",
+            "approval_policy",
+            "for_each",
+            "brief_fill",
+            "after_calls",
+        ] {
+            assert_eq!(body[key], step_json[key], "{key}");
+        }
     }
 }
 
@@ -16156,9 +16248,10 @@ async fn the_cells_conflict_codes_reach_the_client() {
     }
 }
 
-/// A cancel reads every cell conflict as the run having finished meanwhile
+/// A cancel reads a cell conflict as the run having finished meanwhile
 /// (`instance_finished`): `WORKFLOW.NOT_AVAILABLE` too, and the cell's
-/// other codes.
+/// other codes, but `needs_newer_cell`
+/// (`a_cancel_the_cell_is_too_old_for_leaves_the_run_open`).
 #[tokio::test]
 async fn a_cancel_reads_every_cell_conflict_as_finished() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
@@ -18930,3 +19023,14 @@ mod assumptions;
 // Tamma engine 20 (#869): a run's events that cannot be read.
 #[path = "elsa_cells/history.rs"]
 mod history;
+
+// Tamma engine 21: git_action params, forge_action, ended_by_cell,
+// subflow_unavailable's reason, red_tests_edited.
+#[path = "elsa_cells/engine21.rs"]
+mod engine21;
+
+// Tamma engine 21 on the real cells (real_cell_contract): the calls that got
+// their own type, the cell's own endings, red_tests_edited.
+#[path = "elsa_cells/real_engine21.rs"]
+mod real_engine21;
+use real_engine21::*;

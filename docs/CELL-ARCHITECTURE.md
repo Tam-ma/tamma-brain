@@ -266,9 +266,22 @@ never leave the gateway.
     claims the record (`SET` if absent, one script, deleting the position); every later
     request gets the same record. Without a kept position only the run's newest token may
     seal (its step follows the mark); any other is a retryable `503`, never a guess.
-  * A flow with routes can also end `complete` or `not_delivered` after its timer; the
-    gateway cannot tell those from a receipt's ending, so they follow the receipt rule: the
-    first late answer that gets the ending replayed seals it with its step.
+  * A flow with routes can also end `complete` or `not_delivered` after its timer. Before
+    engine 21 the gateway cannot tell those from a receipt's ending, so they follow the
+    receipt rule: the first late answer that gets the ending replayed seals it with its
+    step.
+  * **`ended_by_cell` (Tamma engine 21, #856).** An answer of the cell with an ending may say
+    `ended_by_cell: true`: the cell ended the run (a cancel of it or its parent, a wait or
+    step that ran out of time, its deadline), so no receipt or answer with that ending is on
+    its way. Whatever the ending, the gateway then treats it as the cell's own, as above:
+    sealed once from the kept position, by the first request that sees it, and never
+    replaced (a later answer with another ending gets the record). Left out, the gateway
+    reads the decision as before (`is_own_ending`). It is only ever `true` and only with an
+    ending; `false`, any other value, or `true` beside a step is the cell's fault (`502`).
+    The flag never reaches the client. From engine 21 the bridge also answers a late answer
+    to a wait of a run it ended (a cancel included) with that ending and the flag, so the
+    answer gets the cancel's record (`200`, the same bytes), and a resume of a finished run
+    always gets its ending; a next-step for one stays `409 instance_finished`.
 * **A resume that re-emits a step takes no step.** The bridge answers a `resume_state` with
   the step the run is at, under the same bookmark (an `execute`, or a `sub_flow` parent's
   spawn, which is how a parent is re-asked). The gateway then keeps the token at its step
@@ -290,10 +303,16 @@ never leave the gateway.
   usually the one a receipt or an answer claimed, but a routed flow can also end on the
   cell's side (`not_delivered` from the sweep or a step's expiry, `undo_failed`, a timed-out
   wait routed to another ending). Those are not sealed (an answer may still be on its way),
-  so they stay `409 instance_finished` until the cell can say the ending is its own (Tamma
-  #856); the client reads `events` and does not retry. A resume with a wait's token gets the
-  record when there is one, and is otherwise refused as before (a run at a wait learns its
-  ending through its answer). A resume of a step already answered, and a receipt for one,
+  so on a cell before engine 21 they stay `409 instance_finished`; the client reads
+  `events` and does not retry. From engine 21 the cell says such an ending is its own
+  (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
+  record when there is one. With none, the cell is asked, and only an ending it flags with
+  `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
+  wait, an unflagged ending of an older cell, a `404`), and a cell that cannot be reached or
+  whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
+  recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
+  a wait that the cell refuses with a `409` (an older cell's `instance_finished` or
+  `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
   answer with the record too when the run has one. A run still alive at another bookmark
   means the run moved on without this resume: the gateway's own check answers `409` (a
   stale step, or "ask again with its newest token" when the cell answered with another
@@ -706,6 +725,58 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   catalog. The cell reads it at start only, so it is not one of `SEALED_STEP_CAPABILITIES`:
   no token bit, no up-front refusal.
 
+**Tamma engine 21 (a24fdbf5: #871, #872, #874, #876).**
+
+* `git_action` may carry `params`, as a `tracker_action`'s, for a key that has some without a
+  field of its own (`git.branch.delete.local`: `items`). The gateway bounds them as a
+  `tracker_action`'s, and a param named `base_ref` or `allow_detached` is the cell's fault
+  (`502`). `forge_action {action, params}` is a new call type (`forge.pr.comment`,
+  `forge.pr.review.comment`), bounded the same way; it may be one of `after_calls`.
+* Each of those calls has its own capability: `git_branch_delete_local`, `forge_pr_comment`,
+  `forge_pr_review_comment`. The cell refuses a flow with one for a client without it and its
+  catalog leaves it out; on next-step and respond the gateway holds the step back
+  (`STEP_CAPABILITY_RULES`), and a `forge_action` with an action no row names is held back
+  from every client (`StepLack::UnknownCall`). They are not `SEALED_STEP_CAPABILITIES`: the
+  token's four bits for those are all used, so only the step check covers them. The same
+  keys as a `tracker_action`, from a flow before engine 21, are as they were.
+* A `red_review` receipt of `desktop-coding` may say `coding.red_change_repeat:
+  "criterion_backed"` (only with `review_approved: false`); `coding` passes to the cell as
+  sent. A root run then waits with `kind: escalation`, `reason_code: red_tests_edited`
+  (`restore_red_tests`, `approve_red_edit`, `abort`, none marked for the Orchestrator).
+* The client capability `red_tests_edited` (#876): the person can answer that question also
+  about a change to the red tests nobody explained; a client without it is asked
+  `retries_exhausted` or `blocked` there. Known and header-negotiable, forwarded as sent and
+  never added, read by the cell at start only, so not sealed. The wait is the person's
+  alone: the cell answers any answer that is not `answered_by: user` with `400
+  approval_requires_user` (`OnlyAPersonAnswers`), and so does the gateway, before it asks the
+  cell, since a cell from before engine 21 that takes the run on (a rollback) has no such
+  rule. The run token of a run at such a wait keeps the wait's id and `reason_code` for this
+  (`PendingWait::of_cell`); at any other wait it keeps nothing, so every other token is as it
+  was (`only_the_person_answers` decides both). The kept wait counts only while the run is at
+  the wait it names, so one an older gateway carried along refuses nothing. A token without
+  it leaves the answer to the cell. A resume never answers a wait.
+* **Rolling back with a run at that wait.** By its source, bb8d481 (engine 16) knows neither
+  `restore_red_tests` nor `approve_red_edit`: it takes the person's answer and ends the run
+  (`escalate red_tests_edited`) on both, as on `abort`. The production `desktop-coding` flow
+  declares engine `>=1`, so bb8d481 does not refuse the run; see the rollback section of
+  `docs/HETZNER-DEPLOYMENT.md`.
+* `ended_by_cell` on an answer with an ending: see "One terminal record per run" above.
+* `503 subflow_unavailable` carries the reason `flow_unavailable` carries, and the gateway
+  reads it the same way: on a start, `not_in_store` or `no_valid_version` is `409
+  WORKFLOW.NOT_AVAILABLE`. Where it stays a `503 CELL.UNAVAILABLE`, the client's error body
+  carries the `reason` too, if it is one the gateway knows.
+* CI's real-cell check runs these on cells built from a24fdbf5 (the matrix entry "engine 21",
+  with the upgrade and rollback checks from bb8d481), over made-up flows only
+  (`tests/cell-contract/flows`: `tidy-branches`, `answer-reviews`, `short-hold`, and made-up
+  `desktop-coding` runs): each call held back from a request without its capability and
+  delivered with it, a late answer after a cancel and a resume after a wait the cell's timer
+  ended (`short-hold` routes it to an ending of its own, `unanswered`, which only
+  `ended_by_cell` marks as the cell's; the same bytes as the run's one record), and the
+  `red_tests_edited` question for a client that declares it and the older questions for one
+  that does not. The rollback check leaves runs of these on the new cells (at a call, at
+  `red_tests_edited`, cancelled, ended by the timer) and checks them on bb8d481 and on the
+  new cells again.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
@@ -897,18 +968,21 @@ A `Tamma.ElsaServer` cell **must**:
 
 | Cell outcome | Client sees |
 |---|---|
-| `503 {"error":"flow_unavailable","reason":"not_in_store"\|"no_valid_version"}` on a **start** (the cell's store has no valid version of the flow: it won't pass until the flow store changes or the cell next checks it) | `409 WORKFLOW.NOT_AVAILABLE`, no `Retry-After` |
-| connect failure / timeout / `502`–`504` (any other `flow_unavailable` reason, a missing or unknown one, those two reasons on any call but a start, `subflow_unavailable` included) | `503 CELL.UNAVAILABLE` + `Retry-After` |
+| `503 {"error":"flow_unavailable"` or `"subflow_unavailable","reason":"not_in_store"\|"no_valid_version"}` on a **start** (the cell's store has no valid version of the flow: it won't pass until the flow store changes or the cell next checks it) | `409 WORKFLOW.NOT_AVAILABLE`, no `Retry-After` |
+| connect failure / timeout / `502`–`504` (any other `flow_unavailable` reason, a missing or unknown one, those two reasons on any call but a start; `subflow_unavailable` the same from engine 21) | `503 CELL.UNAVAILABLE` + `Retry-After` |
 | `400` / `404` / `409` / `410` | `400` / `404` / `409` / `410 WORKFLOW.VERSION_RETIRED` |
 | other status, oversized body, contract violation | `502 CELL.UPSTREAM_ERROR` (detail goes to server logs only) |
 
-The `flow_unavailable` reason never reaches the client. The gateway logs it (`warn`) only
+The `flow_unavailable` reason never reaches the client; the `subflow_unavailable` one does,
+as `reason` in the `503`'s body, when it is a known one. The gateway logs either (`warn`) only
 as one of the cell's known reasons (`Tamma.FlowStore.BrainFlowReasons`), or as `other`;
 it reads at most 4 KiB of the cell's error body (a body over that, or one that does not
 parse, is the plain `503`). A mapped start is logged as "elsa cell has no version of the
 flow"; every other `503` keeps "elsa cell unavailable", with the reason. A mapped start
 is not counted as a cell failure (`tamma_brain_cell_failures_total`). A flow that needs a newer engine is the
 cell's `409 needs_newer_cell`, which the client sees as `409 conflict: needs_newer_cell`.
+A cancel gives it too, unless the run has a recorded ending (then that is the answer); every
+other cell `409` to a cancel is `409 instance_finished`.
 
 ## Gateway HTTP client
 

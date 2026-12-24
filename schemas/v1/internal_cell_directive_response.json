@@ -29,6 +29,13 @@
       "description": "Elsa workflow instance id (sealed into the run token; never shown to clients).",
       "type": "string"
     },
+    "ended_by_cell": {
+      "description": "Tamma engine 21 (#856): with an ending only, and only ever `true`: the cell ended the run (a cancel of it or its parent, a wait or step that ran out of time, the cell's deadline), so no receipt or answer with that ending is on its way. Left out, a receipt or an answer ended it, or the cell does not know.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "pack_version": {
       "description": "Deployment/package version of the cell's workflow set.",
       "type": "string"
@@ -364,6 +371,14 @@
                 "null"
               ]
             },
+            "params": {
+              "description": "Tamma engine 21: as a `tracker_action`'s `params`, for a key that has some without a field of their own (`git.branch.delete.local`: `items`). The cell checked them against the key's params.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -546,6 +561,33 @@
               "type": "string",
               "enum": [
                 "tracker_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Tamma engine 21: one action on the code host, by key (`forge.pr.comment`, `forge.pr.review.comment`), with `params` as a `tracker_action`'s. Each action needs its own capability.",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "params": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "forge_action"
               ]
             }
           },

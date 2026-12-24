@@ -207,6 +207,14 @@
                 "null"
               ]
             },
+            "params": {
+              "description": "Tamma engine 21: as a `tracker_action`'s `params`, for a key that has some without a field of their own (`git.branch.delete.local`: `items`). The cell checked them against the key's params.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -389,6 +397,33 @@
               "type": "string",
               "enum": [
                 "tracker_action"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Tamma engine 21: one action on the code host, by key (`forge.pr.comment`, `forge.pr.review.comment`), with `params` as a `tracker_action`'s. Each action needs its own capability.",
+          "type": "object",
+          "required": [
+            "action",
+            "type"
+          ],
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "params": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "forge_action"
               ]
             }
           },

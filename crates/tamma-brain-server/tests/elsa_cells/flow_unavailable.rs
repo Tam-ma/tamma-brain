@@ -78,12 +78,8 @@ async fn a_refusal_that_may_pass_stays_cell_unavailable_with_retry() {
             json!({"error": "flow_unavailable", "reason": 7}),
         ),
         ("missing reason", 503, json!({"error": "flow_unavailable"})),
-        // The mapped reason under another code is not this refusal.
-        (
-            "subflow unavailable",
-            503,
-            json!({"error": "subflow_unavailable", "reason": "not_in_store"}),
-        ),
+        // The mapped reason under another code is not this refusal
+        // (`subflow_unavailable` is: see engine21.rs).
         (
             "other 503 code",
             503,

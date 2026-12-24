@@ -21,8 +21,8 @@ use tamma_brain_core::{
     },
     store::{bookmark_tag, IdempotencyStore},
     token::{
-        CellCursor, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED, FLAG_HALTED,
-        FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        CellCursor, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED,
+        FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -47,7 +47,7 @@ use tamma_brain_protocol::{
         is_closed_vocabulary_workflow, needs_run_context,
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
-    Assumption, AwaitHumanDirective, CellPool, ChildRunState, ChildState, Decision,
+    AnsweredBy, Assumption, AwaitHumanDirective, CellPool, ChildRunState, ChildState, Decision,
     DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall, Finding,
     HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
     OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
@@ -58,7 +58,8 @@ use tamma_brain_protocol::{
     PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
-    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
+    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
+    CELL_CONFLICT_NEEDS_NEWER_CELL, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -305,6 +306,44 @@ fn is_own_ending(d: &InternalCellDecision) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the cell ended the run on its own: it says so (`ended_by_cell`,
+/// Tamma engine 21), or the decision is one only the cell makes
+/// ([`is_own_ending`], for a cell before engine 21). `ended_by_cell` is
+/// only ever `true`, and only with an ending: anything else is the cell's
+/// fault (`502`).
+fn cell_ended(r: &InternalCellDirectiveResponse) -> CoreResult<bool> {
+    match r.ended_by_cell {
+        None => Ok(is_own_ending(&r.decision)),
+        Some(true) if is_ending(&r.decision) => Ok(true),
+        Some(_) => Err(upstream("cell returned ended_by_cell out of bounds")),
+    }
+}
+
+/// Whether the gateway itself keeps a wait of `workflow_id` raised for
+/// `reason` for the person: `desktop-coding`'s
+/// [`WAIT_REASON_RED_TESTS_EDITED`], as the cell's own rule has it
+/// (`OnlyAPersonAnswers`, Tamma engine 21). The one place that says so: such
+/// a wait is sealed in the run token ([`PendingWait::of_cell`]), and no other
+/// is, and [`is_persons_wait`] refuses anyone else's answer to it.
+///
+/// [`WAIT_REASON_RED_TESTS_EDITED`]: tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
+fn only_the_person_answers(workflow_id: &str, reason: &str) -> bool {
+    workflow_id == tamma_brain_protocol::triage::DESKTOP_CODING_WORKFLOW_ID
+        && reason == tamma_brain_protocol::WAIT_REASON_RED_TESTS_EDITED
+}
+
+/// Whether `claims` are at the wait `wait_id` and only the person answers
+/// it. An older gateway carries a sealed wait along to later steps and
+/// waits, so it counts only while the run waits, and only for the wait it
+/// names (a run never uses a wait id twice). A token with none says nothing:
+/// the cell decides.
+fn is_persons_wait(claims: &RunClaims, wait_id: &str) -> bool {
+    claims.is_awaiting_human()
+        && claims.pending_wait.as_ref().is_some_and(|w| {
+            w.wait_id == wait_id && only_the_person_answers(&claims.workflow_id, &w.reason_code)
+        })
 }
 
 /// Whether `d` ends the run (any terminal decision).
@@ -830,7 +869,7 @@ struct CellErrorCodeBody {
     /// Legacy fallback error code field (`{"code":"unknown_instance"}`).
     #[serde(default)]
     code: Option<String>,
-    /// Why a `503 flow_unavailable` was refused. Any JSON value, so a
+    /// Why a `503 flow_unavailable` or `subflow_unavailable` was refused. Any JSON value, so a
     /// malformed one never hides `error`; read only through
     /// [`CellErrorCodeBody::flow_reason`].
     #[serde(default)]
@@ -851,15 +890,11 @@ impl CellErrorCodeBody {
         self.error.as_deref() == Some(expected) || self.code.as_deref() == Some(expected)
     }
 
-    /// The `reason` as one of [`CELL_FLOW_REASONS`], or `"other"` for an
-    /// unknown, missing or non-string one. Never the cell's own string.
-    fn flow_reason(&self) -> &'static str {
-        let reason = self.reason.as_ref().and_then(serde_json::Value::as_str);
-        CELL_FLOW_REASONS
-            .iter()
-            .copied()
-            .find(|known| Some(*known) == reason)
-            .unwrap_or("other")
+    /// The `reason` as one of [`CELL_FLOW_REASONS`]; `None` for an unknown,
+    /// missing or non-string one. Never the cell's own string.
+    fn flow_reason(&self) -> Option<&'static str> {
+        let reason = self.reason.as_ref().and_then(serde_json::Value::as_str)?;
+        CELL_FLOW_REASONS.iter().copied().find(|k| *k == reason)
     }
 }
 
@@ -867,8 +902,14 @@ impl CellErrorCodeBody {
 /// (Tamma `BrainCellBridgeService.FlowUnavailable`).
 const CELL_ERROR_FLOW_UNAVAILABLE: &str = "flow_unavailable";
 
+/// The same for a flow the flow runs (Tamma engine 21: with the same
+/// `reason`). Read as [`CELL_ERROR_FLOW_UNAVAILABLE`] is; where it stays a
+/// `503`, the client is told the reason ([`CoreError::SubflowUnavailable`]).
+const CELL_ERROR_SUBFLOW_UNAVAILABLE: &str = "subflow_unavailable";
+
 /// The cell's `flow_unavailable` reasons (Tamma `Tamma.FlowStore.BrainFlowReasons`):
-/// the only values the gateway logs. Anything else is logged as `other`.
+/// the only values the gateway logs or passes on. Anything else is logged as
+/// `other`.
 const CELL_FLOW_REASONS: [&str; 15] = [
     "store_unreachable",
     "store_access_denied",
@@ -1648,9 +1689,18 @@ fn call_in_bounds(c: &ExactCall) -> bool {
                     .iter()
                     .all(|c| line_ok(&c.check_id, L::MAX_ID_CHARS) && wait_ok(c.timeout_ms))
         }),
-        ExactCall::GitAction { base_ref, .. } => base_ref
-            .as_deref()
-            .map_or(true, |r| line_ok(r, MAX_LINE_CHARS)),
+        ExactCall::GitAction {
+            base_ref, params, ..
+        } => {
+            base_ref
+                .as_deref()
+                .map_or(true, |r| line_ok(r, MAX_LINE_CHARS))
+                // Engine 21: as a tracker_action's. The fields of their own
+                // are never a param too.
+                && params.as_ref().map_or(true, |p| {
+                    params_ok(p) && !p.contains_key("base_ref") && !p.contains_key("allow_detached")
+                })
+        }
         ExactCall::McpTool { .. } => true,
         ExactCall::FileIssue {
             kind,
@@ -1677,7 +1727,7 @@ fn call_in_bounds(c: &ExactCall) -> bool {
         ExactCall::ProjectProbe { probes } => probes.len() <= MAX_CALL_LIST,
         ExactCall::HygieneAction { .. } => true,
         ExactCall::DoneFacts { checks } => list_ok(checks, MAX_CALL_LIST, L::MAX_ID_CHARS),
-        ExactCall::TrackerAction { action, params } => {
+        ExactCall::TrackerAction { action, params } | ExactCall::ForgeAction { action, params } => {
             line_ok(action, L::MAX_ID_CHARS) && params.as_ref().map_or(true, params_ok)
         }
     }
@@ -1936,6 +1986,7 @@ fn after_calls_ok(step: &InternalStep, n: u8) -> bool {
                 ExactCall::VerifyGate { .. }
                     | ExactCall::GitAction { .. }
                     | ExactCall::TrackerAction { .. }
+                    | ExactCall::ForgeAction { .. }
                     | ExactCall::HygieneAction { .. }
                     | ExactCall::ProjectProbe { .. }
             )
@@ -1998,6 +2049,7 @@ fn step_part_is_brief(step: &InternalStep) -> bool {
 }
 
 fn validate_envelope(r: &InternalCellDirectiveResponse) -> CoreResult<()> {
+    cell_ended(r)?;
     if opaque_ok(&r.elsa_instance_id, MAX_INSTANCE_ID_CHARS)
         && opaque_ok(&r.bookmark_token, MAX_BOOKMARK_CHARS)
         && opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
@@ -2227,10 +2279,15 @@ impl ElsaCellBackend {
             503 => {
                 // Only a start maps a refusal: on a step, an answer or a
                 // cancel the run exists and the call may pass on a retry.
-                let reason = read_cell_error_body(&mut resp)
-                    .await
-                    .filter(|b| b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
-                    .map(|b| b.flow_reason());
+                let body = read_cell_error_body(&mut resp).await;
+                let subflow = body
+                    .as_ref()
+                    .is_some_and(|b| b.has_code(CELL_ERROR_SUBFLOW_UNAVAILABLE));
+                let known = body
+                    .as_ref()
+                    .filter(|b| subflow || b.has_code(CELL_ERROR_FLOW_UNAVAILABLE))
+                    .map(CellErrorCodeBody::flow_reason);
+                let reason = known.map(|r| r.unwrap_or("other"));
                 if let Some(reason) = reason
                     .filter(|r| path == PATH_START && CELL_FLOW_REASONS_NOT_AVAILABLE.contains(r))
                 {
@@ -2244,6 +2301,12 @@ impl ElsaCellBackend {
                     return Err(workflow_not_available());
                 }
                 tracing::warn!(cell_id = %cell.cell_id, status, reason, "elsa cell unavailable");
+                if subflow {
+                    return Err(CoreError::SubflowUnavailable {
+                        retry_after_ms: tamma_brain_core::cells::DEFAULT_CELL_RETRY_AFTER_MS,
+                        reason: known.flatten(),
+                    });
+                }
                 return Err(unavailable());
             }
             502 | 504 => {
@@ -2698,7 +2761,7 @@ impl ElsaCellBackend {
                 CoreError::Conflict(_) => CoreError::InstanceFinished,
                 e => e,
             })?;
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims.clone(), resp, now_ms, false);
         }
         self.recorded_ending(claims)
@@ -2783,6 +2846,8 @@ impl ElsaCellBackend {
         let protocol_version = next.protocol_version().to_string();
         let instance = resp.elsa_instance_id;
         let bookmark = resp.bookmark_token;
+        // The wait just answered, if one was kept: a new one is kept below.
+        next.pending_wait = None;
         match resp.decision {
             InternalCellDecision::Execute(step) => {
                 // Full v1 gating (defense-in-depth): v1 clients must NEVER receive v2 delivery stages.
@@ -2843,6 +2908,14 @@ impl ElsaCellBackend {
                 let options = wait_options(wait.options);
                 let assumed = wait.assumed.filter(|a| *a);
                 let assumption_reason = assumed.and(wait.assumption_reason);
+                let reason_code = wait
+                    .reason_code
+                    .as_deref()
+                    .map(|r| sanitize_line(r, L::MAX_ID_CHARS));
+                next.pending_wait = reason_code
+                    .clone()
+                    .filter(|r| only_the_person_answers(&next.workflow_id, r))
+                    .map(|r| PendingWait::of_cell(wait.wait_id.clone(), wait.kind, r));
                 let directive = AwaitHumanDirective {
                     assumptions: trim_assumption_extras(wait.assumptions),
                     questions: wait_questions(wait.questions),
@@ -2850,10 +2923,7 @@ impl ElsaCellBackend {
                     step_seq: next.step_seq,
                     stage_id: wait.stage_id,
                     kind: wait.kind,
-                    reason_code: wait
-                        .reason_code
-                        .as_deref()
-                        .map(|r| sanitize_line(r, L::MAX_ID_CHARS)),
+                    reason_code,
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
                     options,
                     action_key: wait.action_key,
@@ -3528,7 +3598,7 @@ impl ElsaCellBackend {
         };
         // An ending the cell made on its own: the run's one record, never
         // a proof built on this receipt.
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, false);
         }
         let canonical =
@@ -3576,16 +3646,7 @@ impl ElsaCellBackend {
                 ));
             }
             if claims.is_awaiting_human() {
-                // A run at a wait learns how it ended through its answer (a
-                // late answer gets the cell's replayed ending). A resume
-                // with the wait's token gets the run's recorded ending, if
-                // it has one, and is otherwise refused as before.
-                return match self.recorded_ending(&claims) {
-                    Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
-                        "run is awaiting human response; supply wait_id and choice",
-                    )),
-                    r => r,
-                };
+                return self.resume_at_wait(ctx, claims, req, now_ms).await;
             }
             // Never expire a suspended or interrupted run (e.g. while all
             // client agent accounts are waiting for usage limits to reset):
@@ -3611,6 +3672,16 @@ impl ElsaCellBackend {
             };
             if !is_valid_id(w) || choice.is_some_and(|c| !is_valid_id(c)) {
                 return Err(CoreError::BadRequest("invalid wait_id or choice".into()));
+            }
+            // The person's alone. A cell from before engine 21, after a
+            // rollback, would take any answer, so it is not asked.
+            if choice.is_some()
+                && req.answered_by != Some(AnsweredBy::User)
+                && is_persons_wait(&claims, w)
+            {
+                return Err(CoreError::BadRequest(
+                    tamma_brain_protocol::CELL_ERROR_APPROVAL_REQUIRES_USER.into(),
+                ));
             }
             (Some(w.to_string()), choice.map(str::to_string), false)
         };
@@ -3652,12 +3723,16 @@ impl ElsaCellBackend {
                 now_ms,
             )
             .await;
-        // A resume of a run that has ended, with an ending the bridge does
-        // not replay (`409 instance_finished`: a cancel, or a step's
-        // answer): the run's recorded ending.
+        // A run that has ended, with an ending the bridge does not replay
+        // (`409 instance_finished`: a cancel, or a step's answer), or that
+        // the cell is too old to read (`needs_newer_cell`, after a
+        // rollback): the run's recorded ending, if it has one.
         let resp = match resp {
-            Err(CoreError::InstanceFinished) if req.resume_state.is_some() => {
-                return self.recorded_ending(&claims)
+            Err(e @ (CoreError::InstanceFinished | CoreError::Conflict(_))) => {
+                return match self.recorded_ending(&claims) {
+                    Err(CoreError::InstanceFinished) => Err(e),
+                    r => r,
+                }
             }
             r => r?,
         };
@@ -3686,7 +3761,7 @@ impl ElsaCellBackend {
         // `409 instance_finished` (Tamma #856). A run still alive at another
         // step moved on: ask again with the newest token.
         if req.resume_state.is_some() && !reemitted {
-            if is_own_ending(&resp.decision) {
+            if cell_ended(&resp)? {
                 return self.own_ending(claims, resp, now_ms, false);
             }
             if is_ending(&resp.decision) {
@@ -3696,10 +3771,10 @@ impl ElsaCellBackend {
                 "the run moved on; ask again with its newest token",
             ));
         }
-        // A late answer to a wait the cell's timer ended gets that ending
-        // replayed: it goes through the run's one claim, and never seals
-        // its own proof.
-        if is_own_ending(&resp.decision) {
+        // A late answer to a wait the cell's timer ended, or to a run it
+        // cancelled, gets that ending replayed: it goes through the run's
+        // one claim, and never seals its own proof.
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, false);
         }
         let mut next = claims;
@@ -3709,6 +3784,100 @@ impl ElsaCellBackend {
         next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)
+    }
+
+    /// A resume with a wait's token. The run's recorded ending, if it has
+    /// one, or one the cell now says it made ([`Self::ending_at_wait`]).
+    /// Anything else is refused as ever: the wait is open, an answer may
+    /// still be on its way, the cell is from before engine 21 and never says
+    /// so (a run there learns its ending through its answer), or the cell
+    /// cannot be asked or its answer cannot be read. Nothing is recorded
+    /// then, and the next resume asks again.
+    async fn resume_at_wait(
+        &self,
+        ctx: &AuthContext,
+        claims: RunClaims,
+        req: &RespondRequest,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        match self.recorded_ending(&claims) {
+            Err(CoreError::InstanceFinished) => {}
+            r => return r,
+        }
+        match self.ending_at_wait(ctx, &claims, req, now_ms).await {
+            Ok(Some(ended)) => return Ok(ended),
+            Ok(None) => {}
+            // Out of service, down, or an answer that cannot be read.
+            Err(
+                e @ (CoreError::CellUnavailable { .. }
+                | CoreError::SubflowUnavailable { .. }
+                | CoreError::CellUpstream(_)
+                | CoreError::UnknownCallType(_)),
+            ) => tracing::warn!(
+                endpoint = PATH_RESPOND,
+                status = e.http_status(),
+                "elsa cell could not answer a resume at a wait; refused as an open wait"
+            ),
+            // The gateway's own: its store, the token, the step limit.
+            Err(e) => return Err(e),
+        }
+        // Another request may have recorded the ending meanwhile.
+        match self.recorded_ending(&claims) {
+            Err(CoreError::InstanceFinished) => Err(CoreError::Conflict(
+                "run is awaiting human response; supply wait_id and choice",
+            )),
+            r => r,
+        }
+    }
+
+    /// Asks the cell how the run at a wait ended. From engine 21 it answers
+    /// any resume of a finished run with its ending, and one it says it made
+    /// itself (`ended_by_cell`: the wait's timer, a cancel whose reply was
+    /// lost) is sealed as the run's one record. `None` for any other answer,
+    /// the cell's own refusals (`not_resumable`, ...) included, so an error
+    /// is the cell's only if it could not answer, else the gateway's own.
+    async fn ending_at_wait(
+        &self,
+        ctx: &AuthContext,
+        claims: &RunClaims,
+        req: &RespondRequest,
+        now_ms: u64,
+    ) -> CoreResult<Option<Advanced>> {
+        let (cell, cursor) = self.pinned_cell(claims)?;
+        let body = InternalCellRespondRequest {
+            run_id: claims.run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id,
+            bookmark_token: cursor.bookmark_token,
+            wait_id: None,
+            choice: None,
+            reason_code: None,
+            answer: None,
+            answered_by: None,
+            resume_state: req.resume_state,
+            expired: false,
+        };
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_RESPOND,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await;
+        let resp = match resp {
+            Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
+                return Ok(None)
+            }
+            r => r?,
+        };
+        if resp.ended_by_cell.is_none() || !cell_ended(&resp)? {
+            return Ok(None);
+        }
+        self.own_ending(claims.clone(), resp, now_ms, false)
+            .map(Some)
     }
 
     pub async fn events(
@@ -3917,7 +4086,7 @@ impl ElsaCellBackend {
             caller: caller(ctx),
             elsa_instance_id: cursor.elsa_instance_id,
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
                 claims.pool,
@@ -3926,14 +4095,26 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await
-            // The token held here is not terminal, so a cell conflict means
-            // the run finished meanwhile (`instance_finished`). Newer cells
-            // answer with the final directive instead.
-            .map_err(|e| match e {
-                CoreError::Conflict(_) | CoreError::NotAvailable(_) => CoreError::InstanceFinished,
-                e => e,
-            })?;
+            .await;
+        let resp = match resp {
+            // The cell is too old for this run (after a rollback) and looks
+            // no further: the run's recorded ending, if it has one, else the
+            // run is still open and the client must know its cancel did not
+            // happen.
+            Err(e @ CoreError::Conflict(CELL_CONFLICT_NEEDS_NEWER_CELL)) => {
+                return match self.recorded_ending(&claims) {
+                    Err(CoreError::InstanceFinished) => Err(e),
+                    r => r,
+                }
+            }
+            // The token held here is not terminal, so any other cell conflict
+            // means the run finished meanwhile (`instance_finished`). Newer
+            // cells answer with the final directive instead.
+            Err(CoreError::Conflict(_) | CoreError::NotAvailable(_)) => {
+                return Err(CoreError::InstanceFinished)
+            }
+            r => r?,
+        };
         // The cell answers with how the run ended: `halt (cancelled)` when this
         // call ended it, or its earlier outcome when it had already finished.
         if !is_ending(&resp.decision) {
@@ -3945,7 +4126,7 @@ impl ElsaCellBackend {
         // tokens asks. Any other ending came from a receipt or an answer,
         // which claimed the record with its step: that record, or, while
         // it has not landed, `409 instance_finished`. Never a second proof.
-        if is_own_ending(&resp.decision) {
+        if cell_ended(&resp)? {
             return self.own_ending(claims, resp, now_ms, true);
         }
         self.recorded_ending(&claims)

@@ -28,6 +28,13 @@
         "null"
       ]
     },
+    "reason": {
+      "description": "Set with a `503 CELL.UNAVAILABLE` for a flow that this flow runs (the cell's `subflow_unavailable`, Tamma engine 21): why the cell cannot run it (`store_unreachable`, `cell_error`, ...). Left out when the cell gave no reason this gateway knows. For diagnosis only: the client retries whatever it says.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "request_id": {
       "type": [
         "string",

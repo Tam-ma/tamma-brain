@@ -81,6 +81,14 @@ pub enum CoreError {
     StepNeedsClientUpdate(Option<&'static str>),
     #[error("workflow cell unavailable")]
     CellUnavailable { retry_after_ms: u64 },
+    /// As [`CoreError::CellUnavailable`], when the cell cannot run a flow
+    /// that this flow runs (`503 subflow_unavailable`, Tamma engine 21).
+    /// `reason` is one the gateway knows, never the cell's own text.
+    #[error("workflow cell unavailable")]
+    SubflowUnavailable {
+        retry_after_ms: u64,
+        reason: Option<&'static str>,
+    },
     /// The gateway's shared store could not say what an answer needs (a
     /// child's position): nothing was answered; retry later.
     #[error("state store unavailable")]
@@ -155,7 +163,9 @@ impl CoreError {
                 ErrorCode::ProtocolUpdateRequired
             }
             CoreError::PoolMismatch => ErrorCode::CellPoolMismatch,
-            CoreError::CellUnavailable { .. } => ErrorCode::CellUnavailable,
+            CoreError::CellUnavailable { .. } | CoreError::SubflowUnavailable { .. } => {
+                ErrorCode::CellUnavailable
+            }
             CoreError::StoreUnavailable { .. } => ErrorCode::Unavailable,
             CoreError::CellUpstream(_) => ErrorCode::CellUpstreamError,
             CoreError::UnknownCallType(_) => ErrorCode::CellUnknownCallType,
@@ -190,6 +200,7 @@ impl CoreError {
             CoreError::RateLimited { .. } => 429,
             CoreError::CellUpstream(_) | CoreError::UnknownCallType(_) => 502,
             CoreError::CellUnavailable { .. }
+            | CoreError::SubflowUnavailable { .. }
             | CoreError::StoreUnavailable { .. }
             | CoreError::NeedsGateway { .. } => 503,
             CoreError::Pack(_) | CoreError::Internal(_) => 500,
@@ -210,6 +221,7 @@ impl CoreError {
             retry_after_ms: match self {
                 CoreError::RateLimited { retry_after_ms }
                 | CoreError::CellUnavailable { retry_after_ms }
+                | CoreError::SubflowUnavailable { retry_after_ms, .. }
                 | CoreError::StoreUnavailable { retry_after_ms } => Some(*retry_after_ms),
                 CoreError::NeedsGateway { .. } => Some(NEEDS_GATEWAY_RETRY_MS),
                 _ => None,
@@ -221,6 +233,10 @@ impl CoreError {
             },
             missing_capability: match self {
                 CoreError::StepNeedsClientUpdate(c) => c.map(str::to_string),
+                _ => None,
+            },
+            reason: match self {
+                CoreError::SubflowUnavailable { reason, .. } => reason.map(str::to_string),
                 _ => None,
             },
         }

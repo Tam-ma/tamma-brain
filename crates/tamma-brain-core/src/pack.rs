@@ -1212,6 +1212,7 @@ fn validate_exact_calls(calls: &[ExactCall]) -> Result<(), String> {
                 action_key,
                 base_ref: None,
                 allow_detached: None,
+                params: None,
             } => valid_token(action_key),
             ExactCall::McpTool {
                 server,
