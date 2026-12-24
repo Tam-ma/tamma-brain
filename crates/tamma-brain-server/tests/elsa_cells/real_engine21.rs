@@ -150,7 +150,11 @@ pub(super) async fn engine_21_call_cases(c: &Client<'_>, gateway: bool) {
         );
     }
     let mut flows = CALL_FLOWS.to_vec();
-    if store_flows().iter().any(|f| f.id == REVIEW_FLOW) {
+    if required_or_found("REVIEW_CALL_STAGE") {
+        assert!(
+            store_flows().iter().any(|f| f.id == REVIEW_FLOW),
+            "{REVIEW_FLOW} is not in the store"
+        );
         // Its receipt is a call's like any other: `succeeded`, and nothing
         // said of a review.
         let stages = &store_spec(REVIEW_FLOW)["stages"];

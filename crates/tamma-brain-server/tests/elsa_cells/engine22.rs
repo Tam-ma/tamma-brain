@@ -301,6 +301,60 @@ async fn a_request_that_would_move_another_run_carries_none() {
         last(&t, PATH_NEXT_STEP)["capabilities"],
         json!(["optional_max_turns"])
     );
+
+    // Nor does a fan-in, on a next-step: one of two children is enough for
+    // the gateway, and the cell acts on the capabilities before it looks at
+    // the children, so it could move the one that still runs.
+    let mut parent = Cursor::from_start(&owner.start_v2("fanout-review").await);
+    let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
+    let children = &spawn.body["decision"]["body"]["children"];
+    assert_eq!(children.as_array().map(Vec::len), Some(2), "{children}");
+    let joined = fan_in_as(&t, &owner, &parent, &spawn, WITHOUT).await;
+    let sent = last(&t, PATH_NEXT_STEP);
+    assert_eq!(
+        sent["children"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        joined.body
+    );
+    assert!(sent.get("capabilities").is_none(), "{sent}");
+}
+
+/// The first child of `spawn` ends, and its parent reports that one child
+/// on a next-step declaring `caps`.
+async fn fan_in_as(
+    t: &Topology,
+    c: &Client<'_>,
+    parent: &Cursor,
+    spawn: &Resp,
+    caps: &str,
+) -> Resp {
+    let (id, child) = child_of(spawn);
+    // The child's own ending is not under test: its last token is made here.
+    let tokens = t.h.state.engine.tokens();
+    use tamma_brain_core::token;
+    let mut ended = tokens
+        .open_unchecked_expiry(child.run_token.as_str().expect("token"))
+        .expect("claims");
+    ended.flags |= token::FLAG_TERMINAL | token::FLAG_COMPLETED;
+    let mut r = receipt(&[]);
+    r["child_summaries"] = json!([{"child_run_id": id, "outcome": "completed",
+        "completion_proof": tokens.seal(&ended).expect("seal")}]);
+    next_as(c, parent, r, Some(caps)).await
+}
+
+/// A coding run that waits for its refusal's flow speaks for itself, on a
+/// next-step as on a resume: the cell ends the flow and moves that run.
+#[tokio::test]
+async fn a_next_step_at_a_refusals_flow_carries_the_capabilities() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let (owner, cur) = started(&t, "tenant-e22nf").await;
+    let flow = flow_spawn("tool-availability", tool_inputs());
+    let (at, spawn) = moved_to(&t, &owner, &cur, flow).await;
+    fan_in_as(&t, &owner, &at, &spawn, WITHOUT).await;
+    let sent = last(&t, PATH_NEXT_STEP);
+    assert_eq!(sent["stage_id"], "refusal_flow", "{sent}");
+    assert_eq!(sent["capabilities"], json!(["optional_max_turns"]));
 }
 
 /// A client that no longer declares the capability resumes its run at a

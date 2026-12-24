@@ -785,12 +785,14 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   switches a run's disputes off when a request does not list them. So a request that declares
   nothing sends an empty list, which says so; a missing list would keep what the run has. Two
   kinds of request send none, because the cell would take it as said about another run: one
-  for a child run that is not `desktop-coding`, and a resume of a run that waits for its
+  for a child run that is not `desktop-coding`, and any for a run that waits for its
   children, unless it waits for a refusal's flow. They are not sealed: what the token kept
   could only hide that the client gave them up.
 * `refusal` on a step, the call `verify_refusal`, the wait `refusal_disputed`,
   `measured_failure` on a wait and a spawn at `refusal_flow` reach only a client whose request
-  declares the capability (`422` otherwise; left out of the active list). `refusal`, `dispute`
+  declares the capability (`422` otherwise). The active list always has the run, and a refusal's
+  flow as its child; without the capability it leaves out the wait `refusal_disputed` and
+  `measured_failure`. `refusal`, `dispute`
   and `verification` on a receipt, `coding.measured_seq` and a start's `measured_failure` go to
   the cell from any client, and the cell judges them. Their text is never logged
   (`tests/refusal_logs.rs`).

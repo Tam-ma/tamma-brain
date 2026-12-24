@@ -1108,14 +1108,12 @@ fn left_out_note(n: usize) -> serde_json::Value {
 ///   would cancel that flow and move the coding run above. Only
 ///   `desktop-coding` has refusals, so any other child run passes nothing.
 ///   The coding run's own next request ends it.
-/// * a resume of a run that waits for children: it would move a child that
-///   is about a dispute. That child's own next request ends it. A coding
-///   run that waits for its refusal's flow moves itself, so it passes them.
-fn capabilities_for_cell(
-    claims: &RunClaims,
-    declared: &[String],
-    resume: bool,
-) -> Option<Vec<String>> {
+/// * any request of a run that waits for children: it would move a child
+///   that is about a dispute, also from a next-step that reports only some
+///   of them (the cell reads the capabilities first). That child's own next
+///   request ends it. A coding run that waits for its refusal's flow moves
+///   itself, so it passes them.
+fn capabilities_for_cell(claims: &RunClaims, declared: &[String]) -> Option<Vec<String>> {
     let coding = claims.workflow_id == DESKTOP_CODING_WORKFLOW_ID;
     if claims.parent_run_id.is_some() && !coding {
         return None;
@@ -1125,7 +1123,7 @@ fn capabilities_for_cell(
             .cell
             .as_ref()
             .is_some_and(|c| c.stage_id == STAGE_REFUSAL_FLOW);
-    if resume && !claims.pending_children.is_empty() && !at_flow {
+    if !claims.pending_children.is_empty() && !at_flow {
         return None;
     }
     tamma_brain_protocol::known_capabilities(Some(declared))
@@ -3688,7 +3686,7 @@ impl ElsaCellBackend {
             stage_id: req.stage_id.clone(),
             receipt,
             children,
-            capabilities: capabilities_for_cell(&claims, declared, false),
+            capabilities: capabilities_for_cell(&claims, declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -3808,7 +3806,7 @@ impl ElsaCellBackend {
             cursor.elsa_instance_id.clone(),
             cursor.bookmark_token.clone(),
         );
-        let sent = capabilities_for_cell(&claims, declared, req.resume_state.is_some());
+        let sent = capabilities_for_cell(&claims, declared);
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
@@ -3991,7 +3989,7 @@ impl ElsaCellBackend {
         now_ms: u64,
     ) -> CoreResult<Option<Advanced>> {
         let (cell, cursor) = self.pinned_cell(claims)?;
-        let sent = capabilities_for_cell(claims, declared, true);
+        let sent = capabilities_for_cell(claims, declared);
         let body = InternalCellRespondRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),

@@ -271,6 +271,7 @@ jobs:
             red_tests_edited: "1"
             refusal_dispute: "1"
             refusal_flows: "1"
+            review_call_stage: "1"
             gateway_read_only_steps: "1"
             gateway_pr_delivery: "1"
             gateway_preview_teardown: "1"
@@ -435,6 +436,7 @@ jobs:
           REQUIRE_RED_TESTS_EDITED: ${{ matrix.cell.red_tests_edited }}
           REQUIRE_REFUSAL_DISPUTE: ${{ matrix.cell.refusal_dispute }}
           REQUIRE_REFUSAL_FLOWS: ${{ matrix.cell.refusal_flows }}
+          REQUIRE_REVIEW_CALL_STAGE: ${{ matrix.cell.review_call_stage }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}

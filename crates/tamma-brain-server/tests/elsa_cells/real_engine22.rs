@@ -627,8 +627,20 @@ async fn without_the_flows(c: &Client<'_>) {
     cancelled(c, CHECK, &cur).await;
 }
 
+/// The root's run id, from `cur`'s own token: a coding run here is the root
+/// or a child of it.
+fn root_run_id(c: &Client<'_>, cur: &Cursor) -> String {
+    let tokens = c.h.state.engine.tokens();
+    let claims = tokens
+        .open_unchecked_expiry(cur.run_token.as_str().expect("token"))
+        .expect("claims");
+    claims.parent_run_id.unwrap_or(claims.run_id).to_string()
+}
+
 /// `choice` on `wait` starts `flow`: the spawn, whose child has only the
-/// codes `inputs` and its parent's run id. Sent again, the answer is the
+/// codes `inputs` and the run id of the root, also when the coding run is a
+/// child itself (the cell keeps the root's id on every run below it). Sent
+/// again, the answer is the
 /// same bytes; asked again, the same child.
 async fn flow_started(
     c: &Client<'_>,
@@ -659,7 +671,7 @@ async fn flow_started(
     assert_eq!(children[0]["workflow_id"], flow, "{}", shown(body));
     let got = children[0]["inputs"].as_object().expect("inputs");
     assert_eq!(got.len(), inputs.len() + 1, "{}", shown(body));
-    assert!(got["from_run_id"].is_string(), "{}", shown(body));
+    assert_eq!(got["from_run_id"], root_run_id(c, cur), "{}", shown(body));
     for (name, code) in inputs {
         assert_eq!(got[*name], *code, "{name}: {}", shown(body));
     }

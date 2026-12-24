@@ -204,6 +204,28 @@ fn malformed_receipt_values_get_the_cells_codes() {
             None,
         ),
         (r#"{"status":"succeeded","report":[]}"#, None),
+        // A disputed refusal's closed sets (Tamma engine 22).
+        (
+            r#"{"status":"succeeded","verification":{"verdict":"sample"}}"#,
+            Some("invalid_receipt"),
+        ),
+        (
+            r#"{"status":"succeeded","verification":{"verdict":"lifted","facts":[{"code":"doc_match","kind":"sample"}]}}"#,
+            Some("invalid_receipt"),
+        ),
+        (
+            r#"{"status":"succeeded","verification":{"verdict":"lifted","facts":[{"code":"x"},{"code":"command_unavailable","tool_state":"sample"}]}}"#,
+            Some("invalid_receipt"),
+        ),
+        (
+            r#"{"status":"succeeded","verification":{"verdict":"lifted","facts":[{"code":"doc_match","kind":"design","tool_state":null}]}}"#,
+            None,
+        ),
+        (
+            r#"{"status":"succeeded","verification":{"verdict":1}}"#,
+            None,
+        ),
+        (r#"{"status":"succeeded","verification":{"facts":5}}"#, None),
         (r#"{"status":"nope"}"#, None),
         (r#"{"status":"succeeded","report":{"met":1}}"#, None),
     ] {
