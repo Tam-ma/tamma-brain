@@ -2064,7 +2064,7 @@
       "type": "object",
       "properties": {
         "local": {
-          "description": "Caps on the output that stays on the computer; only the client checks them. Passed on as the cell sent them.",
+          "description": "Caps on the output that stays on the computer; only the client checks them. Passed on as the cell sent them. A field declares `max_items` (a list), `max_chars` (a text, or each entry of the list), or both. `sections` and `documents` (lists of ids) are not supported by any client: a flow must not use them.",
           "type": [
             "object",
             "null"

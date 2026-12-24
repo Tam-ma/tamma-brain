@@ -1839,7 +1839,10 @@ pub struct StepOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<OutputRule>>,
     /// Caps on the output that stays on the computer; only the client
-    /// checks them. Passed on as the cell sent them.
+    /// checks them. Passed on as the cell sent them. A field declares
+    /// `max_items` (a list), `max_chars` (a text, or each entry of the
+    /// list), or both. `sections` and `documents` (lists of ids) are not
+    /// supported by any client: a flow must not use them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<BTreeMap<String, serde_json::Value>>,
     /// How often the client may ask the model to correct an output that
