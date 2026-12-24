@@ -221,9 +221,11 @@ if grep -q 'SpecAcceptsOpenFindings = "stages.routes.accepts_open_findings"' "$e
   && grep -q '\[JsonPropertyName("tool_sha256")\]' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/RefusalDtos.cs"; then
   export CELL_CONTRACT_ENGINE_23=1
 fi
-# Cells that refuse a run they cannot read by name (Tamma #888): real_cell_disputes makes a
-# stored step and a stored wait unreadable in the Desktop database.
-if grep -q '409, "run_unreadable"' "$bridge_cs"; then
+# Cells that refuse a run they cannot read by name, and mark it in the active list (Tamma
+# #888): real_cell_disputes makes a stored step and a stored wait unreadable in the Desktop
+# database, and cancels such a run.
+if grep -q '409, "run_unreadable"' "$bridge_cs" \
+  && grep -q '\[JsonPropertyName("decision_unreadable")\]' "$dtos"; then
   export CELL_CONTRACT_RUN_UNREADABLE=1
 fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
