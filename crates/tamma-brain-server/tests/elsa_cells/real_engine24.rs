@@ -70,14 +70,19 @@ fn done(step: &Value) -> Value {
     as_role(json!({"status": "succeeded", "documents": []}), step)
 }
 
-/// A run of `flow` at its gate, and the wait.
+/// A run of `flow` at its gate, and the wait. The step sent again gets the
+/// same answer, byte for byte.
 async fn at_gate(c: &Client<'_>, flow: &str) -> (Cursor, Value) {
     let start = start_declaring(c, flow, CAPS).await;
     assert_eq!(start.status, StatusCode::OK, "{}", shown(&start.body));
     let mut cur = Cursor::from_start(&start);
     let draft = &start.body["directive"];
     not_announced("a step that commits nothing", draft);
-    let (kind, wait) = step_as(c, &mut cur, done(draft), CAPS).await;
+    let asked = next_declaring(c, &cur, done(draft), CAPS).await;
+    let again = next_declaring(c, &cur, done(draft), CAPS).await;
+    assert!(again.raw == asked.raw, "{}", shown(&again.body));
+    let kind = cur.apply(&asked);
+    let wait = asked.body["decision"]["body"].clone();
     assert_eq!(kind, "await_human", "{}", shown(&wait));
     assert_eq!(wait["stage_id"], "ask", "{}", shown(&wait));
     (cur, wait)
@@ -132,10 +137,6 @@ pub(super) async fn approvals_are_marked(c: &Client<'_>) {
     check_approving("a gate", &wait, Some("post"));
     let run = only_run(c, CAPS).await;
     check_approving("the gate, listed", &run["wait"], Some("post"));
-    let again = resumed_as(c, &cur, CAPS).await;
-    assert_eq!(again.status, StatusCode::OK, "{}", shown(&again.body));
-    let body = &again.body["decision"]["body"];
-    check_approving("the gate, asked again", body, Some("post"));
 
     // The commit needs an approval.
     posted(c, &mut cur, &wait).await;
