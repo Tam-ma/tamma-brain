@@ -136,7 +136,8 @@ Lite is the free tier. It serves the packs of its flow store
   takes no step, is never cached and records no event; once the wait is answered, a
   resume with its token is stale (`409`). A run parked at fan-in still refuses a resume.
   The cells refuse a resume at a wait (`409`). Lite's
-  waits never flag `orchestrator`. As a safety floor for every run and pack (not
+  waits never flag `orchestrator`; they mark `approves: true` on `approve` only (an
+  action approval, or a review with no verdict). As a safety floor for every run and pack (not
   engine-gated), an `answered_by: auto` answer is judged by what it does: it
   may not approve, decline, fall back, end a run, or reset or go past a spent
   limit. So not `abort` on any wait, not either answer to an action

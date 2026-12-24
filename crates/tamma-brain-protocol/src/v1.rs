@@ -3012,6 +3012,12 @@ pub struct WaitOption {
     /// the person may pick it; the cell decides. Must be a JSON boolean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator: bool,
+    /// Picking this option approves what the wait asks about (Tamma #892).
+    /// Left out when false, and left out means it is not an approval,
+    /// whatever its id. It says nothing about who may pick it
+    /// (`orchestrator`), nor whether the run goes on. Must be a JSON boolean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approves: bool,
 }
 
 /// Non-terminal human wait directive with question, options and expiry.

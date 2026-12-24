@@ -927,7 +927,7 @@ checked after its signature and before its delivery id is used up.
   approval or decision (question, plan decision, per-action approval, escalation), it
   suspends on a durable Elsa bookmark (`WaitForHumanResponseActivity`) with a durable
   expiry timer and returns `decision.kind = "await_human"` (`wait_id`, `kind`, optional
-  `reason_code`, optional `action_key`, `question`, `options: [{id, label, orchestrator?}]`,
+  `reason_code`, optional `action_key`, `question`, `options: [{id, label, orchestrator?, approves?}]`,
   `expires_at_ms`). The gateway seals `FLAG_AWAITING_HUMAN` into the `run_token`, rejects
   `next-step` with `409` while paused, and forwards signed `POST /v1/workflows/respond`
   (same seat/DPoP auth, optional `client_request_id` idempotency, answers up to 4000 chars)
@@ -945,7 +945,12 @@ checked after its signature and before its delivery id is used up.
   gateway passes it on unchanged on the wait, its idempotent replay and
   `/v1/workflows/active`, and forwards every `"auto"` answer to the cell, which decides:
   on an option without the flag the cell's `400 approval_requires_user` reaches the client
-  unchanged. Lite's own waits never carry the flag. A client-suspended or
+  unchanged. Lite's own waits never carry the flag. An option may also carry
+  `approves: true` (Tamma #892): picking it approves what the wait asks about. It is
+  handled the same way (left out when false, a JSON boolean, passed on unchanged), and left
+  out means it is not an approval, whatever its id and even when the run goes on after it.
+  Lite marks `approve` on an action approval and on a `review_approval_unknown` wait, and
+  nothing else. A client-suspended or
   interrupted run (with no active `wait_id`) can also resume within its bounded suspension
   window via `resume_state: "suspended" | "interrupted"`. Expired waits/suspensions resolve
   to `halt(wait_expired)` on v2 (`halt(run_expired)` on v1).

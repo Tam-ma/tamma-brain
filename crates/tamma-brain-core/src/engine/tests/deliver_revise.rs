@@ -323,7 +323,7 @@ fn past_max_loops_the_run_waits_with_change_unverified() {
     assert!(wait
         .options
         .iter()
-        .all(|o| !o.label.is_empty() && !o.orchestrator));
+        .all(|o| !o.label.is_empty() && !o.orchestrator && !o.approves));
     assert_eq!(wait.expires_at_ms, 0);
     let c = claims_of(&e, &run);
     assert!(c.is_awaiting_human() && !c.is_terminal());
