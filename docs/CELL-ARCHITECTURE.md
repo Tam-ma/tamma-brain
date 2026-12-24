@@ -313,11 +313,12 @@ never leave the gateway.
   (`ended_by_cell`), and the resume gets it. A resume with a wait's token gets the
   record when there is one. With none, the cell is asked, and only an ending it flags with
   `ended_by_cell` is sealed and answered; every other answer (`not_resumable` for an open
-  wait, an unflagged ending of an older cell, a `404`), and a cell that cannot be reached or
+  wait, an unflagged ending of an older cell, a `404`, but not `run_unreadable`, which the
+  client gets as it is), and a cell that cannot be reached or
   whose answer cannot be read, is the old `409` ("supply wait_id and choice"): nothing is
   recorded (the gateway logs the last two), and the next resume asks again. An answer or a resume at
-  a wait that the cell refuses with a `409` (an older cell's `instance_finished` or
-  `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
+  a wait that the cell refuses with a `409` (`run_unreadable`, or an older cell's
+  `instance_finished` or `needs_newer_cell`) gets the record too when there is one. A resume of a step already answered, and a receipt for one,
   answer with the record too when the run has one. A run still alive at another bookmark
   means the run moved on without this resume: the gateway's own check answers `409` (a
   stale step, or "ask again with its newest token" when the cell answered with another
@@ -789,12 +790,19 @@ its gateway therefore never starts a flow for a capability whose fields the gate
 (such as `read_only_steps` before the gateway passed `read_only` on). Exact spelling counts:
 the gateway does not trim or fold case.
 
+**A run the cell cannot read (Tamma #888).** To a next-step or a respond, an answer or a
+resume, the cell answers `409 run_unreadable` when it cannot read the step or wait it stored,
+and leaves the run as it is. The client sees `conflict: run_unreadable`. The gateway stores
+nothing for the request, so the same one goes through once the cell can read the run, and it
+counts neither as a cell failure nor as an out-of-order request of the seat. A cancel works on
+such a run.
+
 **The cell's `409` codes.** A cell's `409` reaches the client with status 409. The codes the
 cell documents (`CELL_CONFLICT_CODES`: `WORKFLOW.NOT_AVAILABLE`, `awaiting_children`,
 `awaiting_human`, `bookmark_claimed`, `child_not_finished`, `child_outcome_mismatch`,
 `fan_in_mismatch`, `instance_finished`, `instance_state_not_ready`, `needs_newer_cell`,
-`no_pending_step`, `not_awaiting_human`, `not_resumable`, `run_id_conflict`, `stage_mismatch`,
-`stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
+`no_pending_step`, `not_awaiting_human`, `not_resumable`, `run_id_conflict`,
+`run_unreadable`, `stage_mismatch`, `stale_bookmark`, `wait_id_mismatch`) reach it by name: `WORKFLOW.NOT_AVAILABLE` and
 `instance_finished` as the public codes of the same name, every other as `conflict` with the
 message `conflict: <code>`, as the cell's `400` codes do. Any other `409`, or one without a
 code, stays the generic `conflict: workflow cell rejected the step`. A cancel still reads any

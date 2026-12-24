@@ -2286,7 +2286,7 @@ pub const CELL_ERROR_INVALID_TARGETS: &str = "invalid_targets";
 /// `instance_finished`, any other as the message's code (`conflict:
 /// child_outcome_mismatch`). A code not listed here is the generic
 /// conflict.
-pub const CELL_CONFLICT_CODES: [&str; 17] = [
+pub const CELL_CONFLICT_CODES: [&str; 18] = [
     CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE,
     "awaiting_children",
     "awaiting_human",
@@ -2301,6 +2301,7 @@ pub const CELL_CONFLICT_CODES: [&str; 17] = [
     "not_awaiting_human",
     "not_resumable",
     "run_id_conflict",
+    CELL_CONFLICT_RUN_UNREADABLE,
     "stage_mismatch",
     "stale_bookmark",
     "wait_id_mismatch",
@@ -2311,6 +2312,10 @@ pub const CELL_CONFLICT_WORKFLOW_NOT_AVAILABLE: &str = "WORKFLOW.NOT_AVAILABLE";
 pub const CELL_CONFLICT_INSTANCE_FINISHED: &str = "instance_finished";
 /// The run needs a newer engine than the cell's; the cell leaves it as it is.
 pub const CELL_CONFLICT_NEEDS_NEWER_CELL: &str = "needs_newer_cell";
+/// Tamma #888: the cell cannot read the step or wait it stored for the run
+/// ([`ActiveRun::decision_unreadable`]) and leaves the run as it is. The run
+/// did not end, and the same request may pass later.
+pub const CELL_CONFLICT_RUN_UNREADABLE: &str = "run_unreadable";
 
 /// Reasons a stage that runs a flow per target fails with before it starts
 /// one (Tamma #806), besides `items_missing` and `no_targets` of

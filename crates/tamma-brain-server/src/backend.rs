@@ -59,7 +59,7 @@ use tamma_brain_protocol::{
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
-    CELL_CONFLICT_NEEDS_NEWER_CELL, MAX_FOR_EACH_FLOWS,
+    CELL_CONFLICT_NEEDS_NEWER_CELL, CELL_CONFLICT_RUN_UNREADABLE, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -2715,6 +2715,15 @@ impl ElsaCellBackend {
         }
     }
 
+    /// The run's recorded ending, or the cell's refusal `e` while it has
+    /// none.
+    fn recorded_ending_or(&self, claims: &RunClaims, e: CoreError) -> CoreResult<Advanced> {
+        match self.recorded_ending(claims) {
+            Err(CoreError::InstanceFinished) => Err(e),
+            r => r,
+        }
+    }
+
     /// How a run the cell reports finished (`409 instance_finished` to a
     /// receipt) ended: its recorded ending, else what a resume reads from
     /// the cell. A finished instance never runs again, so that resume
@@ -3729,13 +3738,11 @@ impl ElsaCellBackend {
         // A run that has ended, with an ending the bridge does not replay
         // (`409 instance_finished`: a cancel, or a step's answer), or that
         // the cell is too old to read (`needs_newer_cell`, after a
-        // rollback): the run's recorded ending, if it has one.
+        // rollback) or cannot read (`run_unreadable`): the run's recorded
+        // ending, if it has one.
         let resp = match resp {
             Err(e @ (CoreError::InstanceFinished | CoreError::Conflict(_))) => {
-                return match self.recorded_ending(&claims) {
-                    Err(CoreError::InstanceFinished) => Err(e),
-                    r => r,
-                }
+                return self.recorded_ending_or(&claims, e)
             }
             r => r?,
         };
@@ -3790,8 +3797,9 @@ impl ElsaCellBackend {
     }
 
     /// A resume with a wait's token. The run's recorded ending, if it has
-    /// one, or one the cell now says it made ([`Self::ending_at_wait`]).
-    /// Anything else is refused as ever: the wait is open, an answer may
+    /// one, or one the cell now says it made ([`Self::ending_at_wait`]). A
+    /// run the cell cannot read is refused as `run_unreadable`: no answer
+    /// could go through either. Anything else is refused as ever: the wait is open, an answer may
     /// still be on its way, the cell is from before engine 21 and never says
     /// so (a run there learns its ending through its answer), or the cell
     /// cannot be asked or its answer cannot be read. Nothing is recorded
@@ -3810,6 +3818,9 @@ impl ElsaCellBackend {
         match self.ending_at_wait(ctx, &claims, req, now_ms).await {
             Ok(Some(ended)) => return Ok(ended),
             Ok(None) => {}
+            Err(e @ CoreError::Conflict(CELL_CONFLICT_RUN_UNREADABLE)) => {
+                return self.recorded_ending_or(&claims, e)
+            }
             // Out of service, down, or an answer that cannot be read.
             Err(
                 e @ (CoreError::CellUnavailable { .. }
@@ -3838,7 +3849,8 @@ impl ElsaCellBackend {
     /// itself (`ended_by_cell`: the wait's timer, a cancel whose reply was
     /// lost) is sealed as the run's one record. `None` for any other answer,
     /// the cell's own refusals (`not_resumable`, ...) included, so an error
-    /// is the cell's only if it could not answer, else the gateway's own.
+    /// is the cell's only if it could not answer or cannot read the run
+    /// (`run_unreadable`), else the gateway's own.
     async fn ending_at_wait(
         &self,
         ctx: &AuthContext,
@@ -3871,6 +3883,7 @@ impl ElsaCellBackend {
             )
             .await;
         let resp = match resp {
+            Err(e @ CoreError::Conflict(CELL_CONFLICT_RUN_UNREADABLE)) => return Err(e),
             Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
                 return Ok(None)
             }
@@ -4103,13 +4116,13 @@ impl ElsaCellBackend {
             // The cell is too old for this run (after a rollback) and looks
             // no further: the run's recorded ending, if it has one, else the
             // run is still open and the client must know its cancel did not
-            // happen.
-            Err(e @ CoreError::Conflict(CELL_CONFLICT_NEEDS_NEWER_CELL)) => {
-                return match self.recorded_ending(&claims) {
-                    Err(CoreError::InstanceFinished) => Err(e),
-                    r => r,
-                }
-            }
+            // happen. The same if a cell ever says it cannot read the run:
+            // Tamma #888's cancels such a run and never says so here.
+            Err(
+                e @ CoreError::Conflict(
+                    CELL_CONFLICT_NEEDS_NEWER_CELL | CELL_CONFLICT_RUN_UNREADABLE,
+                ),
+            ) => return self.recorded_ending_or(&claims, e),
             // The token held here is not terminal, so any other cell conflict
             // means the run finished meanwhile (`instance_finished`). Newer
             // cells answer with the final directive instead.

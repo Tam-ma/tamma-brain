@@ -19116,6 +19116,10 @@ mod history;
 #[path = "elsa_cells/engine21.rs"]
 mod engine21;
 
+// Tamma #888: a run the cell cannot read (`409 run_unreadable`).
+#[path = "elsa_cells/unreadable.rs"]
+mod unreadable;
+
 // Tamma engine 21 on the real cells (real_cell_contract): the calls that got
 // their own type, the cell's own endings, red_tests_edited.
 #[path = "elsa_cells/real_engine21.rs"]

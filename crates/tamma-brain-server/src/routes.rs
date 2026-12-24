@@ -330,6 +330,16 @@ fn signal(st: &AppState, seat: &str, s: Signal, now: u64) -> Result<(), ApiError
     })
 }
 
+/// Whether a refused receipt or answer counts as [`Signal::OutOfOrder`]: a
+/// stale step or a conflict, but not a run the cell cannot read. That is the
+/// cell's trouble, and never a reason to block the seat.
+fn is_out_of_order(e: &CoreError) -> bool {
+    match e {
+        CoreError::Conflict(code) => *code != tamma_brain_protocol::CELL_CONFLICT_RUN_UNREADABLE,
+        e => matches!(e, CoreError::StaleStep),
+    }
+}
+
 async fn register_device(
     State(st): State<AppState>,
     gate: SeatGate,
@@ -970,7 +980,7 @@ async fn next_step(
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
-            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+            if is_out_of_order(&e) {
                 signal(&st, &seat, Signal::OutOfOrder, now)?;
             }
             return Err(e.into());
@@ -1157,7 +1167,7 @@ async fn respond(
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
-            if matches!(e, CoreError::StaleStep | CoreError::Conflict(_)) {
+            if is_out_of_order(&e) {
                 signal(&st, &seat, Signal::OutOfOrder, now)?;
             }
             return Err(e.into());

@@ -275,9 +275,17 @@ Full Brain only (Desktop pool).
   workflow, stage and times are right. Say that its current step cannot be shown right now,
   and offer to check again later. Do not show an empty question
   or answer for the person, not even with an automatic answer. Keep the run's `run_token`,
-  and do not cancel or restart the run by yourself; the person may still ask to cancel it.
-  When the cell can read it again, the mark is gone and `respond {resume_state}` goes on.
+  and never cancel or restart the run by yourself. The person can cancel it: offer that,
+  since a cancel works on such a run as on any other.
+  When the cell can read it again, the mark is gone, a `human` run has its `wait` back, and
+  the run goes on with the token you kept.
   Both fields are left out for every other run. An unknown reason means the same as none.
+- **`409` with `conflict: run_unreadable`** (`code: "conflict"`) on `next-step` or `respond`,
+  for an answer and for a resume: the same trouble, met on the run itself. The run did
+  **not** end and keeps its token, and the receipt or answer was not taken. Keep it, and
+  send the same request again later, when the person asks or once the run is listed without
+  the mark. There is no `retry_after_ms`: don't retry in a loop. Show the run as above, and
+  never start it again by yourself.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or
