@@ -262,6 +262,10 @@ write(catalog("hosted-summary", 20, {"stages": [
 # pull request comments in `answer-reviews`. Each needs its own capability (and
 # calls_and_fill, data_calls), which the run token does not keep: a client declares it on each
 # later call too, or the gateway holds the step back.
+# `post_review` is not called `review`: engine 21 at a24fdbf5 wrongly applies the coded flows'
+# rule for a stage of that name to catalog flows too (a succeeded receipt without
+# `review_approved` is a failure). Fixed in engine 22, whose contract test will use a call
+# stage named `review`.
 write(catalog("tidy-branches", 21, {"stages": [
     stage("pick"),
     stage("remove", kind="bookkeeping", reads_stages=["pick"],
@@ -270,11 +274,17 @@ write(catalog("answer-reviews", 21, {"stages": [
     stage("draft"),
     stage("reply", kind="bookkeeping", reads_stages=["draft"],
           call={"type": "forge_action", "key": "forge.pr.comment", "params": {"items": {"from": "draft.comments"}}}),
-    stage("review", kind="bookkeeping", reads_stages=["draft"],
+    stage("post_review", kind="bookkeeping", reads_stages=["draft"],
           call={"type": "forge_action", "key": "forge.pr.review.comment", "params": {"items": {"from": "draft.reviews"}}})]}))
-# Engine 21 (Tamma #872): a wait the cell's timer ends, which the cell then says it ended
-# (`ended_by_cell`). A blocked step at `hold` waits 60 seconds (the least a stage may ask
-# for). In the SaaS pool only, so the Desktop clients' catalogs are the same on every cell.
-write(catalog("short-hold", 21, {"stages": [
-    stage("hold", timeout_seconds=60, routes={"pass": "next"}),
-    stage("note")]}, pools=["saas"]))
+# Engine 21 (Tamma #874): a wait the cell's timer ends, which the cell then says it ended
+# (`ended_by_cell`). The gate `hold` waits 60 seconds (the least a stage may ask for), and its
+# expiry ends the run as `unanswered`: an ending of the flow's own, which nothing but the flag
+# tells from one a person's answer made (a pause at a blocked step always ends as
+# `wait_expired`, which the gateway knows by itself). In the SaaS pool only, so the Desktop
+# clients' catalogs are the same on every cell.
+write(catalog("short-hold", 21, {
+    "outcomes": {"unanswered": "escalate"},
+    "stages": [
+        stage("note"),
+        stage("hold", kind="gate", role="product_owner", timeout_seconds=60,
+              routes={"timed_out": {"end": "unanswered"}})]}, pools=["saas"]))

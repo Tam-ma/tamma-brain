@@ -236,8 +236,8 @@ jobs:
           # The cell after that: Tamma a24fdbf5 (engine 21: #871, the calls git_action
           # git.branch.delete.local and forge_action forge.pr.comment and
           # forge.pr.review.comment, each for clients that declare its own capability, which
-          # the run token does not keep; #872, a cell's ending it says it made itself
-          # (ended_by_cell), and subflow_unavailable with a reason; #874 and #876, a change
+          # the run token does not keep; #874, a cell's ending it says it made itself
+          # (ended_by_cell), and subflow_unavailable with a reason; #872 and #876, a change
           # to the red tests asked about with its own question, red_tests_edited, for
           # clients that declare it; with every engine before it, as below).
           - name: engine 21, a24fdbf5
@@ -274,6 +274,8 @@ jobs:
             gateway_marked_answers: "1"
             # The engine 21 capabilities: this gateway takes them from the header.
             gateway_engine_21_calls: "1"
+            # And it seals an ending only the cell's ended_by_cell marks as the cell's.
+            gateway_ended_by_cell: "1"
             gateway_red_tests_edited: "1"
           # The next cell: Tamma f7aced72 (engine 20: #862, what Tamma assumed in the coded
           # Desktop flows, beside the person's answers; #867, for a client that declares
@@ -386,6 +388,7 @@ jobs:
           REQUIRE_GATEWAY_LOCAL_FLOWS: ${{ matrix.cell.gateway_local_flows }}
           REQUIRE_GATEWAY_MARKED_ANSWERS: ${{ matrix.cell.gateway_marked_answers }}
           REQUIRE_GATEWAY_ENGINE_21_CALLS: ${{ matrix.cell.gateway_engine_21_calls }}
+          REQUIRE_GATEWAY_ENDED_BY_CELL: ${{ matrix.cell.gateway_ended_by_cell }}
           REQUIRE_GATEWAY_RED_TESTS_EDITED: ${{ matrix.cell.gateway_red_tests_edited }}
         run: tests/cell-contract/run.sh
       # The Desktop clients transcripts (made-up flows only): a new cell build's

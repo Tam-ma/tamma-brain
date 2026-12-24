@@ -11,22 +11,27 @@
       "saas"
     ],
     "tamma:catalogSpec": {
+      "outcomes": {
+        "unanswered": "escalate"
+      },
       "stages": [
-        {
-          "stage_id": "hold",
-          "title": "Hold",
-          "role": "developer",
-          "kind": "work",
-          "timeout_seconds": 60,
-          "routes": {
-            "pass": "next"
-          }
-        },
         {
           "stage_id": "note",
           "title": "Note",
           "role": "developer",
           "kind": "work"
+        },
+        {
+          "stage_id": "hold",
+          "title": "Hold",
+          "role": "product_owner",
+          "kind": "gate",
+          "timeout_seconds": 60,
+          "routes": {
+            "timed_out": {
+              "end": "unanswered"
+            }
+          }
         }
       ]
     }

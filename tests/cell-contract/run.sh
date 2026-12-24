@@ -175,8 +175,8 @@ fi
 # Engine 21 cells (Tamma a24fdbf5): the calls that got their own type, each for a client that
 # declares its own capability (#871: git_action git.branch.delete.local, forge_action
 # forge.pr.comment and forge.pr.review.comment), the cell saying it ended a run itself
-# (#872: ended_by_cell), and a change to the red tests with no reason asked about with its own
-# question for a client that declares red_tests_edited (#876; #874's red_change_repeat leads to
+# (#874: ended_by_cell), and a change to the red tests with no reason asked about with its own
+# question for a client that declares red_tests_edited (#876; #872's red_change_repeat leads to
 # the same question). real_cell_contract runs the store's made-up `tidy-branches`,
 # `answer-reviews` and `short-hold`, and made-up desktop-coding runs.
 bridge_cs="$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"
@@ -222,7 +222,7 @@ echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${
 echo ">>> Read-only steps: ${CELL_CONTRACT_READ_ONLY_STEPS:-0} (required: ${REQUIRE_READ_ONLY_STEPS:-0}, gateway required: ${REQUIRE_GATEWAY_READ_ONLY_STEPS:-0}); PR delivery: ${CELL_CONTRACT_PR_DELIVERY:-0} (required: ${REQUIRE_PR_DELIVERY:-0}, gateway required: ${REQUIRE_GATEWAY_PR_DELIVERY:-0}); preview teardown: ${CELL_CONTRACT_PREVIEW_TEARDOWN:-0} (required: ${REQUIRE_PREVIEW_TEARDOWN:-0}, gateway required: ${REQUIRE_GATEWAY_PREVIEW_TEARDOWN:-0})"
 echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_LOCAL_FLOWS:-0})"
 echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
-echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
+echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"

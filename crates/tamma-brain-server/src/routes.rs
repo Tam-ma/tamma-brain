@@ -372,7 +372,9 @@ async fn register_device(
 fn cell_failure(st: &AppState, e: &CoreError) {
     if matches!(
         e,
-        CoreError::CellUnavailable { .. } | CoreError::CellUpstream(_)
+        CoreError::CellUnavailable { .. }
+            | CoreError::SubflowUnavailable { .. }
+            | CoreError::CellUpstream(_)
     ) {
         st.metrics.cell_failure();
     }

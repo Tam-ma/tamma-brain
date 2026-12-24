@@ -1,12 +1,13 @@
 //! Tamma engine 21 (a24fdbf5) on the real cells, for real_cell_contract:
 //! the calls that got their own type (#871), each held back from a client
 //! without its own capability; the endings the cell says it made itself
-//! (#872: `ended_by_cell`), on a cancel and on a wait its timer ends; and the
-//! question about a change to the red tests (#874, #876: `red_tests_edited`),
+//! (#874: `ended_by_cell`), on a cancel and on a wait its timer ends; and the
+//! question about a change to the red tests (#872, #876: `red_tests_edited`),
 //! the person's alone, for a client that declares it, and the older questions
 //! for one that does not. Made-up flows and made-up runs only: the store's
 //! `tidy-branches`, `answer-reviews` and `short-hold` (generate.py), and
-//! made-up `desktop-coding` runs.
+//! made-up `desktop-coding` runs. Also the runs real_cell_rollback leaves on
+//! engine 21 cells for older ones (Engine21Left).
 
 use super::*;
 use tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER;
@@ -38,10 +39,20 @@ pub(super) const ENGINE_21_CALLS: [(&str, &str, &str); 3] = [
         FORGE_PR_REVIEW_COMMENT,
     ),
 ];
-/// The made-up flows with the engine 21 calls.
+/// The engine of the cells these cases are for.
+const ENGINE_21: u32 = 21;
+/// The made-up flows with the engine 21 calls. The review stage of
+/// `answer-reviews` is `post_review`, not `review`: engine 21 at a24fdbf5
+/// wrongly applies the coded flows' `review` rule to catalog flows (a
+/// succeeded receipt without `review_approved` fails). Fixed in engine 22,
+/// whose contract test will use a call stage named `review`.
 const CALL_FLOWS: [&str; 2] = ["tidy-branches", "answer-reviews"];
-/// The made-up SaaS flow whose blocked step waits 60 seconds.
+/// The made-up SaaS flow whose gate waits 60 seconds, then ends the run as
+/// HOLD_ENDING.
 const HOLD_FLOW: &str = "short-hold";
+/// How `short-hold` escalates when nobody answers: an ending of the flow's
+/// own, which the gateway takes as the cell's only from `ended_by_cell`.
+const HOLD_ENDING: &str = "unanswered";
 const NEXT_STEP: &str = "/v1/workflows/next-step";
 
 /// Cells with the engine 21 calls (Tamma #871): run.sh reads it from their
@@ -50,13 +61,13 @@ pub(super) fn engine_21_calls_found() -> bool {
     required_or_found("ENGINE_21_CALLS")
 }
 
-/// Cells that say when they ended a run themselves (Tamma #872): run.sh
+/// Cells that say when they ended a run themselves (Tamma #874): run.sh
 /// reads it from their source.
 pub(super) fn ended_by_cell_found() -> bool {
     required_or_found("ENDED_BY_CELL")
 }
 
-/// Cells with the `red_tests_edited` question (Tamma #874, #876): run.sh
+/// Cells with the `red_tests_edited` question (Tamma #872, #876): run.sh
 /// reads it from their source.
 pub(super) fn red_tests_edited_found() -> bool {
     required_or_found("RED_TESTS_EDITED")
@@ -229,139 +240,190 @@ fn first_answer(cur: &Cursor, wait: &Value, request_id: &str) -> Value {
            "client_request_id": request_id})
 }
 
-/// Engine 21 (Tamma #872): the cell says when it ended a run itself
+/// A run of `short-hold` at its gate, whose wait the cell's timer ends: its
+/// cursor and the wait. A resume there is refused while the wait is open.
+async fn at_the_hold(saas: &Client<'_>, check: &str) -> (Cursor, Value) {
+    let start = start_declaring(saas, HOLD_FLOW, "optional_max_turns, for_each").await;
+    assert_eq!(
+        start.status,
+        StatusCode::OK,
+        "{check}: {}",
+        shown(&start.body)
+    );
+    let mut cur = Cursor::from_start(&start);
+    let (kind, r) = cur
+        .step(saas, as_role(receipt(&[]), &start.body["directive"]))
+        .await;
+    assert_eq!(kind, "await_human", "{check}: {}", shown(&r.body));
+    let wait = r.body["decision"]["body"].clone();
+    let expires = wait["expires_at_ms"].as_u64().unwrap_or_default();
+    eprintln!(
+        ">>> {check}: {HOLD_FLOW} waits ({} {}), expires in {} s",
+        wait["kind"],
+        wait["reason_code"],
+        expires.saturating_sub(now_ms()) / 1000
+    );
+    assert!(expires > now_ms(), "{check}: {}", shown(&wait));
+    let open = saas
+        .post_run("/v1/workflows/respond", resume_of(&cur))
+        .await;
+    eprintln!(
+        ">>> {check}: a resume while {HOLD_FLOW} waits: HTTP {} {}",
+        open.status.as_u16(),
+        open.body["message"]
+    );
+    assert_eq!(
+        open.status,
+        StatusCode::CONFLICT,
+        "{check}: {}",
+        shown(&open.body)
+    );
+    (cur, wait)
+}
+
+/// The ending of the `short-hold` run at `wait` once the cell's timer has
+/// ended it, as a resume gets it: HOLD_ENDING, without the cell's flag. None
+/// from a gateway that does not take `ended_by_cell`, which never answers
+/// with it; one that must (REQUIRE_GATEWAY_ENDED_BY_CELL=1, its matrix entry)
+/// fails the run.
+async fn hold_ended(saas: &Client<'_>, check: &str, cur: &Cursor, wait: &Value) -> Option<Resp> {
+    let required = std::env::var("REQUIRE_GATEWAY_ENDED_BY_CELL").is_ok_and(|v| v == "1");
+    // The cell's timer, and its sweep, may come some time after the deadline.
+    let give_up = wait["expires_at_ms"].as_u64().expect("a deadline") + 240_000;
+    let ended = loop {
+        let r = saas.post_run("/v1/workflows/respond", resume_of(cur)).await;
+        if r.status == StatusCode::OK {
+            break r;
+        }
+        if now_ms() >= give_up {
+            assert!(
+                !required,
+                "{HOLD_FLOW}: no ending 4 minutes after the wait's deadline: HTTP {} {}",
+                r.status.as_u16(),
+                shown(&r.body)
+            );
+            eprintln!(
+                ">>> {check}: the ending of {HOLD_FLOW} NOT CHECKED: this gateway never answered with it (HTTP {})",
+                r.status.as_u16()
+            );
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let body = &ended.body["decision"]["body"];
+    eprintln!(
+        ">>> {check}: {HOLD_FLOW} after its deadline: {} {} (gateway required: {})",
+        ended.body["decision"]["kind"],
+        body["reason_code"],
+        u8::from(required)
+    );
+    assert_eq!(
+        ended.body["decision"]["kind"],
+        "escalate",
+        "{}",
+        shown(&ended.body)
+    );
+    assert_eq!(body["reason_code"], HOLD_ENDING, "{}", shown(&ended.body));
+    assert!(
+        !String::from_utf8_lossy(&ended.raw).contains("ended_by_cell"),
+        "{}",
+        shown(&ended.body)
+    );
+    Some(ended)
+}
+
+/// The cancel of a run at a person's wait: `halt cancelled`.
+async fn cancelled_at_a_wait(c: &Client<'_>, check: &str) -> (Cursor, Value, Resp) {
+    let (cur, wait) = blocked_at_a_wait(c, check, "hold-notes").await;
+    let ended = cancel(c, &cur.run_token).await;
+    let decision = &ended.body["decision"];
+    eprintln!(
+        ">>> {check}: cancel at the wait: HTTP {} {} {}",
+        ended.status.as_u16(),
+        decision["kind"],
+        decision["body"]["code"]
+    );
+    assert_eq!(ended.status, StatusCode::OK, "{}", shown(&ended.body));
+    assert_eq!(decision["kind"], "halt", "{}", shown(&ended.body));
+    assert_eq!(
+        decision["body"]["code"],
+        "cancelled",
+        "{}",
+        shown(&ended.body)
+    );
+    (cur, wait, ended)
+}
+
+/// A late answer to `wait` and a resume, of a run that `ended` is the one
+/// record of, each get its bytes.
+async fn the_record_again(
+    c: &Client<'_>,
+    check: &str,
+    what: &str,
+    (cur, wait, ended): (&Cursor, &Value, &Resp),
+    request_id: &str,
+) {
+    let late = after_swap(check, "a late answer", || {
+        c.post_run("/v1/workflows/respond", first_answer(cur, wait, request_id))
+    })
+    .await;
+    let resumed = after_swap(check, "a resume", || {
+        c.post_run("/v1/workflows/respond", resume_of(cur))
+    })
+    .await;
+    for (how, r) in [("a late answer", &late), ("a resume", &resumed)] {
+        eprintln!(
+            ">>> {check}: {what}: {how}: HTTP {} {} {}",
+            r.status.as_u16(),
+            r.body["code"],
+            r.body["decision"]["kind"]
+        );
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{what}: {how}: {}",
+            shown(&r.body)
+        );
+        assert!(r.raw == ended.raw, "{what}: {how}: {}", shown(&r.body));
+    }
+}
+
+/// Engine 21 (Tamma #874): the cell says when it ended a run itself
 /// (`ended_by_cell`, which stays between the cell and the gateway). A run
 /// of the made-up `hold-notes` cancelled at its wait: the cancel's `halt
 /// cancelled` is its one record, and a cancel again, a late answer to the
-/// wait (`200` now, the cell answers it with the cancel) and a resume each
-/// get the same bytes. A run of the made-up SaaS `short-hold` whose blocked
-/// step waits 60 seconds: once the cell's timer has ended it, a resume gets
-/// the ending, and a resume again and a late answer get the same bytes.
+/// wait and a resume each get the same bytes. A run of the made-up SaaS
+/// `short-hold` whose gate waits 60 seconds: a resume is `409` while it
+/// waits, and gets the ending (`escalate unanswered`, which only the flag
+/// marks as the cell's) once the cell's timer has ended it; a cancel, a late
+/// answer and a resume again get the same bytes.
 pub(super) async fn ended_by_cell_cases(c: &Client<'_>) {
     const CHECK: &str = "Ended by cell check";
+    let saas = on_pool(c, "saas");
+    let (hold, hold_wait) = at_the_hold(&saas, CHECK).await;
+
     // A cancel, then a late answer.
-    let (cur, wait) = blocked_at_a_wait(c, CHECK, "hold-notes").await;
-    let cancelled = cancel(c, &cur.run_token).await;
-    eprintln!(
-        ">>> {CHECK}: cancel at the wait: HTTP {} {} {}",
-        cancelled.status.as_u16(),
-        cancelled.body["decision"]["kind"],
-        cancelled.body["decision"]["body"]["code"]
-    );
+    let (cur, wait, ended) = cancelled_at_a_wait(c, CHECK).await;
+    let again = cancel(c, &cur.run_token).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", shown(&again.body));
+    assert!(again.raw == ended.raw, "{}", shown(&again.body));
+    let run = (&cur, &wait, &ended);
+    the_record_again(c, CHECK, "after the cancel", run, "late-after-cancel").await;
+
+    // A wait the cell's timer ends.
+    let Some(ended) = hold_ended(&saas, CHECK, &hold, &hold_wait).await else {
+        return;
+    };
+    let cancelled = cancel(&saas, &hold.run_token).await;
     assert_eq!(
         cancelled.status,
         StatusCode::OK,
         "{}",
         shown(&cancelled.body)
     );
-    assert_eq!(
-        cancelled.body["decision"]["kind"],
-        "halt",
-        "{}",
-        shown(&cancelled.body)
-    );
-    assert_eq!(
-        cancelled.body["decision"]["body"]["code"],
-        "cancelled",
-        "{}",
-        shown(&cancelled.body)
-    );
-    let again = cancel(c, &cur.run_token).await;
-    let late = c
-        .post_run(
-            "/v1/workflows/respond",
-            first_answer(&cur, &wait, "late-after-cancel"),
-        )
-        .await;
-    let resumed = c.post_run("/v1/workflows/respond", resume_of(&cur)).await;
-    for (what, r) in [
-        ("a cancel again", &again),
-        ("a late answer", &late),
-        ("a resume", &resumed),
-    ] {
-        eprintln!(
-            ">>> {CHECK}: {what} after the cancel: HTTP {} {} {}",
-            r.status.as_u16(),
-            r.body["decision"]["kind"],
-            r.body["decision"]["body"]["code"]
-        );
-        assert_eq!(r.status, StatusCode::OK, "{what}: {}", shown(&r.body));
-        assert!(r.raw == cancelled.raw, "{what}: {}", shown(&r.body));
-    }
-
-    // A wait the cell's timer ends.
-    let saas = on_pool(c, "saas");
-    let (cur, wait) = blocked_at_a_wait(&saas, CHECK, HOLD_FLOW).await;
-    let expires = wait["expires_at_ms"].as_u64().unwrap_or_default();
-    eprintln!(
-        ">>> {CHECK}: {HOLD_FLOW} waits ({} {}), expires in {} s",
-        wait["kind"],
-        wait["reason_code"],
-        expires.saturating_sub(now_ms()) / 1000
-    );
-    assert!(expires > now_ms(), "{}", shown(&wait));
-    // The cell's timer, and its sweep, may come some time after the deadline.
-    let give_up = expires + 240_000;
-    let ended = loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let r = saas
-            .post_run("/v1/workflows/respond", resume_of(&cur))
-            .await;
-        let kind = r.body["decision"]["kind"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        if r.status == StatusCode::OK && kind != "await_human" {
-            break r;
-        }
-        assert!(
-            now_ms() < give_up,
-            "{HOLD_FLOW}: the wait did not end 4 minutes after its deadline: HTTP {} {}",
-            r.status.as_u16(),
-            shown(&r.body)
-        );
-    };
-    let body = &ended.body["decision"]["body"];
-    eprintln!(
-        ">>> {CHECK}: {HOLD_FLOW} after its deadline: {} {} {}",
-        ended.body["decision"]["kind"], body["code"], body["reason_code"]
-    );
-    assert!(
-        matches!(
-            ended.body["decision"]["kind"].as_str(),
-            Some("halt" | "escalate")
-        ),
-        "{}",
-        shown(&ended.body)
-    );
-    assert!(
-        body["code"] == "wait_expired" || body["reason_code"] == "wait_expired",
-        "{}",
-        shown(&ended.body)
-    );
-    assert!(
-        !String::from_utf8_lossy(&ended.raw).contains("ended_by_cell"),
-        "{}",
-        shown(&ended.body)
-    );
-    let again = saas
-        .post_run("/v1/workflows/respond", resume_of(&cur))
-        .await;
-    let late = saas
-        .post_run(
-            "/v1/workflows/respond",
-            first_answer(&cur, &wait, "late-after-expiry"),
-        )
-        .await;
-    for (what, r) in [("a resume again", &again), ("a late answer", &late)] {
-        eprintln!(
-            ">>> {CHECK}: {what} after the expiry: HTTP {} {}",
-            r.status.as_u16(),
-            r.body["decision"]["kind"]
-        );
-        assert_eq!(r.status, StatusCode::OK, "{what}: {}", shown(&r.body));
-        assert!(r.raw == ended.raw, "{what}: {}", shown(&r.body));
-    }
+    assert!(cancelled.raw == ended.raw, "{}", shown(&cancelled.body));
+    let run = (&hold, &hold_wait, &ended);
+    the_record_again(&saas, CHECK, "after the expiry", run, "late-after-expiry").await;
 }
 
 /// A red-test hash other than the one coding_receipt reports at red.
@@ -468,7 +530,7 @@ async fn cancelled(c: &Client<'_>, check: &str, cur: &Cursor) {
     assert_eq!(r.status, StatusCode::OK, "{check}: {}", shown(&r.body));
 }
 
-/// Engines 21 (Tamma #874, #876) on made-up `desktop-coding` roots: green
+/// Engine 21 (Tamma #872, #876) on made-up `desktop-coding` roots: green
 /// reports passing tests with the red tests changed.
 ///
 /// A client that declares `red_tests_edited` (the gateway forwards it as
@@ -476,8 +538,8 @@ async fn cancelled(c: &Client<'_>, check: &str, cur: &Cursor) {
 /// reason the review rejects that the client says names a criterion
 /// (`coding.red_change_repeat: criterion_backed`) each lead to the
 /// `red_tests_edited` wait. It is the person's alone: an automatic answer,
-/// and one that does not say who answered, are the cell's `400
-/// approval_requires_user`, and the run stays at the wait; the person's
+/// and one that does not say who answered, are `400 approval_requires_user`
+/// (from the gateway, before the cell), and the run stays at the wait; the person's
 /// `abort` ends the run, and `restore_red_tests` sends it back to green.
 ///
 /// A client that does not: a blocked green asks `blocked` (retry or abort),
@@ -610,4 +672,190 @@ pub(super) async fn red_tests_edited_cases(c: &Client<'_>, gateway: bool) {
     );
     assert_eq!(wait["reason_code"], "retries_exhausted", "{}", shown(&wait));
     cancelled(c, CHECK, &cur).await;
+}
+
+/// The run at the engine 21 call it was left at, on cells that do not know
+/// it: `409 needs_newer_cell`, and nothing changes.
+async fn call_refused(c: &Client<'_>, flow: &str, cur: &Cursor, step: &Value) {
+    let r = after_swap(RB, "an engine 21 call on the rollback cells", || {
+        next_declaring(c, cur, receipt_for(step), EVERY_CAPABILITY)
+    })
+    .await;
+    eprintln!(
+        ">>> {RB}: {flow} at '{}' on the rollback cells: HTTP {}, code {}, message {}",
+        cur.stage,
+        r.status.as_u16(),
+        r.body["code"],
+        r.body["message"]
+    );
+    assert_eq!(r.status, StatusCode::CONFLICT, "{flow}: {}", shown(&r.body));
+    assert_eq!(r.body["code"], "conflict", "{flow}: {}", shown(&r.body));
+    assert_eq!(
+        r.body["message"],
+        "conflict: needs_newer_cell",
+        "{flow}: {}",
+        shown(&r.body)
+    );
+}
+
+/// What real_cell_rollback leaves on engine 21 cells for cells before them:
+/// a run of each made-up flow with an engine 21 call, at its first one; a
+/// `desktop-coding` run at the `red_tests_edited` wait; and a run a cancel
+/// ended and one the cell's timer ended, with the gateway's record of each.
+#[derive(Default)]
+pub(super) struct Engine21Left {
+    calls: Vec<(&'static str, Cursor, Value)>,
+    red_edit: Option<(Cursor, Value)>,
+    cancelled: Option<(Cursor, Value, Resp)>,
+    /// The run at its gate, until ends_recorded waits for its timer.
+    hold: Option<(Cursor, Value)>,
+    expired: Option<(Cursor, Value, Resp)>,
+}
+
+impl Engine21Left {
+    /// On the new cells: leaves each run; none for rollback cells of engine
+    /// 21 or later, which know them all.
+    pub(super) async fn leave(c: &Client<'_>, rollback_engine: u32) -> Self {
+        let mut left = Self::default();
+        if rollback_engine >= ENGINE_21 {
+            return left;
+        }
+        if ended_by_cell_found() {
+            left.hold = Some(at_the_hold(&on_pool(c, "saas"), RB).await);
+            left.cancelled = Some(cancelled_at_a_wait(c, RB).await);
+        }
+        if engine_21_calls_found() {
+            if gateway_check(RB, "ENGINE_21_CALLS", GIT_BRANCH_DELETE_LOCAL) {
+                for flow in CALL_FLOWS {
+                    let (mut cur, first) = started_in_body(c, RB, flow).await;
+                    let r = next_declaring(c, &cur, receipt_for(&first), EVERY_CAPABILITY).await;
+                    assert_eq!(cur.apply(&r), "execute", "{flow}: {}", shown(&r.body));
+                    let step = r.body["decision"]["body"].clone();
+                    let spec = store_spec(flow);
+                    let (key, _) = engine_21_call_of(&spec["stages"][1]).expect("a call");
+                    let (stage, wire) = call_stage_of(flow, key);
+                    check_call_step(RB, flow, &step, &stage, &wire);
+                    left.calls.push((flow, cur, step));
+                }
+            } else {
+                for flow in CALL_FLOWS {
+                    step_cases_not_checked(RB, flow, GIT_BRANCH_DELETE_LOCAL);
+                }
+            }
+        }
+        if red_tests_edited_found() {
+            if gateway_check(RB, "RED_TESTS_EDITED", RED_TESTS_EDITED) {
+                let mut cur = coding_at_green(c, RB, "optional_max_turns, red_tests_edited").await;
+                let (kind, r) = cur.step(c, changed_green("blocked", None)).await;
+                assert_eq!(kind, "await_human", "{}", shown(&r.body));
+                let wait = r.body["decision"]["body"].clone();
+                check_red_edit_wait(RB, &wait);
+                left.red_edit = Some((cur, wait));
+            } else {
+                step_cases_not_checked(RB, "desktop-coding", RED_TESTS_EDITED);
+            }
+        }
+        left
+    }
+
+    /// Still on the new cells, last: the timer's ending is on record.
+    pub(super) async fn ends_recorded(&mut self, c: &Client<'_>) {
+        if let Some((cur, wait)) = self.hold.take() {
+            let ended = hold_ended(&on_pool(c, "saas"), RB, &cur, &wait).await;
+            self.expired = ended.map(|ended| (cur, wait, ended));
+        }
+    }
+
+    /// A late answer and a resume of each ended run get its record.
+    async fn records(&self, c: &Client<'_>, cells: &str) {
+        let saas = on_pool(c, "saas");
+        for (seat, how, run) in [
+            (c, "cancelled", &self.cancelled),
+            (&saas, "ended by the timer", &self.expired),
+        ] {
+            if let Some((cur, wait, ended)) = run {
+                let what = format!("the run {how}, on {cells}");
+                // A request id per cells: a late answer of its own each time.
+                let id = format!("late, {how}, on {cells}").replace([' ', ','], "-");
+                the_record_again(seat, RB, &what, (cur, wait, ended), &id).await;
+            }
+        }
+    }
+
+    /// On the rollback cells: the calls are refused and left; the gateway
+    /// refuses anyone but the person at the `red_tests_edited` wait, which
+    /// those cells would let through, and the person's answer is taken; the
+    /// ended runs answer their records.
+    ///
+    /// The person's answer here is `abort`. `restore_red_tests` and
+    /// `approve_red_edit` are not checked: bb8d481 does not know them, and
+    /// by its source ends the run on both, as on `abort`. That is not the
+    /// behaviour we want, so nothing here says it is.
+    pub(super) async fn on_rollback_cells(&mut self, c: &Client<'_>) {
+        for (flow, cur, step) in &self.calls {
+            call_refused(c, flow, cur, step).await;
+        }
+        if let Some((cur, wait)) = self.red_edit.take() {
+            let wait_id = wait["wait_id"].as_str().expect("wait id");
+            for (by, id) in [(Some("auto"), "rb-red-auto"), (None, "rb-red-unsaid")] {
+                let r = after_swap(RB, "nobody's answer to red_tests_edited", || {
+                    answer_wait(c, &cur, &wait, "approve_red_edit", by, id)
+                })
+                .await;
+                eprintln!(
+                    ">>> {RB}: red_tests_edited answered by {by:?} on the rollback cells: HTTP {} {}",
+                    r.status.as_u16(),
+                    r.body["message"]
+                );
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", shown(&r.body));
+                assert_eq!(
+                    r.body["message"],
+                    "bad request: approval_requires_user",
+                    "{}",
+                    shown(&r.body)
+                );
+                let run = active_run_of(c, "desktop-coding").await;
+                assert_eq!(run["wait"]["wait_id"], wait_id, "{}", shown(&run));
+            }
+            let taken = answer_wait(c, &cur, &wait, "abort", Some("user"), "rb-red-abort").await;
+            eprintln!(
+                ">>> {RB}: the person's abort at red_tests_edited on the rollback cells: HTTP {} {} {}",
+                taken.status.as_u16(),
+                taken.body["code"],
+                taken.body["decision"]["kind"]
+            );
+            assert_eq!(taken.status, StatusCode::OK, "{}", shown(&taken.body));
+            assert!(
+                matches!(
+                    taken.body["decision"]["kind"].as_str(),
+                    Some("halt" | "escalate" | "complete")
+                ),
+                "{}",
+                shown(&taken.body)
+            );
+        }
+        self.records(c, "the rollback cells").await;
+    }
+
+    /// On the new cells again: each run left at a call goes on from it to
+    /// its end, and the ended runs answer the same bytes still.
+    pub(super) async fn on_new_cells_again(self, c: &Client<'_>) {
+        self.records(c, "the new cells again").await;
+        for (flow, mut cur, mut step) in self.calls {
+            // From the call it was left at, one step for each stage left.
+            let stages = store_spec(flow)["stages"].as_array().expect("stages").len();
+            for left in (0..stages - 1).rev() {
+                let r = after_swap(RB, "an engine 21 call on the new cells", || {
+                    next_declaring(c, &cur, receipt_for(&step), EVERY_CAPABILITY)
+                })
+                .await;
+                let from = cur.stage.clone();
+                let kind = cur.apply(&r);
+                eprintln!(">>> {RB}: {flow} on the new cells again, from '{from}': {kind}");
+                let want = if left == 0 { "complete" } else { "execute" };
+                assert_eq!(kind, want, "{flow}: {}", shown(&r.body));
+                step = r.body["decision"]["body"].clone();
+            }
+        }
+    }
 }

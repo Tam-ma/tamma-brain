@@ -4157,8 +4157,8 @@ fn gateway_check(check: &str, feature: &str, capability: &str) -> bool {
 /// Says that the run cases of `flow`, started with `capability`, did not
 /// run: this gateway does not take the capability (one before the gateway
 /// PR that added it: #119 for engines 17 to 19, #127 for engine 20's
-/// `marked_answers`, the engine 21 gateway PR for engine 21's). With REQUIRE_GATEWAY_<feature>=1, as CI sets it,
-/// gateway_check fails instead.
+/// `marked_answers`, the engine 21 gateway PR for engine 21's). With
+/// REQUIRE_GATEWAY_<feature>=1, as CI sets it, gateway_check fails instead.
 fn step_cases_not_checked(check: &str, flow: &str, capability: &str) {
     let pr = if capability == MARKED_ANSWERS {
         "#127, the gateway PR for engine 20"
@@ -6567,8 +6567,14 @@ fn event_kinds(events: &Value) -> Vec<String> {
 /// whose person's answer they take; a `hold-notes` run that went on after its
 /// event list was made unreadable, whose new list they read, and one whose
 /// list is still unreadable, which they answer `502`; and a run of the
-/// engine-20 `hosted-summary`, which they refuse as above. The new cells then
-/// take every run that is still open on again, to its next step or its end.
+/// engine-20 `hosted-summary`, which they refuse as above. On engine 21 cells,
+/// for rollback cells before it (Engine21Left): a run of `tidy-branches` and of
+/// `answer-reviews`, each left at a call the rollback cells refuse as above; a
+/// `desktop-coding` run left at `red_tests_edited`, where the gateway refuses
+/// an automatic answer and the person's is taken; and a run a cancel ended and
+/// one the cell's timer ended, whose record a late answer and a resume get, on
+/// the rollback cells and on the new cells again. The new cells then take
+/// every run that is still open on again, to its next step or its end.
 #[tokio::test]
 #[ignore = "requires the compose cells, after real_cell_contract (run.sh)"]
 async fn real_cell_rollback() {
@@ -6598,6 +6604,10 @@ async fn real_cell_rollback() {
     let (h, http) = contract_gateway();
     let c = h.client_on("rollback", "seat", CellPool::Desktop).await;
     let made_up = |title: &str| made_up_cycle(title, &[]);
+
+    // Engine 21, for rollback cells before it (Engine21Left): first, so the
+    // time its 60-second wait takes runs beside the steps below.
+    let mut engine21 = Engine21Left::leave(&c, rollback_engine).await;
 
     // 1. On the new cells: a run left at its first client step.
     let start = c
@@ -6820,6 +6830,10 @@ async fn real_cell_rollback() {
         eprintln!(">>> {RB}: (c) an engine-{REPAIR_ENGINE} run ({REPAIR_FLOW}) left at its step");
         repair_run = Some((Cursor::from_start(&start), start.body["directive"].clone()));
     }
+
+    // 1h. The engine 21 run whose wait ends by the cell's timer has ended,
+    //     and the gateway has its record.
+    engine21.ends_recorded(&c).await;
 
     // 2. Back: the old cells on the same databases, as production runs them.
     swap_cells(
@@ -7314,6 +7328,9 @@ async fn real_cell_rollback() {
         );
     }
 
+    // Engine 21 on the rollback cells.
+    engine21.on_rollback_cells(&c).await;
+
     // 3. Forward again: the new cells, with their store, take the left run on.
     swap_cells(RB, "the new cells", &forward_image, &forward_files, true);
     all_cells_ready(RB, &http, "the new cells").await;
@@ -7538,6 +7555,8 @@ async fn real_cell_rollback() {
         eprintln!(">>> {RB}: (c) on the new cells again: {kind}");
         assert_eq!(kind, "complete", "{}", shown(&done.body));
     }
+    // ...and engine 21's.
+    engine21.on_new_cells_again(&c).await;
 
     if carries_on {
         return;

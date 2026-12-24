@@ -61,7 +61,12 @@ Request and response shapes are the JSON Schemas in `schemas/v1/` (Rust clients 
   refuses for a reason that may pass (its store not read yet, the store unreachable, the
   cell's own error) is `503 CELL.UNAVAILABLE`: retry after `retry_after_ms`. Later calls
   of a run (`next-step`, `respond`, `cancel`) that the cell refuses this way are always
-  `503 CELL.UNAVAILABLE`. The cell's reason is never in the answer.
+  `503 CELL.UNAVAILABLE`. The cell's reason is not in the answer, except for a flow that the
+  run's flow runs itself: from cell engine 21 that `503` may carry `reason`, one of the
+  cell's fixed codes (such as `store_unreachable`, `store_not_checked_yet`, `not_in_store`
+  or `no_valid_version`). Retry it like any other `503`. Use `reason` only to say or log
+  why; it is left out when the cell gives none or one the gateway does not know, and new
+  values may come. The `409` never has it.
 - **Lite limits.** 2 devices per seat and 2 requests/s (burst 20), whatever the seat's tier.
   There is no daily cap on run starts (`DAILY_RUN_STARTS = 0`); setting it above 0 restores
   a per-seat cap per UTC day.
@@ -177,9 +182,12 @@ All are `POST` with a JSON body.
    `next-step` answers one: `200` with the terminal `decision` (`halt` with `run_expired`,
    `wait_expired` or `cancelled`, a `complete`, an `escalate`, ...) and the run's
    `run_token` (its one proof). Any token of the run that is not at a wait gets it; a
-   wait's token gets it only when the gateway has recorded the ending, and is otherwise
-   refused with `409` ("supply wait_id and choice"): a run at a wait learns how it ended
-   through its answer, since a late answer gets the cell's replayed ending. Every request
+   wait's token gets it too when the gateway has recorded the ending, or (from cell engine
+   21) when the cell ended the run itself, such as a wait that ran out of time or a cancel
+   whose answer you lost. While the wait is open, and on an older cell with no ending on
+   record, it is refused with `409` ("supply wait_id and choice"): there a run at a wait
+   learns how it ended through its answer, since a late answer gets the ending. A `503` with
+   `retry_after_ms` means the cell could not be asked; retry. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
    A `409` with `code: "instance_finished"` and no token means the run has ended but no
    ending is on record here (on a cell before engine 21, for example a flow that ended on
@@ -415,8 +423,8 @@ were.
 client without it is asked `retries_exhausted` or `blocked` (`retry`, `abort`) there
 instead, and `retry` puts the red tests back. Declare it at start; the gateway forwards it as
 sent, never adds it, and does not keep it in the run token. The wait is the person's alone:
-the cell answers anything but `answered_by: user` with `400 approval_requires_user`, which
-the gateway passes on unchanged. The question after `coding.red_change_repeat` (a
+the gateway answers anything but `answered_by: user` (a missing `answered_by` too) with `400
+approval_requires_user`, whichever cell the run is on, and the run stays at the wait. The question after `coding.red_change_repeat` (a
 `red_review` receipt, only with `review_approved: false`) needs no capability.
 
 ## Acceptance and review issues (Tamma #732, #737, #739)

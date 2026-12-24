@@ -649,13 +649,21 @@ pub const CAPABILITY_FORGE_PR_REVIEW_COMMENT: &str = "forge_pr_review_comment";
 /// Client capability declaring that the person can answer the
 /// `desktop-coding` question `red_tests_edited` in the client, also about a
 /// change to the red tests that nobody explained (Tamma engine 21, #876). A
-/// client without it is asked `retries_exhausted` or `blocked` there. The
-/// cell reads it at start only, so the gateway forwards it on a start and on
-/// the catalog as the client sent it, never adds it, and does not keep it in
-/// the run token. The wait is the person's alone: the cell answers any
-/// answer not `answered_by: user` with `400 approval_requires_user`, which
-/// the gateway passes on unchanged.
+/// client without it is asked `retries_exhausted` or `blocked` there. It can
+/// still get the question after its own `coding.red_change_repeat`, which
+/// needs no capability: only a client that knows the question sends that
+/// value. The cell reads the capability at start only, so the gateway
+/// forwards it on a start and on the catalog as the client sent it, never
+/// adds it, and does not keep it in the run token. The wait
+/// ([`WAIT_REASON_RED_TESTS_EDITED`]) is the person's alone.
 pub const CAPABILITY_RED_TESTS_EDITED: &str = "red_tests_edited";
+
+/// The `reason_code` of the `desktop-coding` wait about a change to the red
+/// tests (Tamma engine 21). Only the person answers it: the gateway refuses
+/// an answer that is not `answered_by: user` with `400
+/// approval_requires_user` ([`CELL_ERROR_APPROVAL_REQUIRES_USER`]) before
+/// the cell is asked, since a cell from before engine 21 would take it.
+pub const WAIT_REASON_RED_TESTS_EDITED: &str = "red_tests_edited";
 
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
@@ -4420,4 +4428,11 @@ pub struct BrainError {
     /// `local_flow.run` with a `flow` no rule names).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_capability: Option<String>,
+    /// Set with a `503 CELL.UNAVAILABLE` for a flow that this flow runs
+    /// (the cell's `subflow_unavailable`, Tamma engine 21): why the cell
+    /// cannot run it (`store_unreachable`, `cell_error`, ...). Left out when
+    /// the cell gave no reason this gateway knows. For diagnosis only: the
+    /// client retries whatever it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

@@ -1923,7 +1923,7 @@ async fn respond_now(
     let now = inner.clock.get().map(|c| c()).unwrap_or(BASE_MS);
     if let Some(rs) = req.resume_state {
         if inst.pending_wait.is_some() {
-            return StatusCode::CONFLICT.into_response();
+            return bridge_conflict("not_resumable");
         }
         if req.expired {
             let bm = advance_bookmark(&inner, &req.elsa_instance_id, "done");

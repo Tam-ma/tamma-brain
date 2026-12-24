@@ -38,8 +38,8 @@
           }
         },
         {
-          "stage_id": "review",
-          "title": "Review",
+          "stage_id": "post_review",
+          "title": "Post review",
           "role": "developer",
           "kind": "bookkeeping",
           "reads_stages": [
