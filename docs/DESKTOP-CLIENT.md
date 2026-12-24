@@ -503,10 +503,37 @@ stands: a resume (`resume_state`) answers with the coding run's next step. The l
 runs ends nothing. A request for the flow's own run does not cancel it, whatever it declares;
 the flow runs on.
 
+**Which tool is missing** (Tamma #889, engine 23, issue #135). A fact `command_not_found` or
+`check_unavailable` may say `tool_sha256`: 64 lowercase hex digits, the same for the same tool.
+Send it whenever you know the tool; it needs no capability, and older cells ignore it. A
+malformed one counts as left out, and the receipt is taken. When an agent has said that the
+tool can be used and it is missing again in the same run, the cell does not start
+`tool-availability` again: it asks `refusal_disputed`, and only the person can answer.
+
+`tool-availability` may ask the person whether to install the tool. That option is the
+person's alone (`400 approval_requires_user` for anyone else). The flow then ends with
+`install_requested`, and the coding run goes back to its stage with a brief that says so:
+install the tool as a normal action, under the run's action levels.
+
 The cell's `400`s pass on unchanged: `outcome_not_allowed`, `approval_requires_user`,
 `unexpected_dispute` (`refusal`, `dispute` or `verification` on another workflow),
 `unexpected_measured_failure` (on another workflow's start) and `no_measured_failure` (one in
 which nothing failed).
+
+## What was left open on purpose (Tamma #889)
+
+A catalog flow may offer a choice that goes on, or finishes, while something found is still
+open. Only the person can pick it: it has no `orchestrator` mark, and any other answer is `400
+approval_requires_user`. The answer that ends such a run has, beside `decision`:
+
+```json
+"accepted_open_findings": ["check", "confirm"]
+```
+
+These are the stages where the person did that, each once, in order. It is there whatever the
+ending, a cancel's included, and on every later answer about the run. Left out, nothing was
+left open this way; it is never `null` or empty. Show it in the run's report. A child run has
+its own list, on its own ending. It comes from engine 23 cells only.
 
 ## Acceptance and review issues (Tamma #732, #737, #739)
 

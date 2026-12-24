@@ -773,8 +773,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   reads it the same way: on a start, `not_in_store` or `no_valid_version` is `409
   WORKFLOW.NOT_AVAILABLE`. Where it stays a `503 CELL.UNAVAILABLE`, the client's error body
   carries the `reason` too, if it is one the gateway knows.
-* CI's real-cell check runs these on cells built from a24fdbf5 (the matrix entry "engine 21",
-  with the upgrade and rollback checks from bb8d481), over made-up flows only
+* CI's real-cell check runs these on every cell from engine 21 on (the entry "engine 22" with
+  the upgrade and rollback checks from bb8d481; engine 21 itself was never deployed), over made-up flows only
   (`tests/cell-contract/flows`: `tidy-branches`, `answer-reviews`, `short-hold`, and made-up
   `desktop-coding` runs): each call held back from a request without its capability and
   delivered with it, a late answer after a cancel and a resume after a wait the cell's timer
@@ -823,6 +823,41 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   (`tests/cell-contract/flows-next`, `real_cell_disputes`): every check before runs the flows
   all cell versions share. Its rollback leg leaves runs at `verify_refusal`, at
   `refusal_disputed` and at a refusal's flow for bb8d481.
+
+**Tamma engine 23 (4f6b6f94: #888, #889).**
+
+* `tool_sha256` on a fact of a `verification`: which tool was missing, as 64 lowercase hex
+  digits, on the facts `command_not_found` and `check_unavailable`. It goes to the cell as
+  sent and is never logged (`tests/refusal_logs.rs`). The gateway does not check it: the cell
+  counts a malformed one, or one on another fact, as absent and takes the receipt, so a `400`
+  here would be stricter than the cell. A value that is no string is a `400` in both. Cells of
+  engine 22 ignore the field, so the gateway may pass it on before the cells move.
+* What the cell does with it: once an agent has said that a tool can be used (the flow
+  `tool-availability` ended `available` or `alternative` with no person's answer), and the same
+  tool is missing again in the same run, the flow does not start again. The cell asks
+  `refusal_disputed` with no option marked for the Orchestrator, and notes
+  `refusal.flow_skipped`.
+* `accepted_open_findings` on an answer with an ending: the ids of the stages where a person
+  went on, or finished, with something found still open. The client gets it beside `decision`,
+  whatever the ending, a cancel's included. It is part of the run's one terminal record, so
+  every replay has it. The gateway passes on 1 to 64 different stage ids. It leaves any other
+  value out, with a warning that names no content, and keeps the ending; so also a list beside
+  a step.
+* **No new client capability.** Both person-only choices are options of ordinary waits: the
+  ask of a catalog flow (`accepts_open_findings`), and the question in `tool-availability` whose
+  answer ends that flow with `install_requested`. `install_requested` is an outcome of that
+  flow, not an option of `refusal_disputed`; the coding run is told of it in its next brief. The
+  cell never marks such an option for the Orchestrator and answers anyone but the person `400
+  approval_requires_user`.
+* **No token seal either.** `accepts_open_findings` needs a flow of engine 23 (the validator
+  refuses it below), and the rules about a missing tool are on only for a `desktop-coding`
+  version that itself needs engine 23. Such runs are pinned to it, so an older cell answers
+  everything about them `409 needs_newer_cell` and changes nothing.
+* CI's real-cell check runs these, and `run_unreadable` below, in `real_cell_disputes`
+  (`real_engine23.rs`), on the flows of `flows-next` that need engine 23: `desktop-coding`
+  1.2.0, `tool-availability` 1.1.0 and `accept-findings`. Its rollback leg leaves runs at both
+  person-only choices for b1bd00b5, starts a `desktop-coding` run there whose client already
+  sends `tool_sha256`, and takes them all on again.
 
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
