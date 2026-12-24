@@ -184,6 +184,11 @@ optional fields, each left out when not set:
   fixed `kind` label and the run id when it is a UUID, never a value of the body; past 4
   lines for one answer, one summary line gives the count. An answer that is not an object,
   or whose `runs` is not a list, still fails the request.
+* A cell with Tamma #888 lists a run, or a child entry, whose stored step or wait it cannot
+  read: `decision` left out, `decision_unreadable: true` and `decision_unreadable_reason`
+  (`not_decodable` or `not_readable`). The gateway passes both on. A reason it does not know,
+  in any shape, is left out and the mark stays; a reason without the mark is left out too.
+  An older cell answers such a list with an error, so the seat sees none of its runs.
 * A fan-in's `child_summaries[]` may carry `summary_id`: a random id under which the client
   keeps what the child wrote. That text never leaves the computer, and the gateway sends the
   cell only each child's instance and outcome, as before.

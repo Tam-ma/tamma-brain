@@ -3276,6 +3276,26 @@ pub struct ActiveWait {
     pub assumptions: Option<Vec<Assumption>>,
 }
 
+/// Why a cell could not read what a listed run waits for (Tamma #888).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableReason {
+    /// What is stored does not match the cell's types: a newer cell wrote
+    /// it before a rollback, or it is damaged.
+    NotDecodable,
+    /// Reading it failed in another way.
+    NotReadable,
+}
+
+/// A reason this version does not know, in any shape, is left out: it must
+/// never lose the run it stands on.
+fn known_unreadable_reason<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<UnreadableReason>, D::Error> {
+    let reason = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(reason).ok())
+}
+
 /// One unfinished run. Resume it with the `run_token` the client kept for
 /// `run_id`; this list carries no token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3288,6 +3308,19 @@ pub struct ActiveRun {
     pub waiting_for: WaitingFor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<ActiveWait>,
+    /// Tamma #888: the cell cannot read the step or wait this run is at, so
+    /// a `human` run has no `wait` here. Only ever `true`; left out for a
+    /// run the cell can read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_unreadable: Option<bool>,
+    /// Why, only with `decision_unreadable`; left out when this gateway
+    /// does not know the cell's reason.
+    #[serde(
+        default,
+        deserialize_with = "known_unreadable_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_unreadable_reason: Option<UnreadableReason>,
     /// Unfinished child runs (`waiting_for: children`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ActiveRun>,
@@ -4353,6 +4386,17 @@ pub mod internal {
         pub waiting_for: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub decision: Option<InternalCellDecision>,
+        /// Tamma #888: `true` when the cell cannot read what it stored for
+        /// the run's step or wait; `decision` is then left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decision_unreadable: Option<bool>,
+        /// Why; a reason this gateway does not know is read as left out.
+        #[serde(
+            default,
+            deserialize_with = "super::known_unreadable_reason",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub decision_unreadable_reason: Option<super::UnreadableReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_instance_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

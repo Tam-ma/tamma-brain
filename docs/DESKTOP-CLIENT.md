@@ -89,7 +89,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/next-step` | `{run_token, step_seq, stage_id, receipt}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/respond` | `{run_token, wait_id?, choice?, answer?, answered_by?: auto\|user, resume_state?: suspended\|interrupted, client_request_id?}` → `{protocol_version, run_token, decision}` |
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
-| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
+| `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
@@ -266,6 +266,18 @@ Full Brain only (Desktop pool).
   on both. A run (or a child entry) the cell reports in a form this gateway cannot read, or
   past its bounds, is left out of the list, and the rest are listed; a cell answer that is
   malformed as a whole still fails the request (`502`).
+- **A run the cell cannot read.** A run (or a child entry) in the list may say
+  `decision_unreadable: true`: the cell has the run, but cannot read the step or question
+  it is at. `waiting_for` still says `step` or `human`, and a `human` run then has no
+  `wait`. `decision_unreadable_reason` is `not_decodable` (the cell does not know what is
+  stored, for example after a rollback to an older version, or it is damaged),
+  `not_readable` (any other failure), or left out. Show the run, never hide it: its
+  workflow, stage and times are right. Say that its current step cannot be shown right now,
+  and offer to check again later. Do not show an empty question
+  or answer for the person, not even with an automatic answer. Keep the run's `run_token`,
+  and do not cancel or restart the run by yourself; the person may still ask to cancel it.
+  When the cell can read it again, the mark is gone and `respond {resume_state}` goes on.
+  Both fields are left out for every other run. An unknown reason means the same as none.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or

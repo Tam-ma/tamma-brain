@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks deploy/hetzner/paused-runs.sh with a stub docker: the SQL it sends,
 # how it asks (no password, the pool's own database container), what it
-# prints for each answer, and that it never fails. Also checks that the
+# prints for each answer, which engine it takes each cell image to have, and
+# that it never fails. Also checks that the
 # deploy workflow runs it before the cells are recreated, and that the compose
 # file has the databases it asks.
 #
@@ -19,17 +20,20 @@ fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 stub="$(mktemp -d)"
 trap 'rm -rf "$stub"' EXIT
 mkdir -p "$stub/bin"
-# The stub records its arguments and stdin, then answers as STUB_ANSWER says.
+# The stub records its arguments and stdin, then answers as STUB_ANSWER says;
+# the question about engines, in files of its own, as STUB_NEWER says.
 cat > "$stub/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$STUB_DIR/argv.$$"
 cat > "$STUB_DIR/stdin.$$"
-mv "$STUB_DIR/argv.$$" "$STUB_DIR/argv"; mv "$STUB_DIR/stdin.$$" "$STUB_DIR/stdin"
-case "$STUB_ANSWER" in
+question="" answer="$STUB_ANSWER"
+if grep -q RequiresEngine "$STUB_DIR/stdin.$$"; then question=-newer answer="${STUB_NEWER:-}"; fi
+mv "$STUB_DIR/argv.$$" "$STUB_DIR/argv$question"; mv "$STUB_DIR/stdin.$$" "$STUB_DIR/stdin$question"
+case "$answer" in
   fail) echo "service \"elsa-x-db\" is not running" >&2; exit 1 ;;
   hang) sleep 1; exit 124 ;;
   ignore-term) trap '' TERM; exec sleep 60 ;;
-  *) printf '%b' "$STUB_ANSWER" ;;
+  *) printf '%b' "$answer" ;;
 esac
 STUB
 # Records its arguments and runs the command without a limit. The real
@@ -42,22 +46,28 @@ exec "$@"
 STUB
 chmod +x "$stub/bin/docker" "$stub/bin/timeout"
 
+# The .env next to the compose file names the images, as on the host.
+compose="$stub/docker-compose.cells.yml"
+newer_line='^runs needing a newer engine: '
+
 # run <answer> <pool>...: the script's output with the stub answering.
 run() {
   local answer="$1"; shift
-  rm -f "$stub/argv" "$stub/stdin"
+  rm -f "$stub/argv" "$stub/stdin" "$stub/argv-newer" "$stub/stdin-newer"
   local status=0
   OUT="$(STUB_DIR="$stub" STUB_ANSWER="$answer" PATH="$stub/bin:$PATH" \
-    bash "$script" docker-compose.cells.yml "$@" 2>&1)" || status=$?
+    bash "$script" "$compose" "$@" 2>&1)" || status=$?
   [ "$status" -eq 0 ] || fail "exit $status for answer '$answer'"
 }
 
-# expect <name> <answer> <expected output> <pool>...
+# expect <name> <answer> <expected output> <pool>...: the paused and running
+# lines. Every pool also has one line about engines (expect_newer, below).
 expect() {
   local name="$1" answer="$2" want="$3"; shift 3
   run "$answer" "$@"
   printf -- '--- %s\n%s\n' "$name" "$OUT"
-  [ "$OUT" = "$want" ] || fail "$name: got [$OUT], want [$want]"
+  [ "$(grep -v "$newer_line" <<<"$OUT")" = "$want" ] || fail "$name: got [$OUT], want [$want]"
+  [ "$(grep -c "$newer_line" <<<"$OUT")" = "$#" ] || fail "$name: not one engine line per pool: [$OUT]"
 }
 
 want_sql='select count(*) filter (where "SubStatus" = '\''Suspended'\''), count(*) filter (where "SubStatus" <> '\''Suspended'\'') from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null;'
@@ -69,7 +79,7 @@ expect "counts" '3|1\n' $'paused runs: saas 3\nrunning runs: saas 1' saas
 # shellcheck disable=SC2016 # literal: the container expands them
 want_argv='compose
 -f
-docker-compose.cells.yml
+COMPOSE
 exec
 -T
 -e
@@ -78,6 +88,7 @@ elsa-saas-db
 sh
 -c
 exec psql -X -q -v ON_ERROR_STOP=1 -t -A -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+want_argv="${want_argv/COMPOSE/$compose}"
 [ "$(cat "$stub/argv")" = "$want_argv" ] || fail "docker arguments: $(cat "$stub/argv")"
 if grep -qiE 'password|PGPASS|-W' "$stub/argv"; then fail "a password on the command line"; fi
 
@@ -101,6 +112,68 @@ expect "tabs around the fields" '\t5\t|\t6\t\n' $'paused runs: saas 5\nrunning r
 expect "an empty field" '|4\n' $'paused runs: saas unknown\nrunning runs: saas unknown' saas
 expect "a sign" '+1|4\n' $'paused runs: saas unknown\nrunning runs: saas unknown' saas
 
+# --- Open runs that need a newer engine than the image being deployed.
+# newer <name> <answer to the engine question> <expected count> <.env lines>
+newer() {
+  local name="$1" want="$3"
+  printf '%b' "$4" > "$stub/.env"
+  export STUB_NEWER="$2"
+  run '3|1\n' saas
+  unset STUB_NEWER
+  rm -f "$stub/.env"
+  printf -- '--- %s\n%s\n' "$name" "$OUT"
+  [ "$OUT" = $'paused runs: saas 3\nrunning runs: saas 1\nruns needing a newer engine: saas '"$want" ] \
+    || fail "$name: got [$OUT], want $want"
+}
+image=ghcr.io/tam-ma/tamma-elsa
+live="TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481\n"
+# newer_sql <engine>
+newer_sql() {
+  printf '%s' 'select count(*) filter (where case when engine ~ '\''^[0-9]{1,9}$'\'' then engine::int > '"$1"' else false end), count(*) filter (where "Data" is null) from (select "Data", replace("Data", '\''\u0000'\'', '\'' '\'')::json -> '\''properties'\'' ->> '\''Tamma:BrainCell:RequiresEngine'\'' as engine from "Elsa"."WorkflowInstances" where "Status" = '\''Running'\'' and "ParentWorkflowInstanceId" is null) open_runs;'
+}
+newer "engine 16" '2|0\n' 2 "$live"
+[ "$(cat "$stub/stdin-newer")" = "$(newer_sql 16)" ] || fail "engine SQL sent: $(cat "$stub/stdin-newer")"
+[ "$(cat "$stub/argv-newer")" = "$want_argv" ] || fail "engine question asked another way: $(cat "$stub/argv-newer")"
+newer "none" ' 0 | 0 \r\n' 0 "$live"
+newer "the image for both pools" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=\nTAMMA_ELSA_SERVER_IMAGE=$image:sha-b1bd00b\n"
+[ "$(cat "$stub/stdin-newer")" = "$(newer_sql 22)" ] || fail "the shared image was not used"
+newer "a full commit in the tag" '1|0\n' 1 "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d481e5946790b64e170b0e479a75145fe9fc2\n"
+newer "a run without data" '1|1\n' unknown "$live"
+newer "a run that is not JSON" 'ERROR:  invalid input syntax for type json\n' unknown "$live"
+newer "the question fails" fail unknown "$live"
+newer "the question times out" hang unknown "$live"
+newer "rows instead of counts" 'abc-123|x\n' unknown "$live"
+newer "no answer" '' unknown "$live"
+# An image whose engine is not known is never asked about.
+for env in "" "TAMMA_ELSA_SAAS_IMAGE=$image:sha-0000000\n" "TAMMA_ELSA_SAAS_IMAGE=$image:main\n" \
+  "TAMMA_ELSA_SAAS_IMAGE=$image:sha-bb8d4810\n" "TAMMA_ELSA_DESKTOP_IMAGE=$image:sha-bb8d481\n"; do
+  newer "image not known: ${env:-no .env line}" '7|0\n' unknown "$env"
+  [ ! -e "$stub/stdin-newer" ] || fail "asked without an engine: $env"
+done
+# Each pool has its own image.
+printf 'TAMMA_ELSA_DESKTOP_IMAGE=%s:sha-f7aced7\nTAMMA_ELSA_SAAS_IMAGE=%s:sha-other\n' "$image" "$image" > "$stub/.env"
+STUB_NEWER='4|0\n' run '3|1\n' desktop saas
+rm -f "$stub/.env"
+[ "$(grep "$newer_line" <<<"$OUT")" = $'runs needing a newer engine: desktop 4\nruns needing a newer engine: saas unknown' ] \
+  || fail "two images: $OUT"
+[ "$(cat "$stub/stdin-newer")" = "$(newer_sql 20)" ] || fail "desktop's engine was not used"
+# A database that does not answer the first question is not asked a second one.
+printf '%b' "$live" > "$stub/.env"
+STUB_NEWER='4|0\n' run fail saas
+rm -f "$stub/.env"
+[ "$OUT" = $'paused runs: saas unknown\nrunning runs: saas unknown\nruns needing a newer engine: saas unknown' ] || fail "database down: $OUT"
+[ ! -e "$stub/stdin-newer" ] || fail "asked a database that is down again"
+# Every cell image CI tests has its engine in the script, as CI names it.
+engine_of() { sed -nE "s/^  $1\) echo ([0-9]+) ;;.*/\1/p" "$script"; }
+pinned=0
+while read -r engine sha; do
+  pinned=$((pinned + 1))
+  [ "$(engine_of "${sha:0:7}")" = "$engine" ] || fail "$script does not say sha-${sha:0:7} has engine $engine"
+done < <(sed -nE 's/^ +- name: engine ([0-9]+), ([0-9a-f]{8})$/\1 \2/p' .github/workflows/ci.yml)
+[ "$pinned" -ge 1 ] || fail "no engine entries found in ci.yml"
+live_sha="$(sed -nE 's/^ +- name: live sha-([0-9a-f]{7})$/\1/p' .github/workflows/ci.yml)"
+[ -n "$live_sha" ] && [ -n "$(engine_of "$live_sha")" ] || fail "$script does not know the live image's engine"
+
 # The hard cap holds when the command ignores SIGTERM: it is killed, and the
 # pool prints unknown. Needs coreutils timeout (the deploy host has it).
 real_timeout="$(command -v timeout gtimeout 2>/dev/null | grep -v "^$stub/" | head -n1 || true)"
@@ -110,11 +183,11 @@ if [ -n "$real_timeout" ] && "$real_timeout" --kill-after=1s 5s true 2>/dev/null
   if [ "$(basename "$real_timeout")" != timeout ]; then ln -s "$real_timeout" "$stub/hard/timeout"; fi
   started=$SECONDS status=0
   OUT="$(STUB_DIR="$stub" STUB_ANSWER=ignore-term PAUSED_RUNS_TIMEOUT=1s PAUSED_RUNS_KILL_AFTER=1s \
-    PATH="$stub/hard:$PATH" bash "$script" docker-compose.cells.yml saas 2>&1)" || status=$?
+    PATH="$stub/hard:$PATH" bash "$script" "$compose" saas 2>&1)" || status=$?
   took=$((SECONDS - started))
   printf -- '--- ignores SIGTERM (%ss)\n%s\n' "$took" "$OUT"
   [ "$status" -eq 0 ] || fail "ignores SIGTERM: exit $status"
-  [ "$OUT" = $'paused runs: saas unknown\nrunning runs: saas unknown' ] || fail "ignores SIGTERM: $OUT"
+  [ "$OUT" = $'paused runs: saas unknown\nrunning runs: saas unknown\nruns needing a newer engine: saas unknown' ] || fail "ignores SIGTERM: $OUT"
   [ "$took" -le 10 ] || fail "ignores SIGTERM: took ${took}s, the cap is 2s"
 elif [ -n "${CI:-}" ]; then
   fail "coreutils timeout is needed in CI"
@@ -124,7 +197,7 @@ fi
 # Durations other than <N>s are not used.
 run '1|2\n' saas
 STUB_DIR="$stub" STUB_ANSWER='1|2\n' PAUSED_RUNS_TIMEOUT='1;x' PATH="$stub/bin:$PATH" \
-  bash "$script" docker-compose.cells.yml saas >/dev/null 2>&1 || fail "a bad duration fails the script"
+  bash "$script" "$compose" saas >/dev/null 2>&1 || fail "a bad duration fails the script"
 [ "$(cat "$stub/timeout-argv")" = $'--kill-after=5s\n25s' ] || fail "a bad duration was used: $(cat "$stub/timeout-argv")"
 expect "a pool that is not a name" '1|2\n' $'paused runs: <invalid> unknown\nrunning runs: <invalid> unknown' 'saas;rm'
 [ ! -e "$stub/argv" ] || fail "asked a database for an invalid pool"
@@ -182,13 +255,15 @@ create schema "Elsa";
 create table "Elsa"."WorkflowInstances" (
   "Id" text primary key, "DefinitionId" text not null, "Status" text not null,
   "SubStatus" text not null, "ParentWorkflowInstanceId" text, "Data" text);
+-- "Data" as Elsa 3.5.3's workflow state serializer writes it (not compressed).
+-- One engine is a text inside another property, one run holds a \u0000.
 insert into "Elsa"."WorkflowInstances" values
-  ('r1', 'desktop-coding', 'Running', 'Suspended', null, '{}'),
-  ('r2', 'desktop-issue-cycle', 'Running', 'Suspended', null, '{}'),
-  ('c1', 'desktop-subtask', 'Running', 'Suspended', 'r2', '{}'),
-  ('r3', 'desktop-triage', 'Running', 'Executing', null, '{}'),
-  ('r4', 'desktop-debug', 'Running', 'Pending', null, '{}'),
-  ('r5', 'desktop-coding', 'Finished', 'Finished', null, '{}'),
+  ('r1', 'desktop-coding', 'Running', 'Suspended', null, '{"$id":"1","status":"Running","properties":{"Tamma:BrainCell:RequiresEngine":"22","other":"a \u0000 b"}}'),
+  ('r2', 'desktop-issue-cycle', 'Running', 'Suspended', null, '{"properties":{"Tamma:BrainCell:RequiresEngine":"16","other":"\u0022Tamma:BrainCell:RequiresEngine\u0022:\u002299\u0022"}}'),
+  ('c1', 'desktop-subtask', 'Running', 'Suspended', 'r2', '{"properties":{"Tamma:BrainCell:RequiresEngine":"22"}}'),
+  ('r3', 'desktop-triage', 'Running', 'Executing', null, '{"properties":{"Tamma:BrainCell:RequiresEngine":"17"}}'),
+  ('r4', 'desktop-debug', 'Running', 'Pending', null, '{"properties":{"Tamma:BrainCell:RequiresEngine":"not a number"}}'),
+  ('r5', 'desktop-coding', 'Finished', 'Finished', null, '{"properties":{"Tamma:BrainCell:RequiresEngine":"22"}}'),
   ('r6', 'desktop-coding', 'Finished', 'Cancelled', null, '{}'),
   ('r7', 'desktop-coding', 'Finished', 'Faulted', null, '{}');
 SQL
@@ -202,9 +277,22 @@ while [ "\$1" = -e ]; do envs+=(-e "\$2"); shift 2; done
 shift
 exec "$real_docker" exec -i "\${envs[@]}" "$name" "\$@"
 STUB
-  OUT="$(PATH="$stub/bin:$PATH" bash "$script" docker-compose.cells.yml desktop)"
-  printf -- '--- real Postgres\n%s\n' "$OUT"
-  [ "$OUT" = $'paused runs: desktop 2\nrunning runs: desktop 2' ] || fail "real Postgres: $OUT"
+  # real <name> <image tag> <expected engine count>
+  real() {
+    echo "TAMMA_ELSA_DESKTOP_IMAGE=$image:$2" > "$stub/.env"
+    OUT="$(PATH="$stub/bin:$PATH" bash "$script" "$compose" desktop)"
+    printf -- '--- real Postgres, %s\n%s\n' "$1" "$OUT"
+    [ "$OUT" = $'paused runs: desktop 2\nrunning runs: desktop 2\nruns needing a newer engine: desktop '"$3" ] || fail "real Postgres, $1: $OUT"
+  }
+  real "engine 16" sha-bb8d481 2
+  real "engine 20" sha-f7aced7 1
+  real "engine 22" sha-b1bd00b 0
+  # One run that cannot be read: that count is unknown, the others stay.
+  for data in "'not json'" "null"; do
+    "$real_docker" exec "$name" psql -X -q -U elsa -d elsa \
+      -c "update \"Elsa\".\"WorkflowInstances\" set \"Data\" = $data where \"Id\" = 'r4'"
+    real "a run with data $data" sha-bb8d481 unknown
+  done
   # Read-only: a write in the same session settings is refused.
   if "$real_docker" exec -e PGOPTIONS='-c default_transaction_read_only=on' "$name" \
        psql -X -q -U elsa -d elsa -c 'delete from "Elsa"."WorkflowInstances"' >/dev/null 2>&1; then

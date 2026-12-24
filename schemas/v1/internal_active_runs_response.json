@@ -774,6 +774,24 @@
             }
           ]
         },
+        "decision_unreadable": {
+          "description": "Tamma #888: `true` when the cell cannot read what it stored for the run's step or wait; `decision` is then left out.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "decision_unreadable_reason": {
+          "description": "Why; a reason this gateway does not know is read as left out.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnreadableReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "elsa_instance_id": {
           "type": "string"
         },
@@ -2035,6 +2053,25 @@
         }
       },
       "additionalProperties": false
+    },
+    "UnreadableReason": {
+      "description": "Why a cell could not read what a listed run waits for (Tamma #888).",
+      "oneOf": [
+        {
+          "description": "What is stored does not match the cell's types: a newer cell wrote it before a rollback, or it is damaged.",
+          "type": "string",
+          "enum": [
+            "not_decodable"
+          ]
+        },
+        {
+          "description": "Reading it failed in another way.",
+          "type": "string",
+          "enum": [
+            "not_readable"
+          ]
+        }
+      ]
     },
     "WaitOption": {
       "description": "One selectable choice offered by an `AwaitHumanDirective`. Stable `id` is the contract echoed back in `RespondRequest::choice`.",

@@ -10590,6 +10590,8 @@ async fn active_runs_name_children_by_their_client_run_ids() {
             stage_label: "Red".into(),
             waiting_for: "step".into(),
             decision: None,
+            decision_unreadable: None,
+            decision_unreadable_reason: None,
             child_instance_ids: None,
             children,
             child_states: None,
@@ -13337,6 +13339,8 @@ async fn a_token_key_rotation_never_renames_a_child() {
         stage_label: "Red".into(),
         waiting_for: "step".into(),
         decision: None,
+        decision_unreadable: None,
+        decision_unreadable_reason: None,
         child_instance_ids: None,
         children: None,
         child_states: None,
@@ -17205,6 +17209,89 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     let m = t.h.get("/v1/metrics").await.raw;
     assert!(
         metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
+        "{}",
+        String::from_utf8_lossy(&m)
+    );
+}
+
+/// Tamma #888: a run or child whose stored step or wait the cell cannot
+/// read is listed with the cell's mark, and nothing is dropped. A reason
+/// this gateway does not know leaves only the reason out. A readable run
+/// has neither field, whatever else the cell says of it.
+#[tokio::test]
+async fn an_active_run_the_cell_cannot_read_is_listed_with_its_mark() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ur", "seat-ur", CellPool::Desktop)
+            .await;
+    let marked = |run_id: &str, stage: &str, waiting_for: &str, reason: Value| {
+        let mut v = active_entry(run_id, stage, 2);
+        v["waiting_for"] = json!(waiting_for);
+        v["decision_unreadable"] = json!(true);
+        v["decision_unreadable_reason"] = reason;
+        v
+    };
+    let id = || uuid::Uuid::new_v4().to_string();
+    let step = marked(&id(), "at-step", "step", json!("not_decodable"));
+    let human = marked(&id(), "at-wait", "human", json!("not_readable"));
+    let unknown = marked(&id(), "unknown", "step", json!("made_up_reason"));
+    let parent_id = id();
+    let mut parent = active_entry(&parent_id, "parent", 2);
+    parent["waiting_for"] = json!("children");
+    parent["children"] = json!([
+        marked(&parent_id, "child", "step", json!("not_decodable")),
+        active_entry(&parent_id, "good-child", 1),
+    ]);
+    let good = active_entry(&id(), "good", 1);
+    // Not the cell's to say: a reason, or a `false`, without the mark.
+    let mut unmarked = active_entry(&id(), "unmarked", 1);
+    unmarked["decision_unreadable"] = json!(false);
+    unmarked["decision_unreadable_reason"] = json!("not_readable");
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({"protocol_version": "v2",
+               "runs": [step, human, unknown, parent, good, unmarked]}),
+    );
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let runs = r.body["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 6, "{}", r.body);
+    let children = runs[3]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 2, "{}", r.body);
+    let mark = |v: &Value| {
+        (
+            v["stage_id"].as_str().expect("stage").to_owned(),
+            v["waiting_for"].as_str().expect("waiting_for").to_owned(),
+            v.get("decision_unreadable").cloned(),
+            v.get("decision_unreadable_reason").cloned(),
+        )
+    };
+    let want = |stage: &str, waiting_for: &str, mark: bool, reason: Option<&str>| {
+        (
+            stage.to_owned(),
+            waiting_for.to_owned(),
+            mark.then_some(json!(true)),
+            reason.map(|r| json!(r)),
+        )
+    };
+    assert_eq!(
+        runs.iter().chain(children).map(mark).collect::<Vec<_>>(),
+        [
+            want("at-step", "step", true, Some("not_decodable")),
+            want("at-wait", "human", true, Some("not_readable")),
+            want("unknown", "step", true, None),
+            want("parent", "children", false, None),
+            want("good", "step", false, None),
+            want("unmarked", "step", false, None),
+            want("child", "step", true, Some("not_decodable")),
+            want("good-child", "step", false, None),
+        ]
+    );
+    assert!(runs[1].get("wait").is_none(), "{}", r.body);
+    assert!(!String::from_utf8_lossy(&r.raw).contains("made_up_reason"));
+    let m = t.h.get("/v1/metrics").await.raw;
+    assert!(
+        metrics_has(&m, "tamma_brain_active_runs_dropped_total 0"),
         "{}",
         String::from_utf8_lossy(&m)
     );

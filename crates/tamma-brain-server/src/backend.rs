@@ -1490,6 +1490,7 @@ fn public_run(
         }
         None => (Vec::new(), None),
     };
+    let unreadable = r.decision_unreadable == Some(true);
     Some(ActiveRun {
         run_id: r.run_id,
         workflow_id: r.workflow_id,
@@ -1498,6 +1499,8 @@ fn public_run(
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         wait,
+        decision_unreadable: unreadable.then_some(true),
+        decision_unreadable_reason: r.decision_unreadable_reason.filter(|_| unreadable),
         children,
         child_states,
         round: r.round,

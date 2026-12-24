@@ -2246,6 +2246,8 @@ async fn active(
                     .clone()
                     .filter(|_| human)
                     .map(InternalCellDecision::AwaitHuman),
+                decision_unreadable: None,
+                decision_unreadable_reason: None,
                 child_instance_ids: Some(vec![]),
                 child_states: inner.active_child_states.lock().expect("lock").clone(),
                 children: inner.active_children.lock().expect("lock").clone(),
