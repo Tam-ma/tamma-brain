@@ -792,7 +792,7 @@ impl Engine21Left {
     /// by its source ends the run on both, as on `abort`. That is not the
     /// behaviour we want, so nothing here says it is. What to do about such
     /// runs is in docs/HETZNER-DEPLOYMENT.md, **Rollback**: "Before rolling
-    /// back below engine 21, answer or note runs waiting at ...".
+    /// back below engine 21, look for runs waiting at these questions".
     pub(super) async fn on_rollback_cells(&mut self, c: &Client<'_>) {
         for (flow, cur, step) in &self.calls {
             call_refused(c, flow, cur, step).await;

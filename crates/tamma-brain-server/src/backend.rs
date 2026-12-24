@@ -3806,16 +3806,19 @@ impl ElsaCellBackend {
         match self.ending_at_wait(ctx, &claims, req, now_ms).await {
             Ok(Some(ended)) => return Ok(ended),
             Ok(None) => {}
-            // The cell gave the ending and the gateway's own store could
-            // not take it: worth a retry.
-            Err(e @ CoreError::StoreUnavailable { .. }) => return Err(e),
-            // The cell's own refusal (`not_resumable`, ...) is no news.
-            Err(e) if e.http_status() < 500 => {}
-            Err(e) => tracing::warn!(
+            // Out of service, down, or an answer that cannot be read.
+            Err(
+                e @ (CoreError::CellUnavailable { .. }
+                | CoreError::SubflowUnavailable { .. }
+                | CoreError::CellUpstream(_)
+                | CoreError::UnknownCallType(_)),
+            ) => tracing::warn!(
                 endpoint = PATH_RESPOND,
                 status = e.http_status(),
                 "elsa cell could not answer a resume at a wait; refused as an open wait"
             ),
+            // The gateway's own: its store, the token, the step limit.
+            Err(e) => return Err(e),
         }
         // Another request may have recorded the ending meanwhile.
         match self.recorded_ending(&claims) {
@@ -3829,7 +3832,9 @@ impl ElsaCellBackend {
     /// Asks the cell how the run at a wait ended. From engine 21 it answers
     /// any resume of a finished run with its ending, and one it says it made
     /// itself (`ended_by_cell`: the wait's timer, a cancel whose reply was
-    /// lost) is sealed as the run's one record. `None` for any other answer.
+    /// lost) is sealed as the run's one record. `None` for any other answer,
+    /// the cell's own refusals (`not_resumable`, ...) included, so an error
+    /// is the cell's only if it could not answer, else the gateway's own.
     async fn ending_at_wait(
         &self,
         ctx: &AuthContext,
@@ -3851,7 +3856,7 @@ impl ElsaCellBackend {
             resume_state: req.resume_state,
             expired: false,
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
                 claims.pool,
@@ -3860,7 +3865,13 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await?;
+            .await;
+        let resp = match resp {
+            Err(e) if e.http_status() < 500 && !matches!(e, CoreError::PoolMismatch) => {
+                return Ok(None)
+            }
+            r => r?,
+        };
         if resp.ended_by_cell.is_none() || !cell_ended(&resp)? {
             return Ok(None);
         }

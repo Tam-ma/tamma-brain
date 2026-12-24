@@ -522,6 +522,60 @@ async fn a_resume_at_a_wait_the_cell_cannot_answer_is_the_old_refusal() {
     assert!(again.raw == ended.raw, "{}", shown(&again.body));
 }
 
+/// The gateway's own errors on a resume at a wait are not the cell's
+/// refusals: each reaches the client as itself. Here the run is at its last
+/// step number, its token names no cell, and the store cannot take the
+/// ending the cell gave.
+#[tokio::test]
+async fn a_resume_at_a_wait_keeps_the_gateways_own_errors() {
+    let store = ScriptedStore::new();
+    let t = engine_21_topology(&store).await;
+    let owner =
+        t.h.client_on("tenant-eg", "seat-eg", CellPool::Desktop)
+            .await;
+    let mut wait = at_a_wait(&t, &owner).await;
+    let tokens = t.h.state.engine.tokens();
+    let claims = tokens
+        .open_unchecked_expiry(wait.run_token.as_str().expect("token"))
+        .expect("open");
+    let sealed = |c| json!(tokens.seal(&c).expect("seal"));
+    let mut last = claims.clone();
+    last.step_seq = u32::MAX;
+    let last = sealed(last);
+    let mut no_cell = claims;
+    no_cell.cell_id = None;
+    let no_cell = sealed(no_cell);
+    t.desktop[0].end_roots_with(halt(HaltCode::Cancelled));
+    let ask =
+        |token: &Value| owner.respond(json!({"run_token": token, "resume_state": "suspended"}));
+
+    *store.read_as.lock().expect("lock") = Some(RunMark {
+        high_water: Some(u32::MAX - 1),
+        position: None,
+    });
+    let r = ask(&last).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(
+        r.body["message"], "conflict: step sequence limit reached",
+        "{}",
+        r.body
+    );
+
+    let r = ask(&no_cell).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+
+    store.fail_marks.store(true, Relaxed);
+    let r = ask(&wait.run_token).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_retry_later(&r);
+    store.fail_marks.store(false, Relaxed);
+
+    // Nothing was recorded: the ending is still there to get.
+    let ended = ask(&wait.run_token).await;
+    is_ending(&ended, "halt");
+    wait.apply(&ended);
+}
+
 /// Two replicas of one gateway over one store and one cell, and a client
 /// of each on the same seat.
 async fn two_replicas(store: &Arc<ScriptedStore>) -> (Topology, Harness) {
@@ -622,17 +676,16 @@ async fn a_resume_against_an_answer_on_its_way_never_makes_a_second_record() {
             message: "The person stopped this work.".into(),
         })
     };
-    let hold = Duration::from_millis(400);
-    let after = Duration::from_millis(100);
 
     // The answer ended the run in the cell; its reply is on its way.
     let wait = at_a_wait(&t, &owner).await;
     t.desktop[0].respond_with(stopped());
-    t.desktop[0].delay_next_respond_reply(hold);
+    let gate = t.desktop[0].hold_next_answer_reply();
     let (answered, resumed) = tokio::join!(owner.respond(answer_go(&wait, "user")), async {
-        tokio::time::sleep(after).await;
+        gate.held().await;
         let r = owner_b.respond(resume_of(&wait)).await;
         assert!(record_of(&t, &store, &wait).is_none(), "not the resume's");
+        gate.open();
         r
     });
     is_the_wait_refusal(&resumed, "the answer is on its way");
@@ -644,11 +697,13 @@ async fn a_resume_against_an_answer_on_its_way_never_makes_a_second_record() {
 
     // The resume's reply is on its way; the answer ends the run meanwhile.
     let wait = at_a_wait(&t, &owner).await;
-    t.desktop[0].delay_next_respond_reply(hold);
+    let gate = t.desktop[0].hold_next_resume_reply();
     let (resumed, answered) = tokio::join!(owner_b.respond(resume_of(&wait)), async {
-        tokio::time::sleep(after).await;
+        gate.held().await;
         t.desktop[0].respond_with(stopped());
-        owner.respond(answer_go(&wait, "user")).await
+        let r = owner.respond(answer_go(&wait, "user")).await;
+        gate.open();
+        r
     });
     is_ending(&answered, "escalate");
     assert!(resumed.raw == answered.raw, "{}", shown(&resumed.body));
@@ -672,10 +727,12 @@ async fn a_resume_against_an_answer_on_its_way_never_makes_a_second_record() {
     // The run goes on from the answer.
     let mut wait = at_a_wait(&t, &owner).await;
     let asked = resume_of(&wait);
-    t.desktop[0].delay_next_respond_reply(hold);
+    let gate = t.desktop[0].hold_next_resume_reply();
     let (resumed, answered) = tokio::join!(owner_b.respond(asked), async {
-        tokio::time::sleep(after).await;
-        owner.respond(answer_go(&wait, "user")).await
+        gate.held().await;
+        let r = owner.respond(answer_go(&wait, "user")).await;
+        gate.open();
+        r
     });
     is_the_wait_refusal(&resumed, "the run went on");
     assert!(record_of(&t, &store, &wait).is_none());

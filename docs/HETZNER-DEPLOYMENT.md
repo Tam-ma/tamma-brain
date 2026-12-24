@@ -131,9 +131,9 @@ The gateway side is already deployed: it passes on `assumptions` and `history_in
 
 Before a rollback, look in the engine 20 cells' logs for runs with an unreadable history and note their ids, since the `bb8d481` cells will not show them. The cell logs `The stored events of instance <id> cannot be read. They are kept in Tamma:BrainCell:EventsUnreadable; a new list starts` (an error) when it writes the next event of such a run. A run with no event since has no such line yet; only its events answer says `history_incomplete: true`.
 
-Before rolling back below engine 21, answer or note runs waiting at `red_tests_edited` or `unverified_change`:
-- `red_tests_edited` (`desktop-coding`): on the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
-- `unverified_change` (`desktop-issue-cycle`): the old engine takes an automatic `retry` too, not only the person's, and either way goes back to the push, pull request or merge step it stopped at. Engine 21 verifies the change again first; the old engine does not.
+Before rolling back below engine 21, look for runs waiting at these questions. What `bb8d481` does with them was read from its source, not seen in a run.
+- `unverified_change` (`desktop-issue-cycle`), or `same_result_after_answer` that came from an unverified change: these runs must be answered on the new engine or cancelled **before** the rollback. The old engine takes an automatic `retry`, and then pushes, opens the pull request or merges without verifying the change again. A person's `retry` there does the same.
+- `red_tests_edited` (`desktop-coding`): answer or note them. On the old engine either choice (`restore_red_tests` or `approve_red_edit`) ends the run as `escalate red_tests_edited`.
 
 Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the engine 20 cells stays open after a rollback.
 

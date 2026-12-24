@@ -181,6 +181,9 @@ struct Inner {
     /// The next `respond` is answered at once and its reply held back this
     /// long (milliseconds): a reply still on its way while others go on.
     respond_reply_delay_ms: AtomicU64,
+    /// The next resume (`true`) or answer (`false`) is done at once, and
+    /// its reply held back until the test opens the gate.
+    respond_gate: Mutex<Option<(bool, RespondGate)>>,
     /// Requests still to hold at the rendezvous, and the barrier they meet
     /// at: each waits there until all have arrived, so they provably run
     /// at the same time.
@@ -199,6 +202,29 @@ struct Inner {
     catalog_text: Mutex<Option<(u16, String)>>,
     /// Per tenant, before `catalog_reply`.
     catalog_by_tenant: Mutex<HashMap<String, (u16, Value)>>,
+}
+
+/// A reply the stand-in cell holds back until the test says so: the
+/// request it holds is known to be done in the cell, whatever the machine's
+/// speed.
+#[derive(Clone, Default)]
+pub struct RespondGate {
+    held: Arc<tokio::sync::Notify>,
+    opened: Arc<tokio::sync::Notify>,
+}
+
+impl RespondGate {
+    /// Waits until the cell has done the request and holds its reply.
+    pub async fn held(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.held.notified())
+            .await
+            .expect("the request never reached the cell");
+    }
+
+    /// Lets the reply go.
+    pub fn open(&self) {
+        self.opened.notify_one();
+    }
 }
 
 /// One stand-in cell in each pool, for tests of the gateway itself.
@@ -275,6 +301,7 @@ impl MockCell {
             engine_21_endings: std::sync::atomic::AtomicBool::new(false),
             ended_by_cell: Mutex::new(std::collections::HashSet::new()),
             respond_reply_delay_ms: AtomicU64::new(0),
+            respond_gate: Mutex::new(None),
             rendezvous: Mutex::new(None),
             not_delivered_body: Mutex::new(None),
             duplicate_instance_id: Mutex::new(None),
@@ -496,6 +523,23 @@ impl MockCell {
         self.inner
             .respond_reply_delay_ms
             .store(ms, Ordering::Relaxed);
+    }
+
+    /// The next resume is done at once, and its reply reaches the gateway
+    /// only once the gate is opened. Answers pass it by.
+    pub fn hold_next_resume_reply(&self) -> RespondGate {
+        self.hold_reply(true)
+    }
+
+    /// The same for the next answer to a wait; resumes pass it by.
+    pub fn hold_next_answer_reply(&self) -> RespondGate {
+        self.hold_reply(false)
+    }
+
+    fn hold_reply(&self, resume: bool) -> RespondGate {
+        let gate = RespondGate::default();
+        *self.inner.respond_gate.lock().expect("lock") = Some((resume, gate.clone()));
+        gate
     }
 
     /// The next `n` requests wait inside the cell until all `n` have
@@ -1848,7 +1892,19 @@ async fn respond_wait(
     tenant: Extension<VerifiedTenant>,
     req: Json<InternalCellRespondRequest>,
 ) -> Response {
+    let resume = req.resume_state.is_some();
     let reply = respond_now(State(inner.clone()), tenant, req).await;
+    let gate = {
+        let mut g = inner.respond_gate.lock().expect("lock");
+        match &*g {
+            Some((of_resume, _)) if *of_resume == resume => g.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, gate)) = gate {
+        gate.held.notify_one();
+        gate.opened.notified().await;
+    }
     let delay = inner.respond_reply_delay_ms.swap(0, Ordering::Relaxed);
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;

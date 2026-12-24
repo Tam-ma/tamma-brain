@@ -187,7 +187,8 @@ All are `POST` with a JSON body.
    whose answer you lost. While the wait is open, on an older cell with no ending on record,
    and while the cell cannot be asked, it is refused with the same `409` ("supply wait_id and
    choice"). That `409` does not say the run is still going: a later resume asks again, and a
-   late answer to the wait gets the ending too. Every request
+   late answer to the wait gets the ending too. A resume at a wait can still get a `503` with
+   `retry_after_ms`, when the gateway's own store cannot answer: retry it. Every request
    that finds the run ended gets the same bytes; tell the person how it ended.
    A `409` with `code: "instance_finished"` and no token means the run has ended but no
    ending is on record here (on a cell before engine 21, for example a flow that ended on
