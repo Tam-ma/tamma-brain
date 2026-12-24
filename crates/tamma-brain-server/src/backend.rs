@@ -2060,7 +2060,9 @@ fn condition_ok(
 
 /// One field of `local` (`ValidateLocal`): `sections` and `documents` list
 /// 1 to 16 ids; any other has `max_items` (1 to 100), `max_chars` (1 to
-/// 10000) or both, and nothing else.
+/// 10000) or both, and nothing else. No client supports `sections` and
+/// `documents`. They pass here because the cell lets a flow have them: the
+/// client refuses the step, and the cell is not at fault (`502`).
 fn local_field_ok(name: &str, v: &serde_json::Value) -> bool {
     if matches!(name, "sections" | "documents") {
         return v.as_array().is_some_and(|ids| {

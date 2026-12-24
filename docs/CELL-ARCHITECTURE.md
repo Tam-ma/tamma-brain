@@ -414,11 +414,23 @@ before the cell sees it:
   `bool`, `sha256`; `result_from` an enum of the report; `rules` 1 to 8, each one of `eq`,
   `ne`, `gt`, `lte` (a count against a count), `is` (a bool against `true` or `false`), `in`
   (an enum against some of its values); `local` 1 to 16 fields, `sections` and `documents`
-  listing 1 to 16 ids, any other with `max_items` 1 to 100 and/or `max_chars` 1 to 10000; a
+  listing 1 to 16 ids, any other with `max_items` 1 to 100 and/or `max_chars` 1 to 10000 (see below); a
   `hash` with exactly one of `lock` and `match`: with `match` always the locked value (a
   SHA-256 in lower-case hex), with `lock` none. With `result_from`, each rule's result is one of
   that enum's values or `failed` (the cell keeps that enum equal to the stage's result set, which
   is not on the step, so the gateway checks against the enum).
+* A flow gives each `output.local` field `max_items`, `max_chars` or both. `sections` and
+  `documents` are not supported by any client: nothing says what a reply must hold for them, and
+  Desktop refuses the step with `unsupported`. The gateway still passes them on, because the cell
+  lets a flow have them.
+* Desktop has limits on `output` that neither the cell nor the gateway checks. A step past one
+  ends with `output_invalid`:
+  * It keeps 64 KiB (65536 bytes) of a step's saved output. When the local caps together allow
+    more (`max_items`, or 1, times `max_chars`, summed), the step is refused before it runs.
+    When a local field is not whole in the saved output, the step fails.
+  * `status`, `data`, `files`, `full_json_path` and `data_omitted_inline` cannot be field names
+    in `report` or `local`. `summary` can be one in `local` only.
+  * A name cannot be in both `report` and `local`.
 * Engine 20 (Tamma f7aced72) adds `output.repair_turns`: how often the client may ask the
   model to correct an output that does not fit, 0 to 3 (left out means 1, and only the client
   counts them). The gateway passes it on as the cell sent it and leaves it out when the cell

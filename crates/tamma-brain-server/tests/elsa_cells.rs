@@ -11403,8 +11403,14 @@ async fn output_and_hash_reach_the_client_within_bounds() {
         .find(|s| s["hash"].get("lock").is_some())
         .expect("lock")["hash"]
         .clone();
+    // No client supports `sections` and `documents`, but the cell lets a flow
+    // have them: the gateway passes them on, and the client refuses the step.
+    let mut lists = step["output"].clone();
+    lists["local"]["sections"] = json!(["intro", "plan"]);
+    lists["local"]["documents"] = json!(["plan"]);
     for (field, v) in [
         ("output", step["output"].clone()),
+        ("output", lists),
         ("hash", step["hash"].clone()),
         ("hash", lock),
     ] {
@@ -11500,6 +11506,54 @@ async fn output_and_hash_reach_the_client_within_bounds() {
             r.body
         );
     }
+}
+
+/// The contract's examples keep to what a client can run: a local field has
+/// `max_items`, `max_chars` or both, no name a saved step result has for
+/// itself, none that is also reported, and caps within the 64 KiB kept.
+#[test]
+fn contract_examples_declare_output_a_client_supports() {
+    let f = contract_fixture();
+    let none = serde_json::Map::new();
+    let mut seen = 0;
+    for output in f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter_map(|s| s.get("output"))
+    {
+        let part = |name: &str| output[name].as_object().unwrap_or(&none);
+        let (report, local) = (part("report"), part("local"));
+        assert!(!report.contains_key("summary"));
+        for name in report.keys().chain(local.keys()) {
+            assert!(
+                ![
+                    "status",
+                    "data",
+                    "files",
+                    "full_json_path",
+                    "data_omitted_inline",
+                ]
+                .contains(&name.as_str()),
+                "{name}"
+            );
+        }
+        let mut most = 0;
+        for (name, caps) in local {
+            seen += 1;
+            assert!(!report.contains_key(name), "{name}");
+            let caps = caps.as_object().expect("caps, not a list of ids");
+            assert!(!caps.is_empty(), "{name}");
+            assert!(
+                caps.keys().all(|c| c == "max_items" || c == "max_chars"),
+                "{name}"
+            );
+            let cap = |c: &str, or: u64| caps.get(c).map_or(or, |n| n.as_u64().expect("count"));
+            most += cap("max_items", 1) * cap("max_chars", 0);
+        }
+        assert!(most <= 64 * 1024, "{most}");
+    }
+    assert!(seen > 0, "an example with local fields");
 }
 
 /// Engine 20's `repair_turns` (0 to 3) reaches the client as the cell sent
