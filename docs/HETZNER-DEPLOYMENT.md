@@ -99,7 +99,7 @@ To move to a newer image, set the SaaS variable, run the deploy and check that p
 
 #### Moving the cells to engine 22 (`sha-b1bd00b`): done
 
-**Done on 2026-12-24, both pools, SaaS first, with the gateway at `28c5aaf`.** No run was open at the move, and there were no problems. Both pools moved on to engine 23 (`sha-4f6b6f9`) later the same day, the section below. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-bb8d481`.
+**Done on 2026-12-24, both pools, SaaS first, with the gateway at `28c5aaf`.** No run was open at the move, and there were no problems. Both pools moved on to engine 23 (`sha-4f6b6f9`) later the same day, the section below. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-bb8d481`. From the engine 23 cells, go back to `sha-b1bd00b` first (the section below): CI checks no rollback from `4f6b6f9` straight to `bb8d481`.
 
 Before it, both pools ran `sha-bb8d481` (Tamma #846, engine 16), so engines 17 to 22 went live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "live sha-b1bd00b" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases.
 
@@ -156,9 +156,9 @@ Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the
 
 #### Moving the cells from engine 22 to engine 23 (`sha-4f6b6f9`): done
 
-**Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The cells in production run `sha-4f6b6f9` (Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`). `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
+**Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The cells in production run `sha-4f6b6f9` (Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`). `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. Each SaaS cell also logged one error before it started listening, as in the move to engine 22. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
 
-Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. The job "live sha-b1bd00b" keeps its name until the next cell is added, though that image is now the one before. The rollback below has not been run in production.
+Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. The job "live sha-b1bd00b", and the comments in `ci.yml` that call `b1bd00b` the cells in production and 4f6b6f94 the next cell, stay as they are until a cell image after 4f6b6f94 is added; `b1bd00b` is now the image before. The rollback below has not been run in production.
 
 0. **The gateway first**, from the PR that added this section, or later. An older one refuses a receipt with `tool_sha256` (`400`) and drops `accepted_open_findings`. Desktop sends `tool_sha256` only to a gateway that lists `refusal_tool_hash` in `x-tamma-gateway-capabilities`. This gateway works with `b1bd00b` cells too: they ignore `tool_sha256`. Leave both pool variables at `sha-b1bd00b`, and pass no `elsa_image_tag`, until `GET /version` shows this PR's merge commit or a later one.
 1. **SaaS first, then Desktop**, with `sha-4f6b6f9` and the same checks as for engine 22.
