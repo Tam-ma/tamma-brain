@@ -674,37 +674,174 @@ pub(super) async fn red_tests_edited_cases(c: &Client<'_>, gateway: bool) {
     cancelled(c, CHECK, &cur).await;
 }
 
-/// The run at the engine 21 call it was left at, on cells that do not know
-/// it: `409 needs_newer_cell`, and nothing changes.
-async fn call_refused(c: &Client<'_>, flow: &str, cur: &Cursor, step: &Value) {
-    let r = after_swap(RB, "an engine 21 call on the rollback cells", || {
-        next_declaring(c, cur, receipt_for(step), EVERY_CAPABILITY)
-    })
-    .await;
-    eprintln!(
-        ">>> {RB}: {flow} at '{}' on the rollback cells: HTTP {}, code {}, message {}",
-        cur.stage,
-        r.status.as_u16(),
-        r.body["code"],
-        r.body["message"]
-    );
-    assert_eq!(r.status, StatusCode::CONFLICT, "{flow}: {}", shown(&r.body));
-    assert_eq!(r.body["code"], "conflict", "{flow}: {}", shown(&r.body));
-    assert_eq!(
-        r.body["message"],
-        "conflict: needs_newer_cell",
-        "{flow}: {}",
-        shown(&r.body)
-    );
+/// A run left at an engine 21 call, by a seat of its own: cells before
+/// engine 21 cannot list the runs of a seat that has one.
+struct CallLeft<'a> {
+    seat: Client<'a>,
+    flow: &'static str,
+    cur: Cursor,
+    step: Value,
+    /// On the new cells again: cancelled, or else carried to its end.
+    cancel: bool,
+}
+
+/// `flow` as `c` runs it, up to its engine 21 call.
+async fn at_its_call(c: &Client<'_>, flow: &str) -> (Cursor, Value) {
+    let (mut cur, first) = started_in_body(c, RB, flow).await;
+    let r = next_declaring(c, &cur, receipt_for(&first), EVERY_CAPABILITY).await;
+    assert_eq!(cur.apply(&r), "execute", "{flow}: {}", shown(&r.body));
+    let step = r.body["decision"]["body"].clone();
+    let spec = store_spec(flow);
+    let (key, _) = engine_21_call_of(&spec["stages"][1]).expect("a call");
+    let (stage, wire) = call_stage_of(flow, key);
+    check_call_step(RB, flow, &step, &stage, &wire);
+    (cur, step)
+}
+
+/// The seat's whole list of active runs, asked once.
+async fn active_list(c: &Client<'_>) -> Resp {
+    c.post("/v1/workflows/active", json!({})).await
+}
+
+/// How many runs the list holds.
+fn listed(r: &Resp) -> usize {
+    assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+    r.body["runs"].as_array().expect("runs").len()
+}
+
+impl CallLeft<'_> {
+    fn who(&self) -> String {
+        let then = if self.cancel { "cancel" } else { "finish" };
+        format!("{} (to {then})", self.flow)
+    }
+
+    /// The rollback cells do not know the call: `409 needs_newer_cell`.
+    fn refused(&self, what: &str, r: &Resp) {
+        let who = self.who();
+        eprintln!(
+            ">>> {RB}: {who} at '{}' on the rollback cells: {what}: HTTP {}, code {}, message {}",
+            self.cur.stage,
+            r.status.as_u16(),
+            r.body["code"],
+            r.body["message"]
+        );
+        assert_eq!(r.status, StatusCode::CONFLICT, "{who}: {}", shown(&r.body));
+        assert_eq!(r.body["code"], "conflict", "{who}: {}", shown(&r.body));
+        assert_eq!(
+            r.body["message"],
+            "conflict: needs_newer_cell",
+            "{who}: {}",
+            shown(&r.body)
+        );
+    }
+
+    /// The seat's list fails as a whole while `other`'s works.
+    ///
+    /// This is bb8d481's known behaviour, not the one we want: it cannot
+    /// read the call its store holds for this run, and answers `500` for all
+    /// the seat's runs instead of leaving this one out. Tamma fixes that in
+    /// a later image; bb8d481 stays as it is, so docs/HETZNER-DEPLOYMENT.md
+    /// has such runs finished or cancelled before a rollback. `other`'s
+    /// list is asked first, through after_swap: the `502` after it is the
+    /// cell's answer, not a connection to a container that is gone, so it
+    /// is not tried again.
+    async fn list_fails(&self, other: &Client<'_>, when: &str) {
+        let who = self.who();
+        let others = after_swap(RB, "another seat's active runs", || active_list(other)).await;
+        listed(&others);
+        let own = active_list(&self.seat).await;
+        eprintln!(
+            ">>> {RB}: {who} on the rollback cells, {when}: its seat's active runs: HTTP {} {}; another seat's: HTTP {}",
+            own.status.as_u16(),
+            own.body["code"],
+            others.status.as_u16()
+        );
+        assert_eq!(
+            own.status,
+            StatusCode::BAD_GATEWAY,
+            "{who}: {}",
+            shown(&own.body)
+        );
+        assert_eq!(
+            own.body["code"],
+            "CELL.UPSTREAM_ERROR",
+            "{who}: {}",
+            shown(&own.body)
+        );
+    }
+
+    /// On the rollback cells: neither its step nor its cancel is taken, and
+    /// nothing changes.
+    async fn on_rollback_cells(&self, other: &Client<'_>) {
+        self.list_fails(other, "before any call").await;
+        let step = next_declaring(
+            &self.seat,
+            &self.cur,
+            receipt_for(&self.step),
+            EVERY_CAPABILITY,
+        )
+        .await;
+        self.refused("its step", &step);
+        let cancel = cancel(&self.seat, &self.cur.run_token).await;
+        self.refused("its cancel", &cancel);
+        self.list_fails(other, "after both calls").await;
+    }
+
+    /// On the new cells again: the list works, and the run ends as planned.
+    async fn on_new_cells_again(mut self) {
+        let who = self.who();
+        let list = after_swap(RB, "the seat's active runs on the new cells", || {
+            active_list(&self.seat)
+        })
+        .await;
+        assert_eq!(listed(&list), 1, "{who}: {}", shown(&list.body));
+        let run = active_run_of(&self.seat, self.flow).await;
+        eprintln!(
+            ">>> {RB}: {who} on the new cells again: listed at '{}'",
+            run["stage_id"]
+        );
+        if self.cancel {
+            cancelled(&self.seat, RB, &self.cur).await;
+        } else {
+            self.finish().await;
+        }
+        let list = active_list(&self.seat).await;
+        assert_eq!(listed(&list), 0, "{who}: {}", shown(&list.body));
+        eprintln!(">>> {RB}: {who} on the new cells again: ended, its seat has no active run");
+    }
+
+    /// From the call it was left at, one step for each stage left.
+    async fn finish(&mut self) {
+        let flow = self.flow;
+        let stages = store_spec(flow)["stages"].as_array().expect("stages").len();
+        for left in (0..stages - 1).rev() {
+            let r = after_swap(RB, "an engine 21 call on the new cells", || {
+                next_declaring(
+                    &self.seat,
+                    &self.cur,
+                    receipt_for(&self.step),
+                    EVERY_CAPABILITY,
+                )
+            })
+            .await;
+            let from = self.cur.stage.clone();
+            let kind = self.cur.apply(&r);
+            eprintln!(">>> {RB}: {flow} on the new cells again, from '{from}': {kind}");
+            let want = if left == 0 { "complete" } else { "execute" };
+            assert_eq!(kind, want, "{flow}: {}", shown(&r.body));
+            self.step = r.body["decision"]["body"].clone();
+        }
+    }
 }
 
 /// What real_cell_rollback leaves on engine 21 cells for cells before them:
-/// a run of each made-up flow with an engine 21 call, at its first one; a
+/// two runs of each made-up flow with an engine 21 call, at its first one, each
+/// of a seat of its own; a
 /// `desktop-coding` run at the `red_tests_edited` wait; and a run a cancel
 /// ended and one the cell's timer ended, with the gateway's record of each.
 #[derive(Default)]
-pub(super) struct Engine21Left {
-    calls: Vec<(&'static str, Cursor, Value)>,
+pub(super) struct Engine21Left<'a> {
+    calls: Vec<CallLeft<'a>>,
     red_edit: Option<(Cursor, Value)>,
     cancelled: Option<(Cursor, Value, Resp)>,
     /// The run at its gate, until ends_recorded waits for its timer.
@@ -712,10 +849,10 @@ pub(super) struct Engine21Left {
     expired: Option<(Cursor, Value, Resp)>,
 }
 
-impl Engine21Left {
+impl<'a> Engine21Left<'a> {
     /// On the new cells: leaves each run; none for rollback cells of engine
     /// 21 or later, which know them all.
-    pub(super) async fn leave(c: &Client<'_>, rollback_engine: u32) -> Self {
+    pub(super) async fn leave(c: &Client<'a>, rollback_engine: u32) -> Self {
         let mut left = Self::default();
         if rollback_engine >= ENGINE_21 {
             return left;
@@ -727,15 +864,19 @@ impl Engine21Left {
         if engine_21_calls_found() {
             if gateway_check(RB, "ENGINE_21_CALLS", GIT_BRANCH_DELETE_LOCAL) {
                 for flow in CALL_FLOWS {
-                    let (mut cur, first) = started_in_body(c, RB, flow).await;
-                    let r = next_declaring(c, &cur, receipt_for(&first), EVERY_CAPABILITY).await;
-                    assert_eq!(cur.apply(&r), "execute", "{flow}: {}", shown(&r.body));
-                    let step = r.body["decision"]["body"].clone();
-                    let spec = store_spec(flow);
-                    let (key, _) = engine_21_call_of(&spec["stages"][1]).expect("a call");
-                    let (stage, wire) = call_stage_of(flow, key);
-                    check_call_step(RB, flow, &step, &stage, &wire);
-                    left.calls.push((flow, cur, step));
+                    for cancel in [false, true] {
+                        let then = if cancel { "cancel" } else { "finish" };
+                        let seat = format!("e21-{flow}-{then}");
+                        let seat = c.h.client_on("rollback", &seat, CellPool::Desktop).await;
+                        let (cur, step) = at_its_call(&seat, flow).await;
+                        left.calls.push(CallLeft {
+                            seat,
+                            flow,
+                            cur,
+                            step,
+                            cancel,
+                        });
+                    }
                 }
             } else {
                 for flow in CALL_FLOWS {
@@ -782,7 +923,8 @@ impl Engine21Left {
         }
     }
 
-    /// On the rollback cells: the calls are refused and left; the gateway
+    /// On the rollback cells: the runs at the calls are refused and left
+    /// (CallLeft; `c` is the other seat, whose list works); the gateway
     /// refuses anyone but the person at the `red_tests_edited` wait, which
     /// those cells would let through, and the person's answer is taken; the
     /// ended runs answer their records.
@@ -794,8 +936,8 @@ impl Engine21Left {
     /// runs is in docs/HETZNER-DEPLOYMENT.md, **Rollback**: "Before rolling
     /// back below engine 21, look for runs waiting at these questions".
     pub(super) async fn on_rollback_cells(&mut self, c: &Client<'_>) {
-        for (flow, cur, step) in &self.calls {
-            call_refused(c, flow, cur, step).await;
+        for left in &self.calls {
+            left.on_rollback_cells(c).await;
         }
         if let Some((cur, wait)) = self.red_edit.take() {
             let wait_id = wait["wait_id"].as_str().expect("wait id");
@@ -839,25 +981,12 @@ impl Engine21Left {
         self.records(c, "the rollback cells").await;
     }
 
-    /// On the new cells again: each run left at a call goes on from it to
-    /// its end, and the ended runs answer the same bytes still.
+    /// On the new cells again: of the runs left at a call one of each
+    /// flow goes on to its end and one is cancelled, and the ended runs answer the same bytes still.
     pub(super) async fn on_new_cells_again(self, c: &Client<'_>) {
         self.records(c, "the new cells again").await;
-        for (flow, mut cur, mut step) in self.calls {
-            // From the call it was left at, one step for each stage left.
-            let stages = store_spec(flow)["stages"].as_array().expect("stages").len();
-            for left in (0..stages - 1).rev() {
-                let r = after_swap(RB, "an engine 21 call on the new cells", || {
-                    next_declaring(c, &cur, receipt_for(&step), EVERY_CAPABILITY)
-                })
-                .await;
-                let from = cur.stage.clone();
-                let kind = cur.apply(&r);
-                eprintln!(">>> {RB}: {flow} on the new cells again, from '{from}': {kind}");
-                let want = if left == 0 { "complete" } else { "execute" };
-                assert_eq!(kind, want, "{flow}: {}", shown(&r.body));
-                step = r.body["decision"]["body"].clone();
-            }
+        for left in self.calls {
+            left.on_new_cells_again().await;
         }
     }
 }

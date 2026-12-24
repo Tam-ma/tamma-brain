@@ -6582,8 +6582,11 @@ fn event_kinds(events: &Value) -> Vec<String> {
 /// event list was made unreadable, whose new list they read, and one whose
 /// list is still unreadable, which they answer `502`; and a run of the
 /// engine-20 `hosted-summary`, which they refuse as above. On engine 21 cells,
-/// for rollback cells before it (Engine21Left): a run of `tidy-branches` and of
-/// `answer-reviews`, each left at a call the rollback cells refuse as above; a
+/// for rollback cells before it (Engine21Left): two runs of `tidy-branches` and two
+/// of `answer-reviews`, each left at its call by a seat of its own: the rollback
+/// cells refuse its step and its cancel as above and cannot list that seat's
+/// runs, while another seat's list works; on the new cells again one of each
+/// two goes on to its end and the other is cancelled; a
 /// `desktop-coding` run left at `red_tests_edited`, where the gateway refuses
 /// an automatic answer and the person's is taken; and a run a cancel ended and
 /// one the cell's timer ended, whose record a late answer and a resume get, on
@@ -16267,9 +16270,10 @@ async fn the_cells_conflict_codes_reach_the_client() {
     }
 }
 
-/// A cancel reads every cell conflict as the run having finished meanwhile
+/// A cancel reads a cell conflict as the run having finished meanwhile
 /// (`instance_finished`): `WORKFLOW.NOT_AVAILABLE` too, and the cell's
-/// other codes.
+/// other codes, but `needs_newer_cell`
+/// (`a_cancel_the_cell_is_too_old_for_leaves_the_run_open`).
 #[tokio::test]
 async fn a_cancel_reads_every_cell_conflict_as_finished() {
     let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;

@@ -64,7 +64,8 @@ use tamma_brain_protocol::{
     REFUSAL_DISPUTED_PERSON_ONLY, STAGE_REFUSAL_FLOW,
 };
 use tamma_brain_protocol::{
-    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
+    target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt,
+    CELL_CONFLICT_NEEDS_NEWER_CELL, MAX_FOR_EACH_FLOWS,
 };
 use uuid::Uuid;
 
@@ -4250,7 +4251,7 @@ impl ElsaCellBackend {
             caller: caller(ctx),
             elsa_instance_id: cursor.elsa_instance_id,
         };
-        let resp: InternalCellDirectiveResponse = self
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
                 &cell,
                 claims.pool,
@@ -4259,14 +4260,26 @@ impl ElsaCellBackend {
                 &body,
                 now_ms,
             )
-            .await
-            // The token held here is not terminal, so a cell conflict means
-            // the run finished meanwhile (`instance_finished`). Newer cells
-            // answer with the final directive instead.
-            .map_err(|e| match e {
-                CoreError::Conflict(_) | CoreError::NotAvailable(_) => CoreError::InstanceFinished,
-                e => e,
-            })?;
+            .await;
+        let resp = match resp {
+            // The cell is too old for this run (after a rollback) and looks
+            // no further: the run's recorded ending, if it has one, else the
+            // run is still open and the client must know its cancel did not
+            // happen.
+            Err(e @ CoreError::Conflict(CELL_CONFLICT_NEEDS_NEWER_CELL)) => {
+                return match self.recorded_ending(&claims) {
+                    Err(CoreError::InstanceFinished) => Err(e),
+                    r => r,
+                }
+            }
+            // The token held here is not terminal, so any other cell conflict
+            // means the run finished meanwhile (`instance_finished`). Newer
+            // cells answer with the final directive instead.
+            Err(CoreError::Conflict(_) | CoreError::NotAvailable(_)) => {
+                return Err(CoreError::InstanceFinished)
+            }
+            r => r?,
+        };
         // The cell answers with how the run ended: `halt (cancelled)` when this
         // call ended it, or its earlier outcome when it had already finished.
         if !is_ending(&resp.decision) {
