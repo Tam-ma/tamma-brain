@@ -60,10 +60,12 @@ receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message`
 receipt from then on. Nothing was recorded for the refused one.
 
 The same goes for `action_outcome: nothing_to_do` (Tamma #893), which has no name in the
-header: send it only to a cell that announces it. A gateway from before it answers `400` with
+header. Send it only at a step whose `accepts_action_outcomes` lists it: the values the cell
+takes for that step beyond `done`, `needs_approval` and `denied`. Ignore names you don't know;
+no list means no other value. The receipt is `failed` with the note
+`git_action.nothing_to_commit`. A gateway from before it answers `400` with
 `code: "bad_request"` and a `message` that contains ``unknown variant `nothing_to_do` ``. Then
-send the step once more, with the same `run_token` and `step_seq`, as `failed` with the note
-`git_action.nothing_to_commit` and without `action_outcome`.
+send the receipt once more, with the same `run_token` and `step_seq`, without `action_outcome`.
 
 These two are the only reasons to change a receipt you have sent. Any other `400` is not about
 this.

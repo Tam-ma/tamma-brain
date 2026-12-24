@@ -963,8 +963,8 @@ checked after its signature and before its delivery id is used up.
   opened PR, the run finishes normally with `outcome: "not_delivered"`). A `commit` stage
   may also report `nothing_to_do` (Tamma #893): there was nothing to commit. It never counts
   as `done`. The gateway passes it on unchanged and the cell decides what follows. A client
-  sends it only to a cell that announces it; an older cell refuses the receipt. Lite has no
-  commit stage and refuses it (`400`), recording nothing.
+  sends it only at a step whose `accepts_action_outcomes` names it; an older cell refuses the
+  receipt. Lite has no commit stage and refuses it (`400`), recording nothing.
 * **Run/stage events (`POST /v1/workflows/events`):** Cells append structured events
   (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`,
   `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
@@ -978,8 +978,11 @@ The gateway reads every exact call type a cell sends (`provider_turn`,
 fields (`max_turns`, `timeout_ms`, `skill`, `checks`, `base_ref`,
 `allow_detached`). It also reads the optional step fields `reads_stages`,
 `labels`, `output_schema`, `review_vote`, `step_kind`, `narration`,
-`timeout_ms`, `poll_interval_ms`, `retry_policy`, `approval_policy` and
-`prompt` (engine 13).
+`timeout_ms`, `poll_interval_ms`, `retry_policy`, `approval_policy`,
+`prompt` (engine 13) and `accepts_action_outcomes` (Tamma #893: the
+`action_outcome` values the cell takes for this step beyond the first three,
+at most 16 ids; names the gateway does not know pass, and an empty list is
+left out).
 It checks their bounds and passes them to the client unchanged. Optional
 fields are in the directive hash only when they are set.
 

@@ -17745,6 +17745,90 @@ async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
     );
 }
 
+/// Tamma #893: a step's `accepts_action_outcomes` reaches the client as the
+/// cell sent it, unknown names included, on next-step and its replay and on a
+/// start's first step. Left out or empty there is no key. A list out of bounds
+/// is the cell's fault.
+#[tokio::test]
+async fn accepted_outcomes_reach_the_client_unchanged() {
+    const KEY: &str = "accepts_action_outcomes";
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ao", "seat-ao", CellPool::Desktop)
+            .await;
+    let (owner, t) = (&owner, &t);
+    let good = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s.get(KEY).is_some())
+        .expect("a step with accepted outcomes")
+        .clone();
+    assert_eq!(good[KEY], json!(["nothing_to_do"]));
+    let with = |list: Value| {
+        let mut s = good.clone();
+        s[KEY] = list;
+        s
+    };
+    let send = |step: Value| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].fail_next_with_body(
+            200,
+            cell_answer(&start.body, json!({"kind": "execute", "body": step})),
+        );
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        (cur, r)
+    };
+
+    for list in [
+        json!(["nothing_to_do"]),
+        json!(["a_later_value", "nothing_to_do"]),
+    ] {
+        let (cur, r) = send(with(list.clone())).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["decision"]["body"][KEY], list, "{}", r.body);
+        let again = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert!(replayed(&again) && again.raw == r.raw);
+    }
+
+    let mut left_out = good.clone();
+    left_out.as_object_mut().expect("step").remove(KEY);
+    for step in [left_out, with(json!([]))] {
+        let (_, r) = send(step).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["decision"]["body"]["stage_id"], "commit");
+        assert!(r.body["decision"]["body"].get(KEY).is_none(), "{}", r.body);
+    }
+
+    let many: Vec<String> = (0..17).map(|i| format!("value_{i}")).collect();
+    let most = json!(many[..16]);
+    let (_, r) = send(with(most.clone())).await;
+    assert_eq!(r.body["decision"]["body"][KEY], most, "{}", r.body);
+    for bad in [json!(many), json!([""]), json!(["two words"]), json!("x")] {
+        let (_, r) = send(with(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{bad}: {}", r.body);
+    }
+
+    let first = owner.start_v2("single-issue-cycle").await;
+    t.desktop[0].fail_next_with_body(
+        200,
+        cell_answer(&first.body, json!({"kind": "execute", "body": good})),
+    );
+    let started = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(
+        started.body["directive"][KEY], good[KEY],
+        "{}",
+        started.body
+    );
+}
+
 /// Tamma engine 17: a step's `read_only: true` reaches the client in the
 /// step body unchanged: on next-step, on a start's first step, on a
 /// resume, and on a child's first step in a spawn. A step without it has
