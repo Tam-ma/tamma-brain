@@ -114,6 +114,26 @@ pub(super) async fn step_as(
     (kind, r.body["decision"]["body"].clone())
 }
 
+/// The request id of `choice` by `by` on `wait`: the same answer to the same
+/// wait has the same id, and a run's next wait another one (the gateway
+/// refuses an id that comes back with a different request).
+fn request_id(wait: &Value, choice: &str, by: Option<&str>) -> String {
+    let wait = wait["wait_id"].as_str().expect("wait_id");
+    format!("{choice}-{}-{wait}", by.unwrap_or("unsaid"))
+}
+
+#[test]
+fn an_answers_request_id_names_its_wait() {
+    let (first, next) = (
+        json!({"wait_id": "wait-green-4"}),
+        json!({"wait_id": "wait-refactor-8"}),
+    );
+    let id = |wait, by| request_id(wait, "tool_missing", by);
+    assert_eq!(id(&first, Some("auto")), id(&first, Some("auto")));
+    assert_ne!(id(&first, Some("auto")), id(&next, Some("auto")));
+    assert_ne!(id(&first, Some("auto")), id(&first, None));
+}
+
 /// `choice` on `wait`, by `by`, declaring `caps`.
 pub(super) async fn answer_as(
     c: &Client<'_>,
@@ -123,7 +143,7 @@ pub(super) async fn answer_as(
     caps: &str,
 ) -> Resp {
     let mut body = json!({"run_token": cur.run_token, "wait_id": wait["wait_id"], "choice": choice,
-        "client_request_id": format!("{choice}-{}", by.unwrap_or("unsaid"))});
+        "client_request_id": request_id(wait, choice, by)});
     if let Some(by) = by {
         body["answered_by"] = json!(by);
     }
@@ -1132,6 +1152,33 @@ async fn when(
     None
 }
 
+/// Whether cells of `engine` can be asked about the runs left on cells of
+/// engine `cells`. With a rollback ref they must be: a check that cannot run
+/// fails, and never passes as not checked.
+fn can_be_checked(engine: u32, cells: u32, store: bool) -> Result<(), String> {
+    if engine >= cells {
+        return Err(format!(
+            "the rollback cells are engine {engine}, not older than these cells' {cells}: \
+             the disputed refusals cannot be checked on them"
+        ));
+    }
+    if !store {
+        return Err("the rollback cells do not read the flow store: \
+             the disputed refusals cannot be checked on them"
+            .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rollback_that_cannot_be_checked_fails() {
+    assert_eq!(can_be_checked(22, 23, true), Ok(()));
+    assert_eq!(can_be_checked(16, 22, true), Ok(()));
+    assert!(can_be_checked(23, 23, true).is_err());
+    assert!(can_be_checked(24, 23, true).is_err());
+    assert!(can_be_checked(22, 23, false).is_err());
+}
+
 #[tokio::test]
 async fn a_failed_case_is_named_and_the_next_one_runs() {
     let bad = async {
@@ -1263,6 +1310,10 @@ async fn real_cell_disputes() {
     eprintln!(">>> {CHECK}: every case on the second index passed");
 
     let Ok(rollback_image) = var("CELL_CONTRACT_ROLLBACK_IMAGE") else {
+        assert!(
+            var("ROLLBACK_REF").map_or(true, |r| r.is_empty()),
+            "{RB}: this cell version has a rollback ref, but run.sh gave no rollback cells"
+        );
         eprintln!(">>> {RB}: disputed refusals NOT CHECKED: no rollback cells");
         return;
     };
@@ -1277,10 +1328,7 @@ async fn real_cell_disputes() {
         .expect("a number");
     // The second index has a `desktop-coding` for each engine from 22 on, so
     // the runs left below need the engine of these cells.
-    if engine >= cells || !store {
-        eprintln!(">>> {RB}: disputed refusals NOT CHECKED: the rollback cells are engine {engine}, flow store {store}");
-        return;
-    }
+    can_be_checked(engine, cells, store).unwrap_or_else(|why| panic!("{RB}: {why}"));
     let mut left = Vec::new();
     for at in [LeftAt::Verify, LeftAt::Wait, LeftAt::Flow] {
         for cancel in [false, true] {
