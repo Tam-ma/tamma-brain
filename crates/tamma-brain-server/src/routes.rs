@@ -372,7 +372,9 @@ async fn register_device(
 fn cell_failure(st: &AppState, e: &CoreError) {
     if matches!(
         e,
-        CoreError::CellUnavailable { .. } | CoreError::CellUpstream(_)
+        CoreError::CellUnavailable { .. }
+            | CoreError::SubflowUnavailable { .. }
+            | CoreError::CellUpstream(_)
     ) {
         st.metrics.cell_failure();
     }
@@ -573,10 +575,8 @@ fn merge_capability_headers(
 
 /// The capabilities the client declares on this request, from its
 /// `x-tamma-client-capabilities` headers alone (next-step and respond have
-/// no `capabilities` field), read as a start reads them. `None` with no
-/// such header: the cell then keeps the run's capabilities as at start
-/// (Tamma engine 22), and everything held back stays held back.
-fn declared_capabilities(headers: &HeaderMap) -> Result<Option<Vec<String>>, ApiError> {
+/// no `capabilities` field), read as a start reads them.
+fn declared_capabilities(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     let mut probe = StartRunRequest {
         workflow_id: String::new(),
         issue: tamma_brain_protocol::IssueContext {
@@ -594,31 +594,7 @@ fn declared_capabilities(headers: &HeaderMap) -> Result<Option<Vec<String>>, Api
         measured_failure: None,
     };
     merge_capability_headers(headers, &mut probe)?;
-    Ok(probe.capabilities)
-}
-
-/// Tamma engine 22: a receipt's `refusal`, `dispute`, `verification` and
-/// `coding.measured_seq` only from a client that declares
-/// `refusal_dispute` on this request (`400
-/// refusal_dispute_not_declared`), as they are held back from any other.
-/// Nothing is looked up, stored or asked of the cell first. Their bounds
-/// are checked with the rest of the receipt (`invalid_receipt`).
-fn check_receipt_refusals(
-    receipt: &tamma_brain_protocol::StepReceipt,
-    declared: &[String],
-) -> Result<(), ApiError> {
-    if receipt.refusals().any()
-        && !tamma_brain_protocol::client_declares(
-            Some(declared),
-            tamma_brain_protocol::CAPABILITY_REFUSAL_DISPUTE,
-        )
-    {
-        return Err(CoreError::BadRequest(
-            tamma_brain_protocol::ERROR_REFUSAL_DISPUTE_NOT_DECLARED.into(),
-        )
-        .into());
-    }
-    Ok(())
+    Ok(probe.capabilities.unwrap_or_default())
 }
 
 /// A next-step or respond answer, for the client on this request: held
@@ -635,7 +611,14 @@ fn check_receipt_refusals(
 ///
 /// Bytes that do not read back as a [`NextStepResponse`] are never sent
 /// unchecked: `500`, as for any answer the gateway cannot read back.
-fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Response, ApiError> {
+///
+/// `workflow_id`: the run's.
+fn deliver(
+    body: Arc<[u8]>,
+    replay: bool,
+    workflow_id: &str,
+    declared: &[String],
+) -> Result<Response, ApiError> {
     let resp = serde_json::from_slice::<tamma_brain_protocol::NextStepResponse>(&body)
         .map_err(|e| CoreError::Internal(format!("stored answer does not read back: {e}")))?;
     {
@@ -644,18 +627,24 @@ fn deliver(body: Arc<[u8]>, replay: bool, declared: &[String]) -> Result<Respons
         };
         let lacking = match &resp.decision {
             Decision::Execute(d) => lacks(d),
-            Decision::SpawnSubWorkflows(s) => s.children.iter().find_map(|c| lacks(&c.directive)),
+            // Engine 22: the flow a disputed refusal starts.
+            Decision::SpawnSubWorkflows(s) => {
+                tamma_brain_protocol::refusal_flow_lacks(workflow_id, &s.stage_id, Some(declared))
+                    .map(tamma_brain_protocol::StepLack::Capability)
+                    .or_else(|| s.children.iter().find_map(|c| lacks(&c.directive)))
+            }
             // Engine 22: a `refusal_disputed` wait, or one with a measured
             // failure, only to a client that declares `refusal_dispute`.
             Decision::AwaitHuman(w) => w
-                .lacks(Some(declared))
+                .lacks(workflow_id, Some(declared))
                 .map(tamma_brain_protocol::StepLack::Capability),
             _ => None,
         };
         if let Some(lack) = lacking {
             return Err(CoreError::StepNeedsClientUpdate(match lack {
                 tamma_brain_protocol::StepLack::Capability(c) => Some(c),
-                tamma_brain_protocol::StepLack::UnknownParam { .. } => None,
+                tamma_brain_protocol::StepLack::UnknownParam { .. }
+                | tamma_brain_protocol::StepLack::UnknownCall { .. } => None,
             })
             .into());
         }
@@ -928,8 +917,7 @@ async fn next_step(
     WireJson(req): WireJson<NextStepRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let header_capabilities = declared_capabilities(&headers)?;
-    let declared = header_capabilities.clone().unwrap_or_default();
+    let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     // The seal and the seat binding are checked before anything is read;
     // the token's expiry only after the cache. The cache is keyed on the
@@ -951,7 +939,7 @@ async fn next_step(
     };
     tamma_brain_core::engine::require_current_run(&claims)?;
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
-    check_receipt_refusals(&req.receipt, &declared)?;
+    let workflow_id = claims.workflow_id.clone();
     let key = IdemKey {
         scope: *claims.run_id.as_bytes(),
         step_seq: req.step_seq,
@@ -961,7 +949,7 @@ async fn next_step(
     let cached = st.idem.lookup(&key, &fp, now);
     if let IdemOutcome::Hit(body) = cached {
         st.metrics.idempotent_replay();
-        return deliver(body, true, &declared);
+        return deliver(body, true, &workflow_id, &declared);
     }
     if let Err(e) = tamma_brain_core::engine::Engine::check_step_expiry(&claims, now) {
         // A receipt for a run that has ended gets its ending, whatever
@@ -998,11 +986,7 @@ async fn next_step(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st
-        .backend
-        .advance(&ctx, claims, &req, header_capabilities.as_deref(), now)
-        .await
-    {
+    let advanced = match st.backend.advance(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1022,7 +1006,7 @@ async fn next_step(
         .store_at(key, fp, body.clone(), position.as_write(), now)
     {
         IdemOutcome::Miss => {}
-        IdemOutcome::Hit(existing) => return deliver(existing, true, &declared),
+        IdemOutcome::Hit(existing) => return deliver(existing, true, &workflow_id, &declared),
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
             return Err(CoreError::Conflict(
@@ -1051,7 +1035,7 @@ async fn next_step(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    deliver(body, false, &declared)
+    deliver(body, false, &workflow_id, &declared)
 }
 
 async fn respond(
@@ -1061,8 +1045,7 @@ async fn respond(
     WireJson(req): WireJson<RespondRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
-    let header_capabilities = declared_capabilities(&headers)?;
-    let declared = header_capabilities.clone().unwrap_or_default();
+    let declared = declared_capabilities(&headers)?;
     let seat = seat_key(&ctx.tenant_id, &ctx.seat_id);
     let fp = sha256(&[&encode(&req)?]);
     if let Some(cid) = &req.client_request_id {
@@ -1087,6 +1070,7 @@ async fn respond(
     // Answers and resumes alike: nothing is looked up, stored or asked of
     // the cell for a request without a capability the run keeps.
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
+    let workflow_id = claims.workflow_id.clone();
     let mut cid_conflict = false;
     // A resume (only `resume_state`) is a read: it changes nothing, so it
     // is never cached under its request id, and every resume is answered
@@ -1120,7 +1104,7 @@ async fn respond(
                     // The answer as it was, child tokens included: the
                     // client keeps any newer tokens it has since.
                     st.metrics.idempotent_replay();
-                    return deliver(body, true, &declared);
+                    return deliver(body, true, &workflow_id, &declared);
                 }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
@@ -1142,7 +1126,7 @@ async fn respond(
     match st.idem.lookup(&key, &fp, now) {
         IdemOutcome::Hit(body) => {
             st.metrics.idempotent_replay();
-            return deliver(body, true, &declared);
+            return deliver(body, true, &workflow_id, &declared);
         }
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
         IdemOutcome::Conflict => {
@@ -1158,6 +1142,14 @@ async fn respond(
         );
     }
     if wait_conflict {
+        // The answer that took the wait ended the run, and a client that
+        // lost its reply asks again with the wait's token: a resume gets
+        // the run's ending, as below.
+        if req.resume_state.is_some() {
+            if let Some(ended) = recorded_ending(&st, &claims)? {
+                return Ok(ended);
+            }
+        }
         signal(&st, &seat, Signal::OutOfOrder, now)?;
         return Err(CoreError::Conflict(
             "a different response was already submitted for this wait",
@@ -1182,11 +1174,7 @@ async fn respond(
     }
     let run_id = claims.run_id.to_string();
     let is_cell = claims.cell.is_some();
-    let advanced = match st
-        .backend
-        .respond(&ctx, claims, &req, header_capabilities.as_deref(), now)
-        .await
-    {
+    let advanced = match st.backend.respond(&ctx, claims, &req, &declared, now).await {
         Ok(a) => a,
         Err(e) => {
             cell_failure(&st, &e);
@@ -1221,7 +1209,9 @@ async fn respond(
                 .store_at(key, fp, body.clone(), position.as_write(), now)
             {
                 IdemOutcome::Miss => {}
-                IdemOutcome::Hit(existing) => return deliver(existing, true, &declared),
+                IdemOutcome::Hit(existing) => {
+                    return deliver(existing, true, &workflow_id, &declared)
+                }
                 IdemOutcome::Unavailable => return Err(store_unavailable().into()),
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
@@ -1238,7 +1228,7 @@ async fn respond(
                 IdemOutcome::Miss => {}
                 IdemOutcome::Hit(stored) => {
                     st.metrics.idempotent_replay();
-                    return deliver(stored, true, &declared);
+                    return deliver(stored, true, &workflow_id, &declared);
                 }
                 IdemOutcome::Conflict => {
                     return Err(CoreError::Conflict(
@@ -1270,7 +1260,7 @@ async fn respond(
         watermark_id: advanced.watermark_ids.first().cloned(),
         ..event(kind, &ctx.tenant_id, &ctx.seat_id, now, detail)
     });
-    deliver(body, false, &declared)
+    deliver(body, false, &workflow_id, &declared)
 }
 
 async fn run_events(
@@ -1328,12 +1318,14 @@ async fn evaluate(
 async fn active_runs(
     State(st): State<AppState>,
     Authed(ctx): Authed,
+    headers: HeaderMap,
     WireJson(req): WireJson<ActiveRunsRequest>,
 ) -> Result<Response, ApiError> {
     let now = st.now();
+    let declared = declared_capabilities(&headers)?;
     let resp = st
         .backend
-        .active(&ctx, &req, now, &st.metrics)
+        .active(&ctx, &req, &declared, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())

@@ -149,17 +149,6 @@
         "kind": {
           "$ref": "#/definitions/HumanWaitKind"
         },
-        "measured_failure": {
-          "description": "Tamma engine 22: on `needs_debug`, the failure to start `desktop-debug` with. Held back, with the whole wait, from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].",
-          "anyOf": [
-            {
-              "$ref": "#/definitions/MeasuredFailure"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "options": {
           "default": [],
           "type": "array",
@@ -604,6 +593,14 @@
                 "null"
               ]
             },
+            "params": {
+              "description": "Tamma engine 21: as a `tracker_action`'s `params`, for a key that has some without a field of their own (`git.branch.delete.local`: `items`). The cell checked them against the key's params.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -792,28 +789,27 @@
           "additionalProperties": false
         },
         {
-          "description": "Tamma engine 22: the client checks the evidence of a disputed refusal again, with no model turn, and reports `verification`.",
+          "description": "Tamma engine 21: one action on the code host, by key (`forge.pr.comment`, `forge.pr.review.comment`), with `params` as a `tracker_action`'s. Each action needs its own capability.",
           "type": "object",
           "required": [
-            "dispute_id",
-            "evidence_sha256",
-            "refusal_id",
+            "action",
             "type"
           ],
           "properties": {
-            "dispute_id": {
+            "action": {
               "type": "string"
             },
-            "evidence_sha256": {
-              "type": "string"
-            },
-            "refusal_id": {
-              "type": "string"
+            "params": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
             },
             "type": {
               "type": "string",
               "enum": [
-                "verify_refusal"
+                "forge_action"
               ]
             }
           },
@@ -982,52 +978,6 @@
         "important",
         "critical"
       ]
-    },
-    "MeasuredFailure": {
-      "description": "The measured failure behind a `needs_debug` wait, and what a start of `desktop-debug` may carry. Never made from a refusal.",
-      "type": "object",
-      "required": [
-        "failed_checks",
-        "measured_seq",
-        "red_tests_sha256",
-        "stage",
-        "tests_failed",
-        "tests_total"
-      ],
-      "properties": {
-        "change_sha256": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "failed_checks": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "measured_seq": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0.0
-        },
-        "red_tests_sha256": {
-          "type": "string"
-        },
-        "stage": {
-          "type": "string"
-        },
-        "tests_failed": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "tests_total": {
-          "type": "integer",
-          "format": "int64"
-        }
-      },
-      "additionalProperties": false
     },
     "ModelTier": {
       "description": "Capability/cost tier for model selection.",
@@ -1809,17 +1759,6 @@
         "recommended_tier": {
           "$ref": "#/definitions/ModelTier"
         },
-        "refusal": {
-          "description": "Tamma engine 22: the refusal this step goes back for ([`crate::StepRefusal`]). Passed on unchanged within its shape, and held back from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].",
-          "anyOf": [
-            {
-              "$ref": "#/definitions/StepRefusal"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "retry_policy": {
           "anyOf": [
             {
@@ -1992,57 +1931,6 @@
           },
           "maxItems": 8,
           "minItems": 1
-        }
-      },
-      "additionalProperties": false
-    },
-    "StepRefusal": {
-      "description": "The refusal a step answers (`refusal` on the step).",
-      "type": "object",
-      "required": [
-        "code",
-        "dispute_allowed",
-        "refusal_id",
-        "stage",
-        "step_seq",
-        "subject_sha256"
-      ],
-      "properties": {
-        "code": {
-          "type": "string"
-        },
-        "dispute_allowed": {
-          "type": "boolean"
-        },
-        "dispute_id": {
-          "description": "On the `red_review` step a dispute led to.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "measured_seq": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0.0
-        },
-        "refusal_id": {
-          "type": "string"
-        },
-        "stage": {
-          "type": "string"
-        },
-        "step_seq": {
-          "description": "The cell's own count of the receipts so far.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0.0
-        },
-        "subject_sha256": {
-          "type": "string"
         }
       },
       "additionalProperties": false

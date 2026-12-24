@@ -526,9 +526,8 @@ pub struct StartRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<BTreeMap<String, String>>,
     /// Tamma engine 22: a start of `desktop-debug` from a `needs_debug`
-    /// wait may carry the wait's measured failure. Only from a client that
-    /// declares [`crate::CAPABILITY_REFUSAL_DISPUTE`]; passed to the cell
-    /// within [`crate::MeasuredFailure::is_valid`], which decides the rest
+    /// wait may carry the wait's measured failure. Passed to the cell within
+    /// [`crate::MeasuredFailure::is_valid`]; the cell decides the rest
     /// (`400 unexpected_measured_failure`, `400 no_measured_failure`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_failure: Option<crate::MeasuredFailure>,
@@ -636,6 +635,42 @@ pub const CAPABILITY_LOCAL_FLOWS: &str = "local_flows";
 /// the catalog and does not keep it in the run token.
 pub const CAPABILITY_MARKED_ANSWERS: &str = "marked_answers";
 
+/// Client capability declaring that the client deletes local branches
+/// through the engine 21 call `git_action` `git.branch.delete.local`
+/// (`params.items`, one branch each). A cell refuses a flow with that call
+/// for a client without it (`422 client_update_required`), and its catalog
+/// leaves the flow out; on next-step and respond the gateway holds such a
+/// step back from a client that does not declare it. The same key as a
+/// `tracker_action` (a flow from before engine 21) needs nothing.
+pub const CAPABILITY_GIT_BRANCH_DELETE_LOCAL: &str = "git_branch_delete_local";
+
+/// As [`CAPABILITY_GIT_BRANCH_DELETE_LOCAL`], for `forge_action`
+/// `forge.pr.comment` (engine 21): comments on a pull request.
+pub const CAPABILITY_FORGE_PR_COMMENT: &str = "forge_pr_comment";
+
+/// As [`CAPABILITY_GIT_BRANCH_DELETE_LOCAL`], for `forge_action`
+/// `forge.pr.review.comment` (engine 21): a review of a pull request.
+pub const CAPABILITY_FORGE_PR_REVIEW_COMMENT: &str = "forge_pr_review_comment";
+
+/// Client capability declaring that the person can answer the
+/// `desktop-coding` question `red_tests_edited` in the client, also about a
+/// change to the red tests that nobody explained (Tamma engine 21, #876). A
+/// client without it is asked `retries_exhausted` or `blocked` there. It can
+/// still get the question after its own `coding.red_change_repeat`, which
+/// needs no capability: only a client that knows the question sends that
+/// value. The cell reads the capability at start only, so the gateway
+/// forwards it on a start and on the catalog as the client sent it, never
+/// adds it, and does not keep it in the run token. The wait
+/// ([`WAIT_REASON_RED_TESTS_EDITED`]) is the person's alone.
+pub const CAPABILITY_RED_TESTS_EDITED: &str = "red_tests_edited";
+
+/// The `reason_code` of the `desktop-coding` wait about a change to the red
+/// tests (Tamma engine 21). Only the person answers it: the gateway refuses
+/// an answer that is not `answered_by: user` with `400
+/// approval_requires_user` ([`CELL_ERROR_APPROVAL_REQUIRES_USER`]) before
+/// the cell is asked, since a cell from before engine 21 would take it.
+pub const WAIT_REASON_RED_TESTS_EDITED: &str = "red_tests_edited";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -668,7 +703,12 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
     CAPABILITY_MARKED_ANSWERS,
+    CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    CAPABILITY_FORGE_PR_COMMENT,
+    CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    CAPABILITY_RED_TESTS_EDITED,
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
+    crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -701,6 +741,9 @@ pub enum StepFeature {
     GitAction(&'static str),
     /// A `tracker_action` call with this `action`.
     TrackerAction(&'static str),
+    /// A `forge_action` call with this `action` (engine 21). A
+    /// `forge_action` no row names is held back ([`StepLack::UnknownCall`]).
+    ForgeAction(&'static str),
     /// A `tracker_action` call with this `action` whose param `param` is
     /// the text `value` (a shared flow by name, say). With the action in
     /// [`STEP_PARAM_KEYED_ACTIONS`], a value no row names is held back.
@@ -722,7 +765,8 @@ impl StepFeature {
             (StepFeature::GitAction(key), ExactCall::GitAction { action_key, .. }) => {
                 action_key == key
             }
-            (StepFeature::TrackerAction(name), ExactCall::TrackerAction { action, .. }) => {
+            (StepFeature::TrackerAction(name), ExactCall::TrackerAction { action, .. })
+            | (StepFeature::ForgeAction(name), ExactCall::ForgeAction { action, .. }) => {
                 action == name
             }
             (
@@ -798,6 +842,20 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
         },
         CAPABILITY_LOCAL_FLOWS,
     ),
+    // Engine 21: each call its own. The same keys as a `tracker_action`
+    // (a flow from before engine 21) are as they were.
+    (
+        StepFeature::GitAction("git.branch.delete.local"),
+        CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    ),
+    (
+        StepFeature::ForgeAction("forge.pr.comment"),
+        CAPABILITY_FORGE_PR_COMMENT,
+    ),
+    (
+        StepFeature::ForgeAction("forge.pr.review.comment"),
+        CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    ),
     // Engine 22: a disputed refusal.
     (
         StepFeature::Refusal,
@@ -827,6 +885,9 @@ pub enum StepLack {
     /// A call of a [`STEP_PARAM_KEYED_ACTIONS`] action with a param value
     /// no row names.
     UnknownParam { action: &'static str },
+    /// A call of a type whose every action needs a capability (engine 21's
+    /// `forge_action`), with an action no row names.
+    UnknownCall { call_type: &'static str },
 }
 
 /// The capabilities a step needs under `rules`, in table order, once each.
@@ -861,6 +922,15 @@ pub fn step_lacks_in(
     declared: Option<&[String]>,
 ) -> Option<StepLack> {
     for call in calls {
+        if matches!(call, ExactCall::ForgeAction { .. })
+            && !rules
+                .iter()
+                .any(|(f, _)| matches!(f, StepFeature::ForgeAction(_)) && f.in_call(call))
+        {
+            return Some(StepLack::UnknownCall {
+                call_type: "forge_action",
+            });
+        }
         let ExactCall::TrackerAction { action, .. } = call else {
             continue;
         };
@@ -930,7 +1000,12 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_PREVIEW_TEARDOWN,
     CAPABILITY_LOCAL_FLOWS,
     CAPABILITY_MARKED_ANSWERS,
+    CAPABILITY_GIT_BRANCH_DELETE_LOCAL,
+    CAPABILITY_FORGE_PR_COMMENT,
+    CAPABILITY_FORGE_PR_REVIEW_COMMENT,
+    CAPABILITY_RED_TESTS_EDITED,
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
+    crate::refusal::CAPABILITY_REFUSAL_FLOWS,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1209,6 +1284,11 @@ pub enum ExactCall {
         base_ref: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_detached: Option<bool>,
+        /// Tamma engine 21: as a `tracker_action`'s `params`, for a key that
+        /// has some without a field of their own (`git.branch.delete.local`:
+        /// `items`). The cell checked them against the key's params.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<BTreeMap<String, serde_json::Value>>,
     },
     /// Invoke one MCP tool whose arguments must validate against the
     /// referenced schema.
@@ -1249,6 +1329,14 @@ pub enum ExactCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<BTreeMap<String, serde_json::Value>>,
     },
+    /// Tamma engine 21: one action on the code host, by key
+    /// (`forge.pr.comment`, `forge.pr.review.comment`), with `params` as a
+    /// `tracker_action`'s. Each action needs its own capability.
+    ForgeAction {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<BTreeMap<String, serde_json::Value>>,
+    },
     /// Tamma engine 22: the client checks the evidence of a disputed
     /// refusal again, with no model turn, and reports `verification`.
     VerifyRefusal {
@@ -1261,7 +1349,7 @@ pub enum ExactCall {
 impl ExactCall {
     /// Every `type` the gateway reads. A cell that sends another is refused
     /// with `CELL.UNKNOWN_CALL_TYPE`, never dropped.
-    pub const TYPES: [&'static str; 10] = [
+    pub const TYPES: [&'static str; 11] = [
         "provider_turn",
         "verify_gate",
         "git_action",
@@ -1271,6 +1359,7 @@ impl ExactCall {
         "hygiene_action",
         "done_facts",
         "tracker_action",
+        "forge_action",
         "verify_refusal",
     ];
 }
@@ -2583,7 +2672,8 @@ pub struct StepReceipt {
     pub debug: Option<serde_json::Map<String, serde_json::Value>>,
     /// `desktop-coding` stages only (`checks`, `tests_written`,
     /// `tests_failed`, `fail_reason`, `red_tests_sha256`,
-    /// `red_change_reason`). Passed to the cell as sent; the cell checks
+    /// `red_change_reason`; engine 21: `red_change_repeat`, at `red_review`
+    /// only). Passed to the cell as sent; the cell checks
     /// the values (`400 invalid_receipt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<serde_json::Map<String, serde_json::Value>>,
@@ -2914,10 +3004,11 @@ pub struct AwaitHumanDirective {
 impl AwaitHumanDirective {
     /// Whether a client that declares `declared` may be handed this wait:
     /// the capability it lacks, if any. Engine 22: a `refusal_disputed`
-    /// wait, and one with `measured_failure`, need
+    /// wait of `desktop-coding` (a reason code of another flow is that
+    /// flow's own), and any with `measured_failure`, need
     /// [`crate::CAPABILITY_REFUSAL_DISPUTE`].
-    pub fn lacks(&self, declared: Option<&[String]>) -> Option<&'static str> {
-        let disputed = self.reason_code.as_deref() == Some(crate::WAIT_REFUSAL_DISPUTED)
+    pub fn lacks(&self, workflow_id: &str, declared: Option<&[String]>) -> Option<&'static str> {
+        let disputed = crate::is_refusal_disputed(workflow_id, self.reason_code.as_deref())
             || self.measured_failure.is_some();
         (disputed && !client_declares(declared, crate::CAPABILITY_REFUSAL_DISPUTE))
             .then_some(crate::CAPABILITY_REFUSAL_DISPUTE)
@@ -3261,6 +3352,9 @@ pub struct ActiveWait {
     /// ([`Assumption`]). Passed on unchanged; left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assumptions: Option<Vec<Assumption>>,
+    /// Tamma engine 22: as [`AwaitHumanDirective::measured_failure`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_failure: Option<crate::MeasuredFailure>,
 }
 
 /// One unfinished run. Resume it with the `run_token` the client kept for
@@ -3977,10 +4071,12 @@ pub mod internal {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub children: Vec<InternalChildResult>,
         /// Tamma engine 22: the known capabilities the client declared on
-        /// this request ([`super::known_capabilities`] of its header), when
-        /// it declared any; left out when it sent none (the cell then keeps
-        /// what the start declared). Without `refusal_dispute` the cell ends
-        /// disputes for the rest of the run. Never the run's sealed set.
+        /// this request ([`super::known_capabilities`] of its header), an
+        /// empty list when it declared none. The cell ends disputes for the
+        /// rest of the run without `refusal_dispute`. Never the run's sealed
+        /// set. Left out, the cell keeps what the start declared: only where
+        /// the cell would move another run than this one, or on a request
+        /// of the gateway's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capabilities: Option<Vec<String>>,
     }
@@ -4292,6 +4388,13 @@ pub mod internal {
         /// [`super::StartRunResponse::delivers_changes`]; left out, unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub delivers_changes: Option<bool>,
+        /// Tamma engine 21 (#856): with an ending only, and only ever
+        /// `true`: the cell ended the run (a cancel of it or its parent, a
+        /// wait or step that ran out of time, the cell's deadline), so no
+        /// receipt or answer with that ending is on its way. Left out, a
+        /// receipt or an answer ended it, or the cell does not know.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended_by_cell: Option<bool>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).
@@ -4428,4 +4531,11 @@ pub struct BrainError {
     /// `local_flow.run` with a `flow` no rule names).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_capability: Option<String>,
+    /// Set with a `503 CELL.UNAVAILABLE` for a flow that this flow runs
+    /// (the cell's `subflow_unavailable`, Tamma engine 21): why the cell
+    /// cannot run it (`store_unreachable`, `cell_error`, ...). Left out when
+    /// the cell gave no reason this gateway knows. For diagnosis only: the
+    /// client retries whatever it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

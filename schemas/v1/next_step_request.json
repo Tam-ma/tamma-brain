@@ -657,7 +657,7 @@
           }
         },
         "coding": {
-          "description": "`desktop-coding` stages only (`checks`, `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`). Passed to the cell as sent; the cell checks the values (`400 invalid_receipt`).",
+          "description": "`desktop-coding` stages only (`checks`, `tests_written`, `tests_failed`, `fail_reason`, `red_tests_sha256`, `red_change_reason`; engine 21: `red_change_repeat`, at `red_review` only). Passed to the cell as sent; the cell checks the values (`400 invalid_receipt`).",
           "type": [
             "object",
             "null"

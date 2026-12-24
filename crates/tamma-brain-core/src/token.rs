@@ -67,10 +67,6 @@ const V5_FLAG_TRACKS_RAN: u8 = 0x04;
 /// version is needed; a token that keeps none is the same bytes as before.
 const V5_SEALED_SHIFT: u32 = 3;
 const V5_SEALED_MASK: u8 = 0b0111_1000;
-/// Bit 7 of the v5 flags byte: [`RunClaims::awaits_refusal_dispute`].
-/// Gateways from before it ignore the bit (they refuse nothing the cell
-/// would not), so no version is needed.
-const V5_FLAG_REFUSAL_DISPUTED: u8 = 0x80;
 const PLAINTEXT_VERSION_V4: u8 = 4;
 const PLAINTEXT_VERSION: u8 = 3;
 const PLAINTEXT_VERSION_V2: u8 = 2;
@@ -102,8 +98,8 @@ pub const MAX_TOKEN_USER_ENTRIES: usize = 8;
 /// Maximum options a sealed pending wait may carry.
 pub const MAX_PENDING_WAIT_OPTIONS: usize = 8;
 
-/// Pack engine: sealed metadata of the active human wait (`Some` iff
-/// `FLAG_AWAITING_HUMAN` is set on a pack run).
+/// Sealed metadata of the active human wait. Pack engine: `Some` iff
+/// `FLAG_AWAITING_HUMAN` is set. Elsa cell runs: see [`PendingWait::of_cell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWait {
     pub wait_id: String,
@@ -114,6 +110,25 @@ pub struct PendingWait {
     pub wait_expires_at_ms: u64,
     /// Allowed option ids.
     pub options: Vec<String>,
+}
+
+impl PendingWait {
+    /// What an Elsa cell run keeps of a wait whose answers the gateway itself
+    /// limits to the person: its id and why it was raised, so the gateway
+    /// knows at the answer what was asked. No other wait is kept.
+    /// The rest lives on the cell's bookmark and stays empty here. A gateway
+    /// from before this reads the token and may carry the wait along to a
+    /// later step, so it counts only for the wait with this id.
+    pub fn of_cell(wait_id: String, kind: HumanWaitKind, reason_code: String) -> Self {
+        Self {
+            wait_id,
+            kind,
+            reason_code,
+            action_key: None,
+            wait_expires_at_ms: 0,
+            options: Vec::new(),
+        }
+    }
 }
 
 /// Issue context carried (encrypted) in the token so any replica can compile
@@ -181,8 +196,9 @@ pub struct RunClaims {
     pub cell_id: Option<String>,
     /// Elsa instance cursor (`None` for the pack engine).
     pub cell: Option<CellCursor>,
-    /// Pack engine: active human wait (never set for Elsa cell runs, whose
-    /// waits live on the cell's bookmark).
+    /// The active human wait. Elsa cell runs keep only what
+    /// [`PendingWait::of_cell`] says, and `None` at any other wait and in
+    /// their tokens from before that.
     pub pending_wait: Option<PendingWait>,
     /// Pack engine: bounded ledger of human decisions, echoed into later briefs.
     pub user_decisions: Vec<String>,
@@ -207,13 +223,6 @@ pub struct RunClaims {
     /// inherit them. 0 in every token from before them, and for a run whose
     /// start declared none: such a run is moved on by any client, as before.
     pub sealed_capabilities: u8,
-    /// Tamma engine 22: the token is a cell run's at the wait
-    /// `refusal_disputed`, whose options
-    /// [`tamma_brain_protocol::REFUSAL_DISPUTED_PERSON_ONLY`] only the
-    /// person answers. The gateway refuses any other answer to them itself
-    /// (the cell run's token otherwise holds no wait). False everywhere
-    /// else, and in every token from before it.
-    pub awaits_refusal_dispute: bool,
 }
 
 /// The [`RunClaims::sealed_capabilities`] of a start that declared these.
@@ -557,12 +566,7 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
         && c.pending_children.len() <= MAX_PENDING_CHILDREN;
     let needs_v6 = c.tracks_ran && !needs_v7;
     let sealed = (c.sealed_capabilities << V5_SEALED_SHIFT) & V5_SEALED_MASK;
-    let needs_v5 = c.optional_max_turns
-        || c.protocol_v3
-        || sealed != 0
-        || c.awaits_refusal_dispute
-        || needs_v6
-        || needs_v7;
+    let needs_v5 = c.optional_max_turns || c.protocol_v3 || sealed != 0 || needs_v6 || needs_v7;
     if !needs_v4 && !needs_v5 && c.pending_wait.is_none() && c.user_decisions.is_empty() {
         w.0[0] = PLAINTEXT_VERSION_V2;
         return w.0;
@@ -620,9 +624,6 @@ fn encode_claims(c: &RunClaims) -> Vec<u8> {
             }
             if needs_v7 && c.tracks_ran {
                 v5 |= V5_FLAG_TRACKS_RAN;
-            }
-            if c.awaits_refusal_dispute {
-                v5 |= V5_FLAG_REFUSAL_DISPUTED;
             }
             w.u8(v5);
         }
@@ -777,7 +778,6 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
     let mut optional_max_turns = false;
     let mut protocol_v3 = false;
     let mut sealed_capabilities = 0;
-    let mut awaits_refusal_dispute = false;
     let mut tracks_ran = version == PLAINTEXT_VERSION_V6;
     if version >= PLAINTEXT_VERSION_V4 {
         total_steps = r.u32()?;
@@ -787,7 +787,6 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         optional_max_turns = v5 & V5_FLAG_OPTIONAL_MAX_TURNS != 0;
         protocol_v3 = v5 & V5_FLAG_PROTOCOL_V3 != 0;
         sealed_capabilities = (v5 & V5_SEALED_MASK) >> V5_SEALED_SHIFT;
-        awaits_refusal_dispute = v5 & V5_FLAG_REFUSAL_DISPUTED != 0;
         if version == PLAINTEXT_VERSION_V7 {
             tracks_ran = v5 & V5_FLAG_TRACKS_RAN != 0;
         }
@@ -852,7 +851,6 @@ fn decode_claims(b: &[u8]) -> Option<RunClaims> {
         ran_stages,
         tracks_ran,
         sealed_capabilities,
-        awaits_refusal_dispute,
     })
 }
 
@@ -911,7 +909,6 @@ mod tests {
             ran_stages: 0,
             tracks_ran: false,
             sealed_capabilities: 0,
-            awaits_refusal_dispute: false,
         }
     }
 
@@ -944,6 +941,38 @@ mod tests {
         let mut bad = v2;
         bad[0] = PLAINTEXT_VERSION_V1;
         assert!(decode_claims(&bad).is_none());
+    }
+
+    /// A cell run at a wait keeps the wait's id and reason. The bytes are
+    /// ones a gateway from before reads too, and at their largest they
+    /// leave the token far below its bound.
+    #[test]
+    fn a_cell_run_keeps_its_waits_reason() {
+        let mut c = claims(1_000);
+        c.user_decisions.clear();
+        c.optional_max_turns = true;
+        c.pending_wait = None;
+        let without = encode_claims(&c);
+        assert_eq!(without[0], PLAINTEXT_VERSION_V5);
+        assert_eq!(
+            decode_claims(&without).expect("decode").pending_wait,
+            None,
+            "a token without the field"
+        );
+        let id = |ch: &str| ch.repeat(tamma_brain_protocol::limits::MAX_ID_CHARS);
+        c.pending_wait = Some(PendingWait::of_cell(
+            id("w"),
+            HumanWaitKind::Escalation,
+            id("r"),
+        ));
+        let with = encode_claims(&c);
+        assert_eq!(with[0], PLAINTEXT_VERSION_V5);
+        assert_eq!(decode_claims(&with), Some(c.clone()));
+        let more = with.len() - without.len();
+        assert!(more <= 2 * id("w").len() + 16, "{more} bytes more");
+        let codec = TokenCodec::generate(1);
+        let sealed = codec.seal(&c).expect("seal");
+        assert!(sealed.len() < MAX_TOKEN_CHARS / 8, "{}", sealed.len());
     }
 
     #[test]
@@ -1193,32 +1222,6 @@ mod tests {
     /// The gated capabilities a start declared ride in bits 3-6 of the v5
     /// flags byte, in [`tamma_brain_protocol::SEALED_STEP_CAPABILITIES`]
     /// order, without a new version; every other byte is as it was.
-    /// Engine 22: the mark of a `refusal_disputed` wait rides in bit 7 of
-    /// the v5 flags byte, beside the sealed capabilities, and round-trips;
-    /// a token without it is the same bytes as before.
-    #[test]
-    fn the_refusal_disputed_mark_rides_in_the_v5_flags_byte() {
-        let base = fixed_claims();
-        let before = encode_claims(&base);
-        let mut c = base.clone();
-        c.awaits_refusal_dispute = true;
-        let bytes = encode_claims(&c);
-        assert_eq!(bytes[0], PLAINTEXT_VERSION_V5);
-        let at = bytes.len() - 1;
-        assert_eq!(bytes[at], before[at] | 0x80);
-        assert_eq!(bytes[..at], before[..at]);
-        assert_eq!(decode_claims(&bytes), Some(c.clone()));
-        // Beside every sealed capability.
-        c.sealed_capabilities = 0b1111;
-        assert_eq!(decode_claims(&encode_claims(&c)), Some(c.clone()));
-        c.awaits_refusal_dispute = false;
-        let kept = decode_claims(&encode_claims(&c)).expect("claims");
-        assert!(!kept.awaits_refusal_dispute);
-        assert_eq!(kept.sealed_capabilities, 0b1111);
-        // A token without it is the same bytes as before.
-        assert_eq!(encode_claims(&base), before);
-    }
-
     #[test]
     fn sealed_capabilities_ride_in_the_v5_flags_byte() {
         let all: Vec<String> = [

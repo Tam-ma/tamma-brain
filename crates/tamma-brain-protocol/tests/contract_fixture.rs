@@ -23,26 +23,6 @@ fn round_trips<T: DeserializeOwned + Serialize>(what: &str, v: &Value) {
     assert_eq!(&back, v, "{what} changed on the way through");
 }
 
-/// Tamma engine 22 (09d32ed1, not yet frozen): a call type and a step key
-/// the gateway reads before the shared fixture has them. Their examples
-/// are in `tests/engine22.rs`. Each must still be missing from the
-/// fixture, so the list is emptied when engine 22 is pinned.
-const UNPINNED_CALL_TYPES: [&str; 1] = ["verify_refusal"];
-const UNPINNED_STEP_KEYS: [&str; 1] = ["refusal"];
-
-#[test]
-fn the_unpinned_engine_22_names_are_not_in_the_fixture_yet() {
-    let f = fixture();
-    for c in items(&f, "exact_calls") {
-        assert!(!UNPINNED_CALL_TYPES.contains(&c["type"].as_str().expect("type")));
-    }
-    for s in items(&f, "steps") {
-        for k in UNPINNED_STEP_KEYS {
-            assert!(s.get(k).is_none(), "{k}");
-        }
-    }
-}
-
 fn items<'a>(f: &'a Value, key: &str) -> &'a Vec<Value> {
     f[key].as_array().unwrap_or_else(|| panic!("{key} list"))
 }
@@ -63,12 +43,7 @@ fn the_fixture_covers_every_call_type_the_gateway_reads() {
         .map(|c| c["type"].as_str().expect("type"))
         .collect();
     let read: BTreeSet<&str> = ExactCall::TYPES.into_iter().collect();
-    let pinned: BTreeSet<&str> = read
-        .iter()
-        .copied()
-        .filter(|t| !UNPINNED_CALL_TYPES.contains(t))
-        .collect();
-    assert_eq!(in_fixture, pinned);
+    assert_eq!(in_fixture, read);
     // TYPES matches the enum itself.
     let schema = serde_json::to_value(schemars::schema_for!(ExactCall)).expect("schema");
     let in_enum: BTreeSet<String> = schema["oneOf"]
@@ -1931,4 +1906,59 @@ fn engine_19_local_flow_run_round_trips() {
         })
         .expect("a start with local_flows");
     round_trips::<StartRunRequest>("start with local_flows", start);
+}
+
+/// Tamma engine 21: `git_action` with `params` and the call type
+/// `forge_action` round-trip unchanged; a `red_review` receipt with
+/// `coding.red_change_repeat`, the `red_tests_edited` wait (no option for
+/// the Orchestrator) and `full.cell_ended_response` with `ended_by_cell`
+/// too.
+#[test]
+fn engine_21_examples_round_trip() {
+    use tamma_brain_protocol::{
+        internal::{InternalAwaitHuman, InternalCellDirectiveResponse},
+        StepReceipt,
+    };
+    let f = fixture();
+    let calls = items(&f, "exact_calls");
+    let delete = calls
+        .iter()
+        .find(|c| c["type"] == "git_action" && c["action_key"] == "git.branch.delete.local")
+        .expect("a git.branch.delete.local git_action");
+    assert!(delete["params"]["items"]["from"].is_string());
+    let forge: Vec<&Value> = calls
+        .iter()
+        .filter(|c| c["type"] == "forge_action")
+        .collect();
+    let actions: BTreeSet<&str> = forge
+        .iter()
+        .map(|c| c["action"].as_str().expect("action"))
+        .collect();
+    assert_eq!(
+        actions,
+        BTreeSet::from(["forge.pr.comment", "forge.pr.review.comment"])
+    );
+    for c in forge.into_iter().chain([delete]) {
+        round_trips::<ExactCall>("engine 21 call", c);
+    }
+    let repeat = items(&f, "receipts")
+        .iter()
+        .find(|r| r["coding"]["red_change_repeat"].is_string())
+        .expect("a receipt with red_change_repeat");
+    assert_eq!(repeat["coding"]["red_change_repeat"], "criterion_backed");
+    assert_eq!(repeat["review_approved"], false);
+    round_trips::<StepReceipt>("red_change_repeat receipt", repeat);
+    let wait = f["waits"]["kinds"]
+        .as_array()
+        .expect("waits")
+        .iter()
+        .find(|w| w["reason_code"] == "red_tests_edited")
+        .expect("a red_tests_edited wait");
+    assert!(items(wait, "options")
+        .iter()
+        .all(|o| o.get("orchestrator").is_none()));
+    round_trips::<InternalAwaitHuman>("red_tests_edited wait", wait);
+    let ended = &f["full"]["cell_ended_response"];
+    assert_eq!(ended["ended_by_cell"], true);
+    round_trips::<InternalCellDirectiveResponse>("full.cell_ended_response", ended);
 }

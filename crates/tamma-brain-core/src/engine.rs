@@ -946,7 +946,6 @@ impl Engine {
             ran_stages: 0,
             tracks_ran: wf.has_forward_reads(),
             sealed_capabilities: 0,
-            awaits_refusal_dispute: false,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1771,7 +1770,6 @@ impl Engine {
                 ran_stages: 0,
                 tracks_ran: child_wf.has_forward_reads(),
                 sealed_capabilities: parent.sealed_capabilities,
-                awaits_refusal_dispute: false,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);

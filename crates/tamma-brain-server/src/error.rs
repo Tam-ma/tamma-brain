@@ -27,6 +27,7 @@ impl ApiError {
                 request_id: None,
                 needs_gateway: None,
                 missing_capability: None,
+                reason: None,
             }),
         }
     }

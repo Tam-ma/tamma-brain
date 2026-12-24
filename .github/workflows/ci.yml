@@ -233,6 +233,50 @@ jobs:
       fail-fast: false
       matrix:
         cell:
+          # The cell after that: Tamma a24fdbf5 (engine 21: #871, the calls git_action
+          # git.branch.delete.local and forge_action forge.pr.comment and
+          # forge.pr.review.comment, each for clients that declare its own capability, which
+          # the run token does not keep; #874, a cell's ending it says it made itself
+          # (ended_by_cell), and subflow_unavailable with a reason; #872 and #876, a change
+          # to the red tests asked about with its own question, red_tests_edited, for
+          # clients that declare it; with every engine before it, as below).
+          - name: engine 21, a24fdbf5
+            ref: a24fdbf5207358e7d1f5a5f11c785cebaf75d4fe
+            # S1 upgrade check: from the cells in production (bb8d481, below).
+            upgrade_from: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            # Rollback check: back to the cells in production on these databases,
+            # then forward again (real_cell_rollback).
+            rollback_to: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            upgrade_runs: "1"
+            stage_prompts: "1"
+            file_pools: "1"
+            data_calls: "1"
+            orchestrator_asks: "1"
+            later_reads: "1"
+            release_publish: "1"
+            fan_out_states: "1"
+            open_approval_waits: "1"
+            read_only_steps: "1"
+            pr_delivery: "1"
+            preview_teardown: "1"
+            local_flows: "1"
+            assumptions: "1"
+            marked_answers: "1"
+            history_incomplete: "1"
+            repair_turns: "1"
+            engine_21_calls: "1"
+            ended_by_cell: "1"
+            red_tests_edited: "1"
+            gateway_read_only_steps: "1"
+            gateway_pr_delivery: "1"
+            gateway_preview_teardown: "1"
+            gateway_local_flows: "1"
+            gateway_marked_answers: "1"
+            # The engine 21 capabilities: this gateway takes them from the header.
+            gateway_engine_21_calls: "1"
+            # And it seals an ending only the cell's ended_by_cell marks as the cell's.
+            gateway_ended_by_cell: "1"
+            gateway_red_tests_edited: "1"
           # The next cell: Tamma f7aced72 (engine 20: #862, what Tamma assumed in the coded
           # Desktop flows, beside the person's answers; #867, for a client that declares
           # marked_answers, an automatic answer only to an option the wait marks for the
@@ -335,11 +379,17 @@ jobs:
           REQUIRE_MARKED_ANSWERS: ${{ matrix.cell.marked_answers }}
           REQUIRE_HISTORY_INCOMPLETE: ${{ matrix.cell.history_incomplete }}
           REQUIRE_REPAIR_TURNS: ${{ matrix.cell.repair_turns }}
+          REQUIRE_ENGINE_21_CALLS: ${{ matrix.cell.engine_21_calls }}
+          REQUIRE_ENDED_BY_CELL: ${{ matrix.cell.ended_by_cell }}
+          REQUIRE_RED_TESTS_EDITED: ${{ matrix.cell.red_tests_edited }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}
           REQUIRE_GATEWAY_LOCAL_FLOWS: ${{ matrix.cell.gateway_local_flows }}
           REQUIRE_GATEWAY_MARKED_ANSWERS: ${{ matrix.cell.gateway_marked_answers }}
+          REQUIRE_GATEWAY_ENGINE_21_CALLS: ${{ matrix.cell.gateway_engine_21_calls }}
+          REQUIRE_GATEWAY_ENDED_BY_CELL: ${{ matrix.cell.gateway_ended_by_cell }}
+          REQUIRE_GATEWAY_RED_TESTS_EDITED: ${{ matrix.cell.gateway_red_tests_edited }}
         run: tests/cell-contract/run.sh
       # The Desktop clients transcripts (made-up flows only): a new cell build's
       # fixed answers are checked in from here.

@@ -1,14 +1,17 @@
-//! Tamma engine 22 (#875, #877): a refusal of `desktop-coding` that is
-//! checked and can be disputed, for a client that declares
-//! [`CAPABILITY_REFUSAL_DISPUTE`] at start.
+//! Tamma engine 22 (#875, #877, #878): a refusal of `desktop-coding` that
+//! is checked and can be disputed, for a client that declares
+//! [`CAPABILITY_REFUSAL_DISPUTE`] at start, and the two flows a disputed
+//! refusal can start, for one that also declares
+//! [`CAPABILITY_REFUSAL_FLOWS`].
 //!
 //! Every value is an id, a closed code, a hash or a count: the claim, the
 //! reason and the references stay on the client's computer. The gateway
 //! passes each on unchanged and checks only its shape (ids, hashes, the
 //! form of a code, counts and list sizes): which codes exist, and what they
-//! mean, is the cell's (it answers `400 invalid_receipt`). A client that
-//! did not declare the capability on the request neither gets nor sends any
-//! of them.
+//! mean, is the cell's (it answers `400 invalid_receipt`). What the cell
+//! sends of them is held back from a client that did not declare the
+//! capability on the request; what a client sends is passed on, since the
+//! cell itself reads the request's capabilities.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,16 +19,99 @@ use serde::{Deserialize, Serialize};
 /// Client capability: the client checks a disputed refusal itself
 /// (`dispute`, `verification`, the call `verify_refusal`) and can answer
 /// the `desktop-coding` question [`WAIT_REFUSAL_DISPUTED`], also of a child
-/// run. The cell reads it at start and on every next-step and respond that
-/// carries `capabilities`: when it is missing there, disputes are off for
-/// the rest of the run. So the gateway forwards it as sent, never adds it,
-/// and never keeps it in the run token.
+/// run. The cell reads it at start and on every next-step and respond: when
+/// it is missing there, disputes are off for the rest of the run. So the
+/// gateway forwards what each request declares, never adds it, and never
+/// keeps it in the run token.
 pub const CAPABILITY_REFUSAL_DISPUTE: &str = "refusal_dispute";
+
+/// Client capability: the client runs the flows a disputed refusal starts
+/// ([`REFUSAL_FLOWS`]) and adds their texts from its own store. Only with
+/// [`CAPABILITY_REFUSAL_DISPUTE`]; read by the cell and forwarded by the
+/// gateway in the same way.
+pub const CAPABILITY_REFUSAL_FLOWS: &str = "refusal_flows";
+
+/// The stage a `desktop-coding` run waits at while a flow of a disputed
+/// refusal runs: `spawn_sub_workflows` with that one child.
+pub const STAGE_REFUSAL_FLOW: &str = "refusal_flow";
+
+/// The flow that asks about the requirement (`question_code`).
+pub const FLOW_REQUIREMENT_QUESTION: &str = "requirement-question";
+/// The flow that looks for a missing tool (`needed_for`, `missing_code`).
+pub const FLOW_TOOL_AVAILABILITY: &str = "tool-availability";
+/// The flows a disputed refusal can start.
+pub const REFUSAL_FLOWS: [&str; 2] = [FLOW_REQUIREMENT_QUESTION, FLOW_TOOL_AVAILABILITY];
+
+/// Whether `inputs` are the closed ones the cell starts `workflow_id`, one
+/// of [`REFUSAL_FLOWS`], with: each a code or an id, never a text, and no
+/// other input. The client adds the question, the tool and the reason from
+/// its own store.
+pub fn refusal_flow_inputs_ok(
+    workflow_id: &str,
+    inputs: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    let Some(inputs) = inputs else { return false };
+    let codes: &[&str] = match workflow_id {
+        FLOW_REQUIREMENT_QUESTION => &["question_code"],
+        FLOW_TOOL_AVAILABILITY => &["needed_for", "missing_code"],
+        _ => return false,
+    };
+    codes.iter().all(|k| inputs.contains_key(*k))
+        && inputs.iter().all(|(k, v)| match k.as_str() {
+            "question_code" => {
+                codes.contains(&k.as_str())
+                    && matches!(v.as_str(), "requirement_unclear" | "requirement_conflict")
+            }
+            "missing_code" => {
+                codes.contains(&k.as_str())
+                    && matches!(v.as_str(), "exit_127" | "unavailable_check")
+            }
+            "needed_for" => {
+                // The stages whose result `desktop-coding` can refuse.
+                codes.contains(&k.as_str())
+                    && matches!(v.as_str(), "red" | "green" | "refactor" | "verify")
+            }
+            "from_run_id" => run_id_ok(v),
+            _ => false,
+        })
+}
+
+/// The capability a client that declares `declared` lacks to be handed the
+/// `spawn_sub_workflows` of `workflow_id` at `stage_id`: a disputed
+/// refusal's flow needs [`CAPABILITY_REFUSAL_FLOWS`]. A stage of that name
+/// in any other flow is that flow's own.
+pub fn refusal_flow_lacks(
+    workflow_id: &str,
+    stage_id: &str,
+    declared: Option<&[String]>,
+) -> Option<&'static str> {
+    if workflow_id != crate::triage::DESKTOP_CODING_WORKFLOW_ID || stage_id != STAGE_REFUSAL_FLOW {
+        return None;
+    }
+    [CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS]
+        .into_iter()
+        .find(|c| !crate::client_declares(declared, c))
+}
+
+/// An id as a run has one: letters, digits, `-` and `_`.
+fn run_id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// The wait about a disputed refusal: its options are marked, and the
 /// marks always hold (an `answered_by: auto` answer to an option without
 /// `orchestrator` is the cell's `400 approval_requires_user`).
 pub const WAIT_REFUSAL_DISPUTED: &str = "refusal_disputed";
+
+/// Whether a wait of `workflow_id` raised for `reason_code` is the one
+/// about a disputed refusal.
+pub fn is_refusal_disputed(workflow_id: &str, reason_code: Option<&str>) -> bool {
+    workflow_id == crate::triage::DESKTOP_CODING_WORKFLOW_ID
+        && reason_code == Some(WAIT_REFUSAL_DISPUTED)
+}
 
 /// The options of [`WAIT_REFUSAL_DISPUTED`] that only the person may pick,
 /// whatever the wait marks: the gateway refuses any other answer to them
@@ -51,9 +137,6 @@ pub const CELL_ERROR_UNEXPECTED_DISPUTE: &str = "unexpected_dispute";
 pub const CELL_ERROR_NO_MEASURED_FAILURE: &str = "no_measured_failure";
 /// `measured_failure` on a start of another workflow than `desktop-debug`.
 pub const CELL_ERROR_UNEXPECTED_MEASURED_FAILURE: &str = "unexpected_measured_failure";
-/// The gateway's own refusal of an engine 22 field the client sent without
-/// declaring [`CAPABILITY_REFUSAL_DISPUTE`] on that request (`400`).
-pub const ERROR_REFUSAL_DISPUTE_NOT_DECLARED: &str = "refusal_dispute_not_declared";
 /// The cell's code for a receipt field in a shape it does not take, which
 /// the gateway also gives one out of [`StepReceiptRefusals::is_valid`].
 pub const ERROR_INVALID_RECEIPT: &str = "invalid_receipt";
@@ -325,22 +408,21 @@ pub struct StepReceiptRefusals<'a> {
 }
 
 impl StepReceiptRefusals<'_> {
-    /// Whether the receipt carries any of them.
+    /// Whether the receipt says anything about a refusal: what the cell
+    /// answers `400 unexpected_dispute` to on any workflow but
+    /// `desktop-coding` (`coding.measured_seq` is not part of that).
     pub fn any(&self) -> bool {
-        self.refusal.is_some()
-            || self.dispute.is_some()
-            || self.verification.is_some()
-            || self.measured_seq.is_some()
+        self.refusal.is_some() || self.dispute.is_some() || self.verification.is_some()
     }
 
     /// Their shape. `coding.measured_seq` is a whole number from 0 to
-    /// `u32::MAX`, as the cell reads it.
+    /// `u32::MAX`, or `null`, as the cell reads it.
     pub fn is_valid(&self) -> bool {
         self.refusal.is_none_or(RefusalReport::is_valid)
             && self.dispute.is_none_or(RefusalDispute::is_valid)
             && self.verification.is_none_or(RefusalVerification::is_valid)
             && self
                 .measured_seq
-                .is_none_or(|v| v.as_u64().is_some_and(|n| n <= u32::MAX as u64))
+                .is_none_or(|v| v.is_null() || v.as_u64().is_some_and(|n| n <= u32::MAX as u64))
     }
 }

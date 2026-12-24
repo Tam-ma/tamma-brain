@@ -172,6 +172,30 @@ fi
 if grep -q 'SpecRepairTurns = "stages.output.repair_turns"' "$engine_cs"; then
   export CELL_CONTRACT_REPAIR_TURNS=1
 fi
+# Engine 21 cells (Tamma a24fdbf5): the calls that got their own type, each for a client that
+# declares its own capability (#871: git_action git.branch.delete.local, forge_action
+# forge.pr.comment and forge.pr.review.comment), the cell saying it ended a run itself
+# (#874: ended_by_cell), and a change to the red tests with no reason asked about with its own
+# question for a client that declares red_tests_edited (#876; #872's red_change_repeat leads to
+# the same question). real_cell_contract runs the store's made-up `tidy-branches`,
+# `answer-reviews` and `short-hold`, and made-up desktop-coding runs.
+bridge_cs="$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"
+if grep -q 'SpecBranchDeleteLocal = "git_action git.branch.delete.local"' "$engine_cs" \
+  && grep -q 'SpecForgeAction = "forge_action"' "$engine_cs" \
+  && grep -q 'GitBranchDeleteLocal = "git_branch_delete_local"' "$dtos" \
+  && grep -q 'ForgePrComment = "forge_pr_comment"' "$dtos" \
+  && grep -q 'ForgePrReviewComment = "forge_pr_review_comment"' "$dtos"; then
+  export CELL_CONTRACT_ENGINE_21_CALLS=1
+fi
+if grep -q '\[JsonPropertyName("ended_by_cell")\]' "$dtos" \
+  && grep -q '"subflow_unavailable", Reason: reason' "$bridge_cs"; then
+  export CELL_CONTRACT_ENDED_BY_CELL=1
+fi
+if grep -q 'RedTestsEdited = "red_tests_edited"' "$dtos" \
+  && grep -q 'RuleRefusals = "desktop-coding refusals are not debugged"' "$engine_cs" \
+  && grep -q 'RuleRedChangeRepeat = "desktop-coding red_change_repeat"' "$engine_cs"; then
+  export CELL_CONTRACT_RED_TESTS_EDITED=1
+fi
 # Engine 22 cells (Tamma #875, #877): a disputed refusal of desktop-coding, for a client that
 # declares refusal_dispute, and a desktop-debug start from a measured failure.
 # real_cell_contract runs made-up desktop-debug, desktop-requirements and desktop-coding
@@ -184,12 +208,14 @@ fi
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
 # REQUIRE_READ_ONLY_STEPS=1, REQUIRE_PR_DELIVERY=1, REQUIRE_PREVIEW_TEARDOWN=1,
 # REQUIRE_LOCAL_FLOWS=1, REQUIRE_ASSUMPTIONS=1, REQUIRE_MARKED_ANSWERS=1,
-# REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1, REQUIRE_REFUSAL_DISPUTE=1) fails
+# REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1, REQUIRE_ENGINE_21_CALLS=1,
+# REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1) fails
 # here when the source check above misses one, instead of skipping its cases or
 # checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
-  ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS REFUSAL_DISPUTE; do
+  ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
+  RED_TESTS_EDITED REFUSAL_DISPUTE; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -203,6 +229,7 @@ echo ">>> Fan-out child states: ${CELL_CONTRACT_FAN_OUT_STATES:-0} (required: ${
 echo ">>> Read-only steps: ${CELL_CONTRACT_READ_ONLY_STEPS:-0} (required: ${REQUIRE_READ_ONLY_STEPS:-0}, gateway required: ${REQUIRE_GATEWAY_READ_ONLY_STEPS:-0}); PR delivery: ${CELL_CONTRACT_PR_DELIVERY:-0} (required: ${REQUIRE_PR_DELIVERY:-0}, gateway required: ${REQUIRE_GATEWAY_PR_DELIVERY:-0}); preview teardown: ${CELL_CONTRACT_PREVIEW_TEARDOWN:-0} (required: ${REQUIRE_PREVIEW_TEARDOWN:-0}, gateway required: ${REQUIRE_GATEWAY_PREVIEW_TEARDOWN:-0})"
 echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_LOCAL_FLOWS:-0})"
 echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
+echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
 echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
