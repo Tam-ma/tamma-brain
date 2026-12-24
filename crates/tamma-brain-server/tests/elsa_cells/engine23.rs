@@ -239,6 +239,44 @@ async fn an_unknown_field_on_a_fact_is_named_and_nothing_is_recorded() {
     assert!(!replayed(&r));
 }
 
+/// Tamma #893: what a gateway from before `nothing_to_do` does with it, shown
+/// with an outcome this one does not know. The value is named, nothing is
+/// recorded, and the same token then takes the step's other receipt: the
+/// fallback a client uses after a gateway rollback (docs/DESKTOP-CLIENT.md).
+#[tokio::test]
+async fn an_unknown_outcome_records_nothing_and_the_same_token_takes_a_failed_receipt() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let owner =
+        t.h.client_on("tenant-ntdu", "seat-ntdu", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    let cur = Cursor::from_start(&start);
+    let send = |r: Value| owner.next(&cur.run_token, cur.step_seq, &cur.stage, r);
+    let mut unknown = action_receipt("commit", "made_up_outcome");
+    unknown["status"] = json!("failed");
+    let before = kept(&t, &store, &cur.run_token);
+    for _ in 0..2 {
+        let r = send(unknown.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(r.body["code"], "bad_request", "{}", r.body);
+        let message = r.body["message"].as_str().expect("message");
+        assert!(
+            message.contains("unknown variant `made_up_outcome`"),
+            "{message}"
+        );
+    }
+    assert!(t.desktop[0].hits_on(PATH_NEXT_STEP).is_empty());
+    assert_eq!(kept(&t, &store, &cur.run_token), before);
+
+    let fallback = json!({"status": "failed", "documents": [], "action_key": "commit",
+                          "notes": "git_action.nothing_to_commit"});
+    let r = send(fallback).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(!replayed(&r));
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), 1);
+}
+
 /// The run's version is no matter: a v1 client gets the list too.
 #[tokio::test]
 async fn the_accepted_findings_reach_a_v1_client() {

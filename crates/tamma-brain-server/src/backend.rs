@@ -1862,6 +1862,9 @@ fn call_in_bounds(c: &ExactCall) -> bool {
     }
 }
 
+/// Most names a step's `accepts_action_outcomes` holds.
+const MAX_ACCEPTED_OUTCOMES: usize = 16;
+
 fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
     wait_ok(x.timeout_ms)
         && wait_ok(x.poll_interval_ms)
@@ -1905,6 +1908,10 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
             .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
         // Engine 22: a refusal in the cell's shape; its code is never logged.
         && x.refusal.as_deref().map_or(true, tamma_brain_protocol::StepRefusal::is_valid)
+        // Tamma #893: a short list of ids. Which names there are is the
+        // cell's and the client's to know, so an unknown one passes.
+        && x.accepts_action_outcomes.len() <= MAX_ACCEPTED_OUTCOMES
+        && x.accepts_action_outcomes.iter().all(|n| is_valid_id(n))
 }
 
 /// A `for_each` as the cell's checker takes it

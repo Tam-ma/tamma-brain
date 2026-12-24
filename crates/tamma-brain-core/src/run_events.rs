@@ -103,6 +103,7 @@ pub fn action_outcome_str(o: ActionOutcome) -> &'static str {
         ActionOutcome::Done => "done",
         ActionOutcome::NeedsApproval => "needs_approval",
         ActionOutcome::Denied => "denied",
+        ActionOutcome::NothingToDo => "nothing_to_do",
     }
 }
 

@@ -265,7 +265,10 @@ fn refuse_catalog_only_fields(r: &StepReceipt, has_prompt: bool) -> CoreResult<(
     let prompt_failed = has_prompt
         && r.status == ReceiptStatus::Failed
         && r.reason_code == Some(tamma_brain_protocol::FillReasonCode::PromptTemplateInvalid);
-    let code = if r.reason_code.is_some() && !prompt_failed {
+    let code = if r.action_outcome == Some(ActionOutcome::NothingToDo) {
+        // Tamma #893: only a cell's `commit` stage may have nothing to do.
+        "action_outcome nothing_to_do is only valid at a commit stage"
+    } else if r.reason_code.is_some() && !prompt_failed {
         tamma_brain_protocol::CELL_ERROR_INVALID_REASON_CODE
     } else if r.calls.is_some() {
         tamma_brain_protocol::CELL_ERROR_UNEXPECTED_CALLS
@@ -705,6 +708,9 @@ fn classify_delivery(stage: &CompiledStage, r: &StepReceipt) -> Outcome {
         ActionOutcome::Done => Outcome::Pass,
         ActionOutcome::NeedsApproval => Outcome::ActionNeedsApproval,
         ActionOutcome::Denied => Outcome::DeliveryDenied,
+        // Refused before it gets here ([`refuse_catalog_only_fields`]); never
+        // a delivery all the same.
+        ActionOutcome::NothingToDo => Outcome::Fail,
     }
 }
 

@@ -17119,6 +17119,67 @@ async fn orchestrator_wait_option_reaches_the_client_and_its_replay() {
     assert!(!raw.contains("orchestrator"), "{raw}");
 }
 
+/// Tamma #893: a receipt with `action_outcome: nothing_to_do` reaches the
+/// cell exactly as the client sent it, and the cell's event with it reaches
+/// the client. An outcome no one knows is still refused at the gateway.
+#[tokio::test]
+async fn nothing_to_do_reaches_the_cell_and_its_event_the_client() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ntd", "seat-ntd", CellPool::Desktop)
+            .await;
+    let start = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let cur = Cursor::from_start(&start);
+
+    let before = t.desktop[0].hits_on(PATH_NEXT_STEP).len();
+    let mut unknown = action_receipt("commit", "nothing_at_all");
+    unknown["status"] = json!("failed");
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, unknown)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(t.desktop[0].hits_on(PATH_NEXT_STEP).len(), before);
+
+    let mut sent = action_receipt("commit", "nothing_to_do");
+    sent["status"] = json!("failed");
+    let r = owner
+        .next(&cur.run_token, cur.step_seq, &cur.stage, sent.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let hits = t.desktop[0].hits_on(PATH_NEXT_STEP);
+    assert_eq!(hits.len(), before + 1);
+    let got = &hits.last().expect("hit").body["receipt"];
+    for key in ["status", "action_key", "action_outcome"] {
+        assert_eq!(got[key], sent[key], "{key}: {got}");
+    }
+    assert_eq!(got["action_outcome"], "nothing_to_do");
+
+    t.desktop[0].fail_next_with_body(
+        200,
+        json!({
+            "protocol_version": "v1",
+            "run_id": start.body["run_id"],
+            "workflow_version": start.body["workflow_version"],
+            "events": [{"seq": 1, "at_ms": 1, "kind": "action.outcome", "stage_id": "commit",
+                        "action_key": "commit", "action_outcome": "nothing_to_do"}]
+        }),
+    );
+    let r = owner
+        .post("/v1/workflows/events", json!({"run_token": cur.run_token}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["kind"] == "action.outcome" && e["action_outcome"] == "nothing_to_do"),
+        "{}",
+        r.body
+    );
+}
+
 /// Tamma #892: an option's `approves` reaches the client as the cell sent it,
 /// on the wait, on its idempotent replay and on `/v1/workflows/active`. Left
 /// out, or an explicit `false`, there is no key at all, whatever the id. A
@@ -17681,6 +17742,90 @@ async fn an_active_run_past_the_bounds_is_dropped_and_counted() {
         metrics_has(&m, "tamma_brain_active_runs_dropped_total 3"),
         "{}",
         String::from_utf8_lossy(&m)
+    );
+}
+
+/// Tamma #893: a step's `accepts_action_outcomes` reaches the client as the
+/// cell sent it, unknown names included, on next-step and its replay and on a
+/// start's first step. Left out or empty there is no key. A list out of bounds
+/// is the cell's fault.
+#[tokio::test]
+async fn accepted_outcomes_reach_the_client_unchanged() {
+    const KEY: &str = "accepts_action_outcomes";
+    let f = contract_fixture();
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-ao", "seat-ao", CellPool::Desktop)
+            .await;
+    let (owner, t) = (&owner, &t);
+    let good = f["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s.get(KEY).is_some())
+        .expect("a step with accepted outcomes")
+        .clone();
+    assert_eq!(good[KEY], json!(["nothing_to_do"]));
+    let with = |list: Value| {
+        let mut s = good.clone();
+        s[KEY] = list;
+        s
+    };
+    let send = |step: Value| async move {
+        let start = owner.start_v2("single-issue-cycle").await;
+        let cur = Cursor::from_start(&start);
+        t.desktop[0].fail_next_with_body(
+            200,
+            cell_answer(&start.body, json!({"kind": "execute", "body": step})),
+        );
+        let r = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        (cur, r)
+    };
+
+    for list in [
+        json!(["nothing_to_do"]),
+        json!(["a_later_value", "nothing_to_do"]),
+    ] {
+        let (cur, r) = send(with(list.clone())).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["decision"]["body"][KEY], list, "{}", r.body);
+        let again = owner
+            .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
+            .await;
+        assert!(replayed(&again) && again.raw == r.raw);
+    }
+
+    let mut left_out = good.clone();
+    left_out.as_object_mut().expect("step").remove(KEY);
+    for step in [left_out, with(json!([]))] {
+        let (_, r) = send(step).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["decision"]["body"]["stage_id"], "commit");
+        assert!(r.body["decision"]["body"].get(KEY).is_none(), "{}", r.body);
+    }
+
+    let many: Vec<String> = (0..17).map(|i| format!("value_{i}")).collect();
+    let most = json!(many[..16]);
+    let (_, r) = send(with(most.clone())).await;
+    assert_eq!(r.body["decision"]["body"][KEY], most, "{}", r.body);
+    for bad in [json!(many), json!([""]), json!(["two words"]), json!("x")] {
+        let (_, r) = send(with(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{bad}: {}", r.body);
+    }
+
+    let first = owner.start_v2("single-issue-cycle").await;
+    t.desktop[0].fail_next_with_body(
+        200,
+        cell_answer(&first.body, json!({"kind": "execute", "body": good})),
+    );
+    let started = owner.start_v2("single-issue-cycle").await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    assert_eq!(
+        started.body["directive"][KEY], good[KEY],
+        "{}",
+        started.body
     );
 }
 

@@ -57,17 +57,27 @@ x-tamma-gateway-capabilities: refusal_tool_hash
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
 ``unknown field `tool_sha256` ``, send it once more without that field, and keep to that
-receipt from then on. This is the only reason to change a receipt you have sent. Nothing was
-recorded for the refused one. Any other `400` is not about this.
+receipt from then on. Nothing was recorded for the refused one.
 
-**If that second receipt gets the `409` above**, an earlier try with the field had been taken
+The same goes for `action_outcome: nothing_to_do` (Tamma #893), which has no name in the
+header. Send it only at a step whose `accepts_action_outcomes` lists it: the values the cell
+takes for that step beyond `done`, `needs_approval` and `denied`. Ignore names you don't know;
+no list means no other value. The receipt is `failed` with the note
+`git_action.nothing_to_commit`. A gateway from before it answers `400` with
+`code: "bad_request"` and a `message` that contains ``unknown variant `nothing_to_do` ``. Then
+send the receipt once more, with the same `run_token` and `step_seq`, without `action_outcome`.
+
+These two are the only reasons to change a receipt you have sent. Any other `400` is not about
+this.
+
+**If that second receipt gets the `409` above**, an earlier try with the field or value had been taken
 before the gateway was rolled back, and its answer was lost. The body is contract, exactly:
 
 ```json
 {"code": "conflict", "message": "conflict: a different receipt was already submitted for this step"}
 ```
 
-Match it **only as the answer to your own resend without the field**. Anywhere else it means
+Match it **only as the answer to your own resend without the field or value**. Anywhere else it means
 that two different receipts were sent for one step, which is a fault in the client.
 The stored answer is kept for 15 minutes. After that, the resend gets `409` `stale_step` if the
 run is still going (treat it like the `409` above), the ending if the run has ended, or
@@ -81,8 +91,8 @@ Don't send more changed receipts. Send one resume, `respond {run_token, resume_s
   step; a child that waits for a person or for its own children is listed without a token).
 - For a **root run** nothing gives a newer token: a resume does not, and
   `/v1/workflows/active` and `events` carry none. They still show where the run is. Only the
-  first receipt, unchanged and with the field, gets the lost answer, from a gateway that knows
-  the field, within 15 minutes of the first try. So try that one again now and then during
+  first receipt, unchanged and with the field or value, gets the lost answer, from a gateway that knows
+  it, within 15 minutes of the first try. So try that one again now and then during
   that time. After it, tell the person; the run can still be cancelled with the token you have.
 
 **Adding a field later** (for this repository): add its name to `GATEWAY_CAPABILITIES`

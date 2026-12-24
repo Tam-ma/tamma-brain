@@ -1498,6 +1498,13 @@ pub struct StepExtras {
     /// held back from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Box<crate::StepRefusal>>,
+    /// Tamma #893: the `action_outcome` values this cell takes for this step
+    /// beyond `done`, `needs_approval` and `denied`, by name (for now
+    /// `nothing_to_do`, on a `commit` stage). Passed on unchanged, names this
+    /// gateway does not know included. A client ignores names it does not
+    /// know; left out (never sent empty) means it sends no other value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_action_outcomes: Vec<String>,
 }
 
 impl StepExtras {
@@ -1520,6 +1527,7 @@ impl StepExtras {
         prompt: None,
         read_only: None,
         refusal: None,
+        accepts_action_outcomes: Vec::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -2601,6 +2609,12 @@ pub enum ActionOutcome {
     /// Action was denied by policy/dial; workflow routes to its stage fallback
     /// (not a run failure), ending as `not_delivered` if all delivery options are denied.
     Denied,
+    /// A `commit` stage found nothing to commit (Tamma #893). Never `done`: no
+    /// commit was made. The gateway passes it on and the cell decides where it
+    /// is allowed; a client sends it only at a step that names it in
+    /// [`StepExtras::accepts_action_outcomes`]. Tamma AI Lite has no commit
+    /// stage and refuses it.
+    NothingToDo,
 }
 
 /// Typed artifact kind reported in [`DocumentSummary`].
@@ -4268,7 +4282,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 28] = [
+        pub const KEYS: [&'static str; 29] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -4297,6 +4311,7 @@ pub mod internal {
             "prompt",
             "read_only",
             "refusal",
+            "accepts_action_outcomes",
         ];
     }
 

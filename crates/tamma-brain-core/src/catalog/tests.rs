@@ -188,6 +188,7 @@ fn every_outcome_the_engine_classifies_is_listed_for_its_stage_kind() {
         Some(ActionOutcome::Done),
         Some(ActionOutcome::NeedsApproval),
         Some(ActionOutcome::Denied),
+        Some(ActionOutcome::NothingToDo),
     ];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for stage in wf.stages.iter().filter(|s| s.kind != StageKind::Fanout) {
@@ -205,6 +206,12 @@ fn every_outcome_the_engine_classifies_is_listed_for_its_stage_kind() {
                             r.notes = notes.map(String::from);
                             for v2 in [false, true] {
                                 let o = outcome_name(&classify(stage, &r, v2));
+                                // Nothing was done, so nothing is delivered.
+                                if stage.kind == StageKind::Deliver
+                                    && ao == Some(ActionOutcome::NothingToDo)
+                                {
+                                    assert_ne!(o, outcome::PASS);
+                                }
                                 seen.insert(o);
                                 assert!(
                                     allowed.contains(&o),

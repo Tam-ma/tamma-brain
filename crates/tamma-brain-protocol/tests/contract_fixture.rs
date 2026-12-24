@@ -123,6 +123,7 @@ fn step_keys_match_the_type_and_the_fixture() {
         "prompt",
         "read_only",
         "refusal",
+        "accepts_action_outcomes",
     ] {
         fullest.insert(later.into());
     }
@@ -1702,6 +1703,67 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
     assert_eq!(answer["wait_id"], wait["wait_id"]);
     answer["run_token"] = Value::from("v1.sample-token");
     round_trips::<RespondRequest>("waits.answer_by_orchestrator", &answer);
+}
+
+/// Tamma #893: `nothing_to_do` is an outcome of its own and round-trips; the
+/// list of outcomes stays closed.
+#[test]
+fn nothing_to_do_round_trips_and_the_outcomes_stay_closed() {
+    use tamma_brain_protocol::{ActionOutcome, StepReceipt};
+    let f = fixture();
+    let receipt = items(&f, "receipts")
+        .iter()
+        .find(|r| r["action_outcome"] == "nothing_to_do")
+        .expect("a receipt with nothing_to_do");
+    round_trips::<StepReceipt>("nothing_to_do", receipt);
+    assert_eq!(
+        parse::<StepReceipt>(receipt).action_outcome,
+        Some(ActionOutcome::NothingToDo)
+    );
+    for bad in ["nothing-to-do", "NothingToDo", "nothing", "skipped"] {
+        let mut r = receipt.clone();
+        r["action_outcome"] = Value::from(bad);
+        assert!(serde_json::from_value::<StepReceipt>(r).is_err(), "{bad}");
+    }
+}
+
+/// Tamma #893: the list by which a cell announces such outcomes round-trips
+/// in its order, names no one knows included; empty and left out are the
+/// same step with no key at all.
+#[test]
+fn accepted_outcomes_round_trip_and_are_never_written_empty() {
+    let f = fixture();
+    let step = items(&f, "steps")
+        .iter()
+        .find(|s| s.get("accepts_action_outcomes").is_some())
+        .expect("a step with accepts_action_outcomes");
+    let mut named = step.clone();
+    named["accepts_action_outcomes"] = serde_json::json!(["later_value", "nothing_to_do"]);
+    round_trips::<InternalStep>("unknown names", &named);
+
+    let mut without = step.clone();
+    without
+        .as_object_mut()
+        .expect("step")
+        .remove("accepts_action_outcomes");
+    let plain: InternalStep = parse(&without);
+    assert!(plain.extras.is_empty());
+    let mut empty = step.clone();
+    empty["accepts_action_outcomes"] = serde_json::json!([]);
+    let empty: InternalStep = parse(&empty);
+    assert_eq!(empty, plain);
+    let text = serde_json::to_string(&empty).expect("ser");
+    assert!(!text.contains("accepts_action_outcomes"), "{text}");
+
+    for bad in [
+        Value::Null,
+        Value::from("nothing_to_do"),
+        serde_json::json!([1]),
+    ] {
+        let mut s = step.clone();
+        s["accepts_action_outcomes"] = bad.clone();
+        assert!(serde_json::from_value::<InternalStep>(s).is_err(), "{bad}");
+    }
 }
 
 /// Tamma #892: a wait option's `approves` round-trips as the cell sent it;

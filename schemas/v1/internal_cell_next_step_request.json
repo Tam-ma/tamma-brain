@@ -110,6 +110,13 @@
           "enum": [
             "denied"
           ]
+        },
+        {
+          "description": "A `commit` stage found nothing to commit (Tamma #893). Never `done`: no commit was made. The gateway passes it on and the cell decides where it is allowed; a client sends it only at a step that names it in [`StepExtras::accepts_action_outcomes`]. Tamma AI Lite has no commit stage and refuses it.",
+          "type": "string",
+          "enum": [
+            "nothing_to_do"
+          ]
         }
       ]
     },
