@@ -19577,3 +19577,7 @@ mod real_engine22;
 // Tamma engine 23 and `run_unreadable` on the real cells (real_cell_disputes).
 #[path = "elsa_cells/real_engine23.rs"]
 mod real_engine23;
+
+// Tamma engine 24 on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine24.rs"]
+mod real_engine24;

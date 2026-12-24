@@ -327,30 +327,52 @@ write(refusal_flow("requirement-question", ["answered", "declined"], ["question_
 write(refusal_flow("tool-availability", ["available", "alternative", "not_available", "proceed_without", "stopped_by_person"],
                    ["needed_for", "missing_code", "from_run_id"]), NEXT)
 
-# Engine 23 (Tamma #889). The same `desktop-coding`, whose own `requires.engine` turns the two
-# rules about a missing tool on: a person may end `tool-availability` with `install_requested`,
-# and a tool an agent said can be used, missing again, is the person's to decide. Engine 22
-# cells skip it and run 1.1.0.
-write(desktop("desktop-coding", "DesktopCoding", REFUSAL_ROUTES,
-              {"requirement-question": "1.0.0", "tool-availability": "1.1.0"}, engine=23, version="1.2.0"), NEXT)
-# `tool-availability` with that ending, by a person's choice (`ask_person`) and by a step's own
-# result, which must not count as one.
+# Engine 23 (Tamma #889) and engine 24. The same `desktop-coding`, whose own `requires.engine`
+# turns the two rules about a missing tool on: a person may end `tool-availability` with
+# `install_requested`, and a tool an agent said can be used, missing again, is the person's to
+# decide. Cells below a version's engine skip it and run the one before. Engine 24 changes
+# nothing in these flows: their versions are for the runs real_cell_disputes leaves on the cells
+# under test, which the cells before them must refuse (`needs_newer_cell`). So the newest version
+# of each needs the newest engine: a new engine gets a line in this list.
 TOOL_CODES = ["available", "alternative", "not_available", "proceed_without", "stopped_by_person", "install_requested"]
-write(catalog("tool-availability", 23, {
-    "outcomes": {c: "complete" for c in TOOL_CODES},
-    "stages": [stage("look", max_retries=0, result=TOOL_CODES + ["ask_person"], routes={
-        **{c: {"end": c} for c in TOOL_CODES},
-        "ask_person": {"ask": {"timeout": "none", "choices": {
-            "install": {"end": "install_requested"}, "stop": {"end": "stopped_by_person"}}}}})]},
-    subflow={"inputs": [{"name": i, "meaning": "Made up: a code of the cell.", "required": True}
-                        for i in ["needed_for", "missing_code", "from_run_id"]],
-             "outputs": [{"name": "result", "meaning": "How it ended.", "codes": TOOL_CODES}]},
-    version="1.1.0"), NEXT)
-# A choice that goes on, or finishes, with something found still open (`accepts_open_findings`):
-# the person's alone, though the Orchestrator may answer the ask (`skip`).
-write(catalog("accept-findings", 23, {"stages": [
-    stage("check", max_retries=0, routes={"failed": {"ask": {"answers": "orchestrator", "timeout": "none", "choices": {
-        "leave": {"goto": "report", "accepts_open_findings": True},
-        "finish": {"end": "completed", "accepts_open_findings": True},
-        "skip": {"goto": "report"}}}}}),
-    stage("report")]}), NEXT)
+for engine, coding, tool, findings in [(23, "1.2.0", "1.1.0", "1.0.0"), (24, "1.3.0", "1.2.0", "1.1.0")]:
+    write(desktop("desktop-coding", "DesktopCoding", REFUSAL_ROUTES,
+                  {"requirement-question": "1.0.0", "tool-availability": tool}, engine=engine, version=coding), NEXT)
+    # `tool-availability` with that ending, by a person's choice (`ask_person`) and by a step's
+    # own result, which must not count as one.
+    write(catalog("tool-availability", engine, {
+        "outcomes": {c: "complete" for c in TOOL_CODES},
+        "stages": [stage("look", max_retries=0, result=TOOL_CODES + ["ask_person"], routes={
+            **{c: {"end": c} for c in TOOL_CODES},
+            "ask_person": {"ask": {"timeout": "none", "choices": {
+                "install": {"end": "install_requested"}, "stop": {"end": "stopped_by_person"}}}}})]},
+        subflow={"inputs": [{"name": i, "meaning": "Made up: a code of the cell.", "required": True}
+                            for i in ["needed_for", "missing_code", "from_run_id"]],
+                 "outputs": [{"name": "result", "meaning": "How it ended.", "codes": TOOL_CODES}]},
+        version=tool), NEXT)
+    # A choice that goes on, or finishes, with something found still open
+    # (`accepts_open_findings`): the person's alone, though the Orchestrator may answer the ask
+    # (`skip`).
+    write(catalog("accept-findings", engine, {"stages": [
+        stage("check", max_retries=0, routes={"failed": {"ask": {"answers": "orchestrator", "timeout": "none", "choices": {
+            "leave": {"goto": "report", "accepts_open_findings": True},
+            "finish": {"end": "completed", "accepts_open_findings": True},
+            "skip": {"goto": "report"}}}}}),
+        stage("report")]}, version=findings), NEXT)
+
+# Engine 24 (Tamma #892, #893): a gate about an action, whose choice that goes on is an approval
+# (`approves`), and a commit that may have nothing to commit (`nothing_to_do`). `commit-notes`
+# has the route for it, which needs engine 24; `commit-plain` has none, so older cells run it
+# too, and there it is a failure.
+def commit_flow(flow_id, engine, **routes):
+    return catalog(flow_id, engine, {"stages": [
+        stage("draft"),
+        stage("ask", kind="gate", role="product_owner", human_approval_action="sample.post", timeout="none",
+              choices={"post": "Post it", "skip": "Go on without"},
+              routes={"post": "next", "skip": {"goto": "report"}}),
+        stage("commit", kind="bookkeeping", max_retries=0, call={"type": "git_action", "key": "commit"},
+              **({"routes": routes} if routes else {})),
+        stage("record"),
+        stage("report")]})
+write(commit_flow("commit-plain", 22), NEXT)
+write(commit_flow("commit-notes", 24, nothing_to_do={"goto": "report"}), NEXT)
