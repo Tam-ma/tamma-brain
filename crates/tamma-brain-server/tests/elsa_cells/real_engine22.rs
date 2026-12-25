@@ -1071,8 +1071,8 @@ impl<'a> RunLeft<'a> {
         self.list_on_rollback_cells(other, engine).await;
     }
 
-    /// On the new cells again: where it was left, and it goes on.
-    async fn on_new_cells_again(mut self) {
+    /// On cells that run it (`label`): where it was left, and it goes on.
+    async fn goes_on(mut self, label: &str) {
         let who = self.who();
         let list = after_swap(RB, "the seat's runs", || list_as(&self.seat, BOTH)).await;
         assert_eq!(listed(&list), 1, "{who}: {}", shown(&list.body));
@@ -1111,7 +1111,7 @@ impl<'a> RunLeft<'a> {
         cancelled(c, RB, &self.cur).await;
         let list = list_as(c, BOTH).await;
         assert_eq!(listed(&list), 0, "{who}: {}", shown(&list.body));
-        eprintln!(">>> {RB}: {who} on the new cells again: ended, its seat has no active run");
+        eprintln!(">>> {RB}: {who} on {label}: ended, its seat has no active run");
     }
 }
 
@@ -1164,9 +1164,9 @@ async fn when(
 /// engine `cells`. With a rollback ref they must be: a check that cannot run
 /// fails, and never passes as not checked.
 fn can_be_checked(engine: u32, cells: u32, store: bool) -> Result<(), String> {
-    if engine >= cells {
+    if engine > cells {
         return Err(format!(
-            "the rollback cells are engine {engine}, not older than these cells' {cells}: \
+            "the rollback cells are engine {engine}, newer than these cells' {cells}: \
              the disputed refusals cannot be checked on them"
         ));
     }
@@ -1182,7 +1182,7 @@ fn can_be_checked(engine: u32, cells: u32, store: bool) -> Result<(), String> {
 fn a_rollback_that_cannot_be_checked_fails() {
     assert_eq!(can_be_checked(22, 23, true), Ok(()));
     assert_eq!(can_be_checked(16, 22, true), Ok(()));
-    assert!(can_be_checked(23, 23, true).is_err());
+    assert_eq!(can_be_checked(23, 23, true), Ok(()));
     assert!(can_be_checked(24, 23, true).is_err());
     assert!(can_be_checked(22, 23, false).is_err());
 }
@@ -1388,7 +1388,7 @@ async fn real_cell_disputes() {
             left.push(RunLeft::leave(&h, at, cancel).await);
         }
     }
-    let left_23 = if engine_23_found() {
+    let left_23 = if engine_23_found() && engine < cells {
         Some(Engine23Left::leave(&h).await)
     } else {
         None
@@ -1410,9 +1410,20 @@ async fn real_cell_disputes() {
     all_cells_ready(RB, &http, label).await;
     index_in_use(RB, &rollback_files, Some(2)).await;
     let other = seat("rollback-other").await;
-    for run in &left {
-        run.on_rollback_cells(&other, engine).await;
-    }
+    let left = if engine == cells {
+        // Cells of the same engine take the runs as they are: one of each kind
+        // goes on there, and the other when the new cells are back.
+        let (there, later): (Vec<_>, Vec<_>) = left.into_iter().partition(|run| !run.cancel);
+        for run in there {
+            run.goes_on(label).await;
+        }
+        later
+    } else {
+        for run in &left {
+            run.on_rollback_cells(&other, engine).await;
+        }
+        left
+    };
     if let Some(left) = &left_23 {
         left.on_rollback_cells().await;
     }
@@ -1440,7 +1451,7 @@ async fn real_cell_disputes() {
     all_cells_ready(RB, &http, label).await;
     index_in_use(RB, &files, Some(2)).await;
     for run in left {
-        run.on_new_cells_again().await;
+        run.goes_on(label).await;
     }
     if let Some(left) = left_23 {
         left.on_new_cells_again().await;
