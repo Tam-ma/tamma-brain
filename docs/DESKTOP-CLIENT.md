@@ -448,6 +448,9 @@ Full Brain only (Desktop pool).
   - `continued`: `next` is what the lost answer was: a step, the open question, or the parts the
     run waits for. Use its `run_token`, and the child tokens in it, from now on. `step_seq`,
     `step_id`, `wait_id` and the questions are those from before.
+  - `502` for an issue cycle that waits for its subtasks: the cells from before the fix cannot answer
+    that one (`c9dc5e4a`, and `6ddd6c0f`). Nothing moved and every token still counts. Its subtasks
+    go on by their own run ids. Say that the run can't be picked up yet; asking again changes nothing until the cells move.
   - `already_ended`: the run is over, and there is no token. `ended` and `ended_code` are those of
     `/v1/workflows/open/cancel`.
   - **Every older token stops at once**, on every computer. A call with one gets `409`, `code: "conflict"`,

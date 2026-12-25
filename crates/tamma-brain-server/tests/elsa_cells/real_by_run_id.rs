@@ -22,6 +22,12 @@ pub(super) fn by_run_id_found() -> bool {
     required_or_found("BY_RUN_ID")
 }
 
+/// Cells that answer a continue for an issue cycle that waits for its
+/// subtasks: run.sh reads it from their source.
+pub(super) fn waiting_parent_found() -> bool {
+    required_or_found("BY_RUN_ID_PARENT")
+}
+
 /// `body` to `path`, which must be taken.
 async fn taken(c: &Client<'_>, path: &str, body: Value) -> Value {
     let r = c.post(path, body).await;
