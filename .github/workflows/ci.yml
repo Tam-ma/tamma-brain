@@ -242,23 +242,22 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma 4f6b6f94 (engine 23: #889, the hash of a missing
-          # tool on a refusal's fact, tool_sha256, a person's choice that accepts open
-          # findings, accepted_open_findings, and tool-availability ending with
-          # install_requested; #888, a run the cell cannot read refused by name,
-          # run_unreadable; with every engine before it, as below). The move is from
-          # the cells in production, below.
+          # The next cell: Tamma 314d8b44 (engine 24: #892, a wait's option says that it
+          # approves, approves; #893, a commit that had nothing to commit,
+          # accepts_action_outcomes and nothing_to_do; #891, no run starts a flow above
+          # the engine its caller declares; with every engine before it, as below). The
+          # move is from the cells in production, below.
           # The Tamma pin is `ref` alone: run.sh and the test read the engine and every
           # feature from that commit's source (the name and this comment are labels).
           # Built here with the test store build arg, so run.sh signs a flow store
           # (flows and prompts) of its own per run.
-          - name: engine 23, 4f6b6f94
-            ref: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
+          - name: engine 24, 314d8b44
+            ref: 314d8b447a6da450bcc60770ff0710b01c5e3918
             # S1 upgrade check: from the cells in production.
-            upgrade_from: b1bd00b58e694f33dee2095dd48989dbf701ebd2
+            upgrade_from: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
             # Rollback check: back to those cells on these databases, then forward
             # again (real_cell_rollback, real_cell_disputes).
-            rollback_to: b1bd00b58e694f33dee2095dd48989dbf701ebd2
+            rollback_to: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
             # Runs paused on the older cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
@@ -288,6 +287,7 @@ jobs:
             review_call_stage: "1"
             engine_23: "1"
             run_unreadable: "1"
+            engine_24: "1"
             # The cases that need the gateway to take a capability from the header, or
             # (ended_by_cell) to seal an ending only the cell's flag marks as its own.
             gateway_read_only_steps: "1"
@@ -300,27 +300,19 @@ jobs:
             gateway_red_tests_edited: "1"
             gateway_refusal_dispute: "1"
             gateway_refusal_flows: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-b1bd00b on all
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-4f6b6f9 on all
           # four cells. Built here from the same commit, with the test store build arg
           # as above: production's image trusts production's flow store, this one the
-          # run's own. Tamma b1bd00b5 (engine 22: #875, #877 and #880, a refused result
-          # of desktop-coding disputed by the client and settled by the cell, for clients that
-          # declare refusal_dispute, and a desktop-debug start from a measured failure; #878,
-          # the flows requirement-question and tool-availability a settled dispute starts, for
-          # clients that also declare refusal_flows; #887, a catalog flow's call stage named
-          # `review`). The move to this image was from bb8d481 (engine 16), so it brought
-          # engines 17 to 21 too: #848, in a flow with routes, an unrouted needs_approval or blocked waits with
-          # no deadline; engine 17, #849, a stage that says read_only; engine 18, #853,
-          # merge_pull_request, forge.pr.checks.wait and preview.teardown; engine 19, #854,
-          # the call local_flow.run; engine 20, #862, assumptions, #867, marked_answers, #869,
-          # an incomplete history and repair_turns; engine 21, #871, the calls that got their
-          # own type, #874, ended_by_cell, #872 and #876, red_tests_edited.
-          - name: live sha-b1bd00b
-            ref: b1bd00b58e694f33dee2095dd48989dbf701ebd2
-            # From the cells before (sha-bb8d481), on whose databases the production
+          # run's own. Tamma 4f6b6f94 (engine 23: #889, the hash of a missing tool on a
+          # refusal's fact, tool_sha256, a person's choice that accepts open findings,
+          # accepted_open_findings, and tool-availability ending with install_requested;
+          # #888, a run the cell cannot read refused by name, run_unreadable).
+          - name: live sha-4f6b6f9
+            ref: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
+            # From the cells before (sha-b1bd00b), on whose databases the production
             # cells now run, and back to them: the image to go back to.
-            upgrade_from: bb8d481e5946790b64e170b0e479a75145fe9fc2
-            rollback_to: bb8d481e5946790b64e170b0e479a75145fe9fc2
+            upgrade_from: b1bd00b58e694f33dee2095dd48989dbf701ebd2
+            rollback_to: b1bd00b58e694f33dee2095dd48989dbf701ebd2
             upgrade_runs: "1"
             stage_prompts: "1"
             file_pools: "1"
@@ -344,6 +336,8 @@ jobs:
             refusal_dispute: "1"
             refusal_flows: "1"
             review_call_stage: "1"
+            engine_23: "1"
+            run_unreadable: "1"
             gateway_read_only_steps: "1"
             gateway_pr_delivery: "1"
             gateway_preview_teardown: "1"
@@ -395,6 +389,7 @@ jobs:
           REQUIRE_REVIEW_CALL_STAGE: ${{ matrix.cell.review_call_stage }}
           REQUIRE_ENGINE_23: ${{ matrix.cell.engine_23 }}
           REQUIRE_RUN_UNREADABLE: ${{ matrix.cell.run_unreadable }}
+          REQUIRE_ENGINE_24: ${{ matrix.cell.engine_24 }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}

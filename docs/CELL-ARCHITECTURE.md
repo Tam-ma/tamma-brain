@@ -785,8 +785,9 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   reads it the same way: on a start, `not_in_store` or `no_valid_version` is `409
   WORKFLOW.NOT_AVAILABLE`. Where it stays a `503 CELL.UNAVAILABLE`, the client's error body
   carries the `reason` too, if it is one the gateway knows.
-* CI's real-cell check runs these on every cell from engine 21 on (the entry "live sha-b1bd00b" with
-  the upgrade and rollback checks from bb8d481; engine 21 itself was never deployed), over made-up flows only
+* CI's real-cell check runs these on every cell from engine 21 on (engine 21 itself was
+  never deployed; until `live sha-b1bd00b` left the matrix, with the upgrade and rollback checks
+  from bb8d481), over made-up flows only
   (`tests/cell-contract/flows`: `tidy-branches`, `answer-reviews`, `short-hold`, and made-up
   `desktop-coding` runs): each call held back from a request without its capability and
   delivered with it, a late answer after a cancel and a resume after a wait the cell's timer
@@ -829,7 +830,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and changes nothing. The run tokens are as in engine 21, byte for byte.
 * #880 (an automatic answer starts no limit over) is counted in the cell, and its answers are
   shapes the gateway already passes on. #887 is the cell's alone.
-* CI's real-cell check runs these on cells built from b1bd00b5 (the matrix entry "live sha-b1bd00b").
+* CI's real-cell check runs these on cells built from b1bd00b5 until the matrix
+  entry "live sha-b1bd00b" left; every later cell runs them too.
   `review-changes` has a call stage named `review`. The disputes need a `desktop-coding`
   version with `refusalRoutes`, so they run last, on a second index of the test's store
   (`tests/cell-contract/flows-next`, `real_cell_disputes`): every check before runs the flows
@@ -878,6 +880,26 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   1.2.0, `tool-availability` 1.1.0 and `accept-findings`. Its rollback leg leaves runs at both
   person-only choices for b1bd00b5, starts a `desktop-coding` run there whose client already
   sends `tool_sha256`, and takes them all on again.
+
+**Tamma engine 24 (314d8b44: #891, #892, #893).**
+
+* `approves: true` on a wait's option: picking it approves the action the wait asks about. The
+  cell marks a gate's choice that goes on, when the gate names a `human_approval_action`;
+  that gate's `approve` when it has no choices; `approve` before a step that needs an approval
+  or at a step's missing one; and `approve` at a coded flow's `action_approval` or
+  `plan_decision`. It is left out everywhere else, and left out means not an approval.
+* `accepts_action_outcomes: ["nothing_to_do"]` on the step of a stage whose `call` is a commit,
+  in every flow version, with or without a route for it (not with `for_each`, and not when the
+  stage declares a result of that name). The receipt `nothing_to_do` takes the
+  stage's route of that name (engine 24), or is a failure with the reason
+  `git_action.nothing_to_commit`. It never counts as done.
+* #891: a run never starts a flow above the engine its caller declares. A version whose
+  `sub_flow` or `next_flow` pins such a flow is skipped. A version named in `requires.flows`
+  only, also an exact one, is itself left out. The made-up flows of the contract test keep to that.
+* No new client capability. The gateway takes both since #137 and #138.
+* CI's real-cell check runs these in `real_cell_disputes` (`real_engine24.rs`), on `commit-plain`
+  and `commit-notes` of `flows-next`. Its rollback leg leaves runs with both fields stored for
+  4f6b6f94, and takes them all on again.
 
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),

@@ -101,7 +101,7 @@ To move to a newer image, set the SaaS variable, run the deploy and check that p
 
 **Done on 2026-12-24, both pools, SaaS first, with the gateway at `28c5aaf`.** No run was open at the move, and there were no problems. Both pools moved on to engine 23 (`sha-4f6b6f9`) later the same day, the section below. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-bb8d481`. From the engine 23 cells, go back to `sha-b1bd00b` first (the section below): CI checks no rollback from `4f6b6f9` straight to `bb8d481`.
 
-Before it, both pools ran `sha-bb8d481` (Tamma #846, engine 16), so engines 17 to 22 went live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "live sha-b1bd00b" checks that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases.
+Before it, both pools ran `sha-bb8d481` (Tamma #846, engine 16), so engines 17 to 22 went live in one step; the images of engines 20 and 21 were never deployed. CI's cell contract job "live sha-b1bd00b", which ran until the engine 24 cell was added, checked that image on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bb8d481` with runs paused on it, and the rollback to `bb8d481` on the same databases.
 
 0. **The gateway first.** It must be the one from the PR that added this section, or later: an older gateway drops the engine 22 fields and refuses the new call. A merge to `main` rolls the gateway out by itself, and every deploy also rolls the cells out to the tags it is given. Production ran `sha-bb8d481` only because both pool variables said so: a deploy with neither falls back to `sha-65fa001` (`deploy-hetzner.yml`). So leave `TAMMA_ELSA_TAG_SAAS` and `TAMMA_ELSA_TAG_DESKTOP` at `sha-bb8d481`, and pass no `elsa_image_tag` (it overrides both pools in one deploy), until `GET /version` shows this PR's merge commit or a later commit on `main` (check with `git merge-base --is-ancestor <merge> <commit>`). Only then go on.
 1. **SaaS first.** Set `TAMMA_ELSA_TAG_SAAS=sha-b1bd00b` and run the deploy. Then check:
@@ -158,7 +158,7 @@ Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the
 
 **Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The cells in production run `sha-4f6b6f9` (Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`). `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. Each SaaS cell also logged one error before it started listening, as in the move to engine 22. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
 
-Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. The job "live sha-b1bd00b", and the comments in `ci.yml` that call `b1bd00b` the cells in production and 4f6b6f94 the next cell, stay as they are until a cell image after 4f6b6f94 is added; `b1bd00b` is now the image before. The rollback below has not been run in production.
+Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. Since the engine 24 cell was added, that job is called "live sha-4f6b6f9"; `b1bd00b` is the image before. The rollback below has not been run in production.
 
 0. **The gateway first**, from the PR that added this section, or later. An older one refuses a receipt with `tool_sha256` (`400`) and drops `accepted_open_findings`. Desktop sends `tool_sha256` only to a gateway that lists `refusal_tool_hash` in `x-tamma-gateway-capabilities`. This gateway works with `b1bd00b` cells too: they ignore `tool_sha256`. Leave both pool variables at `sha-b1bd00b`, and pass no `elsa_image_tag`, until `GET /version` shows this PR's merge commit or a later one.
 1. **SaaS first, then Desktop**, with `sha-4f6b6f9` and the same checks as for engine 22.
@@ -183,6 +183,30 @@ Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b
 - A run that cannot be read is not refused by name there, since `b1bd00b` does not have #888.
 
 CI's rollback check runs the first three points on `b1bd00b` cells (`real_cell_disputes`). The older cells' rules for engines 20 to 22 (points 1 to 5 above) do not apply between these two images.
+
+#### Moving the cells from engine 23 to engine 24 (`sha-314d8b4`)
+
+Both pools run `sha-4f6b6f9`. CI's cell contract job "engine 24, 314d8b44" checks `sha-314d8b4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `4f6b6f9` with runs paused on it, and the rollback to `4f6b6f9` on the same databases.
+
+0. **The gateway first**, at the merge of #138 or later. It is live since 2026-12-24.
+1. **SaaS first, then Desktop**, with `sha-314d8b4` and the same checks as for engine 22.
+2. **After each pool, look for flows that were left out.** Engine 24 checks every flow in the store when it loads them, not only new ones (#891): a flow that starts another by an exact pin must declare at least that flow's engine, or it is skipped; a version that a flow takes by its range, and that needs a higher engine than that flow declares, is left out. A flow left with no usable version cannot be started. The cell's health answer lists them under `left_out`, and its log says `Brain flow … skipped`. Expect none.
+3. **Publish flows that need engine 24 only after both pools have moved:** a flow with a route for `nothing_to_do`.
+
+**What changes for runs**, those that are open at the move included:
+
+| Change | For whom |
+|---|---|
+| #892: `approves: true` on the option that approves an action. A catalog flow's wait that an older cell opened has no mark until it is asked again. | every client |
+| #893: a commit step lists `nothing_to_do` in `accepts_action_outcomes`. A client that sends it ends the step as a failure with the reason `git_action.nothing_to_commit`, or on the flow's own route. A commit step that an older cell had already handed out announces nothing. | a client that sends it |
+
+**Rollback** to `sha-4f6b6f9`, Desktop first if both pools moved. Nothing has to be ended before it because of engine 24.
+
+- A run of a flow version that needs engine 24 is refused with `409` (`conflict: needs_newer_cell`) and left as it is for the newer cells. Only a receipt `nothing_to_do` gets the `400` below there too.
+- Every other run goes on. Its options have no `approves` and its commit steps announce nothing.
+- A client that got a commit step before the rollback may still send `nothing_to_do`. The older cell answers `400` (`invalid_body`), records nothing, and the step stays open for the receipt `failed`.
+
+CI's rollback check runs all three points on `4f6b6f9` cells (`real_cell_disputes`).
 
 **Rolling the gateway back.** Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
