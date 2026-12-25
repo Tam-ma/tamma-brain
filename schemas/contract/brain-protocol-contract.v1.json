@@ -1790,12 +1790,14 @@
         "wait_id": "wait-approves",
         "stage_id": "ask_post",
         "kind": "action_approval",
+        "purpose": "approval",
         "question": "Post the sample text?",
         "options": [
           {
             "id": "post",
             "label": "Post it",
-            "approves": true
+            "approves": true,
+            "action_key": "sample.post"
           },
           {
             "id": "skip",

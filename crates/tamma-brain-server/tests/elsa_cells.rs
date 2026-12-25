@@ -8301,6 +8301,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         "needs_debug",
     ] {
         cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            purpose: None,
             assumptions: None,
             wait_id: format!("wait-{reason}"),
             stage_id: "plan".into(),
@@ -8313,12 +8314,14 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
                     label: "Retry".into(),
                     orchestrator: false,
                     approves: false,
+                    action_key: None,
                 },
                 WaitOption {
                     id: "abort".into(),
                     label: "Cancel".into(),
                     orchestrator: false,
                     approves: false,
+                    action_key: None,
                 },
             ],
             questions: None,
@@ -9399,6 +9402,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
 
     // Cell sends approve wait carrying action_key, assumed, and assumption_reason.
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-approve-1".into(),
         stage_id: "approve".into(),
@@ -9411,12 +9415,14 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
                 label: "Approve".into(),
                 orchestrator: false,
                 approves: false,
+                action_key: None,
             },
             WaitOption {
                 id: "change".into(),
                 label: "Ask for a change".into(),
                 orchestrator: false,
                 approves: false,
+                action_key: None,
             },
         ],
         action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -9473,6 +9479,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
     assert_eq!(started2.status, StatusCode::OK, "{}", started2.body);
     let mut cur2 = Cursor::from_start(&started2);
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-ask-1".into(),
         stage_id: "ask".into(),
@@ -9484,6 +9491,7 @@ async fn await_human_and_active_pass_through_action_key_assumed_and_reason() {
             label: "Answer".into(),
             orchestrator: false,
             approves: false,
+            action_key: None,
         }],
         action_key: None,
         assumed: None,
@@ -9530,6 +9538,7 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
 
     let approve_wait = || {
         InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+            purpose: None,
             assumptions: None,
             wait_id: "wait-approve-1".into(),
             stage_id: "approve".into(),
@@ -9542,12 +9551,14 @@ async fn back_to_back_runs_can_approve_same_wait_id_without_idempotency_collisio
                     label: "Approve".into(),
                     orchestrator: false,
                     approves: false,
+                    action_key: None,
                 },
                 WaitOption {
                     id: "change".into(),
                     label: "Ask for a change".into(),
                     orchestrator: false,
                     approves: false,
+                    action_key: None,
                 },
             ],
             action_key: Some("doc.accept.acceptance_criteria".into()),
@@ -9684,6 +9695,7 @@ async fn cell_400_error_code_passes_through_on_respond() {
     assert_eq!(started.status, StatusCode::OK, "{}", started.body);
     let mut cur = Cursor::from_start(&started);
     cell.next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-ask-1".into(),
         stage_id: "ask".into(),
@@ -9696,12 +9708,14 @@ async fn cell_400_error_code_passes_through_on_respond() {
                 label: "Answer".into(),
                 orchestrator: false,
                 approves: false,
+                action_key: None,
             },
             WaitOption {
                 id: "proceed".into(),
                 label: "Proceed".into(),
                 orchestrator: false,
                 approves: false,
+                action_key: None,
             },
         ],
         action_key: None,
@@ -12805,6 +12819,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
     assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let mut parent = Cursor::from_start(&start);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-plan-1".into(),
         stage_id: parent.stage.clone(),
@@ -12816,6 +12831,7 @@ async fn parent_at_a_wait(t: &Topology, owner: &Client<'_>) -> Value {
             label: "Go on".into(),
             orchestrator: false,
             approves: false,
+            action_key: None,
         }],
         action_key: None,
         assumed: None,
@@ -12933,6 +12949,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
     let (_, spawn) = parent.step(owner, receipt(&["plan"])).await;
     let (child_id, child) = child_of(&spawn);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-child-1".into(),
         stage_id: child.stage.clone(),
@@ -12944,6 +12961,7 @@ async fn child_at_a_wait(t: &Topology, owner: &Client<'_>) -> (Cursor, Value, Va
             label: "Go on".into(),
             orchestrator: false,
             approves: false,
+            action_key: None,
         }],
         action_key: None,
         assumed: None,
@@ -13260,6 +13278,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
     let (_, spawn) = parent.step(&owner, receipt(&["plan"])).await;
     let (child_id, child) = child_of(&spawn);
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-child-1".into(),
         stage_id: child.stage.clone(),
@@ -13271,6 +13290,7 @@ async fn a_lost_answer_into_a_human_wait_fails_closed_past_the_replay_window() {
             label: "Go on".into(),
             orchestrator: false,
             approves: false,
+            action_key: None,
         }],
         action_key: None,
         assumed: None,
@@ -17248,7 +17268,8 @@ async fn nothing_to_do_reaches_the_cell_and_its_event_the_client() {
     );
 }
 
-/// Tamma #892: an option's `approves` reaches the client as the cell sent it,
+/// Tamma #892: an option's `approves` (and its `action_key`, and the wait's
+/// `purpose`) reaches the client as the cell sent it,
 /// on the wait, on its idempotent replay and on `/v1/workflows/active`. Left
 /// out, or an explicit `false`, there is no key at all, whatever the id. A
 /// value that is not a JSON boolean is the cell's fault.
@@ -17264,7 +17285,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         .find(|w| w["wait_id"] == "wait-approves")
         .expect("a wait with an approving option")
         .clone();
-    let marked = r#""options":[{"id":"post","label":"Post it","approves":true},{"id":"skip","label":"Go on without posting"}]"#;
+    let marked = r#""options":[{"id":"post","label":"Post it","approves":true,"action_key":"sample.post"},{"id":"skip","label":"Go on without posting"}]"#;
     let plain = r#""options":[{"id":"approve","label":"Approve"},{"id":"skip","label":"Skip"}]"#;
     let cases = [
         ("marked", example["options"].clone(), Some(marked)),
@@ -17282,6 +17303,11 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         (
             "not-a-boolean",
             json!([{"id": "approve", "label": "Approve", "approves": "true"}]),
+            None,
+        ),
+        (
+            "not-an-action",
+            json!([{"id": "approve", "label": "Approve", "action_key": "push it!"}]),
             None,
         ),
     ];
@@ -17325,6 +17351,7 @@ async fn approving_wait_option_reaches_the_client_and_its_replay() {
         assert_eq!(first.status, StatusCode::OK, "{name}: {}", first.body);
         let raw = String::from_utf8_lossy(&first.raw).into_owned();
         assert!(raw.contains(want), "{name}: {raw}");
+        assert_eq!(first.body["decision"]["body"]["purpose"], "approval");
 
         let again = owner
             .next(&cur.run_token, cur.step_seq, &cur.stage, receipt(&["plan"]))
@@ -19444,6 +19471,7 @@ fn wait_next(t: &Topology) {
 fn wait_next_until(t: &Topology, expires_at_ms: u64) {
     use tamma_brain_protocol::{internal::InternalAwaitHuman, HumanWaitKind, WaitOption};
     t.desktop[0].next_step_with(InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+        purpose: None,
         assumptions: None,
         wait_id: "wait-1".into(),
         stage_id: "plan".into(),
@@ -19455,6 +19483,7 @@ fn wait_next_until(t: &Topology, expires_at_ms: u64) {
             label: "Go on".into(),
             orchestrator: false,
             approves: false,
+            action_key: None,
         }],
         action_key: None,
         assumed: None,
