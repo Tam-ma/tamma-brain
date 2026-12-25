@@ -378,10 +378,11 @@ fn only_known_capabilities_are_forwarded() {
         "red_tests_edited",
         "refusal_dispute",
         "refusal_flows",
+        "requirements_settled_by",
     ] {
         assert!(KNOWN_CAPABILITIES.contains(&c), "{c}");
     }
-    assert_eq!(KNOWN_CAPABILITIES.len(), 23);
+    assert_eq!(KNOWN_CAPABILITIES.len(), 24);
     let caps = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert_eq!(known_capabilities(None), None);
     assert_eq!(known_capabilities(Some(&[])), Some(vec![]));
@@ -792,6 +793,32 @@ fn marked_answers_is_negotiable_and_not_sealed() {
         known_capabilities(body.capabilities.as_deref()),
         Some(vec!["marked_answers".into()])
     );
+}
+
+/// Tamma engine 25: `requirements_settled_by` is accepted in the body and
+/// the header and forwarded. The cell reads it at start only, so a run does
+/// not keep it in its token.
+#[test]
+fn requirements_settled_by_is_negotiable_and_not_sealed() {
+    use tamma_brain_protocol::{
+        check_capabilities, known_capabilities, CAPABILITY_REQUIREMENTS_SETTLED_BY,
+        SEALED_STEP_CAPABILITIES,
+    };
+    assert_eq!(
+        CAPABILITY_REQUIREMENTS_SETTLED_BY,
+        "requirements_settled_by"
+    );
+    assert!(!SEALED_STEP_CAPABILITIES.contains(&CAPABILITY_REQUIREMENTS_SETTLED_BY));
+    let mut req = request(None);
+    merge_header_capabilities_all(&mut req, ["requirements_settled_by"]).expect("merge");
+    let body = request(Some(vec!["requirements_settled_by".into()]));
+    check_capabilities(&body).expect("body");
+    for r in [req, body] {
+        assert_eq!(
+            known_capabilities(r.capabilities.as_deref()),
+            Some(vec!["requirements_settled_by".into()])
+        );
+    }
 }
 
 /// Tamma engine 21 (#871): `git_branch_delete_local`, `forge_pr_comment`

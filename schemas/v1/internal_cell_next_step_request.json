@@ -631,6 +631,17 @@
             "$ref": "#/definitions/WaitQuestion"
           }
         },
+        "settled_by": {
+          "description": "`ask`, when it brings no question that is new or still open: what settled the open points. Any other value counts as missing, never as settled, and is not an error. The server cannot check it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequirementsSettledBy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "verdict": {
           "anyOf": [
             {
@@ -643,6 +654,25 @@
         }
       },
       "additionalProperties": false
+    },
+    "RequirementsSettledBy": {
+      "description": "What settled the open points of a requirements run.",
+      "oneOf": [
+        {
+          "description": "Every open point links to a recorded answer of the person that covers it. A client that doubts any of the links leaves the field out.",
+          "type": "string",
+          "enum": [
+            "answers"
+          ]
+        },
+        {
+          "description": "The person left at least one of them to Tamma.",
+          "type": "string",
+          "enum": [
+            "left_to_tamma"
+          ]
+        }
+      ]
     },
     "RequirementsVerdict": {
       "type": "string",
