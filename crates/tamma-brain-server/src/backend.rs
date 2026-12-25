@@ -1354,6 +1354,8 @@ struct ActiveRunsWire {
     protocol_version: String,
     #[serde(default)]
     runs: Vec<serde_json::Value>,
+    #[serde(default)]
+    more: Option<bool>,
 }
 
 /// Most drop lines logged for one cell answer; past them one summary line
@@ -1370,6 +1372,8 @@ struct ActiveDrops<'a> {
     cell: &'a CellInfo,
     metrics: &'a crate::metrics::Metrics,
     dropped: u64,
+    /// A run of the seat is not in the list that this answer gives.
+    more: bool,
 }
 
 impl<'a> ActiveDrops<'a> {
@@ -1378,6 +1382,7 @@ impl<'a> ActiveDrops<'a> {
             cell,
             metrics,
             dropped: 0,
+            more: false,
         }
     }
 
@@ -1390,6 +1395,7 @@ impl<'a> ActiveDrops<'a> {
     ) {
         self.metrics.active_runs_dropped(1);
         self.dropped += 1;
+        self.more |= entry == "run";
         if self.dropped <= MAX_ACTIVE_DROP_LOGS {
             tracing::warn!(
                 cell_id = %self.cell.cell_id,
@@ -1442,6 +1448,8 @@ fn decode_active_runs(
         return Err(upstream("cell response did not match contract"));
     }
     let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
+    // A cell from before `more` stops at the bound and does not say so.
+    drops.more |= wire.more.unwrap_or(wire.runs.len() >= L::MAX_ACTIVE_RUNS);
     Ok(wire
         .runs
         .into_iter()
@@ -1655,10 +1663,17 @@ fn public_open_run(r: InternalOpenRun) -> Option<OpenRun> {
             .and_then(|k| serde_json::from_value(k.into()).ok()),
         reason_code: r.reason_code.filter(|c| is_valid_id(c)),
         action_key: r.action_key.filter(|k| is_valid_id(k)),
+        wait_id: r.wait_id.filter(|w| is_valid_id(w)),
         waiting_since_ms: r.waiting_since_ms,
         started_at_ms: r.started_at_ms,
         run_context: bounded_context(r.run_context),
     })
+}
+
+/// The action keys of a cell's halt that a client can take.
+fn open_actions(keys: &[String]) -> Vec<String> {
+    let known = keys.iter().filter(|k| is_valid_id(k));
+    known.take(MAX_CALL_LIST).cloned().collect()
 }
 
 fn caller(ctx: &AuthContext) -> InternalCaller {
@@ -3249,6 +3264,7 @@ impl ElsaCellBackend {
                     code,
                     message: sanitize_text(&h.message, MAX_MESSAGE_CHARS),
                     reason_code: h.reason_code,
+                    open_actions: open_actions(&h.open_actions),
                 });
                 self.terminal(next, FLAG_HALTED, d, now_ms)
             }
@@ -3309,6 +3325,7 @@ impl ElsaCellBackend {
                 code: HaltCode::PolicyViolation,
                 message: "maximum workflow depth reached".into(),
                 reason_code: None,
+                open_actions: Vec::new(),
             });
             return self.terminal(parent, FLAG_HALTED, d, now_ms);
         }
@@ -4323,14 +4340,19 @@ impl ElsaCellBackend {
                     .filter_map(|run| public_active_run(run, &self.engine, disputes, &mut drops))
                     .collect::<Vec<_>>()
             });
+            let more = drops.more;
             drops.finish();
-            runs
+            runs.map(|runs| (runs, more))
         }))
         .await;
         let mut runs = Vec::new();
+        let mut more = false;
         for answer in answers {
             match answer {
-                Ok(r) => runs.extend(r),
+                Ok((r, m)) => {
+                    runs.extend(r);
+                    more |= m;
+                }
                 // A cell without the route yet has no runs to report.
                 Err(CoreError::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -4341,10 +4363,12 @@ impl ElsaCellBackend {
         // every run.
         let mut seen = std::collections::HashSet::new();
         runs.retain(|r: &ActiveRun| seen.insert(r.run_id.clone()));
+        more |= runs.len() > L::MAX_ACTIVE_RUNS;
         runs.truncate(L::MAX_ACTIVE_RUNS);
         Ok(ActiveRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             runs,
+            more,
         })
     }
 
@@ -4448,13 +4472,19 @@ impl ElsaCellBackend {
             let answer: CoreResult<InternalCellDirectiveResponse> = self
                 .call(cell, ctx.pool, PATH_CANCEL, &ctx.tenant_id, &body, now_ms)
                 .await;
+            let mut open = Vec::new();
             let outcome = match answer {
                 Ok(r) if !is_ending(&r.decision) => {
                     return Err(upstream("cell cancel must return a terminal directive"))
                 }
                 Ok(r) => match &r.decision {
-                    InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled => {
-                        CancelOpenRunOutcome::Cancelled
+                    InternalCellDecision::Halt(h) => {
+                        open = open_actions(&h.open_actions);
+                        if h.code == HaltCode::Cancelled {
+                            CancelOpenRunOutcome::Cancelled
+                        } else {
+                            CancelOpenRunOutcome::AlreadyEnded
+                        }
                     }
                     _ => CancelOpenRunOutcome::AlreadyEnded,
                 },
@@ -4479,6 +4509,7 @@ impl ElsaCellBackend {
                 protocol_version: PROTOCOL_VERSION_V2.into(),
                 run_id: run_id.to_string(),
                 outcome,
+                open_actions: open,
             });
         }
         Err(failed.or(refused).unwrap_or(CoreError::UnknownInstance))

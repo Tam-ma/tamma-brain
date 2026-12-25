@@ -9,6 +9,13 @@
     "run_id"
   ],
   "properties": {
+    "open_actions": {
+      "description": "As [`HaltReason::open_actions`].",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "outcome": {
       "$ref": "#/definitions/CancelOpenRunOutcome"
     },

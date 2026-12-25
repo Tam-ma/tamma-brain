@@ -104,6 +104,7 @@ async fn a_run_closed_without_news_says_why() {
         code: HaltCode::RunExpired,
         message: "There was no news".into(),
         reason_code: Some(HaltReasonCode::NoNews),
+        open_actions: Vec::new(),
     }));
     let plain = json!({"run_token": cur.run_token, "resume_state": "interrupted"});
     for _ in 0..2 {

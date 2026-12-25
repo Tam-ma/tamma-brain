@@ -8199,6 +8199,7 @@ async fn child_runs_can_be_cancelled() {
                 code: HaltCode::StepBudgetExhausted,
                 message: "budget".into(),
                 reason_code: None,
+                open_actions: Vec::new(),
             }),
             "halt",
             Some(("code", json!("step_budget_exhausted"))),
@@ -8226,6 +8227,7 @@ async fn child_runs_can_be_cancelled() {
             code,
             message: "ended by the cell".into(),
             reason_code: None,
+            open_actions: Vec::new(),
         }));
         let r = cancel(&owner, &ch["child_run_token"]).await;
         assert_eq!(r.status, StatusCode::OK, "{wire}: {}", r.body);
@@ -8381,6 +8383,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
             code,
             message: "budget".into(),
             reason_code: None,
+            open_actions: Vec::new(),
         }));
         let r = owner
             .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
@@ -12712,6 +12715,7 @@ async fn a_cancel_never_seals_a_second_proof_for_a_finished_child() {
         code: HaltCode::WaitExpired,
         message: "the wait expired".into(),
         reason_code: None,
+        open_actions: Vec::new(),
     }));
     let ended = cancel(&owner, &child.run_token).await;
     assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
@@ -12909,6 +12913,7 @@ fn halt(code: HaltCode) -> InternalCellDecision {
         code,
         message: "ended by the cell".into(),
         reason_code: None,
+        open_actions: Vec::new(),
     })
 }
 
@@ -17555,6 +17560,7 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let runs = r.body["runs"].as_array().expect("runs");
     assert_eq!(runs.len(), 1, "{}", r.body);
+    assert_eq!(r.body["more"], true, "two open runs are not in it");
     assert_eq!(runs[0]["run_id"], json!(good));
     let children = runs[0]["children"].as_array().expect("children");
     assert_eq!(children.len(), 1, "{}", r.body);
@@ -17565,6 +17571,51 @@ async fn an_active_run_that_does_not_decode_is_dropped_alone() {
         "{}",
         String::from_utf8_lossy(&m)
     );
+}
+
+/// A client must not take a run that is missing from the list for one that
+/// has ended, unless the list has them all.
+#[tokio::test]
+async fn the_active_list_says_when_it_is_not_everything() {
+    let t = topology(&["desktop-cell-1"], &["saas-cell-1"]).await;
+    let owner =
+        t.h.client_on("tenant-am", "seat-am", CellPool::Desktop)
+            .await;
+    let runs = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|_| active_entry(&uuid::Uuid::new_v4().to_string(), "red", 1))
+            .collect()
+    };
+    let child = {
+        let mut parent = runs(1).remove(0);
+        parent["children"] = json!([{"run_id": "no"}]);
+        vec![parent]
+    };
+    for (what, body, listed, more) in [
+        ("an older cell", json!({"runs": runs(49)}), 49, false),
+        ("an older cell, full", json!({"runs": runs(50)}), 50, true),
+        ("full", json!({"runs": runs(50), "more": false}), 50, false),
+        ("cut", json!({"runs": runs(50), "more": true}), 50, true),
+        (
+            "one is moving",
+            json!({"runs": runs(1), "more": true}),
+            1,
+            true,
+        ),
+        (
+            "only a child",
+            json!({"runs": child, "more": false}),
+            1,
+            false,
+        ),
+    ] {
+        t.desktop[0].fail_next_with_body(200, body);
+        let r = owner.post("/v1/workflows/active", json!({})).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
+        let runs = r.body["runs"].as_array().expect("runs");
+        assert_eq!(runs.len(), listed, "{what}");
+        assert_eq!(r.body["more"], more, "{what}");
+    }
 }
 
 /// Tamma #888: a run or child whose stored step or wait the cell cannot

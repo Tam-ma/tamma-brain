@@ -32,6 +32,7 @@ fn decision_wire_shape_is_tagged() {
         code: HaltCode::RunExpired,
         message: "expired".into(),
         reason_code: None,
+        open_actions: Vec::new(),
     });
     let v = serde_json::to_value(&d).expect("serialize");
     assert_eq!(v["kind"], "halt");

@@ -750,6 +750,13 @@
         "message": {
           "type": "string"
         },
+        "open_actions": {
+          "description": "The cell ended the run while a step with these actions was handed out, in it or below it, and no receipt had come: they may have been done all the same.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "reason_code": {
           "description": "Why, when the code does not say it.",
           "anyOf": [

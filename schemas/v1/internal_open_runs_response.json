@@ -79,6 +79,12 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "wait_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "wait_kind": {
           "type": [
             "string",

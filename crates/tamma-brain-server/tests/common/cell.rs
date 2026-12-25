@@ -2092,6 +2092,7 @@ async fn respond_now(
                     code: HaltCode::WaitExpired,
                     message: format!("run {:?} window expired", rs),
                     reason_code: None,
+                    open_actions: Vec::new(),
                 }),
             );
         }
@@ -2340,6 +2341,7 @@ async fn active(
     Json(InternalActiveRunsResponse {
         protocol_version: "v2".into(),
         runs,
+        more: None,
     })
     .into_response()
 }
@@ -2384,6 +2386,7 @@ async fn open_runs(
                 wait_kind: human.then(|| "question".into()),
                 reason_code: human.then(|| "requirements_questions".into()),
                 action_key: None,
+                wait_id: None,
                 waiting_since_ms: BASE_MS + i.events.len() as u64,
                 started_at_ms: BASE_MS,
                 run_context: ctx,
@@ -2509,6 +2512,7 @@ async fn cancel(
         code: HaltCode::Cancelled,
         message: "cancelled by the user".into(),
         reason_code: None,
+        open_actions: Vec::new(),
     });
     // Cancelling a parent halts its unfinished children too.
     for id in children.iter().chain([&instance_id]) {

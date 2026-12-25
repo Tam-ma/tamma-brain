@@ -239,6 +239,7 @@ async fn a_run_that_ended_another_way_says_so() {
             code,
             message: "over".into(),
             reason_code: None,
+            open_actions: Vec::new(),
         })
     };
     let cancel = || c.post(CANCEL, json!({"run_id": id}));
@@ -249,6 +250,17 @@ async fn a_run_that_ended_another_way_says_so() {
     first.fail_next_with_error(409, "instance_finished");
     let r = cancel().await;
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    assert_eq!(r.body.get("open_actions"), None);
+    // A merge that was on its way may have been done.
+    home.cancel_next_with(InternalCellDecision::Halt(HaltReason {
+        code: HaltCode::Cancelled,
+        message: "over".into(),
+        reason_code: None,
+        open_actions: vec!["merge_pull_request".into(), "not an\nid".into()],
+    }));
+    let r = cancel().await;
+    assert_eq!(r.body["outcome"], "cancelled", "{}", r.body);
+    assert_eq!(r.body["open_actions"], json!(["merge_pull_request"]));
     // Never taken for the end of the run.
     home.cancel_next_with(execute("plan"));
     assert_eq!(cancel().await.status, StatusCode::BAD_GATEWAY);
@@ -267,6 +279,7 @@ fn waiting(n: u64, run_id: &str) -> InternalOpenRun {
         wait_kind: Some("action_approval".into()),
         reason_code: Some("action_approval_required".into()),
         action_key: Some("git.push".into()),
+        wait_id: Some("wait-ok-1".into()),
         waiting_since_ms: 1_000 + n,
         started_at_ms: 1_000,
         run_context: None,
@@ -310,6 +323,7 @@ async fn every_run_is_on_one_page_the_longest_waiting_first() {
     assert_eq!(first["wait_kind"], "action_approval");
     assert_eq!(first["reason_code"], "action_approval_required");
     assert_eq!(first["action_key"], "git.push");
+    assert_eq!(first["wait_id"], "wait-ok-1");
     for bad in [
         json!({"after": {"waiting_since_ms": 1, "run_id": "x"}}),
         json!({"after": {"waiting_since_ms": 1}}),

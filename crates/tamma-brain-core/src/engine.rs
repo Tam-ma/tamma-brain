@@ -1643,6 +1643,7 @@ impl Engine {
             code,
             message: message.into(),
             reason_code: None,
+            open_actions: Vec::new(),
         });
         Ok(a)
     }
@@ -1709,7 +1710,8 @@ impl Engine {
                 code: HaltCode::PolicyViolation,
                 message: "halted".into(),
                 reason_code: None,
-            }),
+             open_actions: Vec::new(),
+}),
         };
         Ok(Advanced {
             response: NextStepResponse {

@@ -3598,6 +3598,9 @@ pub struct ActiveRunsResponse {
     pub protocol_version: String,
     /// Newest first, at most [`limits::MAX_ACTIVE_RUNS`].
     pub runs: Vec<ActiveRun>,
+    /// A run that fits the request is not in the list, so one that is
+    /// missing may still be open.
+    pub more: bool,
 }
 
 /// End a root or child run the caller owns. Answers its terminal decision:
@@ -3650,6 +3653,8 @@ pub struct OpenRun {
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
     /// When the oldest open question was asked; without one, when the run
     /// last moved.
     pub waiting_since_ms: u64,
@@ -3694,6 +3699,9 @@ pub struct CancelOpenRunResponse {
     pub protocol_version: String,
     pub run_id: String,
     pub outcome: CancelOpenRunOutcome,
+    /// As [`HaltReason::open_actions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3844,6 +3852,11 @@ pub struct HaltReason {
         skip_serializing_if = "Option::is_none"
     )]
     pub reason_code: Option<HaltReasonCode>,
+    /// The cell ended the run while a step with these actions was handed
+    /// out, in it or below it, and no receipt had come: they may have been
+    /// done all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4821,6 +4834,9 @@ pub mod internal {
         pub protocol_version: String,
         #[serde(default)]
         pub runs: Vec<InternalActiveRun>,
+        /// Left out by a cell from before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<bool>,
     }
 
     /// The owning seat ends a root or child run (a parent's unfinished
@@ -4862,6 +4878,8 @@ pub mod internal {
         pub reason_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub action_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_id: Option<String>,
         pub waiting_since_ms: u64,
         pub started_at_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
