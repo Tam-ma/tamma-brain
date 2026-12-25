@@ -27,6 +27,9 @@ pub const PENTESTER_REVIEW_STAGE: &str = "decision.review.pentester";
 
 /// Stage id whose receipt may carry `changed`.
 pub const SYNC_STAGE_ID: &str = "sync";
+/// The stages that do the work, so may do it again for a change the person
+/// asked for ([`crate::StepRework`]) and say so with `changed`.
+pub const WORK_STAGES: [&str; 6] = ["implement", "repair", "red", "green", "refactor", "fix"];
 
 /// Every `desktop-triage` stage id (including canonical v3 stages and the
 /// legacy `decision.review.security` alias).
@@ -346,8 +349,11 @@ pub fn check_step_receipt(
     } else if r.triage.is_some() {
         return Err("triage receipt fields are only valid for desktop-triage or lite-triage");
     }
-    if r.changed.is_some() && stage_id != SYNC_STAGE_ID {
-        return Err("changed is only valid on the sync stage");
+    if r.changed.is_some()
+        && stage_id != SYNC_STAGE_ID
+        && (is_closed_vocabulary_workflow(workflow_id) || !WORK_STAGES.contains(&stage_id))
+    {
+        return Err("changed is only valid on the sync stage and the stages that do the work");
     }
     Ok(())
 }

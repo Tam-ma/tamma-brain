@@ -113,10 +113,17 @@ fn gateway_checks_triage_and_changed_against_run_and_stage() {
     assert!(check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.context", &doc).is_err());
     // Triage fields on another workflow are refused.
     assert!(check_step_receipt("desktop-issue-cycle", "plan", &draft).is_err());
-    // `changed` only on the sync stage.
+    // `changed` on the sync stage.
     let changed = step(json!({"status": "succeeded", "changed": true}));
     check_step_receipt("desktop-issue-cycle", SYNC_STAGE_ID, &changed).expect("sync");
     assert!(check_step_receipt("desktop-issue-cycle", "verify", &changed).is_err());
+    // Engine 26: and on the stages that do the work again for the person.
+    let unchanged = step(json!({"status": "succeeded", "changed": false}));
+    for stage in WORK_STAGES {
+        check_step_receipt("desktop-subtask", stage, &unchanged).expect(stage);
+        assert!(check_step_receipt("lite-triage", stage, &unchanged).is_err());
+        assert!(check_step_receipt("repo-hygiene", stage, &unchanged).is_err());
+    }
     assert!(check_step_receipt(DESKTOP_TRIAGE_WORKFLOW_ID, "triage.mark", &changed).is_err());
     // Other workflows are unchanged.
     let plain = step(json!({"status": "succeeded", "notes": "anything"}));

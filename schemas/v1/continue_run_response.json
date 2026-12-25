@@ -185,6 +185,13 @@
             "$ref": "#/definitions/WaitOption"
           }
         },
+        "purpose": {
+          "description": "What the wait is for, beside its kind: `approval`, `technical_stop` or `question`. Left out, or not one the client knows, means that the person answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "question": {
           "type": "string"
         },
@@ -2030,6 +2037,17 @@
             "null"
           ]
         },
+        "rework": {
+          "description": "Tamma engine 26: the step does the work again because the person asked for a change at an approval ([`StepRework`]). Passed on unchanged, the same when the step is handed out again, and held back from a client without [`CAPABILITY_APPROVAL_CHANGES`].",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StepRework"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "role": {
           "$ref": "#/definitions/Role"
         },
@@ -2270,6 +2288,24 @@
       },
       "additionalProperties": false
     },
+    "StepRework": {
+      "description": "Why a step does the work again (Tamma engine 26). What the person wrote is on their computer: the client finds it by `wait_id`.",
+      "type": "object",
+      "required": [
+        "reason",
+        "wait_id"
+      ],
+      "properties": {
+        "reason": {
+          "description": "`changes_requested`. A client treats a reason it does not know the same.",
+          "type": "string"
+        },
+        "wait_id": {
+          "description": "The approval that was answered with [`CHOICE_REQUEST_CHANGES`].",
+          "type": "string"
+        }
+      }
+    },
     "SubWorkflowSpawn": {
       "type": "object",
       "required": [
@@ -2339,6 +2375,13 @@
         "label"
       ],
       "properties": {
+        "action_key": {
+          "description": "The action of the client's action matrix that picking this option stands for, such as `git.push`. Left out, or not one the client knows, means that only the person may pick it. It can differ from the wait's own `action_key`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "approves": {
           "description": "Picking this option approves what the wait asks about (Tamma #892). Left out when false, and left out means it is not an approval, whatever its id. It says nothing about who may pick it (`orchestrator`), nor whether the run goes on. Must be a JSON boolean.",
           "type": "boolean"

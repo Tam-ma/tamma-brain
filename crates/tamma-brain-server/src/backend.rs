@@ -63,8 +63,9 @@ use tamma_brain_protocol::{
 };
 use tamma_brain_protocol::{
     client_declares, is_refusal_disputed, triage::DESKTOP_CODING_WORKFLOW_ID,
-    triage::DESKTOP_DEBUG_WORKFLOW_ID, CAPABILITY_REFUSAL_DISPUTE, CAPABILITY_REFUSAL_FLOWS,
-    CELL_ERROR_NO_MEASURED_FAILURE, CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
+    triage::DESKTOP_DEBUG_WORKFLOW_ID, CAPABILITY_APPROVAL_CHANGES, CAPABILITY_REFUSAL_DISPUTE,
+    CAPABILITY_REFUSAL_FLOWS, CELL_ERROR_NO_MEASURED_FAILURE,
+    CELL_ERROR_UNEXPECTED_MEASURED_FAILURE, STAGE_REFUSAL_FLOW,
 };
 use tamma_brain_protocol::{
     target_number, ForEach, ForEachMode, ForEachOnError, StepOutput, StepPrompt, MAX_FOR_EACH_FLOWS,
@@ -1190,6 +1191,13 @@ fn capabilities_for_cell(claims: &RunClaims, declared: &[String]) -> Option<Vec<
     tamma_brain_protocol::known_capabilities(Some(declared))
 }
 
+/// What a request for a run says of `approval_changes` (Tamma engine 26):
+/// always, a child's and a waiting parent's too, since it ends nothing. The
+/// cell refuses a run that has it before it takes anything.
+fn says_approval_changes(declared: &[String]) -> Option<bool> {
+    Some(client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES))
+}
+
 /// Whether the cell may have moved `claims`' run on by itself because the
 /// request, with the capabilities `sent`, no longer declares what an open
 /// dispute needs ([`capabilities_for_cell`]).
@@ -1506,6 +1514,15 @@ fn decode_active_run(
     Some(run)
 }
 
+/// What the client declares that a run's open wait may need.
+#[derive(Clone, Copy)]
+struct ClientCan {
+    /// `refusal_dispute`.
+    disputes: bool,
+    /// `approval_changes`.
+    approval_changes: bool,
+}
+
 /// One cell-reported run as a client sees it: no instance ids, no
 /// bookmarks. `None` drops a run that breaks the bounds, counted and logged
 /// in `drops` (`reason = "bounds"`); a child that breaks them is dropped
@@ -1513,17 +1530,16 @@ fn decode_active_run(
 fn public_active_run(
     r: InternalActiveRun,
     engine: &Engine,
-    disputes: bool,
+    can: ClientCan,
     drops: &mut ActiveDrops<'_>,
 ) -> Option<ActiveRun> {
     // A client's run id is a UUID; only then can its children be named.
     let me = Uuid::parse_str(&r.run_id).ok();
-    public_run(r, me, engine, 0, disputes, drops)
+    public_run(r, me, engine, 0, can, drops)
 }
 
 /// [`public_active_run`] of a run whose client run id is `me`, `depth`
-/// levels below the root; `disputes`: the client declares
-/// `refusal_dispute`. Its children and `child_states` are named by the
+/// levels below the root; `can`: what the client declares. Its children and `child_states` are named by the
 /// run ids the client got for them ([`Engine::child_run_id`]), which a
 /// run-token key rotation never changes.
 ///
@@ -1537,7 +1553,7 @@ fn public_run(
     me: Option<Uuid>,
     engine: &Engine,
     depth: u8,
-    disputes: bool,
+    can: ClientCan,
     drops: &mut ActiveDrops<'_>,
 ) -> Option<ActiveRun> {
     let entry = if depth == 0 { "run" } else { "child" };
@@ -1586,14 +1602,22 @@ fn public_run(
                 questions_from: w.questions_from,
                 reads_stages: w.reads_stages,
                 answer_stays_local: w.answer_stays_local,
-                measured_failure: w.measured_failure.filter(|_| disputes),
+                measured_failure: w.measured_failure.filter(|_| can.disputes),
             })
         }
         _ => None,
     }
     // Engine 22: held back, as on a next-step. The run stays listed: a
     // resume without the capability moves it on.
-    .filter(|_| disputes || !disputed);
+    .filter(|_| can.disputes || !disputed)
+    // Engine 26: the same for a client that cannot change something first.
+    .filter(|w| {
+        can.approval_changes
+            || !tamma_brain_protocol::offers_changes(
+                w.kind,
+                w.options.iter().map(|o| o.id.as_str()),
+            )
+    });
     if r.child_states
         .as_deref()
         .is_some_and(|s| !child_states_ok(s))
@@ -1615,7 +1639,7 @@ fn public_run(
                 } else {
                     let id = engine.child_run_id(&me, &c.elsa_instance_id);
                     c.run_id = id.to_string();
-                    children.extend(public_run(c, Some(id), engine, depth + 1, disputes, drops));
+                    children.extend(public_run(c, Some(id), engine, depth + 1, can, drops));
                     continue;
                 };
                 drops.drop_entry("child", "bounds", kind, None);
@@ -2001,6 +2025,8 @@ fn extras_in_bounds(x: &tamma_brain_protocol::StepExtras) -> bool {
             .map_or(true, |b| fill_ok(b, tamma_brain_protocol::MAX_FILL_CHARS))
         // Engine 22: a refusal in the cell's shape; its code is never logged.
         && x.refusal.as_deref().map_or(true, tamma_brain_protocol::StepRefusal::is_valid)
+        // Engine 26: two ids; a new reason passes.
+        && x.rework.as_deref().map_or(true, |r| is_valid_id(&r.reason) && is_valid_id(&r.wait_id))
         // Tamma #893: a short list of ids. Which names there are is the
         // cell's and the client's to know, so an unknown one passes.
         && x.accepts_action_outcomes.len() <= MAX_ACCEPTED_OUTCOMES
@@ -2991,6 +3017,7 @@ impl ElsaCellBackend {
             step_waits_for_person: None,
             expired: false,
             capabilities: None,
+            approval_changes: None,
         };
         let resp: InternalCellDirectiveResponse = self
             .call(
@@ -3901,6 +3928,7 @@ impl ElsaCellBackend {
             receipt,
             children,
             capabilities: capabilities_for_cell(&claims, declared),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4050,6 +4078,7 @@ impl ElsaCellBackend {
             step_waits_for_person: req.step_waits_for_person,
             expired,
             capabilities: sent.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4231,6 +4260,7 @@ impl ElsaCellBackend {
             step_waits_for_person: None,
             expired: false,
             capabilities: sent.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(
@@ -4385,7 +4415,10 @@ impl ElsaCellBackend {
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
     ) -> CoreResult<ActiveRunsResponse> {
-        let disputes = client_declares(Some(declared), CAPABILITY_REFUSAL_DISPUTE);
+        let can = ClientCan {
+            disputes: client_declares(Some(declared), CAPABILITY_REFUSAL_DISPUTE),
+            approval_changes: client_declares(Some(declared), CAPABILITY_APPROVAL_CHANGES),
+        };
         let ok = |v: &Option<String>| {
             v.as_deref().map_or(true, |s| {
                 !s.is_empty() && s.len() <= L::MAX_RUN_CONTEXT_FIELD_CHARS
@@ -4419,7 +4452,7 @@ impl ElsaCellBackend {
             let mut drops = ActiveDrops::new(cell, metrics);
             let runs = decode_active_runs(cell, status, &buf, &mut drops).map(|runs| {
                 runs.into_iter()
-                    .filter_map(|run| public_active_run(run, &self.engine, disputes, &mut drops))
+                    .filter_map(|run| public_active_run(run, &self.engine, can, &mut drops))
                     .collect::<Vec<_>>()
             });
             let more = drops.more;
@@ -4701,6 +4734,7 @@ impl ElsaCellBackend {
             run_id: run_id.to_string(),
             caller: caller(ctx),
             elsa_instance_id: cursor.elsa_instance_id.clone(),
+            approval_changes: says_approval_changes(declared),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(

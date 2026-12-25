@@ -19722,6 +19722,10 @@ mod engine23;
 #[path = "elsa_cells/engine25.rs"]
 mod engine25;
 
+// Tamma engine 26: approval_changes, rework, changed.
+#[path = "elsa_cells/engine26.rs"]
+mod engine26;
+
 // Open runs, listed and cancelled by the seat without a run token.
 #[path = "elsa_cells/continue_run.rs"]
 mod continue_run;

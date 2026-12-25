@@ -13,6 +13,13 @@
     "step_seq"
   ],
   "properties": {
+    "approval_changes": {
+      "description": "Tamma engine 26: whether the client declared [`super::CAPABILITY_APPROVAL_CHANGES`] on this request, for every run (`capabilities` is left out for most children). A run that has it answers `false` with `422 client_update_required` and takes nothing; left out, nobody asked and it goes on.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "bookmark_token": {
       "type": "string"
     },
@@ -800,7 +807,7 @@
           }
         },
         "changed": {
-          "description": "`sync` stage only: whether the sync changed the branch.",
+          "description": "On `sync`, whether the sync changed the branch. On a step that does the work again ([`StepExtras::rework`]), `false` when it changed nothing: the person is told so and asked again. Left out, the run goes on.",
           "type": [
             "boolean",
             "null"

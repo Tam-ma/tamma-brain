@@ -720,6 +720,21 @@ pub const WAIT_REASON_RED_TESTS_EDITED: &str = "red_tests_edited";
 /// on a start and on the catalog and does not keep it in the run token.
 pub const CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = "requirements_settled_by";
 
+/// Client capability declaring that the person can answer the approval of a
+/// commit, push, pull request or merge with [`CHOICE_REQUEST_CHANGES`], that
+/// the client works on a step with `rework` ([`StepRework`]), and that it
+/// answers an approval of a subtask's own run (Tamma engine 26). The cell
+/// decides at start whether the run has it; such a run goes on only with a
+/// client that declares it, which the gateway says on every request of the
+/// run (`approval_changes` of the requests to a cell). What such a run
+/// answers is held back from any other client. Not kept in the run token.
+pub const CAPABILITY_APPROVAL_CHANGES: &str = "approval_changes";
+
+/// The option "Change something first" on an `action_approval`: the work
+/// goes back with what the person wrote, which stays on their computer, and
+/// the approval is asked again for what comes out of it.
+pub const CHOICE_REQUEST_CHANGES: &str = "request_changes";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -759,6 +774,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
+    CAPABILITY_APPROVAL_CHANGES,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -806,6 +822,8 @@ pub enum StepFeature {
     Refusal,
     /// Engine 22: a `verify_refusal` call.
     VerifyRefusal,
+    /// Engine 26: the step does the work again for the person (`rework`).
+    Rework,
 }
 
 impl StepFeature {
@@ -844,6 +862,7 @@ impl StepFeature {
         match self {
             StepFeature::ReadOnly => extras.read_only == Some(true),
             StepFeature::Refusal => extras.refusal.is_some(),
+            StepFeature::Rework => extras.rework.is_some(),
             _ => calls.iter().any(|c| self.in_call(c)),
         }
     }
@@ -915,6 +934,8 @@ pub const STEP_CAPABILITY_RULES: &[(StepFeature, &str)] = &[
         StepFeature::VerifyRefusal,
         crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     ),
+    // Engine 26: a change the person asked for at an approval.
+    (StepFeature::Rework, CAPABILITY_APPROVAL_CHANGES),
 ];
 
 /// `tracker_action`s whose capability depends on one param's value:
@@ -1057,6 +1078,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
     CAPABILITY_REQUIREMENTS_SETTLED_BY,
+    CAPABILITY_APPROVAL_CHANGES,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -1535,6 +1557,12 @@ pub struct StepExtras {
     /// held back from a client without [`crate::CAPABILITY_REFUSAL_DISPUTE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Box<crate::StepRefusal>>,
+    /// Tamma engine 26: the step does the work again because the person asked
+    /// for a change at an approval ([`StepRework`]). Passed on unchanged, the
+    /// same when the step is handed out again, and held back from a client
+    /// without [`CAPABILITY_APPROVAL_CHANGES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework: Option<Box<StepRework>>,
     /// Tamma #893: the `action_outcome` values this cell takes for this step
     /// beyond `done`, `needs_approval` and `denied`, by name (for now
     /// `nothing_to_do`, on a `commit` stage). Passed on unchanged, names this
@@ -1564,12 +1592,24 @@ impl StepExtras {
         prompt: None,
         read_only: None,
         refusal: None,
+        rework: None,
         accepts_action_outcomes: Vec::new(),
     };
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Why a step does the work again (Tamma engine 26). What the person wrote is
+/// on their computer: the client finds it by `wait_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StepRework {
+    /// `changes_requested`. A client treats a reason it does not know the
+    /// same.
+    pub reason: String,
+    /// The approval that was answered with [`CHOICE_REQUEST_CHANGES`].
+    pub wait_id: String,
 }
 
 /// The prompt a step runs with (Tamma engine 13): its parts, in their
@@ -2771,7 +2811,9 @@ pub struct StepReceipt {
     /// `desktop-triage` stages only: fixed label values (never issue text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<crate::triage::TriageReceipt>,
-    /// `sync` stage only: whether the sync changed the branch.
+    /// On `sync`, whether the sync changed the branch. On a step that does the
+    /// work again ([`StepExtras::rework`]), `false` when it changed nothing:
+    /// the person is told so and asked again. Left out, the run goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
     /// `desktop-requirements` stages only.
@@ -3189,17 +3231,31 @@ pub struct AwaitHumanDirective {
     pub measured_failure: Option<crate::MeasuredFailure>,
 }
 
+/// Whether a wait is an approval at which the person can change something
+/// first ([`CAPABILITY_APPROVAL_CHANGES`]). An option of that name at another
+/// kind of wait is its flow's own.
+pub fn offers_changes<'a>(kind: HumanWaitKind, mut options: impl Iterator<Item = &'a str>) -> bool {
+    kind == HumanWaitKind::ActionApproval && options.any(|o| o == CHOICE_REQUEST_CHANGES)
+}
+
 impl AwaitHumanDirective {
     /// Whether a client that declares `declared` may be handed this wait:
     /// the capability it lacks, if any. Engine 22: a `refusal_disputed`
     /// wait of `desktop-coding` (a reason code of another flow is that
     /// flow's own), and any with `measured_failure`, need
-    /// [`crate::CAPABILITY_REFUSAL_DISPUTE`].
+    /// [`crate::CAPABILITY_REFUSAL_DISPUTE`]. Engine 26: an approval that
+    /// offers [`CHOICE_REQUEST_CHANGES`] needs [`CAPABILITY_APPROVAL_CHANGES`].
     pub fn lacks(&self, workflow_id: &str, declared: Option<&[String]>) -> Option<&'static str> {
         let disputed = crate::is_refusal_disputed(workflow_id, self.reason_code.as_deref())
             || self.measured_failure.is_some();
-        (disputed && !client_declares(declared, crate::CAPABILITY_REFUSAL_DISPUTE))
-            .then_some(crate::CAPABILITY_REFUSAL_DISPUTE)
+        let changes = offers_changes(self.kind, self.options.iter().map(|o| o.id.as_str()));
+        [
+            (disputed, crate::CAPABILITY_REFUSAL_DISPUTE),
+            (changes, CAPABILITY_APPROVAL_CHANGES),
+        ]
+        .into_iter()
+        .find(|(needs, c)| *needs && !client_declares(declared, c))
+        .map(|(_, c)| c)
     }
 }
 
@@ -4508,6 +4564,13 @@ pub mod internal {
         /// of the gateway's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capabilities: Option<Vec<String>>,
+        /// Tamma engine 26: whether the client declared
+        /// [`super::CAPABILITY_APPROVAL_CHANGES`] on this request, for every
+        /// run (`capabilities` is left out for most children). A run that has
+        /// it answers `false` with `422 client_update_required` and takes
+        /// nothing; left out, nobody asked and it goes on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4576,7 +4639,7 @@ pub mod internal {
         /// Every key the gateway reads on a step. The gateway logs any other
         /// key a cell sends; the contract fixture test keeps this list equal
         /// to the fields above.
-        pub const KEYS: [&'static str; 29] = [
+        pub const KEYS: [&'static str; 30] = [
             "stage_id",
             "role",
             "recommended_tier",
@@ -4605,6 +4668,7 @@ pub mod internal {
             "prompt",
             "read_only",
             "refusal",
+            "rework",
             "accepts_action_outcomes",
         ];
     }
@@ -4665,6 +4729,9 @@ pub mod internal {
         /// Tamma engine 22: as [`InternalCellNextStepRequest::capabilities`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capabilities: Option<Vec<String>>,
+        /// As [`InternalCellNextStepRequest::approval_changes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
     }
 
     /// Query run/stage events recorded on the cell for an owned instance.
@@ -4968,6 +5035,9 @@ pub mod internal {
         pub run_id: String,
         pub caller: InternalCaller,
         pub elsa_instance_id: String,
+        /// As [`InternalCellNextStepRequest::approval_changes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub approval_changes: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
