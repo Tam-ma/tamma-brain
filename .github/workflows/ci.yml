@@ -242,7 +242,7 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma e769c78a (engine 25: #896, desktop-requirements without a
+          # The next cell: Tamma cc645aa0 (engine 25: #896, desktop-requirements without a
           # limit on question rounds, untilAnswered, for a client that declares
           # requirements_settled_by, and a number of its own for automatic changes,
           # maxChangeRounds; with every engine before it, as below). The move is from the
@@ -251,8 +251,8 @@ jobs:
           # feature from that commit's source (the name and this comment are labels).
           # Built here with the test store build arg, so run.sh signs a flow store
           # (flows and prompts) of its own per run.
-          - name: engine 25, e769c78a
-            ref: e769c78a4695c695e5e9491d78be27337793c6cf
+          - name: engine 25, cc645aa0
+            ref: cc645aa04196f7bb8e343ff1253e04238c34acfd
             # S1 upgrade check: from the cells in production.
             upgrade_from: 314d8b447a6da450bcc60770ff0710b01c5e3918
             # Rollback check: back to those cells on these databases, then forward

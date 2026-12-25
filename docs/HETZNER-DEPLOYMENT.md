@@ -210,12 +210,12 @@ Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "live sha-314d8b
 
 CI's rollback check runs all three points on `4f6b6f9` cells (`real_cell_disputes`).
 
-#### Moving the cells from engine 24 to engine 25 (`sha-e769c78`)
+#### Moving the cells from engine 24 to engine 25 (`sha-cc645aa`)
 
-Both pools run `sha-314d8b4`. CI's cell contract job "engine 25, e769c78a" checks `sha-e769c78` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
+Both pools run `sha-314d8b4`. CI's cell contract job "engine 25, cc645aa0" checks `sha-cc645aa` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
 
 0. **The gateway first**, at the merge of #142 or later. An older one refuses a receipt with `settled_by` (`400`), and never tells the cell that a client declares `requirements_settled_by`.
-1. **SaaS first, then Desktop**, with `sha-e769c78` and the same checks as for engine 24, the look for flows that were left out included.
+1. **SaaS first, then Desktop**, with `sha-cc645aa` and the same checks as for engine 24, the look for flows that were left out included.
 2. **Publish `desktop-requirements` with `untilAnswered` only after both pools have moved.** Older cells skip it. Clients that do not declare `requirements_settled_by` keep the version before it, so that one stays in the store.
 
 **What changes for runs:** nothing for a run of a flow that is in the store today. A version with `untilAnswered` has no limit on question rounds, and `maxChangeRounds` counts the automatic changes on their own.

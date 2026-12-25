@@ -901,7 +901,7 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and `commit-notes` of `flows-next`. Its rollback leg leaves runs with both fields stored for
   4f6b6f94, and takes them all on again.
 
-**Tamma engine 25 (e769c78a: #896, requirements without a limit on question rounds).** The gateway
+**Tamma engine 25 (cc645aa0: #896, requirements without a limit on question rounds).** The gateway
 takes this since #142, before the cells move; a cell of engine 24 ignores both.
 
 * `settled_by` on `requirements` of an `ask` receipt: `answers` or `left_to_tamma`. The gateway
