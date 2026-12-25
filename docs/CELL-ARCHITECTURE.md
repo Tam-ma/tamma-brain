@@ -960,6 +960,11 @@ on it ask the person about a denied commit and send a failed verification back t
 also has the calls to list and cancel open runs, to report a step that waits for a person, and to go
 on after a lost answer; the gateway uses each from its own change on.
 
+**Tamma 6ddd6c0f (still engine 25: #905, #907).** Every wait of the built-in Desktop flows says
+`purpose`, and an option that stands for an action says its `action_key`; the gateway passes both on
+since #153. An automatic `escalate` no longer ends a run: the same question stays open and is the
+person's.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
