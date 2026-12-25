@@ -353,7 +353,7 @@ impl Unreadable {
 fn hash_is_listed(r: &Resp) {
     let list = &r.headers[tamma_brain_protocol::GATEWAY_CAPABILITIES_HEADER];
     eprintln!(">>> {CHECK}: the gateway's capabilities: {list:?}");
-    assert_eq!(list, "refusal_tool_hash");
+    assert_eq!(list, "refusal_tool_hash,requirements_settled_by");
 }
 
 /// `409 run_unreadable`, with the cell's reason and nothing else.

@@ -114,6 +114,39 @@ fn requirements_receipts_only_on_their_workflow() {
     assert!(!blank.is_bounded());
 }
 
+/// Tamma engine 25: `settled_by` goes to the cell as sent. An unknown value
+/// is as if it was not there: no error, and never taken as settled.
+#[test]
+fn settled_by_is_one_of_two_values_or_missing() {
+    let receipt = |settled_by: Value| -> StepReceipt {
+        serde_json::from_value(json!({"status": "succeeded",
+            "requirements": {"settled_by": settled_by}}))
+        .expect("parses")
+    };
+    for value in ["answers", "left_to_tamma"] {
+        let r = receipt(json!(value));
+        check_receipt_fields(DESKTOP_REQUIREMENTS_WORKFLOW_ID, "ask", &r).expect("allowed");
+        let sent = serde_json::to_value(&r).expect("ser");
+        assert_eq!(sent["requirements"], json!({"settled_by": value}));
+        assert!(check_receipt_fields("desktop-issue-cycle", "plan", &r).is_err());
+    }
+    for value in [
+        json!("Answers"),
+        json!("answered"),
+        json!(" answers"),
+        json!(""),
+        json!(null),
+        json!(true),
+        json!(1),
+        json!(["answers"]),
+        json!({"answers": null}),
+        json!({"by": "answers"}),
+    ] {
+        let sent = serde_json::to_value(receipt(value.clone())).expect("ser");
+        assert_eq!(sent["requirements"], json!({}), "{value}");
+    }
+}
+
 #[test]
 fn debug_receipts_and_cause_unknown() {
     use tamma_brain_protocol::triage::DESKTOP_DEBUG_WORKFLOW_ID;

@@ -30,7 +30,7 @@ older than the client: during a rollout, or after a rollback. So **a new field t
 may send has a name in this response header**:
 
 ```
-x-tamma-gateway-capabilities: refusal_tool_hash
+x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by
 ```
 
 - **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
@@ -53,11 +53,13 @@ x-tamma-gateway-capabilities: refusal_tool_hash
 | Name | The client may send |
 |---|---|
 | `refusal_tool_hash` | `tool_sha256` on a fact of a `verification` (see "Which tool is missing") |
+| `requirements_settled_by` | `settled_by` on `requirements` of an `ask` receipt (see "Requirements runs") |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
 ``unknown field `tool_sha256` ``, send it once more without that field, and keep to that
-receipt from then on. Nothing was recorded for the refused one.
+receipt from then on. Nothing was recorded for the refused one. The same goes for `settled_by`
+and ``unknown field `settled_by` ``.
 
 The same goes for `action_outcome: nothing_to_do` (Tamma #893), which has no name in the
 header. Send it only at a step whose `accepts_action_outcomes` lists it: the values the cell
@@ -67,7 +69,7 @@ no list means no other value. The receipt is `failed` with the note
 `code: "bad_request"` and a `message` that contains ``unknown variant `nothing_to_do` ``. Then
 send the receipt once more, with the same `run_token` and `step_seq`, without `action_outcome`.
 
-These two are the only reasons to change a receipt you have sent. Any other `400` is not about
+These are the only reasons to change a receipt you have sent. Any other `400` is not about
 this.
 
 **If that second receipt gets the `409` above**, an earlier try with the field or value had been taken
@@ -325,8 +327,29 @@ Full Brain only (Desktop pool).
   run (`start`, `next-step`, `respond`, `cancel`, `events`) echoes it as `run_context`.
   Events may carry `origin`.
 - **Receipts** of this workflow may carry
-  `requirements: {verdict?: proceed|clarify|escalate, questions?:[{id?, text, options}], new_questions?, cause_unknown?}`,
+  `requirements: {verdict?: proceed|clarify|escalate, questions?:[{id?, text, options}], new_questions?, cause_unknown?, settled_by?: answers|left_to_tamma}`,
   with at most 8 questions. Other workflows are refused with `400` if they send it.
+- **`settled_by`** (Tamma engine 25) says, on an `ask` receipt with no question that is new or
+  still open, what settled the open points. It is optional, and send it only while the gateway
+  lists `requirements_settled_by`. If the receipt has such a question, the question wins.
+  - `answers`: the person's own recorded answers cover every open point. **The server cannot
+    check this.** Send it only when each open point links to a recorded answer that covers it.
+    If any link is doubtful, leave the field out. An answer Tamma gave is not one of these. The
+    requirements are then written from the answers, and nothing is marked as assumed for it.
+  - `left_to_tamma`: the person left the open points to Tamma. Also when they answered some and
+    left the rest: mark only the ones they left as assumed in the document.
+  - Left out, or any value the gateway does not know: nothing is settled. An unknown value is no
+    error. The run does not write on it: `ask` comes once more, with a new `step_seq` and no wait
+    between. Send the open point there as a question. If there is none again, the person gets a
+    general question (`reason_code: questions_unsettled`).
+
+  All of this is for a flow version without a limit on question rounds. Any other version, and a
+  cell from before engine 25, ignores the field and goes on as before.
+- **`requirements_settled_by`** is also a client capability. Declare it at start, in
+  `capabilities` or `x-tamma-client-capabilities`, once the client does both of these: it sends
+  `settled_by`, and it names the open point on that second `ask`. A `desktop-requirements`
+  version without a limit on question rounds needs it. Without it, a start and the catalog take
+  the newest version that does not need it, so an older client keeps what it has.
 - **Questions.** An `await_human` may carry `questions`, which you answer with `respond`.
 - **Finish.** `complete` names the stage it finished at (`stage_id`), the requirements
   document (`document`), whether Brain assumed answers (`assumed`), and the workflow to
@@ -628,7 +651,7 @@ so a client that sends none of them works as before.
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
   `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
   `forge_pr_review_comment` and `red_tests_edited`, and engine 22's `refusal_dispute` and
-  `refusal_flows` (header or body), `acceptance`,
+  `refusal_flows` and engine 25's `requirements_settled_by` (header or body), `acceptance`,
   `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does

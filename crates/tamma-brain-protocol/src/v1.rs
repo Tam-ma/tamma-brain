@@ -130,10 +130,19 @@ pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 pub const GATEWAY_CAPABILITIES_HEADER: &str = "x-tamma-gateway-capabilities";
 /// A `verification`'s facts may carry `tool_sha256` (Tamma #889).
 pub const GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH: &str = "refusal_tool_hash";
+/// An `ask` receipt of `desktop-requirements` may carry
+/// [`RequirementsReceipt::settled_by`]. The same name as the client
+/// capability [`CAPABILITY_REQUIREMENTS_SETTLED_BY`]. A value added later
+/// needs a name of its own here: this gateway knows a receipt with an unknown
+/// value as one without it, so a retry after the upgrade would be a `409`.
+pub const GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = CAPABILITY_REQUIREMENTS_SETTLED_BY;
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
 /// and only for what this gateway does take.
-pub const GATEWAY_CAPABILITIES: &[&str] = &[GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH];
+pub const GATEWAY_CAPABILITIES: &[&str] = &[
+    GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH,
+    GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY,
+];
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).
 pub mod limits {
@@ -685,6 +694,15 @@ pub const CAPABILITY_RED_TESTS_EDITED: &str = "red_tests_edited";
 /// the cell is asked, since a cell from before engine 21 would take it.
 pub const WAIT_REASON_RED_TESTS_EDITED: &str = "red_tests_edited";
 
+/// Client capability declaring that the client reports what settled an open
+/// point of a requirements run ([`RequirementsReceipt::settled_by`]), and
+/// names the open point when `ask` comes a second time (Tamma engine 25). A
+/// `desktop-requirements` version without a limit on question rounds needs
+/// it; a start and the catalog of a client without it take the newest version
+/// that does not. The cell reads it at start only, so the gateway forwards it
+/// on a start and on the catalog and does not keep it in the run token.
+pub const CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = "requirements_settled_by";
+
 /// Client capability declaring that the client runs the `accept` stage
 /// itself and reports `acceptance` on its receipt. Body only.
 pub const CAPABILITY_ACCEPTANCE: &str = "acceptance";
@@ -723,6 +741,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAPABILITY_RED_TESTS_EDITED,
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
+    CAPABILITY_REQUIREMENTS_SETTLED_BY,
     CAPABILITY_ACCEPTANCE,
     CAPABILITY_FILE_ISSUE,
     CAPABILITY_FULL_V3,
@@ -1020,6 +1039,7 @@ const HEADER_NEGOTIABLE_CAPABILITIES: &[&str] = &[
     CAPABILITY_RED_TESTS_EDITED,
     crate::refusal::CAPABILITY_REFUSAL_DISPUTE,
     crate::refusal::CAPABILITY_REFUSAL_FLOWS,
+    CAPABILITY_REQUIREMENTS_SETTLED_BY,
 ];
 
 /// Maximum raw byte length of [`CLIENT_CAPABILITIES_HEADER`] accepted before parsing.
@@ -2896,6 +2916,36 @@ pub struct RequirementsReceipt {
     /// `desktop-debug` as `next_workflow_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause_unknown: Option<bool>,
+    /// `ask`, when it brings no question that is new or still open: what
+    /// settled the open points. Any other value counts as missing, never as
+    /// settled, and is not an error. The server cannot check it.
+    #[serde(
+        default,
+        deserialize_with = "settled_by_or_missing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settled_by: Option<RequirementsSettledBy>,
+}
+
+/// What settled the open points of a requirements run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementsSettledBy {
+    /// Every open point links to a recorded answer of the person that covers
+    /// it. A client that doubts any of the links leaves the field out.
+    Answers,
+    /// The person left at least one of them to Tamma.
+    LeftToTamma,
+}
+
+fn settled_by_or_missing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RequirementsSettledBy>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)?.as_str() {
+        Some("answers") => Some(RequirementsSettledBy::Answers),
+        Some("left_to_tamma") => Some(RequirementsSettledBy::LeftToTamma),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -334,7 +334,11 @@ impl Harness {
             .iter()
             .collect();
         if path.starts_with("/v1/workflows/") {
-            assert_eq!(lists, ["refusal_tool_hash"], "{path}: HTTP {status}");
+            assert_eq!(
+                lists,
+                ["refusal_tool_hash,requirements_settled_by"],
+                "{path}: HTTP {status}"
+            );
         } else {
             assert!(lists.is_empty(), "{path}: HTTP {status}: {lists:?}");
         }

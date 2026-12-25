@@ -19570,6 +19570,10 @@ mod engine22;
 #[path = "elsa_cells/engine23.rs"]
 mod engine23;
 
+// Tamma engine 25: settled_by, requirements_settled_by.
+#[path = "elsa_cells/engine25.rs"]
+mod engine25;
+
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;

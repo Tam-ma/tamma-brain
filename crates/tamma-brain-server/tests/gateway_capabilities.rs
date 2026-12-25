@@ -31,13 +31,19 @@ fn listed(r: &Resp, what: &str) {
         .get_all(GATEWAY_CAPABILITIES_HEADER)
         .iter()
         .collect();
-    assert_eq!(all, ["refusal_tool_hash"], "{what}: {}", r.status);
+    assert_eq!(
+        all,
+        ["refusal_tool_hash,requirements_settled_by"],
+        "{what}: {}",
+        r.status
+    );
 }
 
 #[test]
 fn the_name_and_the_entries_are_contract() {
     assert_eq!(GATEWAY_CAPABILITIES_HEADER, "x-tamma-gateway-capabilities");
     assert!(GATEWAY_CAPABILITIES.contains(&"refusal_tool_hash"));
+    assert!(GATEWAY_CAPABILITIES.contains(&"requirements_settled_by"));
     // The rules every later entry keeps too.
     let mut seen = BTreeSet::new();
     for entry in GATEWAY_CAPABILITIES {

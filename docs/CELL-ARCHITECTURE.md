@@ -901,6 +901,20 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and `commit-notes` of `flows-next`. Its rollback leg leaves runs with both fields stored for
   4f6b6f94, and takes them all on again.
 
+**Tamma engine 25 (requirements without a limit on question rounds).** The gateway takes this
+before the cells move; a cell of engine 24 ignores both.
+
+* `settled_by` on `requirements` of an `ask` receipt: `answers` or `left_to_tamma`. The gateway
+  drops any other value and takes the receipt, so an unknown value reaches the cell as missing,
+  never as settled. It is a claim of the client that no server can check; when `answers` may be
+  sent is contract (DESKTOP-CLIENT.md, "Requirements runs"). `x-tamma-gateway-capabilities`
+  lists `requirements_settled_by`.
+* The client capability `requirements_settled_by`, known and header-negotiable, so it reaches
+  the cell on a start and on the catalog. A `desktop-requirements` version with
+  `untilAnswered: true` needs it. For a client without it the cell takes the newest version that
+  does not need it. No other need of a flow does that. The cell reads it at start only, so it is
+  not one of `SEALED_STEP_CAPABILITIES`.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
