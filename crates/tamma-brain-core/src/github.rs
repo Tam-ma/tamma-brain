@@ -42,6 +42,9 @@ pub const DELIVERY_TTL_MS: u64 = 7 * 24 * 3_600_000;
 /// its bindings at start-up and daily, so an abandoned seat stops receiving
 /// (and storing) events on its own.
 pub const BINDING_TTL_MS: u64 = 30 * 24 * 3_600_000;
+/// An installation link nobody used this long is removed: no Desktop made or
+/// renewed a binding through it. Connecting again brings it back.
+pub const LINK_IDLE_MS: u64 = 30 * 24 * 3_600_000;
 
 /// A seat: tenant id + seat id (both pass [`is_valid_id`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -83,8 +86,29 @@ pub struct InstallationLink {
     /// Repos of the installation that GitHub user could access when linking
     /// (or at the last "Redirect on update"). Seats of the tenant can bind
     /// only these: an outside collaborator on one repo of an org installation
-    /// does not get the org's other repos.
+    /// does not get the org's other repos. Empty with `own_account`.
     pub repo_ids: Vec<u64>,
+    /// The installation is on the linking user's own personal account: they
+    /// can access every repo in it, so no list is kept.
+    pub own_account: bool,
+}
+
+/// When a tenant's link was last used, for the clean-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkUse {
+    pub installation_id: u64,
+    pub tenant_id: String,
+    pub linked_at_ms: u64,
+    /// The last binding made or renewed through the link, once recorded.
+    pub seen_ms: Option<u64>,
+    /// The latest of linking, `seen_ms` and the renewal of a live binding.
+    pub last_used_ms: u64,
+}
+
+impl LinkUse {
+    pub fn is_idle(&self, now_ms: u64) -> bool {
+        self.last_used_ms.saturating_add(LINK_IDLE_MS) <= now_ms
+    }
 }
 
 /// What an install `state` was minted for.
@@ -103,6 +127,8 @@ pub struct PendingLink {
     pub installation_id: u64,
     pub github_user_id: u64,
     pub repo_ids: Vec<u64>,
+    #[serde(default)]
+    pub own_account: bool,
 }
 
 /// One queued event: its sequence number and the reduced event (JSON).
@@ -224,9 +250,18 @@ pub trait GitHubStore: Send + Sync {
     fn read(&self, seat: &SeatRef, cursor: u64, limit: usize, now_ms: u64)
         -> CoreResult<QueueRead>;
 
-    /// Account deletion: drop the seat's queue, its repo bindings and any
-    /// installation link it made. Idempotent.
+    /// Account deletion, or disconnecting GitHub: drop the seat's queue, its
+    /// repo bindings and any installation link it made. Idempotent.
     fn erase_seat(&self, seat: &SeatRef) -> CoreResult<()>;
+
+    /// Every link, with when it was last used.
+    fn link_uses(&self, now_ms: u64) -> CoreResult<Vec<LinkUse>>;
+    /// Remove a link unless it was made again or used since `link` was read.
+    /// Returns whether it was removed.
+    fn remove_unused_link(&self, link: &LinkUse) -> CoreResult<bool>;
+    /// Delete what no key expiry covers: queued events past their time in
+    /// queues nobody reads, and the numbers of repos nobody is bound to.
+    fn sweep(&self, now_ms: u64) -> CoreResult<()>;
 
     /// Drop expired entries. Stores that expire them natively return 0.
     fn purge_expired(&self, _now_ms: u64) -> usize {
@@ -265,6 +300,8 @@ struct Mem {
     pendings: HashMap<[u8; 32], (PendingLink, u64)>,
     /// installation → tenant → link
     links: HashMap<u64, HashMap<String, InstallationLink>>,
+    /// installation → tenant → last binding made or renewed
+    seen: HashMap<u64, HashMap<String, u64>>,
     /// installation → repo → seat → binding expiry
     repos: HashMap<u64, HashMap<u64, BTreeMap<SeatRef, u64>>>,
     queues: HashMap<SeatRef, SeatQueue>,
@@ -372,32 +409,24 @@ impl GitHubStore for InMemoryGitHubStore {
         let mut link = link.clone();
         link.repo_ids.sort_unstable();
         link.repo_ids.dedup();
+        if link.own_account {
+            link.repo_ids.clear();
+        }
         let tenant = link.seat.tenant_id.clone();
         let mut m = self.mem();
-        let dropped: Vec<u64> = m
-            .links
-            .get(&installation_id)
-            .and_then(|l| l.get(&tenant))
-            .map(|old| {
-                old.repo_ids
-                    .iter()
-                    .filter(|r| link.repo_ids.binary_search(r).is_err())
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
-        m.links
-            .entry(installation_id)
-            .or_default()
-            .insert(tenant.clone(), link);
         if let Some(repos) = m.repos.get_mut(&installation_id) {
-            for r in &dropped {
-                if let Some(seats) = repos.get_mut(r) {
+            // Repos the new link does not allow: unbind the tenant's seats.
+            for (r, seats) in repos.iter_mut() {
+                if !link.own_account && link.repo_ids.binary_search(r).is_err() {
                     seats.retain(|s, _| s.tenant_id != tenant);
                 }
             }
             repos.retain(|_, s| !s.is_empty());
         }
+        m.links
+            .entry(installation_id)
+            .or_default()
+            .insert(tenant, link);
         Ok(())
     }
 
@@ -407,7 +436,7 @@ impl GitHubStore for InMemoryGitHubStore {
             .links
             .get(&installation_id)
             .and_then(|l| l.get(tenant_id))
-            .is_some_and(|l| l.repo_ids.binary_search(&repo_id).is_ok()))
+            .is_some_and(|l| l.own_account || l.repo_ids.binary_search(&repo_id).is_ok()))
     }
 
     fn tenant_installations(&self, tenant_id: &str) -> CoreResult<Vec<u64>> {
@@ -448,13 +477,23 @@ impl GitHubStore for InMemoryGitHubStore {
         seat: &SeatRef,
         now_ms: u64,
     ) -> CoreResult<()> {
-        self.mem()
-            .repos
+        let mut m = self.mem();
+        m.repos
             .entry(installation_id)
             .or_default()
             .entry(repo_id)
             .or_default()
             .insert(seat.clone(), now_ms + BINDING_TTL_MS);
+        let linked = m
+            .links
+            .get(&installation_id)
+            .is_some_and(|l| l.contains_key(&seat.tenant_id));
+        if linked {
+            m.seen
+                .entry(installation_id)
+                .or_default()
+                .insert(seat.tenant_id.clone(), now_ms);
+        }
         Ok(())
     }
 
@@ -532,6 +571,7 @@ impl GitHubStore for InMemoryGitHubStore {
         let mut m = self.mem();
         m.repos.remove(&installation_id);
         m.links.remove(&installation_id);
+        m.seen.remove(&installation_id);
         Ok(())
     }
 
@@ -595,12 +635,84 @@ impl GitHubStore for InMemoryGitHubStore {
             repos.retain(|_, s| !s.is_empty());
         }
         m.repos.retain(|_, r| !r.is_empty());
-        for links in m.links.values_mut() {
-            links.retain(|_, l| &l.seat != seat);
+        let Mem { links, seen, .. } = &mut *m;
+        for (inst, links) in links.iter_mut() {
+            links.retain(|tenant, l| {
+                let keep = &l.seat != seat;
+                if !keep {
+                    if let Some(s) = seen.get_mut(inst) {
+                        s.remove(tenant);
+                    }
+                }
+                keep
+            });
         }
+        seen.retain(|_, s| !s.is_empty());
         m.links.retain(|_, l| !l.is_empty());
         m.states.retain(|_, (s, _)| &s.seat != seat);
         m.pendings.retain(|_, (p, _)| &p.seat != seat);
+        Ok(())
+    }
+
+    fn link_uses(&self, now_ms: u64) -> CoreResult<Vec<LinkUse>> {
+        let m = self.mem();
+        let mut v = Vec::new();
+        for (inst, links) in &m.links {
+            for (tenant, l) in links {
+                let seen_ms = m.seen.get(inst).and_then(|s| s.get(tenant)).copied();
+                let renewed = m
+                    .repos
+                    .get(inst)
+                    .into_iter()
+                    .flat_map(|r| r.values().flatten())
+                    .filter(|(s, exp)| &s.tenant_id == tenant && **exp > now_ms)
+                    .map(|(_, exp)| exp.saturating_sub(BINDING_TTL_MS))
+                    .max();
+                v.push(LinkUse {
+                    installation_id: *inst,
+                    tenant_id: tenant.clone(),
+                    linked_at_ms: l.linked_at_ms,
+                    seen_ms,
+                    last_used_ms: l
+                        .linked_at_ms
+                        .max(seen_ms.unwrap_or(0))
+                        .max(renewed.unwrap_or(0)),
+                });
+            }
+        }
+        v.sort_by(|a, b| (a.installation_id, &a.tenant_id).cmp(&(b.installation_id, &b.tenant_id)));
+        Ok(v)
+    }
+
+    fn remove_unused_link(&self, link: &LinkUse) -> CoreResult<bool> {
+        let mut m = self.mem();
+        let inst = link.installation_id;
+        let seen = m.seen.get(&inst).and_then(|s| s.get(&link.tenant_id));
+        if seen.copied() != link.seen_ms
+            || m.links
+                .get(&inst)
+                .and_then(|l| l.get(&link.tenant_id))
+                .map_or(true, |l| l.linked_at_ms != link.linked_at_ms)
+        {
+            return Ok(false);
+        }
+        if let Some(l) = m.links.get_mut(&inst) {
+            l.remove(&link.tenant_id);
+        }
+        m.links.retain(|_, l| !l.is_empty());
+        if let Some(s) = m.seen.get_mut(&inst) {
+            s.remove(&link.tenant_id);
+        }
+        m.seen.retain(|_, s| !s.is_empty());
+        Ok(true)
+    }
+
+    fn sweep(&self, now_ms: u64) -> CoreResult<()> {
+        let ttl = self.limits.ttl_ms;
+        for q in self.mem().queues.values_mut() {
+            q.drop_expired(now_ms, ttl);
+        }
+        self.purge_expired(now_ms);
         Ok(())
     }
 
@@ -658,6 +770,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         installation_id: 1,
         github_user_id: 2,
         repo_ids: vec![3, 4],
+        own_account: false,
     };
     store.put_pending(&st, &pending, now).expect("pending");
     assert_eq!(store.take_pending(&st, now).expect("take"), Some(pending));
@@ -674,6 +787,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
                 github_user_id: 99,
                 linked_at_ms: now,
                 repo_ids: vec![2, 1, 9, 1],
+                own_account: false,
             },
         )
         .expect("link");
@@ -686,6 +800,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
             github_user_id: 99,
             linked_at_ms: now,
             repo_ids: vec![1, 2, 9],
+            own_account: false,
         }]
     );
     assert!(store
@@ -754,6 +869,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
                 github_user_id: 99,
                 linked_at_ms: now,
                 repo_ids: vec![1],
+                own_account: false,
             },
         )
         .expect("relink");
@@ -864,6 +980,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
                 github_user_id: 99,
                 linked_at_ms: later,
                 repo_ids: vec![5],
+                own_account: false,
             },
         )
         .expect("link");
@@ -889,6 +1006,96 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .expect("read")
         .events
         .is_empty());
+
+    // On the linking user's own account no repo list is kept, and every
+    // repo may be bound. A list afterwards unbinds what it leaves out.
+    let own = InstallationLink {
+        seat: s1.clone(),
+        github_user_id: 99,
+        linked_at_ms: now,
+        repo_ids: vec![5, 6],
+        own_account: true,
+    };
+    store.erase_seat(&s2).expect("erase");
+    store.link_installation(inst, &own).expect("link");
+    let links = store.installation_links(inst).expect("links");
+    assert!(links[0].own_account && links[0].repo_ids.is_empty());
+    assert!(store.link_allows(inst, "t-conf", 77).expect("allows"));
+    assert!(!store.link_allows(inst, "t-other", 77).expect("allows"));
+    store.bind_repo(inst, 77, &s2, now).expect("bind");
+    store.link_installation(inst, &own).expect("link again");
+    assert_eq!(store.repo_seats(inst, 77, now).expect("seats").len(), 1);
+    let listed = InstallationLink {
+        own_account: false,
+        ..own.clone()
+    };
+    store.link_installation(inst, &listed).expect("link");
+    assert!(store.repo_seats(inst, 77, now).expect("seats").is_empty());
+    assert!(!store.link_allows(inst, "t-conf", 77).expect("allows"));
+
+    // A link is idle LINK_IDLE_MS after it was made or last bound through.
+    let uses = |at: u64| -> LinkUse {
+        store
+            .link_uses(at)
+            .expect("uses")
+            .into_iter()
+            .find(|u| u.installation_id == inst && u.tenant_id == "t-conf")
+            .expect("link")
+    };
+    let day = 24 * 3_600_000;
+    let used = now + 3 * day;
+    store.bind_repo(inst, 5, &s2, used).expect("bind");
+    let stale = uses(used);
+    assert_eq!((stale.linked_at_ms, stale.last_used_ms), (now, used));
+    // Unbinding the last repo (a project was closed) does not age the link.
+    assert!(store.unbind_repo(inst, 5, &s2).expect("unbind"));
+    assert_eq!(uses(used).last_used_ms, used);
+    assert!(!uses(used).is_idle(used + LINK_IDLE_MS - 1));
+    assert!(uses(used).is_idle(used + LINK_IDLE_MS));
+    // Used again since it was read: it stays.
+    store.bind_repo(inst, 5, &s2, used + 1).expect("bind");
+    assert!(!store.remove_unused_link(&stale).expect("kept"));
+    assert!(store.is_linked(inst, "t-conf").expect("linked"));
+    // Made again since it was read: it stays.
+    let stale = uses(used);
+    store
+        .link_installation(
+            inst,
+            &InstallationLink {
+                linked_at_ms: used + 2,
+                ..listed.clone()
+            },
+        )
+        .expect("link");
+    assert!(!store.remove_unused_link(&stale).expect("kept"));
+    let current = uses(used);
+    assert!(store.remove_unused_link(&current).expect("removed"));
+    assert!(!store.remove_unused_link(&current).expect("already gone"));
+    assert!(!store.is_linked(inst, "t-conf").expect("linked"));
+    assert!(!store.link_allows(inst, "t-conf", 5).expect("allows"));
+    assert!(store
+        .tenant_installations("t-conf")
+        .expect("insts")
+        .is_empty());
+
+    // A sweep drops expired events of a queue nobody reads, with a gap.
+    let s3 = SeatRef::new("t-conf", "s-3").expect("seat");
+    let old = store.push(&s3, "old", later).expect("push");
+    advance(limits.ttl_ms / 2);
+    let mid = later + limits.ttl_ms / 2;
+    let fresh = store.push(&s3, "fresh", mid).expect("push");
+    store.sweep(mid).expect("sweep");
+    assert_eq!(store.read(&s3, 0, 10, mid).expect("read").events.len(), 2);
+    advance(limits.ttl_ms / 2 + 10);
+    let at = later + limits.ttl_ms + 10;
+    store.sweep(at).expect("sweep");
+    // Read as of the earlier time: only the sweep can have dropped it.
+    let r = store.read(&s3, 0, 10, mid).expect("read");
+    assert_eq!(
+        r.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![fresh]
+    );
+    assert_eq!(r.gap_seq, old);
 }
 
 #[cfg(test)]

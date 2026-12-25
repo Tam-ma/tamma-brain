@@ -8,13 +8,16 @@
 //! device registry, the same call `POST /v1/seats/erase` makes. Erasing is
 //! idempotent, so the replay can be run again after any failure.
 //!
+//! A `github-disconnect/<ms>/<tenant_id>/<seat_id>` entry repeats a GitHub
+//! disconnect: only the seat's GitHub state goes.
+//!
 //! It runs before the gateway takes traffic, against the restored Redis
 //! (`TAMMA_BRAIN_REDIS_URL`). It prints counts only, never ids.
 
 use std::collections::HashSet;
 
 use tamma_brain_core::{auth::DeviceRegistry, auth::SEAT_ERASE_GRACE_MS};
-use tamma_brain_protocol::erasure_log::{self, Entry};
+use tamma_brain_protocol::erasure_log::{self, Entry, Kind};
 
 /// Entries this much older than the backup time are replayed too, to absorb
 /// clock skew between the Worker that logged the erase and the host that took
@@ -74,7 +77,7 @@ pub fn select(kv_list_json: &str, backup_taken_at_ms: u64) -> Result<Selection, 
     let selected: Vec<Entry> = entries
         .iter()
         .filter(|e| e.erased_at_ms >= since)
-        .filter(|e| seen.insert((e.tenant_id.clone(), e.seat_id.clone())))
+        .filter(|e| seen.insert((e.kind, e.tenant_id.clone(), e.seat_id.clone())))
         .cloned()
         .collect();
     Ok(Selection {
@@ -99,6 +102,8 @@ pub struct Report {
     pub erased: usize,
     pub failed: usize,
     pub devices_removed: usize,
+    /// GitHub disconnects repeated.
+    pub disconnected: usize,
 }
 
 /// Erase every selected seat again: its devices and, when given, its GitHub
@@ -126,6 +131,14 @@ pub fn replay(
             (Some(g), Ok(seat)) => g.erase_seat(&seat).is_ok(),
             _ => true,
         };
+        if e.kind == Kind::GitHubDisconnect {
+            if gh_ok {
+                r.disconnected += 1;
+            } else {
+                r.failed += 1;
+            }
+            continue;
+        }
         let pins_ok = pins.map_or(true, |p| {
             [
                 tamma_brain_protocol::CellPool::Desktop,
@@ -259,7 +272,8 @@ mod tests {
                 selected: 1,
                 erased: 1,
                 failed: 0,
-                devices_removed: 2
+                devices_removed: 2,
+                disconnected: 0,
             }
         );
         assert!(reg.get("t", "erased", "d1").is_none());
@@ -284,6 +298,18 @@ mod tests {
         assert_eq!(r.failed, 0);
         assert!(gh.repo_seats(1, 2, T0).expect("seats").is_empty());
         assert!(gh.read(&seat, 0, 10, T0).expect("read").events.is_empty());
+
+        // A disconnect takes the GitHub state alone.
+        gh.bind_repo(1, 2, &seat, T0).expect("bind");
+        reg.register("t", "stays", "d1", key, false).expect("reg");
+        let stays = tamma_brain_core::github::SeatRef::new("t", "stays").expect("seat");
+        gh.bind_repo(1, 2, &stays, T0).expect("bind");
+        let off = erasure_log::entry_key(Kind::GitHubDisconnect, T0 + 1, "t", "stays");
+        let only = select(&list(&[off.expect("key")]), T0).expect("select");
+        let r = replay(&reg, Some(&gh), None, &only, T0 + DAY_MS);
+        assert_eq!((r.disconnected, r.erased, r.failed), (1, 0, 0));
+        assert_eq!(gh.repo_seats(1, 2, T0).expect("seats"), vec![seat.clone()]);
+        assert!(reg.get("t", "stays", "d1").is_some());
 
         // With the pin store, the tenant's cell pins go too.
         use tamma_brain_core::cells::{InMemoryTenantCellStore, TenantCellStore};

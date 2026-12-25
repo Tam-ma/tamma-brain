@@ -63,6 +63,10 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
             schema_for!(crate::github::InstallationsResponse),
         ),
         (
+            "github_disconnect_response",
+            schema_for!(crate::github::DisconnectResponse),
+        ),
+        (
             "github_confirm_installation_request",
             schema_for!(crate::github::ConfirmInstallationRequest),
         ),

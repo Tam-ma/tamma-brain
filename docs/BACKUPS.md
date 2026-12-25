@@ -133,16 +133,23 @@ again.
    they match:
    ```sh
    ns=$(scripts/erasure-log-namespace.sh)        # from a tamma-brain checkout
-   npx --yes wrangler@4.169.1 kv key list --namespace-id "$ns" --prefix erase/ --remote > erasure-log.json
+   npx --yes wrangler@4.169.1 kv key list --namespace-id "$ns" --remote > erasure-log.json
    jq length erasure-log.json                    # count only; it holds seat ids
    scp erasure-log.json <host>:/opt/tamma-brain/deploy/
    ```
    On the host (Redis running, gateway stopped):
    ```sh
    $dc run --rm --no-deps -T gateway erase-seats --since-ms <taken_at_ms> < erasure-log.json
-   # prints {"logged":…,"selected":…,"erased":…,"failed":0,"devices_removed":…}
+   # prints {"logged":…,"selected":…,"erased":…,"failed":0,"devices_removed":…,"disconnected":…}
    shred -u erasure-log.json                     # and delete the local copy
+   $dc run --rm --no-deps -T gateway github-links --remove
+   # prints {"links":…,"idle":…,"gone":…,…,"unchecked":0,"removed":…}
    ```
+   The log also holds GitHub disconnects; the replay repeats them (`disconnected`).
+   `github-links --remove` then asks GitHub about the restored connections and
+   removes those uninstalled since the backup. It exits non-zero if GitHub could
+   not be asked about some of them: run it again.
+
    It erases every seat logged at or after the backup time (less one hour, for
    clock skew), using the same registry calls as `POST /v1/seats/erase` (devices,
    GitHub App state, the tenant's cell pins). It does not call the Elsa cells:

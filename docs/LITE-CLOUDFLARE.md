@@ -138,7 +138,8 @@ and an unreadable seat binding, start count or channel `seq` as unavailable
 | `devices/revoke` | both at once. If Hetzner revoked the device, that answer stands whatever Lite's state. Otherwise the revoke is settled only when every engine that may hold the device answered: a broken Lite, an unreachable Hetzner, or Lite refusing an admin revoke gives `503` (retry; revokes are idempotent). A seat revoke is answered by whichever engine knows the device |
 | `seats/erase` | both at once (admin only). Done only when both answer 2xx **and** the erase is written to the erasure log (below); Hetzner's own 4xx refusal (bad id or credential) is passed through; anything else is `503` (retry; erasure is idempotent) |
 | `/v1/lite/flow-store/*` (the flow-store relay) | Not through the router: the Lite Worker has its own, more specific route for it (`wrangler.toml`), so a Lite rollback, which deletes only the router's route, never cuts the cells off. Were the router to see one: Lite alone, every status passed through, a query refused with `400`, `503` if Lite is unreachable |
-| `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
+| `DELETE /v2/github/installations` | Hetzner; a 2xx is passed on only once the disconnect is in the erasure log, with `"logged":true`; otherwise `503` (retry) |
+| other `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, body streamed, never read or logged (`docs/GITHUB-APP.md`) |
 | anything else | Hetzner, untouched |
 
 The router holds no keys. A forged tier only changes which backend rejects the
@@ -166,6 +167,10 @@ a restore").
   13 digits, so keys sort by time) and the value is `1`. The format lives in
   `tamma_brain_protocol::erasure_log`, shared by the router (writer) and the
   gateway's `tamma-brain-server erase-seats` (reader).
+- **GitHub disconnects:** `DELETE /v2/github/installations` writes
+  `github-disconnect/<ms>/<tenant_id>/<seat_id>` the same way, after Hetzner
+  answered 2xx and before the router does. The replay then deletes only the seat's
+  GitHub connection (`docs/GITHUB-APP.md`, "Disconnect").
 - **How long:** each entry is written with a 30-day TTL, the lifetime of the
   backups (R2 lifecycle rule on `tamma-backups`). The replay refuses a backup the
   log no longer fully covers (older than 30 days less two hours).

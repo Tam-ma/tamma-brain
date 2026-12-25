@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DisconnectResponse",
+  "description": "`DELETE /v2/github/installations` answer: this seat's GitHub connection is deleted.",
+  "type": "object",
+  "required": [
+    "disconnected",
+    "seat_id",
+    "tenant_id"
+  ],
+  "properties": {
+    "disconnected": {
+      "type": "boolean"
+    },
+    "logged": {
+      "description": "Set by the edge router once the disconnect is recorded outside the backups. Treat a disconnect as complete only when it is `true`; otherwise send it again later (it is idempotent).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "seat_id": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "description": "The caller's own ids.",
+      "type": "string"
+    }
+  }
+}

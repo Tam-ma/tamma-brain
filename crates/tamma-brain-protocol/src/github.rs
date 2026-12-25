@@ -193,6 +193,21 @@ pub struct InstallationsResponse {
     pub installation_ids: Vec<u64>,
 }
 
+/// `DELETE /v2/github/installations` answer: this seat's GitHub connection is
+/// deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DisconnectResponse {
+    pub disconnected: bool,
+    /// The caller's own ids.
+    pub tenant_id: String,
+    pub seat_id: String,
+    /// Set by the edge router once the disconnect is recorded outside the
+    /// backups. Treat a disconnect as complete only when it is `true`;
+    /// otherwise send it again later (it is idempotent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged: Option<bool>,
+}
+
 /// `POST /v2/github/installations` body: confirm a verified install.
 ///
 /// After the callback the gateway holds the install as *pending* and hands a

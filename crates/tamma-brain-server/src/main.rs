@@ -17,6 +17,11 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("erase-seats") {
         return erase_seats();
     }
+    // `tamma-brain-server github-links [--remove]`: check the GitHub
+    // installation links now (docs/GITHUB-APP.md, "Clean-up").
+    if std::env::args().nth(1).as_deref() == Some("github-links") {
+        return github_links().await;
+    }
     tracing_subscriber::fmt()
         .json()
         .with_current_span(true)
@@ -42,6 +47,7 @@ async fn main() -> ExitCode {
     }
     let (state, audit_task) = AppState::new(cfg.settings);
     let maintenance = state.spawn_maintenance(Duration::from_secs(30));
+    let github_cleanup = state.spawn_github_cleanup();
     let cell_sync = cell_sync_every.and_then(|every| state.spawn_cell_sync(every));
     let app = build_router(state.clone());
 
@@ -60,6 +66,7 @@ async fn main() -> ExitCode {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     maintenance.abort();
+    github_cleanup.abort();
     if let Some(t) = cell_sync {
         t.abort();
     }
@@ -74,6 +81,53 @@ async fn main() -> ExitCode {
             tracing::error!(error = %e, "server error");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Check every GitHub installation link in the Redis named by
+/// `TAMMA_BRAIN_REDIS_URL`; with `--remove`, remove those nobody used for 30
+/// days and those GitHub no longer knows. Prints one JSON line of counts and
+/// ages, never ids.
+async fn github_links() -> ExitCode {
+    use tamma_brain_server::github::{
+        cleanup::{check_links, Mode},
+        GitHubSettings,
+    };
+    let fail = |msg: &str| {
+        eprintln!("github-links: {msg}");
+        ExitCode::FAILURE
+    };
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Mode::Report,
+        ["--remove"] => Mode::Remove,
+        _ => return fail("usage: tamma-brain-server github-links [--remove]"),
+    };
+    let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => return fail("system clock before 1970"),
+    };
+    let stores = match tamma_brain_server::config::redis_from_env() {
+        Ok(Some(s)) => s,
+        Ok(None) => return fail("TAMMA_BRAIN_REDIS_URL is not set"),
+        Err(e) => return fail(&format!("redis: {e}")),
+    };
+    let settings = match GitHubSettings::from_env(stores.github.clone()) {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    match check_links(&settings, now, mode).await {
+        Ok(r) => {
+            println!(
+                "{}",
+                serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())
+            );
+            if r.unchecked > 0 {
+                return fail("GitHub could not be asked about some links; run it again");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e.to_string()),
     }
 }
 

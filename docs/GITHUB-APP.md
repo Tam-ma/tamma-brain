@@ -22,6 +22,7 @@ calls), `crates/tamma-brain-core/src/github.rs` (store trait, in-memory store),
 | `GET` | `/v2/github/callback` | `state` | Prove the user can access the installation; hand Desktop a one-time ticket |
 | `POST` | `/v2/github/installations` | seat + DPoP | `{"ticket"}`: confirm the install; link it to the tenant |
 | `GET` | `/v2/github/installations` | seat + DPoP | `{"installation_ids": [...]}` linked to the seat's tenant |
+| `DELETE` | `/v2/github/installations` | seat + DPoP | Disconnect: delete what this seat connected ([Disconnect](#disconnect)) |
 | `POST` | `/v2/github/bindings` | seat + DPoP | `{installation_id, repo_id}`: deliver this repo's events to this seat |
 | `DELETE` | `/v2/github/bindings?installation_id=&repo_id=` | seat + DPoP | Stop them |
 | `GET` | `/v2/events?cursor=&wait=&limit=` | seat + DPoP | Acknowledge up to `cursor`, then return queued events |
@@ -50,7 +51,7 @@ Each endpoint answers `503` while the secrets it needs are missing (see
    bound to any repo of the installation and to the seat that linked it.
 6. Clean up: `installation` `deleted` removes the installation's tenant links
    and every repo binding; `installation_repositories` `removed` removes the
-   bindings of the removed repos. The affected seats get the event first.
+   removed repos from every link and their bindings. The affected seats get the event first.
 
 Body limit: 25 MB (GitHub's maximum). Timeout: 30 s.
 
@@ -119,6 +120,39 @@ second per gateway replica (burst 30) before it touches Redis or GitHub;
 beyond that, `429`. A callback with a `state` is not limited there: the
 `state` needs a signed-in seat, whose requests are rate-limited.
 
+### Disconnect
+
+`DELETE /v2/github/installations` deletes the installation links this seat made
+(with their repo numbers and the GitHub user id), its bindings and its queued
+events. A link another seat of the account made stays: that person disconnects
+it. The app itself stays installed on GitHub until the user uninstalls it there.
+
+The router records each disconnect in the erasure log
+(`docs/LITE-CLOUDFLARE.md`, "Erasure log"), so a restore repeats it, and answers
+`{"disconnected":true,"tenant_id":…,"seat_id":…,"logged":true}`. **Only
+`"logged":true` means done.** On any other answer, Desktop says that GitHub is
+not fully disconnected yet and sends it again later; it is idempotent.
+
+All of the seat's computers share one connection: disconnecting on one
+disconnects them all.
+
+### Clean-up
+
+The gateway checks on its own, so nothing depends on a notice arriving:
+
+* **Hourly:** queued events older than 7 days go, also from queues nobody
+  reads, and so do the numbers of repos nobody is bound to.
+* **Daily:** a link nobody used for **30 days** goes (no Desktop made or renewed
+  a binding through it). Desktop renews daily, so this is a disconnected, signed
+  out or abandoned one; connecting again brings it back. For the rest the gateway
+  asks GitHub: a link to an installation that no longer exists goes, and so do
+  repo numbers no longer in it. If GitHub does not answer, nothing is removed,
+  nor when `GH_APP_ID` and `GH_APP_CLIENT_ID` are not the same app.
+
+The daily part only counts until the environment variable `GH_LINK_CLEANUP` is
+`remove` (default `report`). The **GitHub links check** workflow runs it now
+(`tamma-brain-server github-links [--remove]`) and prints counts and ages.
+
 ### Bindings
 
 `POST /v2/github/bindings {installation_id, repo_id}`:
@@ -182,9 +216,14 @@ Identifiers only.
 | Webhook delivery ids (as SHA-256) | 7 days |
 | Install `state` (as SHA-256) → seat, loopback port | 10 minutes, or until used |
 | Pending install (ticket as SHA-256) → seat, installation id, GitHub user id, repo ids | 10 minutes, or until confirmed |
-| Installation → tenant link: seat id, installer's numeric GitHub user id, time, ids of the repos they can access | until the app is uninstalled or the seat is erased |
+| Installation → tenant link: seat id, installer's numeric GitHub user id, times linked and last used, and the ids of the repos they can access (**not** when the installation is on their own personal account) | until they disconnect, the app is uninstalled or the seat is erased; at most about 30 days after its last use |
 | Repo → seat bindings | 30 days from the last renewal, or until unbound, removed from the installation, uninstalled or the seat is erased |
 | Queued events (ids only, as above) | until acknowledged; at most 7 days and 1,000 per seat |
+
+The repo ids are the proof of what the person who connected can see. The gateway
+keeps no GitHub sign-in to ask again, and without the list, someone with access to
+one repo of an organization could ask for the events of all its others. On their
+own personal account they can see every repo, so none are listed.
 
 Never stored, logged or forwarded: payload bodies, titles, issue and comment
 text, label names, branch names, file paths, logins, user tokens and
@@ -224,7 +263,8 @@ Add this line to the "What is sent" list:
 
 When you install the app, Tamma AI also keeps your numeric GitHub user id with
 the installation, so the link can be audited and removed. It is deleted when
-you uninstall the app or delete your account.
+you disconnect GitHub in Tamma, uninstall the app or delete your account, or
+when the connection was not used for 30 days.
 
 ## Secrets
 
@@ -238,6 +278,7 @@ does the other gateway secrets. Names avoid GitHub's reserved `GITHUB_` prefix.
 | `GH_APP_WEBHOOK_SECRET_PREVIOUS` (optional) | the old secret, accepted during a rotation |
 | `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | install and callback (code exchange, token revocation) |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | app JWTs: bindings, and the slug lookup |
+| `GH_LINK_CLEANUP` (environment variable) | `remove` lets the daily [clean-up](#clean-up) delete links; default `report` only counts |
 | `GH_APP_SLUG` (environment variable or secret) | install URL (`github.com/apps/<slug>`); if unset, read once from `GET /app`, which needs the private key |
 
 * Until a secret is set, the endpoints that need it answer `503`; the rest of

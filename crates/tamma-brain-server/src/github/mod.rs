@@ -9,6 +9,7 @@
 //! | `GH_APP_WEBHOOK_SECRET` (+ optional `GH_APP_WEBHOOK_SECRET_PREVIOUS` during a rotation) | webhook |
 //! | `GH_APP_CLIENT_ID`, `GH_APP_CLIENT_SECRET` | callback |
 //! | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | bindings, and the install URL when `GH_APP_SLUG` is unset |
+//! | `GH_LINK_CLEANUP` (optional: `report` (default) or `remove`) | the daily clean-up of links nobody uses or GitHub no longer knows |
 //! | `GH_APP_SLUG` (optional) | install URL; otherwise read once from `GET /app` |
 //!
 //! Each endpoint answers `503` while what it needs is missing, so the
@@ -17,6 +18,7 @@
 //! PEM's newlines survive the `.env` file). A set but unreadable private key
 //! is logged and treated as missing; it never stops the gateway.
 
+pub mod cleanup;
 pub mod client;
 pub mod reduce;
 pub mod routes;
@@ -43,6 +45,8 @@ pub struct GitHubSettings {
     pub slug: Option<String>,
     pub client: GitHubClient,
     pub store: Arc<dyn GitHubStore>,
+    /// Whether the daily clean-up removes links or only counts them.
+    pub cleanup: cleanup::Mode,
 }
 
 impl std::fmt::Debug for GitHubSettings {
@@ -70,6 +74,7 @@ impl GitHubSettings {
             client: GitHubClient::new("https://api.github.com", "https://github.com")
                 .unwrap_or_else(|e| panic!("{e}")),
             store: Arc::new(InMemoryGitHubStore::default()),
+            cleanup: cleanup::Mode::Report,
         }
     }
 
@@ -142,6 +147,7 @@ impl GitHubSettings {
                 &var("GH_APP_WEB_BASE").unwrap_or_else(|| "https://github.com".into()),
             )?,
             store,
+            cleanup: cleanup::Mode::parse(var("GH_LINK_CLEANUP").as_deref())?,
         };
         tracing::info!(
             webhook = !s.webhook_secrets.is_empty(),

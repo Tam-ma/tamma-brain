@@ -1,0 +1,52 @@
+name: GitHub links check
+
+# Checks the GitHub App installation links on the production gateway
+# (docs/GITHUB-APP.md, "Clean-up"): how many there are, how long each has not
+# been used, and how many GitHub no longer knows. Prints counts and ages, never
+# ids. It removes nothing unless `remove` is ticked.
+
+on:
+  workflow_dispatch:
+    inputs:
+      remove:
+        description: "Remove links unused for 30 days and those GitHub no longer knows"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: github-links
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the GitHub links (production)
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run the check on the host
+        env:
+          REMOVE: ${{ inputs.remove && '--remove' || '' }}
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_SSH_USER: ${{ secrets.HETZNER_SSH_USER }}
+          HETZNER_SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          HETZNER_SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
+          HETZNER_SSH_HOST_KEY: ${{ secrets.HETZNER_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          SSH_DIR="$(mktemp -d)"; chmod 700 "$SSH_DIR"; trap 'rm -rf "$SSH_DIR"' EXIT
+          printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"; chmod 600 "$SSH_DIR/id"
+          printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+          out="$(ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
+            "REMOVE='$REMOVE' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/tamma-brain/deploy
+          docker compose -f docker-compose.cells.yml --profile shared-stores exec -T gateway \
+            tamma-brain-server github-links ${REMOVE:+"$REMOVE"} </dev/null
+          REMOTE
+          )"
+          printf '%s\n' "$out" | tee -a "$GITHUB_STEP_SUMMARY"

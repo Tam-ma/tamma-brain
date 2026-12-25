@@ -14,7 +14,8 @@
 //! | `GET lite/flows` | Lite: the flow versions it runs |
 //! | `devices/revoke` | both at once; see [`pick_revoke`] |
 //! | `seats/erase` (admin) | both at once; done only if both erased and the erasure is logged; see [`pick_erase`] and [`erasure_log_entry`] |
-//! | `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, streamed untouched; see [`is_github_app`] |
+//! | `DELETE /v2/github/installations` | Hetzner, then the erasure log; see [`settle_disconnect`] |
+//! | other `/v2/github/*`, `/v2/events` (Tamma Desktop GitHub App) | Hetzner, streamed untouched; see [`is_github_app`] |
 //! | anything else | Hetzner |
 //!
 //! **Fail open.** The router must never be the reason a request fails. If its
@@ -78,6 +79,37 @@ pub enum Need {
     Lite,
     /// Send to both backends.
     Both,
+    /// A GitHub disconnect: Hetzner alone, then the erasure log.
+    Disconnect,
+}
+
+/// `DELETE` here disconnects GitHub.
+pub const DISCONNECT_PATH: &str = tamma_brain_protocol::github::PATH_INSTALLATIONS;
+
+/// The body when a GitHub disconnect could not be recorded.
+pub const DISCONNECT_INCOMPLETE_BODY: &str = r#"{"code":"CELL.UNAVAILABLE","message":"the disconnect is not recorded yet; retry","retry_after_ms":5000}"#;
+
+/// Settle a disconnect Hetzner answered with a 2xx and `body`: record it with
+/// `write(key, ttl_seconds)`, so a restore can repeat it, and return the
+/// answer with `logged` set. `None` means answer `503`
+/// ([`DISCONNECT_INCOMPLETE_BODY`]); the caller sends the idempotent
+/// disconnect again.
+pub async fn settle_disconnect<W, Fut>(body: &[u8], now_ms: u64, write: W) -> Option<String>
+where
+    W: FnOnce(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ()>>,
+{
+    let mut r: tamma_brain_protocol::github::DisconnectResponse =
+        serde_json::from_slice(body).ok()?;
+    let key = erasure_log::entry_key(
+        erasure_log::Kind::GitHubDisconnect,
+        now_ms,
+        &r.tenant_id,
+        &r.seat_id,
+    )?;
+    write(key, erasure_log::RETENTION_S).await.ok()?;
+    r.logged = Some(true);
+    serde_json::to_string(&r).ok()
 }
 
 /// The Tamma Desktop GitHub App's paths (webhook, install, callback,
@@ -102,6 +134,9 @@ pub fn need(method: &str, path: &str) -> Need {
     }
     if method == "GET" && matches!(path, LITE_FLOWS_PATH | LITE_WORKFLOW_CATALOG_PATH) {
         return Need::Lite;
+    }
+    if method == "DELETE" && path == DISCONNECT_PATH {
+        return Need::Disconnect;
     }
     if method != "POST" || is_github_app(path) {
         return Need::Nothing;
@@ -463,6 +498,41 @@ mod tests {
             URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA"}"#),
             URL_SAFE_NO_PAD.encode(claims)
         )
+    }
+
+    #[test]
+    fn a_github_disconnect_is_logged_before_it_is_reported() {
+        assert_eq!(need("DELETE", DISCONNECT_PATH), Need::Disconnect);
+        assert_eq!(need("GET", DISCONNECT_PATH), Need::Nothing);
+        assert_eq!(need("POST", DISCONNECT_PATH), Need::Nothing);
+        let body = br#"{"disconnected":true,"tenant_id":"t-1","seat_id":"s:1"}"#;
+        let mut wrote = Vec::new();
+        let out = block_on(settle_disconnect(body, 42, |k, ttl| {
+            wrote.push((k, ttl));
+            async { Ok(()) }
+        }))
+        .expect("logged");
+        assert_eq!(
+            wrote,
+            vec![(
+                "github-disconnect/0000000000042/t-1/s:1".to_string(),
+                30 * 24 * 3600
+            )]
+        );
+        assert!(out.contains(r#""logged":true"#), "{out}");
+        let failed = block_on(settle_disconnect(body, 42, |_, _| async { Err(()) }));
+        assert_eq!(failed, None);
+        // An answer without usable ids cannot be logged, so it is not done.
+        for bad in [
+            &b"{}"[..],
+            br#"{"disconnected":true,"tenant_id":"a/b","seat_id":"s"}"#,
+        ] {
+            let r = block_on(settle_disconnect(bad, 42, |_, _| async {
+                panic!("nothing to write")
+            }));
+            assert_eq!(r, None);
+        }
+        serde_json::from_str::<serde_json::Value>(DISCONNECT_INCOMPLETE_BODY).expect("json");
     }
 
     #[test]

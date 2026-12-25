@@ -182,7 +182,7 @@ jobs:
           # A restore depends on this log. Count its entries; never print them
           # (they are opaque seat ids) and never replay them here.
           ns=$(scripts/erasure-log-namespace.sh)
-          n=$($WRANGLER kv key list --namespace-id "$ns" --prefix erase/ --remote </dev/null | jq -e 'length')
+          n=$($WRANGLER kv key list --namespace-id "$ns" --remote </dev/null | jq -e 'length')
           echo "erasure log: $n entries"
           { echo; echo "Erasure log: $n entries (not read)"; } >> "$GITHUB_STEP_SUMMARY"
 

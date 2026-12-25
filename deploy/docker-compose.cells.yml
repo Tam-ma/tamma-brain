@@ -207,6 +207,7 @@ services:
       GH_APP_CLIENT_SECRET: ${GH_APP_CLIENT_SECRET:-}
       GH_APP_PRIVATE_KEY: ${GH_APP_PRIVATE_KEY:-}
       GH_APP_SLUG: ${GH_APP_SLUG:-}
+      GH_LINK_CLEANUP: ${GH_LINK_CLEANUP:-report}
     volumes:
       - ${TAMMA_BRAIN_BUILD_INFO_HOST_DIR:-./build-info}:/etc/tamma-brain/build-info:ro
 
