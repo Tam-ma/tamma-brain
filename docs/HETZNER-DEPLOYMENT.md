@@ -214,7 +214,7 @@ CI's rollback check runs all three points on `4f6b6f9` cells (`real_cell_dispute
 
 **Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `2f8f09c`.** No run was open at the move, and no flow was skipped. The cells in production run `sha-cc645aa`. Each SaaS cell logged one error before it started listening, as in the moves before, and `saas-cell-2` logged one `503` from its own health check while it started. The steps stay here as they were run, for a rollback to `sha-314d8b4`. That rollback has not been run in production.
 
-Before it, both pools ran `sha-314d8b4`. CI's cell contract job "engine 25, cc645aa0" checks `sha-cc645aa` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
+Before it, both pools ran `sha-314d8b4`. CI's cell contract job "live sha-cc645aa" (before the next cell was added: "engine 25, cc645aa0") checks `sha-cc645aa` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
 
 0. **The gateway first**, at the merge of #142 or later. An older one refuses a receipt with `settled_by` (`400`), and never tells the cell that a client declares `requirements_settled_by`.
 1. **SaaS first, then Desktop**, with `sha-cc645aa` and the same checks as for engine 24, the look for flows that were left out included.
@@ -228,6 +228,19 @@ Before it, both pools ran `sha-314d8b4`. CI's cell contract job "engine 25, cc64
 - A new requirements run is of the version before, for every client. `settled_by` on its receipts is ignored.
 
 CI's rollback check runs both points on `314d8b4` cells (`real_cell_disputes`).
+
+#### Moving the cells to `sha-bf98df1` (still engine 25)
+
+Both pools run `sha-cc645aa`. CI's cell contract job "engine 25, bf98df12" checks `sha-bf98df1` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `cc645aa` with runs paused on it, and the rollback to `cc645aa` on the same databases. The gateway needs no change first.
+
+1. **SaaS first, then Desktop**, with `sha-bf98df1` and the same checks as for engine 25.
+
+**What changes for runs**, open ones included:
+
+- A run of any flow that waits for a person is kept until the person answers or cancels it (Tamma #901). Before, only the runs of store flows were; a built-in flow's run was deleted 46 hours after it last moved, and 166 hours after its start at the latest.
+- Loops in the built-in Desktop flows ask the person, or go on with what they know, where they started again or went round for ever (Tamma #898).
+
+**Rollback** to `sha-cc645aa`, Desktop first if both pools moved. **It can delete waiting runs:** the older cells' clean-up starts right after they do, and removes every built-in flow's run that has waited longer than 46 hours, or that started more than 166 hours ago. To keep them, first give the Desktop cells a higher `TAMMA_BRAIN_CELL_RUN_RETENTION_HOURS` and `TAMMA_BRAIN_CELL_RUN_MAX_AGE_HOURS` in `deploy/docker-compose.cells.yml`, which passes neither today. Every other run goes on: the engine number is the same.
 
 **Rolling the gateway back.** Don't roll it back past the merge of #142 while a `desktop-requirements` with `untilAnswered` is in the store: a gateway from before it answers a receipt with `settled_by` with `400`, and the runs that need it cannot say what settled a question. Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
