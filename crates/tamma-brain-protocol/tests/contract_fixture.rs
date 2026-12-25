@@ -1672,6 +1672,7 @@ fn an_orchestrator_option_round_trips_and_is_a_boolean() {
         label: "Stop here".into(),
         orchestrator: false,
         approves: false,
+        action_key: None,
     };
     assert_eq!(
         serde_json::to_string(&person_only).expect("ser"),

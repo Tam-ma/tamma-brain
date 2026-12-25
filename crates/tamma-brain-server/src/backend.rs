@@ -1211,7 +1211,9 @@ fn valid_wait(w: &InternalAwaitHuman) -> bool {
                 && !o.label.trim().is_empty()
                 && o.label.chars().count() <= L::MAX_WAIT_OPTION_LABEL_CHARS
                 && !o.label.chars().any(char::is_control)
+                && o.action_key.as_deref().map_or(true, is_valid_id)
         })
+        && w.purpose.as_deref().map_or(true, is_valid_id)
         && w.action_key.as_deref().map_or(true, is_valid_id)
         && w.assumption_reason.as_deref().map_or(true, is_valid_id)
         && w.reason_code.as_deref().map_or(true, is_valid_id)
@@ -1569,6 +1571,7 @@ fn public_run(
                 wait_id: w.wait_id,
                 stage_id: w.stage_id,
                 kind: w.kind,
+                purpose: w.purpose,
                 reason_code: w.reason_code,
                 question: sanitize_text(&w.question, L::MAX_QUESTION_CHARS),
                 options: wait_options(w.options),
@@ -3173,6 +3176,7 @@ impl ElsaCellBackend {
                     step_seq: next.step_seq,
                     stage_id: wait.stage_id,
                     kind: wait.kind,
+                    purpose: wait.purpose,
                     reason_code,
                     question: sanitize_text(&wait.question, L::MAX_QUESTION_CHARS),
                     options,

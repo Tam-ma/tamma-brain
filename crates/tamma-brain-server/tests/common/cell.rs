@@ -1346,6 +1346,7 @@ async fn next(
             id,
             bm,
             InternalCellDecision::AwaitHuman(InternalAwaitHuman {
+                purpose: None,
                 assumptions: None,
                 questions: None,
                 wait_id,
@@ -1359,12 +1360,14 @@ async fn next(
                         label: "Approve".into(),
                         orchestrator: false,
                         approves: false,
+                        action_key: None,
                     },
                     WaitOption {
                         id: "deny".into(),
                         label: "Deny".into(),
                         orchestrator: false,
                         approves: false,
+                        action_key: None,
                     },
                 ],
                 action_key: req.receipt.action_key,
@@ -1404,6 +1407,7 @@ async fn next(
             if clarify {
                 let bm = advance_bookmark(inner, &id, "requirements.ask");
                 let wait = InternalAwaitHuman {
+                    purpose: None,
                     assumptions: None,
                     wait_id: "wait-requirements.ask-1".into(),
                     stage_id: "requirements.ask".into(),
@@ -1470,6 +1474,7 @@ async fn next(
             if reproduced == Some(false) {
                 let bm = advance_bookmark(inner, &id, "reproduce");
                 let wait = InternalAwaitHuman {
+                    purpose: None,
                     assumptions: None,
                     wait_id: "wait-reproduce-1".into(),
                     stage_id: "reproduce".into(),
@@ -1482,12 +1487,14 @@ async fn next(
                             label: "Add more information".into(),
                             orchestrator: false,
                             approves: false,
+                            action_key: None,
                         },
                         WaitOption {
                             id: "no_repro".into(),
                             label: "Go on without a reproduction".into(),
                             orchestrator: false,
                             approves: false,
+                            action_key: None,
                         },
                     ],
                     action_key: None,
@@ -1561,6 +1568,7 @@ async fn next(
             if failed == Some(0) {
                 let bm = advance_bookmark(inner, &id, "green");
                 let wait = InternalAwaitHuman {
+                    purpose: None,
                     assumptions: None,
                     wait_id: "wait-green-1".into(),
                     stage_id: "green".into(),
@@ -1573,12 +1581,14 @@ async fn next(
                             label: "Retry with the root cause".into(),
                             orchestrator: false,
                             approves: false,
+                            action_key: None,
                         },
                         WaitOption {
                             id: "abort".into(),
                             label: "Stop".into(),
                             orchestrator: false,
                             approves: false,
+                            action_key: None,
                         },
                     ],
                     action_key: None,

@@ -3123,6 +3123,12 @@ pub struct WaitOption {
     /// (`orchestrator`), nor whether the run goes on. Must be a JSON boolean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approves: bool,
+    /// The action of the client's action matrix that picking this option
+    /// stands for, such as `git.push`. Left out, or not one the client
+    /// knows, means that only the person may pick it. It can differ from the
+    /// wait's own `action_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 /// Non-terminal human wait directive with question, options and expiry.
@@ -3132,6 +3138,11 @@ pub struct AwaitHumanDirective {
     pub step_seq: u32,
     pub stage_id: String,
     pub kind: HumanWaitKind,
+    /// What the wait is for, beside its kind: `approval`,
+    /// `technical_stop` or `question`. Left out, or not one the client
+    /// knows, means that the person answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     pub question: String,
@@ -3497,6 +3508,9 @@ pub struct ActiveWait {
     pub wait_id: String,
     pub stage_id: String,
     pub kind: HumanWaitKind,
+    /// As on the wait itself ([`AwaitHumanDirective::purpose`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     pub question: String,
@@ -4669,6 +4683,11 @@ pub mod internal {
         pub wait_id: String,
         pub stage_id: String,
         pub kind: HumanWaitKind,
+        /// What the wait is for, beside its kind: `approval`,
+        /// `technical_stop` or `question`. Left out, or not one the client
+        /// knows, means that the person answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub purpose: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reason_code: Option<String>,
         pub question: String,
