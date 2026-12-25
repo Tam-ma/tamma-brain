@@ -156,7 +156,7 @@ Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the
 
 #### Moving the cells from engine 22 to engine 23 (`sha-4f6b6f9`): done
 
-**Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The cells in production run `sha-4f6b6f9` (Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`). `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. Each SaaS cell also logged one error before it started listening, as in the move to engine 22. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
+**Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The image is Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`. Both pools moved on to engine 24 (`sha-314d8b4`) on 2026-12-25 (UTC), the section below. `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. Each SaaS cell also logged one error before it started listening, as in the move to engine 22. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
 
 Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. Since the engine 24 cell was added, that job is called "live sha-4f6b6f9"; `b1bd00b` is the image before. The rollback below has not been run in production.
 
@@ -184,13 +184,15 @@ Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b
 
 CI's rollback check runs the first three points on `b1bd00b` cells (`real_cell_disputes`). The older cells' rules for engines 20 to 22 (points 1 to 5 above) do not apply between these two images.
 
-#### Moving the cells from engine 23 to engine 24 (`sha-314d8b4`)
+#### Moving the cells from engine 23 to engine 24 (`sha-314d8b4`): done
 
-Both pools run `sha-4f6b6f9`. CI's cell contract job "engine 24, 314d8b44" checks `sha-314d8b4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `4f6b6f9` with runs paused on it, and the rollback to `4f6b6f9` on the same databases.
+**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `c4e11de`.** No run was open at the move, and no flow was skipped or left out. The cells in production run `sha-314d8b4`. Each SaaS cell logged one error before it started listening, as in the moves to engines 22 and 23. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-4f6b6f9`. That rollback has not been run in production.
+
+Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "engine 24, 314d8b44" checks `sha-314d8b4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `4f6b6f9` with runs paused on it, and the rollback to `4f6b6f9` on the same databases.
 
 0. **The gateway first**, at the merge of #138 or later. It is live since 2026-12-24.
 1. **SaaS first, then Desktop**, with `sha-314d8b4` and the same checks as for engine 22.
-2. **After each pool, look for flows that were left out.** Engine 24 checks every flow in the store when it loads them, not only new ones (#891): a flow that starts another by an exact pin must declare at least that flow's engine, or it is skipped; a version that a flow takes by its range, and that needs a higher engine than that flow declares, is left out. A flow left with no usable version cannot be started. The cell's health answer lists them under `left_out`, and its log says `Brain flow … skipped`. Expect none.
+2. **After each pool, look for flows that were left out.** Engine 24 checks every flow in the store when it loads them, not only new ones (#891): a flow that starts another by an exact pin must declare at least that flow's engine, or it is skipped; a version that a flow takes by its range, and that needs a higher engine than that flow declares, is left out. A flow left with no usable version cannot be started. The cell's log says `Brain flow … skipped` for each, and the deploy log counts those lines since the cell's start: expect `log summary: <cell> skipped=0`. The cell's manifest (`/internal/brain/v1/manifest`) lists them under `left_out`; its health answer does not.
 3. **Publish flows that need engine 24 only after both pools have moved:** a flow with a route for `nothing_to_do`.
 
 **What changes for runs**, those that are open at the move included:
