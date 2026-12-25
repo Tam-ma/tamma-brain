@@ -11986,8 +11986,8 @@ async fn a_lost_answer_is_recovered_by_a_reask() {
 
 use std::sync::atomic::Ordering::Relaxed;
 use tamma_brain_core::store::{
-    IdemKey, IdemOutcome, IdempotencyStore, InMemoryIdempotencyStore, Op, PositionWrite, RunMark,
-    RunPosition, StoreUnavailable,
+    IdemKey, IdemOutcome, IdempotencyStore, InMemoryIdempotencyStore, Op, PositionWrite, RunHead,
+    RunMark, RunPosition, StoreUnavailable,
 };
 
 /// What a held step write does to the run's position.
@@ -12105,6 +12105,24 @@ impl IdempotencyStore for ScriptedStore {
     }
     fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable> {
         self.inner.clear_positions(scopes)
+    }
+    fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        self.inner.head(scope)
+    }
+    fn head_note(&self, scope: &[u8; 16], token: &str, now: u64) -> Result<(), StoreUnavailable> {
+        self.inner.head_note(scope, token, now)
+    }
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since: u64,
+        now: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.inner.head_renew(scope, token, since, now)
+    }
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        self.inner.head_drop(scope)
     }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
         if self.miss_terminal_once.swap(false, Relaxed) {
@@ -19648,6 +19666,9 @@ mod engine23;
 mod engine25;
 
 // Open runs, listed and cancelled by the seat without a run token.
+#[path = "elsa_cells/continue_run.rs"]
+mod continue_run;
+
 #[path = "elsa_cells/open_runs.rs"]
 mod open_runs;
 

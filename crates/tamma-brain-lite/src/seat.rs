@@ -25,22 +25,24 @@ use tamma_brain_core::{
         bearer_from_header, seat_key, AuthContext, Authenticator, BootstrapPolicy, DpopVerifier,
         SeatClaims, SeatVerifier,
     },
-    engine::Advanced,
+    engine::{Advanced, Engine},
     limits::{AnomalyDetector, RateConfig, RateLimiter, Signal},
     run_events::{self, RunScopedEvent},
     store::{IdemKey, IdemOutcome, IdempotencyStore, Op},
-    token::RunClaims,
+    token::{CompactIssue, RunClaims},
     util::{ct_eq, is_valid_id, sha256},
     CoreError, CoreResult,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, CancelRunRequest, Decision, EraseSeatRequest, EraseSeatResponse,
-    EvaluateRequest, IssueContext, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
+    limits::{MAX_BODY_BYTES, MAX_WORKFLOW_DEPTH},
+    CancelRunRequest, ChildRunState, ChildState, ContinueRunOutcome, ContinueRunRequest,
+    ContinueRunResponse, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
+    IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest, RegisterDeviceRequest,
     RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
     StartRunRequest, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_REGISTER_DEVICE_PATH,
-    LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, LITE_CONTINUE_PATH,
+    LITE_REGISTER_DEVICE_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
 
 use crate::{
@@ -49,7 +51,7 @@ use crate::{
     packs::{LitePacks, PromptScope, WORKFLOW_DISABLED},
     retention::RETENTION,
     settings::{LiteSettings, DPOP_MAX_SKEW_MS, IDEMPOTENCY_TTL_MS, RETENTION_MS},
-    storage::SeatStorage,
+    storage::{RunHeadRow, SeatStorage},
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -73,6 +75,8 @@ pub struct SeatService<S: SeatStorage> {
     /// Requests refused only because the gateway is too old: these do not
     /// use the seat's own budget, up to this one.
     waiting_limiter: RateLimiter,
+    /// `POST /v1/workflows/continue` ([`RateConfig::CONTINUE`]).
+    continue_limiter: RateLimiter,
     anomaly: AnomalyDetector,
     admin_token_sha256: Option<[u8; 32]>,
     daily_run_starts: u32,
@@ -278,6 +282,7 @@ impl<S: SeatStorage> SeatService<S> {
             limiter: RateLimiter::new(settings.rate),
             test_seat_limiter: RateLimiter::new(RateConfig::TEST_SEAT),
             waiting_limiter: RateLimiter::new(settings.rate),
+            continue_limiter: RateLimiter::new(RateConfig::CONTINUE),
             anomaly: AnomalyDetector::new(settings.anomaly),
             admin_token_sha256: settings.admin_token_sha256,
             daily_run_starts: settings.daily_run_starts,
@@ -312,6 +317,7 @@ impl<S: SeatStorage> SeatService<S> {
             "/v1/devices/revoke" => self.revoke_device(req, now),
             ERASE_PATH => self.erase_seat(req, now),
             "/v1/workflows/start" | LITE_START_PATH => self.start_run(packs, req, now),
+            "/v1/workflows/continue" | LITE_CONTINUE_PATH => self.continue_run(packs, req, now),
             "/v1/workflows/next-step" => self.next_step(packs, req, now),
             "/v1/workflows/respond" => self.respond(packs, req, now),
             "/v1/workflows/cancel" => self.cancel_run(packs, req, now),
@@ -544,7 +550,231 @@ impl<S: SeatStorage> SeatService<S> {
             // A token from the Elsa backend cannot drive Lite.
             return Err(CoreError::InvalidRunToken);
         }
+        self.require_not_replaced(&claims)?;
         Ok(claims)
+    }
+
+    // -- going on after a lost answer ---------------------------------------
+
+    fn head(&self, run_id: &str) -> CoreResult<Option<RunHeadRow>> {
+        self.store.head_get(run_id).map_err(|_| STORAGE_UNAVAILABLE)
+    }
+
+    /// Refuses a token the run left behind when it went on under a new one.
+    fn require_not_replaced(&self, claims: &RunClaims) -> CoreResult<()> {
+        match self.head(&claims.run_id.to_string())? {
+            Some(h) if claims.issued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keeps what the run of this answer goes on with, and what each child it
+    /// starts does. `since` is set when it went on under this very token.
+    fn note_head(
+        &self,
+        engine: &Engine,
+        answer: &NextStepResponse,
+        since: Option<u64>,
+        now: u64,
+    ) -> CoreResult<()> {
+        let mut claims = engine.tokens().open_unchecked_expiry(&answer.run_token)?;
+        let ended = claims
+            .is_terminal()
+            .then(|| serde_json::to_string(&run_events::how_it_ended(&answer.decision)))
+            .transpose()
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        let mut token = answer.run_token.clone();
+        if ended.is_some() {
+            // Nothing of the request is kept of a run that is over.
+            claims.issue = CompactIssue::default();
+            claims.user_decisions.clear();
+            token = engine.tokens().seal(&claims)?;
+        }
+        self.put_head(&claims, token, ended, since, now)?;
+        if let Decision::SpawnSubWorkflows(s) = &answer.decision {
+            for c in &s.children {
+                let child = engine.tokens().open_unchecked_expiry(&c.child_run_token)?;
+                self.put_head(&child, c.child_run_token.clone(), None, since, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_head(
+        &self,
+        claims: &RunClaims,
+        token: String,
+        ended: Option<String>,
+        since: Option<u64>,
+        now: u64,
+    ) -> CoreResult<()> {
+        let put = |id: &str, row: &RunHeadRow| {
+            if self.store.head_put(id, row) {
+                Ok(())
+            } else {
+                Err(STORAGE_UNAVAILABLE)
+            }
+        };
+        let run_id = claims.run_id.to_string();
+        let before = self.head(&run_id)?;
+        let waits = ended.is_none() && claims.is_awaiting_human();
+        // The time that ended with a person's answer counts for nothing.
+        let answered = before.as_ref().is_some_and(|b| b.waits) && !waits;
+        let row = RunHeadRow {
+            token,
+            since_ms: since
+                .or(before.as_ref().map(|b| b.since_ms))
+                .unwrap_or_default(),
+            began_ms: match &before {
+                Some(b) if !answered => b.began_ms,
+                _ => now,
+            },
+            at_ms: now,
+            waits,
+            parent: claims.parent_run_id.map(|p| p.to_string()),
+            ended,
+        };
+        let mut above = row.parent.clone();
+        put(&run_id, &row)?;
+        // The runs above it are as alive as it is.
+        for _ in 0..MAX_WORKFLOW_DEPTH {
+            let Some(id) = above.take() else { break };
+            let Some(mut h) = self.head(&id)? else { break };
+            h.at_ms = now;
+            if answered {
+                h.began_ms = now;
+            }
+            put(&id, &h)?;
+            above = h.parent;
+        }
+        Ok(())
+    }
+
+    fn note_start(&self, engine: &Engine, run_token: &str, now: u64) -> CoreResult<()> {
+        let claims = engine.tokens().open_unchecked_expiry(run_token)?;
+        self.put_head(&claims, run_token.to_string(), None, None, now)
+    }
+
+    /// [`Self::note_head`] of an answer that is recorded: it is sent either
+    /// way. Should the write fail, `continue` finds the step behind and says
+    /// the run is unknown, never a step that was taken.
+    fn note_head_of(&self, packs: &LitePacks, answer: &NextStepResponse, now: u64) {
+        let _ = self.note_head(&packs.engine, answer, None, now);
+    }
+
+    /// Whether the run, or one it started, waits for a person.
+    fn waits_below(&self, engine: &Engine, row: &RunHeadRow, depth: u8) -> CoreResult<bool> {
+        if row.waits {
+            return Ok(true);
+        }
+        if depth == 0 || row.ended.is_some() {
+            return Ok(false);
+        }
+        let claims = engine.tokens().open_unchecked_expiry(&row.token)?;
+        for id in &claims.pending_children {
+            if let Some(h) = self.head(&id.to_string())? {
+                if self.waits_below(engine, &h, depth - 1)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The seat goes on with a run, root or child, after its computer lost
+    /// the last answer: where the run stands, under a new token. It does not
+    /// move, and no older token of it counts from here on.
+    fn continue_run(&self, packs: &LitePacks, req: &LiteRequest, now: u64) -> Res {
+        let ctx = self.authed(req, now)?;
+        let body: ContinueRunRequest = parse(&req.body)?;
+        let run_id = uuid::Uuid::parse_str(&body.run_id)
+            .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?
+            .to_string();
+        self.continue_limiter
+            .check(&ctx.seat_key(), now)
+            .map_err(|ms| CoreError::RateLimited { retry_after_ms: ms })?;
+        let head = self.head(&run_id)?.ok_or(CoreError::UnknownInstance)?;
+        let mut claims = packs.engine.open_for_seat(&ctx, &head.token)?;
+        if let Some(ended) = &head.ended {
+            let (ended, ended_code) =
+                serde_json::from_str(ended).map_err(|_| STORAGE_UNAVAILABLE)?;
+            return Ok(LiteResponse::json(
+                200,
+                &ContinueRunResponse {
+                    protocol_version: PROTOCOL_VERSION_V2.into(),
+                    run_id,
+                    outcome: ContinueRunOutcome::AlreadyEnded,
+                    next: None,
+                    ended,
+                    ended_code,
+                },
+            ));
+        }
+        tamma_brain_core::engine::require_current_run(&claims)?;
+        if self
+            .idem
+            .high_water(claims.run_id.as_bytes(), now)
+            .map_err(|_| STORAGE_UNAVAILABLE)?
+            .is_some_and(|h| h >= claims.step_seq)
+        {
+            return Err(CoreError::UnknownInstance);
+        }
+        require_pinned_prompts(packs, &claims)?;
+
+        let mut children = Vec::new();
+        let mut states = Vec::new();
+        // One millisecond is enough to tell the new tokens from every older.
+        let mut since = now
+            .max(head.since_ms.saturating_add(1))
+            .max(claims.issued_at_ms.saturating_add(1));
+        for id in &claims.pending_children {
+            let child_run_id = id.to_string();
+            let row = self.head(&child_run_id)?.filter(|h| h.ended.is_none());
+            let state = match row {
+                // Over, or deleted after nothing was heard of it.
+                None => ChildRunState::Ended,
+                Some(h) if self.waits_below(&packs.engine, &h, MAX_WORKFLOW_DEPTH)? => {
+                    ChildRunState::WaitingForPerson
+                }
+                Some(h) => {
+                    let child = packs.engine.open_for_seat(&ctx, &h.token)?;
+                    // One that waits for children of its own goes on by its
+                    // own id.
+                    if child.pending_children.is_empty() {
+                        since = since
+                            .max(h.since_ms.saturating_add(1))
+                            .max(child.issued_at_ms.saturating_add(1));
+                        children.push(child);
+                    }
+                    ChildRunState::Running
+                }
+            };
+            states.push(ChildState {
+                child_run_id,
+                state,
+                target: None,
+            });
+        }
+        for c in children.iter_mut().chain([&mut claims]) {
+            c.issued_at_ms = since;
+            c.device_id = ctx.device_id.clone();
+        }
+        let flow = run_events::FlowRef::of(&claims);
+        let stage = packs.engine.stage_id_of(&claims);
+        let next = packs.engine.stand(claims, children, states, now)?.response;
+        self.note_head(&packs.engine, &next, Some(since), now)?;
+        self.record(run_events::on_continue(&run_id, &flow, &stage, now), now);
+        Ok(LiteResponse::json(
+            200,
+            &ContinueRunResponse {
+                protocol_version: PROTOCOL_VERSION_V2.into(),
+                run_id,
+                outcome: ContinueRunOutcome::Continued,
+                next: Some(Box::new(next)),
+                ended: None,
+                ended_code: None,
+            },
+        ))
     }
 
     /// The children a step spawns pin what their parent pinned: they run on
@@ -650,6 +880,7 @@ impl<S: SeatStorage> SeatService<S> {
         self.limiter.forget(&key);
         self.test_seat_limiter.forget(&key);
         self.waiting_limiter.forget(&key);
+        self.continue_limiter.forget(&key);
         self.anomaly.forget(&key);
         Ok(LiteResponse::json(
             200,
@@ -753,6 +984,7 @@ impl<S: SeatStorage> SeatService<S> {
                 return Err(STORAGE_UNAVAILABLE);
             }
         }
+        self.note_start(&packs.engine, &resp.run_token, now)?;
         let out = encode(&resp)?;
         // Count the start before answering; an uncounted start is not sent.
         if !self.store.meta_put(
@@ -928,6 +1160,7 @@ impl<S: SeatStorage> SeatService<S> {
                 ))
             }
         }
+        self.note_head_of(packs, &advanced.response, now);
         self.record(
             run_events::on_advance(&run_id, &flow, &from, &body, &advanced, now),
             now,
@@ -963,6 +1196,7 @@ impl<S: SeatStorage> SeatService<S> {
             }
         };
         tamma_brain_core::engine::require_current_run(&claims)?;
+        self.require_not_replaced(&claims)?;
         let mut cid_conflict = false;
         let cid_key = match &body.client_request_id {
             Some(cid) => {
@@ -1079,6 +1313,7 @@ impl<S: SeatStorage> SeatService<S> {
         if let Some(k) = cid_key {
             let _ = self.idem.store(k, fp, shared, now);
         }
+        self.note_head_of(packs, &advanced.response, now);
         self.record(
             run_events::on_respond(&run_id, &flow, &from, wait_id, &body, &advanced, now),
             now,
@@ -1130,6 +1365,7 @@ impl<S: SeatStorage> SeatService<S> {
             IdemOutcome::Unavailable => return Err(STORAGE_UNAVAILABLE),
             IdemOutcome::Conflict => return Err(CoreError::Conflict("cancel request conflict")),
         }
+        self.note_head_of(packs, &advanced.response, now);
         self.record(
             run_events::on_cancel(&run_id, &flow, &from, &advanced, now),
             now,

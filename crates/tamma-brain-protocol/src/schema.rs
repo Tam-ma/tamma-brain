@@ -46,6 +46,11 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
             "cancel_open_run_response",
             schema_for!(v1::CancelOpenRunResponse),
         ),
+        ("continue_run_request", schema_for!(v1::ContinueRunRequest)),
+        (
+            "continue_run_response",
+            schema_for!(v1::ContinueRunResponse),
+        ),
         ("evaluate_request", schema_for!(v1::EvaluateRequest)),
         ("evaluate_response", schema_for!(v1::EvaluateResponse)),
         ("orc_decide_request", schema_for!(v1::OrcDecideRequest)),
@@ -157,6 +162,10 @@ fn v1_schemas_raw() -> Vec<(&'static str, RootSchema)> {
         (
             "internal_open_runs_response",
             schema_for!(v1::internal::InternalOpenRunsResponse),
+        ),
+        (
+            "internal_cell_continue_request",
+            schema_for!(v1::internal::InternalCellContinueRequest),
         ),
         (
             "internal_cell_cancel_request",

@@ -11,6 +11,7 @@
 //! | `<p>:hwm:{<hex scope>}` | string | per-run high-water step (`PX` TTL) |
 //! | `<p>:pos:{<hex scope>}` | string | a child run's position (`RunPosition`), no TTL: deleted when the run ends |
 //! | `<p>:dev:{<tenant>/<seat>}:active` | hash | `device_id → 32-byte public key` |
+//! | `<p>:head:{<hex scope>}` | string | `<since ms>|<newest sealed token>` of a run (`RunHead`), no TTL: deleted when the run ends |
 //! | `<p>:dev:{<tenant>/<seat>}:revoked` | set | revoked device-id tombstones (`PX` TTL once the seat is erased) |
 //! | `<p>:pin:{<pool>}:<tenant>` | string | tenant → pinned cell id |
 //! | `<p>:cell_cnt:{<pool>}` | hash | `cell_id → pinned tenant count` |
@@ -94,6 +95,12 @@ impl KeySpace {
     /// A run's position, kept with its high-water mark (same hash slot).
     pub fn pos(&self, scope: &[u8; 16]) -> String {
         format!("{}:pos:{{{}}}", self.prefix, hex::encode(scope))
+    }
+
+    /// A run's newest token and since when the older ones are refused
+    /// (`RunHead`), no TTL: deleted when the run ends.
+    pub fn head(&self, scope: &[u8; 16]) -> String {
+        format!("{}:head:{{{}}}", self.prefix, hex::encode(scope))
     }
 
     /// `(active, revoked)` keys of a seat; `None` for ids that fail

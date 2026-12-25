@@ -37,7 +37,9 @@ use tamma_brain_core::{
     stage_prompt::{method_text, PromptTexts},
     CoreError, CoreResult,
 };
-use tamma_brain_protocol::{LITE_FLOWS_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH};
+use tamma_brain_protocol::{
+    LITE_CONTINUE_PATH, LITE_FLOWS_PATH, LITE_START_PATH, LITE_WORKFLOW_CATALOG_PATH,
+};
 
 use crate::{http::LiteRequest, settings::LiteSettings, storage::SeatStorage};
 
@@ -80,11 +82,17 @@ pub enum Need {
 }
 
 impl Need {
-    /// What `req` needs. Its run token is only opened to find the version;
-    /// the seat service checks it as ever.
-    pub fn of(req: &LiteRequest, settings: &LiteSettings) -> Self {
+    /// What `req` needs. Its run token (of a run that goes on, the one kept in
+    /// `store`) is only opened to find the version; the seat service checks it
+    /// as ever.
+    pub fn of<S: SeatStorage + ?Sized>(
+        req: &LiteRequest,
+        settings: &LiteSettings,
+        store: &S,
+    ) -> Self {
         use tamma_brain_protocol::{
-            CancelRunRequest, EvaluateRequest, NextStepRequest, OrcDecideRequest, RespondRequest,
+            CancelRunRequest, ContinueRunRequest, EvaluateRequest, NextStepRequest,
+            OrcDecideRequest, RespondRequest,
         };
         // Exactly the parse the seat service makes of the same body, so
         // that both read the same run from it.
@@ -106,6 +114,11 @@ impl Need {
                 "/v1/orc/decide" => crate::seat::parse_body::<OrcDecideRequest>(body)
                     .ok()
                     .map(|b| b.run_token),
+                "/v1/workflows/continue" | LITE_CONTINUE_PATH => {
+                    let b = crate::seat::parse_body::<ContinueRunRequest>(body).ok()?;
+                    let id = uuid::Uuid::parse_str(&b.run_id).ok()?.to_string();
+                    store.head_get(&id).ok().flatten().map(|h| h.token)
+                }
                 _ => None,
             }
         };
@@ -116,7 +129,10 @@ impl Need {
             | LITE_WORKFLOW_CATALOG_PATH => Self::NewRun,
             // Read from the seat's storage alone.
             "/v1/workflows/events" => Self::Nothing,
-            p if p.starts_with("/v1/workflows/") || p == "/v1/orc/decide" => {
+            p if p.starts_with("/v1/workflows/")
+                || p == LITE_CONTINUE_PATH
+                || p == "/v1/orc/decide" =>
+            {
                 // Only a body the seat service will take: anything else is
                 // refused there, and picks no version here.
                 let claims = token(p).and_then(|t| {

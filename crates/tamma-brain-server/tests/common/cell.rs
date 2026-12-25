@@ -52,14 +52,15 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
-        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
-        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOpenRunsRequest, InternalCellOrcRequest, InternalCellRespondRequest,
-        InternalCellStartRequest, InternalChildSpawn, InternalCompleteBody,
-        InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse, InternalStep,
-        ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
-        PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
-        PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        InternalCellContinueRequest, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEraseSeatRequest, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOpenRunsRequest, InternalCellOrcRequest,
+        InternalCellRespondRequest, InternalCellStartRequest, InternalChildSpawn,
+        InternalCompleteBody, InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse,
+        InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID,
+        HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_CONTINUE, PATH_ERASE_SEAT, PATH_EVALUATE,
+        PATH_EVENTS, PATH_NEXT_STEP, PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
+        PATH_WORKFLOW_CATALOG,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -334,6 +335,7 @@ impl MockCell {
             .route(PATH_ACTIVE, post(active))
             .route(PATH_OPEN, post(open_runs))
             .route(PATH_CANCEL, post(cancel))
+            .route(PATH_CONTINUE, post(continue_run))
             .route(PATH_ERASE_SEAT, post(erase_seat))
             .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
@@ -2410,6 +2412,57 @@ async fn open_runs(
         more,
     })
     .into_response()
+}
+
+/// Where a run stands, as the bridge's `ContinueAsync`: nothing moves.
+async fn continue_run(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellContinueRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_CONTINUE, &tenant, &req) {
+        return fail;
+    }
+    let inner = database_of(&inner);
+    let id = req.elsa_instance_id;
+    let (inst, root) = {
+        let m = inner.instances.lock().expect("lock");
+        let inst = m.get(&id).cloned();
+        let of = inst.as_ref().map(|i| match &i.parent {
+            Some(p) => m.get(p).and_then(|p| p.root.clone()),
+            None => i.root.clone(),
+        });
+        (inst, of.flatten())
+    };
+    let theirs = root.is_some_and(|(_, t, seat, _)| {
+        t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id
+    });
+    let (Some(inst), true) = (inst, theirs) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
+    };
+    if inst.finished {
+        return match inst.outcome {
+            Some(ended) => ending(id, inst.bookmark, ended, false, None),
+            None => bridge_conflict("instance_finished"),
+        };
+    }
+    if inst.pending_wait.is_some() {
+        let wait = inst.last_wait.expect("the open question");
+        return respond(id, inst.bookmark, InternalCellDecision::AwaitHuman(wait));
+    }
+    if inst.stage == "fan" {
+        return if inst.each.is_some() {
+            each_answer(&inner, id, inst.bookmark)
+        } else {
+            subflow_answer(&inner, id, inst.bookmark)
+        };
+    }
+    let again = step(&inst.stage, "where it stands");
+    respond(id, inst.bookmark, InternalCellDecision::Execute(again))
 }
 
 async fn cancel(

@@ -25,8 +25,8 @@ Desktop ──► brain.tamma.dev ── router Worker (tamma-brain-router)
 
 One Durable Object per seat holds everything the seat needs between requests, in
 SQLite: devices and revocation tombstones, used DPoP proof ids, idempotent
-responses, per-run high-water marks, run events and the daily start count. The
-engine itself is stateless (state is in the sealed run token), so any number of
+responses, per-run high-water marks, run events, each run's newest token and the daily
+start count. The engine itself is stateless (state is in the sealed run token), so any number of
 Worker isolates, and any restart of the object, serve the seat the same way. The
 `state_in_storage` tests serve one seat from several independent instances over one
 storage and restart them mid-run.
@@ -45,7 +45,7 @@ devices. A revoke, seat or admin, of a device id Lite never saw leaves a tombsto
 (at most 256 per seat), so that device cannot enrol on Lite later.
 
 Device rows and revocation tombstones are kept for the life of the seat object; only
-proofs, cached answers, high-water marks and run events expire.
+proofs, cached answers, high-water marks, run events and kept tokens expire.
 
 **Retention.** The privacy policy promises that run data is deleted within 48 hours
 of the run's last activity, and never kept more than 7 days after the run starts.
@@ -58,6 +58,8 @@ goes quiet (or whose object is evicted) loses its data on time all the same
 | Runs and their events | 47 hours after the run's last event, or 7 days less an hour after its first (`RUN_DATA_RETENTION_MS`, `RUN_DATA_MAX_AGE_MS`), whichever is sooner |
 | Cached answers (idempotency) | 15 minutes after they were stored |
 | High-water marks (a 16-byte run scope and a step number; no run content) | 48 hours after their last write. They must outlive any run token (`run_ttl_ms` ≤ 48 h) |
+| A run's newest token (`run_heads`), sealed, for `/v1/lite/workflows/continue` | 47 hours after the last call of the run or of a run it started, or 7 days less an hour after its start. **Not while the run, or a run it started, waits for a person.** After the answer both times count again. Of a run that is over, the token is kept without the request |
+| The numbering of a run's events, and which stage prompts it uses | 48 hours, and 7 days less an hour. Not before the run's newest token |
 | Used proof ids | at their expiry (minutes), with any purge |
 
 After every request the object makes sure its alarm fires no later than the moment

@@ -19,10 +19,10 @@ use tamma_brain_core::{
         compact_issue, derive_step_id, finalize_directive, genesis_hash, require_current_client,
         validate_receipt, verify_child_proofs, Advanced, DirectiveParts, Engine,
     },
-    store::{bookmark_tag, IdempotencyStore},
+    store::{bookmark_tag, IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunPosition},
     token::{
-        CellCursor, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED, FLAG_ESCALATED,
-        FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
+        CellCursor, CompactIssue, PendingWait, RunClaims, FLAG_AWAITING_HUMAN, FLAG_COMPLETED,
+        FLAG_ESCALATED, FLAG_HALTED, FLAG_PROTOCOL_V2, FLAG_TERMINAL, MAX_PENDING_CHILDREN,
     },
     util::{ct_eq, is_hex_sha256, is_valid_id, sanitize_line, sanitize_text, sha256},
     CoreError, CoreResult,
@@ -33,14 +33,15 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalAwaitHuman, InternalCaller, InternalCatalogWorkflow,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
-        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
-        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOpenRunsRequest, InternalCellOrcRequest, InternalCellRespondRequest,
-        InternalCellStartRequest, InternalChildResult, InternalCompleteBody,
-        InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse, InternalStep,
-        ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
-        PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
-        PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        InternalCellContinueRequest, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEraseSeatRequest, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOpenRunsRequest, InternalCellOrcRequest,
+        InternalCellRespondRequest, InternalCellStartRequest, InternalChildResult,
+        InternalCompleteBody, InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse,
+        InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID,
+        HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_CONTINUE, PATH_ERASE_SEAT, PATH_EVALUATE,
+        PATH_EVENTS, PATH_NEXT_STEP, PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
+        PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -49,16 +50,16 @@ use tamma_brain_protocol::{
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
     AnsweredBy, Assumption, AwaitHumanDirective, CancelOpenRunOutcome, CancelOpenRunResponse,
-    CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
-    EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
-    NextStepRequest, NextStepResponse, OpenRun, OpenRunsAfter, OpenRunsResponse, OrcDecideRequest,
-    OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEnding, RunEventsRequest,
-    RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, SubWorkflowSpawn, UnreadableReason, WaitOption, WaitQuestion,
-    WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
-    CELL_ERROR_CLIENT_UPDATE_REQUIRED, MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS,
-    MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
-    WORKFLOW_UNAVAILABLE_REASON,
+    CellPool, ChildRunState, ChildState, ContinueRunOutcome, ContinueRunResponse, Decision,
+    DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall, Finding,
+    HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OpenRun, OpenRunsAfter,
+    OpenRunsResponse, OrcDecideRequest, OrcDecideResponse, RespondRequest, ResumeState, RunContext,
+    RunEnding, RunEventsRequest, RunEventsResponse, RunOutcome, RunSummary, SeatTier,
+    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, SubWorkflowSpawn,
+    UnreadableReason, WaitOption, WaitQuestion, WaitingFor, WorkflowCatalogEntry,
+    WorkflowCatalogResponse, WorkflowTier, CELL_ERROR_CLIENT_UPDATE_REQUIRED,
+    MAX_CATALOG_RESPONSE_BYTES, MAX_CATALOG_WORKFLOWS, MAX_FOR_EACH_TARGETS, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_UNAVAILABLE_REASON,
 };
 use tamma_brain_protocol::{
     client_declares, is_refusal_disputed, triage::DESKTOP_CODING_WORKFLOW_ID,
@@ -1688,6 +1689,20 @@ fn how_it_ended(d: &InternalCellDecision) -> (Option<RunEnding>, Option<String>)
     }
 }
 
+fn already_ended(
+    run_id: Uuid,
+    (ended, ended_code): (Option<RunEnding>, Option<String>),
+) -> ContinueRunResponse {
+    ContinueRunResponse {
+        protocol_version: PROTOCOL_VERSION_V2.into(),
+        run_id: run_id.to_string(),
+        outcome: ContinueRunOutcome::AlreadyEnded,
+        next: None,
+        ended,
+        ended_code,
+    }
+}
+
 /// The action keys a cell lists that a client can take.
 fn action_keys(keys: &[String]) -> Vec<String> {
     let known = keys.iter().filter(|k| is_valid_id(k));
@@ -2887,7 +2902,7 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
         next.flags &= !FLAG_AWAITING_HUMAN;
         let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt)?;
         let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
@@ -2897,6 +2912,8 @@ impl ElsaCellBackend {
             .positions
             .claim_terminal(&scope, body.clone())
             .map_err(|_| store_retry())?;
+        // Only a run that is not over can go on; the record says that anyway.
+        let _ = self.positions.head_drop(&scope);
         if won == body {
             Ok(Advanced {
                 stored: Some(won),
@@ -3425,7 +3442,7 @@ impl ElsaCellBackend {
                 pending_child_instances: Vec::new(),
                 pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
-                issued_at_ms: now_ms,
+                issued_at_ms: parent.issued_at_ms.max(now_ms),
                 expires_at_ms: 0,
                 issue: parent.issue.clone(),
                 pool: parent.pool,
@@ -3542,10 +3559,15 @@ impl ElsaCellBackend {
         let unavailable = || CoreError::StoreUnavailable {
             retry_after_ms: STORE_RETRY_MS,
         };
+        let scope = child.run_id.as_bytes();
         let mark = self
             .positions
-            .run_mark(child.run_id.as_bytes(), now_ms)
+            .run_mark(scope, now_ms)
             .map_err(|_| unavailable())?;
+        // Never older than the token the child itself went on with.
+        if let Some(h) = self.positions.head(scope).map_err(|_| unavailable())? {
+            child.issued_at_ms = child.issued_at_ms.max(h.since_ms);
+        }
         match (mark.high_water, mark.position) {
             (h, Some(p))
                 if p.bookmark == here
@@ -3871,7 +3893,7 @@ impl ElsaCellBackend {
         next.total_steps = claims.total_steps.saturating_add(1);
         next.step_seq = next_step_seq;
         next.clear_pending_children();
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
         self.apply(next, resp, now_ms)
     }
 
@@ -4060,7 +4082,7 @@ impl ElsaCellBackend {
         if !reemitted {
             next.step_seq = next_step_seq;
         }
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)
     }
@@ -4080,7 +4102,7 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
         next.flags &= !FLAG_AWAITING_HUMAN;
         next.clear_pending_children();
         self.apply(next, resp, now_ms)
@@ -4542,6 +4564,229 @@ impl ElsaCellBackend {
             });
         }
         Err(failed.or(refused).unwrap_or(CoreError::UnknownInstance))
+    }
+
+    /// Whether `claims` is of a token the run left behind when it went on
+    /// under a new one.
+    pub fn require_not_replaced(&self, claims: &RunClaims) -> CoreResult<()> {
+        let head = self.positions.head(claims.run_id.as_bytes());
+        match head.map_err(|_| store_retry())? {
+            Some(h) if claims.issued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
+            _ => Ok(()),
+        }
+    }
+
+    /// Notes what a client was given, so that the run, and each child of
+    /// this answer, can go on when the answer is lost. Before the answer is
+    /// recorded or sent.
+    pub fn note_heads(
+        &self,
+        run_token: &str,
+        children: &[SubWorkflowSpawn],
+        now_ms: u64,
+    ) -> CoreResult<()> {
+        let children = children.iter().map(|c| c.child_run_token.as_str());
+        for sealed in std::iter::once(run_token).chain(children) {
+            let claims = self.engine.tokens().open_unchecked_expiry(sealed)?;
+            if !claims.is_terminal() {
+                self.positions
+                    .head_note(
+                        claims.run_id.as_bytes(),
+                        &self.kept(claims.clone())?,
+                        now_ms,
+                    )
+                    .map_err(|_| store_retry())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `claims` sealed to be kept: without the request, which only a run on
+    /// Lite needs in its token.
+    fn kept(&self, mut claims: RunClaims) -> CoreResult<String> {
+        claims.issue = CompactIssue::default();
+        self.engine.tokens().seal(&claims)
+    }
+
+    /// The seat goes on with a run, root or child, under a new token: at the
+    /// step, question or children the cell says it is at. The run does not
+    /// move. From here on every older token of it is refused, and with it
+    /// those of the children in the answer.
+    pub async fn continue_run(
+        &self,
+        ctx: &AuthContext,
+        run_id: Uuid,
+        declared: &[String],
+        now_ms: u64,
+    ) -> CoreResult<ContinueRunResponse> {
+        let scope = *run_id.as_bytes();
+        if let Some(record) = self.positions.terminal(&scope).map_err(|_| store_retry())? {
+            let ended = stored_answer(record)?.response;
+            self.engine.open_for_seat(ctx, &ended.run_token)?;
+            return Ok(already_ended(
+                run_id,
+                tamma_brain_core::run_events::how_it_ended(&ended.decision),
+            ));
+        }
+        let head = self.positions.head(&scope).map_err(|_| store_retry())?;
+        let head = head.ok_or(CoreError::UnknownInstance)?;
+        let mut claims = self.engine.open_for_seat(ctx, &head.token)?;
+        tamma_brain_core::engine::require_current_run(&claims)?;
+        tamma_brain_core::engine::require_sealed_capabilities(&claims, declared)?;
+        let (cell, cursor) = self.pinned_cell(&claims)?;
+        let body = InternalCellContinueRequest {
+            run_id: run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: cursor.elsa_instance_id.clone(),
+        };
+        let resp: CoreResult<InternalCellDirectiveResponse> = self
+            .call(
+                &cell,
+                claims.pool,
+                PATH_CONTINUE,
+                &ctx.tenant_id,
+                &body,
+                now_ms,
+            )
+            .await;
+        let resp = match resp {
+            // A cell from before the call.
+            Err(CoreError::NotFound(_)) => return Err(unavailable()),
+            Err(CoreError::InstanceFinished) => return Ok(already_ended(run_id, (None, None))),
+            Err(CoreError::UnknownInstance) => {
+                // The cell deleted it.
+                let _ = self.positions.head_drop(&scope);
+                return Err(CoreError::UnknownInstance);
+            }
+            r => r?,
+        };
+        if is_ending(&resp.decision) {
+            return Ok(already_ended(run_id, how_it_ended(&resp.decision)));
+        }
+
+        // The step the run is at. Its position says, while the cell is at the
+        // bookmark that was recorded with it.
+        let here = bookmark_tag(&resp.bookmark_token);
+        let mark = self
+            .positions
+            .run_mark(&scope, now_ms)
+            .map_err(|_| store_retry())?;
+        let mut unrecorded = None;
+        match (mark.position, mark.high_water) {
+            (Some(p), _) => {
+                claims.step_seq = p.step_seq;
+                claims.prev_receipt_hash = p.prev_receipt_hash;
+                claims.total_steps = p.total_steps;
+                claims.run_started_ms = p.run_started_ms;
+                if p.bookmark != here {
+                    unrecorded = Some(p.step_seq);
+                }
+            }
+            (None, None) => {
+                if bookmark_tag(&cursor.bookmark_token) != here {
+                    unrecorded = Some(claims.step_seq);
+                }
+            }
+            (None, Some(_)) => return Err(store_retry()),
+        }
+        if unrecorded.is_some() {
+            // The cell took the answer to that step and this gateway never
+            // recorded it (it stopped in between), so nobody has a token for
+            // where the run is. The step is claimed below, as its answer
+            // would have, and its receipt can no longer be sent.
+            claims.prev_receipt_hash =
+                sha256(&[&claims.prev_receipt_hash, b"\0continued\0", &here]);
+            claims.total_steps = claims.total_steps.saturating_add(1);
+            claims.step_seq = claims
+                .step_seq
+                .checked_add(1)
+                .ok_or(CoreError::Conflict("step sequence limit reached"))?;
+            claims.clear_pending_children();
+        }
+        claims.device_id = ctx.device_id.clone();
+        claims.flags &= !FLAG_AWAITING_HUMAN;
+        let workflow_id = claims.workflow_id.clone();
+        // One millisecond is enough to tell the new token from every older,
+        // the children's too: one of them may have gone on by its own id.
+        let mut since_ms = now_ms
+            .max(head.since_ms.saturating_add(1))
+            .max(claims.issued_at_ms.saturating_add(1));
+        claims.issued_at_ms = since_ms;
+        let mut next = self.apply(claims.clone(), resp.clone(), now_ms)?.response;
+        if let Decision::SpawnSubWorkflows(s) = &next.decision {
+            let mut newest = 0;
+            for c in &s.children {
+                let id = Uuid::parse_str(&c.child_run_id)
+                    .map_err(|e| CoreError::Internal(format!("child run id: {e}")))?;
+                let head = self.positions.head(id.as_bytes());
+                newest = newest.max(head.map_err(|_| store_retry())?.map_or(0, |h| h.since_ms));
+            }
+            if newest >= since_ms {
+                since_ms = newest.saturating_add(1);
+                claims.issued_at_ms = since_ms;
+                next = self.apply(claims, resp, now_ms)?.response;
+            }
+        }
+        crate::routes::refuse_lacking(&next, &workflow_id, declared)?;
+
+        let now_at = self
+            .engine
+            .tokens()
+            .open_unchecked_expiry(&next.run_token)?;
+        if let Some(step_seq) = unrecorded {
+            let position = RunPosition {
+                answered: step_seq,
+                step_seq: now_at.step_seq,
+                prev_receipt_hash: now_at.prev_receipt_hash,
+                total_steps: now_at.total_steps,
+                run_started_ms: now_at.run_started_ms,
+                bookmark: here,
+            };
+            let key = IdemKey {
+                scope,
+                step_seq,
+                op: Op::Respond,
+            };
+            // No client sends this fingerprint, so no answer is replayed.
+            let fingerprint = sha256(&[b"continued\0", &here]);
+            let write = PositionWrite::Set(&position);
+            match self
+                .positions
+                .store_at(key, fingerprint, Arc::from(&b"{}"[..]), write, now_ms)
+            {
+                IdemOutcome::Miss => {}
+                // The answer landed after all, or another call was first.
+                _ => return Err(store_retry()),
+            }
+        }
+        let renew = |claims: RunClaims| {
+            let scope = *claims.run_id.as_bytes();
+            let token = self.kept(claims)?;
+            match self.positions.head_renew(&scope, &token, since_ms, now_ms) {
+                Ok(true) => Ok(()),
+                // Another computer asked at the same moment and has the run.
+                Ok(false) => Err(CoreError::TokenReplaced),
+                Err(_) => Err(store_retry()),
+            }
+        };
+        renew(now_at)?;
+        if let Decision::SpawnSubWorkflows(s) = &next.decision {
+            for child in &s.children {
+                renew(
+                    self.engine
+                        .tokens()
+                        .open_unchecked_expiry(&child.child_run_token)?,
+                )?;
+            }
+        }
+        Ok(ContinueRunResponse {
+            protocol_version: PROTOCOL_VERSION_V2.into(),
+            run_id: run_id.to_string(),
+            outcome: ContinueRunOutcome::Continued,
+            next: Some(Box::new(next)),
+            ended: None,
+            ended_code: None,
+        })
     }
 
     pub async fn cancel(

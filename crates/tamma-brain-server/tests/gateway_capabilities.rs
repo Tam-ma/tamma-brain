@@ -33,7 +33,7 @@ fn listed(r: &Resp, what: &str) {
         .collect();
     assert_eq!(
         all,
-        ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person"],
+        ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"],
         "{what}: {}",
         r.status
     );

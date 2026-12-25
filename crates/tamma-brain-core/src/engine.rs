@@ -16,10 +16,10 @@ use tamma_brain_protocol::{
         labels_for_decision, TriageClarity, LITE_TRIAGE_WORKFLOW_ID,
     },
     ActionOutcome, AnsweredBy, AutonomyLevel, AwaitHumanDirective, BudgetHint, ChildOutcome,
-    Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse, Finding,
-    GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier, NextStepRequest,
-    NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection, ReceiptStatus,
-    RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
+    ChildState, Decision, EscalationDirective, EvaluateKind, EvaluateRequest, EvaluateResponse,
+    Finding, GateVerdict, HaltCode, HaltReason, HumanWaitKind, IssueContext, ModelTier,
+    NextStepRequest, NextStepResponse, OrcDecideRequest, OrcDecideResponse, ProviderSelection,
+    ReceiptStatus, RespondRequest, ReviewApproval, Role, RunOutcome, RunSummary, SpawnSubWorkflows,
     StartRunRequest, StartRunResponse, StepDirective, StepReceipt, SubWorkflowSpawn, WaitOption,
     PROTOCOL_VERSION, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
 };
@@ -1056,6 +1056,20 @@ impl Engine {
         Ok(c)
     }
 
+    /// The token of a run's head, for its seat on any of its computers.
+    /// Another tenant, seat or pool gets what a run that does not exist gets.
+    pub fn open_for_seat(&self, auth: &AuthContext, sealed: &str) -> CoreResult<RunClaims> {
+        let c = self.tokens.open_unchecked_expiry(sealed)?;
+        let owns = c.pool == auth.pool
+            && (ct_eq(c.tenant_id.as_bytes(), auth.tenant_id.as_bytes())
+                & ct_eq(c.seat_id.as_bytes(), auth.seat_id.as_bytes()));
+        if owns {
+            Ok(c)
+        } else {
+            Err(CoreError::UnknownInstance)
+        }
+    }
+
     fn check_binding(auth: &AuthContext, c: &RunClaims) -> CoreResult<()> {
         // Pin-on-start: the sealed pool is authentic, so a mismatch is a
         // cross-surface resume attempt and is refused before anything else.
@@ -1121,7 +1135,7 @@ impl Engine {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.pending_children.clear();
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
 
         let outcome = if stage.kind == StageKind::Fanout {
             self.fan_in(&claims, stage, &req.receipt, now_ms)?
@@ -1254,7 +1268,7 @@ impl Engine {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
 
         // Case 1: answering the active human wait.
         if let Some(pw) = claims
@@ -1425,7 +1439,7 @@ impl Engine {
         next.total_steps = claims.total_steps.saturating_add(1);
         next.pending_children.clear();
         next.pending_wait = None;
-        next.issued_at_ms = now_ms;
+        next.issued_at_ms = next.issued_at_ms.max(now_ms);
         let code = if next.is_v2() {
             HaltCode::Cancelled
         } else {
@@ -1438,6 +1452,89 @@ impl Engine {
             "The request was cancelled by the user.",
             now_ms,
         )
+    }
+
+    /// Where a run stands, given again: its open wait, its step, or the child
+    /// runs it waits for. Nothing is advanced: the same `step_seq`, `step_id`
+    /// and counts, with a new step expiry. As after a resume, a step's brief
+    /// has no part from the receipt before it.
+    ///
+    /// `children` are the claims of the pending children that are at a step,
+    /// and `states` how each unfinished or ended child stands.
+    pub fn stand(
+        &self,
+        claims: RunClaims,
+        children: Vec<RunClaims>,
+        states: Vec<ChildState>,
+        now_ms: u64,
+    ) -> CoreResult<Advanced> {
+        let (pack, wf) = self.registry.resolve_pinned(
+            &claims.pack_version,
+            &claims.workflow_id,
+            &claims.workflow_version,
+        )?;
+        if let Some(pw) = claims
+            .pending_wait
+            .clone()
+            .filter(|_| claims.is_awaiting_human())
+        {
+            return self.reshow_wait(&claims, &wf, &pw);
+        }
+        if claims.pending_children.is_empty() {
+            return self.execute(&pack, &wf, claims, None, None, now_ms);
+        }
+        let stage = wf
+            .stages
+            .get(claims.stage_idx as usize)
+            .ok_or(CoreError::InvalidRunToken)?;
+        let mut spawned = Vec::with_capacity(children.len());
+        for mut child in children {
+            let at = claims
+                .pending_children
+                .iter()
+                .position(|id| *id == child.run_id);
+            let sp = at.and_then(|i| stage.spawn.get(i));
+            let sp = sp.ok_or(CoreError::InvalidRunToken)?;
+            // Children are pinned to the parent's pack version.
+            let child_wf = pack
+                .workflows
+                .get(&child.workflow_id)
+                .ok_or(CoreError::InvalidRunToken)?;
+            child.expires_at_ms = step_expiry(child_wf, now_ms);
+            let directive = self.compile_directive(&pack, child_wf, &child, None, None, now_ms)?;
+            spawned.push(SubWorkflowSpawn {
+                child_run_id: child.run_id.to_string(),
+                child_run_token: self.tokens.seal(&child)?,
+                workflow_id: child.workflow_id.clone(),
+                role: sp.role,
+                depth: child.depth,
+                directive,
+                inputs: None,
+                reads_stages: None,
+                target: None,
+            });
+        }
+        Ok(Advanced {
+            response: NextStepResponse {
+                accepted_open_findings: None,
+                run_context: None,
+                protocol_version: claims.protocol_version().into(),
+                run_token: self.tokens.seal(&claims)?,
+                decision: Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+                    step_seq: claims.step_seq,
+                    stage_id: stage.stage_id.clone(),
+                    await_all: stage.await_all,
+                    children: spawned,
+                    child_states: Some(states),
+                    for_each: None,
+                    output: None,
+                    count_targets: None,
+                }),
+            },
+            next_stage_id: Some(stage.stage_id.clone()),
+            watermark_ids: Vec::new(),
+            stored: None,
+        })
     }
 
     /// Re-issue the current stage (execute, or re-spawn for a fan-out).

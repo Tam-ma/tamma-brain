@@ -141,6 +141,19 @@ pub struct RunMark {
     pub position: Option<RunPosition>,
 }
 
+/// What a run needs to go on after its client lost the last answer
+/// (`POST /v1/workflows/continue`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHead {
+    /// The newest token noted for the run, sealed. On the full gateway it
+    /// may be behind the run by a step (the run's position is exact) and
+    /// holds nothing of the request.
+    pub token: String,
+    /// The run went on with a new token at this time: every token issued
+    /// before it is refused. `0` when it never did.
+    pub since_ms: u64,
+}
+
 /// The store could not answer (Redis down or slow): retry later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreUnavailable;
@@ -179,6 +192,25 @@ pub trait IdempotencyStore: Send + Sync {
     /// Deletes the positions of runs that have ended (a cancelled parent's
     /// children). Their terminal records stay.
     fn clear_positions(&self, scopes: &[[u8; 16]]) -> Result<(), StoreUnavailable>;
+    /// The run's [`RunHead`]; `None` for a run that is over or was never
+    /// noted.
+    fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable>;
+    /// Notes a token the run got. [`RunHead::since_ms`] stays.
+    fn head_note(&self, scope: &[u8; 16], token: &str, now_ms: u64)
+        -> Result<(), StoreUnavailable>;
+    /// The run goes on with `token`, issued at `since_ms`, and with no token
+    /// issued before that. `false`, and nothing written, when it already went
+    /// on at that time or later: of two computers that ask at once, one gets
+    /// the run.
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, StoreUnavailable>;
+    /// The run is over.
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable>;
     fn purge_expired(&self, now_ms: u64) -> usize;
     /// The run's terminal record (its ending and the proof as sealed, as
     /// the answer that carried it), once one was claimed. It has no TTL.
@@ -212,6 +244,7 @@ struct RunEntry {
     position: Option<RunPosition>,
     /// The run's terminal record, once claimed (no TTL).
     terminal: Option<Arc<[u8]>>,
+    head: Option<RunHead>,
 }
 
 pub struct InMemoryIdempotencyStore {
@@ -404,6 +437,50 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         Ok(())
     }
 
+    fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        Ok(self.runs.get(scope).and_then(|r| r.head.clone()))
+    }
+
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        _now_ms: u64,
+    ) -> Result<(), StoreUnavailable> {
+        let mut run = self.runs.entry(*scope).or_default();
+        let since_ms = run.head.as_ref().map_or(0, |h| h.since_ms);
+        run.head = Some(RunHead {
+            token: token.to_string(),
+            since_ms,
+        });
+        Ok(())
+    }
+
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+        _now_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        let mut run = self.runs.entry(*scope).or_default();
+        if run.head.as_ref().is_some_and(|h| h.since_ms >= since_ms) {
+            return Ok(false);
+        }
+        run.head = Some(RunHead {
+            token: token.to_string(),
+            since_ms,
+        });
+        Ok(true)
+    }
+
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        if let Some(mut r) = self.runs.get_mut(scope) {
+            r.head = None;
+        }
+        Ok(())
+    }
+
     fn purge_expired(&self, now_ms: u64) -> usize {
         let before = self.entries.len();
         let ttl = self.ttl_ms;
@@ -417,7 +494,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             if r.hwm.is_some_and(|h| now_ms.saturating_sub(h.1) >= hwm_ttl) {
                 r.hwm = None;
             }
-            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some()
+            r.hwm.is_some() || r.position.is_some() || r.terminal.is_some() || r.head.is_some()
         });
         before - self.entries.len()
     }
@@ -459,6 +536,7 @@ pub enum AuditKind {
     RunHalted,
     RunAwaitingHuman,
     RunResumed,
+    RunContinued,
     EventsQueried,
     Evaluated,
     OrcDecided,

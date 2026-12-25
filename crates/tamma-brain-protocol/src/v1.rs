@@ -43,6 +43,8 @@ pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
 /// seat with Tamma AI enabled (free and above); later calls of the run go to
 /// Lite by its run token. Same body and answer as `/v1/workflows/start`.
 pub const LITE_START_PATH: &str = "/v1/lite/workflows/start";
+/// `POST`: as `/v1/workflows/continue`, for a run on Lite.
+pub const LITE_CONTINUE_PATH: &str = "/v1/lite/workflows/continue";
 /// `GET`: the workflows this client may start on Tamma AI Lite
 /// ([`WorkflowCatalogResponse`]). Authenticated as [`LITE_START_PATH`] (seat
 /// bearer, Tamma AI, a DPoP proof bound to `GET` and this path) and negotiated
@@ -142,6 +144,10 @@ pub const GATEWAY_CAPABILITY_OPEN_RUNS: &str = "open_runs";
 /// [`RespondRequest::step_waits_for_person`]: a gateway before it refuses
 /// the field.
 pub const GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON: &str = "step_waits_for_person";
+/// `POST /v1/workflows/continue`: go on with a run whose last answer was
+/// lost. Lite does not send the header; it has the call at
+/// [`LITE_CONTINUE_PATH`] and answers `404` before it did.
+pub const GATEWAY_CAPABILITY_CONTINUE_RUN: &str = "continue_run";
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
 /// and only for what this gateway does take.
@@ -150,6 +156,7 @@ pub const GATEWAY_CAPABILITIES: &[&str] = &[
     GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY,
     GATEWAY_CAPABILITY_OPEN_RUNS,
     GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON,
+    GATEWAY_CAPABILITY_CONTINUE_RUN,
 ];
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).
@@ -3725,6 +3732,42 @@ pub struct CancelOpenRunResponse {
     pub open_actions: Vec<String>,
 }
 
+/// `POST /v1/workflows/continue`: the seat goes on with a run, root or
+/// child, after its computer lost the last answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueRunRequest {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinueRunOutcome {
+    /// [`ContinueRunResponse::next`] is where the run stands.
+    Continued,
+    /// The run is over. No token.
+    AlreadyEnded,
+}
+
+/// Where a run stands. The run did not move: what `next` asks for may have
+/// been done before the answer was lost, so the client checks that before it
+/// does a step again that changes something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContinueRunResponse {
+    pub protocol_version: String,
+    pub run_id: String,
+    pub outcome: ContinueRunOutcome,
+    /// With `continued`: the run's current step, question or child runs, and
+    /// the only token (and child tokens) that still count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<NextStepResponse>>,
+    /// With `already_ended`: as in [`CancelOpenRunResponse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<RunEnding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_code: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SpawnSubWorkflows {
     /// Parent step sequence to report fan-in against.
@@ -4307,6 +4350,9 @@ pub mod internal {
     /// Every unfinished root run of the caller ([`InternalCellOpenRunsRequest`]
     /// → [`InternalOpenRunsResponse`]). Older cells answer `404`.
     pub const PATH_OPEN: &str = "/internal/brain/v1/workflows/open";
+    /// Where a run stands ([`InternalCellContinueRequest`] →
+    /// [`InternalCellDirectiveResponse`]). Older cells answer `404`.
+    pub const PATH_CONTINUE: &str = "/internal/brain/v1/workflows/continue";
     pub const PATH_CANCEL: &str = "/internal/brain/v1/workflows/cancel";
     pub const PATH_ERASE_SEAT: &str = "/internal/brain/v1/seats/erase";
     /// The workflows a start from this caller could pin
@@ -4875,6 +4921,13 @@ pub mod internal {
         /// runs by `run_id`; a cell without [`PATH_OPEN`] refuses that.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub elsa_instance_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub struct InternalCellContinueRequest {
+        pub run_id: String,
+        pub caller: InternalCaller,
+        pub elsa_instance_id: String,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

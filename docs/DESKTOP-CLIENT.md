@@ -30,7 +30,7 @@ older than the client: during a rollout, or after a rollback. So **a new field t
 may send has a name in this response header**:
 
 ```
-x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person
+x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run
 ```
 
 - **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
@@ -56,6 +56,7 @@ x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_run
 | `requirements_settled_by` | `settled_by` on `requirements` of an `ask` receipt (see "Requirements runs") |
 | `step_waits_for_person` | `step_waits_for_person` on a resume (see "A step that waits for the person") |
 | `open_runs` | the calls `/v1/workflows/open` and `/v1/workflows/open/cancel` (see "Every open run") |
+| `continue_run` | the call `/v1/workflows/continue` (see "Going on after a lost answer") |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
@@ -175,6 +176,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/open` | `{after?: {waiting_since_ms, run_id}}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, wait_kind?, reason_code?, action_key?, wait_id?, waiting_since_ms, started_at_ms, run_context?}], more, incomplete?: true}`. Full Brain only. |
 | `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended, ended?: complete\|not_delivered\|escalate\|halt, ended_code?, done_actions?, open_actions?}`. Full Brain only. |
+| `/v1/workflows/continue` (Lite: `/v1/lite/workflows/continue`) | `{run_id}` → `{protocol_version, run_id, outcome: continued\|already_ended, next?: {protocol_version, run_token, decision}, ended?, ended_code?}` |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
 `decision` is `{kind, body}`, where `kind` is one of:
@@ -436,6 +438,42 @@ Full Brain only (Desktop pool).
   asked. The work on the computer is untouched. The child runs closed with it have it too. A
   window or timer that ran out has no `reason_code`, and nor has this ending on a cell from
   before it.
+- **Going on after a lost answer.** The computer stopped, or its file was lost, before it kept the
+  answer to its last call. `POST /v1/workflows/continue {run_id}` says where the run stands, with a
+  new token. The run does not move.
+  - **The step in the answer may already have been done.** The gateway knows only that no receipt
+    came. So before you do a push, a pull request or a merge again, look whether it is there
+    already (the branch on the remote, an open pull request, a merged one). If it is, send the
+    receipt for it instead of doing it twice. The same goes for a commit.
+  - `continued`: `next` is what the lost answer was: a step, the open question, or the parts the
+    run waits for. Use its `run_token`, and the child tokens in it, from now on. `step_seq`,
+    `step_id`, `wait_id` and the questions are those from before.
+  - `already_ended`: the run is over, and there is no token. `ended` and `ended_code` are those of
+    `/v1/workflows/open/cancel`.
+  - **Every older token stops at once**, on every computer. A call with one gets `409`, `code: "conflict"`,
+    `reason: "token_replaced"`: another computer, or this one before a restart, has the run now.
+    Stop working on it, say so, and don't retry or call `continue` on your own. Only the person can
+    take it back.
+  - `404`: no such run for this account. It is the same for another account's run, for one on the
+    other engine, and for a run that has not moved since before the gateway had this call. If you
+    still have a token, use that.
+  - Parts: ask for the parent first. `next` has the parts that are at a step, with new tokens, and
+    `child_states` for the others. One that waits for a person, or for parts of its own, goes on by
+    its own `run_id`, and keeps its older token until then. Take `child_run_id` from there.
+  - A part that ended while its last answer was lost gives no token either. Its parent cannot take
+    its result in without the completion proof, so for now that parent can only be cancelled.
+    A part's older token, if you have one, still gets the ending and the proof from
+    `/v1/workflows/cancel` on the full Brain.
+  - Only at a start of the app or when the person asks. Twenty at once per account, then one every
+    ten seconds (`429` with `retry_after_ms`). `503`: nothing was replaced, or the new answer was
+    not kept; ask again after `retry_after_ms`.
+  - On the full Brain only while the gateway lists `continue_run`. On Lite the path is
+    `/v1/lite/workflows/continue`, and a Lite from before it answers `404`. A step's brief can lack
+    what the receipt before it added, as after a resume.
+  - A run on Lite at a step can go on for 47 hours after its last call. At a question it is kept until
+    the answer, and so are the runs above it. A token older than 48 hours is refused there (`401`),
+    also at a question: use this call to get a new one.
+  - Each use is an event of the run (`run.continued`).
 - **Every open run.** A run at a question is kept until the person answers or cancels it, also
   when the computer with its token is gone. So the person must be able to see and end each one.
   Use both calls only while the gateway lists `open_runs`; any registered computer of the seat

@@ -15,6 +15,10 @@ pub type CoreResult<T> = Result<T, CoreError>;
 /// the gateway did not know (docs/DESKTOP-CLIENT.md).
 pub const DIFFERENT_RECEIPT: &str = "a different receipt was already submitted for this step";
 
+/// [`CoreError::TokenReplaced`]'s `reason`, and its message after
+/// `conflict: `. Contract with clients.
+pub const TOKEN_REPLACED: &str = "token_replaced";
+
 /// The conflict of a resume at a wait that is open.
 pub const AWAITING_HUMAN: &str = "run is awaiting human response; supply wait_id and choice";
 
@@ -76,6 +80,11 @@ pub enum CoreError {
     /// rollback) and leaves it as it is.
     #[error("conflict: {CELL_CONFLICT_NEEDS_NEWER_CELL}")]
     NeedsNewerCell,
+    /// The run went on under a new token (`POST /v1/workflows/continue`), so
+    /// this one is refused for good. Under `code: "conflict"`, which every
+    /// client reads, and not counted against the seat.
+    #[error("conflict: {TOKEN_REPLACED}")]
+    TokenReplaced,
     #[error("the run has already finished")]
     InstanceFinished,
     #[error("not a root run")]
@@ -177,7 +186,9 @@ impl CoreError {
             CoreError::StaleStep => ErrorCode::StaleStep,
             CoreError::Conflict(_) => ErrorCode::Conflict,
             // The one place that gives these their public code.
-            CoreError::RunUnreadable { .. } | CoreError::NeedsNewerCell => ErrorCode::Conflict,
+            CoreError::RunUnreadable { .. }
+            | CoreError::NeedsNewerCell
+            | CoreError::TokenReplaced => ErrorCode::Conflict,
             CoreError::InstanceFinished => ErrorCode::InstanceFinished,
             CoreError::NotARoot => ErrorCode::NotARoot,
             CoreError::RateLimited { .. } => ErrorCode::RateLimited,
@@ -217,6 +228,7 @@ impl CoreError {
             | CoreError::Conflict(_)
             | CoreError::RunUnreadable { .. }
             | CoreError::NeedsNewerCell
+            | CoreError::TokenReplaced
             | CoreError::InstanceFinished
             | CoreError::NotARoot => 409,
             CoreError::UnsupportedInPool
@@ -263,6 +275,7 @@ impl CoreError {
             reason: match self {
                 CoreError::SubflowUnavailable { reason, .. } => reason.map(str::to_string),
                 CoreError::RunUnreadable { reason } => reason.map(|r| r.as_str().to_string()),
+                CoreError::TokenReplaced => Some(TOKEN_REPLACED.to_string()),
                 _ => None,
             },
         }

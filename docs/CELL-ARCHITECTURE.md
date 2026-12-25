@@ -109,6 +109,7 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 | `/internal/brain/v1/workflows/active` | `InternalCellActiveRequest` | `InternalActiveRunsResponse` |
 | `/internal/brain/v1/workflows/open` | `InternalCellOpenRunsRequest` | `InternalOpenRunsResponse` |
+| `/internal/brain/v1/workflows/continue` | `InternalCellContinueRequest` | `InternalCellDirectiveResponse`: where the run stands, unmoved. Older cells answer `404` |
 | `/internal/brain/v1/workflows/cancel` | `InternalCellCancelRequest` | `InternalCellDirectiveResponse` (decision must be terminal); without `elsa_instance_id`, the seat's root run of that `run_id` |
 | `/internal/brain/v1/workflows/catalog` | `InternalCellCatalogRequest` | `InternalCellCatalogResponse` |
 
@@ -254,6 +255,15 @@ never leave the gateway.
   leaves its position behind: about 120 bytes, no personal data. A child that advanced before
   this was deployed has no position, so a re-ask for it answers 503 until its next step is
   answered.
+* **A head per run**, to go on after a lost answer (`/v1/workflows/continue`): `<p>:head:{scope}`,
+  in the position's hash slot, with no TTL, holding `<since>|<token>`. The token is the newest one
+  the gateway gave for the run, without the request, and is noted before the answer is recorded or
+  sent. `since` is when the run last went on under a new token: every call with a token issued
+  before that is `409 token_replaced`, before any stored answer is looked up. A token's
+  `issued_at_ms` never goes down, so the order holds with several gateways whose clocks differ.
+  Where the run is comes from the cell and the position. When the cell is past the recorded
+  position, the gateway stopped between the two: the step is claimed first, so its receipt can no
+  longer be sent. The key is deleted when the run ends.
 * **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
   sealed once and kept: `<p>:term:{scope}`, in the position's hash slot, with no TTL (about a
   response's size; kept also when positions go, so a run can never end twice). It holds the
@@ -387,7 +397,8 @@ never leave the gateway.
   answer carrying that child's own spawn is lost past the replay window, it is not
   recovered through the parent; it fails closed, as a waiting child does. Recovering it
   needs the same cell change: the bookmark of each such child on the re-ask.
-* Lite runs no cell spawns, so it keeps no positions and no terminal records.
+* Lite runs no cell spawns, so it keeps no positions and no terminal records. It keeps each run's
+  newest token in the seat's storage (docs/LITE-CLOUDFLARE.md).
 
 Not supported: a `sub_flow` spawn as a flow's first decision, at start. The v1 start answer
 always carries a step, so it cannot hold a spawn; the gateway answers `502`.
@@ -1037,7 +1048,7 @@ checked after its signature and before its delivery id is used up.
   sends it only at a step whose `accepts_action_outcomes` names it; an older cell refuses the
   receipt. Lite has no commit stage and refuses it (`400`), recording nothing.
 * **Run/stage events (`POST /v1/workflows/events`):** Cells append structured events
-  (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`,
+  (`run.started`, `stage.changed`, `action.outcome`, `run.awaiting_human`, `run.resumed`, `run.continued`,
   `run.human_wait_expired`, `run.finished`) into Postgres-backed workflow state. The gateway
   enforces owning-seat and pool checks (`open_for_read`) before forwarding to the pinned cell.
 
