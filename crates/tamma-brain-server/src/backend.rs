@@ -4398,6 +4398,9 @@ impl ElsaCellBackend {
         runs.retain(|r| seen.insert(r.run_id.clone()));
         more |= runs.len() > L::MAX_OPEN_RUNS;
         runs.truncate(L::MAX_OPEN_RUNS);
+        // `after` is the last run of a page, so a page without one is the
+        // last: a client must not ask for the same page for ever.
+        more &= !runs.is_empty();
         Ok(OpenRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             runs,
@@ -4425,8 +4428,8 @@ impl ElsaCellBackend {
             return Err(unavailable());
         }
         // The first cell that can end the run answers. "Unknown" needs all of
-        // them. A cell may be too old for a run that the next one can end; if
-        // none can, its refusal says why.
+        // them. A cell may be too old for a run that the next one can end. If
+        // that one is down, trying again can help; if not, the refusal says why.
         let (mut refused, mut failed) = (None, None);
         for cell in &cells {
             let answer: CoreResult<InternalCellDirectiveResponse> = self
@@ -4451,7 +4454,7 @@ impl ElsaCellBackend {
                 }
                 // The run is there, and this cell leaves it.
                 Err(e) if matches!(e, CoreError::Conflict(_)) || left_for_another_cell(&e) => {
-                    refused = Some(e);
+                    refused.get_or_insert(e);
                     continue;
                 }
                 Err(e) => {
@@ -4465,7 +4468,7 @@ impl ElsaCellBackend {
                 outcome,
             });
         }
-        Err(refused.or(failed).unwrap_or(CoreError::UnknownInstance))
+        Err(failed.or(refused).unwrap_or(CoreError::UnknownInstance))
     }
 
     pub async fn cancel(

@@ -207,11 +207,16 @@ async fn a_cell_too_old_for_the_run_leaves_the_cancel_to_the_next_one() {
     let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(r.body["message"], "conflict: needs_newer_cell");
-    // The refusal says more than the other cell's failure.
+    // The first refusal is the one to tell, but not while the other cell is
+    // only down: then it is worth another try.
+    t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
+    t.desktop[1].fail_next_with_error(409, "bookmark_claimed");
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
+    assert_eq!(r.body["message"], "conflict: needs_newer_cell");
     t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
     t.desktop[1].fail_next_with(503);
     let r = c.post(CANCEL, json!({"run_id": id})).await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
     assert_eq!(ids(&open(&c).await), [id.as_str()]);
 
     t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
@@ -307,6 +312,7 @@ async fn every_run_is_on_one_page_the_longest_waiting_first() {
     for bad in [
         json!({"after": {"waiting_since_ms": 1, "run_id": "x"}}),
         json!({"after": {"waiting_since_ms": 1}}),
+        json!({"after": {"waiting_since_ms": u64::MAX, "run_id": all[0].run_id}}),
     ] {
         let r = c.post(OPEN, bad).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
@@ -337,4 +343,11 @@ async fn a_run_that_cannot_be_shown_makes_the_list_incomplete() {
     let list = open(&c).await;
     assert_eq!(list["incomplete"], true, "{list}");
     assert_eq!(ids(&list).len(), 2, "{list}");
+
+    // A page of nothing else has no last run to go on from.
+    home.also_open((0..101).map(|n| waiting(n, &format!("odd-{n:03}"))).collect());
+    let list = open(&c).await;
+    assert!(ids(&list).is_empty(), "{list}");
+    assert_eq!(list["incomplete"], true, "{list}");
+    assert_eq!(list["more"], false, "{list}");
 }

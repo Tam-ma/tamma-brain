@@ -409,6 +409,7 @@ Full Brain only (Desktop pool).
     the longest waiting first, at most 100. `more: true` says there are others: send
     `after: {waiting_since_ms, run_id}` with the values of the last run you got. A run that
     moves on between two pages can come again, so keep one per `run_id`.
+    Anything else in `after` is `400`.
     `waits_for_person` is also true when a run below it asks, and `waiting_since_ms` is when the
     oldest open question was asked (without a question: when the run last moved). There is no
     question text and no token. `wait_kind` (`question`, `plan_decision`, `action_approval` or
@@ -424,7 +425,7 @@ Full Brain only (Desktop pool).
   - `POST /v1/workflows/open/cancel {run_id}` ends the run and every run below it. Ask the
     person first, and never call it on your own. `cancelled` (also after an earlier cancel) and
     `already_ended` both mean that the run is over. `404`: no such run of this seat. `409`
-    `conflict: needs_newer_cell`: it cannot be cancelled now, so keep it in the list.
+    `conflict: needs_newer_cell`: it cannot be cancelled now, so keep it in the list. `503`: try again.
   - The answer carries no proof. A computer that has the run's token gets the ending with its
     proof on its next request, so with the token use `/v1/workflows/cancel`.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run

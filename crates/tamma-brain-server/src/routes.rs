@@ -1365,8 +1365,11 @@ async fn open_runs(
     WireJson(req): WireJson<OpenRunsRequest>,
 ) -> Result<Response, ApiError> {
     if let Some(after) = &req.after {
-        uuid::Uuid::parse_str(&after.run_id)
-            .map_err(|_| CoreError::BadRequest("invalid after".into()))?;
+        if uuid::Uuid::parse_str(&after.run_id).is_err()
+            || i64::try_from(after.waiting_since_ms).is_err()
+        {
+            return Err(CoreError::BadRequest("invalid after".into()).into());
+        }
     }
     let resp = st
         .backend
