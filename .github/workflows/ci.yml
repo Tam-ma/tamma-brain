@@ -242,20 +242,21 @@ jobs:
       fail-fast: false
       matrix:
         cell:
-          # The next cell: Tamma bf98df12 (engine 25 still: #898, loops that ask instead of
-          # ending or going round, and #901, a run that waits for a person is kept; with every
+          # The next cell: Tamma c9dc5e4a (engine 25 still: #900, a failed verification goes to
+          # the developer and a denied commit asks; #902, a seat lists and cancels its open runs;
+          # #903, a step waits for a person; #904, a run goes on after a lost answer; with every
           # engine before it, as below). The move is from the cells in production, below.
           # The Tamma pin is `ref` alone: run.sh and the test read the engine and every
           # feature from that commit's source (the name and this comment are labels).
           # Built here with the test store build arg, so run.sh signs a flow store
           # (flows and prompts) of its own per run.
-          - name: engine 25, bf98df12
-            ref: bf98df12b493211a82e3fe437d4501e81a611873
+          - name: engine 25, c9dc5e4a
+            ref: c9dc5e4a3c40d6edc0e7fff998dd8f7feed92bcf
             # S1 upgrade check: from the cells in production.
-            upgrade_from: cc645aa04196f7bb8e343ff1253e04238c34acfd
+            upgrade_from: bf98df12b493211a82e3fe437d4501e81a611873
             # Rollback check: back to those cells on these databases, then forward
             # again (real_cell_rollback, real_cell_disputes).
-            rollback_to: cc645aa04196f7bb8e343ff1253e04238c34acfd
+            rollback_to: bf98df12b493211a82e3fe437d4501e81a611873
             # Runs paused on the older cells go on after the upgrade
             # (real_cell_upgrade).
             upgrade_runs: "1"
@@ -299,19 +300,16 @@ jobs:
             gateway_red_tests_edited: "1"
             gateway_refusal_dispute: "1"
             gateway_refusal_flows: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-cc645aa on all
+          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-bf98df1 on all
           # four cells. Built here from the same commit, with the test store build arg
           # as above: production's image trusts production's flow store, this one the
-          # run's own. Tamma cc645aa0 (engine 25: #896, desktop-requirements without a
-          # limit on question rounds, untilAnswered, for a client that declares
-          # requirements_settled_by, and a number of its own for automatic changes,
-          # maxChangeRounds).
-          - name: live sha-cc645aa
-            ref: cc645aa04196f7bb8e343ff1253e04238c34acfd
-            # From the cells before (sha-314d8b4), and back to them: the image to go
-            # back to that does not have engine 25.
-            upgrade_from: 314d8b447a6da450bcc60770ff0710b01c5e3918
-            rollback_to: 314d8b447a6da450bcc60770ff0710b01c5e3918
+          # run's own. Tamma bf98df12 (engine 25: #898, loops that ask instead of ending
+          # or going round, and #901, a run that waits for a person is kept).
+          - name: live sha-bf98df1
+            ref: bf98df12b493211a82e3fe437d4501e81a611873
+            # From the cells before (sha-cc645aa), and back to them.
+            upgrade_from: cc645aa04196f7bb8e343ff1253e04238c34acfd
+            rollback_to: cc645aa04196f7bb8e343ff1253e04238c34acfd
             upgrade_runs: "1"
             stage_prompts: "1"
             file_pools: "1"

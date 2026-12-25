@@ -938,6 +938,11 @@ on running cells, with open runs of 1.1.0 (`real_way_back.rs`, `flows-back`).
 ask the person where a loop started again or went round, and a run that waits for a person is kept
 until the answer or a cancel, whatever flow it is of.
 
+**Tamma c9dc5e4a (still engine 25: #900, #902, #903, #904).** Runs of the built-in Desktop flows started
+on it ask the person about a denied commit and send a failed verification back to the developer. It
+also has the calls to list and cancel open runs, to report a step that waits for a person, and to go
+on after a lost answer; the gateway uses each from its own change on.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
