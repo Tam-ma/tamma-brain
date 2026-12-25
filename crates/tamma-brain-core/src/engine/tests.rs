@@ -1250,6 +1250,15 @@ fn v2_blocked_respond_resume_carries_guidance() {
         e.respond(claims, &both, NOW + 21),
         Err(CoreError::BadRequest(_))
     ));
+    // Lite closes no quiet run, so it takes no report about one.
+    let claims = e.open_bound(&auth(), &run.sealed, NOW + 22).expect("open");
+    let mut card = respond_req(&run, None, None);
+    card.resume_state = Some(ResumeState::Interrupted);
+    card.step_waits_for_person = Some(true);
+    assert!(matches!(
+        e.respond(claims, &card, NOW + 22),
+        Err(CoreError::BadRequest(m)) if m.contains("full Brain")
+    ));
 }
 
 #[test]

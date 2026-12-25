@@ -412,16 +412,23 @@ Full Brain only (Desktop pool).
     above it then wait too. Nothing else is sent: no text, and not what is asked.
   - While it waits, the run is never closed or deleted. When it is over, the 24 hours start again.
   - The answer is that of any resume: the same step, with a fresh token. Go on with the newest.
+    A step token is good for an hour. After a longer card without a `false` that arrived,
+    resume first, and send the receipt with the token from that answer.
+  - Send them one after the other, and repeat only the newest: a late `true` that arrives after
+    `false` marks the step again, until its receipt.
   - Both can be sent twice: the first `true` sets the time. The step's receipt ends the wait
     too, so a lost `false` does no harm. After a restart with the card still open, nothing has to be
     sent again. A report for a step that is over gets `409` and changes nothing.
+  - A cell from before it (after a rollback) ignores the field and answers `200`. `active` tells:
+    without `step_waits_since_ms` the wait is not kept, and the run ends after 24 hours.
   - `active` shows it as `step_waits_since_ms`, and `/v1/workflows/open` as `waits_for_person`
     without a `wait_kind`. It can be cancelled like any run.
   - With several cards in one step, send `true` at the first and `false` when none is open.
 - **A run closed without news.** Its ending is `halt` with `run_expired` and
   `reason_code: "no_news"`: the cell heard nothing from the computer for 24 hours, and no person was
-  asked. The work on the computer is untouched. Other endings with `run_expired` have no
-  `reason_code`, and so has this one on a cell from before it.
+  asked. The work on the computer is untouched. The child runs closed with it have it too. A
+  window or timer that ran out has no `reason_code`, and nor has this ending on a cell from
+  before it.
 - **Every open run.** A run at a question is kept until the person answers or cancels it, also
   when the computer with its token is gone. So the person must be able to see and end each one.
   Use both calls only while the gateway lists `open_runs`; any registered computer of the seat

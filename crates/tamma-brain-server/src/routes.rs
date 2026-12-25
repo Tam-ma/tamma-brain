@@ -1100,9 +1100,10 @@ async fn respond(
     tamma_brain_core::engine::require_sealed_capabilities(&claims, &declared)?;
     let workflow_id = claims.workflow_id.clone();
     let mut cid_conflict = false;
-    // A resume (only `resume_state`) is a read: it changes nothing, so it
-    // is never cached under its request id, and every resume is answered
-    // fresh from the cell and the kept positions.
+    // A resume (only `resume_state`) does not move the run on, and a
+    // `step_waits_for_person` with it can be repeated. So it is never cached
+    // under its request id, and every resume is answered fresh from the cell
+    // and the kept positions.
     let cid_idem = match req
         .client_request_id
         .as_ref()
