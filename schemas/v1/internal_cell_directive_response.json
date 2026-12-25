@@ -35,6 +35,13 @@
         "null"
       ]
     },
+    "done_actions": {
+      "description": "On a cancel by `run_id` alone: the actions that the receipts of the run and of those below it reported as done.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "elsa_instance_id": {
       "description": "Elsa workflow instance id (sealed into the run token; never shown to clients).",
       "type": "string"

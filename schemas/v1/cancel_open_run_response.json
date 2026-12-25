@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CancelOpenRunResponse",
-  "description": "Says only that the run is over. Its proof goes to who has its token.",
+  "description": "Says that the run is over and what it leaves. Its proof goes to who has its token.",
   "type": "object",
   "required": [
     "outcome",
@@ -9,6 +9,31 @@
     "run_id"
   ],
   "properties": {
+    "done_actions": {
+      "description": "The actions the run had reported as done: they stay done.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ended": {
+      "description": "With `already_ended`: how, when the cell can tell.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunEnding"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ended_code": {
+      "description": "The `reason_code` or the halt's `code` of that ending.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "open_actions": {
       "description": "As [`HaltReason::open_actions`].",
       "type": "array",
@@ -41,6 +66,26 @@
           "type": "string",
           "enum": [
             "already_ended"
+          ]
+        }
+      ]
+    },
+    "RunEnding": {
+      "description": "How a run ended that a cancel found over.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "complete",
+            "escalate",
+            "halt"
+          ]
+        },
+        {
+          "description": "Verified, and nothing was delivered.",
+          "type": "string",
+          "enum": [
+            "not_delivered"
           ]
         }
       ]

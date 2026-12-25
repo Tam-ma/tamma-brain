@@ -247,6 +247,61 @@ async fn a_run_that_ended_another_way_says_so() {
     let r = cancel().await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    assert_eq!(
+        (&r.body["ended"], &r.body["ended_code"]),
+        (&json!("halt"), &json!("run_expired"))
+    );
+    home.cancel_next_with(InternalCellDecision::Complete(None));
+    let r = cancel().await;
+    assert_eq!(r.body["ended"], "complete", "{}", r.body);
+    assert_eq!(r.body.get("ended_code"), None);
+    assert_eq!(r.body.get("done_actions"), None);
+    // What the run had done, however it ended.
+    let done = |decision: Value| {
+        json!({"elsa_instance_id": "i", "bookmark_token": "done:i", "workflow_version": "1",
+               "pack_version": "1", "decision": decision,
+               "done_actions": ["push", "merge_pull_request", "not an\nid"]})
+    };
+    for (decision, outcome, ended, code) in [
+        (
+            json!({"kind": "complete"}),
+            "already_ended",
+            json!("complete"),
+            Value::Null,
+        ),
+        (
+            json!({"kind": "not_delivered"}),
+            "already_ended",
+            json!("not_delivered"),
+            Value::Null,
+        ),
+        (
+            json!({"kind": "escalate", "body": {"stage_id": "s", "reason_code": "stage_failed", "message": "m"}}),
+            "already_ended",
+            json!("escalate"),
+            json!("stage_failed"),
+        ),
+        (
+            json!({"kind": "halt", "body": {"code": "cancelled", "message": "m"}}),
+            "cancelled",
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
+        first.fail_next_with_body(200, done(decision));
+        let r = cancel().await;
+        assert_eq!(r.body["outcome"], outcome, "{}", r.body);
+        assert_eq!(
+            (&r.body["ended"], &r.body["ended_code"]),
+            (&ended, &code),
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            r.body["done_actions"],
+            json!(["push", "merge_pull_request"])
+        );
+    }
     first.fail_next_with_error(409, "instance_finished");
     let r = cancel().await;
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);

@@ -943,6 +943,7 @@ fn directive(
         delivers_changes: None,
         ended_by_cell: None,
         accepted_open_findings: None,
+        done_actions: Vec::new(),
     }
 }
 
@@ -2470,6 +2471,7 @@ async fn cancel(
                     delivers_changes: None,
                     ended_by_cell: None,
                     accepted_open_findings: None,
+                    done_actions: Vec::new(),
                 })
                 .expect("json");
                 v["decision"]["body"] = body;

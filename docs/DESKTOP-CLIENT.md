@@ -174,7 +174,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, step_waits_since_ms?, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}], more}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
 | `/v1/workflows/open` | `{after?: {waiting_since_ms, run_id}}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, wait_kind?, reason_code?, action_key?, wait_id?, waiting_since_ms, started_at_ms, run_context?}], more, incomplete?: true}`. Full Brain only. |
-| `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended, open_actions?}`. Full Brain only. |
+| `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended, ended?: complete\|not_delivered\|escalate\|halt, ended_code?, done_actions?, open_actions?}`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
 `decision` is `{kind, body}`, where `kind` is one of:
@@ -342,6 +342,10 @@ Full Brain only (Desktop pool).
     requirements are then written from the answers, and nothing is marked as assumed for it.
   - `left_to_tamma`: the person left the open points to Tamma. Also when they answered some and
     left the rest: mark only the ones they left as assumed in the document.
+    While the gateway does not list `left_by_settings`, a client may also send it for points that
+    Tamma settled itself because the person's settings allow it (level and dial both at 100). The
+    document must then say "decided by Tamma because your settings allow it", and nothing may tell
+    the person that they left the point to Tamma.
   - Left out, or any value the gateway does not know: nothing is settled. An unknown value is no
     error. The run does not write on it: `ask` comes once more, with a new `step_seq` and no wait
     between. Send the open point there as a question. If there is none again, the person gets a
@@ -446,7 +450,9 @@ Full Brain only (Desktop pool).
     question text and no token. `wait_kind` (`question`, `plan_decision`, `action_approval` or
     `escalation`), `reason_code`, `action_key` and `wait_id` are those of that oldest question, each
     left out when there is none or the gateway does not know it. Match `wait_id` together with the
-    `run_id`: it is the id the wait had when it was sent, and is only unique within its own run or child run. Add names from your own data; `run_context` helps to find them.
+    `run_id`: it is the id the wait had when it was sent.
+    With `waiting_for: children` the question belongs to a run below, and two of those can have the
+    same id: then show every card that fits. Add names from your own data; `run_context` helps to find them.
     Show a run you have no name for too, with its workflow, stage and time. An empty `stage_id`
     means that the run is at nothing yet, or that the cell cannot read what it is at; it can
     still be cancelled.
@@ -458,6 +464,14 @@ Full Brain only (Desktop pool).
     person first, and never call it on your own. `cancelled` (also after an earlier cancel) and
     `already_ended` both mean that the run is over. `404`: no such run of this seat. `409`
     `conflict: needs_newer_cell`: it cannot be cancelled now, so keep it in the list. `503`: try again.
+  - **What a cancel finds.** With `already_ended`, `ended` says how: `complete` (it did what it was
+    for), `not_delivered` (checked, but nothing was delivered), `escalate` (it stopped at a problem; `ended_code` is its
+    `reason_code`) or `halt` (`ended_code` is `run_expired`, `wait_expired`, `step_budget_exhausted` or
+    `policy_violation`). Both are left out when the cell cannot tell; show a code you don't know as "ended". `done_actions` (`["push", "merge_pull_request"]`) names what the
+    run had reported as done, with either outcome. So a run whose merge just went through says so, also
+    when the cancel still came before its last stage: "merged; the rest was stopped". Whether
+    something was delivered is in `done_actions`, not in `ended`.
+  - A run that ended is kept for about two days. After that a cancel gets `404`.
   - **An answer and a cancel at the same moment.** The cell takes them one after the other. A
     cancel that comes first: the answer gets `200` with the ending (`halt`, `cancelled`), and
     nothing it allowed is handed out. An answer that comes first: the run moves on and the cancel ends it at

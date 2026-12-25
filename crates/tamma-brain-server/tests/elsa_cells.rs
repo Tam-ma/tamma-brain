@@ -17592,8 +17592,14 @@ async fn the_active_list_says_when_it_is_not_everything() {
         vec![parent]
     };
     for (what, body, listed, more) in [
-        ("an older cell", json!({"runs": runs(49)}), 49, false),
-        ("an older cell, full", json!({"runs": runs(50)}), 50, true),
+        ("an older cell", json!({"runs": runs(1)}), 1, true),
+        ("all", json!({"runs": runs(1), "more": false}), 1, false),
+        (
+            "too many",
+            json!({"runs": runs(51), "more": false}),
+            50,
+            true,
+        ),
         ("full", json!({"runs": runs(50), "more": false}), 50, false),
         ("cut", json!({"runs": runs(50), "more": true}), 50, true),
         (
@@ -17616,6 +17622,10 @@ async fn the_active_list_says_when_it_is_not_everything() {
         assert_eq!(runs.len(), listed, "{what}");
         assert_eq!(r.body["more"], more, "{what}");
     }
+    // A cell that cannot say what it has: never an empty list that is all.
+    t.desktop[0].fail_next_with_body(404, json!({}));
+    let r = owner.post("/v1/workflows/active", json!({})).await;
+    assert_eq!(r.body["more"], true, "{}", r.body);
 }
 
 /// Tamma #888: a run or child whose stored step or wait the cell cannot

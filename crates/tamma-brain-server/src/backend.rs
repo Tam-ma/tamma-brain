@@ -52,7 +52,7 @@ use tamma_brain_protocol::{
     CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
     EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
     NextStepRequest, NextStepResponse, OpenRun, OpenRunsAfter, OpenRunsResponse, OrcDecideRequest,
-    OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
+    OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEnding, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, UnreadableReason, WaitOption, WaitQuestion,
     WaitingFor, WorkflowCatalogEntry, WorkflowCatalogResponse, WorkflowTier,
@@ -1448,8 +1448,8 @@ fn decode_active_runs(
         return Err(upstream("cell response did not match contract"));
     }
     let wire: ActiveRunsWire = decode_body(cell, PATH_ACTIVE, status, buf)?;
-    // A cell from before `more` stops at the bound and does not say so.
-    drops.more |= wire.more.unwrap_or(wire.runs.len() >= L::MAX_ACTIVE_RUNS);
+    // A cell from before `more` leaves runs out and does not say so.
+    drops.more |= wire.more.unwrap_or(true) || wire.runs.len() > L::MAX_ACTIVE_RUNS;
     Ok(wire
         .runs
         .into_iter()
@@ -1670,8 +1670,26 @@ fn public_open_run(r: InternalOpenRun) -> Option<OpenRun> {
     })
 }
 
-/// The action keys of a cell's halt that a client can take.
-fn open_actions(keys: &[String]) -> Vec<String> {
+/// The kind of an ending, and its code when it has one.
+fn how_it_ended(d: &InternalCellDecision) -> (Option<RunEnding>, Option<String>) {
+    match d {
+        InternalCellDecision::Complete(_) => (Some(RunEnding::Complete), None),
+        InternalCellDecision::NotDelivered(_) => (Some(RunEnding::NotDelivered), None),
+        InternalCellDecision::Escalate(e) => {
+            let code = Some(e.reason_code.clone()).filter(|c| is_valid_id(c));
+            (Some(RunEnding::Escalate), code)
+        }
+        InternalCellDecision::Halt(h) => {
+            let code = serde_json::to_value(h.code).ok();
+            let code = code.and_then(|c| c.as_str().map(str::to_string));
+            (Some(RunEnding::Halt), code)
+        }
+        _ => (None, None),
+    }
+}
+
+/// The action keys a cell lists that a client can take.
+fn action_keys(keys: &[String]) -> Vec<String> {
     let known = keys.iter().filter(|k| is_valid_id(k));
     known.take(MAX_CALL_LIST).cloned().collect()
 }
@@ -3264,7 +3282,7 @@ impl ElsaCellBackend {
                     code,
                     message: sanitize_text(&h.message, MAX_MESSAGE_CHARS),
                     reason_code: h.reason_code,
-                    open_actions: open_actions(&h.open_actions),
+                    open_actions: action_keys(&h.open_actions),
                 });
                 self.terminal(next, FLAG_HALTED, d, now_ms)
             }
@@ -4324,6 +4342,9 @@ impl ElsaCellBackend {
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
         let cells = self.cells_of(ctx.pool);
+        if cells.is_empty() {
+            return Err(unavailable());
+        }
         // Ask the cells concurrently; each call has the cell timeout. The
         // answer's size and repeated keys are checked whole, as for any
         // call; then each run decodes on its own ([`decode_active_runs`]).
@@ -4353,8 +4374,8 @@ impl ElsaCellBackend {
                     runs.extend(r);
                     more |= m;
                 }
-                // A cell without the route yet has no runs to report.
-                Err(CoreError::NotFound(_)) => {}
+                // A cell without the route yet cannot say what it has.
+                Err(CoreError::NotFound(_)) => more = true,
                 Err(e) => return Err(e),
             }
         }
@@ -4472,22 +4493,27 @@ impl ElsaCellBackend {
             let answer: CoreResult<InternalCellDirectiveResponse> = self
                 .call(cell, ctx.pool, PATH_CANCEL, &ctx.tenant_id, &body, now_ms)
                 .await;
-            let mut open = Vec::new();
+            let (mut open, mut done) = (Vec::new(), Vec::new());
+            let (mut ended, mut ended_code) = (None, None);
             let outcome = match answer {
                 Ok(r) if !is_ending(&r.decision) => {
                     return Err(upstream("cell cancel must return a terminal directive"))
                 }
-                Ok(r) => match &r.decision {
-                    InternalCellDecision::Halt(h) => {
-                        open = open_actions(&h.open_actions);
-                        if h.code == HaltCode::Cancelled {
+                Ok(r) => {
+                    done = action_keys(&r.done_actions);
+                    if let InternalCellDecision::Halt(h) = &r.decision {
+                        open = action_keys(&h.open_actions);
+                    }
+                    match &r.decision {
+                        InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled => {
                             CancelOpenRunOutcome::Cancelled
-                        } else {
+                        }
+                        other => {
+                            (ended, ended_code) = how_it_ended(other);
                             CancelOpenRunOutcome::AlreadyEnded
                         }
                     }
-                    _ => CancelOpenRunOutcome::AlreadyEnded,
-                },
+                }
                 Err(CoreError::InstanceFinished) => CancelOpenRunOutcome::AlreadyEnded,
                 Err(CoreError::UnknownInstance) => continue,
                 // A cell from before the call wants the instance.
@@ -4509,6 +4535,9 @@ impl ElsaCellBackend {
                 protocol_version: PROTOCOL_VERSION_V2.into(),
                 run_id: run_id.to_string(),
                 outcome,
+                ended,
+                ended_code,
+                done_actions: done,
                 open_actions: open,
             });
         }

@@ -3693,12 +3693,33 @@ pub enum CancelOpenRunOutcome {
     AlreadyEnded,
 }
 
-/// Says only that the run is over. Its proof goes to who has its token.
+/// How a run ended that a cancel found over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEnding {
+    Complete,
+    /// Verified, and nothing was delivered.
+    NotDelivered,
+    Escalate,
+    Halt,
+}
+
+/// Says that the run is over and what it leaves. Its proof goes to who has
+/// its token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CancelOpenRunResponse {
     pub protocol_version: String,
     pub run_id: String,
     pub outcome: CancelOpenRunOutcome,
+    /// With `already_ended`: how, when the cell can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<RunEnding>,
+    /// The `reason_code` or the halt's `code` of that ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_code: Option<String>,
+    /// The actions the run had reported as done: they stay done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_actions: Vec<String>,
     /// As [`HaltReason::open_actions`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_actions: Vec<String>,
@@ -4734,6 +4755,10 @@ pub mod internal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Vec<String>>")]
         pub accepted_open_findings: Option<serde_json::Value>,
+        /// On a cancel by `run_id` alone: the actions that the receipts of
+        /// the run and of those below it reported as done.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub done_actions: Vec<String>,
     }
 
     /// Body of a `complete` decision (`desktop-requirements`).
