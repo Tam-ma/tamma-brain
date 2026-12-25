@@ -17,6 +17,12 @@ pub(super) const FLOW: &str = "desktop-requirements";
 pub(super) const OLDER: &str = "optional_max_turns, reads_stages, marked_answers";
 pub(super) const CAPS: &str =
     "optional_max_turns, reads_stages, marked_answers, requirements_settled_by";
+/// What Desktop 0.1.74 to 0.1.76 declares on a requirements start, in the body
+/// and in the header (tamma-brain-client, `requirements::start_request`).
+const RELEASED_START: [&str; 2] = ["optional_max_turns", "reads_stages"];
+/// What the same versions declare on the catalog (`HEADER_CLIENT_CAPABILITIES`).
+const RELEASED_CATALOG: &str =
+    "optional_max_turns,reads_stages,for_each,calls_and_fill,seats,stage_prompts";
 /// A wait on questions that are still open after the answers so far.
 const UNSETTLED: &str = "questions_unsettled";
 
@@ -198,6 +204,33 @@ pub(super) async fn an_older_client_keeps_its_version(c: &Client<'_>) {
     );
     let (cur, _) = on_the_version_before(c, OLDER).await;
     cancelled(c, CHECK, &cur).await;
+    a_released_desktop_keeps_its_version(c).await;
+}
+
+/// The exact declarations of the released Desktops: the version before, on the
+/// catalog and on a start.
+async fn a_released_desktop_keeps_its_version(c: &Client<'_>) {
+    let before = listed_version(c, OLDER).await;
+    assert_eq!(listed_version(c, RELEASED_CATALOG).await, before);
+    let body = json!({"workflow_id": FLOW, "protocol_version": "v2",
+        "issue": {"title": "Desktop request", "summary": "", "labels": []},
+        "capabilities": RELEASED_START,
+        "run_context": {"device_id": "dev-released", "thread_id": "thread-released", "origin": "chat"}});
+    let header = RELEASED_START.join(",");
+    let r = c
+        .post_with_headers(
+            START,
+            body,
+            &[(tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER, &header)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", shown(&r.body));
+    eprintln!(
+        ">>> {CHECK}: a released Desktop's start of {FLOW}: {}",
+        r.body["workflow_version"]
+    );
+    assert_eq!(r.body["workflow_version"], before);
+    cancelled(c, CHECK, &Cursor::from_start(&r)).await;
 }
 
 /// More rounds than the old limit of three, the general question, which is
