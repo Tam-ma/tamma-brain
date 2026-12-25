@@ -185,6 +185,13 @@
             "$ref": "#/definitions/WaitOption"
           }
         },
+        "purpose": {
+          "description": "What the wait is for, beside its kind: `approval`, `technical_stop` or `question`. Left out, or not one the client knows, means that the person answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "question": {
           "type": "string"
         },
@@ -2339,6 +2346,13 @@
         "label"
       ],
       "properties": {
+        "action_key": {
+          "description": "The action of the client's action matrix that picking this option stands for, such as `git.push`. Left out, or not one the client knows, means that only the person may pick it. It can differ from the wait's own `action_key`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "approves": {
           "description": "Picking this option approves what the wait asks about (Tamma #892). Left out when false, and left out means it is not an approval, whatever its id. It says nothing about who may pick it (`orchestrator`), nor whether the run goes on. Must be a JSON boolean.",
           "type": "boolean"
