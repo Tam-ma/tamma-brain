@@ -1368,8 +1368,8 @@ async fn real_cell_disputes() {
         )
         .await,
         when(
-            by_run_id_found(),
-            "runs by their run id",
+            waiting_parent_found(),
+            "a waiting parent by its run id",
             failed("a parent by its run id", async {
                 a_parent_with_its_parts(&seat("by-id-parent").await).await;
             }),
