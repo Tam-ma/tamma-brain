@@ -323,6 +323,105 @@ async fn a_step_the_gateway_never_recorded_is_not_done_twice() {
     assert_ne!(cur.step(&c, receipt(&["test_report"])).await.0, "halt");
 }
 
+/// The cell has the first computer's answer, and its reply is on the way,
+/// when another computer goes on with the run: the run is where that answer
+/// took it, and only the other computer has it.
+#[tokio::test]
+async fn a_call_that_was_on_its_way_does_not_keep_the_run() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c = t.h.client("tenant-cw", "seat-cw").await;
+    let (id, asked, wait) = at_question(&c).await;
+    let laptop = second_device(&c, "dev-laptop").await;
+    let gate = t.desktop[0].hold_next_answer_reply();
+    let (late, mut cur) = tokio::join!(
+        answer_wait(&c, &asked, &wait, "answer", None, "req-1"),
+        async {
+            gate.held().await;
+            let (cur, _) = goes_on(&laptop, &id).await;
+            gate.open();
+            cur
+        }
+    );
+    replaced(&late);
+    assert!(cur.step_seq > asked.step_seq);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(
+        serde_json::from_value(contract_fixture()["steps"][1].clone()).expect("step"),
+    ));
+    let (kind, r) = cur.step(&laptop, receipt(&["plan"])).await;
+    assert_eq!(r.status, StatusCode::OK, "{kind}: {}", r.body);
+}
+
+/// The same for a part whose last step was never recorded. The parent goes on
+/// without a token for it, and the part's older token stops all the same: the
+/// part goes on by its own id.
+#[tokio::test]
+async fn a_part_without_a_token_in_the_answer_goes_on_by_its_own_id() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let c =
+        t.h.client_on("tenant-cv", "seat-cv", CellPool::Desktop)
+            .await;
+    let (parent, child_id, held) = child_one_step_on(&t, &c).await;
+    let child_id = child_id.as_str().expect("id").to_string();
+    let mut third = contract_fixture()["steps"][1].clone();
+    third["stage_id"] = json!("green");
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(
+        serde_json::from_value(third.clone()).expect("step"),
+    ));
+    let send = |cur: &Cursor| {
+        let (token, seq, stage) = (cur.run_token.clone(), cur.step_seq, cur.stage.clone());
+        let c = &c;
+        async move { c.next(&token, seq, &stage, receipt(&["test_report"])).await }
+    };
+    let unrecorded = &store.fail_writes;
+    unrecorded.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = send(&held).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    unrecorded.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let tokens = t.h.state.engine.tokens();
+    let run = tokens.open_unchecked_expiry(parent.run_token.as_str().expect("token"));
+    let (_, next) = goes_on(&c, &run.expect("claims").run_id.to_string()).await;
+    let body = &next["decision"]["body"];
+    assert_eq!(body["children"], json!([]), "{body}");
+    let states = &body["child_states"];
+    assert_eq!(states[0]["child_run_id"], child_id.as_str(), "{body}");
+    assert_eq!(states[0]["state"], "running", "{body}");
+    replaced(&send(&held).await);
+
+    let (own, _) = goes_on(&c, &child_id).await;
+    assert_eq!(own.stage, "green");
+    assert!(own.step_seq > held.step_seq);
+    t.desktop[0].next_step_with(InternalCellDecision::Execute(
+        serde_json::from_value(third).expect("step"),
+    ));
+    let r = send(&own).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// A gateway whose clock was ahead when the run went on, and is set back
+/// since: the newest token is still the one that counts.
+#[tokio::test]
+async fn a_clock_that_is_set_back_changes_nothing() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c = t.h.client("tenant-cb", "seat-cb").await;
+    let start = c.start_v2("single-issue-cycle").await;
+    let (id, first) = (run_id(&start), Cursor::from_start(&start));
+    let (mut ahead, _) = goes_on(&c, &id).await;
+
+    t.h.set_back(24 * 3_600_000);
+    let resume = |cur: &Cursor| json!({"run_token": cur.run_token, "resume_state": "suspended"});
+    let r = c.respond(resume(&ahead)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    ahead.apply(&r);
+    replaced(&c.respond(resume(&first)).await);
+
+    let (mut last, _) = goes_on(&c, &id).await;
+    replaced(&c.respond(resume(&ahead)).await);
+    let (kind, _) = last.step(&c, receipt(&["plan"])).await;
+    assert_eq!(kind, "execute");
+}
+
 /// A cell from before the call: try again later, and nothing is replaced.
 #[tokio::test]
 async fn an_older_cell_leaves_the_token_as_it_is() {

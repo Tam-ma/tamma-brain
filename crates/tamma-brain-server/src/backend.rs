@@ -2902,9 +2902,9 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
-        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt)?;
+        let adv = self.apply_inner(next, resp, now_ms, allow_budget_halt, false)?;
         let body: Arc<[u8]> = serde_json::to_vec(&adv.response)
             .map_err(|e| CoreError::Internal(e.to_string()))?
             .into();
@@ -3047,7 +3047,7 @@ impl ElsaCellBackend {
         resp: InternalCellDirectiveResponse,
         now_ms: u64,
     ) -> CoreResult<Advanced> {
-        self.apply_inner(next, resp, now_ms, false)
+        self.apply_inner(next, resp, now_ms, false, false)
     }
 
     fn apply_inner(
@@ -3056,11 +3056,12 @@ impl ElsaCellBackend {
         mut resp: InternalCellDirectiveResponse,
         now_ms: u64,
         allow_budget_halt: bool,
+        goes_on: bool,
     ) -> CoreResult<Advanced> {
         // run_context is a v2 field: a v1 client never sees it.
         let run_context = bounded_context(resp.run_context.take()).filter(|_| next.is_v2());
         let accepted = accepted_open_findings(&mut resp);
-        let mut adv = self.apply_decision(next, resp, now_ms, allow_budget_halt)?;
+        let mut adv = self.apply_decision(next, resp, now_ms, allow_budget_halt, goes_on)?;
         adv.response.run_context = run_context;
         adv.response.accepted_open_findings = accepted;
         Ok(adv)
@@ -3072,6 +3073,7 @@ impl ElsaCellBackend {
         resp: InternalCellDirectiveResponse,
         now_ms: u64,
         allow_budget_halt: bool,
+        goes_on: bool,
     ) -> CoreResult<Advanced> {
         validate_envelope(&resp)?;
         // The run stays pinned to its original versions.
@@ -3325,10 +3327,14 @@ impl ElsaCellBackend {
                     count_targets,
                 },
                 now_ms,
+                goes_on,
             ),
         }
     }
 
+    /// `goes_on`: the run goes on under a new token. A child that is not
+    /// where its position says is then listed as running, without a token: it
+    /// goes on by its own id, which claims the step. Else that is a `503`.
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
@@ -3338,9 +3344,10 @@ impl ElsaCellBackend {
         stage_id: String,
         await_all: bool,
         children: Vec<tamma_brain_protocol::internal::InternalChildSpawn>,
-        child_states: Option<Vec<ChildState>>,
+        mut child_states: Option<Vec<ChildState>>,
         each: PerTarget,
         now_ms: u64,
+        goes_on: bool,
     ) -> CoreResult<Advanced> {
         if !is_valid_id(&stage_id)
             || children.len() > MAX_PENDING_CHILDREN
@@ -3442,13 +3449,13 @@ impl ElsaCellBackend {
                 pending_child_instances: Vec::new(),
                 pending_child_spawns: Vec::new(),
                 run_started_ms: now_ms,
-                issued_at_ms: parent.issued_at_ms.max(now_ms),
+                issued_at_ms: now_ms,
                 expires_at_ms: 0,
                 issue: parent.issue.clone(),
                 pool: parent.pool,
                 cell_id: parent.cell_id.clone(),
                 cell: Some(CellCursor {
-                    elsa_instance_id: ch.elsa_instance_id,
+                    elsa_instance_id: ch.elsa_instance_id.clone(),
                     bookmark_token: ch.bookmark_token,
                     stage_id: ch.step.stage_id.clone(),
                 }),
@@ -3459,12 +3466,26 @@ impl ElsaCellBackend {
                 ran_stages: 0,
                 tracks_ran: false,
                 sealed_capabilities: parent.sealed_capabilities,
+                continued_at_ms: parent.continued_at_ms,
             };
             // A child the parent already waits for may have gone on since
             // its first token: its token is minted where it is, or not at
             // all. A new child is never looked up.
             if parent.pending_children.contains(&child_id) {
-                self.at_position(&mut child, here, spawned_at(&child_id), now_ms)?;
+                match self.at_position(&mut child, here, spawned_at(&child_id), now_ms) {
+                    Err(CoreError::StoreUnavailable { .. }) if goes_on => {
+                        let states = child_states.get_or_insert_with(Vec::new);
+                        if !states.iter().any(|s| s.child_run_id == ch.elsa_instance_id) {
+                            states.push(ChildState {
+                                child_run_id: ch.elsa_instance_id,
+                                state: ChildRunState::Running,
+                                target: ch.target,
+                            });
+                        }
+                        continue;
+                    }
+                    r => r?,
+                }
             } else {
                 new_spawns.push((child_id, here));
             }
@@ -3566,7 +3587,7 @@ impl ElsaCellBackend {
             .map_err(|_| unavailable())?;
         // Never older than the token the child itself went on with.
         if let Some(h) = self.positions.head(scope).map_err(|_| unavailable())? {
-            child.issued_at_ms = child.issued_at_ms.max(h.since_ms);
+            child.continued_at_ms = child.continued_at_ms.max(h.since_ms);
         }
         match (mark.high_water, mark.position) {
             (h, Some(p))
@@ -3714,6 +3735,7 @@ impl ElsaCellBackend {
             tracks_ran: false,
             // Only what reached the cell: a capability the start declared
             // (body or header) that the gateway knows.
+            continued_at_ms: 0,
             sealed_capabilities: tamma_brain_core::token::seal_capabilities(
                 req.capabilities.as_deref(),
             ),
@@ -3893,7 +3915,7 @@ impl ElsaCellBackend {
         next.total_steps = claims.total_steps.saturating_add(1);
         next.step_seq = next_step_seq;
         next.clear_pending_children();
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
         self.apply(next, resp, now_ms)
     }
 
@@ -4082,7 +4104,7 @@ impl ElsaCellBackend {
         if !reemitted {
             next.step_seq = next_step_seq;
         }
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         self.apply(next, resp, now_ms)
     }
@@ -4102,7 +4124,7 @@ impl ElsaCellBackend {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
         next.flags &= !FLAG_AWAITING_HUMAN;
         next.clear_pending_children();
         self.apply(next, resp, now_ms)
@@ -4571,31 +4593,55 @@ impl ElsaCellBackend {
     pub fn require_not_replaced(&self, claims: &RunClaims) -> CoreResult<()> {
         let head = self.positions.head(claims.run_id.as_bytes());
         match head.map_err(|_| store_retry())? {
-            Some(h) if claims.issued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
+            Some(h) if claims.continued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
             _ => Ok(()),
         }
     }
 
     /// Notes what a client was given, so that the run, and each child of
     /// this answer, can go on when the answer is lost. Before the answer is
-    /// recorded or sent.
-    pub fn note_heads(
-        &self,
-        run_token: &str,
-        children: &[SubWorkflowSpawn],
-        now_ms: u64,
-    ) -> CoreResult<()> {
+    /// recorded or sent. `false` when the run went on under a new token while
+    /// this call was with the cell: the answer is recorded, since the run is
+    /// there now, but it is not this client's any more.
+    pub fn note_heads(&self, run_token: &str, children: &[SubWorkflowSpawn]) -> CoreResult<bool> {
+        let mut own = true;
         let children = children.iter().map(|c| c.child_run_token.as_str());
-        for sealed in std::iter::once(run_token).chain(children) {
+        for (i, sealed) in std::iter::once(run_token).chain(children).enumerate() {
             let claims = self.engine.tokens().open_unchecked_expiry(sealed)?;
             if !claims.is_terminal() {
-                self.positions
-                    .head_note(
-                        claims.run_id.as_bytes(),
-                        &self.kept(claims.clone())?,
-                        now_ms,
-                    )
+                let (scope, since_ms) = (*claims.run_id.as_bytes(), claims.continued_at_ms);
+                let noted = self
+                    .positions
+                    .head_note(&scope, &self.kept(claims)?, since_ms)
                     .map_err(|_| store_retry())?;
+                own &= noted || i > 0;
+            }
+        }
+        Ok(own)
+    }
+
+    /// The unfinished runs below `claims` that got no token with it: their
+    /// older ones stop as well, and each goes on by its own id.
+    fn replace_below(
+        &self,
+        claims: &RunClaims,
+        given: &[Uuid],
+        since_ms: u64,
+        depth: u8,
+    ) -> CoreResult<()> {
+        for id in &claims.pending_children {
+            let scope = id.as_bytes();
+            let head = self.positions.head(scope).map_err(|_| store_retry())?;
+            let Some(head) = head.filter(|_| !given.contains(id)) else {
+                continue;
+            };
+            let since_ms = since_ms.max(head.since_ms.saturating_add(1));
+            self.positions
+                .head_raise(scope, since_ms)
+                .map_err(|_| store_retry())?;
+            if depth < L::MAX_WORKFLOW_DEPTH {
+                let child = self.engine.tokens().open_unchecked_expiry(&head.token)?;
+                self.replace_below(&child, given, since_ms, depth + 1)?;
             }
         }
         Ok(())
@@ -4710,9 +4756,11 @@ impl ElsaCellBackend {
         // the children's too: one of them may have gone on by its own id.
         let mut since_ms = now_ms
             .max(head.since_ms.saturating_add(1))
-            .max(claims.issued_at_ms.saturating_add(1));
-        claims.issued_at_ms = since_ms;
-        let mut next = self.apply(claims.clone(), resp.clone(), now_ms)?.response;
+            .max(claims.continued_at_ms.saturating_add(1));
+        claims.issued_at_ms = now_ms;
+        claims.continued_at_ms = since_ms;
+        let at = |claims| self.apply_inner(claims, resp.clone(), now_ms, false, true);
+        let mut next = at(claims.clone())?.response;
         if let Decision::SpawnSubWorkflows(s) = &next.decision {
             let mut newest = 0;
             for c in &s.children {
@@ -4723,8 +4771,8 @@ impl ElsaCellBackend {
             }
             if newest >= since_ms {
                 since_ms = newest.saturating_add(1);
-                claims.issued_at_ms = since_ms;
-                next = self.apply(claims, resp, now_ms)?.response;
+                claims.continued_at_ms = since_ms;
+                next = at(claims)?.response;
             }
         }
         crate::routes::refuse_lacking(&next, &workflow_id, declared)?;
@@ -4762,23 +4810,27 @@ impl ElsaCellBackend {
         let renew = |claims: RunClaims| {
             let scope = *claims.run_id.as_bytes();
             let token = self.kept(claims)?;
-            match self.positions.head_renew(&scope, &token, since_ms, now_ms) {
+            match self.positions.head_renew(&scope, &token, since_ms) {
                 Ok(true) => Ok(()),
                 // Another computer asked at the same moment and has the run.
                 Ok(false) => Err(CoreError::TokenReplaced),
                 Err(_) => Err(store_retry()),
             }
         };
+        let parent = now_at.clone();
         renew(now_at)?;
+        let mut given = Vec::new();
         if let Decision::SpawnSubWorkflows(s) = &next.decision {
             for child in &s.children {
-                renew(
-                    self.engine
-                        .tokens()
-                        .open_unchecked_expiry(&child.child_run_token)?,
-                )?;
+                let child = self
+                    .engine
+                    .tokens()
+                    .open_unchecked_expiry(&child.child_run_token)?;
+                given.push(child.run_id);
+                renew(child)?;
             }
         }
+        self.replace_below(&parent, &given, since_ms, parent.depth)?;
         Ok(ContinueRunResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             run_id: run_id.to_string(),

@@ -53,8 +53,8 @@ pub struct RunHeadRow {
     /// The run's newest token, sealed. Of a run that is over, without the
     /// request.
     pub token: String,
-    /// The run went on with a new token at this time: every token issued
-    /// before it is refused. `0` when it never did.
+    /// The run went on with a new token at this time: every token with an
+    /// earlier `continued_at_ms` is refused. `0` when it never did.
     pub since_ms: u64,
     /// The run's start, or the last time it stopped waiting for a person.
     pub began_ms: u64,
@@ -246,7 +246,20 @@ impl MemInner {
                 held.extend(line);
             }
         }
-        held
+        // The unfinished runs below those.
+        loop {
+            let more: Vec<String> = self
+                .heads
+                .iter()
+                .filter(|(id, h)| h.ended.is_none() && !held.contains(*id))
+                .filter(|(_, h)| h.parent.as_ref().is_some_and(|p| held.contains(p)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if more.is_empty() {
+                return held;
+            }
+            held.extend(more);
+        }
     }
     /// Whether the run may still go on, so that what it needs is kept.
     fn goes_on(&self, run_id: &str) -> bool {

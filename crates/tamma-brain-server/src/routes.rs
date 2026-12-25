@@ -808,7 +808,7 @@ async fn start_run(
         .start(&ctx, &req, now)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
-    st.backend.note_heads(&resp.run_token, &[], now)?;
+    st.backend.note_heads(&resp.run_token, &[])?;
     let body = encode(&resp)?;
     if let Some((key, fp)) = idem {
         match st.idem.store(key, fp, body.clone(), now) {
@@ -967,13 +967,12 @@ fn over(st: &AppState, scope: &[u8; 16], written: &ChildWrite) {
 fn note_heads(
     st: &AppState,
     resp: &tamma_brain_protocol::NextStepResponse,
-    now: u64,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let children = match &resp.decision {
         Decision::SpawnSubWorkflows(s) => s.children.as_slice(),
         _ => &[],
     };
-    Ok(st.backend.note_heads(&resp.run_token, children, now)?)
+    Ok(st.backend.note_heads(&resp.run_token, children)?)
 }
 
 async fn next_step(
@@ -1065,14 +1064,16 @@ async fn next_step(
         None => encode(&advanced.response)?,
     };
     let scope = key.scope;
-    if is_cell && advanced.stored.is_none() {
-        note_heads(&st, &advanced.response, now)?;
-    }
+    let own = !is_cell || advanced.stored.is_some() || note_heads(&st, &advanced.response)?;
     let position = child_position(&st, is_cell, &advanced, req.step_seq);
-    match st
+    let written = st
         .idem
-        .store_at(key, fp, body.clone(), position.as_write(), now)
-    {
+        .store_at(key, fp, body.clone(), position.as_write(), now);
+    if !own {
+        // The run went on elsewhere while the cell had this receipt.
+        return Err(CoreError::TokenReplaced.into());
+    }
+    match written {
         IdemOutcome::Miss => over(&st, &scope, &position),
         IdemOutcome::Hit(existing) => return deliver(existing, true, &workflow_id, &declared),
         IdemOutcome::Unavailable => return Err(store_unavailable().into()),
@@ -1271,14 +1272,15 @@ async fn respond(
         // is written under the step, where two of them would conflict.
         if advanced.stored.is_none() {
             let scope = key.scope;
-            if is_cell {
-                note_heads(&st, &advanced.response, now)?;
-            }
+            let own = !is_cell || note_heads(&st, &advanced.response)?;
             let position = child_position(&st, is_cell, &advanced, step_seq);
-            match st
+            let written = st
                 .idem
-                .store_at(key, fp, body.clone(), position.as_write(), now)
-            {
+                .store_at(key, fp, body.clone(), position.as_write(), now);
+            if !own {
+                return Err(CoreError::TokenReplaced.into());
+            }
+            match written {
                 IdemOutcome::Miss => over(&st, &scope, &position),
                 IdemOutcome::Hit(existing) => {
                     return deliver(existing, true, &workflow_id, &declared)

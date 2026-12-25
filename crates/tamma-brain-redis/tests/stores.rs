@@ -1392,15 +1392,22 @@ fn head_conformance(a: &RedisStores, b: &RedisStores) {
         }))
     };
     assert_eq!(a.head(&scope), Ok(None));
-    a.head_note(&scope, "one", 5).expect("note");
+    a.head_raise(&scope, 5).expect("raise");
+    assert_eq!(b.head(&scope), Ok(None), "nothing to raise");
+    assert_eq!(a.head_note(&scope, "one", 0), Ok(true));
     assert_eq!(b.head(&scope), is("one", 0));
     let at = 1_800_000_000_000;
-    assert_eq!(b.head_renew(&scope, "two", at, 5), Ok(true));
-    assert_eq!(a.head_renew(&scope, "late", at, 5), Ok(false));
-    assert_eq!(a.head_renew(&scope, "later", at - 1, 5), Ok(false));
+    assert_eq!(b.head_renew(&scope, "two", at), Ok(true));
+    assert_eq!(a.head_renew(&scope, "late", at), Ok(false));
+    assert_eq!(a.head_renew(&scope, "later", at - 1), Ok(false));
     assert_eq!(a.head(&scope), is("two", at));
-    a.head_note(&scope, "three", 5).expect("note");
+    assert_eq!(b.head_note(&scope, "old", at - 1), Ok(false));
+    assert_eq!(a.head_note(&scope, "three", at), Ok(true));
     assert_eq!(b.head(&scope), is("three", at));
+    b.head_raise(&scope, at - 1).expect("raise");
+    assert_eq!(a.head(&scope), is("three", at));
+    b.head_raise(&scope, at + 1).expect("raise");
+    assert_eq!(a.head(&scope), is("three", at + 1));
     a.head_drop(&scope).expect("drop");
     assert_eq!(b.head(&scope), Ok(None));
 }

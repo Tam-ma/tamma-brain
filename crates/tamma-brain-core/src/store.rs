@@ -149,8 +149,8 @@ pub struct RunHead {
     /// may be behind the run by a step (the run's position is exact) and
     /// holds nothing of the request.
     pub token: String,
-    /// The run went on with a new token at this time: every token issued
-    /// before it is refused. `0` when it never did.
+    /// The run went on with a new token at this time: every token with an
+    /// earlier `continued_at_ms` is refused. `0` when it never did.
     pub since_ms: u64,
 }
 
@@ -195,11 +195,17 @@ pub trait IdempotencyStore: Send + Sync {
     /// The run's [`RunHead`]; `None` for a run that is over or was never
     /// noted.
     fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable>;
-    /// Notes a token the run got. [`RunHead::since_ms`] stays.
-    fn head_note(&self, scope: &[u8; 16], token: &str, now_ms: u64)
-        -> Result<(), StoreUnavailable>;
-    /// The run goes on with `token`, issued at `since_ms`, and with no token
-    /// issued before that. `false`, and nothing written, when it already went
+    /// Notes a token the run got, which has `since_ms`
+    /// ([`RunHead::since_ms`], which stays). `false`, and nothing written,
+    /// when the run went on after that: the token is one it left behind.
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable>;
+    /// The run goes on with `token`, which has `since_ms`, and with no token
+    /// that has an earlier one. `false`, and nothing written, when it already went
     /// on at that time or later: of two computers that ask at once, one gets
     /// the run.
     fn head_renew(
@@ -207,8 +213,11 @@ pub trait IdempotencyStore: Send + Sync {
         scope: &[u8; 16],
         token: &str,
         since_ms: u64,
-        now_ms: u64,
     ) -> Result<bool, StoreUnavailable>;
+    /// No token of the run with an earlier `since_ms` counts any more, and it
+    /// has no newer one yet: a part of a run that went on. Nothing for a run
+    /// without a head.
+    fn head_raise(&self, scope: &[u8; 16], since_ms: u64) -> Result<(), StoreUnavailable>;
     /// The run is over.
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable>;
     fn purge_expired(&self, now_ms: u64) -> usize;
@@ -445,15 +454,18 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         &self,
         scope: &[u8; 16],
         token: &str,
-        _now_ms: u64,
-    ) -> Result<(), StoreUnavailable> {
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
         let mut run = self.runs.entry(*scope).or_default();
-        let since_ms = run.head.as_ref().map_or(0, |h| h.since_ms);
+        let kept = run.head.as_ref().map_or(0, |h| h.since_ms);
+        if kept > since_ms {
+            return Ok(false);
+        }
         run.head = Some(RunHead {
             token: token.to_string(),
-            since_ms,
+            since_ms: kept,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn head_renew(
@@ -461,7 +473,6 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         scope: &[u8; 16],
         token: &str,
         since_ms: u64,
-        _now_ms: u64,
     ) -> Result<bool, StoreUnavailable> {
         let mut run = self.runs.entry(*scope).or_default();
         if run.head.as_ref().is_some_and(|h| h.since_ms >= since_ms) {
@@ -472,6 +483,18 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             since_ms,
         });
         Ok(true)
+    }
+
+    fn head_raise(&self, scope: &[u8; 16], since_ms: u64) -> Result<(), StoreUnavailable> {
+        if let Some(h) = self
+            .runs
+            .get_mut(scope)
+            .as_deref_mut()
+            .and_then(|r| r.head.as_mut())
+        {
+            h.since_ms = h.since_ms.max(since_ms);
+        }
+        Ok(())
     }
 
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {

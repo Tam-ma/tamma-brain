@@ -46,11 +46,14 @@ pub const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS run_heads (run_id TEXT PRIMARY KEY, token TEXT NOT NULL, since REAL NOT NULL, began REAL NOT NULL, at REAL NOT NULL, waits REAL NOT NULL, parent TEXT, ended TEXT)",
 ];
 
-/// Before a statement: `held`, the runs a purge leaves alone because they, or
-/// a run they started, wait for a person. A run below one that is over is not
-/// among them.
+/// Before a statement: `held`, the runs a purge leaves alone: one that waits
+/// for a person, every run above it, and every unfinished run below those,
+/// since the run above needs the result of each. A run below one that is over
+/// is not among them.
 pub const HELD: &str = "WITH RECURSIVE \
      live(id) AS (SELECT run_id FROM run_heads WHERE parent IS NULL AND ended IS NULL \
        UNION SELECT h.run_id FROM run_heads h JOIN live ON h.parent = live.id WHERE h.ended IS NULL), \
-     held(id) AS (SELECT run_id FROM run_heads WHERE waits = 1 AND run_id IN (SELECT id FROM live) \
-       UNION SELECT h.parent FROM run_heads h JOIN held ON h.run_id = held.id WHERE h.parent IS NOT NULL)";
+     above(id) AS (SELECT run_id FROM run_heads WHERE waits = 1 AND run_id IN (SELECT id FROM live) \
+       UNION SELECT h.parent FROM run_heads h JOIN above ON h.run_id = above.id WHERE h.parent IS NOT NULL), \
+     held(id) AS (SELECT id FROM above \
+       UNION SELECT h.run_id FROM run_heads h JOIN held ON h.parent = held.id WHERE h.ended IS NULL)";

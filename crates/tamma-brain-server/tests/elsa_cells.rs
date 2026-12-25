@@ -12109,17 +12109,24 @@ impl IdempotencyStore for ScriptedStore {
     fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
         self.inner.head(scope)
     }
-    fn head_note(&self, scope: &[u8; 16], token: &str, now: u64) -> Result<(), StoreUnavailable> {
-        self.inner.head_note(scope, token, now)
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.inner.head_note(scope, token, since)
     }
     fn head_renew(
         &self,
         scope: &[u8; 16],
         token: &str,
         since: u64,
-        now: u64,
     ) -> Result<bool, StoreUnavailable> {
-        self.inner.head_renew(scope, token, since, now)
+        self.inner.head_renew(scope, token, since)
+    }
+    fn head_raise(&self, scope: &[u8; 16], since: u64) -> Result<(), StoreUnavailable> {
+        self.inner.head_raise(scope, since)
     }
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
         self.inner.head_drop(scope)

@@ -540,6 +540,12 @@ impl<S: SeatStorage> SeatService<S> {
         let claims = match opened {
             Ok(c) => c,
             Err(e) => {
+                // One that was left behind says so, however old it is: the
+                // client must not take the run back by itself.
+                if matches!(e, CoreError::RunTokenExpired) {
+                    let old = packs.engine.open_bound_unchecked_expiry(ctx, sealed)?;
+                    self.require_not_replaced(&old)?;
+                }
                 if token_error(&e) {
                     self.signal(&ctx.seat_key(), Signal::InvalidToken, now)?;
                 }
@@ -563,7 +569,7 @@ impl<S: SeatStorage> SeatService<S> {
     /// Refuses a token the run left behind when it went on under a new one.
     fn require_not_replaced(&self, claims: &RunClaims) -> CoreResult<()> {
         match self.head(&claims.run_id.to_string())? {
-            Some(h) if claims.issued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
+            Some(h) if claims.continued_at_ms < h.since_ms => Err(CoreError::TokenReplaced),
             _ => Ok(()),
         }
     }
@@ -662,6 +668,34 @@ impl<S: SeatStorage> SeatService<S> {
         let _ = self.note_head(&packs.engine, answer, None, now);
     }
 
+    /// The unfinished runs below `claims` that got no token with it: their
+    /// older ones stop as well, and each goes on by its own id.
+    fn replace_below(
+        &self,
+        engine: &Engine,
+        claims: &RunClaims,
+        given: &[uuid::Uuid],
+        since: u64,
+        depth: u8,
+    ) -> CoreResult<()> {
+        for id in &claims.pending_children {
+            let run_id = id.to_string();
+            let head = self.head(&run_id)?.filter(|h| h.ended.is_none());
+            let Some(mut head) = head.filter(|_| !given.contains(id)) else {
+                continue;
+            };
+            head.since_ms = since.max(head.since_ms.saturating_add(1));
+            if !self.store.head_put(&run_id, &head) {
+                return Err(STORAGE_UNAVAILABLE);
+            }
+            if depth < MAX_WORKFLOW_DEPTH {
+                let child = engine.tokens().open_unchecked_expiry(&head.token)?;
+                self.replace_below(engine, &child, given, since, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the run, or one it started, waits for a person.
     fn waits_below(&self, engine: &Engine, row: &RunHeadRow, depth: u8) -> CoreResult<bool> {
         if row.waits {
@@ -726,7 +760,7 @@ impl<S: SeatStorage> SeatService<S> {
         // One millisecond is enough to tell the new tokens from every older.
         let mut since = now
             .max(head.since_ms.saturating_add(1))
-            .max(claims.issued_at_ms.saturating_add(1));
+            .max(claims.continued_at_ms.saturating_add(1));
         for id in &claims.pending_children {
             let child_run_id = id.to_string();
             let row = self.head(&child_run_id)?.filter(|h| h.ended.is_none());
@@ -743,7 +777,7 @@ impl<S: SeatStorage> SeatService<S> {
                     if child.pending_children.is_empty() {
                         since = since
                             .max(h.since_ms.saturating_add(1))
-                            .max(child.issued_at_ms.saturating_add(1));
+                            .max(child.continued_at_ms.saturating_add(1));
                         children.push(child);
                     }
                     ChildRunState::Running
@@ -756,13 +790,17 @@ impl<S: SeatStorage> SeatService<S> {
             });
         }
         for c in children.iter_mut().chain([&mut claims]) {
-            c.issued_at_ms = since;
+            c.issued_at_ms = now;
+            c.continued_at_ms = since;
             c.device_id = ctx.device_id.clone();
         }
         let flow = run_events::FlowRef::of(&claims);
         let stage = packs.engine.stage_id_of(&claims);
+        let given: Vec<_> = children.iter().map(|c| c.run_id).collect();
+        let parent = claims.clone();
         let next = packs.engine.stand(claims, children, states, now)?.response;
         self.note_head(&packs.engine, &next, Some(since), now)?;
+        self.replace_below(&packs.engine, &parent, &given, since, parent.depth)?;
         self.record(run_events::on_continue(&run_id, &flow, &stage, now), now);
         Ok(LiteResponse::json(
             200,

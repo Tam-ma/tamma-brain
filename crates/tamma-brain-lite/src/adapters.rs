@@ -262,10 +262,13 @@ impl<S: SeatStorage> IdempotencyStore for SeatIdempotency<S> {
     fn head(&self, _: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    fn head_note(&self, _: &[u8; 16], _: &str, _: u64) -> Result<(), StoreUnavailable> {
+    fn head_note(&self, _: &[u8; 16], _: &str, _: u64) -> Result<bool, StoreUnavailable> {
         Err(StoreUnavailable)
     }
-    fn head_renew(&self, _: &[u8; 16], _: &str, _: u64, _: u64) -> Result<bool, StoreUnavailable> {
+    fn head_renew(&self, _: &[u8; 16], _: &str, _: u64) -> Result<bool, StoreUnavailable> {
+        Err(StoreUnavailable)
+    }
+    fn head_raise(&self, _: &[u8; 16], _: u64) -> Result<(), StoreUnavailable> {
         Err(StoreUnavailable)
     }
     fn head_drop(&self, _: &[u8; 16]) -> Result<(), StoreUnavailable> {

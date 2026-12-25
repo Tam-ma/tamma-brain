@@ -453,20 +453,26 @@ Full Brain only (Desktop pool).
   - **Every older token stops at once**, on every computer. A call with one gets `409`, `code: "conflict"`,
     `reason: "token_replaced"`: another computer, or this one before a restart, has the run now.
     Stop working on it, say so, and don't retry or call `continue` on your own. Only the person can
-    take it back.
+    take it back. A receipt or an answer that was on its way when the other computer went on can
+    still have counted; its computer gets this `409` all the same.
+  - `409` with `stale_step`, or "a different receipt was already submitted for this step", at your first call with
+    the new token: a last call of the other computer got in just before. Call `continue` once more;
+    the answer is the step after it.
   - `404`: no such run for this account. It is the same for another account's run, for one on the
     other engine, and for a run that has not moved since before the gateway had this call. If you
     still have a token, use that.
   - Parts: ask for the parent first. `next` has the parts that are at a step, with new tokens, and
-    `child_states` for the others. One that waits for a person, or for parts of its own, goes on by
-    its own `run_id`, and keeps its older token until then. Take `child_run_id` from there.
+    `child_states` for the others. One that waits for a person or for parts of its own, or whose
+    last step was not recorded (`running`, without a token), goes on by its own `run_id`. Take
+    `child_run_id` from there. The older tokens of every part stop with the parent's.
   - A part that ended while its last answer was lost gives no token either. Its parent cannot take
     its result in without the completion proof, so for now that parent can only be cancelled.
     A part's older token, if you have one, still gets the ending and the proof from
     `/v1/workflows/cancel` on the full Brain.
   - Only at a start of the app or when the person asks. Twenty at once per account, then one every
     ten seconds (`429` with `retry_after_ms`). `503`: nothing was replaced, or the new answer was
-    not kept; ask again after `retry_after_ms`.
+    not kept; ask again after `retry_after_ms`. After a rollback of the cells the `503` can last, so
+    try a few times and then tell the person.
   - On the full Brain only while the gateway lists `continue_run`. On Lite the path is
     `/v1/lite/workflows/continue`, and a Lite from before it answers `404`. A step's brief can lack
     what the receipt before it added, as after a resume.

@@ -657,14 +657,25 @@ fn run_script(db: &mut Db, kind: ScriptKind, keys: &[Vec<u8>], argv: &[Vec<u8>])
                     .as_deref()
                     .and_then(|v| v.split(|b| *b == b'|').next())
                     .map_or(b"0".to_vec(), <[u8]>::to_vec);
-                if !a(1)?.is_empty() {
-                    if int_arg(&since).ok_or_else(bad)? >= num(1)? {
+                let how = a(0)?.as_slice();
+                let mut token = a(1)?.clone();
+                let kept = int_arg(&since).ok_or_else(bad)?;
+                if how == b"note" {
+                    if kept > num(2)? {
                         return Ok(Reply::Int(0));
                     }
-                    since = a(1)?.clone();
+                } else {
+                    if kept >= num(2)? || (how == b"raise" && cur.is_none()) {
+                        return Ok(Reply::Int(0));
+                    }
+                    if how == b"raise" {
+                        let cur = cur.as_deref().unwrap_or_default();
+                        token = cur[since.len() + 1..].to_vec();
+                    }
+                    since = a(2)?.clone();
                 }
                 since.push(b'|');
-                since.extend_from_slice(a(0)?);
+                since.extend_from_slice(&token);
                 db.set_str(k(0)?, since, None);
                 Ok(Reply::Int(1))
             }

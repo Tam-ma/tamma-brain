@@ -258,12 +258,18 @@ never leave the gateway.
 * **A head per run**, to go on after a lost answer (`/v1/workflows/continue`): `<p>:head:{scope}`,
   in the position's hash slot, with no TTL, holding `<since>|<token>`. The token is the newest one
   the gateway gave for the run, without the request, and is noted before the answer is recorded or
-  sent. `since` is when the run last went on under a new token: every call with a token issued
-  before that is `409 token_replaced`, before any stored answer is looked up. A token's
-  `issued_at_ms` never goes down, so the order holds with several gateways whose clocks differ.
+  sent. `since` is when the run last went on under a new token, and that token and every later
+  one of the run carry it (`continued_at_ms`): a call with a token that has an earlier one, or none,
+  is `409 token_replaced`, before any stored answer is looked up. `since` always goes up, so the
+  order holds with several gateways whose clocks differ, or one whose clock is set back. A gateway
+  from before this refuses such a token, so only runs that went on are affected while a deploy rolls.
   Where the run is comes from the cell and the position. When the cell is past the recorded
   position, the gateway stopped between the two: the step is claimed first, so its receipt can no
-  longer be sent. The key is deleted when the run ends.
+  longer be sent. A parent that goes on takes the runs below it along: each unfinished one gets a
+  new token in the answer, or its `since` goes up and it goes on by its own id. A step that was with
+  the cell when its run went on is recorded, but its client gets `token_replaced`. The key is deleted
+  when the gateway sees the run end; for a run it does not see end (a part of a cancelled parent, or a
+  run the cell ended by itself) it stays, and the terminal record or the cell answers instead.
 * **One terminal record per run.** A terminal token is a fan-in proof, so a run's ending is
   sealed once and kept: `<p>:term:{scope}`, in the position's hash slot, with no TTL (about a
   response's size; kept also when positions go, so a run can never end twice). It holds the

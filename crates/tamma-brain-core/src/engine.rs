@@ -952,6 +952,7 @@ impl Engine {
             ran_stages: 0,
             tracks_ran: wf.has_forward_reads(),
             sealed_capabilities: 0,
+            continued_at_ms: 0,
         };
         let directive = self.compile_directive(&pack, &wf, &claims, None, None, now_ms)?;
         mark_ran(&wf, &mut claims);
@@ -1059,7 +1060,12 @@ impl Engine {
     /// The token of a run's head, for its seat on any of its computers.
     /// Another tenant, seat or pool gets what a run that does not exist gets.
     pub fn open_for_seat(&self, auth: &AuthContext, sealed: &str) -> CoreResult<RunClaims> {
-        let c = self.tokens.open_unchecked_expiry(sealed)?;
+        // One that cannot be opened (a key that is gone) says nothing of the
+        // caller's own token.
+        let c = self
+            .tokens
+            .open_unchecked_expiry(sealed)
+            .map_err(|_| CoreError::UnknownInstance)?;
         let owns = c.pool == auth.pool
             && (ct_eq(c.tenant_id.as_bytes(), auth.tenant_id.as_bytes())
                 & ct_eq(c.seat_id.as_bytes(), auth.seat_id.as_bytes()));
@@ -1135,7 +1141,7 @@ impl Engine {
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
         next.pending_children.clear();
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
 
         let outcome = if stage.kind == StageKind::Fanout {
             self.fan_in(&claims, stage, &req.receipt, now_ms)?
@@ -1268,7 +1274,7 @@ impl Engine {
             .step_seq
             .checked_add(1)
             .ok_or(CoreError::Conflict("step sequence limit reached"))?;
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
 
         // Case 1: answering the active human wait.
         if let Some(pw) = claims
@@ -1439,7 +1445,7 @@ impl Engine {
         next.total_steps = claims.total_steps.saturating_add(1);
         next.pending_children.clear();
         next.pending_wait = None;
-        next.issued_at_ms = next.issued_at_ms.max(now_ms);
+        next.issued_at_ms = now_ms;
         let code = if next.is_v2() {
             HaltCode::Cancelled
         } else {
@@ -1885,6 +1891,7 @@ impl Engine {
                 ran_stages: 0,
                 tracks_ran: child_wf.has_forward_reads(),
                 sealed_capabilities: parent.sealed_capabilities,
+                continued_at_ms: parent.continued_at_ms,
             };
             let directive = self.compile_directive(pack, child_wf, &child, None, None, now_ms)?;
             mark_ran(child_wf, &mut child);

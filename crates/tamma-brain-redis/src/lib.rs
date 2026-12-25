@@ -246,18 +246,19 @@ impl RedisIdempotencyStore {
     fn head_write(
         &self,
         scope: &[u8; 16],
+        how: &str,
         token: &str,
-        since_ms: Option<u64>,
+        since_ms: u64,
     ) -> Result<bool, StoreUnavailable> {
         let sh = &self.shared;
         let key = sh.keys.head(scope);
-        let since = since_ms.map(|s| s.to_string()).unwrap_or_default();
         sh.pool
             .with_conn(|c| {
                 sh.head_write
                     .key(&key)
+                    .arg(how)
                     .arg(token)
-                    .arg(&since)
+                    .arg(since_ms)
                     .invoke::<i64>(c)
             })
             .map(|written| written == 1)
@@ -449,9 +450,9 @@ impl IdempotencyStore for RedisIdempotencyStore {
         &self,
         scope: &[u8; 16],
         token: &str,
-        _now_ms: u64,
-    ) -> Result<(), StoreUnavailable> {
-        self.head_write(scope, token, None).map(|_| ())
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_write(scope, "note", token, since_ms)
     }
 
     fn head_renew(
@@ -459,9 +460,12 @@ impl IdempotencyStore for RedisIdempotencyStore {
         scope: &[u8; 16],
         token: &str,
         since_ms: u64,
-        _now_ms: u64,
     ) -> Result<bool, StoreUnavailable> {
-        self.head_write(scope, token, Some(since_ms))
+        self.head_write(scope, "renew", token, since_ms)
+    }
+
+    fn head_raise(&self, scope: &[u8; 16], since_ms: u64) -> Result<(), StoreUnavailable> {
+        self.head_write(scope, "raise", "", since_ms).map(|_| ())
     }
 
     fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {

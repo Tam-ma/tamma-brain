@@ -330,9 +330,11 @@ fn a_parent_and_its_parts_go_on() {
     let state = |i: usize| states[i]["state"].as_str().expect("state");
     assert_eq!((state(0), state(1)), ("waiting_for_person", "ended"));
 
+    // The part's older token stopped with the parent's.
+    let answer = |token: &Value| json!({"run_token": token, "wait_id": wait, "choice": "retry", "answered_by": "user"});
+    replaced(&s.respond(answer(&again[0].1.run_token)));
     let (mut part, _) = goes_on(&s, &parts[0].0);
-    let r = s.respond(json!({"run_token": part.run_token, "wait_id": wait,
-                             "choice": "retry", "answered_by": "user"}));
+    let r = s.respond(answer(&part.run_token));
     assert_eq!(part.apply(&r), "execute", "{}", r.body);
     proofs.push((parts[0].0.clone(), finish(&s, &mut part)));
     let mut joined = receipt(&[]);
@@ -342,6 +344,41 @@ fn a_parent_and_its_parts_go_on() {
         .collect();
     let (kind, r) = parent_now.step(&s, joined);
     assert_ne!(kind, "spawn_sub_workflows", "{}", r.body);
+}
+
+/// One part waits for a person and another is at a step: the parent needs
+/// both, so both are kept.
+#[test]
+fn a_part_beside_a_waiting_one_is_kept() {
+    let t = with_parts(2);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-lc", "seat-11");
+    assert_eq!(s.register().status, 201);
+    let (id, _, mut parts) = at_children(&s);
+    assert_eq!(parts[0].1.step(&s, blocked()).0, "await_human");
+    t.advance(24 * 60 * H);
+    t.fire_alarms();
+    s.refresh(k);
+    let (_, next) = goes_on(&s, &id);
+    let mut given = children(&next);
+    assert_eq!(given[0].0, parts[1].0, "{next}");
+    let (kind, r) = given[0].1.step(&s, receipt(&["patch"]));
+    assert_eq!(kind, "complete", "{}", r.body);
+}
+
+/// A token that was left behind says so also when it is past its own time:
+/// its computer must not take the run back by itself.
+#[test]
+fn an_older_token_says_that_it_was_replaced_also_past_its_time() {
+    let t = with_parts(1);
+    let k = &t.fixture.keys;
+    let mut s = Seat::new(&t, k, "tenant-lc", "seat-12");
+    assert_eq!(s.register().status, 201);
+    let (id, old) = started(&s, "sample-fanout");
+    goes_on(&s, &id);
+    t.advance(5 * H);
+    s.refresh(k);
+    replaced(&s.next(&old, receipt(&["plan"])));
 }
 
 /// Nobody waits for a part of a run that is over, so it is deleted.
