@@ -172,7 +172,7 @@ All are `POST` with a JSON body.
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
 | `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
-| `/v1/workflows/open` | `{}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, waiting_since_ms, started_at_ms, run_context?}], more}`. Full Brain only. |
+| `/v1/workflows/open` | `{after?: {waiting_since_ms, run_id}}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, wait_kind?, reason_code?, action_key?, waiting_since_ms, started_at_ms, run_context?}], more, incomplete?: true}`. Full Brain only. |
 | `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended}`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
@@ -406,14 +406,21 @@ Full Brain only (Desktop pool).
   Use both calls only while the gateway lists `open_runs`; any registered computer of the seat
   may.
   - `POST /v1/workflows/open {}` lists the seat's unfinished root runs from all its computers,
-    the longest waiting first, at most 100; `more: true` says there are others.
+    the longest waiting first, at most 100. `more: true` says there are others: send
+    `after: {waiting_since_ms, run_id}` with the values of the last run you got. A run that
+    moves on between two pages can come again, so keep one per `run_id`.
     `waits_for_person` is also true when a run below it asks, and `waiting_since_ms` is when the
     oldest open question was asked (without a question: when the run last moved). There is no
-    question text and no token. Add names from your own data; `run_context` helps to find them.
+    question text and no token. `wait_kind` (`question`, `plan_decision`, `action_approval` or
+    `escalation`), `reason_code` and `action_key` are those of that oldest question, each left
+    out when there is none or the gateway does not know it. Add names from your own data; `run_context` helps to find them.
     Show a run you have no name for too, with its workflow, stage and time. An empty `stage_id`
-    means the cell cannot read what the run is at; it can still be cancelled.
-  - The list is complete or it fails (`503`, with `retry_after_ms`). Never take a failed request
-    for an empty list.
+    means that the run is at nothing yet, or that the cell cannot read what it is at; it can
+    still be cancelled.
+  - A cell that cannot answer fails the whole list (`503` with `retry_after_ms`, or `502`).
+    Never take a failed request for an empty list. After a rollback of the cells the `503` can
+    last, so don't retry in a tight loop. `incomplete: true` (rare) says that a run was left
+    out because the gateway cannot show it: don't write "nothing is waiting" then.
   - `POST /v1/workflows/open/cancel {run_id}` ends the run and every run below it. Ask the
     person first, and never call it on your own. `cancelled` (also after an earlier cancel) and
     `already_ended` both mean that the run is over. `404`: no such run of this seat. `409`

@@ -1362,11 +1362,15 @@ async fn active_runs(
 async fn open_runs(
     State(st): State<AppState>,
     Authed(ctx): Authed,
-    WireJson(OpenRunsRequest {}): WireJson<OpenRunsRequest>,
+    WireJson(req): WireJson<OpenRunsRequest>,
 ) -> Result<Response, ApiError> {
+    if let Some(after) = &req.after {
+        uuid::Uuid::parse_str(&after.run_id)
+            .map_err(|_| CoreError::BadRequest("invalid after".into()))?;
+    }
     let resp = st
         .backend
-        .open_runs(&ctx, st.now(), &st.metrics)
+        .open_runs(&ctx, req.after, st.now(), &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
     Ok(Json(resp).into_response())

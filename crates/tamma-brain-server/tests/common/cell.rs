@@ -137,6 +137,8 @@ struct Inner {
     fail_error: Mutex<Option<(u16, Value)>>,
     /// The next answer as raw JSON text, escaped as the test wrote it.
     fail_text: Mutex<Option<(u16, String)>>,
+    /// More runs for every `/workflows/open`.
+    open_extra: Mutex<Option<Vec<InternalOpenRun>>>,
     /// When set, the next owner cancel answers with this decision.
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
@@ -291,6 +293,7 @@ impl MockCell {
             fail_with: AtomicU16::new(0),
             fail_error: Mutex::new(None),
             fail_text: Mutex::new(None),
+            open_extra: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             respond_reply: Mutex::new(None),
@@ -623,6 +626,11 @@ impl MockCell {
     /// cancels the runs of `other`.
     pub fn share_database_of(&self, other: &MockCell) {
         *self.inner.shared.lock().expect("lock") = Some(other.inner.clone());
+    }
+
+    /// `/workflows/open` lists these too.
+    pub fn also_open(&self, runs: Vec<InternalOpenRun>) {
+        *self.inner.open_extra.lock().expect("lock") = Some(runs);
     }
 
     /// Drop every stored workflow instance, simulating cell retention pruning.
@@ -2356,17 +2364,29 @@ async fn open_runs(
                 stage_label: "Ask \u{7}questions".into(),
                 waiting_for: if human { "human" } else { "step" }.into(),
                 waits_for_person: human,
+                wait_kind: human.then(|| "question".into()),
+                reason_code: human.then(|| "requirements_questions".into()),
+                action_key: None,
                 waiting_since_ms: BASE_MS + i.events.len() as u64,
                 started_at_ms: BASE_MS,
                 run_context: ctx,
             })
         })
         .collect();
-    runs.sort_by_key(|r| r.waiting_since_ms);
+    if let Some(extra) = inner.open_extra.lock().expect("lock").clone() {
+        runs.extend(extra);
+    }
+    let at = |r: &InternalOpenRun| (r.waiting_since_ms, r.run_id.clone());
+    if let Some(a) = &req.after {
+        runs.retain(|r| at(r) > (a.waiting_since_ms, a.run_id.clone()));
+    }
+    runs.sort_by_key(at);
+    let more = runs.len() > tamma_brain_protocol::limits::MAX_OPEN_RUNS;
+    runs.truncate(tamma_brain_protocol::limits::MAX_OPEN_RUNS);
     Json(InternalOpenRunsResponse {
         protocol_version: "v1".into(),
         runs,
-        more: false,
+        more,
     })
     .into_response()
 }

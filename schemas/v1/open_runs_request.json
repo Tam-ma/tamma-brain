@@ -3,5 +3,39 @@
   "title": "OpenRunsRequest",
   "description": "`POST /v1/workflows/open`: everything the seat still has open, on whatever computer it was started.",
   "type": "object",
-  "additionalProperties": false
+  "properties": {
+    "after": {
+      "description": "The last run of the page before; absent for the first page.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/OpenRunsAfter"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "OpenRunsAfter": {
+      "description": "Where a page of open runs starts: behind the run with these two values.",
+      "type": "object",
+      "required": [
+        "run_id",
+        "waiting_since_ms"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "waiting_since_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
 }

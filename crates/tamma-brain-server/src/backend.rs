@@ -51,7 +51,7 @@ use tamma_brain_protocol::{
     AnsweredBy, Assumption, AwaitHumanDirective, CancelOpenRunOutcome, CancelOpenRunResponse,
     CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
     EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
-    NextStepRequest, NextStepResponse, OpenRun, OpenRunsResponse, OrcDecideRequest,
+    NextStepRequest, NextStepResponse, OpenRun, OpenRunsAfter, OpenRunsResponse, OrcDecideRequest,
     OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, UnreadableReason, WaitOption, WaitQuestion,
@@ -1648,6 +1648,12 @@ fn public_open_run(r: InternalOpenRun) -> Option<OpenRun> {
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
         waits_for_person: r.waits_for_person,
+        // One this gateway does not know is left out, never the run.
+        wait_kind: r
+            .wait_kind
+            .and_then(|k| serde_json::from_value(k.into()).ok()),
+        reason_code: r.reason_code.filter(|c| is_valid_id(c)),
+        action_key: r.action_key.filter(|k| is_valid_id(k)),
         waiting_since_ms: r.waiting_since_ms,
         started_at_ms: r.started_at_ms,
         run_context: bounded_context(r.run_context),
@@ -4329,7 +4335,10 @@ impl ElsaCellBackend {
         })
     }
 
-    /// The cells of `pool` that can be asked.
+    /// The cells of `pool` that can be asked. The cells of a pool share its
+    /// database, so the others see the runs an offline one was running. A
+    /// cell with a database of its own must not be set offline while it has
+    /// open runs: they would be missing from these answers.
     fn cells_of(&self, pool: CellPool) -> Vec<CellInfo> {
         self.cells
             .list_pool(pool)
@@ -4344,11 +4353,13 @@ impl ElsaCellBackend {
     pub async fn open_runs(
         &self,
         ctx: &AuthContext,
+        after: Option<OpenRunsAfter>,
         now_ms: u64,
         metrics: &crate::metrics::Metrics,
     ) -> CoreResult<OpenRunsResponse> {
         let body = InternalCellOpenRunsRequest {
             caller: caller(ctx),
+            after,
         };
         let cells = self.cells_of(ctx.pool);
         if cells.is_empty() {
@@ -4367,7 +4378,7 @@ impl ElsaCellBackend {
         }))
         .await;
         let mut runs = Vec::new();
-        let mut more = false;
+        let (mut more, mut incomplete) = (false, false);
         for answer in answers {
             let answer = answer?;
             more |= answer.more;
@@ -4375,6 +4386,7 @@ impl ElsaCellBackend {
                 match public_open_run(run) {
                     Some(run) => runs.push(run),
                     None => {
+                        incomplete = true;
                         metrics.active_runs_dropped(1);
                         tracing::warn!(endpoint = PATH_OPEN, "elsa cell open run dropped");
                     }
@@ -4390,6 +4402,7 @@ impl ElsaCellBackend {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             runs,
             more,
+            incomplete,
         })
     }
 
@@ -4411,9 +4424,10 @@ impl ElsaCellBackend {
         if cells.is_empty() {
             return Err(unavailable());
         }
-        // The cells of a pool share its database, or not: the first one that
-        // knows the run answers. "Unknown" needs all of them.
-        let mut failed = None;
+        // The first cell that can end the run answers. "Unknown" needs all of
+        // them. A cell may be too old for a run that the next one can end; if
+        // none can, its refusal says why.
+        let (mut refused, mut failed) = (None, None);
         for cell in &cells {
             let answer: CoreResult<InternalCellDirectiveResponse> = self
                 .call(cell, ctx.pool, PATH_CANCEL, &ctx.tenant_id, &body, now_ms)
@@ -4435,9 +4449,11 @@ impl ElsaCellBackend {
                     failed = Some(unavailable());
                     continue;
                 }
-                // The run is there, and stays.
-                Err(e @ CoreError::Conflict(_)) => return Err(e),
-                Err(e) if left_for_another_cell(&e) => return Err(e),
+                // The run is there, and this cell leaves it.
+                Err(e) if matches!(e, CoreError::Conflict(_)) || left_for_another_cell(&e) => {
+                    refused = Some(e);
+                    continue;
+                }
                 Err(e) => {
                     failed = Some(e);
                     continue;
@@ -4449,7 +4465,7 @@ impl ElsaCellBackend {
                 outcome,
             });
         }
-        Err(failed.unwrap_or(CoreError::UnknownInstance))
+        Err(refused.or(failed).unwrap_or(CoreError::UnknownInstance))
     }
 
     pub async fn cancel(

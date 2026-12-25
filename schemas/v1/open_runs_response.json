@@ -8,8 +8,12 @@
     "runs"
   ],
   "properties": {
+    "incomplete": {
+      "description": "A run was reported that this gateway cannot show: the list is not everything.",
+      "type": "boolean"
+    },
     "more": {
-      "description": "The seat has more open runs than are listed.",
+      "description": "There are more behind the last one: ask again with `after`.",
       "type": "boolean"
     },
     "protocol_version": {
@@ -24,6 +28,16 @@
     }
   },
   "definitions": {
+    "HumanWaitKind": {
+      "description": "Kind of human decision/input the paused workflow is waiting for.",
+      "type": "string",
+      "enum": [
+        "question",
+        "plan_decision",
+        "action_approval",
+        "escalation"
+      ]
+    },
     "OpenRun": {
       "description": "An unfinished root run, for a person who looks for what still waits. No question, step or token.",
       "type": "object",
@@ -39,7 +53,19 @@
         "workflow_version"
       ],
       "properties": {
+        "action_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "flow_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
           "type": [
             "string",
             "null"
@@ -69,6 +95,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        },
+        "wait_kind": {
+          "description": "Of the oldest open question, like the two after it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HumanWaitKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "waiting_for": {
           "description": "What the root run is at.",

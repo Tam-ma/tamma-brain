@@ -2,7 +2,7 @@
 //! and `/v1/workflows/open/cancel` ends one. The cells of a pool are on one
 //! database, so each of them reports every run.
 
-use tamma_brain_protocol::internal::PATH_OPEN;
+use tamma_brain_protocol::internal::{InternalOpenRun, PATH_OPEN};
 
 use super::*;
 
@@ -85,6 +85,7 @@ async fn a_run_two_cells_report_is_listed_once_in_both_lists() {
         .expect("entry");
     assert_eq!(entry["waiting_for"], "human");
     assert_eq!(entry["waits_for_person"], true);
+    assert_eq!(entry["wait_kind"], "question");
     assert_eq!(entry["stage_label"], "Ask questions");
     assert_eq!(entry["run_context"]["device_id"], "dev-1");
     assert_eq!(other.hits_on(PATH_OPEN).len(), 1, "both were asked");
@@ -192,22 +193,148 @@ async fn a_cell_that_cannot_answer_never_makes_a_run_look_gone() {
     assert_eq!(r.body["outcome"], "cancelled", "{}", r.body);
 }
 
+/// During an upgrade one cell can be too old for a run that the other can end.
 #[tokio::test]
-async fn a_run_that_ended_another_way_or_waits_for_a_newer_cell_says_so() {
+async fn a_cell_too_old_for_the_run_leaves_the_cancel_to_the_next_one() {
     let t = topology(&["d-1", "d-2"], &["s-1"]).await;
-    let c = t.h.client("tenant-oe", "seat-oe").await;
+    let c = t.h.client("tenant-on", "seat-on").await;
     let (id, _) = run(&c, true).await;
     one_database(&t);
-    // The cell that is asked first.
-    let home = &t.desktop[0];
-    home.fail_next_with_error(409, "needs_newer_cell");
+    // `t.desktop[0]` is asked first.
+    for cell in &t.desktop {
+        cell.fail_next_with_error(409, "needs_newer_cell");
+    }
     let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(r.body["message"], "conflict: needs_newer_cell");
+    // The refusal says more than the other cell's failure.
+    t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
+    t.desktop[1].fail_next_with(503);
+    let r = c.post(CANCEL, json!({"run_id": id})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(ids(&open(&c).await), [id.as_str()]);
 
-    home.fail_next_with_error(409, "instance_finished");
+    t.desktop[0].fail_next_with_error(409, "needs_newer_cell");
     let r = c.post(CANCEL, json!({"run_id": id})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["outcome"], "cancelled");
+}
+
+/// The cell answers a cancel of a finished run with how the run ended.
+#[tokio::test]
+async fn a_run_that_ended_another_way_says_so() {
+    let t = topology(&["d-1", "d-2"], &["s-1"]).await;
+    let c = t.h.client("tenant-oe", "seat-oe").await;
+    let (id, _) = run(&c, true).await;
+    // `home` has the runs, whichever cell is asked first.
+    let (home, _) = one_database(&t);
+    let first = &t.desktop[0];
+    let ended = |code| {
+        InternalCellDecision::Halt(HaltReason {
+            code,
+            message: "over".into(),
+        })
+    };
+    let cancel = || c.post(CANCEL, json!({"run_id": id}));
+    home.cancel_next_with(ended(HaltCode::RunExpired));
+    let r = cancel().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    first.fail_next_with_error(409, "instance_finished");
+    let r = cancel().await;
+    assert_eq!(r.body["outcome"], "already_ended", "{}", r.body);
+    // Never taken for the end of the run.
+    home.cancel_next_with(execute("plan"));
+    assert_eq!(cancel().await.status, StatusCode::BAD_GATEWAY);
+}
+
+fn waiting(n: u64, run_id: &str) -> InternalOpenRun {
+    InternalOpenRun {
+        run_id: run_id.into(),
+        workflow_id: "desktop-issue-cycle".into(),
+        workflow_version: "1.0.0".into(),
+        flow_id: None,
+        stage_id: "push".into(),
+        stage_label: "Pushing".into(),
+        waiting_for: "human".into(),
+        waits_for_person: true,
+        wait_kind: Some("action_approval".into()),
+        reason_code: Some("action_approval_required".into()),
+        action_key: Some("git.push".into()),
+        waiting_since_ms: 1_000 + n,
+        started_at_ms: 1_000,
+        run_context: None,
+    }
+}
+
+#[tokio::test]
+async fn every_run_is_on_one_page_the_longest_waiting_first() {
+    let t = topology(&["d-1", "d-2"], &["s-1"]).await;
+    let c = t.h.client("tenant-op", "seat-op").await;
+    run(&c, true).await;
+    let (home, _) = one_database(&t);
+    // Two runs at each moment, so a page can end between them.
+    let all: Vec<_> = (0..204u64)
+        .map(|n| waiting(n / 2, &uuid::Uuid::from_u128(u128::from(n)).to_string()))
+        .collect();
+    home.also_open(all.iter().rev().cloned().collect());
+
+    let (mut seen, mut pages, mut after) = (Vec::new(), Vec::new(), json!({}));
+    loop {
+        let r = c.post(OPEN, after).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body.get("incomplete"), None);
+        let page: Vec<String> = ids(&r.body).into_iter().map(Into::into).collect();
+        pages.push(page.len());
+        seen.extend(page);
+        if r.body["more"] == false {
+            break;
+        }
+        let last = r.body["runs"]
+            .as_array()
+            .and_then(|l| l.last())
+            .expect("last");
+        after = json!({"after": {"waiting_since_ms": last["waiting_since_ms"], "run_id": last["run_id"]}});
+    }
+    assert_eq!(pages, [100, 100, 5]);
+    let want: Vec<_> = all.iter().map(|r| r.run_id.clone()).collect();
+    assert_eq!(seen[..204], want[..]);
+
+    let first = &c.post(OPEN, json!({})).await.body["runs"][0];
+    assert_eq!(first["wait_kind"], "action_approval");
+    assert_eq!(first["reason_code"], "action_approval_required");
+    assert_eq!(first["action_key"], "git.push");
+    for bad in [
+        json!({"after": {"waiting_since_ms": 1, "run_id": "x"}}),
+        json!({"after": {"waiting_since_ms": 1}}),
+    ] {
+        let r = c.post(OPEN, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+}
+
+/// A value from a newer cell costs only itself. A run that cannot be shown
+/// at all is never left out in silence.
+#[tokio::test]
+async fn a_run_that_cannot_be_shown_makes_the_list_incomplete() {
+    let t = topology(&["d-1", "d-2"], &["s-1"]).await;
+    let c = t.h.client("tenant-ob", "seat-ob").await;
+    run(&c, true).await;
+    let (home, _) = one_database(&t);
+    let known = "00000000-0000-4000-8000-000000000001";
+    let mut newer = waiting(0, known);
+    newer.wait_kind = Some("riddle".into());
+    newer.action_key = Some("not an\nid".into());
+    home.also_open(vec![newer.clone()]);
+    let list = open(&c).await;
+    assert_eq!(list.get("incomplete"), None);
+    assert_eq!(list["runs"][0]["run_id"], known);
+    assert_eq!(list["runs"][0].get("wait_kind"), None);
+    assert_eq!(list["runs"][0].get("action_key"), None);
+    assert_eq!(list["runs"][0]["waits_for_person"], true);
+
+    home.also_open(vec![newer, waiting(1, "not-a-run")]);
+    let list = open(&c).await;
+    assert_eq!(list["incomplete"], true, "{list}");
+    assert_eq!(ids(&list).len(), 2, "{list}");
 }

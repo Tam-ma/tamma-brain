@@ -3598,7 +3598,19 @@ pub struct CancelRunRequest {
 /// whatever computer it was started.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OpenRunsRequest {}
+pub struct OpenRunsRequest {
+    /// The last run of the page before; absent for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<OpenRunsAfter>,
+}
+
+/// Where a page of open runs starts: behind the run with these two values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRunsAfter {
+    pub waiting_since_ms: u64,
+    pub run_id: String,
+}
 
 /// An unfinished root run, for a person who looks for what still waits. No
 /// question, step or token.
@@ -3616,6 +3628,13 @@ pub struct OpenRun {
     pub waiting_for: WaitingFor,
     /// A person is asked, by the run or by a run below it.
     pub waits_for_person: bool,
+    /// Of the oldest open question, like the two after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_kind: Option<HumanWaitKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
     /// When the oldest open question was asked; without one, when the run
     /// last moved.
     pub waiting_since_ms: u64,
@@ -3629,8 +3648,12 @@ pub struct OpenRunsResponse {
     pub protocol_version: String,
     /// The longest waiting first, at most [`limits::MAX_OPEN_RUNS`].
     pub runs: Vec<OpenRun>,
-    /// The seat has more open runs than are listed.
+    /// There are more behind the last one: ask again with `after`.
     pub more: bool,
+    /// A run was reported that this gateway cannot show: the list is not
+    /// everything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// `POST /v1/workflows/open/cancel`: end a root run of the seat, with the
@@ -4204,8 +4227,8 @@ pub mod internal {
     use super::{
         AnsweredBy, Assumption, AutonomyLevel, BudgetHint, CellPool, ChildOutcome, ChildState,
         DocumentSummary, EscalationDirective, EvaluateKind, ExactCall, HaltReason, HumanWaitKind,
-        IssueContext, ModelTier, ProviderOffer, ResumeState, Role, RunContext, SeatTier,
-        StepReceipt, WaitOption, WaitQuestion,
+        IssueContext, ModelTier, OpenRunsAfter, ProviderOffer, ResumeState, Role, RunContext,
+        SeatTier, StepReceipt, WaitOption, WaitQuestion,
     };
 
     /// Path prefix served by every Elsa cell.
@@ -4780,6 +4803,8 @@ pub mod internal {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     pub struct InternalCellOpenRunsRequest {
         pub caller: InternalCaller,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub after: Option<OpenRunsAfter>,
     }
 
     /// One open run as the cell reports it.
@@ -4795,6 +4820,12 @@ pub mod internal {
         /// `human`, `step` or `children`.
         pub waiting_for: String,
         pub waits_for_person: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub wait_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub action_key: Option<String>,
         pub waiting_since_ms: u64,
         pub started_at_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
