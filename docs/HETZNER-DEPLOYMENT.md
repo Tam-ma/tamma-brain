@@ -242,11 +242,20 @@ Before it, both pools ran `sha-cc645aa`. CI's cell contract job "live sha-bf98df
 - A run of any flow that waits for a person is kept until the person answers or cancels it (Tamma #901). Before, only the runs of store flows were; a built-in flow's run was deleted 46 hours after it last moved, and 166 hours after its start at the latest.
 - Loops in the built-in Desktop flows ask the person, or go on with what they know, where they started again or went round for ever (Tamma #898).
 
-**Rollback** to `sha-cc645aa`, Desktop first if both pools moved. **It can delete waiting runs:** the older cells' clean-up starts right after they do, and removes every built-in flow's run that has waited longer than 46 hours, or that started more than 166 hours ago. To keep them, first give the Desktop cells a higher `TAMMA_BRAIN_CELL_RUN_RETENTION_HOURS` and `TAMMA_BRAIN_CELL_RUN_MAX_AGE_HOURS` in `deploy/docker-compose.cells.yml`, which passes neither today. Every other run goes on: the engine number is the same.
+**Rollback** to `sha-cc645aa` or any older image, Desktop first if both pools moved. **It can delete runs that wait for a person.** The older cells' clean-up starts right after they do, and removes every built-in flow's run that has waited longer than 46 hours, or that started more than 166 hours ago. What it removed is gone. So **count first**, while the newer cells still run:
 
-#### Moving the cells to `sha-c9dc5e4` (still engine 25)
+1. Deploy once more with the tags both pools have now, and read `paused runs: <pool> <N>` in the log. The count in the log of the rollback itself comes too late: the cells are recreated right after it.
+2. **`0` in the pool you roll back:** go on. **Any other number, or `unknown`:** don't roll back yet. The number also has runs that wait for a computer; the log can't tell them apart, so take each as a person's.
+3. To keep them, first merge a change that gives that pool's cells a higher `TAMMA_BRAIN_CELL_RUN_RETENTION_HOURS` and `TAMMA_BRAIN_CELL_RUN_MAX_AGE_HOURS` in `deploy/docker-compose.cells.yml`, which passes neither today. Then roll back.
+4. Count again after the rollback. A lower number than before needs a reason.
 
-Both pools run `sha-bf98df1`. CI's cell contract job "engine 25, c9dc5e4a" checks `sha-c9dc5e4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bf98df1` with runs paused on it, and the rollback to `bf98df1` on the same databases. The gateway needs no change first. The gateway changes that use the new calls (#148, #149, #150) are merged only after **both** pools run it.
+This holds from every image since `sha-bf98df1`, so also from `sha-c9dc5e4`. Every other run goes on: the engine number is the same.
+
+#### Moving the cells to `sha-c9dc5e4` (still engine 25): done
+
+**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `c0c57c2`.** No run was open at the move, and no flow was skipped. Each SaaS cell logged one `503` from its own health check while it started.
+
+Before it, both pools ran `sha-bf98df1`. CI's cell contract job "engine 25, c9dc5e4a" checks `sha-c9dc5e4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bf98df1` with runs paused on it, and the rollback to `bf98df1` on the same databases. The gateway needs no change first. The gateway changes that use the new calls (#148, #149, #150) are merged only after **both** pools run it.
 
 1. **SaaS first, then Desktop**, with `sha-c9dc5e4` and the same checks as for engine 25.
 
@@ -255,7 +264,7 @@ Both pools run `sha-bf98df1`. CI's cell contract job "engine 25, c9dc5e4a" check
 - Runs of the current versions that start after the move (Tamma #900): a failed verification goes back to the developer with its output, a stage that passes starts its count over, and a denied commit asks the person ("Commit it after all", "Change something first", "Stop this work") where the run ended before. A run that is open during the move goes on as it began.
 - The cells answer the calls to list and cancel a seat's open runs, to say that a step waits for a person, and to go on with a run after a lost answer (Tamma #902, #903, #904). No client reaches them before the gateway has them.
 
-**Rollback** to `sha-bf98df1`, Desktop first if both pools moved. If the gateway already has #148, #149 or #150, its calls then answer `503` until the cells are back. A step that waits for a person is no longer protected from the 24 hours of a quiet run.
+**Rollback** to `sha-bf98df1`, Desktop first if both pools moved. It keeps waiting runs; going further back does not (the section above). If the gateway already has #148, #149 or #150, its calls then answer `503` until the cells are back. A step that waits for a person is no longer protected from the 24 hours of a quiet run.
 
 **Rolling the gateway back.** Don't roll it back past the merge of #142 while a `desktop-requirements` with `untilAnswered` is in the store: a gateway from before it answers a receipt with `settled_by` with `400`, and the runs that need it cannot say what settled a question. Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
