@@ -139,6 +139,9 @@ pub const GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = CAPABILITY_REQUIREM
 /// `POST /v1/workflows/open` and `POST /v1/workflows/open/cancel`: the
 /// seat's open runs, listed and cancelled without a run token.
 pub const GATEWAY_CAPABILITY_OPEN_RUNS: &str = "open_runs";
+/// [`RespondRequest::step_waits_for_person`]: a gateway before it refuses
+/// the field.
+pub const GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON: &str = "step_waits_for_person";
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
 /// and only for what this gateway does take.
@@ -146,6 +149,7 @@ pub const GATEWAY_CAPABILITIES: &[&str] = &[
     GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH,
     GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY,
     GATEWAY_CAPABILITY_OPEN_RUNS,
+    GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON,
 ];
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).
@@ -3348,6 +3352,12 @@ pub struct RespondRequest {
     /// the bounded suspension window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_state: Option<ResumeState>,
+    /// Only with `resume_state`, at a step of a run on the cells: `true`
+    /// when the step waits for a person in a card on the computer, `false`
+    /// when it no longer does. While it waits, the cell never closes or
+    /// deletes the run for being quiet. The receipt of the step ends it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_waits_for_person: Option<bool>,
     /// Optional client idempotency key; retries with the same key return the
     /// original response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3544,6 +3554,10 @@ pub struct ActiveRun {
     pub stage_id: String,
     pub stage_label: String,
     pub waiting_for: WaitingFor,
+    /// Since when the step waits for a person in a card on the computer,
+    /// while the client says so ([`RespondRequest::step_waits_for_person`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_waits_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<ActiveWait>,
     /// Tamma #888: the cell cannot read the step or wait this run is at, so
@@ -3626,7 +3640,8 @@ pub struct OpenRun {
     pub stage_label: String,
     /// What the root run is at.
     pub waiting_for: WaitingFor,
-    /// A person is asked, by the run or by a run below it.
+    /// A person is asked, by the run or by a run below it, or a step waits
+    /// for one in a card on the computer. That one has no `wait_kind`.
     pub waits_for_person: bool,
     /// Of the oldest open question, like the two after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3822,6 +3837,21 @@ pub enum HaltCode {
 pub struct HaltReason {
     pub code: HaltCode,
     pub message: String,
+    /// Why, when the code does not say it.
+    #[serde(
+        default,
+        deserialize_with = "known_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason_code: Option<HaltReasonCode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HaltReasonCode {
+    /// With `run_expired`: the computer sent no news of the run for too long
+    /// (24 hours), so the cell closed it.
+    NoNews,
 }
 
 // ---------------------------------------------------------------------------
@@ -4509,6 +4539,9 @@ pub mod internal {
         pub answered_by: Option<AnsweredBy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resume_state: Option<ResumeState>,
+        /// As in the client's respond. A cell before it ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub step_waits_for_person: Option<bool>,
         /// True when the gateway determined the client's bounded suspension
         /// window expired; instructs the cell to terminate the parked instance
         /// cleanly (`wait_expired` / `run_expired`) and record `run.finished`.
@@ -4745,6 +4778,9 @@ pub mod internal {
         pub stage_label: String,
         /// `human`, `step` or `children`.
         pub waiting_for: String,
+        /// Since when the step waits for a person on the computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub step_waits_since_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub decision: Option<InternalCellDecision>,
         /// Tamma #888: `true` when the cell cannot read what it stored for

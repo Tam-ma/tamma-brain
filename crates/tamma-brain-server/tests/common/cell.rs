@@ -137,6 +137,8 @@ struct Inner {
     fail_error: Mutex<Option<(u16, Value)>>,
     /// The next answer as raw JSON text, escaped as the test wrote it.
     fail_text: Mutex<Option<(u16, String)>>,
+    /// Per instance: since when its step waits for a person, as reported.
+    step_waits: Mutex<HashMap<String, u64>>,
     /// More runs for every `/workflows/open`.
     open_extra: Mutex<Option<Vec<InternalOpenRun>>>,
     /// When set, the next owner cancel answers with this decision.
@@ -293,6 +295,7 @@ impl MockCell {
             fail_with: AtomicU16::new(0),
             fail_error: Mutex::new(None),
             fail_text: Mutex::new(None),
+            step_waits: Mutex::new(HashMap::new()),
             open_extra: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
@@ -2041,6 +2044,17 @@ async fn respond_now(
         if inst.pending_wait.is_some() {
             return bridge_conflict("not_resumable");
         }
+        let mut waits = inner.step_waits.lock().expect("lock");
+        match req.step_waits_for_person {
+            Some(true) => {
+                waits.entry(req.elsa_instance_id.clone()).or_insert(now);
+            }
+            Some(false) => {
+                waits.remove(&req.elsa_instance_id);
+            }
+            None => {}
+        }
+        drop(waits);
         if req.expired {
             let bm = advance_bookmark(&inner, &req.elsa_instance_id, "done");
             if let Some(i) = inner
@@ -2077,6 +2091,7 @@ async fn respond_now(
                 InternalCellDecision::Halt(HaltReason {
                     code: HaltCode::WaitExpired,
                     message: format!("run {:?} window expired", rs),
+                    reason_code: None,
                 }),
             );
         }
@@ -2275,6 +2290,7 @@ async fn active(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let inner = database_of(&inner);
+    let step_waits = inner.step_waits.lock().expect("lock").clone();
     let runs = inner
         .instances
         .lock()
@@ -2302,6 +2318,7 @@ async fn active(
                 stage_id: i.stage.clone(),
                 stage_label: "Ask \u{7}questions".into(),
                 waiting_for: if human { "human" } else { "step" }.into(),
+                step_waits_since_ms: step_waits.get(id).copied(),
                 decision: i
                     .last_wait
                     .clone()
@@ -2491,6 +2508,7 @@ async fn cancel(
     let halted = InternalCellDecision::Halt(HaltReason {
         code: HaltCode::Cancelled,
         message: "cancelled by the user".into(),
+        reason_code: None,
     });
     // Cancelling a parent halts its unfinished children too.
     for id in children.iter().chain([&instance_id]) {

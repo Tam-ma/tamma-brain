@@ -8198,6 +8198,7 @@ async fn child_runs_can_be_cancelled() {
             InternalCellDecision::Halt(HaltReason {
                 code: HaltCode::StepBudgetExhausted,
                 message: "budget".into(),
+                reason_code: None,
             }),
             "halt",
             Some(("code", json!("step_budget_exhausted"))),
@@ -8224,6 +8225,7 @@ async fn child_runs_can_be_cancelled() {
         cell.cancel_next_with(InternalCellDecision::Halt(HaltReason {
             code,
             message: "ended by the cell".into(),
+            reason_code: None,
         }));
         let r = cancel(&owner, &ch["child_run_token"]).await;
         assert_eq!(r.status, StatusCode::OK, "{wire}: {}", r.body);
@@ -8378,6 +8380,7 @@ async fn elsa_work_until_done_no_deadline_budget_rejection_and_unknown_instance(
         cell.next_step_with(InternalCellDecision::Halt(HaltReason {
             code,
             message: "budget".into(),
+            reason_code: None,
         }));
         let r = owner
             .next(&c2.run_token, c2.step_seq, &c2.stage, receipt(&["plan"]))
@@ -10660,6 +10663,7 @@ async fn active_runs_name_children_by_their_client_run_ids() {
             stage_id: "red".into(),
             stage_label: "Red".into(),
             waiting_for: "step".into(),
+            step_waits_since_ms: None,
             decision: None,
             decision_unreadable: None,
             decision_unreadable_reason: None,
@@ -12707,6 +12711,7 @@ async fn a_cancel_never_seals_a_second_proof_for_a_finished_child() {
     t.desktop[0].cancel_next_with(InternalCellDecision::Halt(HaltReason {
         code: HaltCode::WaitExpired,
         message: "the wait expired".into(),
+        reason_code: None,
     }));
     let ended = cancel(&owner, &child.run_token).await;
     assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
@@ -12903,6 +12908,7 @@ fn halt(code: HaltCode) -> InternalCellDecision {
     InternalCellDecision::Halt(HaltReason {
         code,
         message: "ended by the cell".into(),
+        reason_code: None,
     })
 }
 
@@ -13478,6 +13484,7 @@ async fn a_token_key_rotation_never_renames_a_child() {
         stage_id: "red".into(),
         stage_label: "Red".into(),
         waiting_for: "step".into(),
+        step_waits_since_ms: Some(1_700_000_000_000),
         decision: None,
         decision_unreadable: None,
         decision_unreadable_reason: None,
@@ -19582,6 +19589,10 @@ mod engine25;
 // Open runs, listed and cancelled by the seat without a run token.
 #[path = "elsa_cells/open_runs.rs"]
 mod open_runs;
+
+/// A step that waits for a person in a card on the computer.
+#[path = "elsa_cells/step_waits.rs"]
+mod step_waits;
 
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]

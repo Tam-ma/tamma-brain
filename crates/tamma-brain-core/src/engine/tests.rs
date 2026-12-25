@@ -929,6 +929,7 @@ fn respond_req(run: &Run, wait_id: Option<&str>, choice: Option<&str>) -> Respon
         answer: None,
         answered_by: Some(AnsweredBy::User),
         resume_state: None,
+        step_waits_for_person: None,
         client_request_id: None,
     }
 }

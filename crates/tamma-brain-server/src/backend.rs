@@ -1616,6 +1616,7 @@ fn public_run(
         stage_id: r.stage_id,
         stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
         waiting_for,
+        step_waits_since_ms: r.step_waits_since_ms,
         wait,
         decision_unreadable: unreadable.then_some(true),
         decision_unreadable_reason: r.decision_unreadable_reason.filter(|_| unreadable),
@@ -2927,6 +2928,7 @@ impl ElsaCellBackend {
             answer: None,
             answered_by: None,
             resume_state: Some(ResumeState::Interrupted),
+            step_waits_for_person: None,
             expired: false,
             capabilities: None,
         };
@@ -3246,6 +3248,7 @@ impl ElsaCellBackend {
                 let d = Decision::Halt(HaltReason {
                     code,
                     message: sanitize_text(&h.message, MAX_MESSAGE_CHARS),
+                    reason_code: h.reason_code,
                 });
                 self.terminal(next, FLAG_HALTED, d, now_ms)
             }
@@ -3305,6 +3308,7 @@ impl ElsaCellBackend {
             let d = Decision::Halt(HaltReason {
                 code: HaltCode::PolicyViolation,
                 message: "maximum workflow depth reached".into(),
+                reason_code: None,
             });
             return self.terminal(parent, FLAG_HALTED, d, now_ms);
         }
@@ -3865,6 +3869,13 @@ impl ElsaCellBackend {
                     .into(),
             ));
         }
+        if req.step_waits_for_person.is_some()
+            && (req.resume_state.is_none() || claims.is_awaiting_human())
+        {
+            return Err(CoreError::BadRequest(
+                "step_waits_for_person is sent with resume_state, at a step".into(),
+            ));
+        }
         let (wait_id, choice, expired) = if req.resume_state.is_some() {
             if req.wait_id.is_some() || req.choice.is_some() {
                 return Err(CoreError::BadRequest(
@@ -3940,6 +3951,7 @@ impl ElsaCellBackend {
                 .map(|a| sanitize_text(a, L::MAX_ANSWER_CHARS)),
             answered_by: req.answered_by,
             resume_state: req.resume_state,
+            step_waits_for_person: req.step_waits_for_person,
             expired,
             capabilities: sent.clone(),
         };
@@ -4120,6 +4132,7 @@ impl ElsaCellBackend {
             answer: None,
             answered_by: None,
             resume_state: req.resume_state,
+            step_waits_for_person: None,
             expired: false,
             capabilities: sent.clone(),
         };

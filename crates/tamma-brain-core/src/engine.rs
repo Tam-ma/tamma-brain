@@ -1221,6 +1221,10 @@ impl Engine {
                 "resume_state cannot be combined with wait_id or choice",
             ));
         }
+        // Lite has no clean-up of quiet runs to hold back.
+        if req.step_waits_for_person.is_some() {
+            return Err(bad("step_waits_for_person is for runs on the full Brain"));
+        }
         // Tamma #803: a reason the client could not show a wait stands in
         // for the choice. No pack wait has a text to fill or questions to
         // show, so it is refused with the cell's code for such a wait.
@@ -1638,6 +1642,7 @@ impl Engine {
         a.response.decision = Decision::Halt(HaltReason {
             code,
             message: message.into(),
+            reason_code: None,
         });
         Ok(a)
     }
@@ -1703,6 +1708,7 @@ impl Engine {
             _ => Decision::Halt(HaltReason {
                 code: HaltCode::PolicyViolation,
                 message: "halted".into(),
+                reason_code: None,
             }),
         };
         Ok(Advanced {

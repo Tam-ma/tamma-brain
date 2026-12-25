@@ -699,8 +699,30 @@
         },
         "message": {
           "type": "string"
+        },
+        "reason_code": {
+          "description": "Why, when the code does not say it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HaltReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
+    },
+    "HaltReasonCode": {
+      "oneOf": [
+        {
+          "description": "With `run_expired`: the computer sent no news of the run for too long (24 hours), so the cell closed it.",
+          "type": "string",
+          "enum": [
+            "no_news"
+          ]
+        }
+      ]
     },
     "HashBinding": {
       "description": "The locked hash a person's answer is for (Tamma #800).",
@@ -850,6 +872,15 @@
         },
         "started_at_ms": {
           "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "step_waits_since_ms": {
+          "description": "Since when the step waits for a person on the computer.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
           "minimum": 0.0
         },

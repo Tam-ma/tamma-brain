@@ -99,6 +99,15 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "step_waits_since_ms": {
+          "description": "Since when the step waits for a person in a card on the computer, while the client says so ([`RespondRequest::step_waits_for_person`]).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "updated_at_ms": {
           "type": "integer",
           "format": "uint64",

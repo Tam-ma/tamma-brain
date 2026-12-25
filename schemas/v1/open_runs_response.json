@@ -122,7 +122,7 @@
           "minimum": 0.0
         },
         "waits_for_person": {
-          "description": "A person is asked, by the run or by a run below it.",
+          "description": "A person is asked, by the run or by a run below it, or a step waits for one in a card on the computer. That one has no `wait_kind`.",
           "type": "boolean"
         },
         "workflow_id": {
