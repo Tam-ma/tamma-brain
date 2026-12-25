@@ -61,8 +61,10 @@ fn not_announced(what: &str, step: &Value) {
     );
 }
 
+/// As Tamma Desktop sends it: `action_key` is optional, and it names none at
+/// a commit.
 fn nothing_to_do() -> Value {
-    json!({"status": "failed", "documents": [], "action_key": "commit",
+    json!({"status": "failed", "documents": [],
            "action_outcome": NOTHING_TO_DO, "notes": REASON})
 }
 
