@@ -301,8 +301,10 @@ jobs:
             gateway_red_tests_edited: "1"
             gateway_refusal_dispute: "1"
             gateway_refusal_flows: "1"
-          # The cells in production: ghcr.io/tam-ma/tamma-elsa:sha-314d8b4 on all
-          # four cells. Built here from the same commit, with the test store build arg
+          # The cells before those in production (sha-cc645aa since 2026-12-25, the
+          # entry above): ghcr.io/tam-ma/tamma-elsa:sha-314d8b4, the image to go back
+          # to. The entries get their new names with the next cell.
+          # Built here from the same commit, with the test store build arg
           # as above: production's image trusts production's flow store, this one the
           # run's own. Tamma 314d8b44 (engine 24: #892, a wait's option says that it
           # approves, approves; #893, a commit that had nothing to commit,
@@ -310,8 +312,7 @@ jobs:
           # the engine its caller declares).
           - name: live sha-314d8b4
             ref: 314d8b447a6da450bcc60770ff0710b01c5e3918
-            # From the cells before (sha-4f6b6f9), on whose databases the production
-            # cells now run, and back to them: the image to go back to.
+            # From the cells before (sha-4f6b6f9), and back to them.
             upgrade_from: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
             rollback_to: 4f6b6f9468dbb936f2e470b3015cbe4481b123b3
             upgrade_runs: "1"

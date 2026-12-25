@@ -186,7 +186,7 @@ CI's rollback check ran the first three points on `b1bd00b` cells (`real_cell_di
 
 #### Moving the cells from engine 23 to engine 24 (`sha-314d8b4`): done
 
-**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `c4e11de`.** No run was open at the move, and no flow was skipped or left out. The cells in production run `sha-314d8b4`. Each SaaS cell logged one error before it started listening, as in the moves to engines 22 and 23. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-4f6b6f9`. That rollback has not been run in production.
+**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `c4e11de`.** No run was open at the move, and no flow was skipped or left out. Both pools moved on to engine 25 (`sha-cc645aa`) later the same day, the section below. Each SaaS cell logged one error before it started listening, as in the moves to engines 22 and 23. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-4f6b6f9`. That rollback has not been run in production.
 
 Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "live sha-314d8b4" checks `sha-314d8b4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `4f6b6f9` with runs paused on it, and the rollback to `4f6b6f9` on the same databases. Before the engine 25 cell was added, that job was called "engine 24, 314d8b44".
 
@@ -210,9 +210,11 @@ Before it, both pools ran `sha-4f6b6f9`. CI's cell contract job "live sha-314d8b
 
 CI's rollback check runs all three points on `4f6b6f9` cells (`real_cell_disputes`).
 
-#### Moving the cells from engine 24 to engine 25 (`sha-cc645aa`)
+#### Moving the cells from engine 24 to engine 25 (`sha-cc645aa`): done
 
-Both pools run `sha-314d8b4`. CI's cell contract job "engine 25, cc645aa0" checks `sha-cc645aa` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
+**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `2f8f09c`.** No run was open at the move, and no flow was skipped. The cells in production run `sha-cc645aa`. Each SaaS cell logged one error before it started listening, as in the moves before, and `saas-cell-2` logged one `503` from its own health check while it started. The steps stay here as they were run, for a rollback to `sha-314d8b4`. That rollback has not been run in production.
+
+Before it, both pools ran `sha-314d8b4`. CI's cell contract job "engine 25, cc645aa0" checks `sha-cc645aa` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `314d8b4` with runs paused on it, and the rollback to `314d8b4` on the same databases.
 
 0. **The gateway first**, at the merge of #142 or later. An older one refuses a receipt with `settled_by` (`400`), and never tells the cell that a client declares `requirements_settled_by`.
 1. **SaaS first, then Desktop**, with `sha-cc645aa` and the same checks as for engine 24, the look for flows that were left out included.
