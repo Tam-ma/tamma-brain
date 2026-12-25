@@ -1391,7 +1391,7 @@ async fn real_cell_disputes() {
     } else {
         None
     };
-    let mut left_25 = if engine_25_found() {
+    let mut left_25 = if engine_25_found() && engine < 25 {
         Some(Engine25Left::leave(&h).await)
     } else {
         None

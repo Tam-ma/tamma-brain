@@ -158,7 +158,7 @@ Not checked in CI: whether a wait that Tamma #848 opened with no deadline on the
 
 **Done on 2026-12-24, both pools, SaaS first, with the gateway at `4f68785`.** No run was open at the move. The image is Tamma 4f6b6f94, engine 23: #889, and #888's `run_unreadable`. Both pools moved on to engine 24 (`sha-314d8b4`) on 2026-12-25 (UTC), the section below. `saas-cell-2` and `desktop-cell-2` each logged one `503` from their own health check while they started; both were ready at the end of the deploy. Each SaaS cell also logged one error before it started listening, as in the move to engine 22. The steps stay here as they were run, for the effects on runs and for a rollback to `sha-b1bd00b`.
 
-Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" checks `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. Since the engine 24 cell was added, that job is called "live sha-4f6b6f9"; `b1bd00b` is the image before. The rollback below has not been run in production.
+Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b6f94" (later "live sha-4f6b6f9"), which ran until the engine 25 cell was added, checked `sha-4f6b6f9` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `b1bd00b` with runs paused on it, and the rollback to `b1bd00b` on the same databases. `b1bd00b` is the image before. The rollback below has not been run in production.
 
 0. **The gateway first**, from the PR that added this section, or later. An older one refuses a receipt with `tool_sha256` (`400`) and drops `accepted_open_findings`. Desktop sends `tool_sha256` only to a gateway that lists `refusal_tool_hash` in `x-tamma-gateway-capabilities`. This gateway works with `b1bd00b` cells too: they ignore `tool_sha256`. Leave both pool variables at `sha-b1bd00b`, and pass no `elsa_image_tag`, until `GET /version` shows this PR's merge commit or a later one.
 1. **SaaS first, then Desktop**, with `sha-4f6b6f9` and the same checks as for engine 22.
@@ -182,7 +182,7 @@ Before it, both pools ran `sha-b1bd00b`. CI's cell contract job "engine 23, 4f6b
 - New starts take the newest version those cells can run.
 - A run that cannot be read is not refused by name there, since `b1bd00b` does not have #888.
 
-CI's rollback check runs the first three points on `b1bd00b` cells (`real_cell_disputes`). The older cells' rules for engines 20 to 22 (points 1 to 5 above) do not apply between these two images.
+CI's rollback check ran the first three points on `b1bd00b` cells (`real_cell_disputes`) until then. The older cells' rules for engines 20 to 22 (points 1 to 5 above) do not apply between these two images.
 
 #### Moving the cells from engine 23 to engine 24 (`sha-314d8b4`): done
 
@@ -222,7 +222,7 @@ Both pools run `sha-314d8b4`. CI's cell contract job "engine 25, e769c78a" check
 
 **Rollback** to `sha-314d8b4`, Desktop first if both pools moved.
 
-- A run of a flow version that needs engine 25 is refused with `409` (`conflict: needs_newer_cell`) and left as it is for the newer cells.
+- A run of a flow version that needs engine 25 is refused with `409` (`conflict: needs_newer_cell`) and left as it is for the newer cells. Every other run goes on.
 - A new requirements run is of the version before, for every client. `settled_by` on its receipts is ignored.
 
 CI's rollback check runs both points on `314d8b4` cells (`real_cell_disputes`).

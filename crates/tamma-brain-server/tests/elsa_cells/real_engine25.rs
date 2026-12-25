@@ -43,9 +43,15 @@ fn written() -> Value {
 }
 
 /// One step, which must lead to `stage`.
-async fn to_stage(c: &Client<'_>, cur: &mut Cursor, receipt: Value, stage: &str) -> Value {
+async fn to_stage(
+    c: &Client<'_>,
+    cur: &mut Cursor,
+    receipt: Value,
+    stage: &str,
+    caps: &str,
+) -> Value {
     let from = cur.stage.clone();
-    let (kind, step) = step_as(c, cur, receipt, CAPS).await;
+    let (kind, step) = step_as(c, cur, receipt, caps).await;
     eprintln!(">>> {CHECK}: requirements: {from} -> {kind} {}", cur.stage);
     assert_eq!(kind, "execute", "after {from}: {}", shown(&step));
     assert_eq!(cur.stage, stage, "after {from}: {}", shown(&step));
@@ -53,9 +59,9 @@ async fn to_stage(c: &Client<'_>, cur: &mut Cursor, receipt: Value, stage: &str)
 }
 
 /// One step, which must lead to a wait.
-async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value) -> Value {
+async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value, caps: &str) -> Value {
     let from = cur.stage.clone();
-    let (kind, wait) = step_as(c, cur, receipt, CAPS).await;
+    let (kind, wait) = step_as(c, cur, receipt, caps).await;
     eprintln!(
         ">>> {CHECK}: requirements: {from} -> {kind} {} {}",
         wait["wait_id"], wait["reason_code"]
@@ -67,28 +73,29 @@ async fn to_wait(c: &Client<'_>, cur: &mut Cursor, receipt: Value) -> Value {
 /// A run at its first `ask`: the assessment says that something is open.
 async fn at_ask(c: &Client<'_>, caps: &str) -> Cursor {
     let mut cur = started(c, FLOW, caps).await;
-    clarify(c, &mut cur).await;
+    clarify(c, &mut cur, caps).await;
     cur
 }
 
-async fn clarify(c: &Client<'_>, cur: &mut Cursor) {
+async fn clarify(c: &Client<'_>, cur: &mut Cursor, caps: &str) {
     assert_eq!(cur.stage, "assess");
     to_stage(
         c,
         cur,
         said_by_step(json!({"verdict": "clarify", "cause_unknown": false})),
         "ask",
+        caps,
     )
     .await;
 }
 
 /// The person answers, and the answers are folded in: at `assess` again.
-async fn answered_by_the_person(c: &Client<'_>, cur: &mut Cursor, wait: &Value) {
-    let (kind, step) = answered(c, cur, wait, ("answer", Some("user")), CAPS).await;
+async fn answered_by_the_person(c: &Client<'_>, cur: &mut Cursor, wait: &Value, caps: &str) {
+    let (kind, step) = answered(c, cur, wait, ("answer", Some("user")), caps).await;
     assert_eq!(kind, "execute", "{}", shown(&step));
     assert_eq!(cur.stage, "incorporate", "{}", shown(&step));
     let folded = said_by_step(json!({"new_questions": false}));
-    to_stage(c, cur, folded, "assess").await;
+    to_stage(c, cur, folded, "assess", caps).await;
 }
 
 /// The options of `wait` that the Orchestrator may pick.
@@ -106,10 +113,10 @@ fn marked(wait: &Value) -> Vec<&str> {
 async fn at_the_general_question(c: &Client<'_>, cur: &mut Cursor, round: u32) -> Value {
     assert_eq!(cur.stage, "ask");
     let before = cur.step_seq;
-    // The gateway drops a value it does not know: nothing is settled.
-    to_stage(c, cur, nothing_asked(Some("made_up")), "ask").await;
+    // A value nobody knows settles nothing.
+    to_stage(c, cur, nothing_asked(Some("made_up")), "ask", CAPS).await;
     assert!(cur.step_seq > before, "a step of its own");
-    let wait = to_wait(c, cur, nothing_asked(None)).await;
+    let wait = to_wait(c, cur, nothing_asked(None), CAPS).await;
     assert_eq!(wait["reason_code"], UNSETTLED, "{}", shown(&wait));
     let questions = wait["questions"].as_array().expect("questions");
     assert_eq!(questions.len(), 1, "{}", shown(&wait));
@@ -120,9 +127,9 @@ async fn at_the_general_question(c: &Client<'_>, cur: &mut Cursor, round: u32) -
 
 /// The approval after `write`: whether the document rests on assumptions,
 /// and why.
-async fn at_approval(c: &Client<'_>, cur: &mut Cursor, assumed: Option<&str>) -> Value {
+async fn at_approval(c: &Client<'_>, cur: &mut Cursor, assumed: Option<&str>, caps: &str) -> Value {
     assert_eq!(cur.stage, "write");
-    let wait = to_wait(c, cur, written()).await;
+    let wait = to_wait(c, cur, written(), caps).await;
     assert_eq!(wait["reason_code"], "requirements_review");
     assert_eq!(
         wait["assumed"] == true,
@@ -140,11 +147,13 @@ async fn at_approval(c: &Client<'_>, cur: &mut Cursor, assumed: Option<&str>) ->
 }
 
 /// A run of the version before: an `ask` with no question is the end of the
-/// questions, whatever it says settled them. Returns its approval.
+/// questions, whatever it says settled them (an older client says nothing).
+/// Returns its approval.
 async fn on_the_version_before(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
     let mut cur = at_ask(c, caps).await;
-    to_stage(c, &mut cur, nothing_asked(Some("answers")), "write").await;
-    let wait = at_approval(c, &mut cur, Some("no_new_questions")).await;
+    let settled_by = (caps == CAPS).then_some("answers");
+    to_stage(c, &mut cur, nothing_asked(settled_by), "write", caps).await;
+    let wait = at_approval(c, &mut cur, Some("no_new_questions"), caps).await;
     (cur, wait)
 }
 
@@ -183,11 +192,11 @@ pub(super) async fn asks_until_answered(c: &Client<'_>) {
     for round in 1..=4 {
         let question = json!({"questions": [
             {"text": format!("Made-up question {round}?"), "options": ["The default"]}]});
-        let wait = to_wait(c, &mut cur, said_by_step(question)).await;
+        let wait = to_wait(c, &mut cur, said_by_step(question), CAPS).await;
         assert_eq!(wait["reason_code"], "clarifying_questions", "round {round}");
         assert_eq!(wait["questions"][0]["id"], format!("r{round}q1"));
-        answered_by_the_person(c, &mut cur, &wait).await;
-        clarify(c, &mut cur).await;
+        answered_by_the_person(c, &mut cur, &wait, CAPS).await;
+        clarify(c, &mut cur, CAPS).await;
     }
     let wait = at_the_general_question(c, &mut cur, 5).await;
 
@@ -201,27 +210,29 @@ pub(super) async fn asks_until_answered(c: &Client<'_>) {
             "approval_requires_user",
         );
     }
+    let token = cur.run_token.clone();
     let (kind, same) = answered(c, &mut cur, &wait, ("escalate", Some("auto")), CAPS).await;
     assert_eq!(kind, "await_human", "{}", shown(&same));
     assert_eq!(same["wait_id"], wait["wait_id"], "{}", shown(&same));
+    assert_ne!(cur.run_token, token, "a run token of its own");
     assert_eq!(same["questions"], wait["questions"], "{}", shown(&same));
     let run = only_run(c, CAPS).await;
     assert_eq!(run["wait"]["wait_id"], wait["wait_id"], "{}", shown(&run));
-    answered_by_the_person(c, &mut cur, &same).await;
+    answered_by_the_person(c, &mut cur, &same, CAPS).await;
 
-    clarify(c, &mut cur).await;
-    to_stage(c, &mut cur, nothing_asked(Some("answers")), "write").await;
-    let wait = at_approval(c, &mut cur, None).await;
+    clarify(c, &mut cur, CAPS).await;
+    to_stage(c, &mut cur, nothing_asked(Some("answers")), "write", CAPS).await;
+    let wait = at_approval(c, &mut cur, None, CAPS).await;
     assert_eq!(marked(&wait), ["approve", "change"], "{}", shown(&wait));
 
     // One automatic change (`maxChangeRounds`), and the next is the person's.
     let (_, step) = answered(c, &mut cur, &wait, ("change", Some("auto")), CAPS).await;
     assert_eq!(cur.stage, "incorporate", "{}", shown(&step));
     let folded = said_by_step(json!({"new_questions": false}));
-    to_stage(c, &mut cur, folded, "assess").await;
+    to_stage(c, &mut cur, folded, "assess", CAPS).await;
     let clear = said_by_step(json!({"verdict": "proceed", "cause_unknown": false}));
-    to_stage(c, &mut cur, clear, "write").await;
-    let wait = at_approval(c, &mut cur, None).await;
+    to_stage(c, &mut cur, clear, "write", CAPS).await;
+    let wait = at_approval(c, &mut cur, None, CAPS).await;
     assert_eq!(marked(&wait), ["approve"], "{}", shown(&wait));
     let (kind, end) = answered(c, &mut cur, &wait, ("approve", Some("user")), CAPS).await;
     assert_eq!(kind, "complete", "{}", shown(&end));
@@ -231,8 +242,15 @@ pub(super) async fn asks_until_answered(c: &Client<'_>) {
 /// approval says why.
 pub(super) async fn left_to_tamma(c: &Client<'_>) {
     let mut cur = at_ask(c, CAPS).await;
-    to_stage(c, &mut cur, nothing_asked(Some("left_to_tamma")), "write").await;
-    at_approval(c, &mut cur, Some("left_to_tamma")).await;
+    to_stage(
+        c,
+        &mut cur,
+        nothing_asked(Some("left_to_tamma")),
+        "write",
+        CAPS,
+    )
+    .await;
+    at_approval(c, &mut cur, Some("left_to_tamma"), CAPS).await;
     cancelled(c, CHECK, &cur).await;
 }
 
@@ -241,6 +259,8 @@ pub(super) async fn left_to_tamma(c: &Client<'_>) {
 pub(super) struct Engine25Left<'a> {
     /// At the general question: the rollback cells do not run it.
     general: (Client<'a>, Cursor, Value),
+    /// A run of the version before, by an older client, at its questions.
+    older: (Client<'a>, Cursor, Value),
     /// Started on the rollback cells by a client that still declares the
     /// capability.
     before: (Client<'a>, Option<(Cursor, Value)>),
@@ -254,15 +274,24 @@ impl<'a> Engine25Left<'a> {
         let before = h
             .client_on("disputes", "e25-before", CellPool::Desktop)
             .await;
+        let older = h
+            .client_on("disputes", "e25-older", CellPool::Desktop)
+            .await;
+        let mut at_questions = at_ask(&older, OLDER).await;
+        let question = json!({"questions": [{"text": "Made-up question?", "options": []}]});
+        let question = said_by_step(question);
+        let asked = to_wait(&older, &mut at_questions, question, OLDER).await;
         let mut cur = at_ask(&general, CAPS).await;
         let wait = at_the_general_question(&general, &mut cur, 1).await;
         Self {
             general: (general, cur, wait),
+            older: (older, at_questions, asked),
             before: (before, None),
         }
     }
 
-    /// The older cells refuse the run and leave it as it is. A client that
+    /// The older cells refuse the run and leave it as it is. They carry on the
+    /// run of the version before, which the new cells wrote. A client that
     /// goes on sending what engine 25 takes gets the version they can run,
     /// and they ignore `settled_by`.
     pub(super) async fn on_rollback_cells(&mut self) {
@@ -274,21 +303,40 @@ impl<'a> Engine25Left<'a> {
         let r = resumed_as(c, cur, CAPS).await;
         too_new("the run at the general question", "asked where it is", &r);
 
+        let (c, cur, wait) = &mut self.older;
+        let list = after_swap(RB, "the seat's runs", || list_as(c, OLDER)).await;
+        assert_eq!(listed(&list), 1, "{}", shown(&list.body));
+        let run = &list.body["runs"][0];
+        assert_eq!(run["wait"]["wait_id"], wait["wait_id"], "{}", shown(run));
+        assert_eq!(run["wait"]["questions"], wait["questions"]);
+        answered_by_the_person(c, cur, wait, OLDER).await;
+        // Nothing new was opened: on assumptions, on this version.
+        let open = said_by_step(json!({"verdict": "clarify", "cause_unknown": false}));
+        to_stage(c, cur, open, "write", OLDER).await;
+        *wait = at_approval(c, cur, Some("no_new_questions"), OLDER).await;
+
         let (c, run) = &mut self.before;
-        after_swap(RB, "the seat's runs", || list_as(c, CAPS)).await;
+        let list = after_swap(RB, "the seat's runs", || list_as(c, CAPS)).await;
+        assert_eq!(listed(&list), 0, "{}", shown(&list.body));
         *run = Some(on_the_version_before(c, CAPS).await);
     }
 
-    /// Both go on, each on the version it was started with.
+    /// All go on, each on the version it was started with.
     pub(super) async fn on_new_cells_again(self) {
         let (c, mut cur, wait) = self.general;
         after_swap(RB, "the seat's runs", || list_as(&c, CAPS)).await;
-        answered_by_the_person(&c, &mut cur, &wait).await;
-        clarify(&c, &mut cur).await;
-        to_stage(&c, &mut cur, nothing_asked(Some("answers")), "write").await;
+        answered_by_the_person(&c, &mut cur, &wait, CAPS).await;
+        clarify(&c, &mut cur, CAPS).await;
+        to_stage(&c, &mut cur, nothing_asked(Some("answers")), "write", CAPS).await;
         cancelled(&c, RB, &cur).await;
 
+        let (c, mut cur, wait) = self.older;
+        after_swap(RB, "the seat's runs", || list_as(&c, OLDER)).await;
+        let (kind, end) = answered(&c, &mut cur, &wait, ("approve", Some("user")), OLDER).await;
+        assert_eq!(kind, "complete", "{}", shown(&end));
+
         let (c, run) = self.before;
+        after_swap(RB, "the seat's runs", || list_as(&c, CAPS)).await;
         let (mut cur, wait) = run.expect("started on the rollback cells");
         let (kind, end) = answered(&c, &mut cur, &wait, ("approve", Some("user")), CAPS).await;
         assert_eq!(kind, "complete", "{}", shown(&end));
