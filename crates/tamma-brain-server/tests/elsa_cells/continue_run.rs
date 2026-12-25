@@ -321,6 +321,93 @@ async fn a_part_that_ended_gives_its_proof_with_the_parent() {
     assert_eq!(joined.body["decision"]["kind"], "complete");
 }
 
+/// A part that ended with its answer lost, and its parent gone on with: the
+/// parent's id, its cursor, the part's id and the proof the parent was given.
+async fn proof_after_a_lost_end(t: &Topology, c: &Client<'_>) -> (String, Cursor, Value, Value) {
+    let (parent, child_id, mut child) = child_one_step_on(t, c).await;
+    let tokens = t.h.state.engine.tokens();
+    let id = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("claims")
+        .run_id
+        .to_string();
+    let (kind, done) = child.step(c, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+    let (again, next) = goes_on(c, &id).await;
+    let proof = next["decision"]["body"]["child_states"][0]["completion_proof"].clone();
+    assert!(proof.is_string(), "{next}");
+    (id, again, child_id, proof)
+}
+
+/// The part's last answer is lost, and then the parent's too. The same receipt
+/// gets the same answer, and the parent's own id says that it is over.
+#[tokio::test]
+async fn the_parents_lost_answer_is_given_again_for_the_same_proof() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-pl", "seat-pl", CellPool::Desktop)
+            .await;
+    let (id, parent, child_id, proof) = proof_after_a_lost_end(&t, &c).await;
+    let lost = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.body);
+    assert_eq!(lost.body["decision"]["kind"], "complete");
+
+    let again = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert!(again.raw == lost.raw, "{} {}", again.body, lost.body);
+
+    let over = go_on(&c, &id).await;
+    assert_eq!(over.body["outcome"], "already_ended", "{}", over.body);
+    assert_eq!(over.body["ended"], "complete", "{}", over.body);
+    assert!(!over.body.to_string().contains("completion_proof"));
+}
+
+/// The proof counts for that part of that parent of that account, as the end
+/// it was, and a parent that was cancelled takes nothing in.
+#[tokio::test]
+async fn a_proof_from_elsewhere_or_for_a_cancelled_parent_is_refused() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-pf", "seat-pf", CellPool::Desktop)
+            .await;
+    let other =
+        t.h.client_on("tenant-pg", "seat-pg", CellPool::Desktop)
+            .await;
+    let (_, parent, child_id, proof) = proof_after_a_lost_end(&t, &c).await;
+    let (_, second, second_id, second_proof) = proof_after_a_lost_end(&t, &c).await;
+    let (_, _, their_id, their_proof) = proof_after_a_lost_end(&t, &other).await;
+    for (id, bad) in [
+        (&second_id, &second_proof),
+        (&child_id, &second_proof),
+        (&their_id, &their_proof),
+        (&child_id, &their_proof),
+        (&child_id, &parent.run_token),
+    ] {
+        let r = fan_in(&c, &parent, id, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let lie = fan_in_as(&c, &parent, &child_id, "escalated", &proof).await;
+    assert_eq!(lie.status, StatusCode::BAD_REQUEST, "{}", lie.body);
+
+    // None of it moved the parent.
+    let joined = fan_in(&c, &parent, &child_id, &proof).await;
+    assert_eq!(
+        joined.body["decision"]["kind"], "complete",
+        "{}",
+        joined.body
+    );
+
+    let stopped = cancel(&c, &second.run_token).await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    let late = fan_in(&c, &second, &second_id, &second_proof).await;
+    assert_ne!(late.body["decision"]["kind"], "complete", "{}", late.body);
+    assert!(
+        late.status != StatusCode::OK || late.body["decision"]["body"]["code"] == "cancelled",
+        "{}",
+        late.body
+    );
+}
+
 /// A record that is not that part's end gives no proof, and keeps nobody
 /// from going on with the parent.
 #[tokio::test]
