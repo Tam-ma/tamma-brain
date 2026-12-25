@@ -361,8 +361,8 @@ Full Brain only (Desktop pool).
 - **Recovering after a restart.** `POST /v1/workflows/active` lists the seat's unfinished
   root runs, newest first, up to 50. `more: true` says that an open run is not in the list, over
   that bound or because it is just moving or cannot be shown: then never take a run that is
-  missing for one that has ended. A gateway from before it sends no `more`: take that as `true`
-  when the list has 50. `/v1/workflows/open` has pages and lists them all. The filters only narrow the list, and another seat's
+  missing for one that has ended. A gateway from before it sends no `more`, and can list a run
+  twice: take that as `true` from 25 runs on. `/v1/workflows/open` has pages and lists them all. The filters only narrow the list, and another seat's
   runs are never listed. The list carries no tokens: continue a run with the `run_token`
   you kept for its `run_id`. A run waiting on its children shows `waiting_for: children`
   and lists in `children` the child runs the gateway can show (at a step or a wait), each
