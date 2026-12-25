@@ -1379,3 +1379,47 @@ fn a_terminal_record_is_claimed_once_across_replicas() {
         Ok(second)
     );
 }
+
+/// The token a run goes on with: replaced by each later one, and what older
+/// tokens are measured against only ever moves up, whichever replica asks.
+fn head_conformance(a: &RedisStores, b: &RedisStores) {
+    let scope: [u8; 16] = rand::random();
+    let (a, b) = (&a.idempotency, &b.idempotency);
+    let is = |token: &str, since_ms| {
+        Ok(Some(tamma_brain_core::store::RunHead {
+            token: token.to_string(),
+            since_ms,
+        }))
+    };
+    assert_eq!(a.head(&scope), Ok(None));
+    a.head_raise(&scope, 5).expect("raise");
+    assert_eq!(b.head(&scope), Ok(None), "nothing to raise");
+    assert_eq!(a.head_note(&scope, "one", 0), Ok(true));
+    assert_eq!(b.head(&scope), is("one", 0));
+    let at = 1_800_000_000_000;
+    assert_eq!(b.head_renew(&scope, "two", at), Ok(true));
+    assert_eq!(a.head_renew(&scope, "late", at), Ok(false));
+    assert_eq!(a.head_renew(&scope, "later", at - 1), Ok(false));
+    assert_eq!(a.head(&scope), is("two", at));
+    assert_eq!(b.head_note(&scope, "old", at - 1), Ok(false));
+    assert_eq!(a.head_note(&scope, "three", at), Ok(true));
+    assert_eq!(b.head(&scope), is("three", at));
+    b.head_raise(&scope, at - 1).expect("raise");
+    assert_eq!(a.head(&scope), is("three", at));
+    b.head_raise(&scope, at + 1).expect("raise");
+    assert_eq!(a.head(&scope), is("three", at + 1));
+    a.head_drop(&scope).expect("drop");
+    assert_eq!(b.head(&scope), Ok(None));
+}
+
+#[test]
+fn a_head_is_shared_across_replicas() {
+    let (_m, a, b) = mock_pair();
+    head_conformance(&a, &b);
+}
+
+#[test]
+fn live_head() {
+    let Some((a, b)) = live() else { return };
+    head_conformance(&a, &b);
+}

@@ -17,11 +17,11 @@ serde.workspace = true
 serde_json.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tamma-brain-core = { workspace = true, features = ["sample-packs"] }
 rand.workspace = true
-uuid.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }
 # The flow store and relay of the real-cell contract test (examples/cell_contract_store.rs).
 tokio.workspace = true

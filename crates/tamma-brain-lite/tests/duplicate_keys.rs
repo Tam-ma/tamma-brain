@@ -125,6 +125,7 @@ fn early_readers_refuse_a_repeated_key_too() {
         Need::of(
             &request("/v1/workflows/next-step", "x", body),
             &t.fixture.settings,
+            &tamma_brain_lite::MemSeatStorage::default(),
         )
     };
     assert!(matches!(need(&good), Need::Run(..)));

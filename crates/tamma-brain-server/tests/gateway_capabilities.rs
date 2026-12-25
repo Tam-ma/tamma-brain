@@ -33,7 +33,7 @@ fn listed(r: &Resp, what: &str) {
         .collect();
     assert_eq!(
         all,
-        ["refusal_tool_hash,requirements_settled_by"],
+        ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"],
         "{what}: {}",
         r.status
     );
@@ -44,6 +44,7 @@ fn the_name_and_the_entries_are_contract() {
     assert_eq!(GATEWAY_CAPABILITIES_HEADER, "x-tamma-gateway-capabilities");
     assert!(GATEWAY_CAPABILITIES.contains(&"refusal_tool_hash"));
     assert!(GATEWAY_CAPABILITIES.contains(&"requirements_settled_by"));
+    assert!(GATEWAY_CAPABILITIES.contains(&"open_runs"));
     // The rules every later entry keeps too.
     let mut seen = BTreeSet::new();
     for entry in GATEWAY_CAPABILITIES {
@@ -120,6 +121,8 @@ async fn every_workflow_route_has_it() {
         "evaluate",
         "active",
         "cancel",
+        "open",
+        "open/cancel",
     ] {
         let path = format!("/v1/workflows/{known}");
         assert!(paths.contains(&path.as_str()), "{path} not in {paths:?}");

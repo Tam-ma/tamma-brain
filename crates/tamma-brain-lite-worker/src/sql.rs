@@ -12,11 +12,22 @@ use serde::Deserialize;
 use tamma_brain_core::auth::ERASED_SEAT_MARKER;
 use tamma_brain_lite::{
     retention::{Retention, ERASE_AT_KEY},
-    sql_schema::SCHEMA,
-    storage::{Claim, IdemRow, SeatStorage, StorageError},
+    sql_schema::{HELD, SCHEMA},
+    storage::{Claim, IdemRow, RunHeadRow, SeatStorage, StorageError},
 };
 use tamma_brain_protocol::{limits::MAX_RUN_EVENTS, RunEvent};
 use worker::{console_error, SqlStorage, SqlStorageValue as V};
+
+#[derive(Deserialize)]
+struct HeadSql {
+    token: String,
+    since: f64,
+    began: f64,
+    at: f64,
+    waits: f64,
+    parent: Option<String>,
+    ended: Option<String>,
+}
 
 pub struct SqlSeatStorage {
     sql: SqlStorage,
@@ -317,6 +328,42 @@ impl SeatStorage for SqlSeatStorage {
         )
     }
 
+    fn head_get(&self, run_id: &str) -> Result<Option<RunHeadRow>, StorageError> {
+        self.first::<HeadSql>(
+            "SELECT token, since, began, at, waits, parent, ended FROM run_heads WHERE run_id = ?",
+            vec![s(run_id)],
+        )
+        .map(|r| {
+            r.map(|h| RunHeadRow {
+                token: h.token,
+                since_ms: h.since as u64,
+                began_ms: h.began as u64,
+                at_ms: h.at as u64,
+                waits: h.waits != 0.0,
+                parent: h.parent,
+                ended: h.ended,
+            })
+        })
+        .map_err(|()| StorageError)
+    }
+    fn head_put(&self, run_id: &str, h: &RunHeadRow) -> bool {
+        let text = |v: &Option<String>| v.as_deref().map_or(V::Null, s);
+        self.exec(
+            "INSERT OR REPLACE INTO run_heads (run_id, token, since, began, at, waits, parent, ended) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                s(run_id),
+                s(&h.token),
+                num(h.since_ms),
+                num(h.began_ms),
+                num(h.at_ms),
+                num(h.waits.into()),
+                text(&h.parent),
+                text(&h.ended),
+            ],
+        )
+    }
+
     fn meta_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         self.first::<One<String>>("SELECT v FROM meta WHERE k = ?", vec![s(key)])
             .map(|r| r.map(|r| r.v))
@@ -353,6 +400,7 @@ impl SeatStorage for SqlSeatStorage {
             && self.exec("DELETE FROM run_starts", vec![])
             && self.exec("DELETE FROM run_event_seq", vec![])
             && self.exec("DELETE FROM run_prompts", vec![])
+            && self.exec("DELETE FROM run_heads", vec![])
             && self.exec("DELETE FROM dpop", vec![])
             && self.exec(
                 // Keep the seat binding and a readable erase time; a corrupt
@@ -402,28 +450,49 @@ impl SeatStorage for SqlSeatStorage {
                 "DELETE FROM run_starts WHERE run_id NOT IN (SELECT run_id FROM runs)",
                 vec![],
             )
-            & self.exec("DELETE FROM run_event_seq WHERE at <= ?", vec![cut(r.hwm_ms)])
+            // Before what a run that can go on still needs.
             & self.exec(
-                "DELETE FROM run_prompts WHERE at <= ?",
+                &format!(
+                    "{HELD} DELETE FROM run_heads \
+                     WHERE (at <= ? OR began <= ?) AND run_id NOT IN (SELECT id FROM held)"
+                ),
+                vec![cut(r.run_idle_ms), cut(r.run_max_age_ms)],
+            )
+            & self.exec(
+                "DELETE FROM run_event_seq WHERE at <= ? \
+                 AND run_id NOT IN (SELECT run_id FROM run_heads WHERE ended IS NULL)",
+                vec![cut(r.hwm_ms)],
+            )
+            & self.exec(
+                "DELETE FROM run_prompts WHERE at <= ? \
+                 AND run_id NOT IN (SELECT run_id FROM run_heads WHERE ended IS NULL)",
                 vec![cut(r.run_max_age_ms)],
             )
     }
 
     fn next_expiry(&self, r: &Retention) -> Result<Option<u64>, StorageError> {
         self.first::<One<Option<f64>>>(
-            "SELECT MIN(e) AS v FROM ( \
+            &format!(
+                "{HELD} SELECT MIN(e) AS v FROM ( \
                SELECT MIN(r.at + ?, COALESCE(s.started, r.at) + ?) AS e \
                  FROM runs r LEFT JOIN run_starts s ON s.run_id = r.run_id \
                UNION ALL SELECT at + ? AS e FROM hwm \
                UNION ALL SELECT at + ? AS e FROM run_event_seq \
+                 WHERE run_id NOT IN (SELECT run_id FROM run_heads WHERE ended IS NULL) \
                UNION ALL SELECT at + ? AS e FROM idem \
-               UNION ALL SELECT at + ? AS e FROM run_prompts)",
+               UNION ALL SELECT at + ? AS e FROM run_prompts \
+                 WHERE run_id NOT IN (SELECT run_id FROM run_heads WHERE ended IS NULL) \
+               UNION ALL SELECT MIN(at + ?, began + ?) AS e FROM run_heads \
+                 WHERE run_id NOT IN (SELECT id FROM held))"
+            ),
             vec![
                 num(r.run_idle_ms),
                 num(r.run_max_age_ms),
                 num(r.hwm_ms),
                 num(r.hwm_ms),
                 num(r.idem_ttl_ms),
+                num(r.run_max_age_ms),
+                num(r.run_idle_ms),
                 num(r.run_max_age_ms),
             ],
         )

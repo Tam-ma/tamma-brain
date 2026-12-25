@@ -45,7 +45,7 @@ use tamma_brain_core::{
     auth::{DeviceRegistry, ReplayStore, ERASED_SEAT_MARKER, SEAT_ERASE_GRACE_MS},
     cells::{CellRegistryStore, TenantCellStore},
     store::{
-        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunMark, RunPosition,
+        IdemKey, IdemOutcome, IdempotencyStore, Op, PositionWrite, RunHead, RunMark, RunPosition,
         StoreUnavailable, DEFAULT_HIGH_WATER_TTL_MS,
     },
     util::{ct_eq, is_valid_id},
@@ -79,6 +79,7 @@ pub struct RedisShared {
     terminal_claim: Script,
     dev_register: Script,
     dev_revoke: Script,
+    head_write: Script,
     dev_erase: Script,
     pin_cas: Script,
     pin_delete: Script,
@@ -103,6 +104,7 @@ impl RedisShared {
             keys: KeySpace::new(&cfg.prefix)?,
             idem_store: Script::new(scripts::IDEM_STORE),
             terminal_claim: Script::new(scripts::TERMINAL_CLAIM),
+            head_write: Script::new(scripts::HEAD_WRITE),
             dev_register: Script::new(scripts::DEVICE_REGISTER),
             dev_revoke: Script::new(scripts::DEVICE_REVOKE),
             dev_erase: Script::new(scripts::DEVICE_ERASE),
@@ -239,6 +241,31 @@ impl RedisIdempotencyStore {
             ttl_ms,
             hwm_ttl_ms: high_water_ttl_ms.max(ttl_ms),
         }
+    }
+
+    fn head_write(
+        &self,
+        scope: &[u8; 16],
+        how: &str,
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        let sh = &self.shared;
+        let key = sh.keys.head(scope);
+        sh.pool
+            .with_conn(|c| {
+                sh.head_write
+                    .key(&key)
+                    .arg(how)
+                    .arg(token)
+                    .arg(since_ms)
+                    .invoke::<i64>(c)
+            })
+            .map(|written| written == 1)
+            .map_err(|e| {
+                log_err("idempotency.head_write", &e);
+                StoreUnavailable
+            })
     }
 
     /// Compare a stored `fingerprint ‖ body` against `fingerprint`.
@@ -395,6 +422,62 @@ impl IdempotencyStore for RedisIdempotencyStore {
                 })?;
         }
         Ok(())
+    }
+
+    fn head(&self, scope: &[u8; 16]) -> Result<Option<RunHead>, StoreUnavailable> {
+        let key = self.shared.keys.head(scope);
+        let stored = self
+            .shared
+            .pool
+            .with_conn(|c| redis::cmd("GET").arg(&key).query::<Option<String>>(c))
+            .map_err(|e| {
+                log_err("idempotency.head", &e);
+                StoreUnavailable
+            })?;
+        // An unreadable value is never guessed at.
+        stored
+            .map(|v| {
+                let (since, token) = v.split_once('|').ok_or(StoreUnavailable)?;
+                Ok(RunHead {
+                    token: token.to_string(),
+                    since_ms: since.parse().map_err(|_| StoreUnavailable)?,
+                })
+            })
+            .transpose()
+    }
+
+    fn head_note(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_write(scope, "note", token, since_ms)
+    }
+
+    fn head_renew(
+        &self,
+        scope: &[u8; 16],
+        token: &str,
+        since_ms: u64,
+    ) -> Result<bool, StoreUnavailable> {
+        self.head_write(scope, "renew", token, since_ms)
+    }
+
+    fn head_raise(&self, scope: &[u8; 16], since_ms: u64) -> Result<(), StoreUnavailable> {
+        self.head_write(scope, "raise", "", since_ms).map(|_| ())
+    }
+
+    fn head_drop(&self, scope: &[u8; 16]) -> Result<(), StoreUnavailable> {
+        let key = self.shared.keys.head(scope);
+        self.shared
+            .pool
+            .with_conn(|c| redis::cmd("DEL").arg(&key).query::<i64>(c))
+            .map(|_| ())
+            .map_err(|e| {
+                log_err("idempotency.head_drop", &e);
+                StoreUnavailable
+            })
     }
 
     /// Entries expire server-side via `PX`; nothing to purge.

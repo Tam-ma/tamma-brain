@@ -336,7 +336,7 @@ impl Harness {
         if path.starts_with("/v1/workflows/") {
             assert_eq!(
                 lists,
-                ["refusal_tool_hash,requirements_settled_by"],
+                ["refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run"],
                 "{path}: HTTP {status}"
             );
         } else {
@@ -828,5 +828,45 @@ fn current_client(b: axum::http::request::Builder, path: &str) -> axum::http::re
         b.header(CLIENT_CAPABILITIES_HEADER, CAPABILITY_OPTIONAL_MAX_TURNS)
     } else {
         b
+    }
+}
+
+/// Enrol a second device for `c`'s seat, approved by `c`'s device.
+pub async fn second_device<'a>(c: &Client<'a>, device_id: &str) -> Client<'a> {
+    let path = "/v1/devices/register";
+    let laptop = SigningKey::generate(&mut OsRng);
+    let proof = client::dpop_proof(&laptop, device_id, "POST", path, &c.bearer, c.h.now());
+    let approval = client::dpop_authorizer_proof(
+        &c.device,
+        &c.device_id,
+        "POST",
+        path,
+        &c.bearer,
+        c.h.now(),
+        device_id,
+        &laptop.verifying_key(),
+    );
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {}", c.bearer))
+        .header("content-type", "application/json")
+        .header(tamma_brain_protocol::DPOP_HEADER, proof)
+        .header(tamma_brain_protocol::DPOP_AUTHORIZER_HEADER, approval)
+        .body(axum::body::Body::from(
+            json!({
+                "device_id": device_id,
+                "public_key": b64e(laptop.verifying_key().as_bytes()),
+            })
+            .to_string(),
+        ))
+        .expect("req");
+    let r = c.h.send(req).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    Client {
+        h: c.h,
+        bearer: c.bearer.clone(),
+        device: laptop,
+        device_id: device_id.to_string(),
     }
 }

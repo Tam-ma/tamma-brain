@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CancelOpenRunRequest",
+  "description": "`POST /v1/workflows/open/cancel`: end a root run of the seat, with the runs below it, by the `run_id` of [`OpenRun`].",
+  "type": "object",
+  "required": [
+    "run_id"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

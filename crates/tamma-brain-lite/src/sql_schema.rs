@@ -41,4 +41,20 @@ pub const SCHEMA: &[&str] = &[
     // The stage prompts a run pinned at its start (engine 6), by hash;
     // kept until the run's maximum age from `at`.
     "CREATE TABLE IF NOT EXISTS run_prompts (run_id TEXT PRIMARY KEY, pins TEXT NOT NULL, at REAL NOT NULL)",
+    // What a run goes on with after its client lost the last answer
+    // (`storage::RunHeadRow`).
+    "CREATE TABLE IF NOT EXISTS run_heads (run_id TEXT PRIMARY KEY, token TEXT NOT NULL, since REAL NOT NULL, began REAL NOT NULL, at REAL NOT NULL, waits REAL NOT NULL, parent TEXT, ended TEXT)",
 ];
+
+/// Before a statement: `held`, the runs a purge leaves alone: one that waits
+/// for a person, every run above it, and every run below those, since the run
+/// above needs the result of each, and an ended one's proof. A run below one
+/// that is over is not among them.
+pub const HELD: &str = "WITH RECURSIVE \
+     live(id) AS (SELECT run_id FROM run_heads WHERE parent IS NULL AND ended IS NULL \
+       UNION SELECT h.run_id FROM run_heads h JOIN live ON h.parent = live.id WHERE h.ended IS NULL), \
+     above(id) AS (SELECT run_id FROM run_heads WHERE waits = 1 AND run_id IN (SELECT id FROM live) \
+       UNION SELECT h.parent FROM run_heads h JOIN above ON h.run_id = above.id WHERE h.parent IS NOT NULL), \
+     held(id) AS (SELECT id FROM above \
+       UNION SELECT h.run_id FROM run_heads h JOIN held ON h.parent = held.id \
+       JOIN run_heads p ON p.run_id = held.id WHERE p.ended IS NULL)";

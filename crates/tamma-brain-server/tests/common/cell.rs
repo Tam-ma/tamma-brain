@@ -52,13 +52,15 @@ use tamma_brain_protocol::{
     internal::{
         InternalActiveRun, InternalActiveRunsResponse, InternalAwaitHuman,
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
-        InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
-        InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
-        InternalChildSpawn, InternalCompleteBody, InternalEraseSeatResponse, InternalStep,
-        ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
-        PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
-        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        InternalCellContinueRequest, InternalCellDecision, InternalCellDirectiveResponse,
+        InternalCellEraseSeatRequest, InternalCellEvaluateRequest, InternalCellEventsRequest,
+        InternalCellNextStepRequest, InternalCellOpenRunsRequest, InternalCellOrcRequest,
+        InternalCellRespondRequest, InternalCellStartRequest, InternalChildSpawn,
+        InternalCompleteBody, InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse,
+        InternalStep, ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID,
+        HEADER_TS, PATH_ACTIVE, PATH_CANCEL, PATH_CONTINUE, PATH_ERASE_SEAT, PATH_EVALUATE,
+        PATH_EVENTS, PATH_NEXT_STEP, PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START,
+        PATH_WORKFLOW_CATALOG,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -127,6 +129,8 @@ struct Inner {
     hits: Mutex<Vec<Hit>>,
     rejected: AtomicU64,
     seq: AtomicU64,
+    /// The cell whose database this one uses too ([`MockCell::share_database_of`]).
+    shared: Mutex<Option<Arc<Inner>>>,
     instances: Mutex<HashMap<String, Instance>>,
     /// When non-zero, the next request returns this status.
     fail_with: AtomicU16,
@@ -134,6 +138,10 @@ struct Inner {
     fail_error: Mutex<Option<(u16, Value)>>,
     /// The next answer as raw JSON text, escaped as the test wrote it.
     fail_text: Mutex<Option<(u16, String)>>,
+    /// Per instance: since when its step waits for a person, as reported.
+    step_waits: Mutex<HashMap<String, u64>>,
+    /// More runs for every `/workflows/open`.
+    open_extra: Mutex<Option<Vec<InternalOpenRun>>>,
     /// When set, the next owner cancel answers with this decision.
     cancel_reply: Mutex<Option<InternalCellDecision>>,
     /// When set, the next `next-step` answers with this decision.
@@ -283,10 +291,13 @@ impl MockCell {
             hits: Mutex::new(Vec::new()),
             rejected: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            shared: Mutex::new(None),
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
             fail_error: Mutex::new(None),
             fail_text: Mutex::new(None),
+            step_waits: Mutex::new(HashMap::new()),
+            open_extra: Mutex::new(None),
             cancel_reply: Mutex::new(None),
             next_reply: Mutex::new(None),
             respond_reply: Mutex::new(None),
@@ -322,7 +333,9 @@ impl MockCell {
             .route(PATH_EVALUATE, post(evaluate))
             .route(PATH_ORC_DECIDE, post(orc_decide))
             .route(PATH_ACTIVE, post(active))
+            .route(PATH_OPEN, post(open_runs))
             .route(PATH_CANCEL, post(cancel))
+            .route(PATH_CONTINUE, post(continue_run))
             .route(PATH_ERASE_SEAT, post(erase_seat))
             .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
             .layer(middleware::from_fn_with_state(inner.clone(), verify))
@@ -612,6 +625,17 @@ impl MockCell {
         for i in m.values_mut().filter(|i| i.finished && i.parent.is_some()) {
             i.outcome = Some(ended.clone());
         }
+    }
+
+    /// The two cells of a pool are on one database: this one lists and
+    /// cancels the runs of `other`.
+    pub fn share_database_of(&self, other: &MockCell) {
+        *self.inner.shared.lock().expect("lock") = Some(other.inner.clone());
+    }
+
+    /// `/workflows/open` lists these too.
+    pub fn also_open(&self, runs: Vec<InternalOpenRun>) {
+        *self.inner.open_extra.lock().expect("lock") = Some(runs);
     }
 
     /// Drop every stored workflow instance, simulating cell retention pruning.
@@ -921,6 +945,7 @@ fn directive(
         delivers_changes: None,
         ended_by_cell: None,
         accepted_open_findings: None,
+        done_actions: Vec::new(),
     }
 }
 
@@ -1073,13 +1098,8 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             target: None,
         }]
     };
-    let states = (!child.finished).then(|| {
-        vec![tamma_brain_protocol::ChildState {
-            child_run_id: cid,
-            state,
-            target: None,
-        }]
-    });
+    let states =
+        (!child.finished).then(|| vec![tamma_brain_protocol::ChildState::new(cid, state, None)]);
     respond(
         parent,
         bookmark,
@@ -1173,11 +1193,8 @@ fn each_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             });
             tamma_brain_protocol::ChildRunState::Running
         };
-        states.push(tamma_brain_protocol::ChildState {
-            child_run_id: cid,
-            state,
-            target: Some(target(&c)),
-        });
+        let target = Some(target(&c));
+        states.push(tamma_brain_protocol::ChildState::new(cid, state, target));
     }
     respond(
         parent,
@@ -2032,6 +2049,17 @@ async fn respond_now(
         if inst.pending_wait.is_some() {
             return bridge_conflict("not_resumable");
         }
+        let mut waits = inner.step_waits.lock().expect("lock");
+        match req.step_waits_for_person {
+            Some(true) => {
+                waits.entry(req.elsa_instance_id.clone()).or_insert(now);
+            }
+            Some(false) => {
+                waits.remove(&req.elsa_instance_id);
+            }
+            None => {}
+        }
+        drop(waits);
         if req.expired {
             let bm = advance_bookmark(&inner, &req.elsa_instance_id, "done");
             if let Some(i) = inner
@@ -2068,6 +2096,8 @@ async fn respond_now(
                 InternalCellDecision::Halt(HaltReason {
                     code: HaltCode::WaitExpired,
                     message: format!("run {:?} window expired", rs),
+                    reason_code: None,
+                    open_actions: Vec::new(),
                 }),
             );
         }
@@ -2265,6 +2295,8 @@ async fn active(
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let inner = database_of(&inner);
+    let step_waits = inner.step_waits.lock().expect("lock").clone();
     let runs = inner
         .instances
         .lock()
@@ -2292,6 +2324,7 @@ async fn active(
                 stage_id: i.stage.clone(),
                 stage_label: "Ask \u{7}questions".into(),
                 waiting_for: if human { "human" } else { "step" }.into(),
+                step_waits_since_ms: step_waits.get(id).copied(),
                 decision: i
                     .last_wait
                     .clone()
@@ -2313,8 +2346,125 @@ async fn active(
     Json(InternalActiveRunsResponse {
         protocol_version: "v2".into(),
         runs,
+        more: None,
     })
     .into_response()
+}
+
+/// The cell whose runs `inner` has: its own, or another's on one database.
+fn database_of(inner: &Arc<Inner>) -> Arc<Inner> {
+    let shared = inner.shared.lock().expect("lock").clone();
+    shared.unwrap_or_else(|| inner.clone())
+}
+
+/// The open runs, the longest waiting (here: the fewest events) first.
+async fn open_runs(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellOpenRunsRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_OPEN, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let inner = database_of(&inner);
+    let mut runs: Vec<InternalOpenRun> = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .values()
+        .filter(|i| !i.finished)
+        .filter_map(|i| {
+            let (run_id, t, seat, ctx) = i.root.clone()?;
+            let human = i.pending_wait.is_some();
+            (t == req.caller.tenant_id && seat == req.caller.seat_id).then(|| InternalOpenRun {
+                run_id,
+                workflow_id: i.workflow_id.clone(),
+                workflow_version: "2.3.0".into(),
+                flow_id: Some(i.workflow_id.clone()),
+                stage_id: i.stage.clone(),
+                stage_label: "Ask \u{7}questions".into(),
+                waiting_for: if human { "human" } else { "step" }.into(),
+                waits_for_person: human,
+                wait_kind: human.then(|| "question".into()),
+                reason_code: human.then(|| "requirements_questions".into()),
+                action_key: None,
+                wait_id: None,
+                waiting_since_ms: BASE_MS + i.events.len() as u64,
+                started_at_ms: BASE_MS,
+                run_context: ctx,
+            })
+        })
+        .collect();
+    if let Some(extra) = inner.open_extra.lock().expect("lock").clone() {
+        runs.extend(extra);
+    }
+    let at = |r: &InternalOpenRun| (r.waiting_since_ms, r.run_id.clone());
+    if let Some(a) = &req.after {
+        runs.retain(|r| at(r) > (a.waiting_since_ms, a.run_id.clone()));
+    }
+    runs.sort_by_key(at);
+    let more = runs.len() > tamma_brain_protocol::limits::MAX_OPEN_RUNS;
+    runs.truncate(tamma_brain_protocol::limits::MAX_OPEN_RUNS);
+    Json(InternalOpenRunsResponse {
+        protocol_version: "v1".into(),
+        runs,
+        more,
+    })
+    .into_response()
+}
+
+/// Where a run stands, as the bridge's `ContinueAsync`: nothing moves.
+async fn continue_run(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellContinueRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_CONTINUE, &tenant, &req) {
+        return fail;
+    }
+    let inner = database_of(&inner);
+    let id = req.elsa_instance_id;
+    let (inst, root) = {
+        let m = inner.instances.lock().expect("lock");
+        let inst = m.get(&id).cloned();
+        let of = inst.as_ref().map(|i| match &i.parent {
+            Some(p) => m.get(p).and_then(|p| p.root.clone()),
+            None => i.root.clone(),
+        });
+        (inst, of.flatten())
+    };
+    let theirs = root.is_some_and(|(_, t, seat, _)| {
+        t == tenant && t == req.caller.tenant_id && seat == req.caller.seat_id
+    });
+    let (Some(inst), true) = (inst, theirs) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
+    };
+    if inst.finished {
+        return match inst.outcome {
+            Some(ended) => ending(id, inst.bookmark, ended, false, None),
+            None => bridge_conflict("instance_finished"),
+        };
+    }
+    if inst.pending_wait.is_some() {
+        let wait = inst.last_wait.expect("the open question");
+        return respond(id, inst.bookmark, InternalCellDecision::AwaitHuman(wait));
+    }
+    if inst.stage == "fan" {
+        return if inst.each.is_some() {
+            each_answer(&inner, id, inst.bookmark)
+        } else {
+            subflow_answer(&inner, id, inst.bookmark)
+        };
+    }
+    let again = step(&inst.stage, "where it stands");
+    respond(id, inst.bookmark, InternalCellDecision::Execute(again))
 }
 
 async fn cancel(
@@ -2325,8 +2475,16 @@ async fn cancel(
     if let Some(fail) = record(&inner, PATH_CANCEL, &tenant, &req) {
         return fail;
     }
+    let inner = database_of(&inner);
     let mut m = inner.instances.lock().expect("lock");
-    let Some(i) = m.get(&req.elsa_instance_id) else {
+    // Without an instance: the seat's root run of that id.
+    let instance_id = req.elsa_instance_id.clone().unwrap_or_else(|| {
+        m.iter()
+            .find(|(_, i)| i.root.as_ref().is_some_and(|r| r.0 == req.run_id))
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default()
+    });
+    let Some(i) = m.get(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "unknown_instance"})),
@@ -2346,7 +2504,11 @@ async fn cancel(
         || seat != req.caller.seat_id
         || (!is_child && run_id != req.run_id)
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     }
     let ctx = if is_child { None } else { ctx };
     let bookmark = i.bookmark.clone();
@@ -2356,7 +2518,7 @@ async fn cancel(
             if let Some(body) = inner.not_delivered_body.lock().expect("lock").take() {
                 let mut v = serde_json::to_value(InternalCellDirectiveResponse {
                     run_context: ctx,
-                    elsa_instance_id: req.elsa_instance_id.clone(),
+                    elsa_instance_id: instance_id.clone(),
                     bookmark_token: bookmark,
                     workflow_version: "2.3.0".into(),
                     pack_version: "tamma-elsa@46".into(),
@@ -2364,6 +2526,7 @@ async fn cancel(
                     delivers_changes: None,
                     ended_by_cell: None,
                     accepted_open_findings: None,
+                    done_actions: Vec::new(),
                 })
                 .expect("json");
                 v["decision"]["body"] = body;
@@ -2383,7 +2546,7 @@ async fn cancel(
                 return Json(v).into_response();
             }
         }
-        return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
+        return respond_ctx(instance_id.clone(), bookmark, d, ctx);
     }
     let engine_21 = inner.engine_21_endings.load(Ordering::Relaxed);
     if i.finished {
@@ -2392,22 +2555,24 @@ async fn cancel(
                 .ended_by_cell
                 .lock()
                 .expect("lock")
-                .contains(&req.elsa_instance_id);
+                .contains(&instance_id);
             if let Some(d) = i.outcome.clone() {
-                return ending(req.elsa_instance_id.clone(), bookmark, d, by_cell, ctx);
+                return ending(instance_id.clone(), bookmark, d, by_cell, ctx);
             }
         }
         return match i.outcome.clone() {
-            Some(d) => respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx),
+            Some(d) => respond_ctx(instance_id.clone(), bookmark, d, ctx),
             None => StatusCode::CONFLICT.into_response(),
         };
     }
     let halted = InternalCellDecision::Halt(HaltReason {
         code: HaltCode::Cancelled,
         message: "cancelled by the user".into(),
+        reason_code: None,
+        open_actions: Vec::new(),
     });
     // Cancelling a parent halts its unfinished children too.
-    for id in children.iter().chain([&req.elsa_instance_id]) {
+    for id in children.iter().chain([&instance_id]) {
         if let Some(i) = m.get_mut(id).filter(|i| !i.finished) {
             i.finished = true;
             i.outcome = Some(halted.clone());
@@ -2415,9 +2580,9 @@ async fn cancel(
         }
     }
     if engine_21 {
-        return ending(req.elsa_instance_id.clone(), bookmark, halted, true, ctx);
+        return ending(instance_id.clone(), bookmark, halted, true, ctx);
     }
-    respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
+    respond_ctx(instance_id.clone(), bookmark, halted, ctx)
 }
 
 /// Whether `i` (a root, or a child through its parent) belongs to the seat.

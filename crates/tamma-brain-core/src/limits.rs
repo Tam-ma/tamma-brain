@@ -48,6 +48,14 @@ impl RateConfig {
         burst: 30,
         per_second: 5.0,
     };
+
+    /// `POST /v1/workflows/continue`, per seat. A computer that starts again
+    /// goes on with each of its runs once: twenty at once, then one every ten
+    /// seconds.
+    pub const CONTINUE: RateConfig = RateConfig {
+        burst: 20,
+        per_second: 0.1,
+    };
 }
 
 impl RateLimiter {

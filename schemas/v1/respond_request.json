@@ -64,6 +64,13 @@
     "run_token": {
       "type": "string"
     },
+    "step_waits_for_person": {
+      "description": "Only with `resume_state`, at a step of a run on the cells: `true` when the step waits for a person in a card on the computer, `false` when it no longer does. While it waits, the cell never closes or deletes the run for being quiet. The receipt of the step ends it too.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "wait_id": {
       "description": "Wait id from `AwaitHumanDirective.wait_id`. Required when answering an active wait; omit when resuming via `resume_state`.",
       "type": [

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tamma_brain_lite::{
     retention::{after_request, on_alarm, AlarmAction, Retention, ALARM_RETRY_MS, ERASE_AT_KEY},
-    storage::{Claim, IdemRow, MemSeatStorage, SeatStorage, StorageError},
+    storage::{Claim, IdemRow, MemSeatStorage, RunHeadRow, SeatStorage, StorageError},
 };
 use tamma_brain_protocol::RunEvent;
 
@@ -105,6 +105,15 @@ impl SeatStorage for Failing {
     }
     fn events_after(&self, r: &str, a: u32) -> Vec<RunEvent> {
         self.m.events_after(r, a)
+    }
+    fn head_get(&self, r: &str) -> Result<Option<RunHeadRow>, StorageError> {
+        if self.failing() {
+            return Err(StorageError);
+        }
+        self.m.head_get(r)
+    }
+    fn head_put(&self, r: &str, h: &RunHeadRow) -> bool {
+        self.m.head_put(r, h)
     }
     fn meta_get(&self, k: &str) -> Result<Option<String>, StorageError> {
         self.m.meta_get(k)

@@ -288,6 +288,7 @@ jobs:
             run_unreadable: "1"
             engine_24: "1"
             engine_25: "1"
+            by_run_id: "1"
             # The cases that need the gateway to take a capability from the header, or
             # (ended_by_cell) to seal an ending only the cell's flag marks as its own.
             gateway_read_only_steps: "1"
@@ -390,6 +391,8 @@ jobs:
           REQUIRE_RUN_UNREADABLE: ${{ matrix.cell.run_unreadable }}
           REQUIRE_ENGINE_24: ${{ matrix.cell.engine_24 }}
           REQUIRE_ENGINE_25: ${{ matrix.cell.engine_25 }}
+          REQUIRE_BY_RUN_ID: ${{ matrix.cell.by_run_id }}
+          REQUIRE_BY_RUN_ID_PARENT: ${{ matrix.cell.by_run_id_parent }}
           REQUIRE_GATEWAY_READ_ONLY_STEPS: ${{ matrix.cell.gateway_read_only_steps }}
           REQUIRE_GATEWAY_PR_DELIVERY: ${{ matrix.cell.gateway_pr_delivery }}
           REQUIRE_GATEWAY_PREVIEW_TEARDOWN: ${{ matrix.cell.gateway_preview_teardown }}

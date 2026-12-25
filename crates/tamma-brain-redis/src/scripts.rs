@@ -90,6 +90,37 @@ redis.call('DEL', KEYS[2])
 return ARGV[1]
 "#;
 
+/// Writes a run's head, `<since ms>|<token>`.
+///
+/// * `KEYS[1]` head key
+/// * `ARGV[1]` `note` (a token the run got; the time stays), `renew` (the
+///   run goes on with this token from this time), or `raise` (from this time,
+///   with the token it has; nothing without a head)
+/// * `ARGV[2]` the token (empty for `raise`), `ARGV[3]` the time it has
+///
+/// Returns `1` when written, `0` when not: the run went on later than that
+/// (`note`), or at that time or later.
+pub const HEAD_WRITE: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+local since = cur and string.match(cur, '^(%d+)|') or '0'
+local token = ARGV[2]
+if ARGV[1] == 'note' then
+  if tonumber(since) > tonumber(ARGV[3]) then
+    return 0
+  end
+else
+  if tonumber(since) >= tonumber(ARGV[3]) or (ARGV[1] == 'raise' and not cur) then
+    return 0
+  end
+  since = ARGV[3]
+  if ARGV[1] == 'raise' then
+    token = string.match(cur, '^%d+|(.*)$')
+  end
+end
+redis.call('SET', KEYS[1], since .. '|' .. token)
+return 1
+"#;
+
 /// Device registration.
 ///
 /// * `KEYS[1]` active hash, `KEYS[2]` revoked set

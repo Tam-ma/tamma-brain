@@ -244,6 +244,19 @@ if grep -q '".untilAnswered"\] = 25' "$engine_cs" \
   && grep -q 'RequirementsSettledBy = "requirements_settled_by"' "$dtos"; then
   export CELL_CONTRACT_ENGINE_25=1
 fi
+# Cells with a seat's runs by their run id (Tamma #902, #903, #904): the list of open runs,
+# a step that waits for a person, and going on after a lost answer. No engine number says
+# so. real_cell_disputes runs them in both pools (real_by_run_id.rs).
+endpoints_cs="$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/Endpoints/BrainCellEndpoints.cs"
+if grep -q '"/workflows/open"' "$endpoints_cs" && grep -q '"/workflows/continue"' "$endpoints_cs" \
+  && grep -q '\[JsonPropertyName("step_waits_for_person")\]' "$dtos"; then
+  export CELL_CONTRACT_BY_RUN_ID=1
+fi
+# Cells that also answer a continue for an issue cycle that waits for its subtasks. Those from
+# before the fix (c9dc5e4a is one) answer it with 500, which the client gets as 502; nothing moves.
+if grep -q 'FanOutEnvelopeAsync' "$TAMMA_CHECKOUT/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/BrainCellBridgeService.cs"; then
+  export CELL_CONTRACT_BY_RUN_ID_PARENT=1
+fi
 # A cell version whose matrix entry requires them (REQUIRE_FILE_POOLS=1,
 # REQUIRE_DATA_CALLS=1, REQUIRE_ORCHESTRATOR_ASKS=1, REQUIRE_LATER_READS=1,
 # REQUIRE_RELEASE_PUBLISH=1, REQUIRE_FAN_OUT_STATES=1, REQUIRE_OPEN_APPROVAL_WAITS=1,
@@ -252,13 +265,13 @@ fi
 # REQUIRE_HISTORY_INCOMPLETE=1, REQUIRE_REPAIR_TURNS=1, REQUIRE_ENGINE_21_CALLS=1,
 # REQUIRE_ENDED_BY_CELL=1, REQUIRE_RED_TESTS_EDITED=1, REQUIRE_REFUSAL_DISPUTE=1,
 # REQUIRE_REFUSAL_FLOWS=1, REQUIRE_REVIEW_CALL_STAGE=1, REQUIRE_ENGINE_23=1,
-# REQUIRE_RUN_UNREADABLE=1, REQUIRE_ENGINE_24=1, REQUIRE_ENGINE_25=1) fails here when the source check above misses one, instead of
+# REQUIRE_RUN_UNREADABLE=1, REQUIRE_ENGINE_24=1, REQUIRE_ENGINE_25=1, REQUIRE_BY_RUN_ID=1, REQUIRE_BY_RUN_ID_PARENT=1) fails here when the source check above misses one, instead of
 # skipping its cases or checking the older catalog.
 for feature in FILE_POOLS DATA_CALLS ORCHESTRATOR_ASKS LATER_READS RELEASE_PUBLISH FAN_OUT_STATES \
   OPEN_APPROVAL_WAITS READ_ONLY_STEPS PR_DELIVERY PREVIEW_TEARDOWN LOCAL_FLOWS \
   ASSUMPTIONS MARKED_ANSWERS HISTORY_INCOMPLETE REPAIR_TURNS ENGINE_21_CALLS ENDED_BY_CELL \
   RED_TESTS_EDITED REFUSAL_DISPUTE REFUSAL_FLOWS REVIEW_CALL_STAGE ENGINE_23 RUN_UNREADABLE \
-  ENGINE_24 ENGINE_25; do
+  ENGINE_24 ENGINE_25 BY_RUN_ID BY_RUN_ID_PARENT; do
   required="REQUIRE_$feature" found="CELL_CONTRACT_$feature"
   if [[ "${!required:-0}" == "1" && "${!found:-0}" != "1" ]]; then
     echo "::error::this cell version requires the $feature cases, but its source does not declare them where run.sh looks" >&2
@@ -274,7 +287,7 @@ echo ">>> Local flows: ${CELL_CONTRACT_LOCAL_FLOWS:-0} (required: ${REQUIRE_LOCA
 echo ">>> Engine 20: assumptions: ${CELL_CONTRACT_ASSUMPTIONS:-0} (required: ${REQUIRE_ASSUMPTIONS:-0}); marked answers: ${CELL_CONTRACT_MARKED_ANSWERS:-0} (required: ${REQUIRE_MARKED_ANSWERS:-0}, gateway required: ${REQUIRE_GATEWAY_MARKED_ANSWERS:-0}); history_incomplete: ${CELL_CONTRACT_HISTORY_INCOMPLETE:-0} (required: ${REQUIRE_HISTORY_INCOMPLETE:-0}); repair turns: ${CELL_CONTRACT_REPAIR_TURNS:-0} (required: ${REQUIRE_REPAIR_TURNS:-0})"
 echo ">>> Engine 21: calls: ${CELL_CONTRACT_ENGINE_21_CALLS:-0} (required: ${REQUIRE_ENGINE_21_CALLS:-0}, gateway required: ${REQUIRE_GATEWAY_ENGINE_21_CALLS:-0}); ended_by_cell: ${CELL_CONTRACT_ENDED_BY_CELL:-0} (required: ${REQUIRE_ENDED_BY_CELL:-0}, gateway required: ${REQUIRE_GATEWAY_ENDED_BY_CELL:-0}); red_tests_edited: ${CELL_CONTRACT_RED_TESTS_EDITED:-0} (required: ${REQUIRE_RED_TESTS_EDITED:-0}, gateway required: ${REQUIRE_GATEWAY_RED_TESTS_EDITED:-0})"
 echo ">>> Engine 22: refusal disputes: ${CELL_CONTRACT_REFUSAL_DISPUTE:-0} (required: ${REQUIRE_REFUSAL_DISPUTE:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_DISPUTE:-0}); refusal flows: ${CELL_CONTRACT_REFUSAL_FLOWS:-0} (required: ${REQUIRE_REFUSAL_FLOWS:-0}, gateway required: ${REQUIRE_GATEWAY_REFUSAL_FLOWS:-0}); call stage 'review': ${CELL_CONTRACT_REVIEW_CALL_STAGE:-0} (required: ${REQUIRE_REVIEW_CALL_STAGE:-0})"
-echo ">>> Engine 23: ${CELL_CONTRACT_ENGINE_23:-0} (required: ${REQUIRE_ENGINE_23:-0}); run_unreadable: ${CELL_CONTRACT_RUN_UNREADABLE:-0} (required: ${REQUIRE_RUN_UNREADABLE:-0}); engine 24: ${CELL_CONTRACT_ENGINE_24:-0} (required: ${REQUIRE_ENGINE_24:-0}); engine 25: ${CELL_CONTRACT_ENGINE_25:-0} (required: ${REQUIRE_ENGINE_25:-0})"
+echo ">>> Engine 23: ${CELL_CONTRACT_ENGINE_23:-0} (required: ${REQUIRE_ENGINE_23:-0}); run_unreadable: ${CELL_CONTRACT_RUN_UNREADABLE:-0} (required: ${REQUIRE_RUN_UNREADABLE:-0}); engine 24: ${CELL_CONTRACT_ENGINE_24:-0} (required: ${REQUIRE_ENGINE_24:-0}); engine 25: ${CELL_CONTRACT_ENGINE_25:-0} (required: ${REQUIRE_ENGINE_25:-0}); runs by run id: ${CELL_CONTRACT_BY_RUN_ID:-0} (required: ${REQUIRE_BY_RUN_ID:-0}); a waiting parent too: ${CELL_CONTRACT_BY_RUN_ID_PARENT:-0} (required: ${REQUIRE_BY_RUN_ID_PARENT:-0})"
 if reads_store "$TAMMA_CHECKOUT"; then
   cargo build -p tamma-brain-lite --example cell_contract_store
   target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
