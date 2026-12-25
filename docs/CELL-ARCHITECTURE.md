@@ -933,6 +933,10 @@ A run that is open stays on the version it started on: it finishes, or is cancel
 `"enabled": false` is not a way back: it switches off every version of the flow. CI checks both ways
 on running cells, with open runs of 1.1.0 (`real_way_back.rs`, `flows-back`).
 
+**Tamma bf98df12 (still engine 25: #898, #901).** Nothing on the wire is new. The built-in Desktop flows
+ask the person where a loop started again or went round, and a run that waits for a person is kept
+until the answer or a cancel, whatever flow it is of.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than
