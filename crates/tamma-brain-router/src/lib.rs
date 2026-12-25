@@ -548,6 +548,8 @@ mod tests {
         assert_eq!(need("POST", "/v1/workflows/cancel"), Need::RunToken);
         // Active runs live only on the full Brain's cells.
         assert_eq!(need("POST", "/v1/workflows/active"), Need::Nothing);
+        assert_eq!(need("POST", "/v1/workflows/open"), Need::Nothing);
+        assert_eq!(need("POST", "/v1/workflows/open/cancel"), Need::Nothing);
         assert_eq!(need("POST", "/v1/workflows/start"), Need::SeatTier);
         assert_eq!(need("POST", "/v1/devices/register"), Need::SeatTier);
         assert_eq!(need("POST", LITE_START_PATH), Need::Lite);

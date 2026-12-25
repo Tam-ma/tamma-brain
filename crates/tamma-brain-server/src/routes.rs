@@ -21,9 +21,10 @@ use tamma_brain_core::{
     CoreError,
 };
 use tamma_brain_protocol::{
-    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelRunRequest, Decision, EraseSeatRequest,
-    EraseSeatResponse, EvaluateRequest, NextStepRequest, OrcDecideRequest, RegisterDeviceRequest,
-    RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
+    limits::MAX_BODY_BYTES, ActiveRunsRequest, CancelOpenRunOutcome, CancelOpenRunRequest,
+    CancelRunRequest, Decision, EraseSeatRequest, EraseSeatResponse, EvaluateRequest,
+    NextStepRequest, OpenRunsRequest, OrcDecideRequest, RegisterDeviceRequest, RespondRequest,
+    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, StartRunRequest,
     CLIENT_CAPABILITIES_HEADER, DPOP_AUTHORIZER_HEADER, DPOP_HEADER, GATEWAY_CAPABILITIES,
     GATEWAY_CAPABILITIES_HEADER, IDEMPOTENT_REPLAY_HEADER, PROTOCOL_VERSION,
     PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, WORKFLOW_CATALOG_PATH,
@@ -63,6 +64,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/workflows/events", post(run_events))
         .route("/v1/workflows/evaluate", post(evaluate))
         .route("/v1/workflows/active", post(active_runs))
+        .route("/v1/workflows/open", post(open_runs))
+        .route("/v1/workflows/open/cancel", post(cancel_open_run))
         .route("/v1/workflows/cancel", post(cancel_run))
         .route("/v1/orc/decide", post(orc_decide))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
@@ -1352,6 +1355,50 @@ async fn active_runs(
         .active(&ctx, &req, &declared, now, &st.metrics)
         .await
         .inspect_err(|e| cell_failure(&st, e))?;
+    Ok(Json(resp).into_response())
+}
+
+async fn open_runs(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(OpenRunsRequest {}): WireJson<OpenRunsRequest>,
+) -> Result<Response, ApiError> {
+    let resp = st
+        .backend
+        .open_runs(&ctx, st.now(), &st.metrics)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    Ok(Json(resp).into_response())
+}
+
+/// A cancel by the signed-in seat, without the run's token: the computer
+/// that has it may be gone.
+async fn cancel_open_run(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    WireJson(req): WireJson<CancelOpenRunRequest>,
+) -> Result<Response, ApiError> {
+    let now = st.now();
+    let run_id = uuid::Uuid::parse_str(&req.run_id)
+        .map_err(|_| CoreError::BadRequest("invalid run_id".into()))?;
+    let resp = st
+        .backend
+        .cancel_open_run(&ctx, run_id, now)
+        .await
+        .inspect_err(|e| cell_failure(&st, e))?;
+    if resp.outcome == CancelOpenRunOutcome::Cancelled {
+        st.audit(AuditEvent {
+            test_seat: ctx.test_seat,
+            run_id: Some(resp.run_id.clone()),
+            ..event(
+                AuditKind::RunHalted,
+                &ctx.tenant_id,
+                &ctx.seat_id,
+                now,
+                "cancel_open",
+            )
+        });
+    }
     Ok(Json(resp).into_response())
 }
 

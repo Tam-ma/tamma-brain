@@ -35,11 +35,12 @@ use tamma_brain_protocol::{
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
         InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
         InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
-        InternalChildResult, InternalCompleteBody, InternalEraseSeatResponse, InternalStep,
+        InternalCellOpenRunsRequest, InternalCellOrcRequest, InternalCellRespondRequest,
+        InternalCellStartRequest, InternalChildResult, InternalCompleteBody,
+        InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse, InternalStep,
         ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
         PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
-        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
     },
     is_sha256_hex, limits as L, receipt_result_ok,
     triage::{
@@ -47,9 +48,10 @@ use tamma_brain_protocol::{
         is_closed_vocabulary_workflow, needs_run_context,
     },
     trim_assumption_extras, ActiveRun, ActiveRunsRequest, ActiveRunsResponse, ActiveWait,
-    AnsweredBy, Assumption, AwaitHumanDirective, CellPool, ChildRunState, ChildState, Decision,
-    DocumentSummary, EscalationDirective, EvaluateRequest, EvaluateResponse, ExactCall, Finding,
-    HaltCode, HaltReason, IssueContext, NextStepRequest, NextStepResponse, OrcDecideRequest,
+    AnsweredBy, Assumption, AwaitHumanDirective, CancelOpenRunOutcome, CancelOpenRunResponse,
+    CellPool, ChildRunState, ChildState, Decision, DocumentSummary, EscalationDirective,
+    EvaluateRequest, EvaluateResponse, ExactCall, Finding, HaltCode, HaltReason, IssueContext,
+    NextStepRequest, NextStepResponse, OpenRun, OpenRunsResponse, OrcDecideRequest,
     OrcDecideResponse, RespondRequest, ResumeState, RunContext, RunEventsRequest,
     RunEventsResponse, RunOutcome, RunSummary, SeatTier, SpawnSubWorkflows, StartRunRequest,
     StartRunResponse, StepDirective, SubWorkflowSpawn, UnreadableReason, WaitOption, WaitQuestion,
@@ -1623,6 +1625,32 @@ fn public_run(
         run_context: bounded_context(r.run_context),
         started_at_ms: r.started_at_ms,
         updated_at_ms: r.updated_at_ms,
+    })
+}
+
+/// A cell-reported open run as a client sees it. `None` for one that breaks
+/// the bounds. A run whose step cannot be read has no stage, and is listed.
+fn public_open_run(r: InternalOpenRun) -> Option<OpenRun> {
+    let waiting_for = serde_json::from_value(r.waiting_for.as_str().into()).ok()?;
+    if Uuid::parse_str(&r.run_id).is_err()
+        || !is_valid_id(&r.workflow_id)
+        || !opaque_ok(&r.workflow_version, MAX_VERSION_CHARS)
+        || !(r.stage_id.is_empty() || is_valid_id(&r.stage_id))
+    {
+        return None;
+    }
+    Some(OpenRun {
+        run_id: r.run_id,
+        workflow_id: r.workflow_id,
+        workflow_version: r.workflow_version,
+        flow_id: r.flow_id.filter(|id| is_valid_id(id)),
+        stage_id: r.stage_id,
+        stage_label: sanitize_line(&r.stage_label, L::MAX_ID_CHARS),
+        waiting_for,
+        waits_for_person: r.waits_for_person,
+        waiting_since_ms: r.waiting_since_ms,
+        started_at_ms: r.started_at_ms,
+        run_context: bounded_context(r.run_context),
     })
 }
 
@@ -4259,12 +4287,7 @@ impl ElsaCellBackend {
         };
         // A seat's runs live on whichever cells of its pool it was pinned
         // to over time, so ask every reachable cell of that pool only.
-        let cells: Vec<CellInfo> = self
-            .cells
-            .list_pool(ctx.pool)
-            .into_iter()
-            .filter(|c| c.status != CellStatus::Offline)
-            .collect();
+        let cells = self.cells_of(ctx.pool);
         // Ask the cells concurrently; each call has the cell timeout. The
         // answer's size and repeated keys are checked whole, as for any
         // call; then each run decodes on its own ([`decode_active_runs`]).
@@ -4295,11 +4318,138 @@ impl ElsaCellBackend {
             }
         }
         runs.sort_by_key(|r| std::cmp::Reverse(r.updated_at_ms));
+        // The cells of a pool can be on one database, and then each reports
+        // every run.
+        let mut seen = std::collections::HashSet::new();
+        runs.retain(|r: &ActiveRun| seen.insert(r.run_id.clone()));
         runs.truncate(L::MAX_ACTIVE_RUNS);
         Ok(ActiveRunsResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             runs,
         })
+    }
+
+    /// The cells of `pool` that can be asked.
+    fn cells_of(&self, pool: CellPool) -> Vec<CellInfo> {
+        self.cells
+            .list_pool(pool)
+            .into_iter()
+            .filter(|c| c.status != CellStatus::Offline)
+            .collect()
+    }
+
+    /// Every open run of the seat, the longest waiting first. All or
+    /// nothing: a person must not take a run the gateway could not see for
+    /// one that is over.
+    pub async fn open_runs(
+        &self,
+        ctx: &AuthContext,
+        now_ms: u64,
+        metrics: &crate::metrics::Metrics,
+    ) -> CoreResult<OpenRunsResponse> {
+        let body = InternalCellOpenRunsRequest {
+            caller: caller(ctx),
+        };
+        let cells = self.cells_of(ctx.pool);
+        if cells.is_empty() {
+            return Err(unavailable());
+        }
+        let body = &body;
+        let answers = futures_util::future::join_all(cells.iter().map(|cell| async move {
+            let answer: CoreResult<InternalOpenRunsResponse> = self
+                .call(cell, ctx.pool, PATH_OPEN, &ctx.tenant_id, body, now_ms)
+                .await;
+            match answer {
+                // A cell from before the route cannot say what it has.
+                Err(CoreError::NotFound(_)) => Err(unavailable()),
+                r => r,
+            }
+        }))
+        .await;
+        let mut runs = Vec::new();
+        let mut more = false;
+        for answer in answers {
+            let answer = answer?;
+            more |= answer.more;
+            for run in answer.runs {
+                match public_open_run(run) {
+                    Some(run) => runs.push(run),
+                    None => {
+                        metrics.active_runs_dropped(1);
+                        tracing::warn!(endpoint = PATH_OPEN, "elsa cell open run dropped");
+                    }
+                }
+            }
+        }
+        runs.sort_by(|a, b| (a.waiting_since_ms, &a.run_id).cmp(&(b.waiting_since_ms, &b.run_id)));
+        let mut seen = std::collections::HashSet::new();
+        runs.retain(|r| seen.insert(r.run_id.clone()));
+        more |= runs.len() > L::MAX_OPEN_RUNS;
+        runs.truncate(L::MAX_OPEN_RUNS);
+        Ok(OpenRunsResponse {
+            protocol_version: PROTOCOL_VERSION_V2.into(),
+            runs,
+            more,
+        })
+    }
+
+    /// Cancels a root run of the seat by its id. Nothing is sealed here: a
+    /// client with the run's token gets the ending and its proof when it
+    /// asks, as after any cancel it did not make itself.
+    pub async fn cancel_open_run(
+        &self,
+        ctx: &AuthContext,
+        run_id: Uuid,
+        now_ms: u64,
+    ) -> CoreResult<CancelOpenRunResponse> {
+        let body = InternalCellCancelRequest {
+            run_id: run_id.to_string(),
+            caller: caller(ctx),
+            elsa_instance_id: None,
+        };
+        let cells = self.cells_of(ctx.pool);
+        if cells.is_empty() {
+            return Err(unavailable());
+        }
+        // The cells of a pool share its database, or not: the first one that
+        // knows the run answers. "Unknown" needs all of them.
+        let mut failed = None;
+        for cell in &cells {
+            let answer: CoreResult<InternalCellDirectiveResponse> = self
+                .call(cell, ctx.pool, PATH_CANCEL, &ctx.tenant_id, &body, now_ms)
+                .await;
+            let outcome = match answer {
+                Ok(r) if !is_ending(&r.decision) => {
+                    return Err(upstream("cell cancel must return a terminal directive"))
+                }
+                Ok(r) => match &r.decision {
+                    InternalCellDecision::Halt(h) if h.code == HaltCode::Cancelled => {
+                        CancelOpenRunOutcome::Cancelled
+                    }
+                    _ => CancelOpenRunOutcome::AlreadyEnded,
+                },
+                Err(CoreError::InstanceFinished) => CancelOpenRunOutcome::AlreadyEnded,
+                Err(CoreError::UnknownInstance) => continue,
+                // A cell from before the call wants the instance.
+                Err(CoreError::BadRequest(_) | CoreError::NotFound(_)) => {
+                    failed = Some(unavailable());
+                    continue;
+                }
+                // The run is there, and stays.
+                Err(e @ CoreError::Conflict(_)) => return Err(e),
+                Err(e) if left_for_another_cell(&e) => return Err(e),
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            return Ok(CancelOpenRunResponse {
+                protocol_version: PROTOCOL_VERSION_V2.into(),
+                run_id: run_id.to_string(),
+                outcome,
+            });
+        }
+        Err(failed.unwrap_or(CoreError::UnknownInstance))
     }
 
     pub async fn cancel(
@@ -4322,7 +4472,7 @@ impl ElsaCellBackend {
         let body = InternalCellCancelRequest {
             run_id: claims.run_id.to_string(),
             caller: caller(ctx),
-            elsa_instance_id: cursor.elsa_instance_id,
+            elsa_instance_id: Some(cursor.elsa_instance_id),
         };
         let resp: CoreResult<InternalCellDirectiveResponse> = self
             .call(

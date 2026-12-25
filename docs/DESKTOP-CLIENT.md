@@ -30,7 +30,7 @@ older than the client: during a rollout, or after a rollback. So **a new field t
 may send has a name in this response header**:
 
 ```
-x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by
+x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs
 ```
 
 - **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
@@ -54,6 +54,7 @@ x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by
 |---|---|
 | `refusal_tool_hash` | `tool_sha256` on a fact of a `verification` (see "Which tool is missing") |
 | `requirements_settled_by` | `settled_by` on `requirements` of an `ask` receipt (see "Requirements runs") |
+| `open_runs` | the calls `/v1/workflows/open` and `/v1/workflows/open/cancel` (see "Every open run") |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
@@ -171,6 +172,8 @@ All are `POST` with a JSON body.
 | `/v1/workflows/events` | `{run_token, after_seq}` → `{protocol_version, run_id, workflow_version, events:[{seq, at_ms, kind, stage_id?, from_stage?, to_stage?, action_key?, action_outcome?, wait_id?, choice?, answered_by?, outcome?, reason_code?}], history_incomplete?: true}` |
 | `/v1/workflows/active` | `{device_id?, thread_id?, project_id?}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, stage_id, stage_label, waiting_for: human\|step\|children, wait?, decision_unreadable?, decision_unreadable_reason?, children, round, run_context?, started_at_ms, updated_at_ms}]}`. Full Brain only. |
 | `/v1/workflows/cancel` | `{run_token}` → `{protocol_version, run_token, decision}` with `halt`, code `cancelled`. Full Brain only. |
+| `/v1/workflows/open` | `{}` → `{protocol_version, runs:[{run_id, workflow_id, workflow_version, flow_id?, stage_id, stage_label, waiting_for: human\|step\|children, waits_for_person, waiting_since_ms, started_at_ms, run_context?}], more}`. Full Brain only. |
+| `/v1/workflows/open/cancel` | `{run_id}` → `{protocol_version, run_id, outcome: cancelled\|already_ended}`. Full Brain only. |
 | `/v1/workflows/evaluate`, `/v1/orc/decide` | see `schemas/v1/` |
 
 `decision` is `{kind, body}`, where `kind` is one of:
@@ -398,6 +401,25 @@ Full Brain only (Desktop pool).
   stop asking until the person asks again or the cells change. A `run_unreadable` run can be
   cancelled now; a `needs_newer_cell` run only once the cells are newer (its cancel gets the
   same `409`). A `resume_state` gets them too, also at an open wait.
+- **Every open run.** A run at a question is kept until the person answers or cancels it, also
+  when the computer with its token is gone. So the person must be able to see and end each one.
+  Use both calls only while the gateway lists `open_runs`; any registered computer of the seat
+  may.
+  - `POST /v1/workflows/open {}` lists the seat's unfinished root runs from all its computers,
+    the longest waiting first, at most 100; `more: true` says there are others.
+    `waits_for_person` is also true when a run below it asks, and `waiting_since_ms` is when the
+    oldest open question was asked (without a question: when the run last moved). There is no
+    question text and no token. Add names from your own data; `run_context` helps to find them.
+    Show a run you have no name for too, with its workflow, stage and time. An empty `stage_id`
+    means the cell cannot read what the run is at; it can still be cancelled.
+  - The list is complete or it fails (`503`, with `retry_after_ms`). Never take a failed request
+    for an empty list.
+  - `POST /v1/workflows/open/cancel {run_id}` ends the run and every run below it. Ask the
+    person first, and never call it on your own. `cancelled` (also after an earlier cancel) and
+    `already_ended` both mean that the run is over. `404`: no such run of this seat. `409`
+    `conflict: needs_newer_cell`: it cannot be cancelled now, so keep it in the list.
+  - The answer carries no proof. A computer that has the run's token gets the ending with its
+    proof on its next request, so with the token use `/v1/workflows/cancel`.
 - **Cancel** with `POST /v1/workflows/cancel {run_token}`, for a root run or a child run
   (send the child's own `child_run_token`, Tamma #633). The token is bound to the device
   that started the run, like every run route, and another seat's run answers `403` or

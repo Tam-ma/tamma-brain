@@ -54,11 +54,12 @@ use tamma_brain_protocol::{
         InternalCellActiveRequest, InternalCellCancelRequest, InternalCellCatalogRequest,
         InternalCellDecision, InternalCellDirectiveResponse, InternalCellEraseSeatRequest,
         InternalCellEvaluateRequest, InternalCellEventsRequest, InternalCellNextStepRequest,
-        InternalCellOrcRequest, InternalCellRespondRequest, InternalCellStartRequest,
-        InternalChildSpawn, InternalCompleteBody, InternalEraseSeatResponse, InternalStep,
+        InternalCellOpenRunsRequest, InternalCellOrcRequest, InternalCellRespondRequest,
+        InternalCellStartRequest, InternalChildSpawn, InternalCompleteBody,
+        InternalEraseSeatResponse, InternalOpenRun, InternalOpenRunsResponse, InternalStep,
         ERROR_SEAT_BUSY, HEADER_CELL_ID, HEADER_POOL, HEADER_SIG, HEADER_TENANT_ID, HEADER_TS,
         PATH_ACTIVE, PATH_CANCEL, PATH_ERASE_SEAT, PATH_EVALUATE, PATH_EVENTS, PATH_NEXT_STEP,
-        PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
+        PATH_OPEN, PATH_ORC_DECIDE, PATH_RESPOND, PATH_START, PATH_WORKFLOW_CATALOG,
     },
     ActionOutcome, CellPool, ChildOutcome, DocumentKind, DocumentSummary, EscalationDirective,
     EvaluateResponse, ExactCall, GateVerdict, HaltCode, HaltReason, HumanWaitKind, ModelTier,
@@ -127,6 +128,8 @@ struct Inner {
     hits: Mutex<Vec<Hit>>,
     rejected: AtomicU64,
     seq: AtomicU64,
+    /// The cell whose database this one uses too ([`MockCell::share_database_of`]).
+    shared: Mutex<Option<Arc<Inner>>>,
     instances: Mutex<HashMap<String, Instance>>,
     /// When non-zero, the next request returns this status.
     fail_with: AtomicU16,
@@ -283,6 +286,7 @@ impl MockCell {
             hits: Mutex::new(Vec::new()),
             rejected: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            shared: Mutex::new(None),
             instances: Mutex::new(HashMap::new()),
             fail_with: AtomicU16::new(0),
             fail_error: Mutex::new(None),
@@ -322,6 +326,7 @@ impl MockCell {
             .route(PATH_EVALUATE, post(evaluate))
             .route(PATH_ORC_DECIDE, post(orc_decide))
             .route(PATH_ACTIVE, post(active))
+            .route(PATH_OPEN, post(open_runs))
             .route(PATH_CANCEL, post(cancel))
             .route(PATH_ERASE_SEAT, post(erase_seat))
             .route(PATH_WORKFLOW_CATALOG, post(workflow_catalog))
@@ -612,6 +617,12 @@ impl MockCell {
         for i in m.values_mut().filter(|i| i.finished && i.parent.is_some()) {
             i.outcome = Some(ended.clone());
         }
+    }
+
+    /// The two cells of a pool are on one database: this one lists and
+    /// cancels the runs of `other`.
+    pub fn share_database_of(&self, other: &MockCell) {
+        *self.inner.shared.lock().expect("lock") = Some(other.inner.clone());
     }
 
     /// Drop every stored workflow instance, simulating cell retention pruning.
@@ -2255,6 +2266,7 @@ async fn active(
     if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let inner = database_of(&inner);
     let runs = inner
         .instances
         .lock()
@@ -2307,6 +2319,58 @@ async fn active(
     .into_response()
 }
 
+/// The cell whose runs `inner` has: its own, or another's on one database.
+fn database_of(inner: &Arc<Inner>) -> Arc<Inner> {
+    let shared = inner.shared.lock().expect("lock").clone();
+    shared.unwrap_or_else(|| inner.clone())
+}
+
+/// The open runs, the longest waiting (here: the fewest events) first.
+async fn open_runs(
+    State(inner): State<Arc<Inner>>,
+    Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
+    Json(req): Json<InternalCellOpenRunsRequest>,
+) -> Response {
+    if let Some(fail) = record(&inner, PATH_OPEN, &tenant, &req) {
+        return fail;
+    }
+    if req.caller.tenant_id != tenant || req.caller.pool != inner.pool {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let inner = database_of(&inner);
+    let mut runs: Vec<InternalOpenRun> = inner
+        .instances
+        .lock()
+        .expect("lock")
+        .values()
+        .filter(|i| !i.finished)
+        .filter_map(|i| {
+            let (run_id, t, seat, ctx) = i.root.clone()?;
+            let human = i.pending_wait.is_some();
+            (t == req.caller.tenant_id && seat == req.caller.seat_id).then(|| InternalOpenRun {
+                run_id,
+                workflow_id: i.workflow_id.clone(),
+                workflow_version: "2.3.0".into(),
+                flow_id: Some(i.workflow_id.clone()),
+                stage_id: i.stage.clone(),
+                stage_label: "Ask \u{7}questions".into(),
+                waiting_for: if human { "human" } else { "step" }.into(),
+                waits_for_person: human,
+                waiting_since_ms: BASE_MS + i.events.len() as u64,
+                started_at_ms: BASE_MS,
+                run_context: ctx,
+            })
+        })
+        .collect();
+    runs.sort_by_key(|r| r.waiting_since_ms);
+    Json(InternalOpenRunsResponse {
+        protocol_version: "v1".into(),
+        runs,
+        more: false,
+    })
+    .into_response()
+}
+
 async fn cancel(
     State(inner): State<Arc<Inner>>,
     Extension(VerifiedTenant(tenant)): Extension<VerifiedTenant>,
@@ -2315,8 +2379,16 @@ async fn cancel(
     if let Some(fail) = record(&inner, PATH_CANCEL, &tenant, &req) {
         return fail;
     }
+    let inner = database_of(&inner);
     let mut m = inner.instances.lock().expect("lock");
-    let Some(i) = m.get(&req.elsa_instance_id) else {
+    // Without an instance: the seat's root run of that id.
+    let instance_id = req.elsa_instance_id.clone().unwrap_or_else(|| {
+        m.iter()
+            .find(|(_, i)| i.root.as_ref().is_some_and(|r| r.0 == req.run_id))
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default()
+    });
+    let Some(i) = m.get(&instance_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "unknown_instance"})),
@@ -2336,7 +2408,11 @@ async fn cancel(
         || seat != req.caller.seat_id
         || (!is_child && run_id != req.run_id)
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown_instance"})),
+        )
+            .into_response();
     }
     let ctx = if is_child { None } else { ctx };
     let bookmark = i.bookmark.clone();
@@ -2346,7 +2422,7 @@ async fn cancel(
             if let Some(body) = inner.not_delivered_body.lock().expect("lock").take() {
                 let mut v = serde_json::to_value(InternalCellDirectiveResponse {
                     run_context: ctx,
-                    elsa_instance_id: req.elsa_instance_id.clone(),
+                    elsa_instance_id: instance_id.clone(),
                     bookmark_token: bookmark,
                     workflow_version: "2.3.0".into(),
                     pack_version: "tamma-elsa@46".into(),
@@ -2373,7 +2449,7 @@ async fn cancel(
                 return Json(v).into_response();
             }
         }
-        return respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx);
+        return respond_ctx(instance_id.clone(), bookmark, d, ctx);
     }
     let engine_21 = inner.engine_21_endings.load(Ordering::Relaxed);
     if i.finished {
@@ -2382,13 +2458,13 @@ async fn cancel(
                 .ended_by_cell
                 .lock()
                 .expect("lock")
-                .contains(&req.elsa_instance_id);
+                .contains(&instance_id);
             if let Some(d) = i.outcome.clone() {
-                return ending(req.elsa_instance_id.clone(), bookmark, d, by_cell, ctx);
+                return ending(instance_id.clone(), bookmark, d, by_cell, ctx);
             }
         }
         return match i.outcome.clone() {
-            Some(d) => respond_ctx(req.elsa_instance_id.clone(), bookmark, d, ctx),
+            Some(d) => respond_ctx(instance_id.clone(), bookmark, d, ctx),
             None => StatusCode::CONFLICT.into_response(),
         };
     }
@@ -2397,7 +2473,7 @@ async fn cancel(
         message: "cancelled by the user".into(),
     });
     // Cancelling a parent halts its unfinished children too.
-    for id in children.iter().chain([&req.elsa_instance_id]) {
+    for id in children.iter().chain([&instance_id]) {
         if let Some(i) = m.get_mut(id).filter(|i| !i.finished) {
             i.finished = true;
             i.outcome = Some(halted.clone());
@@ -2405,9 +2481,9 @@ async fn cancel(
         }
     }
     if engine_21 {
-        return ending(req.elsa_instance_id.clone(), bookmark, halted, true, ctx);
+        return ending(instance_id.clone(), bookmark, halted, true, ctx);
     }
-    respond_ctx(req.elsa_instance_id.clone(), bookmark, halted, ctx)
+    respond_ctx(instance_id.clone(), bookmark, halted, ctx)
 }
 
 /// Whether `i` (a root, or a child through its parent) belongs to the seat.

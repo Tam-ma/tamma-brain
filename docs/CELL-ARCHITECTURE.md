@@ -108,7 +108,8 @@ All endpoints are `POST`, `Content-Type: application/json`. JSON Schemas are in
 | `/internal/brain/v1/workflows/evaluate` | `InternalCellEvaluateRequest` | `EvaluateResponse` |
 | `/internal/brain/v1/orc/decide` | `InternalCellOrcRequest` | `OrcDecideResponse` |
 | `/internal/brain/v1/workflows/active` | `InternalCellActiveRequest` | `InternalActiveRunsResponse` |
-| `/internal/brain/v1/workflows/cancel` | `InternalCellCancelRequest` | `InternalCellDirectiveResponse` (decision must be terminal) |
+| `/internal/brain/v1/workflows/open` | `InternalCellOpenRunsRequest` | `InternalOpenRunsResponse` |
+| `/internal/brain/v1/workflows/cancel` | `InternalCellCancelRequest` | `InternalCellDirectiveResponse` (decision must be terminal); without `elsa_instance_id`, the seat's root run of that `run_id` |
 | `/internal/brain/v1/workflows/catalog` | `InternalCellCatalogRequest` | `InternalCellCatalogResponse` |
 
 **Start answer.** The cell's start answer may carry `delivers_changes` (bool): whether the

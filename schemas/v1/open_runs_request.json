@@ -1,0 +1,7 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OpenRunsRequest",
+  "description": "`POST /v1/workflows/open`: everything the seat still has open, on whatever computer it was started.",
+  "type": "object",
+  "additionalProperties": false
+}

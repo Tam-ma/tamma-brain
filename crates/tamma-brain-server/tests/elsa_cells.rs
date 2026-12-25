@@ -19579,6 +19579,10 @@ mod engine23;
 #[path = "elsa_cells/engine25.rs"]
 mod engine25;
 
+// Open runs, listed and cancelled by the seat without a run token.
+#[path = "elsa_cells/open_runs.rs"]
+mod open_runs;
+
 // Tamma engine 22 on the real cells (real_cell_contract, real_cell_disputes).
 #[path = "elsa_cells/real_engine22.rs"]
 mod real_engine22;
