@@ -229,9 +229,11 @@ Before it, both pools ran `sha-314d8b4`. CI's cell contract job "live sha-cc645a
 
 CI's rollback check runs both points on `314d8b4` cells (`real_cell_disputes`).
 
-#### Moving the cells to `sha-bf98df1` (still engine 25)
+#### Moving the cells to `sha-bf98df1` (still engine 25): done
 
-Both pools run `sha-cc645aa`. CI's cell contract job "engine 25, bf98df12" checks `sha-bf98df1` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `cc645aa` with runs paused on it, and the rollback to `cc645aa` on the same databases. The gateway needs no change first.
+**Done on 2026-12-25 (UTC), both pools, SaaS first, with the gateway at `8de3002`.**
+
+Before it, both pools ran `sha-cc645aa`. CI's cell contract job "live sha-bf98df1" (before the next cell was added: "engine 25, bf98df12") checks `sha-bf98df1` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `cc645aa` with runs paused on it, and the rollback to `cc645aa` on the same databases. The gateway needs no change first.
 
 1. **SaaS first, then Desktop**, with `sha-bf98df1` and the same checks as for engine 25.
 
@@ -241,6 +243,19 @@ Both pools run `sha-cc645aa`. CI's cell contract job "engine 25, bf98df12" check
 - Loops in the built-in Desktop flows ask the person, or go on with what they know, where they started again or went round for ever (Tamma #898).
 
 **Rollback** to `sha-cc645aa`, Desktop first if both pools moved. **It can delete waiting runs:** the older cells' clean-up starts right after they do, and removes every built-in flow's run that has waited longer than 46 hours, or that started more than 166 hours ago. To keep them, first give the Desktop cells a higher `TAMMA_BRAIN_CELL_RUN_RETENTION_HOURS` and `TAMMA_BRAIN_CELL_RUN_MAX_AGE_HOURS` in `deploy/docker-compose.cells.yml`, which passes neither today. Every other run goes on: the engine number is the same.
+
+#### Moving the cells to `sha-c9dc5e4` (still engine 25)
+
+Both pools run `sha-bf98df1`. CI's cell contract job "engine 25, c9dc5e4a" checks `sha-c9dc5e4` on real cells: every engine case, the Desktop clients' fixed answers, the upgrade from `bf98df1` with runs paused on it, and the rollback to `bf98df1` on the same databases. The gateway needs no change first. The gateway changes that use the new calls (#148, #149, #150) are merged only after **both** pools run it.
+
+1. **SaaS first, then Desktop**, with `sha-c9dc5e4` and the same checks as for engine 25.
+
+**What changes for runs:**
+
+- Runs of the current versions that start after the move (Tamma #900): a failed verification goes back to the developer with its output, a stage that passes starts its count over, and a denied commit asks the person ("Commit it after all", "Change something first", "Stop this work") where the run ended before. A run that is open during the move goes on as it began.
+- The cells answer the calls to list and cancel a seat's open runs, to say that a step waits for a person, and to go on with a run after a lost answer (Tamma #902, #903, #904). No client reaches them before the gateway has them.
+
+**Rollback** to `sha-bf98df1`, Desktop first if both pools moved. If the gateway already has #148, #149 or #150, its calls then answer `503` until the cells are back. A step that waits for a person is no longer protected from the 24 hours of a quiet run.
 
 **Rolling the gateway back.** Don't roll it back past the merge of #142 while a `desktop-requirements` with `untilAnswered` is in the store: a gateway from before it answers a receipt with `settled_by` with `400`, and the runs that need it cannot say what settled a question. Don't roll it back past the merge of #138 while the cells announce `nothing_to_do` (Tamma #893): roll the cells back to an image that does not announce it first. An older gateway answers such a receipt with `400`. It records nothing and the step stays open, so a Desktop with the fallback ([`DESKTOP-CLIENT.md`](DESKTOP-CLIENT.md), "What this gateway takes") sends the step again as `failed`, but one without it is stuck at the commit. `sha-4f6b6f9` and older cells do not announce it.
 
