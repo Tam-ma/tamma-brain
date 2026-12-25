@@ -2750,6 +2750,7 @@ fn option(id: &str, label: &str) -> WaitOption {
         label: label.into(),
         orchestrator: false,
         approves: false,
+        action_key: None,
     }
 }
 
@@ -2760,6 +2761,7 @@ fn option(id: &str, label: &str) -> WaitOption {
 fn approval(id: &str, label: &str) -> WaitOption {
     WaitOption {
         approves: true,
+        action_key: None,
         ..option(id, label)
     }
 }
@@ -2811,6 +2813,7 @@ fn wait_directive(
         step_seq,
         stage_id,
         kind,
+        purpose: None,
         reason_code: Some(reason_code),
         question,
         options,
