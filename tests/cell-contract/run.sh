@@ -291,10 +291,10 @@ if reads_store "$TAMMA_CHECKOUT"; then
   NEXT_FLOWS=()
   if [[ "${CELL_CONTRACT_REFUSAL_DISPUTE:-0}" == 1 && "${CELL_CONTRACT_REFUSAL_FLOWS:-0}" == 1 ]]; then
     NEXT_FLOWS=(--next-flows tests/cell-contract/flows-next)
-    # And two that take a version back (real_way_back.rs): the index with the version before as
-    # the active one, and a new version that is a copy of it.
+    # And three that take a version back (real_way_back.rs): the version before is the active one,
+    # then the newer one again, and then a new version that is a copy of the one before.
     if [[ "${CELL_CONTRACT_ENGINE_25:-0}" == 1 ]]; then
-      NEXT_FLOWS+=(--next-active desktop-requirements@1.0.0 --next-flows tests/cell-contract/flows-back)
+      NEXT_FLOWS+=(--next-active desktop-requirements@1.0.0 --next-active desktop-requirements@1.1.0 --next-flows tests/cell-contract/flows-back)
     fi
   fi
   store_key="$("$CELL_CONTRACT_RELAY_BIN" build --flows tests/cell-contract/flows --out "$STORE_DIR" \
@@ -306,7 +306,7 @@ if reads_store "$TAMMA_CHECKOUT"; then
   # through their environment. So the relay container's user may read all of it
   # (mktemp -d makes the folder 0700, owned by the runner's user).
   unexpected="$(cd "$STORE_DIR" && find . -type f ! -path "./$FLOWS_CHANNEL/index.json" \
-    ! -path "./next/[234]/$FLOWS_CHANNEL/index.json" \
+    ! -path "./next/[2-5]/$FLOWS_CHANNEL/index.json" \
     ! -path "./$FLOWS_CHANNEL/flows/*/*.json" ! -path "./$FLOWS_CHANNEL/prompts/*/*/*.md" -print)"
   if [[ -n "$unexpected" ]]; then
     echo "::error::the flow store holds files it should not: $unexpected" >&2

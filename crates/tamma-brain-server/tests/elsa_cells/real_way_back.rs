@@ -1,13 +1,14 @@
 //! A published flow version is taken back while cells run and runs of it are
 //! open: `desktop-requirements` 1.1.0, in the two ways a cell knows. The end
-//! of `real_cell_disputes` (real_engine22.rs), on the store's third and fourth
-//! index; the cells take each one by themselves, without a restart.
+//! of `real_cell_disputes` (real_engine22.rs), on the store's indexes 3
+//! to 5; the cells take each one by themselves, without a restart.
 //!
 //! - Index 3 has 1.0.0 as the active version again.
-//! - Index 4 has 1.1.1 (tests/cell-contract/flows-back), a copy of 1.0.0 with
+//! - Index 4 has 1.1.0 active as before, so that the next one replaces it.
+//! - Index 5 has 1.1.1 (tests/cell-contract/flows-back), a copy of 1.0.0 with
 //!   `tamma:rollbackOf`: what the flows repo publishes to take a version back.
 //!
-//! After each, a start gets what 1.0.0 does, whatever the client declares. A
+//! After 3 and 5, a start gets what 1.0.0 does, whatever the client declares. A
 //! run of 1.1.0 stays on it: it goes on and finishes, or is cancelled.
 //!
 //! Made-up runs only, each on a seat of its own.
@@ -96,6 +97,23 @@ async fn taken(files: &str, seq: u64) {
     none_skipped(WAY, files);
 }
 
+/// A new start is of `version`, which does what 1.0.0 does. At its approval.
+async fn starts_on<'a>(
+    h: &'a Harness,
+    name: &str,
+    caps: &str,
+    version: &str,
+) -> (Client<'a>, Cursor, Value) {
+    let c = h.client_on("disputes", name, CellPool::Desktop).await;
+    let r = start_in_context(&c, FLOW, None, caps).await;
+    assert_eq!(r.status, StatusCode::OK, "{name}: {}", shown(&r.body));
+    assert_eq!(r.body["workflow_version"], version, "{name}");
+    let mut cur = Cursor::from_start(&r);
+    clarify(&c, &mut cur, caps).await;
+    let wait = written_on_assumptions(&c, &mut cur, caps).await;
+    (c, cur, wait)
+}
+
 pub(super) async fn a_version_is_taken_back(h: &Harness, files: &str) {
     let lists = h
         .client_on("disputes", "back-lists", CellPool::Desktop)
@@ -115,22 +133,22 @@ pub(super) async fn a_version_is_taken_back(h: &Harness, files: &str) {
     for caps in [OLDER, CAPS] {
         assert_eq!(listed_version(&lists, caps).await, before);
     }
-    let held = h
-        .client_on("disputes", "back-held", CellPool::Desktop)
-        .await;
-    let (mut held_at, held_wait) = on_the_version_before(&held, CAPS).await;
+    let (held, mut held_at, held_wait) = starts_on(h, "back-held", CAPS, &before).await;
     asked.rounds_to(2).await;
     asked.ask().await;
     stops.cancel().await;
     eprintln!(">>> {WAY}: with 1.0.0 active again: passed");
 
     taken(files, 4).await;
+    assert_eq!(listed_version(&lists, OLDER).await, before);
+    assert_eq!(listed_version(&lists, CAPS).await, taken_back);
+
+    taken(files, 5).await;
     let copy = listed_version(&lists, OLDER).await;
     assert_eq!(listed_version(&lists, CAPS).await, copy);
     assert!(copy != before && copy != taken_back, "{copy}");
     for (name, caps) in [("back-copy", CAPS), ("back-copy-older", OLDER)] {
-        let c = h.client_on("disputes", name, CellPool::Desktop).await;
-        let (mut cur, wait) = on_the_version_before(&c, caps).await;
+        let (c, mut cur, wait) = starts_on(h, name, caps, &copy).await;
         approved(&c, &mut cur, &wait, caps).await;
     }
     approved(&held, &mut held_at, &held_wait, CAPS).await;

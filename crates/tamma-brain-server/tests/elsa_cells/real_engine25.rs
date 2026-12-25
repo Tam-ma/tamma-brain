@@ -12,7 +12,7 @@
 use super::real_engine22::*;
 use super::*;
 
-const FLOW: &str = "desktop-requirements";
+pub(super) const FLOW: &str = "desktop-requirements";
 /// A client of before.
 pub(super) const OLDER: &str = "optional_max_turns, reads_stages, marked_answers";
 pub(super) const CAPS: &str =
@@ -160,12 +160,17 @@ pub(super) async fn at_approval(
 /// A run of the version before: an `ask` with no question is the end of the
 /// questions, whatever it says settled them (an older client says nothing).
 /// Returns its approval.
-pub(super) async fn on_the_version_before(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
+async fn on_the_version_before(c: &Client<'_>, caps: &str) -> (Cursor, Value) {
     let mut cur = at_ask(c, caps).await;
-    let settled_by = (caps == CAPS).then_some("answers");
-    to_stage(c, &mut cur, nothing_asked(settled_by), "write", caps).await;
-    let wait = at_approval(c, &mut cur, Some("no_new_questions"), caps).await;
+    let wait = written_on_assumptions(c, &mut cur, caps).await;
     (cur, wait)
+}
+
+/// The same, for a run at its first `ask`.
+pub(super) async fn written_on_assumptions(c: &Client<'_>, cur: &mut Cursor, caps: &str) -> Value {
+    let settled_by = (caps == CAPS).then_some("answers");
+    to_stage(c, cur, nothing_asked(settled_by), "write", caps).await;
+    at_approval(c, cur, Some("no_new_questions"), caps).await
 }
 
 pub(super) async fn listed_version(c: &Client<'_>, caps: &str) -> String {

@@ -6352,7 +6352,11 @@ async fn index_in_use(check: &str, files: &str, seq: Option<u64>) {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        assert!(in_use, "{svc} took no store index ({index})");
+        assert!(
+            in_use,
+            "{svc} took no store index ({index}); a running cell looks every \
+             FLOWS_<pool>_REFRESH_MINUTES, which run.sh sets to 1"
+        );
         eprintln!(">>> {check}: {svc} has the store index in use");
     }
 }

@@ -923,10 +923,10 @@ takes this since #142, before the cells move; a cell of engine 24 ignores both.
 
 **Taking a flow version back.** A published file never changes, so a version is taken back by a
 later index. A cell knows two ways, and takes either at its next look at the store
-(`TAMMA_BRAIN_FLOWS_REFRESH_MINUTES`, 5 in production), without a restart:
+(`TAMMA_BRAIN_FLOWS_REFRESH_MINUTES`: 5 by default, 1 in our deploy), without a restart:
 
-* A new version with the content of the older one and `tamma:rollbackOf`. The flows repo does
-  this. New starts get the new version.
+* A new version with the content of the older one. The flows repo does this, and says so in
+  `tamma:rollbackOf`; to a running cell it is a newer version like any other. New starts get it.
 * The older version as the flow's `active` one again. A cell uses no version above `active`.
 
 A run that is open stays on the version it started on: it finishes, or is cancelled, as before.
