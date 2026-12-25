@@ -620,6 +620,13 @@ if [[ -n "${ROLLBACK_REF:-}" ]]; then
   ROLLBACK_DIR="$(mktemp -d)"
   ROLLBACK_IMAGE="tamma-elsa:rollback-$$"
   git -C "$TAMMA_CHECKOUT" archive "$rollback_sha" apps/tamma-elsa | tar -x -C "$ROLLBACK_DIR"
+  # DEMO ONLY, never merged: these cells keep their engine number and cannot read a run
+  # whose stored state has a field they do not know.
+  for p in Cycle Coding; do
+    f="$ROLLBACK_DIR/apps/tamma-elsa/src/Tamma.ElsaServer/BrainCell/Desktop${p}Policy.cs"
+    sed -i 's/StateJson = new(JsonSerializerDefaults.Web);/StateJson = new(JsonSerializerDefaults.Web) { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow };/' "$f"
+    grep -q 'JsonUnmappedMemberHandling.Disallow' "$f"
+  done
   ROLLBACK_BUILD_ARGS=()
   export CELL_CONTRACT_ROLLBACK_STORE=0
   if [[ -n "$STORE_DIR" ]] && reads_store "$ROLLBACK_DIR"; then
