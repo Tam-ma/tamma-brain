@@ -246,13 +246,17 @@ impl MemInner {
                 held.extend(line);
             }
         }
-        // The unfinished runs below those.
+        // The runs below those: a run that goes on needs the ended ones too,
+        // for their proofs. Nobody waits for one below an ended run.
         loop {
             let more: Vec<String> = self
                 .heads
                 .iter()
-                .filter(|(id, h)| h.ended.is_none() && !held.contains(*id))
-                .filter(|(_, h)| h.parent.as_ref().is_some_and(|p| held.contains(p)))
+                .filter(|(id, _)| !held.contains(*id))
+                .filter(|(_, h)| {
+                    let above = h.parent.as_ref().filter(|p| held.contains(*p));
+                    above.is_some_and(|p| self.goes_on(p))
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             if more.is_empty() {

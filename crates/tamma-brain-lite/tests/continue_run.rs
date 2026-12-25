@@ -329,6 +329,10 @@ fn a_parent_and_its_parts_go_on() {
     let states = body["child_states"].as_array().expect("states");
     let state = |i: usize| states[i]["state"].as_str().expect("state");
     assert_eq!((state(0), state(1)), ("waiting_for_person", "ended"));
+    assert_eq!(states[0].get("completion_proof"), None);
+    assert_eq!(states[1]["outcome"], "completed");
+    // What the first computer lost with the part's last answer.
+    proofs[0].1 = states[1]["completion_proof"].clone();
 
     // The part's older token stopped with the parent's.
     let answer = |token: &Value| json!({"run_token": token, "wait_id": wait, "choice": "retry", "answered_by": "user"});

@@ -286,6 +286,41 @@ async fn a_parent_and_its_parts_go_on() {
     assert_eq!(joined.body["decision"]["kind"], "complete");
 }
 
+/// The computer lost the answer in which the last part ended. The parent
+/// goes on with that part's proof and takes its result in.
+#[tokio::test]
+async fn a_part_that_ended_gives_its_proof_with_the_parent() {
+    let t = topology(&["d-1"], &["s-1"]).await;
+    let c =
+        t.h.client_on("tenant-pp", "seat-pp", CellPool::Desktop)
+            .await;
+    let (parent, child_id, mut child) = child_one_step_on(&t, &c).await;
+    let claims = t.h.state.engine.tokens();
+    let claims = claims
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("claims");
+    let (kind, done) = child.step(&c, receipt(&["test_report"])).await;
+    assert_eq!(kind, "complete", "{}", done.body);
+
+    let (again, next) = goes_on(&c, &claims.run_id.to_string()).await;
+    let body = &next["decision"]["body"];
+    assert_eq!(body["children"], json!([]), "{next}");
+    assert_eq!(
+        body["child_states"],
+        json!([{"child_run_id": child_id, "state": "ended", "outcome": "completed",
+                "completion_proof": done.body["run_token"]}])
+    );
+    // No other answer names a proof: the part itself is over.
+    let own = go_on(&c, child_id.as_str().expect("id")).await;
+    assert_eq!(own.body["outcome"], "already_ended");
+    assert!(!own.body.to_string().contains("completion_proof"));
+
+    let proof = &body["child_states"][0]["completion_proof"];
+    let joined = fan_in(&c, &again, &child_id, proof).await;
+    assert_eq!(joined.status, StatusCode::OK, "{}", joined.body);
+    assert_eq!(joined.body["decision"]["kind"], "complete");
+}
+
 /// The cell took a receipt and the gateway stopped before it kept the answer:
 /// the run goes on where the cell is.
 #[tokio::test]

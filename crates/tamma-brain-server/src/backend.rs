@@ -438,11 +438,8 @@ fn public_child_states(
     let named: Vec<ChildState> = states
         .into_iter()
         .filter_map(|s| {
-            Some(ChildState {
-                child_run_id: id_of(&s.child_run_id)?.to_string(),
-                state: s.state,
-                target: s.target,
-            })
+            let id = id_of(&s.child_run_id)?.to_string();
+            Some(ChildState::new(id, s.state, s.target))
         })
         .collect();
     (!named.is_empty()).then_some(named)
@@ -3358,7 +3355,13 @@ impl ElsaCellBackend {
         }
         // No child at a step is Tamma #798's re-ask, and only with an
         // unfinished child to wait for; any other empty fan-out is broken.
-        if children.is_empty() && child_states.as_deref().map_or(true, <[_]>::is_empty) {
+        // A run that goes on may have only ended children: the parent then
+        // waits for its fan-in ([`Self::give_proofs`]).
+        let only_ended = goes_on && !parent.pending_children.is_empty();
+        if children.is_empty()
+            && child_states.as_deref().map_or(true, <[_]>::is_empty)
+            && !only_ended
+        {
             return Err(upstream("cell returned an invalid fan-out"));
         }
         let depth = parent.depth.saturating_add(1);
@@ -3476,11 +3479,11 @@ impl ElsaCellBackend {
                     Err(CoreError::StoreUnavailable { .. }) if goes_on => {
                         let states = child_states.get_or_insert_with(Vec::new);
                         if !states.iter().any(|s| s.child_run_id == ch.elsa_instance_id) {
-                            states.push(ChildState {
-                                child_run_id: ch.elsa_instance_id,
-                                state: ChildRunState::Running,
-                                target: ch.target,
-                            });
+                            states.push(ChildState::new(
+                                ch.elsa_instance_id,
+                                ChildRunState::Running,
+                                ch.target,
+                            ));
                         }
                         continue;
                     }
@@ -4831,6 +4834,9 @@ impl ElsaCellBackend {
             }
         }
         self.replace_below(&parent, &given, since_ms, parent.depth)?;
+        if let Decision::SpawnSubWorkflows(s) = &mut next.decision {
+            self.give_proofs(&parent, s)?;
+        }
         Ok(ContinueRunResponse {
             protocol_version: PROTOCOL_VERSION_V2.into(),
             run_id: run_id.to_string(),
@@ -4839,6 +4845,31 @@ impl ElsaCellBackend {
             ended: None,
             ended_code: None,
         })
+    }
+
+    /// The completion proofs of the children `parent` waits for that ended:
+    /// its computer lost them with the answers they came in, and the parent
+    /// cannot take the results in without them.
+    fn give_proofs(&self, parent: &RunClaims, spawn: &mut SpawnSubWorkflows) -> CoreResult<()> {
+        for id in &parent.pending_children {
+            let record = self.positions.terminal(id.as_bytes());
+            let Some(record) = record.map_err(|_| store_retry())? else {
+                continue;
+            };
+            let proof = stored_answer(record)?.response.run_token;
+            let ended = self.engine.tokens().open_unchecked_expiry(&proof)?;
+            let child_run_id = id.to_string();
+            let states = spawn.child_states.get_or_insert_with(Vec::new);
+            let at = states.iter().position(|s| s.child_run_id == child_run_id);
+            let at = at.unwrap_or_else(|| {
+                states.push(ChildState::new(child_run_id, ChildRunState::Ended, None));
+                states.len() - 1
+            });
+            states[at].state = ChildRunState::Ended;
+            states[at].outcome = Some(tamma_brain_core::engine::ended_as(&ended));
+            states[at].completion_proof = Some(proof);
+        }
+        Ok(())
     }
 
     pub async fn cancel(

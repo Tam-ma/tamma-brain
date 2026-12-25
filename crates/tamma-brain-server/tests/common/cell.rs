@@ -1098,13 +1098,8 @@ fn subflow_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             target: None,
         }]
     };
-    let states = (!child.finished).then(|| {
-        vec![tamma_brain_protocol::ChildState {
-            child_run_id: cid,
-            state,
-            target: None,
-        }]
-    });
+    let states =
+        (!child.finished).then(|| vec![tamma_brain_protocol::ChildState::new(cid, state, None)]);
     respond(
         parent,
         bookmark,
@@ -1198,11 +1193,8 @@ fn each_answer(inner: &Inner, parent: String, bookmark: String) -> Response {
             });
             tamma_brain_protocol::ChildRunState::Running
         };
-        states.push(tamma_brain_protocol::ChildState {
-            child_run_id: cid,
-            state,
-            target: Some(target(&c)),
-        });
+        let target = Some(target(&c));
+        states.push(tamma_brain_protocol::ChildState::new(cid, state, target));
     }
     respond(
         parent,

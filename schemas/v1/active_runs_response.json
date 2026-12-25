@@ -332,6 +332,14 @@
       },
       "additionalProperties": true
     },
+    "ChildOutcome": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "escalated",
+        "halted"
+      ]
+    },
     "ChildRunState": {
       "description": "Where a child of a stage that waits for children stands.",
       "oneOf": [
@@ -367,6 +375,24 @@
       "properties": {
         "child_run_id": {
           "type": "string"
+        },
+        "completion_proof": {
+          "description": "In the answer of [`PATH_CONTINUE`] only: the completion proof of a child that ended, for the parent's fan-in ([`ChildRunSummary`]). Left out when the brain has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "How an ended child ended. Only with `completion_proof`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChildOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
           "$ref": "#/definitions/ChildRunState"

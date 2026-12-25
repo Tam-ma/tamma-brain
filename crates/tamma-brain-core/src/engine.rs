@@ -2511,6 +2511,17 @@ pub fn with_step_part(
     Ok(extras)
 }
 
+/// How the run of a terminal token ended.
+pub fn ended_as(claims: &RunClaims) -> ChildOutcome {
+    if claims.flags & FLAG_COMPLETED != 0 {
+        ChildOutcome::Completed
+    } else if claims.flags & FLAG_ESCALATED != 0 {
+        ChildOutcome::Escalated
+    } else {
+        ChildOutcome::Halted
+    }
+}
+
 /// Authenticate child completion proofs submitted at fan-in. Each proof must
 /// be a terminal token of a pending child of `parent`, on the same seat, pool
 /// and cell, with an outcome matching the claimed one; duplicates rejected.
@@ -2531,13 +2542,7 @@ pub fn verify_child_proofs(
         let child = tokens
             .open_unchecked_expiry(&s.completion_proof)
             .map_err(|_| invalid())?;
-        let flags_outcome = if child.flags & FLAG_COMPLETED != 0 {
-            ChildOutcome::Completed
-        } else if child.flags & FLAG_ESCALATED != 0 {
-            ChildOutcome::Escalated
-        } else {
-            ChildOutcome::Halted
-        };
+        let flags_outcome = ended_as(&child);
         let ok = child.is_terminal()
             && child.parent_run_id == Some(parent.run_id)
             && ct_eq(child.tenant_id.as_bytes(), parent.tenant_id.as_bytes())

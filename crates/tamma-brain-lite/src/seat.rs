@@ -763,9 +763,17 @@ impl<S: SeatStorage> SeatService<S> {
             .max(claims.continued_at_ms.saturating_add(1));
         for id in &claims.pending_children {
             let child_run_id = id.to_string();
-            let row = self.head(&child_run_id)?.filter(|h| h.ended.is_none());
+            let row = self.head(&child_run_id)?;
+            if let Some(h) = row.as_ref().filter(|h| h.ended.is_some()) {
+                let ended = packs.engine.open_for_seat(&ctx, &h.token)?;
+                let mut state = ChildState::new(child_run_id, ChildRunState::Ended, None);
+                state.outcome = Some(tamma_brain_core::engine::ended_as(&ended));
+                state.completion_proof = Some(h.token.clone());
+                states.push(state);
+                continue;
+            }
             let state = match row {
-                // Over, or deleted after nothing was heard of it.
+                // Deleted after nothing was heard of it.
                 None => ChildRunState::Ended,
                 Some(h) if self.waits_below(&packs.engine, &h, MAX_WORKFLOW_DEPTH)? => {
                     ChildRunState::WaitingForPerson
@@ -783,11 +791,7 @@ impl<S: SeatStorage> SeatService<S> {
                     ChildRunState::Running
                 }
             };
-            states.push(ChildState {
-                child_run_id,
-                state,
-                target: None,
-            });
+            states.push(ChildState::new(child_run_id, state, None));
         }
         for c in children.iter_mut().chain([&mut claims]) {
             c.issued_at_ms = now;

@@ -465,10 +465,10 @@ Full Brain only (Desktop pool).
     `child_states` for the others. One that waits for a person or for parts of its own, or whose
     last step was not recorded (`running`, without a token), goes on by its own `run_id`. Take
     `child_run_id` from there. The older tokens of every part stop with the parent's.
-  - A part that ended while its last answer was lost gives no token either. Its parent cannot take
-    its result in without the completion proof, so for now that parent can only be cancelled.
-    A part's older token, if you have one, still gets the ending and the proof from
-    `/v1/workflows/cancel` on the full Brain.
+  - A part that ended is in the parent's `child_states` as `ended`, with its `outcome` and its
+    `completion_proof`. Send both in the parent's receipt, as if you had them from the part's last
+    answer. An `ended` part without a proof is one the gateway never saw the end of. The parent then
+    cannot take it in and can only be cancelled.
   - Only at a start of the app or when the person asks. Twenty at once per account, then one every
     ten seconds (`429` with `retry_after_ms`). `503`: nothing was replaced, or the new answer was
     not kept; ask again after `retry_after_ms`. After a rollback of the cells the `503` can last, so

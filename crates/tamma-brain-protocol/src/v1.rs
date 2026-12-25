@@ -3031,6 +3031,27 @@ pub struct ChildState {
     /// is for, `target-0` up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// How an ended child ended. Only with `completion_proof`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ChildOutcome>,
+    /// In the answer of [`PATH_CONTINUE`] only: the completion proof of a
+    /// child that ended, for the parent's fan-in ([`ChildRunSummary`]).
+    /// Left out when the brain has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_proof: Option<String>,
+}
+
+impl ChildState {
+    /// Without an outcome or a proof.
+    pub fn new(child_run_id: String, state: ChildRunState, target: Option<String>) -> Self {
+        Self {
+            child_run_id,
+            state,
+            target,
+            outcome: None,
+            completion_proof: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

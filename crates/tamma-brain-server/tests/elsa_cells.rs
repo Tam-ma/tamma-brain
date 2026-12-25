@@ -10652,11 +10652,11 @@ async fn active_runs_name_children_by_their_client_run_ids() {
         .expect("child token");
     let instance = child_token.cell.expect("cursor").elsa_instance_id;
 
-    t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState {
-        child_run_id: instance.clone(),
-        state: tamma_brain_protocol::ChildRunState::WaitingForPerson,
-        target: None,
-    }]));
+    t.desktop[0].active_child_states(Some(vec![tamma_brain_protocol::ChildState::new(
+        instance.clone(),
+        tamma_brain_protocol::ChildRunState::WaitingForPerson,
+        None,
+    )]));
     let entry = |run_id: &str, instance: &str, children: Option<Vec<InternalActiveRun>>| {
         InternalActiveRun {
             run_id: run_id.into(),
@@ -15826,10 +15826,8 @@ async fn active_runs_show_ended_children_and_their_targets() {
     let (kind, spawn) = cur.step(&owner, receipt(&["plan"])).await;
     assert_eq!(kind, "spawn_sub_workflows", "{}", spawn.body);
     let run_id = uuid_of(&start.body["run_id"]);
-    let state = |inst: &str, state, target: Option<&str>| ChildState {
-        child_run_id: inst.into(),
-        state,
-        target: target.map(Into::into),
+    let state = |inst: &str, state, target: Option<&str>| {
+        ChildState::new(inst.into(), state, target.map(Into::into))
     };
     let (owner, start) = (&owner, &start);
     let active = move || async move {
