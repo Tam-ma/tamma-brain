@@ -19697,6 +19697,10 @@ mod real_engine24;
 #[path = "elsa_cells/real_engine25.rs"]
 mod real_engine25;
 
+/// Runs by their run id on the real cells: listed, cancelled, continued.
+#[path = "elsa_cells/real_by_run_id.rs"]
+mod real_by_run_id;
+
 // A flow version taken back while its runs are open (real_cell_disputes).
 #[path = "elsa_cells/real_way_back.rs"]
 mod real_way_back;
