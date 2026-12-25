@@ -132,7 +132,9 @@ pub const GATEWAY_CAPABILITIES_HEADER: &str = "x-tamma-gateway-capabilities";
 pub const GATEWAY_CAPABILITY_REFUSAL_TOOL_HASH: &str = "refusal_tool_hash";
 /// An `ask` receipt of `desktop-requirements` may carry
 /// [`RequirementsReceipt::settled_by`]. The same name as the client
-/// capability [`CAPABILITY_REQUIREMENTS_SETTLED_BY`].
+/// capability [`CAPABILITY_REQUIREMENTS_SETTLED_BY`]. A value added later
+/// needs a name of its own here: this gateway knows a receipt with an unknown
+/// value as one without it, so a retry after the upgrade would be a `409`.
 pub const GATEWAY_CAPABILITY_REQUIREMENTS_SETTLED_BY: &str = CAPABILITY_REQUIREMENTS_SETTLED_BY;
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,

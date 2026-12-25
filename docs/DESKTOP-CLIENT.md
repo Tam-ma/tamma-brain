@@ -342,6 +342,9 @@ Full Brain only (Desktop pool).
     error. The run does not write on it: `ask` comes once more, with a new `step_seq` and no wait
     between. Send the open point there as a question. If there is none again, the person gets a
     general question (`reason_code: questions_unsettled`).
+
+  All of this is for a flow version without a limit on question rounds. Any other version, and a
+  cell from before engine 25, ignores the field and goes on as before.
 - **`requirements_settled_by`** is also a client capability. Declare it at start, in
   `capabilities` or `x-tamma-client-capabilities`, once the client does both of these: it sends
   `settled_by`, and it names the open point on that second `ask`. A `desktop-requirements`
