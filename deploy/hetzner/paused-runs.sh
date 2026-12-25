@@ -75,6 +75,7 @@ engine_of() {
   b1bd00b) echo 22 ;;
   4f6b6f9) echo 23 ;;
   314d8b4) echo 24 ;;
+  e769c78) echo 25 ;;
   esac
 }
 
