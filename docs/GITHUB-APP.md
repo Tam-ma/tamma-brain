@@ -124,8 +124,9 @@ beyond that, `429`. A callback with a `state` is not limited there: the
 
 `DELETE /v2/github/installations` deletes the installation links this seat made
 (with their repo numbers and the GitHub user id), its bindings and its queued
-events. A link another seat of the account made stays: that person disconnects
-it. The app itself stays installed on GitHub until the user uninstalls it there.
+events. Other seats of the account that bound a repo through such a link stop
+getting its events; they can connect themselves. A link another seat made stays:
+that person disconnects it. The app itself stays installed on GitHub until the user uninstalls it there.
 
 The router records each disconnect in the erasure log
 (`docs/LITE-CLOUDFLARE.md`, "Erasure log"), so a restore repeats it, and answers
@@ -146,12 +147,16 @@ The gateway checks on its own, so nothing depends on a notice arriving:
   a binding through it). Desktop renews daily, so this is a disconnected, signed
   out or abandoned one; connecting again brings it back. For the rest the gateway
   asks GitHub: a link to an installation that no longer exists goes, and so do
-  repo numbers no longer in it. If GitHub does not answer, nothing is removed,
-  nor when `GH_APP_ID` and `GH_APP_CLIENT_ID` are not the same app.
+  repo numbers no longer in it, and a link on the user's own account that has
+  become an organization. If GitHub does not answer, or its answers do not
+  agree, nothing is removed, nor when `GH_APP_ID` and `GH_APP_CLIENT_ID` are not
+  the same app. Of a suspended installation the repos are not checked.
 
 The daily part only counts until the environment variable `GH_LINK_CLEANUP` is
 `remove` (default `report`). The **GitHub links check** workflow runs it now
-(`tamma-brain-server github-links [--remove]`) and prints counts and ages.
+(`tamma-brain-server github-links [--remove | --remove-gone]`) and prints counts
+and ages. **Until it is `remove`, the 30-day limits on links below are not in
+force**: do not publish them before.
 
 ### Bindings
 
@@ -223,7 +228,9 @@ Identifiers only.
 The repo ids are the proof of what the person who connected can see. The gateway
 keeps no GitHub sign-in to ask again, and without the list, someone with access to
 one repo of an organization could ask for the events of all its others. On their
-own personal account they can see every repo, so none are listed.
+own personal account they can see every repo, so none are listed: colleagues of
+the same Tamma account can then bind any repo in that installation, also one
+added later.
 
 Never stored, logged or forwarded: payload bodies, titles, issue and comment
 text, label names, branch names, file paths, logins, user tokens and

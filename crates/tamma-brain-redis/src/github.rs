@@ -29,7 +29,10 @@
 //! a failure part-way leaves at most a stale reverse-index entry, which
 //! lapses with the binding.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use redis::{Commands, Script, Value};
 use tamma_brain_core::{
@@ -275,6 +278,38 @@ impl RedisGitHubStore {
             .invoke(c)
     }
 
+    /// Take every seat of a tenant off every repo of an installation.
+    fn unbind_tenant(
+        &self,
+        c: &mut redis::Connection,
+        inst: u64,
+        tenant: &str,
+    ) -> redis::RedisResult<()> {
+        let repos: Vec<u64> = c.smembers(self.inst_repos(inst))?;
+        repos
+            .into_iter()
+            .try_for_each(|r| self.unbind_tenant_from(c, inst, tenant, r))
+    }
+
+    fn unbind_tenant_from(
+        &self,
+        c: &mut redis::Connection,
+        inst: u64,
+        tenant: &str,
+        repo: u64,
+    ) -> redis::RedisResult<()> {
+        let members: Vec<String> = c.zrange(self.inst_repo(inst, repo), 0, -1)?;
+        for m in members {
+            let Some(seat) = SeatRef::parse(&m).filter(|s| s.tenant_id == tenant) else {
+                continue;
+            };
+            // The reverse index first: a retry finds it through the binding.
+            let _: i64 = c.zrem(self.seat(&seat).binds, format!("{inst}:{repo}"))?;
+            self.unbind_one(c, inst, repo, &m, 0)?;
+        }
+        Ok(())
+    }
+
     /// Every key matching `<prefix>*<suffix>`, as the text in between.
     /// `SCAN`, so it never blocks Redis.
     fn scan(&self, op: &'static str, prefix: &str, suffix: &str) -> CoreResult<Vec<String>> {
@@ -313,7 +348,7 @@ impl RedisGitHubStore {
             .collect())
     }
 
-    /// Installations with a `links` or `repos` key.
+    /// Installations with a `links`, `repos` or `seen` key.
     fn scan_installations(&self, op: &'static str, suffix: &str) -> CoreResult<Vec<u64>> {
         let prefix = format!("{}:gh:inst:{{", self.p());
         Ok(self
@@ -412,6 +447,10 @@ fn rand_nonce() -> [u8; 16] {
 
 fn parse_link(raw: &str, tenant: &str) -> Option<SeatRef> {
     SeatRef::new(tenant, raw.split('|').next()?).ok()
+}
+
+fn linked_at(raw: &str) -> Option<u64> {
+    raw.split('|').nth(2)?.parse().ok()
 }
 
 fn is_own(raw: &str) -> bool {
@@ -556,7 +595,6 @@ impl GitHubStore for RedisGitHubStore {
             .into_iter()
             .filter(|r| !link.own_account && repo_ids.binary_search(r).is_err())
             .collect();
-        let prefix = format!("{tenant}/");
         self.run("github.link_installation", |c| {
             // The tenant's earlier link by another seat no longer exists.
             if let Some(prev) = prev.as_deref().and_then(|p| parse_link(p, tenant)) {
@@ -566,15 +604,7 @@ impl GitHubStore for RedisGitHubStore {
             }
             // Repos the new link does not allow: unbind the tenant's seats.
             for repo in &dropped {
-                let key = self.inst_repo(installation_id, *repo);
-                let members: Vec<String> = c.zrange(&key, 0, -1)?;
-                for m in members.iter().filter(|m| m.starts_with(&prefix)) {
-                    self.unbind_one(c, installation_id, *repo, m, 0)?;
-                    if let Some(seat) = SeatRef::parse(m) {
-                        let _: i64 =
-                            c.zrem(self.seat(&seat).binds, format!("{installation_id}:{repo}"))?;
-                    }
-                }
+                self.unbind_tenant_from(c, installation_id, tenant, *repo)?;
             }
             Ok(())
         })
@@ -705,6 +735,13 @@ impl GitHubStore for RedisGitHubStore {
         self.run("github.repo_seats", |c| self.live_seats(c, &key, now_ms))
     }
 
+    fn bound_repos(&self, installation_id: u64) -> CoreResult<Vec<u64>> {
+        let repos = self.inst_repos(installation_id);
+        let mut v: Vec<u64> = self.run("github.bound_repos", |c| c.smembers(&repos))?;
+        v.sort_unstable();
+        Ok(v)
+    }
+
     fn installation_seats(&self, installation_id: u64, now_ms: u64) -> CoreResult<Vec<SeatRef>> {
         let repos = self.inst_repos(installation_id);
         let links = self.inst_links(installation_id);
@@ -833,34 +870,43 @@ impl GitHubStore for RedisGitHubStore {
         Ok(QueueRead { events, gap_seq })
     }
 
-    fn erase_seat(&self, seat: &SeatRef) -> CoreResult<()> {
+    fn erase_seat_until(&self, seat: &SeatRef, at_ms: u64) -> CoreResult<()> {
         let k = self.seat(seat);
+        let tenant = &seat.tenant_id;
         self.run("github.erase_seat", |c| {
+            let mut kept = HashSet::new();
             let binds: Vec<String> = c.zrange(&k.binds, 0, -1)?;
-            for b in binds {
-                let Some((inst, repo)) = b
-                    .split_once(':')
-                    .and_then(|(i, r)| Some((i.parse::<u64>().ok()?, r.parse::<u64>().ok()?)))
-                else {
-                    continue;
-                };
-                self.unbind_one(c, inst, repo, &seat.key(), 0)?;
-            }
-            let insts: Vec<u64> = c.smembers(&k.links)?;
+            let binds: Vec<(u64, u64)> = binds
+                .iter()
+                .filter_map(|b| b.split_once(':'))
+                .filter_map(|(i, r)| Some((i.parse().ok()?, r.parse().ok()?)))
+                .collect();
+            let linked: Vec<u64> = c.smembers(&k.links)?;
+            let insts: BTreeSet<u64> = binds.iter().map(|b| b.0).chain(linked).collect();
             for inst in insts {
                 let links = self.inst_links(inst);
-                let cur: Option<String> = c.hget(&links, &seat.tenant_id)?;
-                if cur
-                    .and_then(|v| parse_link(&v, &seat.tenant_id))
-                    .is_some_and(|s| &s == seat)
-                {
-                    let _: i64 = c.hdel(&links, &seat.tenant_id)?;
-                    let _: i64 = c.hdel(self.inst_seen(inst), &seat.tenant_id)?;
-                    let _: i64 = c.del(self.inst_allow(inst, &seat.tenant_id))?;
-                    let _: i64 = c.srem(self.tenant_insts(&seat.tenant_id), inst)?;
+                let cur: Option<String> = c.hget(&links, tenant)?;
+                let Some(v) = cur else { continue };
+                if linked_at(&v).is_some_and(|at| at > at_ms) {
+                    kept.insert(inst);
+                } else if parse_link(&v, tenant).as_ref() == Some(seat) {
+                    // The bindings first: a retry after a failure part-way
+                    // finds them only through the link.
+                    self.unbind_tenant(c, inst, tenant)?;
+                    let _: i64 = c.hdel(&links, tenant)?;
+                    let _: i64 = c.hdel(self.inst_seen(inst), tenant)?;
+                    let _: i64 = c.del(self.inst_allow(inst, tenant))?;
+                    let _: i64 = c.srem(self.tenant_insts(tenant), inst)?;
+                    let _: i64 = c.srem(&k.links, inst)?;
                 }
             }
-            let _: i64 = c.del(&[&k.q, &k.seq, &k.gap, &k.binds, &k.links])?;
+            for (inst, repo) in binds.iter().filter(|b| !kept.contains(&b.0)) {
+                self.unbind_one(c, *inst, *repo, &seat.key(), 0)?;
+                let _: i64 = c.zrem(&k.binds, format!("{inst}:{repo}"))?;
+            }
+            if kept.is_empty() {
+                let _: i64 = c.del(&[&k.q, &k.seq, &k.gap, &k.binds, &k.links])?;
+            }
             Ok(())
         })
     }
@@ -894,12 +940,13 @@ impl GitHubStore for RedisGitHubStore {
                 Ok(links
                     .into_iter()
                     .filter_map(|(tenant_id, v)| {
-                        let linked_at_ms = v.split('|').nth(2)?.parse().ok()?;
+                        let linked_at_ms = linked_at(&v)?;
+                        let seat = parse_link(&v, &tenant_id)?;
                         let seen_ms = seen.get(&tenant_id).copied();
                         let renewed = renewed.get(&tenant_id).copied();
                         Some(LinkUse {
                             installation_id: inst,
-                            tenant_id,
+                            seat,
                             linked_at_ms,
                             seen_ms,
                             last_used_ms: linked_at_ms
@@ -910,35 +957,36 @@ impl GitHubStore for RedisGitHubStore {
                     .collect::<Vec<_>>())
             })?);
         }
-        out.sort_by(|a, b| {
-            (a.installation_id, &a.tenant_id).cmp(&(b.installation_id, &b.tenant_id))
-        });
+        out.sort_by(|a, b| (a.installation_id, &a.seat).cmp(&(b.installation_id, &b.seat)));
         Ok(out)
     }
 
     fn remove_unused_link(&self, link: &LinkUse) -> CoreResult<bool> {
         const OP: &str = "github.remove_unused_link";
         let inst = link.installation_id;
+        let tenant = &link.seat.tenant_id;
         let removed: Option<String> = self.run(OP, |c| {
             self.remove_unused
                 .key(self.inst_links(inst))
                 .key(self.inst_seen(inst))
-                .key(self.inst_allow(inst, &link.tenant_id))
-                .arg(&link.tenant_id)
+                .key(self.inst_allow(inst, tenant))
+                .arg(tenant)
                 .arg(link.linked_at_ms)
                 .arg(link.seen_ms.map(|s| s.to_string()).unwrap_or_default())
                 .invoke(c)
         })?;
-        let Some(v) = removed else {
-            return Ok(false);
-        };
+        // Also when nothing was removed: the script may have run with its
+        // answer lost. Without a link, these are leftovers.
         self.run(OP, |c| {
-            if let Some(seat) = parse_link(&v, &link.tenant_id) {
-                let _: i64 = c.srem(self.seat(&seat).links, inst)?;
+            if c.hexists(self.inst_links(inst), tenant)? {
+                return Ok(());
             }
-            c.srem::<_, _, i64>(self.tenant_insts(&link.tenant_id), inst)
+            self.unbind_tenant(c, inst, tenant)?;
+            let _: i64 = c.srem(self.seat(&link.seat).links, inst)?;
+            let _: i64 = c.srem(self.tenant_insts(tenant), inst)?;
+            Ok(())
         })?;
-        Ok(true)
+        Ok(removed.is_some())
     }
 
     fn sweep(&self, now_ms: u64) -> CoreResult<()> {
@@ -956,6 +1004,18 @@ impl GitHubStore for RedisGitHubStore {
                 let repos: Vec<u64> = c.smembers(self.inst_repos(inst))?;
                 for r in repos {
                     self.unbind_one(c, inst, r, "", now_ms)?;
+                }
+                Ok(())
+            })?;
+        }
+        // A gateway from before `seen` leaves it behind when it deletes a link.
+        for inst in self.scan_installations(OP, "seen")? {
+            self.run(OP, |c| {
+                let tenants: Vec<String> = c.hkeys(self.inst_seen(inst))?;
+                for t in tenants {
+                    if !c.hexists(self.inst_links(inst), &t)? {
+                        let _: i64 = c.hdel(self.inst_seen(inst), &t)?;
+                    }
                 }
                 Ok(())
             })?;

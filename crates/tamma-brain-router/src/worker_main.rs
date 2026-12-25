@@ -108,6 +108,7 @@ fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response
 fn answer(status: u16, body: Vec<u8>) -> Result<Response> {
     let out = Headers::new();
     out.set("content-type", "application/json")?;
+    out.set("cache-control", "no-store")?;
     Ok(Response::from_bytes(body)?
         .with_status(status)
         .with_headers(out))

@@ -694,7 +694,7 @@ async fn no_repo_list_is_kept_for_the_users_own_account() {
         } else {
             StatusCode::NOT_FOUND
         };
-        assert_eq!(other, want, "{account:?}");
+        assert_eq!(other, want);
     }
 }
 
@@ -735,9 +735,8 @@ async fn cleanup_removes_idle_and_uninstalled_links() {
         idle: 1,
         gone: 1,
         repos_gone: 1,
-        unchecked: 0,
-        removed: 0,
         unused_days: vec![30, 0, 0, 0],
+        ..Report::default()
     };
     let r = check_links(settings, now, Mode::Report)
         .await
@@ -752,6 +751,33 @@ async fn cleanup_removes_idle_and_uninstalled_links() {
         .expect("check");
     assert_eq!((r.gone, r.repos_gone, r.unchecked), (0, 0, 3));
     *fake.app_client_id.lock().expect("lock") = common::github::CLIENT_ID;
+
+    // One of GitHub's answers alone does not say that it is gone.
+    fake.known.lock().expect("lock").push(OTHER_INSTALLATION);
+    // A repo count that does not match the list: one could look gone.
+    *fake.extra_count.lock().expect("lock") = 1;
+    let r = check_links(settings, now, Mode::RemoveGone)
+        .await
+        .expect("check");
+    assert_eq!((r.gone, r.repos_gone, r.unchecked, r.removed), (0, 0, 3, 0));
+    *fake.known.lock().expect("lock") = vec![INSTALLATION];
+    *fake.extra_count.lock().expect("lock") = 0;
+    // A suspended one still exists, and that is no failure.
+    fake.suspended.lock().expect("lock").push(INSTALLATION);
+    let r = check_links(settings, now, Mode::Report)
+        .await
+        .expect("check");
+    assert_eq!((r.suspended, r.repos_gone, r.unchecked), (2, 0, 0));
+    fake.suspended.lock().expect("lock").clear();
+
+    // After a restore: what GitHub no longer knows, not what looks idle.
+    let r = check_links(settings, now, Mode::RemoveGone)
+        .await
+        .expect("check");
+    assert_eq!((r.idle, r.gone, r.removed), (1, 1, 1));
+    assert!(linked(INSTALLATION, "idle") && !linked(OTHER_INSTALLATION, "uninstalled"));
+    link(OTHER_INSTALLATION, "uninstalled", now);
+    link(INSTALLATION, "live", now);
 
     let r = check_links(settings, now, Mode::Remove)
         .await
@@ -775,10 +801,59 @@ async fn cleanup_removes_idle_and_uninstalled_links() {
         let calls = fake.calls.lock().expect("lock");
         assert_eq!(
             calls.installation_tokens,
-            calls.revoked_installation_tokens + 2,
-            "the two refused ones"
+            calls.revoked_installation_tokens + 5,
+            "the refused ones"
         );
     }
+}
+
+/// A repo that left a user's own account goes with its bindings, and the
+/// link goes when that account is no longer theirs alone.
+#[tokio::test]
+async fn cleanup_checks_own_account_links() {
+    use tamma_brain_core::github::SeatRef;
+    use tamma_brain_server::github::cleanup::{check_links, Mode};
+    let (h, fake) = harness().await;
+    *fake.account.lock().expect("lock") = (GITHUB_USER, "User");
+    let a = h.client("t1", "s1").await;
+    connect(&a, "good", INSTALLATION).await;
+    let store = h.state.github.store();
+    let seat = SeatRef::new("t1", "s1").expect("seat");
+    let now = h.now();
+    for repo in [REPO, 3_333] {
+        store
+            .bind_repo(INSTALLATION, repo, &seat, now)
+            .expect("bind");
+    }
+    let check = || check_links(&h.state.github.settings, now, Mode::Remove);
+    let r = check().await.expect("check");
+    assert_eq!((r.repos_gone, r.moved, r.removed), (1, 0, 0));
+    assert_eq!(store.bound_repos(INSTALLATION).expect("bound"), vec![REPO]);
+
+    *fake.account.lock().expect("lock") = (GITHUB_USER, "Organization");
+    let r = check().await.expect("check");
+    assert_eq!((r.moved, r.removed), (1, 1));
+    assert!(!store.is_linked(INSTALLATION, "t1").expect("linked"));
+    assert!(store.bound_repos(INSTALLATION).expect("bound").is_empty());
+}
+
+/// A colleague's bindings go with the link they were made through.
+#[tokio::test]
+async fn a_disconnect_ends_the_bindings_made_through_the_link() {
+    let (h, _fake) = harness().await;
+    let (a, b) = (h.client("t1", "s1").await, h.client("t1", "s2").await);
+    connect(&a, "good", INSTALLATION).await;
+    assert_eq!(
+        bind(&b, INSTALLATION, REPO).await.status,
+        StatusCode::CREATED
+    );
+    let r = seat_delete(&a, "/v2/github/installations").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let store = h.state.github.store();
+    assert!(store
+        .repo_seats(INSTALLATION, REPO, h.now())
+        .expect("seats")
+        .is_empty());
 }
 
 #[tokio::test]

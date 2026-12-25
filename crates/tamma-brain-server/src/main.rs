@@ -17,7 +17,7 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("erase-seats") {
         return erase_seats();
     }
-    // `tamma-brain-server github-links [--remove]`: check the GitHub
+    // `tamma-brain-server github-links [--remove | --remove-gone]`: check the GitHub
     // installation links now (docs/GITHUB-APP.md, "Clean-up").
     if std::env::args().nth(1).as_deref() == Some("github-links") {
         return github_links().await;
@@ -101,8 +101,14 @@ async fn github_links() -> ExitCode {
     let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Mode::Report,
         ["--remove"] => Mode::Remove,
-        _ => return fail("usage: tamma-brain-server github-links [--remove]"),
+        ["--remove-gone"] => Mode::RemoveGone,
+        _ => return fail("usage: tamma-brain-server github-links [--remove | --remove-gone]"),
     };
+    // Why a link could not be checked, on stderr: stdout is the counts.
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("warn"))
+        .with_writer(std::io::stderr)
+        .init();
     let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
         Err(_) => return fail("system clock before 1970"),

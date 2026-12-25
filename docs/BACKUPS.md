@@ -142,13 +142,19 @@ again.
    $dc run --rm --no-deps -T gateway erase-seats --since-ms <taken_at_ms> < erasure-log.json
    # prints {"logged":…,"selected":…,"erased":…,"failed":0,"devices_removed":…,"disconnected":…}
    shred -u erasure-log.json                     # and delete the local copy
-   $dc run --rm --no-deps -T gateway github-links --remove
+   $dc run --rm --no-deps -T gateway github-links --remove-gone
    # prints {"links":…,"idle":…,"gone":…,…,"unchecked":0,"removed":…}
    ```
-   The log also holds GitHub disconnects; the replay repeats them (`disconnected`).
-   `github-links --remove` then asks GitHub about the restored connections and
-   removes those uninstalled since the backup. It exits non-zero if GitHub could
-   not be asked about some of them: run it again.
+   The log also holds GitHub disconnects; the replay repeats them (`disconnected`)
+   and keeps a connection made after the disconnect. `github-links --remove-gone`
+   then asks GitHub about the restored connections and removes those uninstalled
+   since the backup. It does not remove idle ones: the times of last use are the
+   backup's. It exits non-zero if GitHub could not be asked about some of them:
+   run it again.
+
+   With a gateway image from before the disconnect was added (after a rollback),
+   `erase-seats` refuses the `github-disconnect/` keys. List with
+   `--prefix erase/`, and repeat the disconnects with a current image later.
 
    It erases every seat logged at or after the backup time (less one hour, for
    clock skew), using the same registry calls as `POST /v1/seats/erase` (devices,

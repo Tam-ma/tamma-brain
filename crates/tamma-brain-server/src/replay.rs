@@ -54,9 +54,10 @@ pub fn check_coverage(backup_taken_at_ms: u64, now_ms: u64) -> Result<(), String
     Ok(())
 }
 
-/// Parse the key list and pick the seats to erase again: one entry per seat,
-/// for every erasure at or after `backup_taken_at_ms - REPLAY_MARGIN_MS`,
-/// oldest first. Any key that is not a well-formed log entry is an error:
+/// Parse the key list and pick the seats to erase again: one entry per seat
+/// and kind, for every erasure at or after `backup_taken_at_ms -
+/// REPLAY_MARGIN_MS`, oldest first. Of a seat's disconnects the last counts:
+/// a connection made between two of them was disconnected too. Any key that is not a well-formed log entry is an error:
 /// the log has exactly one writer, so a stray key means the wrong input.
 pub fn select(kv_list_json: &str, backup_taken_at_ms: u64) -> Result<Selection, String> {
     #[derive(serde::Deserialize)]
@@ -74,12 +75,21 @@ pub fn select(kv_list_json: &str, backup_taken_at_ms: u64) -> Result<Selection, 
     let since = backup_taken_at_ms.saturating_sub(REPLAY_MARGIN_MS);
     entries.sort_by_key(|e| e.erased_at_ms);
     let mut seen = HashSet::new();
-    let selected: Vec<Entry> = entries
-        .iter()
-        .filter(|e| e.erased_at_ms >= since)
-        .filter(|e| seen.insert((e.kind, e.tenant_id.clone(), e.seat_id.clone())))
+    let mut once = |e: &&Entry| seen.insert((e.kind, e.tenant_id.clone(), e.seat_id.clone()));
+    let recent = || entries.iter().filter(|e| e.erased_at_ms >= since);
+    let mut selected: Vec<Entry> = recent()
+        .filter(|e| e.kind != Kind::GitHubDisconnect)
+        .filter(&mut once)
         .cloned()
         .collect();
+    selected.extend(
+        recent()
+            .rev()
+            .filter(|e| e.kind == Kind::GitHubDisconnect)
+            .filter(&mut once)
+            .cloned(),
+    );
+    selected.sort_by_key(|e| e.erased_at_ms);
     Ok(Selection {
         logged: entries.len(),
         selected,
@@ -128,6 +138,10 @@ pub fn replay(
             github,
             tamma_brain_core::github::SeatRef::new(&e.tenant_id, &e.seat_id),
         ) {
+            // GitHub connected again after the disconnect stays connected.
+            (Some(g), Ok(seat)) if e.kind == Kind::GitHubDisconnect => {
+                g.erase_seat_until(&seat, e.erased_at_ms).is_ok()
+            }
             (Some(g), Ok(seat)) => g.erase_seat(&seat).is_ok(),
             _ => true,
         };
@@ -310,6 +324,27 @@ mod tests {
         assert_eq!((r.disconnected, r.erased, r.failed), (1, 0, 0));
         assert_eq!(gh.repo_seats(1, 2, T0).expect("seats"), vec![seat.clone()]);
         assert!(reg.get("t", "stays", "d1").is_some());
+
+        // Connected again after the last disconnect, before the backup: stays.
+        let off = |ms| erasure_log::entry_key(Kind::GitHubDisconnect, ms, "t", "stays");
+        let twice = [off(T0 - 90).expect("key"), off(T0 - 50).expect("key")];
+        let last = select(&list(&twice), T0).expect("select");
+        for (linked_at_ms, connected) in [(T0 - 10, true), (T0 - 70, false)] {
+            let link = tamma_brain_core::github::InstallationLink {
+                seat: stays.clone(),
+                github_user_id: 1,
+                linked_at_ms,
+                repo_ids: vec![2],
+                own_account: false,
+            };
+            gh.link_installation(1, &link).expect("link");
+            gh.bind_repo(1, 2, &stays, T0).expect("bind");
+            let r = replay(&reg, Some(&gh), None, &last, T0 + DAY_MS);
+            assert_eq!((r.selected, r.disconnected, r.failed), (1, 1, 0));
+            assert_eq!(gh.is_linked(1, "t").expect("linked"), connected);
+            let bound = gh.repo_seats(1, 2, T0).expect("seats");
+            assert_eq!(bound.contains(&stays), connected);
+        }
 
         // With the pin store, the tenant's cell pins go too.
         use tamma_brain_core::cells::{InMemoryTenantCellStore, TenantCellStore};

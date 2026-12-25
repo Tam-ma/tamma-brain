@@ -6,7 +6,10 @@
 
 use tamma_brain_core::{github::GitHubStore, CoreResult};
 
-use super::{client::InstallationRepos, GitHubSettings};
+use super::{
+    client::{CallResult, GitHubCallError, InstallationRepos},
+    GitHubSettings,
+};
 
 /// What a clean-up may do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,6 +18,9 @@ pub enum Mode {
     #[default]
     Report,
     Remove,
+    /// Remove only what GitHub no longer knows. After a restore the times of
+    /// last use are the backup's, so they do not say that a link is idle.
+    RemoveGone,
 }
 
 impl Mode {
@@ -37,9 +43,17 @@ pub struct Report {
     pub idle: usize,
     /// Links to installations GitHub no longer knows.
     pub gone: usize,
-    /// Repo numbers in links that are no longer in the installation.
+    /// Links on the linking user's own account that is no longer that (it
+    /// became an organization): connecting again records what they can access.
+    pub moved: usize,
+    /// Repo numbers in links or bindings that are no longer in the
+    /// installation.
     pub repos_gone: usize,
-    /// Links GitHub was not (or could not be) asked about.
+    /// Links to a suspended installation: it exists, its repos were not read.
+    pub suspended: usize,
+    /// Links to an installation with more repos than are read.
+    pub too_many: usize,
+    /// Links GitHub could not be asked about.
     pub unchecked: usize,
     /// Links removed (0 with [`Mode::Report`]).
     pub removed: usize,
@@ -50,6 +64,10 @@ pub struct Report {
 /// Check every link, and with [`Mode::Remove`] remove what is idle or gone.
 /// A failed GitHub call removes nothing.
 pub async fn check_links(s: &GitHubSettings, now_ms: u64, mode: Mode) -> CoreResult<Report> {
+    let started = std::time::Instant::now();
+    // The time now, not at the start: a JWT is valid for minutes only.
+    let clock =
+        || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     let store: &dyn GitHubStore = s.store.as_ref();
     let mut uses = store.link_uses(now_ms)?;
     let mut r = Report {
@@ -77,42 +95,108 @@ pub async fn check_links(s: &GitHubSettings, now_ms: u64, mode: Mode) -> CoreRes
     // Sorted by installation, so each is asked about once.
     for links in kept.chunk_by(|a, b| a.installation_id == b.installation_id) {
         let inst = links[0].installation_id;
-        let jwt = if asks { app_jwt(s, now_ms) } else { None };
+        let jwt = if asks { app_jwt(s, clock()) } else { None };
         let Some(jwt) = jwt else {
             r.unchecked += links.len();
             continue;
         };
-        match s.client.installation_repos(&jwt, inst).await {
-            Ok(InstallationRepos::Gone) => {
+        match look(s, &jwt, inst).await {
+            Ok(Found::Gone) => {
                 r.gone += links.len();
-                if mode == Mode::Remove {
+                if mode != Mode::Report {
                     store.remove_installation(inst)?;
                     r.removed += links.len();
                 }
             }
-            Ok(InstallationRepos::Has(there)) => {
-                let mut left: Vec<u64> = store
-                    .installation_links(inst)?
+            Ok(Found::There { owner, repos }) => {
+                let stored = store.installation_links(inst)?;
+                for l in stored
+                    .iter()
+                    .filter(|l| l.own_account && owner != Some(l.github_user_id))
+                {
+                    let Some(u) = links.iter().find(|u| u.seat == l.seat) else {
+                        continue;
+                    };
+                    r.moved += 1;
+                    if mode != Mode::Report && store.remove_unused_link(u)? {
+                        r.removed += 1;
+                    }
+                }
+                let there = match repos {
+                    Repos::Has(there) => there,
+                    Repos::Suspended => {
+                        r.suspended += links.len();
+                        continue;
+                    }
+                    Repos::TooMany => {
+                        r.too_many += links.len();
+                        continue;
+                    }
+                };
+                let mut left: Vec<u64> = stored
                     .into_iter()
                     .flat_map(|l| l.repo_ids)
+                    .chain(store.bound_repos(inst)?)
                     .filter(|id| there.binary_search(id).is_err())
                     .collect();
                 left.sort_unstable();
                 left.dedup();
                 r.repos_gone += left.len();
-                if mode == Mode::Remove && !left.is_empty() {
+                if mode != Mode::Report && !left.is_empty() {
                     store.remove_repos(inst, &left)?;
                 }
             }
-            Ok(InstallationRepos::TooMany) => r.unchecked += links.len(),
             Err(e) => {
-                // A suspended installation answers 403: it still exists.
                 tracing::warn!(error = %e, "github link check failed");
                 r.unchecked += links.len();
             }
         }
     }
     Ok(r)
+}
+
+enum Repos {
+    /// Every repo in it, ascending.
+    Has(Vec<u64>),
+    Suspended,
+    TooMany,
+}
+
+enum Found {
+    Gone,
+    There {
+        /// The personal account it is on.
+        owner: Option<u64>,
+        repos: Repos,
+    },
+}
+
+/// What GitHub says about an installation. Gone needs two answers that agree:
+/// it is removed for every tenant.
+async fn look(s: &GitHubSettings, jwt: &str, inst: u64) -> CallResult<Found> {
+    let known = s.client.installation(jwt, inst).await?;
+    if let Some(i) = known.as_ref().filter(|i| i.suspended) {
+        return Ok(Found::There {
+            owner: i.personal_account,
+            repos: Repos::Suspended,
+        });
+    }
+    let repos = s.client.installation_repos(jwt, inst).await?;
+    match (known, repos) {
+        (None, InstallationRepos::Gone) => Ok(Found::Gone),
+        (None, _) | (_, InstallationRepos::Gone) => Err(GitHubCallError {
+            call: "installation_gone",
+            status: None,
+        }),
+        (Some(i), InstallationRepos::Has(ids)) => Ok(Found::There {
+            owner: i.personal_account,
+            repos: Repos::Has(ids),
+        }),
+        (Some(i), InstallationRepos::TooMany) => Ok(Found::There {
+            owner: i.personal_account,
+            repos: Repos::TooMany,
+        }),
+    }
 }
 
 fn app_jwt(s: &GitHubSettings, now_ms: u64) -> Option<String> {

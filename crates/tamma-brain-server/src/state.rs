@@ -206,7 +206,10 @@ impl AppState {
                         links = r.links,
                         idle = r.idle,
                         gone = r.gone,
+                        moved = r.moved,
                         repos_gone = r.repos_gone,
+                        suspended = r.suspended,
+                        too_many = r.too_many,
                         unchecked = r.unchecked,
                         removed = r.removed,
                         "github links checked"

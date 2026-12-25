@@ -32,7 +32,7 @@ impl std::fmt::Display for GitHubCallError {
     }
 }
 
-type CallResult<T> = Result<T, GitHubCallError>;
+pub type CallResult<T> = Result<T, GitHubCallError>;
 
 fn fail(call: &'static str, status: Option<u16>) -> GitHubCallError {
     GitHubCallError { call, status }
@@ -131,6 +131,16 @@ pub struct App {
     pub slug: String,
     #[serde(default)]
     pub client_id: Option<String>,
+}
+
+/// An installation as the app sees it (`GET /app/installations/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppInstallation {
+    /// Suspended: it exists, but its repos cannot be read.
+    pub suspended: bool,
+    /// Numeric id of the personal account it is on; `None` for an
+    /// organization.
+    pub personal_account: Option<u64>,
 }
 
 /// What GitHub says is in an installation.
@@ -383,6 +393,49 @@ impl GitHubClient {
         Self::parse(CALL, status, &body)
     }
 
+    /// An installation of the app; `None` when GitHub does not know it.
+    pub async fn installation(
+        &self,
+        jwt: &str,
+        installation_id: u64,
+    ) -> CallResult<Option<AppInstallation>> {
+        const CALL: &str = "app_installation";
+        #[derive(Deserialize)]
+        struct Inst {
+            account: Option<Account>,
+            #[serde(default)]
+            suspended_at: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Account {
+            id: u64,
+            #[serde(rename = "type", default)]
+            kind: Option<String>,
+        }
+        let (status, body) = Self::send(
+            CALL,
+            self.api(
+                reqwest::Method::GET,
+                &format!("/app/installations/{installation_id}"),
+            )
+            .bearer_auth(jwt),
+        )
+        .await?;
+        match status {
+            200 => {}
+            404 => return Ok(None),
+            s => return Err(fail(CALL, Some(s))),
+        }
+        let i: Inst = Self::parse(CALL, status, &body)?;
+        Ok(Some(AppInstallation {
+            suspended: i.suspended_at.is_some(),
+            personal_account: i
+                .account
+                .filter(|a| a.kind.as_deref() == Some("User"))
+                .map(|a| a.id),
+        }))
+    }
+
     /// Ids of every repo in an installation, read with an installation token
     /// limited to metadata and revoked at once.
     pub async fn installation_repos(
@@ -421,6 +474,7 @@ impl GitHubClient {
         const CALL: &str = "installation_repos";
         #[derive(Deserialize)]
         struct Page {
+            total_count: usize,
             repositories: Vec<Repo>,
         }
         #[derive(Deserialize)]
@@ -446,6 +500,12 @@ impl GitHubClient {
             ids.extend(p.repositories.into_iter().map(|r| r.id));
             if n < 100 {
                 ids.sort_unstable();
+                ids.dedup();
+                // A repo added or removed between two pages moves others
+                // across the page edge: one of them could look gone.
+                if ids.len() != p.total_count {
+                    return Err(fail(CALL, None));
+                }
                 return Ok(InstallationRepos::Has(ids));
             }
         }

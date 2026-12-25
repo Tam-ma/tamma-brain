@@ -40,6 +40,8 @@ jobs:
           SSH_DIR="$(mktemp -d)"; chmod 700 "$SSH_DIR"; trap 'rm -rf "$SSH_DIR"' EXIT
           printf '%s\n' "$HETZNER_SSH_PRIVATE_KEY" > "$SSH_DIR/id"; chmod 600 "$SSH_DIR/id"
           printf '%s\n' "$HETZNER_SSH_HOST_KEY" > "$SSH_DIR/known_hosts"
+          # Print the counts also when some links could not be checked.
+          rc=0
           out="$(ssh -i "$SSH_DIR/id" -p "${HETZNER_SSH_PORT:-22}" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" "${HETZNER_SSH_USER:-root}@$HETZNER_HOST" \
             "REMOVE='$REMOVE' bash -s" <<'REMOTE'
@@ -48,5 +50,6 @@ jobs:
           docker compose -f docker-compose.cells.yml --profile shared-stores exec -T gateway \
             tamma-brain-server github-links ${REMOVE:+"$REMOVE"} </dev/null
           REMOTE
-          )"
+          )" || rc=$?
           printf '%s\n' "$out" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

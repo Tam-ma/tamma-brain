@@ -101,9 +101,12 @@ where
 {
     let mut r: tamma_brain_protocol::github::DisconnectResponse =
         serde_json::from_slice(body).ok()?;
+    // To the end of the minute, so a client that repeats the call writes one
+    // entry a minute. Never earlier: a restore keeps a connection made later.
+    let at_ms = now_ms / 60_000 * 60_000 + 59_999;
     let key = erasure_log::entry_key(
         erasure_log::Kind::GitHubDisconnect,
-        now_ms,
+        at_ms,
         &r.tenant_id,
         &r.seat_id,
     )?;
@@ -515,7 +518,7 @@ mod tests {
         assert_eq!(
             wrote,
             vec![(
-                "github-disconnect/0000000000042/t-1/s:1".to_string(),
+                "github-disconnect/0000000059999/t-1/s:1".to_string(),
                 30 * 24 * 3600
             )]
         );

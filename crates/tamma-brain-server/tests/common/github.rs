@@ -72,6 +72,11 @@ pub struct Fake {
     pub account: Arc<Mutex<(u64, &'static str)>>,
     /// Repos in each installation that exists.
     pub installed: Arc<Mutex<std::collections::HashMap<u64, Vec<u64>>>>,
+    /// Installations `GET /app/installations/{id}` knows.
+    pub known: Arc<Mutex<Vec<u64>>>,
+    pub suspended: Arc<Mutex<Vec<u64>>>,
+    /// Added to the `total_count` of an installation's repos.
+    pub extra_count: Arc<Mutex<usize>>,
     /// The app `GET /app` names.
     pub app_client_id: Arc<Mutex<&'static str>>,
     pub public: RsaPublicKey,
@@ -177,6 +182,24 @@ pub async fn app(State(f): State<Fake>, h: HeaderMap) -> Response {
         .into_response()
 }
 
+pub async fn app_installation(
+    State(f): State<Fake>,
+    Path(inst): Path<u64>,
+    h: HeaderMap,
+) -> Response {
+    if !f.jwt_ok(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !f.known.lock().expect("lock").contains(&inst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (id, kind) = *f.account.lock().expect("lock");
+    let suspended = f.suspended.lock().expect("lock").contains(&inst);
+    let at = suspended.then_some("2026-01-01T00:00:00Z");
+    Json(json!({"id": inst, "account": {"id": id, "type": kind, "login": CANARY}, "suspended_at": at}))
+        .into_response()
+}
+
 pub async fn access_tokens(
     State(f): State<Fake>,
     Path(inst): Path<u64>,
@@ -213,7 +236,7 @@ pub async fn installation_repos(State(f): State<Fake>, h: HeaderMap) -> Response
         .and_then(|i| i.parse::<u64>().ok());
     let ids = inst.and_then(|i| f.installed.lock().expect("lock").get(&i).cloned());
     match ids {
-        Some(ids) => Json(json!({"repositories": ids.iter().map(|i| json!({"id": i, "name": CANARY})).collect::<Vec<_>>()}))
+        Some(ids) => Json(json!({"total_count": ids.len() + *f.extra_count.lock().expect("lock"), "repositories": ids.iter().map(|i| json!({"id": i, "name": CANARY})).collect::<Vec<_>>()}))
             .into_response(),
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
@@ -231,6 +254,9 @@ pub async fn spawn_fake() -> (Fake, String) {
         user_repos: Arc::new(Mutex::new(vec![REPO, REPO_2])),
         account: Arc::new(Mutex::new((77, "Organization"))),
         installed: Arc::new(Mutex::new([(INSTALLATION, vec![REPO, REPO_2])].into())),
+        known: Arc::new(Mutex::new(vec![INSTALLATION])),
+        suspended: Arc::default(),
+        extra_count: Arc::default(),
         app_client_id: Arc::new(Mutex::new(CLIENT_ID)),
         public: RsaPublicKey::from(rsa_key()),
     };
@@ -244,6 +270,7 @@ pub async fn spawn_fake() -> (Fake, String) {
         )
         .route("/applications/{cid}/token", delete(revoke_user))
         .route("/app", get(app))
+        .route("/app/installations/{id}", get(app_installation))
         .route("/app/installations/{id}/access_tokens", post(access_tokens))
         .route("/installation/token", delete(revoke_installation))
         .route("/installation/repositories", get(installation_repos))

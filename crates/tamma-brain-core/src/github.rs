@@ -97,7 +97,8 @@ pub struct InstallationLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkUse {
     pub installation_id: u64,
-    pub tenant_id: String,
+    /// Who made the link.
+    pub seat: SeatRef,
     pub linked_at_ms: u64,
     /// The last binding made or renewed through the link, once recorded.
     pub seen_ms: Option<u64>,
@@ -234,6 +235,8 @@ pub trait GitHubStore: Send + Sync {
         repo_id: u64,
         now_ms: u64,
     ) -> CoreResult<Vec<SeatRef>>;
+    /// Repos of the installation with a binding, ascending.
+    fn bound_repos(&self, installation_id: u64) -> CoreResult<Vec<u64>>;
     /// Every seat with a live binding to any repo of the installation, plus
     /// every seat that linked it.
     fn installation_seats(&self, installation_id: u64, now_ms: u64) -> CoreResult<Vec<SeatRef>>;
@@ -251,16 +254,24 @@ pub trait GitHubStore: Send + Sync {
         -> CoreResult<QueueRead>;
 
     /// Account deletion, or disconnecting GitHub: drop the seat's queue, its
-    /// repo bindings and any installation link it made. Idempotent.
-    fn erase_seat(&self, seat: &SeatRef) -> CoreResult<()>;
+    /// repo bindings and any installation link it made. Other seats of the
+    /// tenant were bound through that link, so their bindings to that
+    /// installation go too. Idempotent.
+    fn erase_seat(&self, seat: &SeatRef) -> CoreResult<()> {
+        self.erase_seat_until(seat, u64::MAX)
+    }
+    /// [`Self::erase_seat`] as it was at `at_ms`: a link made later stays,
+    /// with the bindings to its installation, and then the queue too.
+    fn erase_seat_until(&self, seat: &SeatRef, at_ms: u64) -> CoreResult<()>;
 
     /// Every link, with when it was last used.
     fn link_uses(&self, now_ms: u64) -> CoreResult<Vec<LinkUse>>;
-    /// Remove a link unless it was made again or used since `link` was read.
-    /// Returns whether it was removed.
+    /// Remove a link, and the tenant's bindings made through it, unless it was
+    /// made again or used since `link` was read. Returns whether it was removed.
     fn remove_unused_link(&self, link: &LinkUse) -> CoreResult<bool>;
     /// Delete what no key expiry covers: queued events past their time in
-    /// queues nobody reads, and the numbers of repos nobody is bound to.
+    /// queues nobody reads, the numbers of repos nobody is bound to, and use
+    /// times whose link is gone.
     fn sweep(&self, now_ms: u64) -> CoreResult<()>;
 
     /// Drop expired entries. Stores that expire them natively return 0.
@@ -329,6 +340,27 @@ impl InMemoryGitHubStore {
 
     fn mem(&self) -> std::sync::MutexGuard<'_, Mem> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Mem {
+    /// Remove a tenant's link and what was made through it.
+    fn drop_link(&mut self, inst: u64, tenant: &str) {
+        if let Some(repos) = self.repos.get_mut(&inst) {
+            for seats in repos.values_mut() {
+                seats.retain(|s, _| s.tenant_id != tenant);
+            }
+            repos.retain(|_, s| !s.is_empty());
+        }
+        self.repos.retain(|_, r| !r.is_empty());
+        if let Some(l) = self.links.get_mut(&inst) {
+            l.remove(tenant);
+        }
+        self.links.retain(|_, l| !l.is_empty());
+        if let Some(s) = self.seen.get_mut(&inst) {
+            s.remove(tenant);
+        }
+        self.seen.retain(|_, s| !s.is_empty());
     }
 }
 
@@ -532,6 +564,17 @@ impl GitHubStore for InMemoryGitHubStore {
             .unwrap_or_default())
     }
 
+    fn bound_repos(&self, installation_id: u64) -> CoreResult<Vec<u64>> {
+        let m = self.mem();
+        let mut v: Vec<u64> = m
+            .repos
+            .get(&installation_id)
+            .map(|r| r.keys().copied().collect())
+            .unwrap_or_default();
+        v.sort_unstable();
+        Ok(v)
+    }
+
     fn installation_seats(&self, installation_id: u64, now_ms: u64) -> CoreResult<Vec<SeatRef>> {
         let m = self.mem();
         let mut all = BTreeSet::new();
@@ -625,30 +668,36 @@ impl GitHubStore for InMemoryGitHubStore {
         })
     }
 
-    fn erase_seat(&self, seat: &SeatRef) -> CoreResult<()> {
+    fn erase_seat_until(&self, seat: &SeatRef, at_ms: u64) -> CoreResult<()> {
         let mut m = self.mem();
-        m.queues.remove(seat);
-        for repos in m.repos.values_mut() {
+        let links = |m: &Mem, keep: bool| -> Vec<u64> {
+            m.links
+                .iter()
+                .filter(|(_, l)| {
+                    l.get(&seat.tenant_id).is_some_and(|l| {
+                        (l.linked_at_ms > at_ms) == keep && (keep || &l.seat == seat)
+                    })
+                })
+                .map(|(i, _)| *i)
+                .collect()
+        };
+        let kept = links(&m, true);
+        for inst in links(&m, false) {
+            m.drop_link(inst, &seat.tenant_id);
+        }
+        for (inst, repos) in &mut m.repos {
+            if kept.contains(inst) {
+                continue;
+            }
             for seats in repos.values_mut() {
                 seats.remove(seat);
             }
             repos.retain(|_, s| !s.is_empty());
         }
         m.repos.retain(|_, r| !r.is_empty());
-        let Mem { links, seen, .. } = &mut *m;
-        for (inst, links) in links.iter_mut() {
-            links.retain(|tenant, l| {
-                let keep = &l.seat != seat;
-                if !keep {
-                    if let Some(s) = seen.get_mut(inst) {
-                        s.remove(tenant);
-                    }
-                }
-                keep
-            });
+        if kept.is_empty() {
+            m.queues.remove(seat);
         }
-        seen.retain(|_, s| !s.is_empty());
-        m.links.retain(|_, l| !l.is_empty());
         m.states.retain(|_, (s, _)| &s.seat != seat);
         m.pendings.retain(|_, (p, _)| &p.seat != seat);
         Ok(())
@@ -670,7 +719,7 @@ impl GitHubStore for InMemoryGitHubStore {
                     .max();
                 v.push(LinkUse {
                     installation_id: *inst,
-                    tenant_id: tenant.clone(),
+                    seat: l.seat.clone(),
                     linked_at_ms: l.linked_at_ms,
                     seen_ms,
                     last_used_ms: l
@@ -680,30 +729,23 @@ impl GitHubStore for InMemoryGitHubStore {
                 });
             }
         }
-        v.sort_by(|a, b| (a.installation_id, &a.tenant_id).cmp(&(b.installation_id, &b.tenant_id)));
+        v.sort_by(|a, b| (a.installation_id, &a.seat).cmp(&(b.installation_id, &b.seat)));
         Ok(v)
     }
 
     fn remove_unused_link(&self, link: &LinkUse) -> CoreResult<bool> {
         let mut m = self.mem();
-        let inst = link.installation_id;
-        let seen = m.seen.get(&inst).and_then(|s| s.get(&link.tenant_id));
+        let (inst, tenant) = (link.installation_id, link.seat.tenant_id.as_str());
+        let seen = m.seen.get(&inst).and_then(|s| s.get(tenant));
         if seen.copied() != link.seen_ms
             || m.links
                 .get(&inst)
-                .and_then(|l| l.get(&link.tenant_id))
+                .and_then(|l| l.get(tenant))
                 .map_or(true, |l| l.linked_at_ms != link.linked_at_ms)
         {
             return Ok(false);
         }
-        if let Some(l) = m.links.get_mut(&inst) {
-            l.remove(&link.tenant_id);
-        }
-        m.links.retain(|_, l| !l.is_empty());
-        if let Some(s) = m.seen.get_mut(&inst) {
-            s.remove(&link.tenant_id);
-        }
-        m.seen.retain(|_, s| !s.is_empty());
+        m.drop_link(inst, tenant);
         Ok(true)
     }
 
@@ -969,9 +1011,11 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
     // A later push still gets a larger seq.
     assert!(store.push(&s2, "next", later).expect("push") > fresh);
 
-    // Erase removes queue, bindings and links of that seat only.
+    // Erase removes the seat's queue, bindings and links, and what its tenant
+    // bound through those links.
     store.bind_repo(inst, 5, &s1, now).expect("bind");
     store.bind_repo(inst, 5, &s2, now).expect("bind");
+    store.bind_repo(inst, 5, &other, now).expect("bind");
     store
         .link_installation(
             inst,
@@ -985,6 +1029,11 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         )
         .expect("link");
     store.push(&s1, "bye", later).expect("push");
+    // As of a time before the link was made: it stays, and all through it.
+    store.erase_seat_until(&s1, later - 1).expect("erase");
+    assert!(store.is_linked(inst, "t-conf").expect("linked"));
+    assert_eq!(store.repo_seats(inst, 5, now).expect("seats").len(), 3);
+    assert_eq!(store.read(&s1, 0, 1, later).expect("read").events.len(), 1);
     store.erase_seat(&s1).expect("erase");
     store.erase_seat(&s1).expect("erase is idempotent");
     assert!(store
@@ -992,10 +1041,15 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .expect("read")
         .events
         .is_empty());
+    // The colleague was bound through the erased link; the other tenant has
+    // its own.
     assert_eq!(
         store.repo_seats(inst, 5, now).expect("seats"),
-        vec![s2.clone()]
+        vec![other.clone()]
     );
+    assert_eq!(store.bound_repos(inst).expect("bound"), vec![5]);
+    assert!(store.unbind_repo(inst, 5, &other).expect("unbind"));
+    assert!(store.bound_repos(inst).expect("bound").is_empty());
     assert!(!store.is_linked(inst, "t-conf").expect("linked"));
     assert!(store
         .tenant_installations("t-conf")
@@ -1039,7 +1093,7 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
             .link_uses(at)
             .expect("uses")
             .into_iter()
-            .find(|u| u.installation_id == inst && u.tenant_id == "t-conf")
+            .find(|u| u.installation_id == inst && u.seat.tenant_id == "t-conf")
             .expect("link")
     };
     let day = 24 * 3_600_000;
@@ -1069,7 +1123,9 @@ pub fn conformance(store: &dyn GitHubStore, limits: QueueLimits, now: u64, advan
         .expect("link");
     assert!(!store.remove_unused_link(&stale).expect("kept"));
     let current = uses(used);
+    assert_eq!(store.repo_seats(inst, 5, used).expect("seats").len(), 1);
     assert!(store.remove_unused_link(&current).expect("removed"));
+    assert!(store.repo_seats(inst, 5, used).expect("seats").is_empty());
     assert!(!store.remove_unused_link(&current).expect("already gone"));
     assert!(!store.is_linked(inst, "t-conf").expect("linked"));
     assert!(!store.link_allows(inst, "t-conf", 5).expect("allows"));
