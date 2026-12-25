@@ -10,14 +10,15 @@
 //! (tests/cell-contract/flows-next), and walks disputed refusals through the
 //! gateway: with both capabilities, with one, with none and with one given
 //! up on the way; then what the older rollback cells do with the runs it
-//! left. The engine 23 and 24 cases beside them are in real_engine23.rs and
-//! real_engine24.rs.
+//! left. The engine 23 to 25 cases beside them are in real_engine23.rs,
+//! real_engine24.rs and real_engine25.rs.
 //!
 //! Made-up runs only. The walks are those of Tamma's own
 //! DesktopCodingDisputeBridgeTests.
 
 use super::real_engine23::*;
 use super::real_engine24::*;
+use super::real_engine25::*;
 use super::*;
 use std::{
     future::Future,
@@ -1194,8 +1195,9 @@ async fn a_failed_case_is_named_and_the_next_one_runs() {
 /// Disputed refusals on the real cells (run.sh, after every other check: it
 /// publishes the store's second index, and starts the cells again on it).
 ///
-/// On engine 23 cells the cases of real_engine23.rs run too, and on engine 24
-/// cells those of real_engine24.rs.
+/// On engine 23 cells the cases of real_engine23.rs run too, on engine 24
+/// cells those of real_engine24.rs, and on engine 25 cells those of
+/// real_engine25.rs.
 ///
 /// With a rollback image (CELL_CONTRACT_ROLLBACK_IMAGE) of an older engine
 /// it then leaves two runs each at `verify_refusal`, at the
@@ -1319,6 +1321,30 @@ async fn real_cell_disputes() {
             }),
         )
         .await,
+        when(
+            engine_25_found(),
+            "engine 25",
+            failed("older client", async {
+                an_older_client_keeps_its_version(&seat("older-client").await).await;
+            }),
+        )
+        .await,
+        when(
+            engine_25_found(),
+            "engine 25",
+            failed("until answered", async {
+                asks_until_answered(&seat("until-answered").await).await;
+            }),
+        )
+        .await,
+        when(
+            engine_25_found(),
+            "engine 25",
+            failed("left to Tamma", async {
+                left_to_tamma(&seat("left-to-tamma").await).await;
+            }),
+        )
+        .await,
     ];
     let failures: Vec<&str> = cases.into_iter().flatten().collect();
     // The rollback part starts only when every case passed.
@@ -1359,8 +1385,14 @@ async fn real_cell_disputes() {
     } else {
         None
     };
-    let mut left_24 = if engine_24_found() {
+    // Engine 24 rollback cells take everything that these runs have.
+    let mut left_24 = if engine_24_found() && engine < 24 {
         Some(Engine24Left::leave(&h).await)
+    } else {
+        None
+    };
+    let mut left_25 = if engine_25_found() && engine < 25 {
+        Some(Engine25Left::leave(&h).await)
     } else {
         None
     };
@@ -1377,6 +1409,9 @@ async fn real_cell_disputes() {
         left.on_rollback_cells().await;
     }
     if let Some(left) = &mut left_24 {
+        left.on_rollback_cells().await;
+    }
+    if let Some(left) = &mut left_25 {
         left.on_rollback_cells().await;
     }
     // A new run there is of the version those cells can run; the new cells
@@ -1403,6 +1438,9 @@ async fn real_cell_disputes() {
         left.on_new_cells_again().await;
     }
     if let Some(left) = left_24 {
+        left.on_new_cells_again().await;
+    }
+    if let Some(left) = left_25 {
         left.on_new_cells_again().await;
     }
     if engine < ENGINE_22 {

@@ -327,15 +327,16 @@ write(refusal_flow("requirement-question", ["answered", "declined"], ["question_
 write(refusal_flow("tool-availability", ["available", "alternative", "not_available", "proceed_without", "stopped_by_person"],
                    ["needed_for", "missing_code", "from_run_id"]), NEXT)
 
-# Engine 23 (Tamma #889) and engine 24. The same `desktop-coding`, whose own `requires.engine`
+# Engine 23 (Tamma #889), and engines 24 and 25. The same `desktop-coding`, whose own `requires.engine`
 # turns the two rules about a missing tool on: a person may end `tool-availability` with
 # `install_requested`, and a tool an agent said can be used, missing again, is the person's to
-# decide. Cells below a version's engine skip it and run the one before. Engine 24 changes
-# nothing in these flows: their versions are for the runs real_cell_disputes leaves on the cells
+# decide. Cells below a version's engine skip it and run the one before. Engines 24 and 25
+# change nothing in these flows: their versions are for the runs real_cell_disputes leaves on the cells
 # under test, which the cells before them must refuse (`needs_newer_cell`). So the newest version
 # of each needs the newest engine: a new engine gets a line in this list.
 TOOL_CODES = ["available", "alternative", "not_available", "proceed_without", "stopped_by_person", "install_requested"]
-for engine, coding, tool, findings in [(23, "1.2.0", "1.1.0", "1.0.0"), (24, "1.3.0", "1.2.0", "1.1.0")]:
+for engine, coding, tool, findings in [(23, "1.2.0", "1.1.0", "1.0.0"), (24, "1.3.0", "1.2.0", "1.1.0"),
+                                       (25, "1.4.0", "1.3.0", "1.2.0")]:
     write(desktop("desktop-coding", "DesktopCoding", REFUSAL_ROUTES,
                   {"requirement-question": "1.0.0", "tool-availability": tool}, engine=engine, version=coding), NEXT)
     # `tool-availability` with that ending, by a person's choice (`ask_person`) and by a step's
@@ -376,3 +377,9 @@ def commit_flow(flow_id, engine, **routes):
         stage("report")]})
 write(commit_flow("commit-plain", 22), NEXT)
 write(commit_flow("commit-notes", 24, nothing_to_do={"goto": "report"}), NEXT)
+
+# Engine 25 (Tamma #896): requirements without a limit on question rounds, and one automatic
+# change at the approval. Only a client that declares `requirements_settled_by` gets it; every
+# other one, and every older cell, keeps 1.0.0.
+write(desktop("desktop-requirements", "DesktopRequirements", {"untilAnswered": True, "maxChangeRounds": 1},
+              engine=25, version="1.1.0"), NEXT)

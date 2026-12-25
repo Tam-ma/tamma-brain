@@ -19585,3 +19585,7 @@ mod real_engine23;
 // Tamma engine 24 on the real cells (real_cell_disputes).
 #[path = "elsa_cells/real_engine24.rs"]
 mod real_engine24;
+
+// Tamma engine 25 on the real cells (real_cell_disputes).
+#[path = "elsa_cells/real_engine25.rs"]
+mod real_engine25;

@@ -1484,8 +1484,7 @@
       "status": "failed",
       "documents": [],
       "notes": "git_action.nothing_to_commit",
-      "action_outcome": "nothing_to_do",
-      "action_key": "commit"
+      "action_outcome": "nothing_to_do"
     },
     {
       "status": "succeeded",

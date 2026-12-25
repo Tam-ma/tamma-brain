@@ -901,8 +901,8 @@ the gateway (an engine 19 cell sends no `assumptions` and ignores a key it does 
   and `commit-notes` of `flows-next`. Its rollback leg leaves runs with both fields stored for
   4f6b6f94, and takes them all on again.
 
-**Tamma engine 25 (requirements without a limit on question rounds).** The gateway takes this
-before the cells move; a cell of engine 24 ignores both.
+**Tamma engine 25 (cc645aa0: #896, requirements without a limit on question rounds).** The gateway
+takes this since #142, before the cells move; a cell of engine 24 ignores both.
 
 * `settled_by` on `requirements` of an `ask` receipt: `answers` or `left_to_tamma`. The gateway
   drops any other value and takes the receipt, so an unknown value reaches the cell as missing,
@@ -914,6 +914,12 @@ before the cells move; a cell of engine 24 ignores both.
   `untilAnswered: true` needs it. For a client without it the cell takes the newest version that
   does not need it. No other need of a flow does that. The cell reads it at start only, so it is
   not one of `SEALED_STEP_CAPABILITIES`.
+* An automatic answer that changes nothing keeps the same wait open, with the same `wait_id`. The
+  run token is a new one.
+* CI's real-cell check runs these in `real_cell_disputes` (`real_engine25.rs`), on
+  `desktop-requirements` 1.1.0 of `flows-next`. Its rollback leg leaves a run of it for 314d8b44,
+  which refuses it (`needs_newer_cell`). A client that declares the capability there gets 1.0.0, and
+  `settled_by` changes nothing.
 
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
