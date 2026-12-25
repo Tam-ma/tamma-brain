@@ -106,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
             gh::PATH_INSTALLATIONS,
             get(github::routes::installations)
                 .post(github::routes::confirm)
+                .delete(github::routes::disconnect)
                 .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
         .route(

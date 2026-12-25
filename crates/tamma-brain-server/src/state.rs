@@ -177,6 +177,49 @@ impl AppState {
 }
 
 impl AppState {
+    /// Every hour, delete GitHub App data past its time; once a day (first
+    /// after a few minutes) check the installation links
+    /// ([`crate::github::cleanup`]). Safe on several replicas at once.
+    pub fn spawn_github_cleanup(&self) -> tokio::task::JoinHandle<()> {
+        use crate::github::cleanup;
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let st = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let mut tick = tokio::time::interval(HOUR);
+            for hour in 0..=u64::MAX {
+                tick.tick().await;
+                let now = st.now();
+                let store = st.github.settings.store.clone();
+                match tokio::task::spawn_blocking(move || store.sweep(now)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "github sweep failed"),
+                    Err(_) => tracing::warn!("github sweep aborted"),
+                }
+                if hour % 24 != 0 {
+                    continue;
+                }
+                let mode = st.github.settings.cleanup;
+                match cleanup::check_links(&st.github.settings, now, mode).await {
+                    Ok(r) => tracing::info!(
+                        ?mode,
+                        links = r.links,
+                        idle = r.idle,
+                        gone = r.gone,
+                        moved = r.moved,
+                        repos_gone = r.repos_gone,
+                        suspended = r.suspended,
+                        too_many = r.too_many,
+                        unchecked = r.unchecked,
+                        removed = r.removed,
+                        "github links checked"
+                    ),
+                    Err(e) => tracing::warn!(error = %e, "github link check failed"),
+                }
+            }
+        })
+    }
+
     /// Poll the shared cell registry so drains, offlines and registrations
     /// made on other replicas take effect here within one interval. An idle
     /// tick is a single Redis `GET`. Without a registry this returns `None`.

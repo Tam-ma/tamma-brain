@@ -33,8 +33,8 @@ use tamma_brain_core::{
 use tamma_brain_protocol::{
     github::{
         BindingRequest, BindingResponse, ConfirmInstallationRequest, ConfirmInstallationResponse,
-        EventsResponse, GitHubEvent, InstallResponse, InstallationsResponse, DEFAULT_WAIT_S,
-        LOOPBACK_PATH, MAX_EVENTS_PER_READ, MAX_WAIT_S,
+        DisconnectResponse, EventsResponse, GitHubEvent, InstallResponse, InstallationsResponse,
+        DEFAULT_WAIT_S, LOOPBACK_PATH, MAX_EVENTS_PER_READ, MAX_WAIT_S,
     },
     ErrorCode,
 };
@@ -264,7 +264,7 @@ async fn slug(st: &AppState) -> Result<String, ApiError> {
             let jwt = key
                 .jwt(app_id, st.now())
                 .map_err(|e| CoreError::Internal(e.into()))?;
-            s.client.app_slug(&jwt).await.map_err(|e| {
+            s.client.app(&jwt).await.map(|a| a.slug).map_err(|e| {
                 tracing::warn!(error = %e, "github app slug lookup failed");
                 github_down()
             })
@@ -433,6 +433,8 @@ fn ticket_hash(canonical: &str) -> [u8; 32] {
 struct Verified {
     github_user_id: u64,
     repo_ids: Vec<u64>,
+    /// The installation is on this user's own personal account.
+    own_account: bool,
 }
 
 enum VerifyError {
@@ -469,12 +471,10 @@ async fn verify_user(
             }
         };
         let checked = tokio::time::timeout(VERIFY_TIMEOUT, async {
-            if !client
-                .user_has_installation(&token, installation_id)
-                .await?
-            {
+            let Some(installation) = client.user_installation(&token, installation_id).await?
+            else {
                 return Ok(None);
-            }
+            };
             let repo_ids = client
                 .user_installation_repos(&token, installation_id)
                 .await?;
@@ -482,6 +482,7 @@ async fn verify_user(
             Ok(Some(Verified {
                 github_user_id,
                 repo_ids,
+                own_account: installation.personal_account == Some(github_user_id),
             }))
         })
         .await;
@@ -627,6 +628,7 @@ pub async fn callback(
         installation_id,
         github_user_id: verified.github_user_id,
         repo_ids: verified.repo_ids,
+        own_account: verified.own_account,
     };
     if st
         .github
@@ -692,6 +694,7 @@ async fn updated(st: &AppState, code: &str, installation_id: u64, now: u64) -> R
         let refreshed = InstallationLink {
             linked_at_ms: now,
             repo_ids: verified.repo_ids.clone(),
+            own_account: verified.own_account,
             ..l
         };
         if store
@@ -736,6 +739,7 @@ pub async fn confirm(
             github_user_id: p.github_user_id,
             linked_at_ms: now,
             repo_ids: p.repo_ids.clone(),
+            own_account: p.own_account,
         },
     )?;
     tracing::info!("github installation linked");
@@ -755,6 +759,29 @@ pub async fn installations(
     let seat = seat_of(&ctx)?;
     let installation_ids = st.github.store().tenant_installations(&seat.tenant_id)?;
     Ok(Json(InstallationsResponse { installation_ids }).into_response())
+}
+
+/// `DELETE /v2/github/installations`: disconnect GitHub. Deletes the
+/// installation links this seat made (with their repo numbers and GitHub user
+/// id), its bindings and its queued events. Another seat's link to the same
+/// installation stays. Idempotent.
+///
+/// The edge router records the disconnect outside the backups, so a restore
+/// can repeat it, and only then sets `logged`.
+pub async fn disconnect(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+) -> Result<Response, ApiError> {
+    let seat = seat_of(&ctx)?;
+    st.github.store().erase_seat(&seat)?;
+    tracing::info!("github disconnected");
+    Ok(Json(DisconnectResponse {
+        disconnected: true,
+        tenant_id: seat.tenant_id,
+        seat_id: seat.seat_id,
+        logged: None,
+    })
+    .into_response())
 }
 
 // ---------------------------------------------------------------------------

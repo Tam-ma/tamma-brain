@@ -12,10 +12,10 @@ use worker::{
 
 use crate::{
     after_lite, is_flow_relay, logged_erase_body, need, on_router_error, pick_revoke,
-    route_by_tier, route_by_token, settle_erase, AfterLite, EraseOutcome, LiteReason, Need,
-    OnRouterError, RevokeAnswer, Target, DPOP_HEADER, ERASE_INCOMPLETE_BODY, ERASE_PATH,
-    ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY, PAYLOAD_TOO_LARGE_BODY,
-    REVOKE_INCOMPLETE_BODY,
+    route_by_tier, route_by_token, settle_disconnect, settle_erase, AfterLite, EraseOutcome,
+    LiteReason, Need, OnRouterError, RevokeAnswer, Target, DISCONNECT_INCOMPLETE_BODY, DPOP_HEADER,
+    ERASE_INCOMPLETE_BODY, ERASE_PATH, ERASURE_LOG_BINDING, LITE_UNAVAILABLE_BODY, MAX_ROUTED_BODY,
+    PAYLOAD_TOO_LARGE_BODY, REVOKE_INCOMPLETE_BODY,
 };
 
 const LITE: &str = "LITE";
@@ -108,6 +108,7 @@ fn json(status: u16, body: &str, retry_after_s: Option<&str>) -> Result<Response
 fn answer(status: u16, body: Vec<u8>) -> Result<Response> {
     let out = Headers::new();
     out.set("content-type", "application/json")?;
+    out.set("cache-control", "no-store")?;
     Ok(Response::from_bytes(body)?
         .with_status(status)
         .with_headers(out))
@@ -168,7 +169,7 @@ async fn route(
         Need::Lite if is_flow_relay(path) => (Target::Lite, LiteReason::Relay),
         Need::Lite => (Target::Lite, LiteReason::Chosen),
         Need::Both => (Target::Both, LiteReason::FreeTier),
-        Need::Nothing => (Target::Hetzner, LiteReason::FreeTier),
+        Need::Nothing | Need::Disconnect => (Target::Hetzner, LiteReason::FreeTier),
     };
     match target {
         Target::Hetzner => Ok(Routed::Hetzner),
@@ -327,6 +328,22 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 to_hetzner(&upstream, method, &headers, body.as_deref()).await
             }
             Err(_) => Fetch::Request(req).send().await,
+        };
+    }
+    if n == Need::Disconnect {
+        let headers = req.headers().clone();
+        let mut r = to_hetzner(&upstream, method, &headers, None).await?;
+        if !(200..300).contains(&r.status_code()) {
+            return Ok(r);
+        }
+        let body = r.bytes().await?;
+        let now = Date::now().as_millis();
+        return match settle_disconnect(&body, now, |k, ttl| put_erasure(&env, k, ttl)).await {
+            Some(b) => answer(200, b.into_bytes()),
+            None => {
+                console_error!("github disconnect not recorded; 503");
+                json(503, DISCONNECT_INCOMPLETE_BODY, Some("5"))
+            }
         };
     }
     let too_big = req

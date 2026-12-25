@@ -32,7 +32,7 @@ impl std::fmt::Display for GitHubCallError {
     }
 }
 
-type CallResult<T> = Result<T, GitHubCallError>;
+pub type CallResult<T> = Result<T, GitHubCallError>;
 
 fn fail(call: &'static str, status: Option<u16>) -> GitHubCallError {
     GitHubCallError { call, status }
@@ -115,6 +115,43 @@ pub struct GitHubClient {
     pub api_base: String,
     /// `https://github.com`
     pub web_base: String,
+}
+
+/// An installation a user can access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInstallation {
+    /// Numeric id of the personal account it is on; `None` for an
+    /// organization.
+    pub personal_account: Option<u64>,
+}
+
+/// The app (`GET /app`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct App {
+    pub slug: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+/// An installation as the app sees it (`GET /app/installations/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppInstallation {
+    /// Suspended: it exists, but its repos cannot be read.
+    pub suspended: bool,
+    /// Numeric id of the personal account it is on; `None` for an
+    /// organization.
+    pub personal_account: Option<u64>,
+}
+
+/// What GitHub says is in an installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallationRepos {
+    /// The installation no longer exists.
+    Gone,
+    /// Every repo in it, ascending.
+    Has(Vec<u64>),
+    /// More than can be read; the repo numbers were not checked.
+    TooMany,
 }
 
 const MAX_INSTALLATION_PAGES: u32 = 20;
@@ -211,13 +248,13 @@ impl GitHubClient {
         Ok(Self::parse::<User>(CALL, status, &body)?.id)
     }
 
-    /// Whether `installation_id` is among the installations the token's user
-    /// can access (`GET /user/installations`, every page).
-    pub async fn user_has_installation(
+    /// `installation_id` among the installations the token's user can access
+    /// (`GET /user/installations`, every page); `None` if it is not there.
+    pub async fn user_installation(
         &self,
         token: &Secret,
         installation_id: u64,
-    ) -> CallResult<bool> {
+    ) -> CallResult<Option<UserInstallation>> {
         const CALL: &str = "user_installations";
         #[derive(Deserialize)]
         struct Page {
@@ -226,6 +263,15 @@ impl GitHubClient {
         #[derive(Deserialize)]
         struct Inst {
             id: u64,
+            #[serde(default)]
+            account: Option<Account>,
+        }
+        #[derive(Deserialize)]
+        struct Account {
+            #[serde(default)]
+            id: Option<u64>,
+            #[serde(default, rename = "type")]
+            kind: Option<String>,
         }
         for page in 1..=MAX_INSTALLATION_PAGES {
             let (status, body) = Self::send(
@@ -241,14 +287,24 @@ impl GitHubClient {
                 return Err(fail(CALL, Some(status)));
             }
             let p: Page = Self::parse(CALL, status, &body)?;
-            if p.installations.iter().any(|i| i.id == installation_id) {
-                return Ok(true);
+            let n = p.installations.len();
+            if let Some(i) = p
+                .installations
+                .into_iter()
+                .find(|i| i.id == installation_id)
+            {
+                return Ok(Some(UserInstallation {
+                    personal_account: i
+                        .account
+                        .filter(|a| a.kind.as_deref() == Some("User"))
+                        .and_then(|a| a.id),
+                }));
             }
-            if p.installations.len() < 100 {
-                return Ok(false);
+            if n < 100 {
+                break;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Ids of the installation's repos the token's user can access
@@ -323,13 +379,9 @@ impl GitHubClient {
         }
     }
 
-    /// The app's slug (`GET /app`).
-    pub async fn app_slug(&self, jwt: &str) -> CallResult<String> {
+    /// The app the JWT signs for (`GET /app`).
+    pub async fn app(&self, jwt: &str) -> CallResult<App> {
         const CALL: &str = "app";
-        #[derive(Deserialize)]
-        struct App {
-            slug: String,
-        }
         let (status, body) = Self::send(
             CALL,
             self.api(reqwest::Method::GET, "/app").bearer_auth(jwt),
@@ -338,7 +390,139 @@ impl GitHubClient {
         if status != 200 {
             return Err(fail(CALL, Some(status)));
         }
-        Ok(Self::parse::<App>(CALL, status, &body)?.slug)
+        Self::parse(CALL, status, &body)
+    }
+
+    /// An installation of the app; `None` when GitHub does not know it.
+    pub async fn installation(
+        &self,
+        jwt: &str,
+        installation_id: u64,
+    ) -> CallResult<Option<AppInstallation>> {
+        const CALL: &str = "app_installation";
+        #[derive(Deserialize)]
+        struct Inst {
+            account: Option<Account>,
+            #[serde(default)]
+            suspended_at: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Account {
+            id: u64,
+            #[serde(rename = "type", default)]
+            kind: Option<String>,
+        }
+        let (status, body) = Self::send(
+            CALL,
+            self.api(
+                reqwest::Method::GET,
+                &format!("/app/installations/{installation_id}"),
+            )
+            .bearer_auth(jwt),
+        )
+        .await?;
+        match status {
+            200 => {}
+            404 => return Ok(None),
+            s => return Err(fail(CALL, Some(s))),
+        }
+        let i: Inst = Self::parse(CALL, status, &body)?;
+        Ok(Some(AppInstallation {
+            suspended: i.suspended_at.is_some(),
+            personal_account: i
+                .account
+                .filter(|a| a.kind.as_deref() == Some("User"))
+                .map(|a| a.id),
+        }))
+    }
+
+    /// Ids of every repo in an installation, read with an installation token
+    /// limited to metadata and revoked at once.
+    pub async fn installation_repos(
+        &self,
+        jwt: &str,
+        installation_id: u64,
+    ) -> CallResult<InstallationRepos> {
+        const CALL: &str = "installation_repos_token";
+        #[derive(Deserialize)]
+        struct Tok {
+            token: String,
+        }
+        let (status, body) = Self::send(
+            CALL,
+            self.api(
+                reqwest::Method::POST,
+                &format!("/app/installations/{installation_id}/access_tokens"),
+            )
+            .bearer_auth(jwt)
+            .header("content-type", "application/json")
+            .body(json!({"permissions": {"metadata": "read"}}).to_string()),
+        )
+        .await?;
+        match status {
+            201 => {}
+            404 => return Ok(InstallationRepos::Gone),
+            s => return Err(fail(CALL, Some(s))),
+        }
+        let token = Secret(Self::parse::<Tok>(CALL, status, &body)?.token);
+        let repos = self.repos_of(&token).await;
+        self.revoke_installation_token(&token).await;
+        repos
+    }
+
+    async fn repos_of(&self, token: &Secret) -> CallResult<InstallationRepos> {
+        const CALL: &str = "installation_repos";
+        #[derive(Deserialize)]
+        struct Page {
+            total_count: usize,
+            repositories: Vec<Repo>,
+        }
+        #[derive(Deserialize)]
+        struct Repo {
+            id: u64,
+        }
+        let mut ids = Vec::new();
+        for page in 1..=MAX_REPO_PAGES {
+            let (status, body) = Self::send(
+                CALL,
+                self.api(
+                    reqwest::Method::GET,
+                    &format!("/installation/repositories?per_page=100&page={page}"),
+                )
+                .bearer_auth(token.expose()),
+            )
+            .await?;
+            if status != 200 {
+                return Err(fail(CALL, Some(status)));
+            }
+            let p: Page = Self::parse(CALL, status, &body)?;
+            let n = p.repositories.len();
+            ids.extend(p.repositories.into_iter().map(|r| r.id));
+            if n < 100 {
+                ids.sort_unstable();
+                ids.dedup();
+                // A repo added or removed between two pages moves others
+                // across the page edge: one of them could look gone.
+                if ids.len() != p.total_count {
+                    return Err(fail(CALL, None));
+                }
+                return Ok(InstallationRepos::Has(ids));
+            }
+        }
+        Ok(InstallationRepos::TooMany)
+    }
+
+    /// Best effort: the token reads metadata only and expires within an hour.
+    async fn revoke_installation_token(&self, token: &Secret) {
+        if let Err(e) = Self::send(
+            "installation_token_revoke",
+            self.api(reqwest::Method::DELETE, "/installation/token")
+                .bearer_auth(token.expose()),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "github installation token not revoked");
+        }
     }
 
     /// Whether `repo_id` is in `installation_id`: mint an installation token
@@ -385,17 +569,7 @@ impl GitHubClient {
         let tok: Tok = Self::parse(CALL, status, &body)?;
         let found = tok.repositories.iter().any(|r| r.id == repo_id);
         let token = Secret(tok.token);
-        // Best effort: the token is limited to one repo's metadata and
-        // expires within an hour anyway.
-        if let Err(e) = Self::send(
-            "installation_token_revoke",
-            self.api(reqwest::Method::DELETE, "/installation/token")
-                .bearer_auth(token.expose()),
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "github installation token not revoked");
-        }
+        self.revoke_installation_token(&token).await;
         Ok(found)
     }
 }
