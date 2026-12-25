@@ -467,8 +467,8 @@ Full Brain only (Desktop pool).
     `child_run_id` from there. The older tokens of every part stop with the parent's.
   - A part that ended is in the parent's `child_states` as `ended`, with its `outcome` and its
     `completion_proof`. Send both in the parent's receipt, as if you had them from the part's last
-    answer. An `ended` part without a proof is one the gateway never saw the end of. The parent then
-    cannot take it in and can only be cancelled.
+    answer. A part that is `ended` without a proof, or that is in neither list, is one whose end the
+    Brain has no record of. The parent then cannot take it in and can only be cancelled.
   - Only at a start of the app or when the person asks. Twenty at once per account, then one every
     ten seconds (`429` with `retry_after_ms`). `503`: nothing was replaced, or the new answer was
     not kept; ask again after `retry_after_ms`. After a rollback of the cells the `503` can last, so

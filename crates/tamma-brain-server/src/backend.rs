@@ -399,6 +399,16 @@ fn store_retry() -> CoreError {
     }
 }
 
+/// Whether `ended` is the end of `parent`'s part `id`, for the same owner.
+fn ended_part_of(parent: &RunClaims, id: Uuid, ended: &RunClaims) -> bool {
+    ended.is_terminal()
+        && ended.run_id == id
+        && ended.parent_run_id == Some(parent.run_id)
+        && ended.tenant_id == parent.tenant_id
+        && ended.seat_id == parent.seat_id
+        && ended.pool == parent.pool
+}
+
 /// A run's terminal record, as the answer it is.
 fn stored_answer(record: Arc<[u8]>) -> CoreResult<Advanced> {
     let response: NextStepResponse = serde_json::from_slice(&record)
@@ -4849,15 +4859,26 @@ impl ElsaCellBackend {
 
     /// The completion proofs of the children `parent` waits for that ended:
     /// its computer lost them with the answers they came in, and the parent
-    /// cannot take the results in without them.
+    /// cannot take the results in without them. A record that cannot be read,
+    /// or is not of that child, gives none and does not keep the parent.
     fn give_proofs(&self, parent: &RunClaims, spawn: &mut SpawnSubWorkflows) -> CoreResult<()> {
         for id in &parent.pending_children {
             let record = self.positions.terminal(id.as_bytes());
             let Some(record) = record.map_err(|_| store_retry())? else {
                 continue;
             };
-            let proof = stored_answer(record)?.response.run_token;
-            let ended = self.engine.tokens().open_unchecked_expiry(&proof)?;
+            let opened = stored_answer(record).and_then(|a| {
+                let proof = a.response.run_token;
+                let ended = self.engine.tokens().open_unchecked_expiry(&proof)?;
+                Ok((proof, ended))
+            });
+            let Some((proof, ended)) = opened.ok().filter(|(_, e)| ended_part_of(parent, *id, e))
+            else {
+                tracing::warn!(
+                    "continue: a part's end cannot be read; the parent goes on without its proof"
+                );
+                continue;
+            };
             let child_run_id = id.to_string();
             let states = spawn.child_states.get_or_insert_with(Vec::new);
             let at = states.iter().position(|s| s.child_run_id == child_run_id);

@@ -12000,6 +12000,9 @@ enum Held {
 /// A step write held back: the cell has moved, the store not yet.
 type HeldWrite = (IdemKey, [u8; 32], Arc<[u8]>, Held, u64);
 
+/// A run (its scope) and the terminal record it reads.
+type PlantedRecord = ([u8; 16], Arc<[u8]>);
+
 /// The in-memory store, scripted to fail or lag as Redis can: reads of a
 /// run's mark that fail, step writes that fail or land late, and a read
 /// that returns what the test says (a torn read).
@@ -12016,6 +12019,8 @@ struct ScriptedStore {
     /// The next terminal-record read finds none (it ran before another
     /// request's claim landed).
     miss_terminal_once: std::sync::atomic::AtomicBool,
+    /// The terminal record this run reads instead of its own.
+    terminal_as: std::sync::Mutex<Option<PlantedRecord>>,
 }
 
 impl ScriptedStore {
@@ -12030,6 +12035,7 @@ impl ScriptedStore {
             held: Default::default(),
             read_as: Default::default(),
             miss_terminal_once: false.into(),
+            terminal_as: Default::default(),
         })
     }
 
@@ -12132,6 +12138,11 @@ impl IdempotencyStore for ScriptedStore {
         self.inner.head_drop(scope)
     }
     fn terminal(&self, scope: &[u8; 16]) -> Result<Option<Arc<[u8]>>, StoreUnavailable> {
+        if let Some((of, record)) = self.terminal_as.lock().expect("lock").clone() {
+            if of == *scope {
+                return Ok(Some(record));
+            }
+        }
         if self.miss_terminal_once.swap(false, Relaxed) {
             return Ok(None);
         }

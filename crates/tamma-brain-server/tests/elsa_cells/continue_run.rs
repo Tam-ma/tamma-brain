@@ -321,6 +321,36 @@ async fn a_part_that_ended_gives_its_proof_with_the_parent() {
     assert_eq!(joined.body["decision"]["kind"], "complete");
 }
 
+/// A record that is not that part's end gives no proof, and keeps nobody
+/// from going on with the parent.
+#[tokio::test]
+async fn a_parts_bad_record_gives_no_proof_and_keeps_nobody() {
+    let store = ScriptedStore::new();
+    let t = scripted_topology(&store, None).await;
+    let c =
+        t.h.client_on("tenant-pb", "seat-pb", CellPool::Desktop)
+            .await;
+    // Another run of the seat that ended, with a good record of its own.
+    let other = c.start_v2("single-issue-cycle").await;
+    let over = cancel(&c, &other.body["run_token"]).await;
+    assert_eq!(over.status, StatusCode::OK, "{}", over.body);
+
+    let (parent, child_id, _) = child_one_step_on(&t, &c).await;
+    let tokens = t.h.state.engine.tokens();
+    let id = tokens
+        .open_unchecked_expiry(parent.run_token.as_str().expect("token"))
+        .expect("claims")
+        .run_id
+        .to_string();
+    let child = child_id.as_str().expect("id").parse::<uuid::Uuid>();
+    let child = *child.expect("uuid").as_bytes();
+    for record in [&b"{}"[..], &over.raw[..]] {
+        *store.terminal_as.lock().expect("lock") = Some((child, record.into()));
+        let (_, next) = goes_on(&c, &id).await;
+        assert!(!next.to_string().contains("completion_proof"), "{next}");
+    }
+}
+
 /// The cell took a receipt and the gateway stopped before it kept the answer:
 /// the run goes on where the cell is.
 #[tokio::test]
