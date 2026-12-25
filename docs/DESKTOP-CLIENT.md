@@ -723,7 +723,9 @@ Only a cancel needs nothing. A run started without it is as before. A client tha
   "work again" is told from "the same step once more". Treat a reason you don't know the same;
 - may say `changed: false` on that step's receipt when it changed nothing (send it only when
   `x-tamma-gateway-capabilities` lists `approval_changes`). The run then goes straight back to the
-  approval, whose question says that the work came back without a change. Left out, the run goes on
+  approval, whose question says that the work came back without a change. Show with it what the
+  step tried and why nothing changed. The brief asks the step for that. Keep it on the computer and
+  leave it out of the receipt's `notes`: it repeats what the person wrote. Left out, the run goes on
   as after any change;
 - gets the approval again for the new version, with a new `wait_id` and a higher `step_seq`, after
   the checks and the review. An "approve" from before does not count for it. The change uses up no
