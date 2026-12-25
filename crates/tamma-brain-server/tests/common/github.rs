@@ -68,6 +68,17 @@ pub struct Fake {
     pub user_installations: Arc<Mutex<Vec<u64>>>,
     /// Repos of `INSTALLATION` the user can access.
     pub user_repos: Arc<Mutex<Vec<u64>>>,
+    /// The account installations are on: id and type.
+    pub account: Arc<Mutex<(u64, &'static str)>>,
+    /// Repos in each installation that exists.
+    pub installed: Arc<Mutex<std::collections::HashMap<u64, Vec<u64>>>>,
+    /// Installations `GET /app/installations/{id}` knows.
+    pub known: Arc<Mutex<Vec<u64>>>,
+    pub suspended: Arc<Mutex<Vec<u64>>>,
+    /// Added to the `total_count` of an installation's repos.
+    pub extra_count: Arc<Mutex<usize>>,
+    /// The app `GET /app` names.
+    pub app_client_id: Arc<Mutex<&'static str>>,
     pub public: RsaPublicKey,
 }
 
@@ -148,7 +159,8 @@ pub async fn user_installations(State(f): State<Fake>, h: HeaderMap) -> Response
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ids = f.user_installations.lock().expect("lock").clone();
-    Json(json!({"total_count": ids.len(), "installations": ids.iter().map(|i| json!({"id": i})).collect::<Vec<_>>()}))
+    let account = *f.account.lock().expect("lock");
+    Json(json!({"total_count": ids.len(), "installations": ids.iter().map(|i| json!({"id": i, "account": {"id": account.0, "type": account.1, "login": CANARY}})).collect::<Vec<_>>()}))
         .into_response()
 }
 
@@ -165,7 +177,27 @@ pub async fn app(State(f): State<Fake>, h: HeaderMap) -> Response {
     if !f.jwt_ok(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(json!({"id": APP_ID, "slug": "tamma-desktop-test"})).into_response()
+    let client_id = *f.app_client_id.lock().expect("lock");
+    Json(json!({"id": APP_ID, "slug": "tamma-desktop-test", "client_id": client_id}))
+        .into_response()
+}
+
+pub async fn app_installation(
+    State(f): State<Fake>,
+    Path(inst): Path<u64>,
+    h: HeaderMap,
+) -> Response {
+    if !f.jwt_ok(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !f.known.lock().expect("lock").contains(&inst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (id, kind) = *f.account.lock().expect("lock");
+    let suspended = f.suspended.lock().expect("lock").contains(&inst);
+    let at = suspended.then_some("2026-01-01T00:00:00Z");
+    Json(json!({"id": inst, "account": {"id": id, "type": kind, "login": CANARY}, "suspended_at": at}))
+        .into_response()
 }
 
 pub async fn access_tokens(
@@ -178,6 +210,14 @@ pub async fn access_tokens(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     f.calls.lock().expect("lock").installation_tokens += 1;
+    if b.get("repository_ids").is_none() {
+        // For the clean-up: every repo of the installation.
+        if !f.installed.lock().expect("lock").contains_key(&inst) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let token = format!("ghs_all_{inst}");
+        return (StatusCode::CREATED, Json(json!({"token": token}))).into_response();
+    }
     let repo = b["repository_ids"][0].as_u64().unwrap_or(0);
     if inst == INSTALLATION && (repo == REPO || repo == REPO_2) {
         (
@@ -187,6 +227,18 @@ pub async fn access_tokens(
             .into_response()
     } else {
         StatusCode::UNPROCESSABLE_ENTITY.into_response()
+    }
+}
+
+pub async fn installation_repos(State(f): State<Fake>, h: HeaderMap) -> Response {
+    let inst = bearer(&h)
+        .strip_prefix("ghs_all_")
+        .and_then(|i| i.parse::<u64>().ok());
+    let ids = inst.and_then(|i| f.installed.lock().expect("lock").get(&i).cloned());
+    match ids {
+        Some(ids) => Json(json!({"total_count": ids.len() + *f.extra_count.lock().expect("lock"), "repositories": ids.iter().map(|i| json!({"id": i, "name": CANARY})).collect::<Vec<_>>()}))
+            .into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
 
@@ -200,6 +252,12 @@ pub async fn spawn_fake() -> (Fake, String) {
         calls: Arc::default(),
         user_installations: Arc::new(Mutex::new(vec![7, INSTALLATION])),
         user_repos: Arc::new(Mutex::new(vec![REPO, REPO_2])),
+        account: Arc::new(Mutex::new((77, "Organization"))),
+        installed: Arc::new(Mutex::new([(INSTALLATION, vec![REPO, REPO_2])].into())),
+        known: Arc::new(Mutex::new(vec![INSTALLATION])),
+        suspended: Arc::default(),
+        extra_count: Arc::default(),
+        app_client_id: Arc::new(Mutex::new(CLIENT_ID)),
         public: RsaPublicKey::from(rsa_key()),
     };
     let app = Router::new()
@@ -212,8 +270,10 @@ pub async fn spawn_fake() -> (Fake, String) {
         )
         .route("/applications/{cid}/token", delete(revoke_user))
         .route("/app", get(app))
+        .route("/app/installations/{id}", get(app_installation))
         .route("/app/installations/{id}/access_tokens", post(access_tokens))
         .route("/installation/token", delete(revoke_installation))
+        .route("/installation/repositories", get(installation_repos))
         .with_state(fake.clone());
     let l = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -236,6 +296,7 @@ pub fn configured(base: &str, store: Arc<dyn GitHubStore>) -> GitHubSettings {
         slug: None,
         client: GitHubClient::new(base, base).expect("client"),
         store,
+        cleanup: Default::default(),
     }
 }
 

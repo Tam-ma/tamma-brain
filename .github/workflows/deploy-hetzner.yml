@@ -133,6 +133,7 @@ jobs:
           GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
           GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
           GH_APP_SLUG: ${{ vars.GH_APP_SLUG || secrets.GH_APP_SLUG || '' }}
+          GH_LINK_CLEANUP: ${{ vars.GH_LINK_CLEANUP || 'report' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           # Sets the Lite Worker's FLOW_RELAY_KEYS (the relay key's only writer).
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -184,6 +185,9 @@ jobs:
           fi
           if [[ -n "$GH_APP_SLUG" && ! "$GH_APP_SLUG" =~ ^[a-z0-9-]+$ ]]; then
             echo "::error::GH_APP_SLUG has unexpected characters."; exit 1
+          fi
+          if [[ ! "$GH_LINK_CLEANUP" =~ ^(report|remove)$ ]]; then
+            echo "::error::GH_LINK_CLEANUP must be report or remove."; exit 1
           fi
           b64_or_empty() { if [ -n "$1" ]; then printf 'base64:%s' "$(printf '%s' "$1" | base64 -w0)"; fi; }
 
@@ -353,6 +357,7 @@ jobs:
             printf 'GH_APP_CLIENT_SECRET=%s\n' "$(b64_or_empty "$GH_APP_CLIENT_SECRET")"
             printf 'GH_APP_PRIVATE_KEY=%s\n' "$(b64_or_empty "$GH_APP_PRIVATE_KEY")"
             printf 'GH_APP_SLUG=%s\n' "$GH_APP_SLUG"
+            printf 'GH_LINK_CLEANUP=%s\n' "$GH_LINK_CLEANUP"
             printf '%s\n' "$CELL_ENV"
           } | ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077 && cat > /opt/tamma-brain/deploy/.env.tmp && mv /opt/tamma-brain/deploy/.env.tmp /opt/tamma-brain/deploy/.env'
 
