@@ -960,6 +960,24 @@ on it ask the person about a denied commit and send a failed verification back t
 also has the calls to list and cancel open runs, to report a step that waits for a person, and to go
 on after a lost answer; the gateway uses each from its own change on.
 
+**Tamma engine 26 ("Change something first").** The gateway takes this before the cells move; a cell
+of engine 25 ignores it and offers no such option. What a client does is in DESKTOP-CLIENT.md
+(`approval_changes`).
+
+* The client capability `approval_changes`, known and header-negotiable. The cell decides at start
+  whether the run has it, and pins such a run to engine 26, since an older cell would take the
+  choice `request_changes` for a "no".
+* `approval_changes: true|false` on each next-step, respond and continue to a cell: whether this
+  request declares it. A run that has it answers `false` with `422 client_update_required` before it
+  takes anything. It is a field of its own because `capabilities` is left out for most child
+  runs and for a waiting parent (there the cell would end a dispute of another run), and the run
+  token has no bit left for `SEALED_STEP_CAPABILITIES`. A gateway from before it says nothing, and the run goes on.
+* `rework` (`reason`, `wait_id`: two ids) on a step, and `request_changes` on an `action_approval`: held
+  back from a client that does not declare the capability, also on a replayed answer that never
+  reaches the cell. The list of active runs leaves the wait out for it.
+* `changed` on a receipt, until now of `sync` alone, also of the stages that do the work
+  (`WORK_STAGES`). Never in a triage or repo run.
+
 **Only known capabilities reach a cell.** The gateway sends a cell, on a start and on the
 catalog request, only the client's capabilities that it knows itself (`KNOWN_CAPABILITIES`),
 whether they came in the body or the `x-tamma-client-capabilities` header. A cell newer than

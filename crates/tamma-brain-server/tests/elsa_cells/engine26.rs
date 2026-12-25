@@ -22,7 +22,7 @@ fn reworked() -> Value {
     let steps = f["steps"].as_array().expect("steps");
     steps
         .iter()
-        .find(|s| s.get("rework").is_some())
+        .find(|s| s["rework"]["wait_id"] == "wait-push-7")
         .expect("a step with rework")
         .clone()
 }
@@ -107,14 +107,6 @@ async fn the_change_goes_round_for_a_client_that_declares_it() {
     assert_eq!(cur.apply(&again), "execute");
     let body = &again.body["decision"]["body"];
     assert_eq!(body["rework"], reworked()["rework"], "{body}");
-
-    // It changed nothing, and says so.
-    let mut unchanged = receipt(&["diff"]);
-    unchanged["changed"] = json!(false);
-    let r = next(&c, &cur, unchanged, WITH).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("step");
-    assert_eq!(hit.body["receipt"]["changed"], false);
 }
 
 /// The cell refuses an older client before it takes anything, so the same
@@ -161,13 +153,21 @@ async fn the_cell_is_told_for_a_child_and_for_a_waiting_parent() {
     for (caps, says) in [(WITHOUT, false), (WITH, true)] {
         let resume = json!({"run_token": parent.run_token, "resume_state": "suspended"});
         post(&c, RESPOND, resume, caps).await;
-        assert_eq!(told(&t, PATH_RESPOND), says);
+        let hit = t.desktop[0].hits_on(PATH_RESPOND).pop().expect("resume");
+        assert_eq!(hit.body["approval_changes"], says);
+        assert!(hit.body.get("capabilities").is_none(), "{}", hit.body);
     }
     t.desktop[0].fail_next_with_error(422, "client_update_required");
     update_required(&next(&c, &child, receipt(&["test_report"]), WITHOUT).await);
+    assert_eq!(told(&t, PATH_NEXT_STEP), false);
+
+    // A step that did the work again says that it changed nothing.
+    let mut unchanged = receipt(&["test_report"]);
+    unchanged["changed"] = json!(false);
+    let r = next(&c, &child, unchanged, WITH).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let hit = t.desktop[0].hits_on(PATH_NEXT_STEP).pop().expect("step");
-    assert_eq!(hit.body["approval_changes"], false);
-    assert!(hit.body.get("capabilities").is_none(), "{}", hit.body);
+    assert_eq!(hit.body["receipt"]["changed"], false);
 }
 
 #[tokio::test]

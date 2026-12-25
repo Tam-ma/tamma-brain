@@ -1715,7 +1715,7 @@ fn a_change_before_an_approval_round_trips() {
     let f = fixture();
     let step = items(&f, "steps")
         .iter()
-        .find(|s| s.get("rework").is_some())
+        .find(|s| s["rework"]["wait_id"] == "wait-push-7")
         .expect("a step with rework");
     round_trips::<InternalStep>("rework", step);
     let extras = serde_json::from_value::<InternalStep>(step.clone())

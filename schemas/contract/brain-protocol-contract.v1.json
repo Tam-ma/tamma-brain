@@ -317,6 +317,10 @@
       "hash": {
         "match": "draft",
         "sha256": "abababababababababababababababababababababababababababababababab"
+      },
+      "rework": {
+        "reason": "changes_requested",
+        "wait_id": "wait-sample-1"
       }
     },
     {

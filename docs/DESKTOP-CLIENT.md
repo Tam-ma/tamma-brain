@@ -30,7 +30,7 @@ older than the client: during a rollout, or after a rollback. So **a new field t
 may send has a name in this response header**:
 
 ```
-x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run
+x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_runs,step_waits_for_person,continue_run,approval_changes
 ```
 
 - **Where.** On every answer the full Brain's gateway gives under `/v1/workflows/`: successes,
@@ -57,6 +57,7 @@ x-tamma-gateway-capabilities: refusal_tool_hash,requirements_settled_by,open_run
 | `step_waits_for_person` | `step_waits_for_person` on a resume (see "A step that waits for the person") |
 | `open_runs` | the calls `/v1/workflows/open` and `/v1/workflows/open/cancel` (see "Every open run") |
 | `continue_run` | the call `/v1/workflows/continue` (see "Going on after a lost answer") |
+| `approval_changes` | `changed` on the receipt of a step with `rework` (see "Change something first") |
 
 **If a receipt is refused all the same.** The gateway can change between two requests. When a
 receipt with `tool_sha256` gets `400` with `code: "bad_request"` and a `message` that contains
@@ -698,6 +699,37 @@ the gateway answers anything but `answered_by: user` (a missing `answered_by` to
 approval_requires_user`, whichever cell the run is on, and the run stays at the wait. The question after `coding.red_change_repeat` (a
 `red_review` receipt, only with `review_approved: false`) needs no capability.
 
+**`approval_changes`** (Tamma engine 26), "Change something first", is a client capability: at the
+approval of a commit, a push, a pull request or a merge the person can ask for a change before
+they decide. It holds for the built-in flows `desktop-issue-cycle`, `desktop-subtask`,
+`desktop-coding` and `desktop-debug`, also when a catalog flow starts one of them. Declare it on
+**every** start, next-step, respond and continue of the run (the header, or on a start
+`capabilities`). A run started with it goes on only with a client that declares it: any other gets
+`422 PROTOCOL.UPDATE_REQUIRED`, nothing is taken, and the newer client goes on where the run was.
+Only a cancel needs nothing. A run started without it is as before. A client that declares it:
+
+- gets the option `request_changes`, "Change something first", at these waits (`kind:
+  action_approval`), beside `approve` and the ones that decline. At the question about a denied
+  commit (`reason_code: action_denied`) it stands in the place of `retry`. It has no `action_key` and
+  no `orchestrator`: only the person picks it, and an answer without `answered_by: user` is `400
+  approval_requires_user`. **What the person wrote stays on the computer**: keep it by `wait_id`.
+  Text sent as `answer` is dropped;
+- gets a step with `rework: {"reason": "changes_requested", "wait_id": "wait-push-7"}` next: do the
+  work again, with what the person wrote at that wait. The brief says so too, without the words.
+  `rework` is there on that step alone and the same when the step is handed out again, so
+  "work again" is told from "the same step once more". Treat a reason you don't know the same;
+- may say `changed: false` on that step's receipt when it changed nothing (send it only when
+  `x-tamma-gateway-capabilities` lists `approval_changes`). The run then goes straight back to the
+  approval, whose question says that the work came back without a change. Left out, the run goes on
+  as after any change;
+- gets the approval again for the new version, with a new `wait_id` and a higher `step_seq`, after
+  the checks and the review. An "approve" from before does not count for it. The change uses up no
+  attempt and no review round, all counts start over, and there is no limit. When the pull
+  request was already open, `open_pull_request` comes again: update that one;
+- gets the approvals of a subtask's own commit, push, pull request and merge on the **subtask's**
+  token, while the parent waits. Neither expires. "Stop this work" at a denied commit there ends the
+  whole issue (`cancelled`), and the parent does not ask again.
+
 **`refusal_dispute`** (Tamma #875, #877, engine 22) is a client capability: the client can
 dispute a result of `desktop-coding` the cell refused. It works only on a version of the flow
 with `refusalRoutes`; on any other nothing changes. Declare it on **every** start, next-step
@@ -785,7 +817,7 @@ so a client that sends none of them works as before.
   `crates/tamma-brain-protocol/src/v1.rs`: the header ones below, engine 20's
   `marked_answers` and engine 21's `git_branch_delete_local`, `forge_pr_comment`,
   `forge_pr_review_comment` and `red_tests_edited`, and engine 22's `refusal_dispute` and
-  `refusal_flows` and engine 25's `requirements_settled_by` (header or body), `acceptance`,
+  `refusal_flows`, engine 25's `requirements_settled_by` and engine 26's `approval_changes` (header or body), `acceptance`,
   `file_issue` and `full_v3`), spelled exactly so, in the client's order, once each. Any other, from the
   body or the header, is left out, and the client is treated as if it had not declared it.
   A capability says the client keeps to fields the gateway must pass on; a gateway that does

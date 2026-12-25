@@ -148,6 +148,9 @@ pub const GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON: &str = "step_waits_for_perso
 /// lost. Lite does not send the header; it has the call at
 /// [`LITE_CONTINUE_PATH`] and answers `404` before it did.
 pub const GATEWAY_CAPABILITY_CONTINUE_RUN: &str = "continue_run";
+/// As the client capability [`CAPABILITY_APPROVAL_CHANGES`]: the client may
+/// send `changed` on the receipt of a step with `rework`.
+pub const GATEWAY_CAPABILITY_APPROVAL_CHANGES: &str = CAPABILITY_APPROVAL_CHANGES;
 /// Every entry of [`GATEWAY_CAPABILITIES_HEADER`]. An entry is contract with
 /// clients once released: `[a-z0-9_]+`, at most 32 of them and 1 KiB in all,
 /// and only for what this gateway does take.
@@ -157,6 +160,7 @@ pub const GATEWAY_CAPABILITIES: &[&str] = &[
     GATEWAY_CAPABILITY_OPEN_RUNS,
     GATEWAY_CAPABILITY_STEP_WAITS_FOR_PERSON,
     GATEWAY_CAPABILITY_CONTINUE_RUN,
+    GATEWAY_CAPABILITY_APPROVAL_CHANGES,
 ];
 
 /// Input bounds enforced server-side (exported for client-side pre-validation).

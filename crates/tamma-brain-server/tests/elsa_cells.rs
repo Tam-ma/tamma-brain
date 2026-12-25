@@ -10075,7 +10075,7 @@ async fn elsa_cell_calls_and_step_fields_reach_the_client_unchanged() {
                 &[(
                     tamma_brain_protocol::CLIENT_CAPABILITIES_HEADER,
                     "optional_max_turns, git_branch_delete_local, forge_pr_comment, \
-                     forge_pr_review_comment, refusal_dispute",
+                     forge_pr_review_comment, refusal_dispute, approval_changes",
                 )],
             )
             .await;
